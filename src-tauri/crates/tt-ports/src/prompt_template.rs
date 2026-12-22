@@ -86,6 +86,7 @@ pub struct PromptTemplateEvalOutput {
     pub rendered: String,
     pub duration_ms: u64,
     pub injects: Vec<TemplateInjectDirectiveDto>,
+    pub accessed_volatile_js: bool,
 }
 
 /// Outbound port for evaluating ST-Prompt-Template (EJS) scripts in an isolated JS sandbox.

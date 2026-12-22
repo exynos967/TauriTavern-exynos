@@ -286,8 +286,8 @@ impl ContextCompilerService {
             }
         }
 
-        let world_info = self
-            .activate_world_info_for_chat(
+        let mut world_info_session = self
+            .begin_world_info_for_chat(
                 &request,
                 scoped_books,
                 &raw_messages,
@@ -297,6 +297,7 @@ impl ContextCompilerService {
                 &context_limits,
                 deterministic_seed,
                 &template_session,
+                &regex_scripts,
             )
             .await?;
 
@@ -334,7 +335,7 @@ impl ContextCompilerService {
                 is_group,
                 &prompt_partitions.static_prefix,
                 &resolved_cards,
-                &world_info,
+                &mut world_info_session,
                 &effective_state,
                 &template_session,
                 &regex_scripts,
@@ -384,7 +385,7 @@ impl ContextCompilerService {
         self.assemble_ephemeral_tail(
             &prompt_partitions.ephemeral_tail,
             character.as_deref(),
-            &world_info,
+            &mut world_info_session,
             &effective_state,
             &emitted_static_inject_ids,
             &template_session,
@@ -393,6 +394,8 @@ impl ContextCompilerService {
             &mut assembly,
         )
         .await?;
+
+        let world_info = world_info_session.finalize();
 
         self.apply_world_info_injects(
             request.include_world_info,

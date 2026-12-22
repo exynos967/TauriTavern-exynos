@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::services::prompt_template_service::TemplateSession;
 use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::observability::{
     WorldInfoInjectedLevel, WorldInfoRecallSource, WorldInfoRetrievalTraceDto,
 };
 use tt_contracts::world_info::{WorldCatalogItemDto, WorldEntrySearchHitDto};
 use tt_domain::models::chat_state::TimedWorldInfoState;
+use tt_domain::models::regex_script::RegexScript;
 use tt_domain::models::world_info::matcher::{GreenLightConfig, GreenLightScanContext};
 use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
 use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
@@ -27,6 +29,24 @@ pub const MAX_SEARCH_TOP_K: usize = 20;
 pub(super) const RRF_K: f32 = 60.0;
 pub(super) const SAFETY_CONTEXT_CAP_RATIO: f64 = 0.50;
 pub(super) const AGENT_LONG_L2_MAX_ENTRIES: usize = 3;
+/// Minimum share of `effective_budget` protected for Local (`Chat` / `Persona` / `Character`)
+/// entries when `CharacterFirst` competes against ordinary Global constants.
+pub(super) const LOCAL_PRIORITY_FLOOR_PCT: usize = 60;
+/// Minimum share of remaining budget protected for dynamic hits when ordinary Global constants
+/// also compete for the same budget.
+pub(super) const DYNAMIC_FLOOR_SHARE_PCT: usize = 40;
+/// Maximum share of `effective_budget` that ordinary Global dynamic entries may occupy when
+/// active Local (`Chat` / `Persona` / `Character`) books are also present.
+pub(super) const GLOBAL_DYNAMIC_SHARE_PCT: usize = 40;
+
+/// Optional transactional rendering context supplied by `ContextCompilerService` so WorldInfo
+/// budget accounting measures real post-EJS / post-Macro / post-Regex rendered tokens while
+/// rolling back variable side effects on dropped entries and isolating volatile constants from
+/// the frozen `StaticPrefix` KV cache.
+pub(crate) struct WorldInfoRenderContext<'a> {
+    pub template_session: &'a TemplateSession,
+    pub regex_scripts: &'a [RegexScript],
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,11 +134,19 @@ impl Default for WorldInfoActivationRequest {
 #[derive(Debug, Clone)]
 pub struct InjectedWorldEntry {
     pub entry: WorldEntry,
+    pub scope: WorldBookScope,
+    pub book_rank: usize,
     pub level: WorldInfoInjectedLevel,
     pub rendered_text: String,
     pub tokens: usize,
     pub tier: &'static str,
     pub sources: Vec<WorldInfoRecallSource>,
+    /// True when `rendered_text` has already passed through `TemplateSession` (EJS + Macro)
+    /// and `RegexService` (WorldInfo prompt placement) inside `WorldInfoEngineService`.
+    pub pre_rendered: bool,
+    /// True when rendering this entry read or mutated session-volatile state (e.g. `getvar`,
+    /// `get_chat`, `{{roll}}`, `{{time}}`), meaning it must not be frozen inside `StaticPrefix`.
+    pub accessed_volatile_state: bool,
 }
 
 #[derive(Debug, Clone, Default)]

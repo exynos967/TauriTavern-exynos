@@ -105,6 +105,19 @@ impl FinalizedTemplateSession {
     }
 }
 
+/// Opaque full snapshot of a `TemplateSession`'s mutable transaction overlay for speculative
+/// segment evaluation and clean rollback.
+#[derive(Clone)]
+pub struct TemplateSessionCheckpoint(TransactionOverlay);
+
+/// Result of evaluating a single template/macro segment along with whether evaluation read or
+/// mutated per-turn volatile state (used to decide whether content may remain in a frozen prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedSegmentEval {
+    pub rendered: String,
+    pub accessed_volatile_state: bool,
+}
+
 /// Active transaction-bound EJS + Macro evaluation session shared across all segments of one compile.
 pub struct TemplateSession {
     pub(super) evaluate_ejs: bool,
@@ -138,6 +151,28 @@ impl TemplateSession {
         guard.macro_engine.clone()
     }
 
+    /// Captures a complete in-memory snapshot of the transaction overlay so speculative evaluation
+    /// can be rolled back without leaking variable mutations, injects, errors, or volatile reads.
+    pub fn checkpoint(&self) -> TemplateSessionCheckpoint {
+        let guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        TemplateSessionCheckpoint(guard.clone())
+    }
+
+    /// Restores the transaction overlay to a previously captured checkpoint, completely reverting
+    /// variable maps, dirty flags, mutations, injects, errors, timing, macro state, and volatile reads.
+    pub fn rollback(&self, checkpoint: TemplateSessionCheckpoint) {
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = checkpoint.0;
+    }
+
     /// Evaluates one text segment: EJS (`<% ... %>` / `@INJECT`) followed by `MacroEngine` expansion,
     /// sharing the single variable overlay across all segments in this compilation.
     pub async fn evaluate_segment(
@@ -159,9 +194,33 @@ impl TemplateSession {
         current_world_book: Option<&str>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<String, ApplicationError> {
+        self.evaluate_segment_in_book_tracked(text, source_label, current_world_book, cancel)
+            .await
+            .map(|output| output.rendered)
+    }
+
+    /// Evaluates one text segment while optionally binding `current_world_book` and reports
+    /// whether EJS or macro evaluation read or mutated per-turn volatile state.
+    pub async fn evaluate_segment_in_book_tracked(
+        &self,
+        text: &str,
+        source_label: &str,
+        current_world_book: Option<&str>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<TrackedSegmentEval, ApplicationError> {
         if text.is_empty() {
-            return Ok(String::new());
+            return Ok(TrackedSegmentEval {
+                rendered: String::new(),
+                accessed_volatile_state: false,
+            });
         }
+
+        let seg_checkpoint = self.checkpoint();
+        let (volatile_before, mutations_before, injects_before) = (
+            seg_checkpoint.0.volatile_read_count,
+            seg_checkpoint.0.mutations.len(),
+            seg_checkpoint.0.injects.len(),
+        );
 
         let after_ejs = if self.evaluate_ejs && self.evaluator.has_template_syntax(text) {
             let remaining = self
@@ -202,9 +261,13 @@ impl TemplateSession {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.total_duration_ms =
                         guard.total_duration_ms.saturating_add(output.duration_ms);
+                    if output.accessed_volatile_js {
+                        guard.record_volatile_access();
+                    }
                     output.rendered
                 }
                 Err(err) => {
+                    self.rollback(seg_checkpoint);
                     self.record_error(err.to_string());
                     return Err(ApplicationError::from(err));
                 }
@@ -215,9 +278,38 @@ impl TemplateSession {
 
         // Always run MacroEngine over the rendered text so `{{char}}` / `{{getvar::...}}` /
         // `{{setvar::...}}` interoperate seamlessly with EJS overlay variables.
-        self.state
-            .subst_with_source(&after_ejs, source_label)
-            .map_err(ApplicationError::from)
+        let (rendered, macro_accessed_volatile) =
+            match self.state.subst_with_source(&after_ejs, source_label) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.rollback(seg_checkpoint);
+                    self.record_error(err.to_string());
+                    return Err(ApplicationError::from(err));
+                }
+            };
+
+        let (volatile_after, mutations_after, injects_after) = {
+            let guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.volatile_read_count,
+                guard.mutations.len(),
+                guard.injects.len(),
+            )
+        };
+
+        let accessed_volatile_state = volatile_after > volatile_before
+            || mutations_after > mutations_before
+            || injects_after > injects_before
+            || macro_accessed_volatile;
+
+        Ok(TrackedSegmentEval {
+            rendered,
+            accessed_volatile_state,
+        })
     }
 
     /// Returns a cloned snapshot of all preloaded WorldInfo entries (including disabled entries)
@@ -297,6 +389,7 @@ impl TemplateSession {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct TransactionOverlay {
     pub(super) global: Map<String, Value>,
     pub(super) preset: Map<String, Value>,
@@ -314,7 +407,26 @@ pub(super) struct TransactionOverlay {
     pub(super) injects: Vec<TemplateInjectDirectiveDto>,
     pub(super) errors: Vec<String>,
     pub(super) total_duration_ms: u64,
+    pub(super) volatile_read_count: u64,
     pub(super) macro_engine: MacroEngine,
+}
+
+impl TransactionOverlay {
+    fn record_volatile_access(&mut self) {
+        self.volatile_read_count = self.volatile_read_count.saturating_add(1);
+    }
+
+    fn vars_for_scope(&self, normalized_scope: &str) -> &Map<String, Value> {
+        match normalized_scope {
+            "global" => &self.global,
+            "preset" => &self.preset,
+            "character" => &self.character,
+            "message" => &self.message,
+            "cache" => &self.cache,
+            "initial" => &self.initial,
+            _ => &self.local,
+        }
+    }
 }
 
 pub(super) struct TemplateTransactionState {
@@ -343,7 +455,7 @@ impl TemplateTransactionState {
         }
     }
 
-    fn sync_macro_vars_from_overlay(overlay: &mut TransactionOverlay) {
+    pub(super) fn sync_macro_vars_from_overlay(overlay: &mut TransactionOverlay) {
         let local = overlay.local.clone();
         let global = overlay.global.clone();
         let preset = overlay.preset.clone();
@@ -364,23 +476,31 @@ impl TemplateTransactionState {
             .replace_scope_variables("message", message);
     }
 
-    fn subst_with_source(&self, text: &str, source_label: &str) -> Result<String, DomainError> {
+    fn subst_with_source(
+        &self,
+        text: &str,
+        source_label: &str,
+    ) -> Result<(String, bool), DomainError> {
+        if !text.contains("{{") {
+            return Ok((text.to_string(), false));
+        }
+
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::sync_macro_vars_from_overlay(&mut guard);
 
-        let before_mutations = guard.macro_engine.mutations().len();
-        let rendered = if text.contains("{{") {
-            guard
-                .macro_engine
-                .render_mut(text, MAX_EXPANDED_TEXT_BYTES)?
-        } else {
-            text.to_string()
-        };
+        let mut candidate_engine = guard.macro_engine.clone();
+        let before_mutations = candidate_engine.mutations().len();
+        let (rendered, mut macro_accessed_volatile) =
+            candidate_engine.render_mut_tracked(text, MAX_EXPANDED_TEXT_BYTES)?;
 
-        let new_mutations = guard.macro_engine.mutations()[before_mutations..].to_vec();
+        let new_mutations = candidate_engine.mutations()[before_mutations..].to_vec();
+        if !new_mutations.is_empty() {
+            macro_accessed_volatile = true;
+        }
+        guard.macro_engine = candidate_engine;
         for m in new_mutations {
             let scope = if m.scope == "global" {
                 "global"
@@ -414,7 +534,11 @@ impl TemplateTransactionState {
             });
         }
 
-        Ok(rendered)
+        if macro_accessed_volatile {
+            guard.record_volatile_access();
+        }
+
+        Ok((rendered, macro_accessed_volatile))
     }
 
     fn load_book_entries(&self, book: &str) -> Result<Vec<WorldEntry>, DomainError> {
@@ -443,37 +567,28 @@ impl TemplateTransactionState {
 
 impl PromptTemplateHost for TemplateTransactionState {
     fn get_var(&self, scope: Option<&str>, key: &str) -> Result<Option<Value>, DomainError> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let target = match Self::normalize_scope(scope) {
-            "global" => &guard.global,
-            "preset" => &guard.preset,
-            "character" => &guard.character,
-            "message" => &guard.message,
-            "cache" => &guard.cache,
-            "initial" => &guard.initial,
-            _ => &guard.local,
-        };
+        let normalized_scope = Self::normalize_scope(scope);
+        if normalized_scope != "initial" {
+            guard.record_volatile_access();
+        }
+        let target = guard.vars_for_scope(normalized_scope);
         Ok(get_path_value(target, key).cloned())
     }
 
     fn get_all_vars(&self, scope: Option<&str>) -> Result<Map<String, Value>, DomainError> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let target = match Self::normalize_scope(scope) {
-            "global" => &guard.global,
-            "preset" => &guard.preset,
-            "character" => &guard.character,
-            "message" => &guard.message,
-            "cache" => &guard.cache,
-            "initial" => &guard.initial,
-            _ => &guard.local,
-        };
-        Ok(target.clone())
+        let normalized_scope = Self::normalize_scope(scope);
+        if normalized_scope != "initial" {
+            guard.record_volatile_access();
+        }
+        Ok(guard.vars_for_scope(normalized_scope).clone())
     }
 
     fn set_var(
@@ -487,6 +602,7 @@ impl PromptTemplateHost for TemplateTransactionState {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_volatile_access();
         // Per spec §4.1.2: `initial` is read-only baseline; runtime writes redirect into `local`
         // without mutating `initial`.
         let effective_scope = match Self::normalize_scope(scope) {
@@ -498,42 +614,33 @@ impl PromptTemplateHost for TemplateTransactionState {
             "initial" | "local" => "local",
             _ => "local",
         };
-        let previous = match effective_scope {
-            "global" => get_path_value(&guard.global, key).cloned(),
-            "preset" => get_path_value(&guard.preset, key).cloned(),
-            "character" => get_path_value(&guard.character, key).cloned(),
-            "message" => get_path_value(&guard.message, key).cloned(),
-            "cache" => get_path_value(&guard.cache, key).cloned(),
-            _ => get_path_value(&guard.local, key).cloned(),
-        };
+        let mut candidate = guard.vars_for_scope(effective_scope).clone();
+        let previous = get_path_value(&candidate, key).cloned();
+        try_set_dot_path_value(&mut candidate, key, value.clone())?;
+        validate_variable_payload_size(&candidate)?;
+
         match effective_scope {
             "global" => {
-                try_set_dot_path_value(&mut guard.global, key, value.clone())?;
-                validate_variable_payload_size(&guard.global)?;
+                guard.global = candidate;
                 guard.global_dirty = true;
             }
             "preset" => {
-                try_set_dot_path_value(&mut guard.preset, key, value.clone())?;
-                validate_variable_payload_size(&guard.preset)?;
+                guard.preset = candidate;
                 guard.preset_dirty = true;
             }
             "character" => {
-                try_set_dot_path_value(&mut guard.character, key, value.clone())?;
-                validate_variable_payload_size(&guard.character)?;
+                guard.character = candidate;
                 guard.character_dirty = true;
             }
             "message" => {
-                try_set_dot_path_value(&mut guard.message, key, value.clone())?;
-                validate_variable_payload_size(&guard.message)?;
+                guard.message = candidate;
                 guard.message_dirty = true;
             }
             "cache" => {
-                try_set_dot_path_value(&mut guard.cache, key, value.clone())?;
-                validate_variable_payload_size(&guard.cache)?;
+                guard.cache = candidate;
             }
             _ => {
-                try_set_dot_path_value(&mut guard.local, key, value.clone())?;
-                validate_variable_payload_size(&guard.local)?;
+                guard.local = candidate;
                 guard.local_dirty = true;
             }
         }
@@ -560,6 +667,7 @@ impl PromptTemplateHost for TemplateTransactionState {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_volatile_access();
         let effective_scope = match Self::normalize_scope(scope) {
             "global" => "global",
             "preset" => "preset",
@@ -724,6 +832,13 @@ impl PromptTemplateHost for TemplateTransactionState {
     }
 
     fn get_chat(&self, index: Option<i64>) -> Result<Value, DomainError> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.record_volatile_access();
+        }
         let Some(idx) = index else {
             return Ok(Value::Array(self.chat_messages.clone()));
         };
@@ -737,6 +852,7 @@ impl PromptTemplateHost for TemplateTransactionState {
 
     fn subst(&self, text: &str) -> Result<String, DomainError> {
         self.subst_with_source(text, "ejs:subst")
+            .map(|(rendered, _)| rendered)
     }
 
     fn register_inject(&self, directive: TemplateInjectDirectiveDto) -> Result<(), DomainError> {
@@ -744,6 +860,7 @@ impl PromptTemplateHost for TemplateTransactionState {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.record_volatile_access();
         guard.injects.push(directive);
         Ok(())
     }
@@ -837,4 +954,596 @@ pub(super) fn build_optional_chat_ref(
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use async_trait::async_trait;
+    use serde_json::json;
+    use tt_contracts::byte_commit::CommitBegin;
+    use tt_contracts::world_info::WorldInfoListItem;
+    use tt_domain::macro_engine::MacroCompileInputs;
+    use tt_domain::models::world_info::{WorldBookMeta, WorldEntryL1Source};
+    use tt_ports::prompt_template::PromptTemplateEvalOutput;
+    use tt_ports::repositories::world_info_repository::{WorldBookReplaceMode, WorldEntryFtsHit};
+
+    use super::*;
+
+    struct StubWorldInfoRepo;
+
+    #[async_trait]
+    impl WorldInfoRepository for StubWorldInfoRepo {
+        async fn read_world_info_json(&self, _: &str) -> Result<Option<Vec<u8>>, DomainError> {
+            Ok(None)
+        }
+        async fn write_world_info_json(&self, _: &str, _: Vec<u8>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn begin_commit(&self) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish_commit(&self, _: &str, _: u64) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_world_info(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn import_world_info(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn list_world_names(&self) -> Result<Vec<String>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_world_info(&self) -> Result<Vec<WorldInfoListItem>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_world_book_meta(&self, _: &str) -> Result<Option<WorldBookMeta>, DomainError> {
+            Ok(None)
+        }
+        async fn list_world_books_meta(&self) -> Result<Vec<WorldBookMeta>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_entries(&self, _: &str) -> Result<Vec<WorldEntry>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_entries_for_books(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_entry(&self, _: &str, _: i64) -> Result<Option<WorldEntry>, DomainError> {
+            Ok(None)
+        }
+        async fn upsert_entry(&self, _: &str, _: WorldEntry) -> Result<WorldEntry, DomainError> {
+            unimplemented!()
+        }
+        async fn upsert_entries_batch(
+            &self,
+            _: &str,
+            _: Vec<WorldEntry>,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn replace_book_entries(
+            &self,
+            _: &str,
+            _: Vec<WorldEntry>,
+            _: WorldBookReplaceMode,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_entries(&self, _: &str, _: &[i64]) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn update_entry_l1(
+            &self,
+            _: &str,
+            _: i64,
+            _: String,
+            _: WorldEntryL1Source,
+            _: String,
+        ) -> Result<WorldEntry, DomainError> {
+            unimplemented!()
+        }
+        async fn search_entries_fts(
+            &self,
+            _: &str,
+            _: Option<&[String]>,
+            _: bool,
+            _: usize,
+        ) -> Result<Vec<WorldEntryFtsHit>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn export_world_info_png(
+            &self,
+            _: &str,
+            _: Option<&[u8]>,
+        ) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    struct ScriptedEvaluator;
+
+    #[async_trait]
+    impl PromptTemplateEvaluator for ScriptedEvaluator {
+        fn has_template_syntax(&self, text: &str) -> bool {
+            text.contains("<%")
+        }
+
+        async fn evaluate(
+            &self,
+            request: PromptTemplateEvalRequest,
+            host: Arc<dyn PromptTemplateHost>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<PromptTemplateEvalOutput, DomainError> {
+            let rendered = match request.template.as_str() {
+                "<%static_reads%>" => {
+                    let char_name = host.get_char(Some("name"))?;
+                    let _preset = host.get_preset(Some("temperature"))?;
+                    let _qr = host.get_qr(Some("set"), Some("hi"))?;
+                    let _wi = host.get_wi(None, "lore")?;
+                    let base = host.get_var(Some("initial"), "base")?;
+                    let all_init = host.get_all_vars(Some("INITIAL"))?;
+                    format!(
+                        "{}:{}:{}",
+                        char_name.as_str().unwrap_or_default(),
+                        base.and_then(|v| v.as_str().map(ToOwned::to_owned))
+                            .unwrap_or_default(),
+                        all_init.len()
+                    )
+                }
+                "<%get_var_local%>" => host
+                    .get_var(Some("local"), "hp")?
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                "<%get_all_default%>" => host.get_all_vars(None)?.len().to_string(),
+                "<%set_var_and_inject%>" => {
+                    host.set_var(Some("local"), "hp", json!(42), Some(&request.source_label))?;
+                    host.set_var(Some("global"), "day", json!(2), Some(&request.source_label))?;
+                    host.register_inject(TemplateInjectDirectiveDto {
+                        id: "speculative".to_string(),
+                        content: "secret".to_string(),
+                        priority: 10,
+                        role: "system".to_string(),
+                        static_prefix: false,
+                        persistent: false,
+                        source: Some(request.source_label.clone()),
+                    })?;
+                    "mutated".to_string()
+                }
+                "<%del_missing%>" => host
+                    .del_var(Some("local"), "nonexistent", Some(&request.source_label))?
+                    .to_string(),
+                "<%get_chat%>" => host
+                    .get_chat(Some(-1))?
+                    .get("mes")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                "<%register_inject%>" => {
+                    host.register_inject(TemplateInjectDirectiveDto {
+                        id: "inj".to_string(),
+                        content: "note".to_string(),
+                        priority: 0,
+                        role: "system".to_string(),
+                        static_prefix: false,
+                        persistent: false,
+                        source: None,
+                    })?;
+                    "injected".to_string()
+                }
+                "<%fail%>" => {
+                    return Err(DomainError::InvalidData("forced template failure".into()));
+                }
+                "<%mutate_then_fail%>" => {
+                    host.set_var(Some("local"), "hp", json!(1), Some(&request.source_label))?;
+                    host.set_var(
+                        Some("global"),
+                        "day",
+                        json!(99),
+                        Some(&request.source_label),
+                    )?;
+                    host.register_inject(TemplateInjectDirectiveDto {
+                        id: "doomed".to_string(),
+                        content: "never".to_string(),
+                        priority: 1,
+                        role: "system".to_string(),
+                        static_prefix: false,
+                        persistent: false,
+                        source: Some(request.source_label.clone()),
+                    })?;
+                    return Err(DomainError::InvalidData("boom after mutation".into()));
+                }
+                "<%mutate_then_macro_overflow%>" => {
+                    host.set_var(Some("local"), "hp", json!(1), Some(&request.source_label))?;
+                    host.register_inject(TemplateInjectDirectiveDto {
+                        id: "macro_overflow_inject".to_string(),
+                        content: "never".to_string(),
+                        priority: 1,
+                        role: "system".to_string(),
+                        static_prefix: false,
+                        persistent: false,
+                        source: Some(request.source_label.clone()),
+                    })?;
+                    let repeats = "{{outlet::big}}".repeat(10);
+                    format!("{{{{setvar::macro_leak::dirty}}}}{repeats}")
+                }
+                "<%try_catch_oversized_set_var%>" => {
+                    let huge = "x".repeat(
+                        tt_domain::models::settings::revision::MAX_VARIABLE_PAYLOAD_BYTES + 1,
+                    );
+                    let err = host
+                        .set_var(
+                            Some("local"),
+                            "blob",
+                            json!(huge),
+                            Some(&request.source_label),
+                        )
+                        .expect_err("oversized set_var must fail");
+                    assert!(err.to_string().contains("exceeds host limit"));
+                    "caught_oversized".to_string()
+                }
+                "<%try_catch_subst_overflow%>" => {
+                    let repeats = "{{outlet::big}}".repeat(10);
+                    let expr = format!("{{{{setvar::subst_leak::dirty}}}}{repeats}");
+                    let err = host.subst(&expr).expect_err("oversized subst must fail");
+                    assert!(err.to_string().contains("exceeds"));
+                    "caught_subst_overflow".to_string()
+                }
+                "<%volatile_js%>" => {
+                    return Ok(PromptTemplateEvalOutput {
+                        rendered: "1700000000000".to_string(),
+                        duration_ms: 3,
+                        injects: Vec::new(),
+                        accessed_volatile_js: true,
+                    });
+                }
+                other => other.to_string(),
+            };
+            Ok(PromptTemplateEvalOutput {
+                rendered,
+                duration_ms: 7,
+                injects: Vec::new(),
+                accessed_volatile_js: false,
+            })
+        }
+    }
+
+    fn build_test_session() -> TemplateSession {
+        let mut local = Map::new();
+        local.insert("hp".to_string(), json!(100));
+        let mut global = Map::new();
+        global.insert("day".to_string(), json!(1));
+        let mut initial = Map::new();
+        initial.insert("base".to_string(), json!("v0"));
+
+        let macro_engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
+            user_name: "Alice".to_string(),
+            char_name: "Seraphina".to_string(),
+            local_variables: local.clone(),
+            global_variables: global.clone(),
+            ..Default::default()
+        });
+
+        let state = Arc::new(TemplateTransactionState {
+            mode: TemplateEvalMode::Commit,
+            inner: Mutex::new(TransactionOverlay {
+                global,
+                preset: Map::new(),
+                character: Map::new(),
+                local,
+                message: Map::new(),
+                cache: Map::new(),
+                initial,
+                global_dirty: false,
+                preset_dirty: false,
+                character_dirty: false,
+                local_dirty: false,
+                message_dirty: false,
+                mutations: Vec::new(),
+                injects: Vec::new(),
+                errors: Vec::new(),
+                total_duration_ms: 0,
+                volatile_read_count: 0,
+                macro_engine,
+            }),
+            character_json: json!({ "name": "Seraphina" }),
+            preset_json: json!({ "temperature": 0.7 }),
+            quick_replies_json: json!({ "set": [{ "label": "hi", "message": "hello" }] }),
+            chat_messages: vec![json!({ "mes": "latest turn" })],
+            active_world_books: Vec::new(),
+            world_entries_by_book: Mutex::new(HashMap::new()),
+            world_info_repository: Arc::new(StubWorldInfoRepo),
+            tokio_handle: tokio::runtime::Handle::current(),
+        });
+
+        TemplateSession {
+            evaluate_ejs: true,
+            evaluator: Arc::new(ScriptedEvaluator),
+            state,
+            compile_deadline: Instant::now() + Duration::from_secs(5),
+            segment_timeout: Duration::from_secs(1),
+            compile_timeout_budget: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_and_rollback_restores_full_overlay_state() {
+        let session = build_test_session();
+        let checkpoint = session.checkpoint();
+
+        let tracked = session
+            .evaluate_segment_in_book_tracked(
+                "<%set_var_and_inject%>",
+                "wi:speculative",
+                None,
+                None,
+            )
+            .await
+            .expect("mutating segment succeeds");
+        assert!(tracked.accessed_volatile_state);
+        session.set_outlet("custom".to_string(), "transient".to_string());
+        let err = session
+            .evaluate_segment_in_book_tracked("<%fail%>", "wi:failing", None, None)
+            .await;
+        assert!(err.is_err());
+
+        {
+            let guard = session.state.inner.lock().unwrap();
+            assert_eq!(guard.local.get("hp"), Some(&json!(42)));
+            assert_eq!(guard.global.get("day"), Some(&json!(2)));
+            assert!(guard.local_dirty);
+            assert!(guard.global_dirty);
+            assert_eq!(guard.mutations.len(), 2);
+            assert_eq!(guard.injects.len(), 1);
+            assert_eq!(guard.errors.len(), 1);
+            assert!(guard.total_duration_ms > 0);
+            assert!(guard.volatile_read_count > 0);
+        }
+
+        session.rollback(checkpoint);
+
+        {
+            let guard = session.state.inner.lock().unwrap();
+            assert_eq!(guard.volatile_read_count, 0);
+        }
+        assert!(session.take_injects().is_empty());
+        assert_eq!(
+            session
+                .evaluate_readonly_macro("{{getvar::hp}}|{{outlet::custom}}")
+                .expect("macro readonly eval"),
+            "100|"
+        );
+
+        let finalized = session.finalize();
+        assert_eq!(finalized.local_variables.get("hp"), Some(&json!(100)));
+        assert_eq!(finalized.global_variables.get("day"), Some(&json!(1)));
+        assert!(!finalized.local_dirty);
+        assert!(!finalized.global_dirty);
+        assert!(finalized.mutations.is_empty());
+        assert!(finalized.injects.is_empty());
+        assert!(finalized.errors.is_empty());
+        assert_eq!(finalized.duration_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn tracked_segment_eval_distinguishes_static_and_volatile_reads() {
+        let session = build_test_session();
+
+        let plain = session
+            .evaluate_segment_in_book_tracked("Pure lore text", "wi:plain", None, None)
+            .await
+            .expect("plain text");
+        assert_eq!(
+            plain,
+            TrackedSegmentEval {
+                rendered: "Pure lore text".to_string(),
+                accessed_volatile_state: false,
+            }
+        );
+
+        let static_reads = session
+            .evaluate_segment_in_book_tracked("<%static_reads%>", "wi:static", None, None)
+            .await
+            .expect("static host reads");
+        assert_eq!(
+            static_reads,
+            TrackedSegmentEval {
+                rendered: "Seraphina:v0:1".to_string(),
+                accessed_volatile_state: false,
+            }
+        );
+
+        let read_local = session
+            .evaluate_segment_in_book_tracked("<%get_var_local%>", "wi:local", None, None)
+            .await
+            .expect("local var read");
+        assert_eq!(read_local.rendered, "100");
+        assert!(read_local.accessed_volatile_state);
+
+        let read_all = session
+            .evaluate_segment_in_book_tracked("<%get_all_default%>", "wi:all", None, None)
+            .await
+            .expect("default scope get_all_vars");
+        assert_eq!(read_all.rendered, "1");
+        assert!(read_all.accessed_volatile_state);
+
+        let mutated = session
+            .evaluate_segment_in_book_tracked("<%set_var_and_inject%>", "wi:set", None, None)
+            .await
+            .expect("set_var + inject");
+        assert!(mutated.accessed_volatile_state);
+
+        let deleted_missing = session
+            .evaluate_segment_in_book_tracked("<%del_missing%>", "wi:del", None, None)
+            .await
+            .expect("del_var missing");
+        assert_eq!(deleted_missing.rendered, "false");
+        assert!(deleted_missing.accessed_volatile_state);
+
+        let read_chat = session
+            .evaluate_segment_in_book_tracked("<%get_chat%>", "wi:chat", None, None)
+            .await
+            .expect("get_chat");
+        assert_eq!(read_chat.rendered, "latest turn");
+        assert!(read_chat.accessed_volatile_state);
+
+        let injected = session
+            .evaluate_segment_in_book_tracked("<%register_inject%>", "wi:inject", None, None)
+            .await
+            .expect("register_inject");
+        assert!(injected.accessed_volatile_state);
+
+        let macro_mut = session
+            .evaluate_segment_in_book_tracked("{{setvar::flag::on}}", "wi:macro", None, None)
+            .await
+            .expect("macro mutation");
+        assert!(macro_mut.accessed_volatile_state);
+
+        // Per-segment delta check: a subsequent static segment must not inherit prior volatile state.
+        let static_after = session
+            .evaluate_segment_in_book_tracked(
+                "Still static {{char}}",
+                "wi:static_after",
+                None,
+                None,
+            )
+            .await
+            .expect("static after volatile");
+        assert_eq!(
+            static_after,
+            TrackedSegmentEval {
+                rendered: "Still static Seraphina".to_string(),
+                accessed_volatile_state: false,
+            }
+        );
+
+        let volatile_js = session
+            .evaluate_segment_in_book_tracked("<%volatile_js%>", "wi:volatile_js", None, None)
+            .await
+            .expect("volatile js eval");
+        assert_eq!(
+            volatile_js,
+            TrackedSegmentEval {
+                rendered: "1700000000000".to_string(),
+                accessed_volatile_state: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn set_var_payload_overflow_is_atomic_even_when_js_catches_error() {
+        let session = build_test_session();
+
+        let rendered = session
+            .evaluate_segment("<%try_catch_oversized_set_var%>", "wi:oversized", None)
+            .await
+            .expect("swallowed JS error allows segment to succeed");
+        assert_eq!(rendered, "caught_oversized");
+
+        assert_eq!(
+            session
+                .evaluate_readonly_macro("{{getvar::hp}}|{{getvar::blob}}")
+                .expect("macro readonly eval"),
+            "100|"
+        );
+
+        let finalized = session.finalize();
+        assert_eq!(finalized.local_variables.get("hp"), Some(&json!(100)));
+        assert!(!finalized.local_variables.contains_key("blob"));
+        assert!(!finalized.local_dirty);
+        assert!(!finalized.global_dirty);
+        assert!(finalized.mutations.is_empty());
+        assert!(finalized.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_segment_rolls_back_ejs_and_macro_mutations_and_records_errors() {
+        let session = build_test_session();
+        session.set_outlet("big".to_string(), "a".repeat(2 * 1024 * 1024));
+
+        let ejs_err = session
+            .evaluate_segment_in_book_tracked("<%mutate_then_fail%>", "wi:ejs_fail", None, None)
+            .await
+            .expect_err("EJS error must propagate");
+        assert!(ejs_err.to_string().contains("boom after mutation"));
+
+        {
+            let guard = session.state.inner.lock().unwrap();
+            assert_eq!(guard.local.get("hp"), Some(&json!(100)));
+            assert_eq!(guard.global.get("day"), Some(&json!(1)));
+            assert!(!guard.local_dirty);
+            assert!(!guard.global_dirty);
+            assert!(guard.mutations.is_empty());
+            assert!(guard.injects.is_empty());
+            assert_eq!(guard.volatile_read_count, 0);
+            assert_eq!(guard.errors.len(), 1);
+        }
+
+        let macro_err = session
+            .evaluate_segment_in_book_tracked(
+                "<%mutate_then_macro_overflow%>",
+                "wi:macro_fail",
+                None,
+                None,
+            )
+            .await
+            .expect_err("macro overflow must propagate");
+        assert!(macro_err.to_string().contains("exceeds"));
+
+        {
+            let guard = session.state.inner.lock().unwrap();
+            assert_eq!(guard.local.get("hp"), Some(&json!(100)));
+            assert!(!guard.local.contains_key("macro_leak"));
+            assert!(!guard.local_dirty);
+            assert!(guard.mutations.is_empty());
+            assert!(guard.injects.is_empty());
+            assert_eq!(guard.volatile_read_count, 0);
+            assert_eq!(guard.errors.len(), 2);
+        }
+
+        // Direct PromptTemplateHost::subst failure caught in JS must also avoid macro_engine split-brain.
+        let caught = session
+            .evaluate_segment("<%try_catch_subst_overflow%>", "wi:subst_catch", None)
+            .await
+            .expect("swallowed subst error allows segment to succeed");
+        assert_eq!(caught, "caught_subst_overflow");
+
+        assert_eq!(
+            session
+                .evaluate_readonly_macro(
+                    "{{getvar::hp}}|{{getvar::macro_leak}}|{{getvar::subst_leak}}"
+                )
+                .expect("macro readonly eval"),
+            "100||"
+        );
+
+        let finalized = session.finalize();
+        assert_eq!(finalized.local_variables.get("hp"), Some(&json!(100)));
+        assert_eq!(finalized.global_variables.get("day"), Some(&json!(1)));
+        assert!(!finalized.local_variables.contains_key("macro_leak"));
+        assert!(!finalized.local_variables.contains_key("subst_leak"));
+        assert!(!finalized.local_dirty);
+        assert!(!finalized.global_dirty);
+        assert!(finalized.mutations.is_empty());
+        assert!(finalized.injects.is_empty());
+        assert_eq!(finalized.errors.len(), 2);
+        assert!(finalized.errors[0].contains("boom after mutation"));
+        assert!(finalized.errors[1].contains("exceeds"));
+    }
 }

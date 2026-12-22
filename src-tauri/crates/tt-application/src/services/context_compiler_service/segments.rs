@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::TemplateSession;
-use crate::services::world_info_engine_service::WorldInfoActivationResult;
+use crate::services::world_info_engine_service::WorldInfoActivationSession;
 use tt_contracts::observability::{
     ProvenancePieceDto, ProvenanceSegmentKind, ProvenanceSourceKind,
 };
@@ -60,7 +60,7 @@ impl ContextCompilerService {
         is_group: bool,
         preset_static_prompts: &[&PresetPromptEntry],
         resolved_cards: &ResolvedCardFields,
-        world_info: &WorldInfoActivationResult,
+        world_info_session: &mut WorldInfoActivationSession,
         effective_state: &ChatStateVersion,
         template_session: &TemplateSession,
         regex_scripts: &[RegexScript],
@@ -240,7 +240,7 @@ impl ContextCompilerService {
 
         let wi_pieces_before = assembly.pieces.len();
         self.append_static_world_info_sections(
-            world_info,
+            world_info_session,
             template_session,
             regex_scripts,
             context_limits,
@@ -398,7 +398,7 @@ impl ContextCompilerService {
         &self,
         preset_tail_prompts: &[&PresetPromptEntry],
         character: Option<&Character>,
-        world_info: &WorldInfoActivationResult,
+        world_info_session: &mut WorldInfoActivationSession,
         effective_state: &ChatStateVersion,
         emitted_static_inject_ids: &HashSet<String>,
         template_session: &TemplateSession,
@@ -411,7 +411,7 @@ impl ContextCompilerService {
 
         let wi_pieces_before = assembly.pieces.len();
         self.append_ephemeral_world_info_section(
-            world_info,
+            world_info_session,
             template_session,
             regex_scripts,
             context_limits,

@@ -6,9 +6,9 @@ TauriTavern 已将普通聊天生成、RequestInspector 预览、Chat Agent（�
 
 `ContextCompilerService` 直接从 SQLite 与领域仓储读取单一事实源（Preset、Character、Persona、Chat History、`ChatStateVersion`、世界书单条目索引、ToolCatalog 与 SkillCatalog），产出严格三段式结构：
 
-1. **冻结静态前缀（`StaticPrefix`）**：Preset 静态系统段 + 角色核心设定 + Persona 静态设定 + 世界书 L0 轻量目录（硬顶 2,000 tokens）+ 预算内的蓝灯常量条目（`constant = true`）+ Agent 指令、Skill 与可调用 Agent 目录。只要绑定与书目版本未变，前缀字节保持恒定，最大化 KV Cache 前缀命中。
+1. **冻结静态前缀（`StaticPrefix`）**：Preset 静态系统段 + 角色核心设定 + Persona 静态设定 +（仅 Agent 模式）世界书 L0 轻量目录（硬顶 2,000 tokens）+ 预算内的纯静态蓝灯常量条目（`constant = true` 且渲染期未读取易变会话状态）+ Agent 指令、Skill 与可调用 Agent 目录。只要绑定与书目版本未变，前缀字节保持恒定，最大化 KV Cache 前缀命中。
 2. **Append-only 历史消息区（`AppendOnlyHistory`）**：按顺序排列的对话历史与完整工具调用/结果组。绝不向历史楼层之间插入动态世界书或实时变量块，确保每新增一轮对话时前序历史字节不变。
-3. **尾部易变参考区（`EphemeralTail`，不落盘）**：紧贴本轮输出边界，汇入本轮四路混合召回的动态世界书条目（按优先级排序，`atDepth` 高优条目靠近尾端）、EJS 模板 `@INJECT` 动态注入、分支实时变量摘要与 `post_history_instructions` / 本轮任务包。
+3. **尾部易变参考区（`EphemeralTail`，不落盘）**：紧贴本轮输出边界，汇入本轮激活的动态世界书条目（含读取了易变变量/宏的动态蓝灯条目，按同书聚簇与作者原生顺序排布，`atDepth` 高优条目靠近尾端；Standard 单轮模式严格确定性召回且保留完整 L2 原文，Agent 模式保留四路混合召回与 L1 摘要卡按需翻书）、EJS 模板 `@INJECT` 动态注入、分支实时变量摘要与 `post_history_instructions` / 本轮任务包。
 
 编译产物 `CompiledContext` 显式标注 `static_prefix_end_index` 与 `history_end_index` 两个稳定缓存锚点，供 `ChatCompletionService` 按会话/Invocation 作用域隔离的 `PromptCacheKey` 放置缓存断点，并直接产出原生 `PromptProvenanceDto`（含世界书召回轨迹与 EJS 模板执行轨迹）供 RequestInspector 与 LLM API 日志消费。
 

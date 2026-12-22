@@ -44,7 +44,8 @@ pub use scope_coordinator::{
     resolve_registered_character_stem, script_scope_lock_key,
 };
 pub use session_executor::{
-    FinalizedTemplateSession, TemplateSession, TemplateSessionInit, merge_persistent_injects,
+    FinalizedTemplateSession, TemplateSession, TemplateSessionCheckpoint, TemplateSessionInit,
+    TrackedSegmentEval, merge_persistent_injects,
 };
 pub use tt_domain::models::settings::revision::{
     delete_dot_path_value as delete_path_value, get_dot_path_value as get_path_value,
@@ -194,27 +195,31 @@ impl PromptTemplateService {
             None => Value::Null,
         };
 
+        let mut overlay = TransactionOverlay {
+            global: params.global_variables,
+            preset: params.preset_variables,
+            character: params.character_variables,
+            local: local_vars,
+            message: params.message_variables,
+            cache: Map::new(),
+            initial: initial_vars,
+            global_dirty: false,
+            preset_dirty: false,
+            character_dirty: false,
+            local_dirty: false,
+            message_dirty: false,
+            mutations: Vec::new(),
+            injects: Vec::new(),
+            errors: Vec::new(),
+            total_duration_ms: 0,
+            volatile_read_count: 0,
+            macro_engine: params.macro_engine,
+        };
+        TemplateTransactionState::sync_macro_vars_from_overlay(&mut overlay);
+
         let shared = Arc::new(TemplateTransactionState {
             mode: params.mode,
-            inner: Mutex::new(TransactionOverlay {
-                global: params.global_variables,
-                preset: params.preset_variables,
-                character: params.character_variables,
-                local: local_vars,
-                message: params.message_variables,
-                cache: Map::new(),
-                initial: initial_vars,
-                global_dirty: false,
-                preset_dirty: false,
-                character_dirty: false,
-                local_dirty: false,
-                message_dirty: false,
-                mutations: Vec::new(),
-                injects: Vec::new(),
-                errors: Vec::new(),
-                total_duration_ms: 0,
-                macro_engine: params.macro_engine,
-            }),
+            inner: Mutex::new(overlay),
             character_json,
             preset_json: params.preset_json,
             quick_replies_json: params.quick_replies_json,
@@ -370,5 +375,59 @@ impl PromptTemplateService {
             injects: finalized.injects,
             errors: finalized.errors,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tt_domain::macro_engine::MAX_EXPANDED_TEXT_BYTES;
+    use tt_domain::models::character::Character;
+
+    use super::*;
+    use crate::services::tavern_helper_service::NoopDeps;
+
+    #[tokio::test]
+    async fn begin_session_syncs_materialized_initvar_into_macro_engine_immediately() {
+        let noop = Arc::new(NoopDeps);
+        let chat_state_service = Arc::new(ChatStateService::new(noop.clone(), noop.clone()));
+        let service = PromptTemplateService::new(
+            noop.clone(),
+            chat_state_service,
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop,
+        );
+
+        let mut character = Character {
+            name: "Seraphina".to_string(),
+            ..Default::default()
+        };
+        character.data.extensions.insert(
+            "initial_variables",
+            json!({ "gold": 500, "rank": "knight" }),
+        );
+
+        let session = service
+            .begin_session(TemplateSessionInit {
+                mode: TemplateEvalMode::ReadOnlyPreview,
+                character: Some(Arc::new(character)),
+                materialize_initial_into_local: true,
+                macro_engine: MacroEngine::from_compile_inputs(MacroCompileInputs {
+                    user_name: "Alice".to_string(),
+                    char_name: "Seraphina".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("begin_session should succeed");
+
+        let snapshot = session.macro_engine_snapshot();
+        let rendered = snapshot
+            .render("{{getvar::gold}}|{{getvar::rank}}", MAX_EXPANDED_TEXT_BYTES)
+            .expect("macro snapshot render");
+        assert_eq!(rendered, "500|knight");
     }
 }

@@ -840,6 +840,18 @@ impl MacroEngine {
     /// `addvar`, `incvar`, `decvar`, and global variants) while recording every change
     /// in `self.mutations()`.
     pub fn render_mut(&mut self, text: &str, max_bytes: usize) -> Result<String, DomainError> {
+        self.render_mut_tracked(text, max_bytes)
+            .map(|(rendered, _)| rendered)
+    }
+
+    /// Like [`Self::render_mut`], additionally returning `accessed_volatile = true` whenever
+    /// any mutating macro or volatile read macro (variables, outlets, dice/random, clock/time,
+    /// or per-turn chat state) is parsed during expansion.
+    pub fn render_mut_tracked(
+        &mut self,
+        text: &str,
+        max_bytes: usize,
+    ) -> Result<(String, bool), DomainError> {
         if text.len() > max_bytes {
             return Err(DomainError::InvalidData(format!(
                 "macro input exceeds {max_bytes} bytes"
@@ -850,6 +862,7 @@ impl MacroEngine {
         let mut copied = 0;
         let mut output = String::with_capacity(text.len());
         let mut call_index = 0usize;
+        let mut accessed_volatile = false;
         while let Some(offset) = text[cursor..].find("{{") {
             let open = cursor + offset;
             let Some((end, nested)) = scan_macro_span(bytes, open) else {
@@ -859,8 +872,12 @@ impl MacroEngine {
             let replacement = if !nested && slashes.is_multiple_of(2) {
                 let expr = &text[open + 2..end - 2];
                 let hit = if let Some(val) = self.apply_mutating_macro(expr) {
+                    accessed_volatile = true;
                     Some(val)
                 } else {
+                    if is_volatile_readonly_macro(expr) {
+                        accessed_volatile = true;
+                    }
                     self.lookup_readonly(expr, call_index).map(Cow::into_owned)
                 };
                 call_index += 1;
@@ -884,7 +901,91 @@ impl MacroEngine {
             cursor = end;
         }
         append(&mut output, &text[copied..], max_bytes)?;
-        Ok(output)
+        Ok((output, accessed_volatile))
+    }
+}
+
+fn is_tavern_variable_macro_name(name: &str) -> bool {
+    matches!(
+        name,
+        "get_global_variable"
+            | "get_preset_variable"
+            | "get_character_variable"
+            | "get_chat_variable"
+            | "get_message_variable"
+            | "format_global_variable"
+            | "format_preset_variable"
+            | "format_character_variable"
+            | "format_chat_variable"
+            | "format_message_variable"
+            | "format_global_variable_quoted"
+            | "format_preset_variable_quoted"
+            | "format_character_variable_quoted"
+            | "format_chat_variable_quoted"
+            | "format_message_variable_quoted"
+    )
+}
+
+fn is_volatile_readonly_macro(expression: &str) -> bool {
+    let trimmed = expression.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return false;
+    }
+
+    // Only `{{roll:NdM+K}}` allows a single-colon separator (aligned with `lookup_readonly`).
+    if let Some(prefix) = trimmed.get(..5)
+        && prefix.eq_ignore_ascii_case("roll:")
+        && !trimmed[5..].starts_with(':')
+        && !trimmed[5..].trim().is_empty()
+    {
+        return true;
+    }
+
+    let mut parts = expression.split("::");
+    let name = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let has_args = parts.next().is_some();
+
+    if is_tavern_variable_macro_name(name.as_str()) {
+        return true;
+    }
+
+    if has_args {
+        matches!(
+            name.as_str(),
+            "getvar"
+                | "getglobalvar"
+                | "hasvar"
+                | "varexists"
+                | "hasglobalvar"
+                | "globalvarexists"
+                | "outlet"
+                | "roll"
+                | "random"
+                | "pick"
+                | "time_utc_offset"
+                | "time_diff"
+        )
+    } else {
+        matches!(
+            name.as_str(),
+            "time"
+                | "date"
+                | "weekday"
+                | "isotime"
+                | "isodate"
+                | "idle_duration"
+                | "idleduration"
+                | "lastmessage"
+                | "lastchatmessage"
+                | "lastusermessage"
+                | "lastcharmessage"
+                | "lastmessageid"
+                | "lastswipeid"
+                | "currentswipeid"
+                | "input"
+                | "groupnotmuted"
+                | "chat_index"
+        )
     }
 }
 
@@ -1380,5 +1481,69 @@ mod tests {
             .render("{{format_preset_variable_quoted::difficulty}}", 1024)
             .unwrap();
         assert_eq!(preset_quoted, "\"100/100\"");
+    }
+
+    #[test]
+    fn render_mut_tracked_distinguishes_static_and_volatile_macros() {
+        let mut outlets = HashMap::new();
+        outlets.insert("foo".to_string(), "bar".to_string());
+        let mut engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
+            char_name: "Alice".into(),
+            user_name: "Bob".into(),
+            description: Some("A calm explorer.".into()),
+            last_message: Some("Hello there".into()),
+            local_variables: serde_json::from_value(json!({ "hp": 10 })).unwrap(),
+            outlets,
+            seed: 7,
+            now: DateTime::from_timestamp(1_700_000_000, 0),
+            ..Default::default()
+        });
+
+        let (static_out, static_volatile) = engine
+            .render_mut_tracked(
+                "{{char}} / {{user}} / {{description}} / {{// time}} / \\{{getvar::hp}}",
+                256,
+            )
+            .unwrap();
+        assert_eq!(
+            static_out,
+            "Alice / Bob / A calm explorer. /  / {{getvar::hp}}"
+        );
+        assert!(!static_volatile);
+
+        for static_literal in [
+            "{{time: noon}}",
+            "{{input: sword}}",
+            "{{format_message_variable_custom}}",
+        ] {
+            let (rendered, volatile) = engine.render_mut_tracked(static_literal, 256).unwrap();
+            assert_eq!(rendered, static_literal);
+            assert!(!volatile, "expected volatile=false for {static_literal}");
+        }
+
+        for expr in [
+            "{{getvar::hp}}",
+            "{{setvar::x::1}}",
+            "{{roll:1d6}}",
+            "{{roll:2d6}}",
+            "{{lastMessage}}",
+            "{{time}}",
+            "{{outlet::foo}}",
+            "{{format_message_variable_quoted::stat_data}}",
+            "{{get_global_variable::world}}",
+            "{{time_UTC_offset::+8}}",
+            "{{input}}",
+            "{{groupNotMuted}}",
+            "{{chat_index}}",
+        ] {
+            let (_, volatile) = engine.render_mut_tracked(expr, 256).unwrap();
+            assert!(volatile, "expected volatile=true for {expr}");
+        }
+
+        // Unset volatile macro still marks accessed_volatile so caches do not freeze turn-0 gaps.
+        let mut empty = MacroEngine::default();
+        let (rendered, volatile) = empty.render_mut_tracked("{{lastMessage}}", 256).unwrap();
+        assert_eq!(rendered, "{{lastMessage}}");
+        assert!(volatile);
     }
 }

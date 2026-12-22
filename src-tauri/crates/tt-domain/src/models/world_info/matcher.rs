@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 
 use crate::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
@@ -86,6 +87,7 @@ pub struct GreenLightHit {
     pub candidate_index: usize,
     pub reason: GreenLightHitReason,
     pub match_score: usize,
+    pub specificity_score: f32,
     pub recursion_step: usize,
     pub matched_keys: Vec<String>,
 }
@@ -112,6 +114,9 @@ pub fn evaluate_green_light(
     macros: &MacroEngine,
 ) -> GreenLightOutput {
     let mut diagnostics = Vec::new();
+    let (key_df, dynamic_total) = build_key_document_frequency(candidates, macros);
+    let mut step0_haystack_cache = HashMap::<(usize, u32), (String, String)>::new();
+    let mut regex_cache = HashMap::<(String, u8), Option<Regex>>::new();
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|&a, &b| {
         compare_candidate_priority(&candidates[a], &candidates[b], config.insertion_strategy)
@@ -179,6 +184,7 @@ pub fn evaluate_green_light(
                 candidate_index: idx,
                 reason,
                 match_score: usize::MAX / 2,
+                specificity_score: 0.0,
                 recursion_step: 0,
                 matched_keys: Vec::new(),
             });
@@ -209,6 +215,11 @@ pub fn evaluate_green_light(
             if step > 0 && step_recursion_buffer.trim().is_empty() {
                 break;
             }
+            let step_recursion_buffer_lower = if step > 0 {
+                step_recursion_buffer.to_lowercase()
+            } else {
+                String::new()
+            };
             let mut step_matched = Vec::<(usize, usize, Vec<String>)>::new();
 
             for &idx in &order {
@@ -262,19 +273,45 @@ pub fn evaluate_green_light(
                     }
                 }
 
-                let haystack = build_scan_haystack(
-                    entry,
-                    scan,
-                    config,
-                    depth_skew,
-                    step,
-                    &step_recursion_buffer,
-                );
+                let (haystack, haystack_lower): (&str, &str) = if step == 0 {
+                    let effective_depth = entry
+                        .scan_depth
+                        .filter(|&d| d >= 0)
+                        .map(|d| d as usize)
+                        .unwrap_or(config.scan_depth)
+                        .saturating_add(depth_skew)
+                        .min(scan.messages.len());
+                    let (cached, cached_lower) = step0_haystack_cache
+                        .entry((effective_depth, entry.match_sources_mask))
+                        .or_insert_with(|| {
+                            let h = build_step0_haystack(
+                                effective_depth,
+                                entry.match_sources_mask,
+                                scan,
+                            );
+                            let h_lower = h.to_lowercase();
+                            (h, h_lower)
+                        });
+                    (cached.as_str(), cached_lower.as_str())
+                } else {
+                    (
+                        step_recursion_buffer.as_str(),
+                        step_recursion_buffer_lower.as_str(),
+                    )
+                };
                 if haystack.is_empty() {
                     continue;
                 }
 
-                match match_entry_keys(entry, &haystack, config, macros, &mut diagnostics) {
+                match match_entry_keys(
+                    entry,
+                    haystack,
+                    haystack_lower,
+                    config,
+                    macros,
+                    &mut regex_cache,
+                    &mut diagnostics,
+                ) {
                     Some((score, matched_keys)) => {
                         step_matched.push((idx, score, matched_keys));
                     }
@@ -326,6 +363,8 @@ pub fn evaluate_green_light(
                     next_recursion_additions.push('\n');
                     next_recursion_additions.push_str(&entry.content);
                 }
+                let specificity_score =
+                    compute_specificity_score(&matched_keys, &key_df, dynamic_total);
                 hits.push(GreenLightHit {
                     candidate_index: idx,
                     reason: if step == 0 {
@@ -334,6 +373,7 @@ pub fn evaluate_green_light(
                         GreenLightHitReason::KeywordRecursive
                     },
                     match_score: score,
+                    specificity_score,
                     recursion_step: step,
                     matched_keys,
                 });
@@ -366,7 +406,12 @@ pub fn evaluate_green_light(
         }
     }
 
-    let next_timed_state = compute_next_timed_state(candidates, &hits, &scan.timed_state);
+    let admitted_refs: HashSet<String> = hits
+        .iter()
+        .map(|hit| candidates[hit.candidate_index].entry.canonical_ref())
+        .collect();
+    let next_timed_state =
+        compute_next_timed_state_for_refs(candidates, &admitted_refs, &scan.timed_state);
     GreenLightOutput {
         hits,
         next_timed_state,
@@ -441,27 +486,94 @@ fn passes_character_filter(entry: &WorldEntry, scan: &GreenLightScanContext) -> 
     if filter.is_exclude { !matched } else { matched }
 }
 
-fn build_scan_haystack(
-    entry: &WorldEntry,
-    scan: &GreenLightScanContext,
-    config: &GreenLightConfig,
-    depth_skew: usize,
-    step: usize,
-    recursion_buffer: &str,
-) -> String {
-    if step > 0 {
-        return recursion_buffer.to_owned();
-    }
-    let depth = entry
-        .scan_depth
-        .filter(|&d| d >= 0)
-        .map(|d| d as usize)
-        .unwrap_or(config.scan_depth)
-        .saturating_add(depth_skew);
+fn uses_positive_secondary_keys(entry: &WorldEntry) -> bool {
+    entry.selective
+        && matches!(
+            entry.selective_logic,
+            SelectiveLogic::AndAny | SelectiveLogic::AndAll
+        )
+}
 
+fn build_key_document_frequency(
+    candidates: &[GreenLightCandidate],
+    macros: &MacroEngine,
+) -> (HashMap<String, usize>, usize) {
+    let mut key_df = HashMap::<String, usize>::new();
+    let mut dynamic_total = 0usize;
+    let mut seen_in_entry = HashSet::<String>::new();
+
+    for candidate in candidates {
+        let entry = &candidate.entry;
+        if entry.disabled || entry.constant {
+            continue;
+        }
+        dynamic_total += 1;
+        seen_in_entry.clear();
+
+        let secondary_keys: &[String] = if uses_positive_secondary_keys(entry) {
+            &entry.secondary_keys
+        } else {
+            &[]
+        };
+        for raw_key in entry.keys.iter().chain(secondary_keys.iter()) {
+            let expanded = expand_key(raw_key, macros);
+            if expanded.is_empty() || parse_js_regex_literal(&expanded).is_some() {
+                continue;
+            }
+            seen_in_entry.insert(expanded.to_lowercase());
+        }
+
+        for normalized in seen_in_entry.drain() {
+            *key_df.entry(normalized).or_insert(0) += 1;
+        }
+    }
+
+    (key_df, dynamic_total)
+}
+
+fn compute_specificity_score(
+    matched_keys: &[String],
+    key_df: &HashMap<String, usize>,
+    dynamic_total: usize,
+) -> f32 {
+    let total_plus_one = dynamic_total as f32 + 1.0;
+    let mut seen_regex = HashSet::<(String, u8)>::new();
+    let mut seen_literal = HashSet::<String>::new();
+    let mut score = 0.0_f32;
+    for key in matched_keys {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((pattern, flags)) = parse_js_regex_literal(trimmed) {
+            if !seen_regex.insert((pattern.to_owned(), regex_flags_mask(flags))) {
+                continue;
+            }
+            let idf = (total_plus_one / 2.0).ln() + 1.0;
+            score += idf * 1.25;
+        } else {
+            let normalized = trimmed.to_lowercase();
+            if seen_literal.contains(&normalized) {
+                continue;
+            }
+            let df = key_df.get(&normalized).copied().unwrap_or(1) as f32;
+            seen_literal.insert(normalized);
+            let idf = (total_plus_one / (df + 1.0)).ln() + 1.0;
+            let length_weight = match trimmed.chars().count() {
+                0 | 1 => 0.55,
+                2 => 0.85,
+                _ => 1.0,
+            };
+            score += idf * length_weight;
+        }
+    }
+    score
+}
+
+fn build_step0_haystack(effective_depth: usize, mask: u32, scan: &GreenLightScanContext) -> String {
     let mut parts = Vec::<&str>::new();
-    if depth > 0 && !scan.messages.is_empty() {
-        let start = scan.messages.len().saturating_sub(depth);
+    if effective_depth > 0 && !scan.messages.is_empty() {
+        let start = scan.messages.len().saturating_sub(effective_depth);
         for msg in &scan.messages[start..] {
             if !msg.is_empty() {
                 parts.push(msg.as_str());
@@ -469,7 +581,6 @@ fn build_scan_haystack(
         }
     }
 
-    let mask = entry.match_sources_mask;
     if mask & MATCH_SOURCE_PERSONA_DESC != 0
         && let Some(text) = scan.persona_description.as_deref()
     {
@@ -507,8 +618,10 @@ fn build_scan_haystack(
 fn match_entry_keys(
     entry: &WorldEntry,
     haystack: &str,
+    haystack_lower: &str,
     config: &GreenLightConfig,
     macros: &MacroEngine,
+    regex_cache: &mut HashMap<(String, u8), Option<Regex>>,
     diagnostics: &mut Vec<String>,
 ) -> Option<(usize, Vec<String>)> {
     if entry.keys.is_empty() {
@@ -526,11 +639,13 @@ fn match_entry_keys(
         if key_matches(
             &expanded,
             haystack,
+            haystack_lower,
             case_sensitive,
             whole_words,
+            regex_cache,
             diagnostics,
         ) {
-            primary_hits.push(expanded);
+            primary_hits.push(expanded.into_owned());
         }
     }
     if primary_hits.is_empty() {
@@ -553,11 +668,13 @@ fn match_entry_keys(
         if key_matches(
             &expanded,
             haystack,
+            haystack_lower,
             case_sensitive,
             whole_words,
+            regex_cache,
             diagnostics,
         ) {
-            secondary_hits.push(expanded);
+            secondary_hits.push(expanded.into_owned());
         }
     }
 
@@ -577,53 +694,75 @@ fn match_entry_keys(
         return None;
     }
 
-    let score = primary_hits.len() + secondary_hits.len();
-    primary_hits.extend(secondary_hits);
-    Some((score, primary_hits))
+    if uses_positive_secondary_keys(entry) {
+        let score = primary_hits.len() + secondary_hits.len();
+        primary_hits.extend(secondary_hits);
+        Some((score, primary_hits))
+    } else {
+        let score = primary_hits.len();
+        Some((score, primary_hits))
+    }
 }
 
-fn expand_key(raw_key: &str, macros: &MacroEngine) -> String {
-    macros
-        .render(raw_key, MAX_EXPANDED_TEXT_BYTES)
-        .map(|cow| cow.trim().to_owned())
-        .unwrap_or_else(|_| raw_key.trim().to_owned())
+fn expand_key<'a>(raw_key: &'a str, macros: &MacroEngine) -> Cow<'a, str> {
+    match macros.render(raw_key, MAX_EXPANDED_TEXT_BYTES) {
+        Ok(Cow::Borrowed(text)) => Cow::Borrowed(text.trim()),
+        Ok(Cow::Owned(text)) => {
+            let trimmed = text.trim();
+            if trimmed.len() == text.len() {
+                Cow::Owned(text)
+            } else {
+                Cow::Owned(trimmed.to_owned())
+            }
+        }
+        Err(_) => Cow::Borrowed(raw_key.trim()),
+    }
 }
 
 fn key_matches(
     key: &str,
     haystack: &str,
+    haystack_lower: &str,
     case_sensitive: bool,
     whole_words: bool,
+    regex_cache: &mut HashMap<(String, u8), Option<Regex>>,
     diagnostics: &mut Vec<String>,
 ) -> bool {
     if let Some((pattern, flags)) = parse_js_regex_literal(key) {
-        let mut builder = RegexBuilder::new(pattern);
-        builder.case_insensitive(flags.contains('i'));
-        builder.multi_line(flags.contains('m'));
-        builder.dot_matches_new_line(flags.contains('s'));
-        builder.size_limit(1 << 20);
-        return match builder.build() {
-            Ok(re) => re.is_match(haystack),
-            Err(err) => {
-                diagnostics.push(format!("Invalid worldinfo regex '{key}': {err}"));
-                false
+        let flags_mask = regex_flags_mask(flags);
+        let cache_key = (pattern.to_owned(), flags_mask);
+        let compiled = regex_cache.entry(cache_key).or_insert_with(|| {
+            let mut builder = RegexBuilder::new(pattern);
+            builder.case_insensitive(flags_mask & 0b001 != 0);
+            builder.multi_line(flags_mask & 0b010 != 0);
+            builder.dot_matches_new_line(flags_mask & 0b100 != 0);
+            builder.size_limit(1 << 20);
+            match builder.build() {
+                Ok(re) => Some(re),
+                Err(err) => {
+                    diagnostics.push(format!("Invalid worldinfo regex '{key}': {err}"));
+                    None
+                }
             }
-        };
+        });
+        return compiled.as_ref().is_some_and(|re| re.is_match(haystack));
     }
 
-    let (needle, target) = if case_sensitive {
-        (key.to_owned(), haystack.to_owned())
+    let (needle, target): (Cow<'_, str>, &str) = if case_sensitive {
+        (Cow::Borrowed(key), haystack)
+    } else if key.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        (Cow::Borrowed(key), haystack_lower)
     } else {
-        (key.to_lowercase(), haystack.to_lowercase())
+        (Cow::Owned(key.to_lowercase()), haystack_lower)
     };
 
     if !whole_words || contains_cjk(&needle) {
-        return target.contains(&needle);
+        return target.contains(needle.as_ref());
     }
 
     // Whole-word matching for Latin/numeric keys.
     let mut search_from = 0usize;
-    while let Some(pos) = target[search_from..].find(&needle) {
+    while let Some(pos) = target[search_from..].find(needle.as_ref()) {
         let start = search_from + pos;
         let end = start + needle.len();
         let left_ok = target[..start]
@@ -640,6 +779,12 @@ fn key_matches(
         search_from = end;
     }
     false
+}
+
+fn regex_flags_mask(flags: &str) -> u8 {
+    u8::from(flags.contains('i'))
+        | (u8::from(flags.contains('m')) << 1)
+        | (u8::from(flags.contains('s')) << 2)
 }
 
 fn parse_js_regex_literal(key: &str) -> Option<(&str, &str)> {
@@ -759,9 +904,15 @@ fn arbitrate_inclusion_groups(
     selected
 }
 
-fn compute_next_timed_state(
+/// Computes the next turn's [`TimedWorldInfoState`] from the actually admitted
+/// `entry.canonical_ref()` set.
+///
+/// Existing `sticky` and `cooldown` counters decrement by 1 turn (entries reaching 0 are
+/// dropped). Freshly admitted non-constant entries that were neither continuing an active
+/// `sticky` turn nor currently on `cooldown` start their configured `sticky`/`cooldown` timers.
+pub fn compute_next_timed_state_for_refs(
     candidates: &[GreenLightCandidate],
-    hits: &[GreenLightHit],
+    admitted_refs: &HashSet<String>,
     prev: &TimedWorldInfoState,
 ) -> TimedWorldInfoState {
     let mut next_sticky = BTreeMap::<String, i32>::new();
@@ -779,21 +930,33 @@ fn compute_next_timed_state(
         }
     }
 
-    // Apply sticky/cooldown timers from newly activated entries.
-    for hit in hits {
-        let entry = &candidates[hit.candidate_index].entry;
-        let key = entry.timed_key();
-        if hit.reason != GreenLightHitReason::Sticky
-            && let Some(sticky) = entry.sticky
-            && sticky > 0
-        {
-            next_sticky.insert(key.clone(), sticky);
-        }
-        if hit.reason != GreenLightHitReason::Sticky
-            && let Some(cooldown) = entry.cooldown
-            && cooldown > 0
-        {
-            next_cooldown.insert(key, cooldown);
+    if !admitted_refs.is_empty() {
+        for candidate in candidates {
+            let entry = &candidate.entry;
+            if entry.disabled || entry.constant {
+                continue;
+            }
+            if (entry.sticky.is_none_or(|v| v <= 0) && entry.cooldown.is_none_or(|v| v <= 0))
+                || !admitted_refs.contains(&entry.canonical_ref())
+            {
+                continue;
+            }
+            let key = entry.timed_key();
+            let was_sticky = prev.sticky.get(&key).copied().unwrap_or(0) > 0;
+            let in_cooldown = prev.cooldown.get(&key).copied().unwrap_or(0) > 0;
+            if was_sticky || in_cooldown {
+                continue;
+            }
+            if let Some(sticky) = entry.sticky
+                && sticky > 0
+            {
+                next_sticky.insert(key.clone(), sticky);
+            }
+            if let Some(cooldown) = entry.cooldown
+                && cooldown > 0
+            {
+                next_cooldown.insert(key, cooldown);
+            }
         }
     }
 
@@ -964,5 +1127,351 @@ mod tests {
                 (12, GreenLightHitReason::KeywordDirect),
             ]
         );
+    }
+
+    #[test]
+    fn specificity_score_ranks_rare_long_key_above_common_short_key_without_length_penalty() {
+        let mut constant_entry = make_entry(1, &["剑"], "Constant lore.");
+        constant_entry.constant = true;
+
+        let common_short = make_entry(2, &["剑"], "Short.");
+        let common_long = make_entry(3, &["剑"], &"Long body ".repeat(400));
+        let common_extra_a = make_entry(4, &["剑", "铁"], "Extra A.");
+        let common_extra_b = make_entry(5, &["剑", "钢"], "Extra B.");
+        let rare_specific = make_entry(6, &["星辰圣剑"], &"Detailed lore ".repeat(400));
+        let regex_entry = make_entry(7, &["/astral\\s+blade/i"], "Regex lore.");
+
+        let candidates: Vec<GreenLightCandidate> = [
+            constant_entry,
+            common_short,
+            common_long,
+            common_extra_a,
+            common_extra_b,
+            rare_specific,
+            regex_entry,
+        ]
+        .into_iter()
+        .map(|entry| GreenLightCandidate {
+            scope: WorldBookScope::Global,
+            book_rank: 0,
+            entry,
+        })
+        .collect();
+
+        let scan = GreenLightScanContext {
+            messages: vec!["勇者拔出星辰圣剑，释放 Astral Blade。".into()],
+            total_chat_messages: 1,
+            ..Default::default()
+        };
+        let out = evaluate_green_light(
+            &candidates,
+            &scan,
+            &GreenLightConfig::default(),
+            &MacroEngine::default(),
+        );
+
+        let score_of = |uid: i64| -> f32 {
+            out.hits
+                .iter()
+                .find(|h| candidates[h.candidate_index].entry.uid == uid)
+                .expect("expected hit")
+                .specificity_score
+        };
+
+        assert_eq!(score_of(1), 0.0);
+        // 6 dynamic candidates (uid 2..=7); "剑" has df=4, "星辰圣剑" has df=1.
+        assert!(score_of(6) > score_of(2));
+        // Entry body length never penalizes specificity_score.
+        assert!((score_of(2) - score_of(3)).abs() < 1e-6);
+        let expected_regex = (((6.0_f32 + 1.0) / 2.0).ln() + 1.0) * 1.25;
+        assert!((score_of(7) - expected_regex).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cached_haystack_and_regex_preserve_matching_semantics_and_dedupe_invalid_diagnostics() {
+        let mut case_sensitive_miss = make_entry(1, &["Dragon"], "Needs uppercase.");
+        case_sensitive_miss.case_sensitive = Some(true);
+
+        let mut case_insensitive_hit = make_entry(2, &["Dragon"], "Unlocks SECRET_RUNE in vault.");
+        case_insensitive_hit.case_sensitive = Some(false);
+
+        let whole_word_miss = make_entry(3, &["cat"], "Should not match catalog.");
+        let whole_word_hit = make_entry(4, &["dog"], "Matches standalone dog.");
+        let cjk_hit = make_entry(5, &["圣剑"], "Matches inside continuous CJK text.");
+
+        let mut recursive_hit = make_entry(6, &["secret_rune"], "Recursive payload.");
+        recursive_hit.delay_until_recursion = 1;
+
+        let valid_regex_a = make_entry(7, &["/rune\\d+/i"], "Valid regex A.");
+        let valid_regex_b = make_entry(8, &["/rune\\d+/i"], "Valid regex B.");
+        let invalid_regex_a = make_entry(9, &["/[unclosed/i"], "Invalid regex A.");
+        let invalid_regex_b = make_entry(10, &["/[unclosed/i"], "Invalid regex B.");
+
+        let candidates: Vec<GreenLightCandidate> = [
+            case_sensitive_miss,
+            case_insensitive_hit,
+            whole_word_miss,
+            whole_word_hit,
+            cjk_hit,
+            recursive_hit,
+            valid_regex_a,
+            valid_regex_b,
+            invalid_regex_a,
+            invalid_regex_b,
+        ]
+        .into_iter()
+        .map(|entry| GreenLightCandidate {
+            scope: WorldBookScope::Character,
+            book_rank: 0,
+            entry,
+        })
+        .collect();
+
+        let scan = GreenLightScanContext {
+            messages: vec!["a dragon saw a catalog, a dog, RUNE42, 传说中的圣剑觉醒了".into()],
+            total_chat_messages: 1,
+            ..Default::default()
+        };
+
+        let out = evaluate_green_light(
+            &candidates,
+            &scan,
+            &GreenLightConfig::default(),
+            &MacroEngine::default(),
+        );
+
+        let hit_uids: HashSet<i64> = out
+            .hits
+            .iter()
+            .map(|h| candidates[h.candidate_index].entry.uid)
+            .collect();
+        assert!(!hit_uids.contains(&1));
+        assert!(hit_uids.contains(&2));
+        assert!(!hit_uids.contains(&3));
+        assert!(hit_uids.contains(&4));
+        assert!(hit_uids.contains(&5));
+        assert!(hit_uids.contains(&6));
+        assert!(hit_uids.contains(&7));
+        assert!(hit_uids.contains(&8));
+        assert!(!hit_uids.contains(&9));
+        assert!(!hit_uids.contains(&10));
+
+        let rec_hit = out
+            .hits
+            .iter()
+            .find(|h| candidates[h.candidate_index].entry.uid == 6)
+            .expect("recursive hit");
+        assert_eq!(rec_hit.reason, GreenLightHitReason::KeywordRecursive);
+        assert_eq!(rec_hit.recursion_step, 1);
+        assert!(rec_hit.specificity_score > 0.0);
+
+        // Identical invalid regex across entries/steps records only a single diagnostic.
+        assert_eq!(out.diagnostics.len(), 1);
+        assert!(out.diagnostics[0].contains("/[unclosed/i"));
+    }
+
+    #[test]
+    fn specificity_score_deduplicates_case_variants_overlapping_secondary_and_regex_flags() {
+        let single_key = make_entry(1, &["dragon"], "Single key.");
+        let dup_case_keys = make_entry(2, &["Dragon", "dragon", " DRAGON "], "Duplicate case.");
+        let mut overlap_secondary = make_entry(3, &["Dragon"], "Overlap secondary.");
+        overlap_secondary.selective = true;
+        overlap_secondary.selective_logic = SelectiveLogic::AndAny;
+        overlap_secondary.secondary_keys = vec!["dragon".into()];
+
+        let single_regex = make_entry(4, &["/astral/i"], "Single regex.");
+        let dup_regex_flags = make_entry(5, &["/astral/gi", "/astral/ig"], "Duplicate regex.");
+
+        let candidates: Vec<GreenLightCandidate> = [
+            single_key,
+            dup_case_keys,
+            overlap_secondary,
+            single_regex,
+            dup_regex_flags,
+        ]
+        .into_iter()
+        .map(|entry| GreenLightCandidate {
+            scope: WorldBookScope::Global,
+            book_rank: 0,
+            entry,
+        })
+        .collect();
+
+        let scan = GreenLightScanContext {
+            messages: vec!["An Astral Dragon appeared.".into()],
+            total_chat_messages: 1,
+            ..Default::default()
+        };
+        let out = evaluate_green_light(
+            &candidates,
+            &scan,
+            &GreenLightConfig::default(),
+            &MacroEngine::default(),
+        );
+        let score_of = |uid: i64| -> f32 {
+            out.hits
+                .iter()
+                .find(|h| candidates[h.candidate_index].entry.uid == uid)
+                .expect("expected hit")
+                .specificity_score
+        };
+
+        assert!((score_of(1) - score_of(2)).abs() < 1e-6);
+        assert!((score_of(1) - score_of(3)).abs() < 1e-6);
+        assert!((score_of(4) - score_of(5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn secondary_keys_only_contribute_to_df_and_score_for_positive_selective_logic() {
+        let mut not_all_entry = make_entry(1, &["dragon"], "Matches unless both ice and storm.");
+        not_all_entry.selective = true;
+        not_all_entry.selective_logic = SelectiveLogic::NotAll;
+        not_all_entry.secondary_keys = vec!["ice".into(), "storm".into()];
+
+        let mut non_selective = make_entry(2, &["citadel"], "Secondary keys disabled.");
+        non_selective.selective = false;
+        non_selective.selective_logic = SelectiveLogic::AndAny;
+        non_selective.secondary_keys = vec!["ice".into()];
+
+        let primary_ice = make_entry(3, &["ice"], "Ice lore.");
+
+        let candidates: Vec<GreenLightCandidate> = [not_all_entry, non_selective, primary_ice]
+            .into_iter()
+            .map(|entry| GreenLightCandidate {
+                scope: WorldBookScope::Character,
+                book_rank: 0,
+                entry,
+            })
+            .collect();
+
+        let (key_df, dynamic_total) =
+            build_key_document_frequency(&candidates, &MacroEngine::default());
+        assert_eq!(dynamic_total, 3);
+        // Only uid=3 should count toward "ice" df; uid=1 (NotAll) and uid=2 (!selective) must not.
+        assert_eq!(key_df.get("ice"), Some(&1));
+        assert!(!key_df.contains_key("storm"));
+
+        let scan = GreenLightScanContext {
+            messages: vec!["A dragon flies over the ice.".into()],
+            total_chat_messages: 1,
+            ..Default::default()
+        };
+        let out = evaluate_green_light(
+            &candidates,
+            &scan,
+            &GreenLightConfig::default(),
+            &MacroEngine::default(),
+        );
+        let hit = out
+            .hits
+            .iter()
+            .find(|h| candidates[h.candidate_index].entry.uid == 1)
+            .expect("NotAll entry should activate when only one secondary key matches");
+        assert_eq!(hit.match_score, 1);
+        assert_eq!(hit.matched_keys, vec!["dragon".to_string()]);
+    }
+
+    #[test]
+    fn regex_cache_deduplicates_equivalent_flag_permutations() {
+        let valid_gi = make_entry(1, &["/ember\\d+/gi"], "Valid gi.");
+        let valid_ig = make_entry(2, &["/ember\\d+/ig"], "Valid ig.");
+        let invalid_gi = make_entry(3, &["/[broken/gi"], "Invalid gi.");
+        let invalid_ig = make_entry(4, &["/[broken/ig"], "Invalid ig.");
+
+        let candidates: Vec<GreenLightCandidate> = [valid_gi, valid_ig, invalid_gi, invalid_ig]
+            .into_iter()
+            .map(|entry| GreenLightCandidate {
+                scope: WorldBookScope::Global,
+                book_rank: 0,
+                entry,
+            })
+            .collect();
+
+        let scan = GreenLightScanContext {
+            messages: vec!["EMBER9 glows softly.".into()],
+            total_chat_messages: 1,
+            ..Default::default()
+        };
+        let out = evaluate_green_light(
+            &candidates,
+            &scan,
+            &GreenLightConfig::default(),
+            &MacroEngine::default(),
+        );
+        let hit_uids: Vec<i64> = out
+            .hits
+            .iter()
+            .map(|h| candidates[h.candidate_index].entry.uid)
+            .collect();
+        assert_eq!(hit_uids, vec![1, 2]);
+        assert_eq!(out.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn compute_next_timed_state_for_refs_skips_dropped_constant_sticky_and_cooldown_entries() {
+        let mut admitted_fresh = make_entry(1, &["a"], "Admitted fresh.");
+        admitted_fresh.sticky = Some(2);
+        admitted_fresh.cooldown = Some(4);
+
+        let mut dropped_fresh = make_entry(2, &["b"], "Dropped by budget.");
+        dropped_fresh.sticky = Some(3);
+        dropped_fresh.cooldown = Some(5);
+
+        let mut continuing_sticky = make_entry(3, &["c"], "Continuing sticky.");
+        continuing_sticky.sticky = Some(4);
+        continuing_sticky.cooldown = Some(6);
+
+        let mut constant_entry = make_entry(4, &["d"], "Constant.");
+        constant_entry.constant = true;
+        constant_entry.sticky = Some(2);
+        constant_entry.cooldown = Some(3);
+
+        let mut in_cooldown_entry = make_entry(5, &["e"], "Forced during cooldown.");
+        in_cooldown_entry.sticky = Some(2);
+        in_cooldown_entry.cooldown = Some(5);
+
+        let candidates: Vec<GreenLightCandidate> = [
+            admitted_fresh,
+            dropped_fresh,
+            continuing_sticky,
+            constant_entry,
+            in_cooldown_entry,
+        ]
+        .into_iter()
+        .map(|entry| GreenLightCandidate {
+            scope: WorldBookScope::Character,
+            book_rank: 0,
+            entry,
+        })
+        .collect();
+
+        let mut prev = TimedWorldInfoState::default();
+        prev.sticky.insert("Lore#3".into(), 2);
+        prev.cooldown.insert("Lore#3".into(), 3);
+        prev.cooldown.insert("Lore#5".into(), 2);
+
+        // Admit uid 1, 3, 4, 5; drop uid 2.
+        let admitted_refs: HashSet<String> = [0usize, 2, 3, 4]
+            .into_iter()
+            .map(|idx| candidates[idx].entry.canonical_ref())
+            .collect();
+
+        let next = compute_next_timed_state_for_refs(&candidates, &admitted_refs, &prev);
+
+        // uid 1 starts sticky=2, cooldown=4.
+        assert_eq!(next.sticky.get("Lore#1"), Some(&2));
+        assert_eq!(next.cooldown.get("Lore#1"), Some(&4));
+        // uid 2 was dropped -> neither sticky nor cooldown starts.
+        assert!(!next.sticky.contains_key("Lore#2"));
+        assert!(!next.cooldown.contains_key("Lore#2"));
+        // uid 3 was continuing sticky -> decrements without resetting.
+        assert_eq!(next.sticky.get("Lore#3"), Some(&1));
+        assert_eq!(next.cooldown.get("Lore#3"), Some(&2));
+        // uid 4 is constant -> never populates timed state.
+        assert!(!next.sticky.contains_key("Lore#4"));
+        assert!(!next.cooldown.contains_key("Lore#4"));
+        // uid 5 was on cooldown -> decrements cooldown and does not start sticky or reset cooldown.
+        assert!(!next.sticky.contains_key("Lore#5"));
+        assert_eq!(next.cooldown.get("Lore#5"), Some(&1));
     }
 }

@@ -1035,3 +1035,743 @@ async fn worldinfo_sync_book_vectors_rebuilds_new_dimension_partition_on_same_sc
         hits.hits
     );
 }
+
+#[tokio::test]
+async fn standard_mode_decouples_l0_and_tier_c_protects_local_pools_and_preserves_book_locality() {
+    use tt_application::services::context_compiler_service::CompileChatContextInput;
+    use tt_ports::repositories::settings_repository::SettingsRepository as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    // Local character book: two contiguous entries (order=10 overview, order=20 bio) matched by
+    // rare key "Aetheris", plus a graph-linked neighbor that would only be pulled by Tier C Graph.
+    let char_book = "CharLore";
+    let mut c1 = make_entry(
+        char_book,
+        10,
+        "Faction Overview",
+        &["Aetheris"],
+        "LOCAL_OVERVIEW: Order of Aetheris guards the StarGate.",
+        false,
+        "",
+    );
+    c1.display_order = 10;
+    let mut c2 = make_entry(
+        char_book,
+        20,
+        "Heroine Bio",
+        &["Aetheris"],
+        "LOCAL_HEROINE: Lyra leads the Aetheris vanguard.",
+        false,
+        "",
+    );
+    c2.display_order = 20;
+    let mut c3_graph_only = make_entry(
+        char_book,
+        30,
+        "Unmentioned Graph Neighbor",
+        &["StarGate"],
+        "GRAPH_ONLY_NOISE: Must not appear in Standard single-turn chat.",
+        false,
+        "",
+    );
+    c3_graph_only.display_order = 30;
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(char_book, vec![c1, c2, c3_graph_only])
+        .await
+        .expect("seed char book");
+
+    // Global reference book: massive constant entry + generic 1-char key entries + rare key entry.
+    let global_book = "GlobalRef";
+    let mut g_const = make_entry(
+        global_book,
+        1,
+        "Huge Global Constant",
+        &[],
+        &format!("GLOBAL_HUGE_CONST: {}", "rule ".repeat(400)),
+        true,
+        "",
+    );
+    g_const.display_order = 100;
+    let mut g_generic = make_entry(
+        global_book,
+        2,
+        "Generic 1-char Hit",
+        &["a"],
+        "GLOBAL_GENERIC_SHORT: brief generic note.",
+        false,
+        "",
+    );
+    g_generic.display_order = 100;
+    // Seed 5 extra entries sharing the generic key "a" so its corpus DF is high (low IDF).
+    let mut global_entries = vec![g_const, g_generic];
+    for extra_uid in 3..8 {
+        let mut filler = make_entry(
+            global_book,
+            extra_uid,
+            &format!("Generic Filler {extra_uid}"),
+            &["a", "never_matched_secondary"],
+            "GLOBAL_FILLER",
+            false,
+            "",
+        );
+        filler.selective = true;
+        global_entries.push(filler);
+    }
+    let mut g_rare = make_entry(
+        global_book,
+        10,
+        "Rare Specific Entry",
+        &["ChronoCompass"],
+        &format!(
+            "GLOBAL_RARE_LONG: Detailed lore about the ChronoCompass. {}",
+            "detail ".repeat(40)
+        ),
+        false,
+        "",
+    );
+    g_rare.display_order = 50;
+    global_entries.push(g_rare);
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(global_book, global_entries)
+        .await
+        .expect("seed global book");
+
+    // 1. Explicit `world_info_budget_cap: 0` must NOT silently clamp effective budget to 4,096.
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(serde_json::json!({
+            "world_info_settings": {
+                "world_info_budget": 100,
+                "world_info_budget_cap": 0,
+                "world_info_depth": 4,
+                "world_info_recursive": false,
+                "world_info_match_whole_words": false,
+                "world_info_character_strategy": 1
+            }
+        })))
+        .await
+        .expect("save settings");
+
+    let uncapped = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "std-uncapped".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{ "identifier": "main", "content": "Base" }]
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Tell me about Aetheris and ChronoCompass."
+            })]),
+            extra_world_books: vec![
+                (WorldBookScope::Character, char_book.to_string()),
+                (WorldBookScope::Global, global_book.to_string()),
+            ],
+            compilation_mode: CompilationMode::Standard,
+            include_world_info: true,
+            evaluate_ejs: false,
+            ..Default::default()
+        })
+        .await
+        .expect("compile uncapped standard chat");
+
+    let trace = uncapped
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .expect("wi trace");
+    assert_eq!(
+        trace.effective_token_budget, 16_384,
+        "explicit budget_cap=0 must honor percentage budget without silent 4096 clamp"
+    );
+    assert!(
+        uncapped.world_info.l0_catalog_text.is_empty() && trace.l0_tokens == 0,
+        "Standard single-turn mode must not inject L0 catalog"
+    );
+    let combined = uncapped
+        .to_openai_messages()
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m["content"].as_str().map(ToOwned::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !combined.contains("GRAPH_ONLY_NOISE"),
+        "Standard mode must not pull unsolicited Tier C graph/FTS neighbors"
+    );
+    assert!(
+        combined.contains("LOCAL_OVERVIEW")
+            && combined.contains("LOCAL_HEROINE")
+            && combined.contains("GLOBAL_RARE_LONG")
+    );
+    // Book-locality layout: same-book entries stay contiguous in native display_order (10 -> 20),
+    // never split by global entries.
+    let pos_overview = combined.find("LOCAL_OVERVIEW").expect("overview pos");
+    let pos_heroine = combined.find("LOCAL_HEROINE").expect("heroine pos");
+    let pos_global = combined.find("GLOBAL_RARE_LONG").expect("global pos");
+    assert!(
+        pos_overview < pos_heroine && pos_heroine < pos_global,
+        "same-book local entries must stay contiguous and in native order before global block"
+    );
+
+    // 2. Under a tight hard cap, Local Character entries MUST NOT be starved by Global's huge
+    // constant, Standard mode MUST NOT truncate to L1, and rare specific global key beats generic 1-char key.
+    let tight = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "std-tight".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{ "identifier": "main", "content": "Base" }]
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Aetheris ChronoCompass a"
+            })]),
+            extra_world_books: vec![
+                (WorldBookScope::Character, char_book.to_string()),
+                (WorldBookScope::Global, global_book.to_string()),
+            ],
+            compilation_mode: CompilationMode::Standard,
+            world_info_hard_token_cap: Some(200),
+            include_world_info: true,
+            evaluate_ejs: false,
+            ..Default::default()
+        })
+        .await
+        .expect("compile tight standard chat");
+
+    assert!(
+        tight
+            .world_info
+            .ephemeral_dynamic_entries
+            .iter()
+            .any(|e| e.entry.book_name == char_book && e.entry.uid == 10),
+        "Local Character entry must be admitted before huge Global constant can starve it"
+    );
+    assert!(
+        tight
+            .world_info
+            .ephemeral_dynamic_entries
+            .iter()
+            .all(|e| e.level == WorldInfoInjectedLevel::L2),
+        "Standard mode must never silently truncate entries into L1 cards"
+    );
+    let tight_trace = tight.provenance.world_info_trace.as_ref().unwrap();
+    let rare_trace = tight_trace
+        .entries
+        .iter()
+        .find(|t| t.book == global_book && t.uid == 10)
+        .expect("rare global trace");
+    let generic_trace = tight_trace
+        .entries
+        .iter()
+        .find(|t| t.book == global_book && t.uid == 2)
+        .expect("generic global trace");
+    assert!(
+        rare_trace.fused_score > generic_trace.fused_score,
+        "rare multi-char key ({}) must outrank high-DF 1-char generic key ({}) regardless of length",
+        rare_trace.fused_score,
+        generic_trace.fused_score
+    );
+}
+
+#[tokio::test]
+async fn transactional_worldinfo_ejs_skips_empty_rolls_back_dropped_and_isolates_volatile_constants()
+ {
+    use tt_application::services::context_compiler_service::CompileChatContextInput;
+    use tt_contracts::observability::ProvenanceSegmentKind;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let book = "TxEjsBook";
+
+    // 1. Pure-static constant -> MUST stay frozen in StaticPrefix (`cache_pinned = true`).
+    let mut e_static = make_entry(
+        book,
+        1,
+        "Static Law",
+        &[],
+        "STATIC_LAW: Gravity pulls downward for {{char}}.",
+        true,
+        "",
+    );
+    e_static.display_order = 100;
+
+    // 2. Silent EJS logic constant (>600 chars raw template, evaluates to empty string) ->
+    // MUST cost 0 tokens and STILL preserve `init_done = "yes"` in next_variables!
+    let mut e_silent = make_entry(
+        book,
+        2,
+        "Silent Init Script",
+        &[],
+        &format!(
+            "<% /* {} */ setvar('init_done', 'yes'); %>",
+            "comment ".repeat(120)
+        ),
+        true,
+        "",
+    );
+    e_silent.display_order = 90;
+
+    // 3. Volatile constant reading live variable `hp` -> MUST move out of StaticPrefix into
+    // EphemeralTail (`cache_pinned = false`) so StaticPrefix stays byte-identical across turns!
+    let mut e_volatile = make_entry(
+        book,
+        3,
+        "Volatile Status Constant",
+        &[],
+        "<% const cur = getvar('hp'); %>VOLATILE_CONST: HP=<%= cur %>",
+        true,
+        "",
+    );
+    e_volatile.display_order = 80;
+
+    // 4. Over-budget dynamic EJS entry with sticky/cooldown -> MUST be dropped, roll back
+    // `leaked_var`, AND MUST NOT start sticky/cooldown in `next_timed_state` (P1-6)!
+    let mut e_overflow = make_entry(
+        book,
+        4,
+        "Overflowing EJS Entry",
+        &["trigger"],
+        &format!(
+            "<% setvar('leaked_var', 'SHOULD_ROLLBACK'); %>OVERFLOW_BODY: {}",
+            "token ".repeat(500)
+        ),
+        false,
+        "",
+    );
+    e_overflow.display_order = 70;
+    e_overflow.sticky = Some(5);
+    e_overflow.cooldown = Some(3);
+
+    // 5. Constant using JS `Date.now()` with NO host var calls -> MUST still isolate into
+    // EphemeralTail so JS clock/randomness never busts frozen StaticPrefix KV Cache (P1-4)!
+    let mut e_js_clock = make_entry(
+        book,
+        5,
+        "JS Clock Constant",
+        &[],
+        "CLOCK_CONST: <%= Date.now() %>",
+        true,
+        "",
+    );
+    e_js_clock.display_order = 75;
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(
+            book,
+            vec![e_static, e_silent, e_volatile, e_overflow, e_js_clock],
+        )
+        .await
+        .expect("seed transactional ejs entries");
+
+    let run_with_hp = |hp: i64| CompileChatContextInput {
+        stable_chat_id: "tx-ejs-cache".to_string(),
+        inline_preset: Some(serde_json::json!({
+            "openai_max_context": 16_384,
+            "prompts": [{ "identifier": "main", "content": "Base System" }]
+        })),
+        inline_header_meta: Some(serde_json::json!({
+            "variables": { "hp": hp }
+        })),
+        inline_messages: Some(vec![serde_json::json!({
+            "is_user": true,
+            "mes": "Please trigger the check."
+        })]),
+        extra_world_books: vec![(WorldBookScope::Character, book.to_string())],
+        compilation_mode: CompilationMode::Standard,
+        world_info_hard_token_cap: Some(120),
+        include_world_info: true,
+        evaluate_ejs: true,
+        read_only_preview: true,
+        ..Default::default()
+    };
+
+    let turn_a = fixture
+        .context_compiler
+        .compile_chat_context(run_with_hp(100))
+        .await
+        .expect("compile turn A");
+    let turn_b = fixture
+        .context_compiler
+        .compile_chat_context(run_with_hp(42))
+        .await
+        .expect("compile turn B");
+
+    // Pure-static constant stays in StaticPrefix; volatile constant moves to EphemeralTail.
+    assert_eq!(turn_a.world_info.static_constant_entries.len(), 1);
+    assert_eq!(turn_a.world_info.static_constant_entries[0].entry.uid, 1);
+    assert!(
+        turn_a
+            .world_info
+            .ephemeral_dynamic_entries
+            .iter()
+            .any(|e| e.entry.uid == 3 && e.accessed_volatile_state),
+        "volatile constant reading live getvar('hp') must be isolated into EphemeralTail"
+    );
+
+    // StaticPrefix wire message MUST remain byte-identical when `hp` changes from 100 -> 42!
+    let wire_a = turn_a.to_openai_messages().expect("wire A");
+    let wire_b = turn_b.to_openai_messages().expect("wire B");
+    assert_eq!(
+        wire_a[..turn_a.static_prefix_end_index],
+        wire_b[..turn_b.static_prefix_end_index],
+        "volatile constant must not invalidate frozen StaticPrefix KV Cache across turns"
+    );
+    assert!(
+        turn_a
+            .provenance
+            .pieces
+            .iter()
+            .any(|p| p.identifier == format!("worldinfo:{book}#1")
+                && p.segment == ProvenanceSegmentKind::StaticPrefix
+                && p.cache_pinned)
+    );
+    assert!(
+        turn_a
+            .provenance
+            .pieces
+            .iter()
+            .any(|p| p.identifier == format!("worldinfo:{book}#3")
+                && p.segment == ProvenanceSegmentKind::EphemeralTail
+                && !p.cache_pinned)
+    );
+
+    // Silent logic EJS constant consumed 0 tokens while preserving `init_done = "yes"`.
+    assert_eq!(
+        turn_a.next_variables.get("init_done"),
+        Some(&serde_json::json!("yes"))
+    );
+    let silent_trace = turn_a
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .find(|t| t.uid == 2)
+        .expect("silent trace");
+    assert_eq!(silent_trace.tokens, 0);
+    assert_eq!(
+        silent_trace.dropped_reason.as_deref(),
+        Some("empty_after_render")
+    );
+
+    // Over-budget dynamic EJS entry was dropped, rolled back `leaked_var`, AND did NOT start
+    // sticky/cooldown timers in `next_timed_state` (P1-6).
+    assert_eq!(
+        turn_a.next_variables.get("leaked_var"),
+        None,
+        "dropped over-budget EJS entry must roll back variable mutations"
+    );
+    assert!(
+        !turn_a
+            .provenance
+            .template_trace
+            .as_ref()
+            .is_some_and(|t| t.mutations.iter().any(|m| m.key == "leaked_var")),
+        "rolled-back EJS entry must not leave ghost mutations in template_trace"
+    );
+    let dropped_timed_key = format!("{book}#4");
+    assert!(
+        !turn_a
+            .world_info
+            .next_timed_state
+            .sticky
+            .contains_key(&dropped_timed_key)
+            && !turn_a
+                .world_info
+                .next_timed_state
+                .cooldown
+                .contains_key(&dropped_timed_key),
+        "dropped over-budget entry must not advance sticky/cooldown timers: {:?}",
+        turn_a.world_info.next_timed_state
+    );
+    // JS `Date.now()` constant also isolated into EphemeralTail (`cache_pinned = false`).
+    assert!(
+        turn_a
+            .world_info
+            .ephemeral_dynamic_entries
+            .iter()
+            .any(|e| e.entry.uid == 5 && e.accessed_volatile_state),
+        "constant reading Date.now() must isolate into EphemeralTail"
+    );
+}
+
+#[tokio::test]
+async fn staged_worldinfo_preserves_preset_var_order_outlets_and_budget_strategy_semantics() {
+    use tt_application::services::context_compiler_service::CompileChatContextInput;
+    use tt_domain::models::world_info::WorldInfoInsertionStrategy;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    // 1. P0-1 + P2-5: Preset static prompt initializes `preset_mode` and consumes a position==7
+    // outlet; Constant & Dynamic WI see `preset_mode`; Dynamic WI's `setvar('dyn_flag', ...)`
+    // NEVER leaks backwards into StaticPrefix; and the outlet is NOT duplicated as plain text.
+    let order_book = "StagedOrderBook";
+    let mut outlet_entry = make_entry(
+        order_book,
+        1,
+        "Stage Banner Outlet",
+        &[],
+        "BANNER_VALUE_ONLY_VIA_OUTLET",
+        true,
+        "",
+    );
+    outlet_entry.position = 7;
+    outlet_entry.outlet_name = "stage_banner".to_string();
+
+    let mut const_reads_preset = make_entry(
+        order_book,
+        2,
+        "Const Reads Preset",
+        &[],
+        "CONST_SEES=<%- getvar('preset_mode') %>",
+        true,
+        "",
+    );
+    const_reads_preset.display_order = 90;
+
+    let mut dyn_writes_flag = make_entry(
+        order_book,
+        3,
+        "Dyn Writes Flag",
+        &["stagecheck"],
+        "<% setvar('dyn_flag', 'FROM_DYNAMIC'); %>DYN_SEES=<%- getvar('preset_mode') %>",
+        false,
+        "",
+    );
+    dyn_writes_flag.display_order = 80;
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(
+            order_book,
+            vec![outlet_entry, const_reads_preset, dyn_writes_flag],
+        )
+        .await
+        .expect("seed staged order book");
+
+    let staged = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "staged-order-test".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{
+                    "identifier": "main",
+                    "content": "<% setvar('preset_mode', 'hardcore'); %>PRESET_OUTLET={{outlet::stage_banner}} PRESET_DYN=<%- getvar('dyn_flag') || 'NONE' %>"
+                }]
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Run stagecheck now."
+            })]),
+            extra_world_books: vec![(WorldBookScope::Character, order_book.to_string())],
+            compilation_mode: CompilationMode::Standard,
+            world_info_hard_token_cap: Some(1_024),
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: true,
+            ..Default::default()
+        })
+        .await
+        .expect("compile staged order");
+
+    let wire = staged.to_openai_messages().expect("wire messages");
+    let static_text: String = wire[..staged.static_prefix_end_index]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail_text: String = wire[staged.history_end_index..]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        static_text.contains("PRESET_OUTLET=BANNER_VALUE_ONLY_VIA_OUTLET"),
+        "Preset must see position==7 outlet value: {static_text}"
+    );
+    assert!(
+        static_text.contains("PRESET_DYN=NONE"),
+        "Dynamic WI mutation must NOT leak backwards into StaticPrefix Preset: {static_text}"
+    );
+    assert_eq!(
+        static_text.matches("BANNER_VALUE_ONLY_VIA_OUTLET").count(),
+        1,
+        "position==7 outlet must not be duplicated as raw body text in StaticPrefix: {static_text}"
+    );
+    assert!(
+        tail_text.contains("CONST_SEES=hardcore") && tail_text.contains("DYN_SEES=hardcore"),
+        "Both constant and dynamic WI must observe variables set by Preset static prompt: {tail_text}"
+    );
+
+    // 2. P1-1a: Global constant ceiling enforces against TOTAL `used_tokens` so Local usage +
+    // Global constant cannot squeeze Global dynamic to 0.
+    let local_b = "PoolLocalBook";
+    let global_b = "PoolGlobalBook";
+    let local_const = make_entry(
+        local_b,
+        1,
+        "Local Heavy Const",
+        &[],
+        &format!("LOCAL_CONST {}", "word ".repeat(180)),
+        true,
+        "",
+    );
+    let global_const = make_entry(
+        global_b,
+        1,
+        "Global Greedy Const",
+        &[],
+        &format!("GLOBAL_CONST {}", "word ".repeat(140)),
+        true,
+        "",
+    );
+    let global_dyn = make_entry(
+        global_b,
+        2,
+        "Global Dynamic Must Survive",
+        &["survive"],
+        "GLOBAL_DYN_SURVIVED: compact dynamic entry.",
+        false,
+        "",
+    );
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(local_b, vec![local_const])
+        .await
+        .expect("seed pool local");
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(global_b, vec![global_const, global_dyn])
+        .await
+        .expect("seed pool global");
+
+    let cfg_char_first = GreenLightConfig {
+        insertion_strategy: WorldInfoInsertionStrategy::CharacterFirst,
+        ..Default::default()
+    };
+    let pool_res = fixture
+        .world_info_engine
+        .activate_for_context(
+            &WorldInfoActivationRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, local_b.to_string()),
+                    (WorldBookScope::Global, global_b.to_string()),
+                ],
+                scan: GreenLightScanContext {
+                    messages: vec!["please survive".to_string()],
+                    total_chat_messages: 1,
+                    ..Default::default()
+                },
+                green_light_config: cfg_char_first,
+                compilation_mode: CompilationMode::Standard,
+                context_limit: 16_384,
+                budget_pct: 1.0,
+                hard_token_cap: 300,
+                tokenizer_model: String::new(),
+                enable_fts: false,
+                enable_vector: false,
+                enable_graph: false,
+                ..Default::default()
+            },
+            &MacroEngine::default(),
+        )
+        .await
+        .expect("pool activation");
+    assert!(
+        pool_res
+            .ephemeral_dynamic_entries
+            .iter()
+            .any(|e| e.entry.book_name == global_b && e.entry.uid == 2),
+        "Global constant must not consume remaining budget down to 0 and starve global dynamic: {:?}",
+        pool_res.trace
+    );
+
+    // 3. P1-1b: `Evenly` strategy truly interleaves Character & Global by display_order instead of
+    // collapsing into `CharacterFirst`.
+    let even_char = "EvenCharBook";
+    let even_glob = "EvenGlobalBook";
+    let mut ec = make_entry(
+        even_char,
+        1,
+        "Char Low Order",
+        &["shared_even"],
+        &format!("EVEN_CHAR {}", "alpha ".repeat(55)),
+        false,
+        "",
+    );
+    ec.display_order = 50;
+    let mut eg = make_entry(
+        even_glob,
+        1,
+        "Global High Order",
+        &["shared_even"],
+        &format!("EVEN_GLOBAL {}", "beta ".repeat(55)),
+        false,
+        "",
+    );
+    eg.display_order = 200;
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(even_char, vec![ec])
+        .await
+        .expect("seed even char");
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(even_glob, vec![eg])
+        .await
+        .expect("seed even global");
+
+    let cfg_evenly = GreenLightConfig {
+        insertion_strategy: WorldInfoInsertionStrategy::Evenly,
+        ..Default::default()
+    };
+    let even_res = fixture
+        .world_info_engine
+        .activate_for_context(
+            &WorldInfoActivationRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, even_char.to_string()),
+                    (WorldBookScope::Global, even_glob.to_string()),
+                ],
+                scan: GreenLightScanContext {
+                    messages: vec!["shared_even".to_string()],
+                    total_chat_messages: 1,
+                    ..Default::default()
+                },
+                green_light_config: cfg_evenly,
+                compilation_mode: CompilationMode::Standard,
+                context_limit: 16_384,
+                budget_pct: 1.0,
+                hard_token_cap: 200,
+                tokenizer_model: String::new(),
+                enable_fts: false,
+                enable_vector: false,
+                enable_graph: false,
+                ..Default::default()
+            },
+            &MacroEngine::default(),
+        )
+        .await
+        .expect("evenly activation");
+    assert!(
+        even_res
+            .ephemeral_dynamic_entries
+            .iter()
+            .any(|e| e.entry.book_name == even_glob && e.entry.uid == 1),
+        "Evenly strategy must admit higher-order Global entry ahead of lower-order Character entry: {:?}",
+        even_res.trace
+    );
+}

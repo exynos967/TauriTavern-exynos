@@ -7,8 +7,8 @@ use tt_contracts::observability::{
     WorldInfoInjectedLevel, WorldInfoRecallSource, WorldInfoRetrievalEntryTraceDto,
 };
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
-use tt_domain::models::world_info::WorldEntry;
 use tt_domain::models::world_info::distill::{estimate_tokens_fast, truncate_to_token_budget};
+use tt_domain::models::world_info::{WorldBookScope, WorldEntry, WorldInfoInsertionStrategy};
 
 use super::types::{InjectedWorldEntry, L0_CATALOG_HARD_TOKEN_CAP, L0_DIRECT_ENTRY_LIMIT};
 
@@ -118,11 +118,30 @@ pub fn build_l0_catalog(entries: &[&WorldEntry]) -> (String, usize) {
     (lines.join("\n"), used_tokens)
 }
 
-pub(super) fn render_entry_text(text: &str, macros: &MacroEngine) -> String {
-    macros
-        .render(text, MAX_EXPANDED_TEXT_BYTES)
-        .map(|cow| cow.into_owned())
-        .unwrap_or_else(|_| text.to_owned())
+pub(super) fn render_entry_text_tracked(text: &str, macros: &MacroEngine) -> (String, bool) {
+    let mut engine = macros.clone();
+    engine
+        .render_mut_tracked(text, MAX_EXPANDED_TEXT_BYTES)
+        .unwrap_or_else(|_| (text.to_owned(), false))
+}
+
+pub(super) fn is_local_scope(scope: WorldBookScope) -> bool {
+    !matches!(scope, WorldBookScope::Global)
+}
+
+pub(super) fn scope_priority(scope: WorldBookScope, strategy: WorldInfoInsertionStrategy) -> u8 {
+    match scope {
+        WorldBookScope::Chat => 0,
+        WorldBookScope::Persona => 1,
+        WorldBookScope::Character => match strategy {
+            WorldInfoInsertionStrategy::GlobalFirst => 3,
+            WorldInfoInsertionStrategy::CharacterFirst | WorldInfoInsertionStrategy::Evenly => 2,
+        },
+        WorldBookScope::Global => match strategy {
+            WorldInfoInsertionStrategy::CharacterFirst => 3,
+            WorldInfoInsertionStrategy::GlobalFirst | WorldInfoInsertionStrategy::Evenly => 2,
+        },
+    }
 }
 
 pub(super) fn build_recent_query_text(messages: &[String], last_n: usize) -> String {
@@ -223,22 +242,57 @@ pub(super) fn build_trace_entry(
     }
 }
 
-/// Orders `EphemeralTail` entries so highest-priority / `atDepth` (`position == 4`, shallowest
-/// depth) entries sit closest to the generation boundary at the very end.
-pub(super) fn sort_ephemeral_dynamic_entries(entries: &mut [InjectedWorldEntry]) {
+/// Orders frozen `StaticPrefix` constant entries with strict book locality:
+/// grouped by `(scope_priority, book_rank, book_name)` and preserving each author's
+/// native `(position, display_order, uid)` order inside every book block.
+pub(super) fn sort_static_constant_entries(
+    entries: &mut [InjectedWorldEntry],
+    strategy: WorldInfoInsertionStrategy,
+) {
+    entries.sort_by(|a, b| {
+        scope_priority(a.scope, strategy)
+            .cmp(&scope_priority(b.scope, strategy))
+            .then_with(|| a.book_rank.cmp(&b.book_rank))
+            .then_with(|| a.entry.book_name.cmp(&b.entry.book_name))
+            .then_with(|| a.entry.position.cmp(&b.entry.position))
+            .then_with(|| a.entry.display_order.cmp(&b.entry.display_order))
+            .then_with(|| a.entry.uid.cmp(&b.entry.uid))
+    });
+}
+
+/// Orders `EphemeralTail` entries cleanly decoupled from selection scores:
+/// 1. Non-`atDepth` (`position != 4`) entries first, grouped by `(scope_priority, book_rank,
+///    book_name)` so entries from the same book/world stay contiguous and preserve author's
+///    native `(position, display_order, uid)` order without interleaving unrelated global books.
+/// 2. `atDepth` (`position == 4`) entries last (closest to the generation boundary), ordered
+///    from deeper depth to `depth == 0` and grouped by `(book_rank, book_name, display_order, uid)`
+///    at equal depth.
+pub(super) fn sort_ephemeral_dynamic_entries(
+    entries: &mut [InjectedWorldEntry],
+    strategy: WorldInfoInsertionStrategy,
+) {
     entries.sort_by(|a, b| {
         let a_at_depth = u8::from(a.entry.position == 4);
         let b_at_depth = u8::from(b.entry.position == 4);
-        a_at_depth
-            .cmp(&b_at_depth)
-            .then_with(|| {
-                if a_at_depth == 1 {
-                    // Deeper depth earlier, depth=0 closest to output end.
-                    b.entry.depth.cmp(&a.entry.depth)
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .then_with(|| a.entry.display_order.cmp(&b.entry.display_order))
+        a_at_depth.cmp(&b_at_depth).then_with(|| {
+            if a_at_depth == 1 {
+                // Deeper depth earlier, depth=0 closest to output end; keep same-book entries contiguous.
+                b.entry
+                    .depth
+                    .cmp(&a.entry.depth)
+                    .then_with(|| a.book_rank.cmp(&b.book_rank))
+                    .then_with(|| a.entry.book_name.cmp(&b.entry.book_name))
+                    .then_with(|| a.entry.display_order.cmp(&b.entry.display_order))
+                    .then_with(|| a.entry.uid.cmp(&b.entry.uid))
+            } else {
+                scope_priority(a.scope, strategy)
+                    .cmp(&scope_priority(b.scope, strategy))
+                    .then_with(|| a.book_rank.cmp(&b.book_rank))
+                    .then_with(|| a.entry.book_name.cmp(&b.entry.book_name))
+                    .then_with(|| a.entry.position.cmp(&b.entry.position))
+                    .then_with(|| a.entry.display_order.cmp(&b.entry.display_order))
+                    .then_with(|| a.entry.uid.cmp(&b.entry.uid))
+            }
+        })
     });
 }

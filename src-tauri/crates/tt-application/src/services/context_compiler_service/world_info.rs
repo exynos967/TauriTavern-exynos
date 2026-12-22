@@ -6,8 +6,10 @@ use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::TemplateSession;
 use crate::services::regex_service::RegexService;
 use crate::services::world_info_engine_service::{
-    WorldInfoActivationRequest, WorldInfoActivationResult,
+    WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoActivationSession,
+    WorldInfoRenderContext,
 };
+use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::observability::{
     ProvenancePieceDto, ProvenanceSegmentKind, ProvenanceSourceKind,
 };
@@ -173,9 +175,11 @@ pub fn load_world_info_settings_from_doc(doc: &JsonDocument) -> LoadedWorldInfoS
                 (pct / 100.0).clamp(0.0, 1.0)
             }
         });
-    let hard_token_cap = read_wi_setting_value(doc, "world_info_budget_cap")
-        .and_then(|v| parse_wi_usize(&v))
-        .filter(|&cap| cap > 0);
+    // Preserve explicit `0` (meaning uncapped / percentage-only in SillyTavern) instead of
+    // silently overriding it with `DEFAULT_WI_HARD_TOKEN_CAP`. Absent/null keys stay `None`
+    // and fall back to the safe default cap.
+    let hard_token_cap =
+        read_wi_setting_value(doc, "world_info_budget_cap").and_then(|v| parse_wi_usize(&v));
     LoadedWorldInfoSettings {
         scan_depth: read_wi_setting_value(doc, "world_info_depth").and_then(|v| parse_wi_usize(&v)),
         recursive: read_wi_setting_value(doc, "world_info_recursive")
@@ -237,7 +241,7 @@ impl ContextCompilerService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn activate_world_info_for_chat(
+    pub(super) async fn begin_world_info_for_chat(
         &self,
         request: &CompileChatContextInput,
         mut scoped_books: Vec<(WorldBookScope, String)>,
@@ -248,12 +252,12 @@ impl ContextCompilerService {
         context_limits: &ContextLimits,
         deterministic_seed: u64,
         template_session: &TemplateSession,
-    ) -> Result<WorldInfoActivationResult, ApplicationError> {
+        regex_scripts: &[RegexScript],
+    ) -> Result<WorldInfoActivationSession, ApplicationError> {
         if !request.include_world_info {
-            return Ok(WorldInfoActivationResult {
-                next_timed_state: effective_state.scene_working_set.timed_world_info.clone(),
-                ..Default::default()
-            });
+            return Ok(WorldInfoActivationSession::empty(
+                effective_state.scene_working_set.timed_world_info.clone(),
+            ));
         }
 
         // Ensure every forced WorldInfo entry's book is included in candidate books.
@@ -270,7 +274,7 @@ impl ContextCompilerService {
             forced_refs.insert((world.to_string(), uid.to_string()));
         }
 
-        let world_info = if !scoped_books.is_empty() {
+        let mut session = if !scoped_books.is_empty() {
             let wi_settings = self
                 .settings_repository
                 .load_user_settings()
@@ -342,6 +346,9 @@ impl ContextCompilerService {
                 deterministic_seed,
             );
 
+            // Standard single-turn chat uses strict deterministic activation (no unsolicited
+            // FTS5/Vector/Graph Tier C padding); Agent mode keeps 4-path hybrid recall.
+            let enable_hybrid_recall = request.compilation_mode == CompilationMode::Agent;
             let wi_req = WorldInfoActivationRequest {
                 scoped_books,
                 scan,
@@ -352,89 +359,85 @@ impl ContextCompilerService {
                 hard_token_cap: wi_settings
                     .effective_hard_token_cap(request.world_info_hard_token_cap),
                 tokenizer_model: context_limits.tokenizer_model.clone(),
+                enable_fts: enable_hybrid_recall,
+                enable_vector: enable_hybrid_recall,
+                enable_graph: enable_hybrid_recall,
                 local_embedding_model: LocalEmbeddingModel::default(),
                 ..Default::default()
             };
             let wi_macros = template_session.macro_engine_snapshot();
+            let mut session = self
+                .world_info_engine
+                .begin_activation(&wi_req, &wi_macros)
+                .await?;
+            // Resolve only named `position == 7` outlets upfront so Preset static prompts can
+            // reference `{{outlet::name}}`. All non-outlet constant/dynamic entries defer to their
+            // owning prompt stage (`StaticPrefix` / `EphemeralTail`).
+            let render_ctx = WorldInfoRenderContext {
+                template_session,
+                regex_scripts,
+            };
             self.world_info_engine
-                .activate_for_context(&wi_req, &wi_macros)
-                .await?
+                .admit_pre_preset_outlets(&mut session, &wi_macros, Some(&render_ctx))
+                .await?;
+            session
         } else {
-            WorldInfoActivationResult {
-                next_timed_state: effective_state.scene_working_set.timed_world_info.clone(),
-                ..Default::default()
-            }
+            WorldInfoActivationSession::empty(
+                effective_state.scene_working_set.timed_world_info.clone(),
+            )
         };
 
-        for (outlet_name, outlet_val) in &world_info.outlets {
-            template_session.set_outlet(outlet_name.clone(), outlet_val.clone());
-        }
-
-        Ok(world_info)
+        // Keep session clean; outlets were registered immediately during `admit_pre_preset_outlets`.
+        let _ = &mut session;
+        Ok(session)
     }
 
     pub(super) async fn append_static_world_info_sections(
         &self,
-        world_info: &WorldInfoActivationResult,
+        world_info_session: &mut WorldInfoActivationSession,
         template_session: &TemplateSession,
         regex_scripts: &[RegexScript],
-        context_limits: &ContextLimits,
+        _context_limits: &ContextLimits,
         assembly: &mut PromptAssemblyState,
         static_sections: &mut Vec<String>,
     ) -> Result<(), ApplicationError> {
-        // WorldInfo L0 Catalog (deterministic, <= 2,000 tokens).
-        if !world_info.l0_catalog_text.is_empty() {
-            let block = format!(
-                "<worldinfo_catalog>\n{}\n</worldinfo_catalog>",
-                world_info.l0_catalog_text
-            );
-            assembly.static_prefix_tokens += world_info.l0_catalog_tokens;
+        let wi_macros = template_session.macro_engine_snapshot();
+        let render_ctx = WorldInfoRenderContext {
+            template_session,
+            regex_scripts,
+        };
+        self.world_info_engine
+            .admit_static_stage(world_info_session, &wi_macros, Some(&render_ctx))
+            .await?;
+
+        // WorldInfo L0 Catalog (Agent mode only, deterministic, <= 2,000 tokens).
+        let (l0_catalog_text, l0_catalog_tokens) = world_info_session.l0_catalog();
+        if !l0_catalog_text.is_empty() {
+            let block = format!("<worldinfo_catalog>\n{l0_catalog_text}\n</worldinfo_catalog>");
+            assembly.static_prefix_tokens += l0_catalog_tokens;
             assembly.pieces.push(ProvenancePieceDto {
                 segment: ProvenanceSegmentKind::StaticPrefix,
                 source_kind: ProvenanceSourceKind::WorldinfoL0,
                 identifier: "worldinfo_l0_catalog".to_string(),
                 label: "WorldInfo L0 Catalog".to_string(),
-                tokens: world_info.l0_catalog_tokens,
+                tokens: l0_catalog_tokens,
                 cache_pinned: true,
                 message_index: Some(0),
             });
             static_sections.push(block);
         }
 
-        // Core Constant (Blue-Light) WorldInfo entries (EJS + Macro + WorldInfo prompt regex).
-        for item in &world_info.static_constant_entries {
-            let source_label = format!("worldinfo:{}", item.entry.canonical_ref());
-            let evaluated = template_session
-                .evaluate_segment_in_book(
-                    &item.rendered_text,
-                    &source_label,
-                    Some(&item.entry.book_name),
-                    None,
-                )
-                .await?;
-            let wi_macros = template_session.macro_engine_snapshot();
-            let rendered = RegexService::apply_preloaded_scripts(
-                regex_scripts,
-                &evaluated,
-                RegexExecutionOptions {
-                    placement: Some(RegexPlacement::WorldInfo),
-                    is_markdown: false,
-                    is_prompt: true,
-                    is_edit: false,
-                    depth: None,
-                },
-                Some(&wi_macros),
-            )?;
-            if rendered.trim().is_empty() {
+        // Pure-static Constant (Blue-Light) WorldInfo entries (already rendered transactionally
+        // during `admit_static_stage`; named `position == 7` outlets are consumed via `{{outlet::...}}`
+        // and never duplicated into plain prompt text).
+        for item in world_info_session.static_constant_entries() {
+            if item.entry.position == 7 && !item.entry.outlet_name.trim().is_empty() {
                 continue;
             }
-            let tok = if rendered == item.rendered_text {
-                item.tokens
-            } else {
-                self.count_tokens(&context_limits.tokenizer_model, &rendered)
-                    .await
-            };
-            assembly.static_prefix_tokens += tok;
+            if item.rendered_text.trim().is_empty() {
+                continue;
+            }
+            assembly.static_prefix_tokens += item.tokens;
             assembly.pieces.push(ProvenancePieceDto {
                 segment: ProvenanceSegmentKind::StaticPrefix,
                 source_kind: ProvenanceSourceKind::WorldinfoL2,
@@ -444,61 +447,46 @@ impl ContextCompilerService {
                 } else {
                     item.entry.comment.clone()
                 },
-                tokens: tok,
+                tokens: item.tokens,
                 cache_pinned: true,
                 message_index: Some(0),
             });
-            static_sections.push(rendered);
+            static_sections.push(item.rendered_text.clone());
         }
         Ok(())
     }
 
     pub(super) async fn append_ephemeral_world_info_section(
         &self,
-        world_info: &WorldInfoActivationResult,
+        world_info_session: &mut WorldInfoActivationSession,
         template_session: &TemplateSession,
         regex_scripts: &[RegexScript],
-        context_limits: &ContextLimits,
+        _context_limits: &ContextLimits,
         assembly: &mut PromptAssemblyState,
         tail_sections: &mut Vec<String>,
     ) -> Result<(), ApplicationError> {
-        if world_info.ephemeral_dynamic_entries.is_empty() {
+        let wi_macros = template_session.macro_engine_snapshot();
+        let render_ctx = WorldInfoRenderContext {
+            template_session,
+            regex_scripts,
+        };
+        self.world_info_engine
+            .admit_dynamic_stage(world_info_session, &wi_macros, Some(&render_ctx))
+            .await?;
+
+        let entries = world_info_session.ephemeral_dynamic_entries();
+        if entries.is_empty() {
             return Ok(());
         }
-        let mut wi_blocks = Vec::with_capacity(world_info.ephemeral_dynamic_entries.len());
-        for item in &world_info.ephemeral_dynamic_entries {
-            let source_label = format!("worldinfo:{}", item.entry.canonical_ref());
-            let evaluated = template_session
-                .evaluate_segment_in_book(
-                    &item.rendered_text,
-                    &source_label,
-                    Some(&item.entry.book_name),
-                    None,
-                )
-                .await?;
-            let wi_macros = template_session.macro_engine_snapshot();
-            let rendered = RegexService::apply_preloaded_scripts(
-                regex_scripts,
-                &evaluated,
-                RegexExecutionOptions {
-                    placement: Some(RegexPlacement::WorldInfo),
-                    is_markdown: false,
-                    is_prompt: true,
-                    is_edit: false,
-                    depth: None,
-                },
-                Some(&wi_macros),
-            )?;
-            if rendered.trim().is_empty() {
+        let mut wi_blocks = Vec::with_capacity(entries.len());
+        for item in entries {
+            if item.entry.position == 7 && !item.entry.outlet_name.trim().is_empty() {
                 continue;
             }
-            let tok = if rendered == item.rendered_text {
-                item.tokens
-            } else {
-                self.count_tokens(&context_limits.tokenizer_model, &rendered)
-                    .await
-            };
-            assembly.ephemeral_tail_tokens += tok;
+            if item.rendered_text.trim().is_empty() {
+                continue;
+            }
+            assembly.ephemeral_tail_tokens += item.tokens;
             let source_kind = match item.level {
                 tt_contracts::observability::WorldInfoInjectedLevel::L1 => {
                     ProvenanceSourceKind::WorldinfoL1
@@ -514,11 +502,11 @@ impl ContextCompilerService {
                 } else {
                     item.entry.comment.clone()
                 },
-                tokens: tok,
+                tokens: item.tokens,
                 cache_pinned: false,
                 message_index: Some(assembly.history_end_index),
             });
-            wi_blocks.push(rendered);
+            wi_blocks.push(item.rendered_text.clone());
         }
         if !wi_blocks.is_empty() {
             tail_sections.push(format!(
@@ -763,7 +751,8 @@ mod tests {
         assert_eq!(parsed.budget_pct, Some(0.40));
         assert_eq!(parsed.hard_token_cap, Some(1500));
 
-        // Legacy flat fallback + zero budget cap does not override hard_token_cap.
+        // Legacy flat fallback: explicit `0` preserves uncapped SillyTavern semantics (`Some(0)`),
+        // while an absent key (`None`) falls back to `DEFAULT_WI_HARD_TOKEN_CAP`.
         let flat_doc = JsonDocument::from_serialize(&json!({
             "world_info_depth": 3,
             "world_info_character_strategy": 2,
@@ -778,7 +767,8 @@ mod tests {
             Some(WorldInfoInsertionStrategy::GlobalFirst)
         );
         assert_eq!(parsed_flat.budget_pct, Some(DEFAULT_WI_BUDGET_PCT));
-        assert_eq!(parsed_flat.hard_token_cap, None);
+        assert_eq!(parsed_flat.hard_token_cap, Some(0));
+        assert_eq!(parsed_flat.effective_hard_token_cap(None), 0);
 
         let mut forced = HashSet::new();
         forced.insert(("Lore".to_string(), "7".to_string()));

@@ -27,6 +27,62 @@ static TEMPLATE_EVAL_JOBS: QuickJsConcurrencyPool = QuickJsConcurrencyPool::new(
 pub const MAX_TEMPLATE_RECURSION_DEPTH: usize = 8;
 
 const PRELUDE_JS: &str = r#"
+let __tt_volatile_js = false;
+(() => {
+    const __tt_orig_random = Math.random;
+    Math.random = function random() {
+        __tt_volatile_js = true;
+        return __tt_orig_random.apply(this, arguments);
+    };
+
+    const __tt_orig_Date = Date;
+    const __tt_orig_date_now = __tt_orig_Date.now;
+
+    function TrackedDate(...args) {
+        if (!new.target) {
+            __tt_volatile_js = true;
+            return __tt_orig_Date();
+        }
+        if (args.length === 0) {
+            __tt_volatile_js = true;
+        }
+        const target = new.target === TrackedDate ? __tt_orig_Date : new.target;
+        return Reflect.construct(__tt_orig_Date, args, target);
+    }
+
+    Object.setPrototypeOf(TrackedDate, __tt_orig_Date);
+    Object.defineProperty(TrackedDate, 'prototype', {
+        value: __tt_orig_Date.prototype,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    });
+    Object.defineProperty(__tt_orig_Date.prototype, 'constructor', {
+        value: TrackedDate,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    });
+    Object.defineProperty(TrackedDate, 'name', {
+        value: 'Date',
+        configurable: true,
+    });
+    Object.defineProperty(TrackedDate, 'length', {
+        value: __tt_orig_Date.length,
+        configurable: true,
+    });
+    const __tt_tracked_date_now = function now() {
+        __tt_volatile_js = true;
+        return __tt_orig_date_now.call(__tt_orig_Date);
+    };
+    __tt_orig_Date.now = __tt_tracked_date_now;
+    TrackedDate.now = __tt_tracked_date_now;
+    TrackedDate.parse = __tt_orig_Date.parse;
+    TrackedDate.UTC = __tt_orig_Date.UTC;
+
+    globalThis.Date = TrackedDate;
+})();
+
 function __tt_escape(v) {
     if (v === null || v === undefined) return '';
     return String(v)
@@ -619,6 +675,7 @@ impl PromptTemplateEvaluator for QuickJsPromptTemplateEvaluator {
                 rendered: request.template,
                 duration_ms: 0,
                 injects: Vec::new(),
+                accessed_volatile_js: false,
             });
         }
 
@@ -634,6 +691,7 @@ impl PromptTemplateEvaluator for QuickJsPromptTemplateEvaluator {
                 rendered: cleaned,
                 duration_ms: started.elapsed().as_millis() as u64,
                 injects: directives,
+                accessed_volatile_js: false,
             });
         }
 
@@ -684,7 +742,7 @@ fn execute_compiled_ejs(
     let world_book_stack = Arc::new(Mutex::new(initial_books));
     let recursion_depth = Arc::new(Mutex::new(0usize));
 
-    let eval_result: Result<String, rquickjs::Error> = context.with(|ctx| {
+    let eval_result: Result<(String, bool), rquickjs::Error> = context.with(|ctx| {
         ctx.store_userdata(HostBridgeState {
             host: Arc::clone(&host),
             cache,
@@ -700,11 +758,13 @@ fn execute_compiled_ejs(
         ctx.eval::<(), _>(PRELUDE_JS)?;
         let invoker: Function = ctx.globals().get("__tt_invoke_compiled")?;
         let promise: Promise = invoker.call((compiled_js, Value::new_undefined(ctx.clone())))?;
-        promise.finish::<String>()
+        let rendered = promise.finish::<String>()?;
+        let accessed_volatile_js = ctx.eval::<bool, _>("Boolean(__tt_volatile_js)")?;
+        Ok((rendered, accessed_volatile_js))
     });
 
-    let rendered_raw = match eval_result {
-        Ok(rendered) => rendered,
+    let (rendered_raw, accessed_volatile_js) = match eval_result {
+        Ok(outcome) => outcome,
         Err(error) => {
             if let Some(reason) = sandbox.interrupt_reason() {
                 return match reason {
@@ -742,6 +802,7 @@ fn execute_compiled_ejs(
         rendered: cleaned,
         duration_ms: started.elapsed().as_millis() as u64,
         injects: all_injects,
+        accessed_volatile_js,
     })
 }
 
@@ -1541,5 +1602,78 @@ const polluted = [
         let msg = err.to_string();
         assert!(msg.contains("worldinfo:Lore#42"), "msg: {msg}");
         assert!(msg.contains("timed out"), "msg: {msg}");
+    }
+
+    #[tokio::test]
+    async fn tracks_volatile_js_date_and_math_random_without_false_positives() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+
+        let eval = |tpl: &str| {
+            let evaluator = &evaluator;
+            let host = host.clone();
+            let template = tpl.to_string();
+            async move {
+                let (_tx, rx) = watch::channel(false);
+                evaluator
+                    .evaluate(
+                        PromptTemplateEvalRequest {
+                            template,
+                            source_label: "preset:volatile_js".to_string(),
+                            mode: TemplateEvalMode::ReadOnlyPreview,
+                            timeout: Duration::from_millis(5_000),
+                            current_world_book: None,
+                        },
+                        host,
+                        rx,
+                    )
+                    .await
+                    .expect("template eval should succeed")
+            }
+        };
+
+        let date_now = eval("<%= Date.now() %>").await;
+        assert!(date_now.accessed_volatile_js);
+        assert!(date_now.rendered.parse::<u64>().is_ok());
+
+        let new_date = eval("<%= new Date().toISOString() %>").await;
+        assert!(new_date.accessed_volatile_js);
+        assert!(new_date.rendered.ends_with('Z'));
+
+        let date_call = eval("<%= Date() %>").await;
+        assert!(date_call.accessed_volatile_js);
+        assert!(!date_call.rendered.is_empty());
+
+        let math_random = eval("<%= Math.random() %>").await;
+        assert!(math_random.accessed_volatile_js);
+        let rnd: f64 = math_random.rendered.parse().expect("float");
+        assert!((0.0..1.0).contains(&rnd));
+
+        let explicit_date = eval(
+            r#"<%
+const d = new Date(1700000000000);
+class SubDate extends Date {}
+const sub = new SubDate(1700000000000);
+const ok = d instanceof Date
+    && d.constructor === Date
+    && Object.getPrototypeOf(d) === Date.prototype
+    && sub instanceof SubDate
+    && sub instanceof Date
+    && Date.parse('2023-01-01T00:00:00Z') === Date.UTC(2023, 0, 1);
+%><%= d.getUTCFullYear() %>|<%= ok %>"#,
+        )
+        .await;
+        assert!(!explicit_date.accessed_volatile_js);
+        assert_eq!(explicit_date.rendered, "2023|true");
+
+        let static_ejs = eval("<%= 20 + 22 %>").await;
+        assert!(!static_ejs.accessed_volatile_js);
+        assert_eq!(static_ejs.rendered, "42");
+
+        let plain_fast_path = eval("Plain static text").await;
+        assert!(!plain_fast_path.accessed_volatile_js);
+
+        let inject_only_fast_path = eval("@INJECT id=note priority=1\nHello\n@ENDINJECT").await;
+        assert!(!inject_only_fast_path.accessed_volatile_js);
     }
 }
