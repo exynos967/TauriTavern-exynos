@@ -72,11 +72,13 @@ export function createInterceptors({
         }
 
         const state = fetchPatchState.get(targetWindow);
-        if (state && currentFetch === state.patchedFetch) {
+        if (state && typeof currentFetch === 'function') {
             return;
         }
 
-        const delegateFetch = currentFetch?.bind(targetWindow) ?? originalFetch;
+        const delegateFetch = (typeof currentFetch === 'function' ? currentFetch.bind(targetWindow) : null)
+            ?? state?.delegateFetch
+            ?? originalFetch;
         if (!delegateFetch) {
             return;
         }
@@ -93,7 +95,7 @@ export function createInterceptors({
 
         try {
             targetWindow.fetch = patchedFetch;
-            fetchPatchState.set(targetWindow, { patchedFetch });
+            fetchPatchState.set(targetWindow, { patchedFetch, delegateFetch });
         } catch {
             // Ignore non-writable or cross-origin fetch bindings.
         }
@@ -115,7 +117,7 @@ export function createInterceptors({
         }
 
         const state = ajaxPatchState.get(targetWindow);
-        if (state && state.owner === $ && $.ajax === state.patchedAjax) {
+        if (state && state.owner === $ && typeof $.ajax === 'function') {
             return;
         }
 

@@ -534,23 +534,16 @@ test('src/script.js preserves backward-compatible re-exports for extracted core 
     assert.deepEqual(missing, [], `src/script.js missing required backward-compatible exports: ${missing.join(', ')}`);
 });
 
-test('generation stays independent of the retired fetch rewrite observer', () => {
-    const retiredPaths = [
-        'src/tauri/main/services/ai/fetch-rewrite-observer.js',
-    ];
-    for (const rel of retiredPaths) {
-        assert.equal(
-            fs.existsSync(path.join(REPO_ROOT, rel)),
-            false,
-            `Retired fake-HTTP bus artifact must not be re-introduced: ${rel}`,
-        );
-    }
-});
-
-test('no source file under src/ performs local /api/* fetch or jQuery AJAX fake-HTTP calls', () => {
+test('no source file under src/ performs retired local /api/* fetch or jQuery AJAX calls outside the chat-completion fetch hook', () => {
     const files = collectSrcFiles(SRC_DIR);
     assert.ok(files.length >= 100, `expected to scan at least 100 source files under src/, got ${files.length}`);
 
+    // The single intentional local /api/* fetch boundary so SillyTavern third-party
+    // window.fetch interceptors (e.g. anti-truncation, SPreset, Twintail) can wrap
+    // chat-completion requests while RequestInspector audits rewrites.
+    const allowedLocalApiFetches = new Set([
+        'src/tauri/main/services/ai/fetch-rewrite-observer.js::/api/backends/chat-completions/generate',
+    ]);
     const jqueryAjaxMethods = new Set(['ajax', 'get', 'post', 'getJSON']);
     const violations = [];
 
@@ -590,7 +583,8 @@ test('no source file under src/ performs local /api/* fetch or jQuery AJAX fake-
 
                 if (isFetchCall) {
                     const prefix = extractStaticUrlPrefix(node.arguments[0]);
-                    if (prefix && prefix.startsWith('/api/')) {
+                    const normalizedRel = relPath.replace(/\\/g, '/');
+                    if (prefix && prefix.startsWith('/api/') && !allowedLocalApiFetches.has(`${normalizedRel}::${prefix}`)) {
                         const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
                         violations.push(`${relPath}:${line + 1} (${prefix})`);
                     }

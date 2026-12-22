@@ -1,6 +1,6 @@
 import { getPresetManager } from './preset-manager.js';
-import { generateChatCompletion } from './tauri/ipc/ai-generation-ipc.js';
-import { extractJsonFromData, extractMessageFromData } from '../script.js';
+import { fetchChatCompletion } from '../tauri/main/services/ai/fetch-rewrite-observer.js';
+import { extractJsonFromData, extractMessageFromData, getRequestHeaders } from '../script.js';
 import { extractReasoningFromData } from './reasoning.js';
 import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
 import EventSourceStream from './sse-stream.js';
@@ -94,7 +94,11 @@ export class ChatCompletionService {
      */
     static async sendRequest(data, extractData = true, signal = null) {
         const requestContext = getChatCompletionRequestContext(data);
-        const response = await generateChatCompletion(data, {
+        const response = await fetchChatCompletion({
+            method: 'POST',
+            headers: getRequestHeaders(),
+            cache: 'no-cache',
+            body: JSON.stringify(data),
             signal: signal ?? new AbortController().signal,
         });
 

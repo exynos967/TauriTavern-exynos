@@ -17,6 +17,7 @@ import {
     getInChatInjectionDepths,
     getMediaDisplay,
     getMediaIndex,
+    getRequestHeaders,
     isConnectionValidationSuspended,
     is_send_press,
     main_api,
@@ -33,7 +34,8 @@ import {
 import { getGroupNames, selected_group } from './group-chats.js';
 import { extension_prompt_roles, extension_prompt_types } from './extension-prompts.js';
 import { chatCompletionSources } from '../tauri/main/adapters/st/host-availability.js';
-import { checkChatCompletionStatus, generateChatCompletion } from './tauri/ipc/ai-generation-ipc.js';
+import { checkChatCompletionStatus } from './tauri/ipc/ai-generation-ipc.js';
+import { fetchChatCompletion } from '../tauri/main/services/ai/fetch-rewrite-observer.js';
 import { projectToolTurns } from './tauritavern/tool-turn-projection.js';
 import { canReplayProviderMetadata, getChatCompletionRequestContext } from './tauritavern/provider-replay.js';
 import { applyParamOmissions, getEffectiveGenerationSettings } from './tauri/generation-params/omission.js';
@@ -4390,7 +4392,12 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
     const requestContext = getChatCompletionRequestContext(generate_data);
     const isClaudeMessagesRequest = usesClaudeMessagesSemantics(generate_data, requestContext.model);
 
-    const response = await generateChatCompletion(generate_data, { signal });
+    const response = await fetchChatCompletion({
+        method: 'POST',
+        body: JSON.stringify(generate_data),
+        headers: getRequestHeaders(),
+        signal: signal,
+    });
 
     if (!response.ok) {
         tryParseStreamingError(response, await response.text());

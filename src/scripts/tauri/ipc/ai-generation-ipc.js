@@ -32,6 +32,7 @@ import { hostInvoke } from '../host-invoke.js';
  * }} AiGenerationIpcDeps
  * @typedef {{
  *   signal?: AbortSignal | null | undefined;
+ *   fetchRewrite?: TauriTavernFetchRewriteTrace | undefined;
  * }} AiGenerationRequestOptions
  */
 
@@ -426,6 +427,9 @@ function createBoundAiGenerationIpc(runtime) {
     function generateChatCompletion(payload, options = {}) {
         const normalizedPayload = copyGenerationPayload(payload);
         delete normalizedPayload._tauritavern_fetch_rewrite;
+        if (options?.fetchRewrite) {
+            normalizedPayload._tauritavern_fetch_rewrite = options.fetchRewrite;
+        }
 
         return generation.generate({
             payload: normalizedPayload,
