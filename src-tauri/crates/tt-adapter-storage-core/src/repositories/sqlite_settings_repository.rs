@@ -11,6 +11,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use super::cleanup_verified_legacy_json_files;
 use crate::commit_stage::{CommitSessions, PageGeneration};
 use crate::file_system::list_files_with_extension_blocking;
 use crate::preset_file_naming::load_named_preset_files;
@@ -19,13 +20,15 @@ use crate::repositories::settings_fields::{
 };
 use crate::repositories::sqlite_preset_repository::{
     ALL_PRESET_TYPES, META_LEGACY_PRESETS_MIGRATED, preset_type_db_key, preset_type_from_db_key,
+    validate_preset_name,
 };
 use crate::sillytavern_sorting::{
-    compare_js_default, compare_sillytavern_name, sort_paths_by_file_name_js_default,
-    sort_strings_sillytavern_name,
+    compare_js_default, compare_sillytavern_name, sort_strings_sillytavern_name,
 };
-use crate::sqlite::migration::{finalize_sha256_hex, sha256_hex};
-use crate::sqlite::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_vec};
+use crate::sqlite::migration::{file_mtime_ms, finalize_sha256_hex, sha256_hex};
+use crate::sqlite::{
+    SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_optional, query_vec,
+};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -51,17 +54,7 @@ const CORE_INDEX: usize = 4;
 const LEGACY_TEMPLATE_GLOBAL_VARS_KEY: &str = "template_global_vars";
 const MAX_SETTINGS_SNAPSHOTS: i64 = 50;
 
-const FS_PRESET_DIRECTORIES: &[&str] = &[
-    "KoboldAI Settings",
-    "NovelAI Settings",
-    "OpenAI Settings",
-    "TextGen Settings",
-    "movingUI",
-    "instruct",
-    "context",
-    "sysprompt",
-    "reasoning",
-];
+pub const META_LEGACY_MOVING_UI_MIGRATED: &str = "moving_ui_legacy_files_migrated_v9";
 
 type DefaultSettingsLoader = Arc<dyn Fn() -> Result<JsonDocument, DomainError> + Send + Sync>;
 type GlobalVariablesMap = serde_json::Map<String, Value>;
@@ -596,28 +589,275 @@ impl SqliteSettingsRepository {
         })
     }
 
-    async fn read_fs_presets(&self, dir_name: &str) -> Result<Vec<Box<RawValue>>, DomainError> {
-        let dir = self.user_dir.join(dir_name);
-        tokio::task::spawn_blocking(move || {
-            let mut paths = list_files_with_extension_blocking(&dir, "json")?;
-            sort_paths_by_file_name_js_default(&mut paths)?;
-            let mut out = Vec::with_capacity(paths.len());
-            for path in paths {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        if let Ok(raw) = RawValue::from_string(text)
-                            && raw.get().trim_start().starts_with('{')
-                        {
-                            out.push(raw);
-                        }
-                    }
-                    Err(e) => tracing::warn!("Failed to read preset {}: {e}", path.display()),
+    /// Idempotently imports legacy on-disk `<user_dir>/movingUI/*.json` presets into
+    /// SQLite `moving_ui_presets`, records `META_LEGACY_MOVING_UI_MIGRATED = "1"` in the
+    /// same transaction, and post-commit removes ONLY those verified-migrated regular JSON
+    /// files whose exact content is stored in SQLite (leaving corrupt, non-JSON, and
+    /// divergent files untouched).
+    pub async fn migrate_legacy_moving_ui_files(&self) -> Result<usize, DomainError> {
+        let already_migrated = self
+            .library
+            .read_async(|conn| {
+                let marker: Option<String> = query_optional(
+                    conn,
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [META_LEGACY_MOVING_UI_MIGRATED],
+                    |row| row.get(0),
+                    "Check legacy movingUI migration marker",
+                )?;
+                Ok(marker.as_deref() == Some("1"))
+            })
+            .await?;
+        if already_migrated {
+            super::recover_interrupted_legacy_json_claims(self.user_dir.clone()).await;
+            return Ok(0);
+        }
+
+        struct StagedMovingUiFile {
+            name: String,
+            raw_json: String,
+            mtime_ms: i64,
+            path: PathBuf,
+            byte_len: u64,
+            sha256: String,
+            eligible_for_cleanup: bool,
+        }
+
+        let dir = self.user_dir.join("movingUI");
+        let root_for_scan = self.user_dir.clone();
+        let staged = tokio::task::spawn_blocking(move || -> Result<Vec<StagedMovingUiFile>, DomainError> {
+            let dir_is_symlink = match std::fs::symlink_metadata(&dir) {
+                Ok(meta) => meta.file_type().is_symlink(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
                 }
+                Err(error) => {
+                    return Err(DomainError::InternalError(format!(
+                        "Failed to inspect movingUI directory '{}': {error}",
+                        dir.display()
+                    )));
+                }
+            };
+            match std::fs::metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(DomainError::InternalError(format!(
+                        "MovingUI directory path '{}' exists but is not a directory",
+                        dir.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => {
+                    return Err(DomainError::InternalError(format!(
+                        "Failed to inspect movingUI directory '{}': {error}",
+                        dir.display()
+                    )));
+                }
+            }
+            let canon_root = std::fs::canonicalize(&root_for_scan).ok();
+
+            let entries = std::fs::read_dir(&dir).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to read movingUI directory '{}': {error}",
+                    dir.display()
+                ))
+            })?;
+            let mut paths = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to enumerate movingUI directory '{}': {error}",
+                        dir.display()
+                    ))
+                })?;
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let file_type = entry.file_type().map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to inspect entry type for '{}': {error}",
+                        path.display()
+                    ))
+                })?;
+                let is_file = if file_type.is_file() {
+                    true
+                } else if file_type.is_symlink() {
+                    std::fs::metadata(&path)
+                        .map_err(|error| {
+                            DomainError::InternalError(format!(
+                                "Failed to resolve symlink movingUI preset '{}': {error}",
+                                path.display()
+                            ))
+                        })?
+                        .is_file()
+                } else {
+                    false
+                };
+                if is_file {
+                    let eligible_for_cleanup = !dir_is_symlink
+                        && file_type.is_file()
+                        && !file_type.is_symlink()
+                        && canon_root.as_deref().is_some_and(|cr| {
+                            super::is_verified_contained_regular_file(&root_for_scan, cr, &path)
+                        });
+                    paths.push((path, eligible_for_cleanup));
+                }
+            }
+            paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut out = Vec::with_capacity(paths.len());
+            for (path, eligible_for_cleanup) in paths {
+                let Some(stem) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipped legacy movingUI preset with invalid filename during SQLite migration"
+                    );
+                    continue;
+                };
+                let bytes = std::fs::read(&path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to read legacy movingUI preset '{}': {error}",
+                        path.display()
+                    ))
+                })?;
+                let Ok(raw_json) = String::from_utf8(bytes) else {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipped non-UTF-8 legacy movingUI preset during SQLite migration"
+                    );
+                    continue;
+                };
+                let is_valid_object = raw_json.trim_start().starts_with('{')
+                    && serde_json::from_str::<serde::de::IgnoredAny>(&raw_json).is_ok();
+                if !is_valid_object {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipped invalid legacy movingUI preset JSON during SQLite migration"
+                    );
+                    continue;
+                }
+                let byte_len = raw_json.len() as u64;
+                let digest = sha256_hex(raw_json.as_bytes());
+                let mtime_ms = file_mtime_ms(&path);
+                out.push(StagedMovingUiFile {
+                    name: stem.to_owned(),
+                    raw_json,
+                    mtime_ms,
+                    path,
+                    byte_len,
+                    sha256: digest,
+                    eligible_for_cleanup,
+                });
             }
             Ok(out)
         })
         .await
-        .map_err(|e| DomainError::InternalError(format!("Preset read task failed: {e}")))?
+        .map_err(|error| {
+            DomainError::InternalError(format!("MovingUI legacy migration scan failed: {error}"))
+        })??;
+
+        let (imported, cleanup_candidates) = self
+            .library
+            .tx_async(move |tx| {
+                let marker: Option<String> = query_optional(
+                    tx,
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [META_LEGACY_MOVING_UI_MIGRATED],
+                    |row| row.get(0),
+                    "Check legacy movingUI migration marker inside transaction",
+                )?;
+                if marker.as_deref() == Some("1") {
+                    return Ok((0usize, Vec::new()));
+                }
+
+                let mut imported = 0usize;
+                let mut cleanup_candidates: Vec<(PathBuf, u64, String)> = Vec::new();
+                for item in staged {
+                    let affected = exec(
+                        tx,
+                        "INSERT OR IGNORE INTO moving_ui_presets (name, raw_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3)",
+                        params![&item.name, &item.raw_json, item.mtime_ms],
+                        "Import legacy movingUI preset into SQLite",
+                    )?;
+                    imported += affected;
+
+                    let stored_raw: Option<String> = query_optional(
+                        tx,
+                        "SELECT raw_json FROM moving_ui_presets WHERE name = ?1",
+                        [&item.name],
+                        |row| row.get(0),
+                        "Verify migrated movingUI preset in SQLite",
+                    )?;
+                    if item.eligible_for_cleanup
+                        && stored_raw.as_deref() == Some(item.raw_json.as_str())
+                    {
+                        cleanup_candidates.push((item.path, item.byte_len, item.sha256));
+                    }
+                }
+
+                exec(
+                    tx,
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '1')",
+                    [META_LEGACY_MOVING_UI_MIGRATED],
+                    "Record legacy movingUI migration marker",
+                )?;
+                Ok((imported, cleanup_candidates))
+            })
+            .await?;
+
+        cleanup_verified_legacy_json_files(self.user_dir.clone(), cleanup_candidates).await;
+        Ok(imported)
+    }
+
+    /// Inserts a bundled default movingUI preset row into SQLite `moving_ui_presets`
+    /// if no row with `name` already exists (`INSERT OR IGNORE`), preserving any
+    /// existing user edits.
+    pub async fn seed_moving_ui_preset_if_absent_in_library(
+        library: &Arc<SqliteLibrary>,
+        name: &str,
+        raw_json: &str,
+    ) -> Result<bool, DomainError> {
+        let name = validate_preset_name(name)?.to_owned();
+        JsonDocument::parse(raw_json.as_bytes()).map_err(|error| {
+            DomainError::InvalidData(format!(
+                "Invalid default movingUI preset JSON for '{name}': {error}"
+            ))
+        })?;
+        let raw_json = raw_json.to_owned();
+        let now = now_epoch_ms();
+        let affected = library
+            .tx_async(move |tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO moving_ui_presets (name, raw_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![name, raw_json, now],
+                )
+                .map_err(|e| map_sqlite_error("Seed default movingUI preset into SQLite", e))
+            })
+            .await?;
+        Ok(affected > 0)
+    }
+
+    fn raw_objects_from_named_rows(mut items: Vec<(String, String)>) -> Vec<Box<RawValue>> {
+        items
+            .sort_by(|a, b| compare_js_default(&format!("{}.json", a.0), &format!("{}.json", b.0)));
+        let mut out = Vec::with_capacity(items.len());
+        for (_, text) in items {
+            if let Ok(raw) = RawValue::from_string(text)
+                && raw.get().trim_start().starts_with('{')
+            {
+                out.push(raw);
+            }
+        }
+        out
     }
 
     async fn read_merged_presets(
@@ -846,7 +1086,7 @@ impl SqliteSettingsRepository {
         self.library
             .read_async(move |conn| {
                 let sql = format!("SELECT name, raw_json FROM {table}");
-                let mut items: Vec<(String, String)> = query_vec(
+                let items: Vec<(String, String)> = query_vec(
                     conn,
                     &sql,
                     [],
@@ -857,18 +1097,7 @@ impl SqliteSettingsRepository {
                         "Collect table objects",
                     ],
                 )?;
-                items.sort_by(|a, b| {
-                    compare_js_default(&format!("{}.json", a.0), &format!("{}.json", b.0))
-                });
-                let mut out = Vec::with_capacity(items.len());
-                for (_, text) in items {
-                    if let Ok(raw) = RawValue::from_string(text)
-                        && raw.get().trim_start().starts_with('{')
-                    {
-                        out.push(raw);
-                    }
-                }
-                Ok(out)
+                Ok(Self::raw_objects_from_named_rows(items))
             })
             .await
     }
@@ -1466,6 +1695,7 @@ impl SettingsRepository for SqliteSettingsRepository {
                     "SELECT section, sha256, updated_at_ms FROM settings_sections ORDER BY section",
                     "SELECT name, LENGTH(raw_json), updated_at_ms FROM themes ORDER BY name",
                     "SELECT name, LENGTH(raw_json), updated_at_ms FROM quick_replies ORDER BY name",
+                    "SELECT name, raw_json, updated_at_ms FROM moving_ui_presets ORDER BY name ASC",
                     "SELECT name, revision, updated_at_ms FROM world_books ORDER BY name",
                 ] {
                     let mut stmt = conn
@@ -1554,8 +1784,8 @@ impl SettingsRepository for SqliteSettingsRepository {
                 hasher.update([0xffu8]);
 
                 // 2. Remaining filesystem directories & physical User Avatars
-                // Once legacy flat presets are migrated into SQLite v8, only `movingUI` remains
-                // filesystem-backed so leftover flat preset files cannot skew the aggregate signature.
+                // Once legacy flat presets and movingUI presets are migrated into SQLite,
+                // ZERO preset directories are scanned on disk (only `User Avatars` remains).
                 let legacy_migrated = conn
                     .query_row(
                         "SELECT value FROM schema_meta WHERE key = ?1",
@@ -1566,13 +1796,29 @@ impl SettingsRepository for SqliteSettingsRepository {
                     .map_err(|e| map_sqlite_error("Check legacy preset migration marker", e))?
                     .as_deref()
                     == Some("1");
+                let moving_ui_migrated = conn
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key = ?1",
+                        [META_LEGACY_MOVING_UI_MIGRATED],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check legacy movingUI migration marker", e))?
+                    .as_deref()
+                    == Some("1");
                 let mut fs_entries: Vec<(String, u64, u128)> = Vec::new();
-                if legacy_migrated {
-                    collect_fs_sig(&user_dir, "movingUI", true, &mut fs_entries)?;
-                } else {
-                    for dir_name in FS_PRESET_DIRECTORIES {
-                        collect_fs_sig(&user_dir, dir_name, true, &mut fs_entries)?;
+                if !legacy_migrated {
+                    for preset_type in &ALL_PRESET_TYPES {
+                        collect_fs_sig(
+                            &user_dir,
+                            preset_type.directory_name(),
+                            true,
+                            &mut fs_entries,
+                        )?;
                     }
+                }
+                if !moving_ui_migrated {
+                    collect_fs_sig(&user_dir, "movingUI", true, &mut fs_entries)?;
                 }
                 collect_fs_sig(&user_dir, "User Avatars", false, &mut fs_entries)?;
                 fs_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1593,7 +1839,78 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     async fn get_moving_ui_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_fs_presets("movingUI").await
+        let (mut items, moving_ui_migrated): (Vec<(String, String)>, bool) = self
+            .library
+            .read_async(|conn| {
+                let rows = query_vec(
+                    conn,
+                    "SELECT name, raw_json FROM moving_ui_presets",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    [
+                        "Prepare read moving_ui_presets",
+                        "Query moving_ui_presets",
+                        "Collect moving_ui_presets",
+                    ],
+                )?;
+                let migrated: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key = ?1",
+                        [META_LEGACY_MOVING_UI_MIGRATED],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check legacy movingUI migration marker", e))?;
+                Ok((rows, migrated.as_deref() == Some("1")))
+            })
+            .await?;
+
+        if moving_ui_migrated {
+            // Once startup migration has completed, SQLite `moving_ui_presets` is strictly
+            // authoritative: zero disk scan and deleted presets never resurrect.
+            return Ok(Self::raw_objects_from_named_rows(items));
+        }
+
+        let mut seen_names: HashSet<String> = items.iter().map(|(name, _)| name.clone()).collect();
+        let dir = self.user_dir.join("movingUI");
+        let legacy_files = tokio::task::spawn_blocking(move || {
+            let paths = list_files_with_extension_blocking(&dir, "json")?;
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some(stem) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        if RawValue::from_string(text.clone())
+                            .is_ok_and(|raw| raw.get().trim_start().starts_with('{'))
+                        {
+                            out.push((stem.to_owned(), text));
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        "Failed to read legacy movingUI preset {}: {e}",
+                        path.display()
+                    ),
+                }
+            }
+            Ok::<_, DomainError>(out)
+        })
+        .await
+        .map_err(|e| {
+            DomainError::InternalError(format!("MovingUI preset read task failed: {e}"))
+        })??;
+
+        for (name, text) in legacy_files {
+            if seen_names.insert(name.clone()) {
+                items.push((name, text));
+            }
+        }
+        Ok(Self::raw_objects_from_named_rows(items))
     }
 
     async fn get_quick_reply_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
@@ -2461,5 +2778,223 @@ mod tests {
 
         writer.await.unwrap();
         reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_moving_ui_files_cleans_up_verified_serves_sqlite_and_invalidates_signature()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("default-user");
+        let moving_ui_dir = user_dir.join("movingUI");
+        tokio::fs::create_dir_all(&moving_ui_dir).await.unwrap();
+
+        tokio::fs::write(
+            moving_ui_dir.join("Compact.json"),
+            r#"{"name":"Compact","movingUIState":{"left":10}}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            moving_ui_dir.join("Existing.json"),
+            r#"{"name":"Existing","movingUIState":{"source":"disk"}}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(moving_ui_dir.join("Corrupt.json"), "{broken-json")
+            .await
+            .unwrap();
+        tokio::fs::write(moving_ui_dir.join("NotAnObject.json"), "[1, 2, 3]")
+            .await
+            .unwrap();
+        tokio::fs::write(moving_ui_dir.join("readme.txt"), "keep non-json")
+            .await
+            .unwrap();
+
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        // Pre-seed a newer SQLite edit for "Existing" to verify INSERT OR IGNORE wins.
+        library
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO moving_ui_presets (name, raw_json, updated_at_ms)
+                     VALUES ('Existing', '{\"name\":\"Existing\",\"movingUIState\":{\"source\":\"sqlite\"}}', 1000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed existing moving_ui_preset", e))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let settings_repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            user_dir.clone(),
+            JsonDocument::parse(b"{}").unwrap(),
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        // Before migration, get_moving_ui_presets merges SQLite (winning on "Existing") with unmigrated disk ("Compact").
+        let pre_migration = settings_repo.get_moving_ui_presets().await.unwrap();
+        let pre_values: Vec<Value> = pre_migration
+            .iter()
+            .map(|r| serde_json::from_str(r.get()).unwrap())
+            .collect();
+        assert_eq!(pre_values.len(), 2);
+        assert_eq!(pre_values[0]["name"], "Compact");
+        assert_eq!(pre_values[1]["name"], "Existing");
+        assert_eq!(pre_values[1]["movingUIState"]["source"], "sqlite");
+
+        // Run migration: imports "Compact", preserves SQLite "Existing", sets marker, and cleans up ONLY verified imported file.
+        let imported = settings_repo
+            .migrate_legacy_moving_ui_files()
+            .await
+            .expect("migrate legacy movingUI");
+        assert_eq!(imported, 1);
+        assert_eq!(
+            library
+                .get_meta(META_LEGACY_MOVING_UI_MIGRATED)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(
+            !moving_ui_dir.join("Compact.json").exists(),
+            "verified imported Compact.json should be cleaned up post-commit"
+        );
+        assert!(
+            moving_ui_dir.join("Existing.json").exists(),
+            "divergent legacy file Existing.json must remain untouched"
+        );
+        assert!(
+            moving_ui_dir.join("Corrupt.json").exists(),
+            "corrupt JSON file must remain untouched"
+        );
+        assert!(
+            moving_ui_dir.join("NotAnObject.json").exists(),
+            "non-object JSON file must remain untouched"
+        );
+        assert!(
+            moving_ui_dir.join("readme.txt").exists(),
+            "non-JSON file must remain untouched"
+        );
+
+        // Second migration is an idempotent no-op.
+        assert_eq!(
+            settings_repo
+                .migrate_legacy_moving_ui_files()
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Deleting "Compact" from SQLite must NEVER resurrect even if a flat file reappears on disk.
+        let sig_before_delete = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        library
+            .with_write(|conn| {
+                conn.execute("DELETE FROM moving_ui_presets WHERE name = 'Compact'", [])
+                    .map_err(|e| map_sqlite_error("delete Compact moving_ui_preset", e))?;
+                Ok(())
+            })
+            .unwrap();
+        tokio::fs::write(
+            moving_ui_dir.join("Compact.json"),
+            r#"{"name":"Compact","movingUIState":{"resurrected":true}}"#,
+        )
+        .await
+        .unwrap();
+
+        let post_delete = settings_repo.get_moving_ui_presets().await.unwrap();
+        assert_eq!(post_delete.len(), 1);
+        let remaining: Value = serde_json::from_str(post_delete[0].get()).unwrap();
+        assert_eq!(remaining["name"], "Existing");
+        assert_eq!(remaining["movingUIState"]["source"], "sqlite");
+
+        // Aggregate signature reflects SQLite `moving_ui_presets` deletion and edits, and ignores post-migration disk churn.
+        let sig_after_delete = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        assert_ne!(sig_before_delete, sig_after_delete);
+
+        tokio::fs::write(
+            moving_ui_dir.join("IgnoredGhost.json"),
+            r#"{"name":"IgnoredGhost","movingUIState":{}}"#,
+        )
+        .await
+        .unwrap();
+        let sig_after_disk_churn = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        assert_eq!(
+            sig_after_delete, sig_after_disk_churn,
+            "post-migration disk files under movingUI must not affect aggregate signature"
+        );
+
+        library
+            .with_write(|conn| {
+                conn.execute(
+                    "UPDATE moving_ui_presets SET raw_json = ?1, updated_at_ms = 2000 WHERE name = 'Existing'",
+                    [r#"{"name":"Existing","movingUIState":{"source":"sqlite-v2"}}"#],
+                )
+                .map_err(|e| map_sqlite_error("update Existing moving_ui_preset", e))?;
+                Ok(())
+            })
+            .unwrap();
+        let sig_after_sqlite_update = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        assert_ne!(sig_after_disk_churn, sig_after_sqlite_update);
+    }
+
+    #[tokio::test]
+    async fn moving_ui_migration_never_deletes_files_through_parent_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        let user_dir = data_root.join("default-user");
+        let external_dir = temp.path().join("external-moving-ui");
+        tokio::fs::create_dir_all(&user_dir).await.unwrap();
+        tokio::fs::create_dir_all(&external_dir).await.unwrap();
+
+        let external_file = external_dir.join("ExternalLayout.json");
+        let payload = r#"{"name":"ExternalLayout","movingUIState":{"external":true}}"#;
+        tokio::fs::write(&external_file, payload).await.unwrap();
+
+        let symlink_moving_ui = user_dir.join("movingUI");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_dir, &symlink_moving_ui).expect("symlink dir");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&external_dir, &symlink_moving_ui).expect("symlink dir");
+
+        let library = SqliteLibrary::open(&data_root).expect("open sqlite");
+        let settings_repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            user_dir.clone(),
+            JsonDocument::parse(b"{}").unwrap(),
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        let migrated = settings_repo
+            .migrate_legacy_moving_ui_files()
+            .await
+            .expect("migration succeeds");
+        assert_eq!(migrated, 1, "should import valid preset from symlinked dir");
+        assert!(
+            external_file.is_file(),
+            "external file outside protected root MUST NOT be deleted via symlinked movingUI dir"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&external_file).await.unwrap(),
+            payload
+        );
+
+        let presets = settings_repo.get_moving_ui_presets().await.unwrap();
+        assert_eq!(presets.len(), 1);
     }
 }

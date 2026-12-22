@@ -1,6 +1,6 @@
-import { getRequestHeaders } from '../../../script.js';
 import { SECRET_KEYS } from '../../secrets.js';
 import { Popup } from '../../popup.js';
+import { invokeTtsAction } from '../../tauri/ipc/tts-ipc.js';
 import { initVoiceMap, saveTtsProviderSettings } from './index.js';
 import { BaseTtsProvider } from './tts-provider-base.js';
 
@@ -152,16 +152,12 @@ class VolcengineTtsProvider extends BaseTtsProvider {
 
     async fetchTtsGeneration(text, voice_speaker) {
         console.info(`Generating new TTS for voice_id ${voice_speaker}`);
-        const response = await fetch('/api/volcengine/generate-voice', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                provider_endpoint: this.settings.provider_endpoint,
-                resource_id: this.settings.resource_id,
-                text,
-                voice_speaker,
-                speed: this.settings.speed,
-            }),
+        const response = await invokeTtsAction('volcengine/generate-voice', {
+            provider_endpoint: this.settings.provider_endpoint,
+            resource_id: this.settings.resource_id,
+            text,
+            voice_speaker,
+            speed: this.settings.speed,
         });
         if (!response.ok) {
             const errorText = await response.text();

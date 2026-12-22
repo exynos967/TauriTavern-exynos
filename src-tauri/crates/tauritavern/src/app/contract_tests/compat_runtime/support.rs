@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedMutexGuard};
 
 use super::super::*;
-use tt_adapter_provider_http::ProviderWirePayloadBuilder;
+use tt_adapter_llm_http::ProviderWirePayloadBuilder;
 use tt_adapter_storage_core::{SqlitePromptCacheRepository, SqliteScriptRepository};
 use tt_application::services::chat_commit_service::ChatCommitService;
 use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::context_compiler_service::CompileChatContextRequest;
 use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::prompt_template_service::{
-    PromptTemplateService, lock_host_variable_scope,
+    HostVariableScopeCoordinator, PromptTemplateService,
 };
 use tt_application::services::script_service::ScriptService;
 use tt_application::services::tavern_helper_service::TavernHelperService;
@@ -699,27 +699,6 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
         self.inner.find_shared_by_name(name).await
     }
 
-    async fn find_shared_with_cached_json(
-        &self,
-        name: &str,
-    ) -> Result<(Arc<Character>, Option<Arc<String>>), DomainError> {
-        if let Some(err) = self.fault_for_name(name) {
-            return Err(err);
-        }
-        self.inner.find_shared_with_cached_json(name).await
-    }
-
-    async fn cache_serialized_json(
-        &self,
-        name: &str,
-        character: &Arc<Character>,
-        serialized_json: Arc<String>,
-    ) -> bool {
-        self.inner
-            .cache_serialized_json(name, character, serialized_json)
-            .await
-    }
-
     async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
         self.inner.find_all(shallow).await
     }
@@ -810,6 +789,35 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
 
     async fn read_character_card_json(&self, name: &str) -> Result<String, DomainError> {
         self.inner.read_character_card_json(name).await
+    }
+
+    async fn read_character_export_snapshot(
+        &self,
+        name: &str,
+    ) -> Result<tt_ports::repositories::character_repository::CharacterExportSnapshot, DomainError>
+    {
+        self.inner.read_character_export_snapshot(name).await
+    }
+
+    async fn verify_character_export_snapshot_revision(
+        &self,
+        name: &str,
+        snapshot: &tt_ports::repositories::character_repository::CharacterExportSnapshot,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .verify_character_export_snapshot_revision(name, snapshot)
+            .await
+    }
+
+    async fn export_character_png_bytes_from_snapshot(
+        &self,
+        name: &str,
+        snapshot: &tt_ports::repositories::character_repository::CharacterExportSnapshot,
+        character_card_json: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.inner
+            .export_character_png_bytes_from_snapshot(name, snapshot, character_card_json)
+            .await
     }
 
     async fn export_character_png_bytes(
@@ -1131,10 +1139,10 @@ pub(super) fn build_test_tavern_helper(
         fixture.chat_repository.clone(),
         fixture.chat_repository.clone(),
     ));
-    let chat_commit_service = Arc::new(ChatCommitService::new(
-        fixture.chat_repository.clone(),
-        chat_history_coordinator,
-    ));
+    let chat_commit_service = Arc::new(
+        ChatCommitService::new(fixture.chat_repository.clone(), chat_history_coordinator)
+            .with_host_scope_coordinator(fixture.host_scope_coordinator.clone()),
+    );
     TavernHelperService::new(
         fixture.chat_state_service.clone(),
         fixture.world_info_engine.clone(),
@@ -1154,6 +1162,8 @@ pub(super) fn build_test_tavern_helper(
         generation_runtime,
         fixture.llm_connection_service.clone(),
     )
+    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone())
+    .with_compiled_turn_coordinator(fixture.compiled_turn_coordinator.clone())
 }
 
 pub(super) fn build_test_script_service(
@@ -1162,11 +1172,14 @@ pub(super) fn build_test_script_service(
     let script_repo: Arc<dyn ScriptRepository> = Arc::new(SqliteScriptRepository::new(Arc::clone(
         &fixture.sqlite_library,
     )));
-    let script_svc = Arc::new(ScriptService::new(
-        Arc::clone(&script_repo),
-        fixture.character_repository.clone(),
-        fixture.preset_repository.clone(),
-    ));
+    let script_svc = Arc::new(
+        ScriptService::new(
+            Arc::clone(&script_repo),
+            fixture.character_repository.clone(),
+            fixture.preset_repository.clone(),
+        )
+        .with_host_scope_coordinator(fixture.host_scope_coordinator.clone()),
+    );
     (script_repo, script_svc)
 }
 
@@ -1194,7 +1207,8 @@ pub(super) fn build_test_character_service_with_repo(
         fixture.world_info_repository.clone(),
         lifecycle_svc,
         chat_coord,
-    );
+    )
+    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone());
     match script_service {
         Some(svc) => service.with_script_service(svc),
         None => service,
@@ -1229,6 +1243,7 @@ pub(super) fn build_test_prompt_template_service(
         fixture.chat_repository.clone(),
     )
     .with_context_repositories(preset_repo, fixture.settings_repository.clone())
+    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone())
 }
 
 pub(super) fn build_test_worldinfo_engine(
@@ -1417,10 +1432,14 @@ pub(super) async fn resolve_chat_commits_until_terminal(
     }
 }
 
-/// Performs a single synchronous poll of `lock_host_variable_scope` without yielding or sleeping:
-/// returns `Some(guard)` immediately if unlocked, or `None` if another task currently holds the lock.
-pub(super) fn try_lock_host_variable_scope_now(scope_key: &str) -> Option<OwnedMutexGuard<()>> {
-    let fut = tokio::task::unconstrained(lock_host_variable_scope(scope_key));
+/// Performs a single synchronous poll of `HostVariableScopeCoordinator::lock_scope` without
+/// yielding or sleeping: returns `Some(guard)` immediately if unlocked, or `None` if another
+/// task currently holds the lock.
+pub(super) fn try_lock_host_variable_scope_now(
+    coordinator: &HostVariableScopeCoordinator,
+    scope_key: &str,
+) -> Option<OwnedMutexGuard<()>> {
+    let fut = tokio::task::unconstrained(coordinator.lock_scope(scope_key));
     tokio::pin!(fut);
     let mut cx = Context::from_waker(Waker::noop());
     match fut.poll(&mut cx) {

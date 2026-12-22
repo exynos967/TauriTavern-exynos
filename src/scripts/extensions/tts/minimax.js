@@ -1,6 +1,6 @@
 import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from './index.js';
-import { getRequestHeaders } from '../../../script.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
+import { invokeTtsAction } from '../../tauri/ipc/tts-ipc.js';
 import { getBase64Async } from '../../utils.js';
 import { BaseTtsProvider } from './tts-provider-base.js';
 
@@ -607,11 +607,7 @@ class MiniMaxTtsProvider extends BaseTtsProvider {
         });
 
         try {
-            const response = await fetch('/api/minimax/generate-voice', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify(requestBody),
-            });
+            const response = await invokeTtsAction('minimax/generate-voice', requestBody);
 
             if (!response.ok) {
                 let errorMessage = `HTTP ${response.status}`;

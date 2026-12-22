@@ -78,7 +78,9 @@ class EdgeTtsProvider extends BaseTtsProvider {
 
     doFetch(url, options) {
         if (this.settings.provider === EDGE_TTS_PROVIDER.extras) return doExtrasFetch(url, options);
-        if (this.settings.provider === EDGE_TTS_PROVIDER.plugin) return fetch(url, options);
+        if (this.settings.provider === EDGE_TTS_PROVIDER.plugin) {
+            throw new Error('Edge TTS Server plugin is not available in TauriTavern.');
+        }
         throw new Error('Invalid TTS Provider');
     }
 
@@ -89,7 +91,7 @@ class EdgeTtsProvider extends BaseTtsProvider {
             return url.toString();
         }
         if (this.settings.provider === EDGE_TTS_PROVIDER.plugin) {
-            return `/api/plugins/edge-tts/${action}`;
+            throw new Error('Edge TTS Server plugin is not available in TauriTavern.');
         }
         throw new Error('Invalid TTS Provider');
     }
@@ -98,20 +100,12 @@ class EdgeTtsProvider extends BaseTtsProvider {
         if (this.settings.provider === EDGE_TTS_PROVIDER.extras && !modules.includes('edge-tts')) {
             throw new Error('Edge TTS module not loaded. Add edge-tts to enable-modules and restart the Extras API.');
         }
-        if (this.settings.provider === EDGE_TTS_PROVIDER.plugin && !this.isPluginAvailable()) {
-            throw new Error('Edge TTS Server plugin not loaded. Install it from https://github.com/SillyTavern/SillyTavern-EdgeTTS-Plugin and restart the SillyTavern server.');
+        if (this.settings.provider === EDGE_TTS_PROVIDER.plugin && !(await this.isPluginAvailable())) {
+            throw new Error('Edge TTS Server plugin is not available in TauriTavern.');
         }
     }
 
     async isPluginAvailable() {
-        try {
-            const result = await fetch('/api/plugins/edge-tts/probe', {
-                method: 'POST',
-                headers: getRequestHeaders({ omitContentType: true }),
-            });
-            return result.ok;
-        } catch {
-            return false;
-        }
+        return false;
     }
 }

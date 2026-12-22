@@ -23,7 +23,7 @@ class GoogleTranslateTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsVoiceObjects() {
-        const response = await this.postTtsApi('/api/google/list-voices', {}, { toastOnError: false });
+        const response = await this.postTtsApi('google/list-voices', {}, { toastOnError: false });
         const responseJson = await response.json();
         return Object.entries(responseJson)
             .sort((a, b) => a[1].localeCompare(b[1]))
@@ -35,7 +35,7 @@ class GoogleTranslateTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsGeneration(text, voiceId) {
-        return await this.postTtsApi('/api/google/generate-voice', {
+        return await this.postTtsApi('google/generate-voice', {
             text: splitRecursive(text, 200),
             voice: voiceId,
         });

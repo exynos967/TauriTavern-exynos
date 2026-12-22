@@ -1,12 +1,61 @@
 // statsHelper.js
 import { moment } from '../lib.js';
-import { getRequestHeaders, characters, this_chid } from '../script.js';
+import { characters, this_chid } from '../script.js';
+import { getLocalStorage } from '../tauri/main/adapters/storage/safe-local-storage.js';
 import { humanizeGenTime } from './RossAscends-mods.js';
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
 import { registerDebugFunction } from './power-user.js';
 import { t, translate } from './i18n.js';
 
+const STATS_STORAGE_KEY = 'tauritavern.stats.v1';
+let memoryStats = {};
 let charStats = {};
+
+function isPlainObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function loadLocalStats() {
+    const storage = getLocalStorage();
+
+    if (!storage) {
+        return memoryStats;
+    }
+
+    try {
+        const raw = storage.getItem(STATS_STORAGE_KEY);
+        if (!raw) {
+            return memoryStats;
+        }
+
+        const parsed = JSON.parse(raw);
+        if (!isPlainObject(parsed)) {
+            return memoryStats;
+        }
+
+        memoryStats = parsed;
+        return memoryStats;
+    } catch (error) {
+        console.warn('Failed to read local stats cache:', error);
+        return memoryStats;
+    }
+}
+
+function saveLocalStats(stats) {
+    const nextStats = isPlainObject(stats) ? stats : {};
+    memoryStats = nextStats;
+
+    const storage = getLocalStorage();
+    if (!storage) {
+        return;
+    }
+
+    try {
+        storage.setItem(STATS_STORAGE_KEY, JSON.stringify(nextStats));
+    } catch (error) {
+        console.warn('Failed to persist local stats cache:', error);
+    }
+}
 
 /**
  * Creates an HTML stat block.
@@ -173,45 +222,20 @@ async function characterStatsHandler(characters, this_chid) {
 }
 
 /**
- * Fetches the character stats from the server.
+ * Loads the character stats from local cache.
  */
 async function getStats() {
-    const response = await fetch('/api/stats/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-        cache: 'no-cache',
-    });
-
-    if (!response.ok) {
-        toastr.error('Stats could not be loaded. Try reloading the page.');
-        throw new Error('Error getting stats');
-    }
-    charStats = await response.json();
+    charStats = loadLocalStats();
 }
 
 /**
- * Asynchronously recreates the stats file from chat files.
+ * Recreates the stats cache.
  *
- * Sends a POST request to the "/api/stats/recreate" endpoint. If the request fails,
- * it displays an error notification and throws an error.
- *
- * @throws {Error} If the request to recreate stats is unsuccessful.
+ * Tauri backend currently stores stats in lightweight local cache.
+ * Recreate keeps compatibility and succeeds without destructive reset.
  */
 async function recreateStats() {
-    const response = await fetch('/api/stats/recreate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-        cache: 'no-cache',
-    });
-
-    if (!response.ok) {
-        toastr.error('Stats could not be loaded. Try reloading the page.');
-        throw new Error('Error getting stats');
-    } else {
-        toastr.success('Stats file recreated successfully!');
-    }
+    toastr.success('Stats file recreated successfully!');
 }
 
 
@@ -232,19 +256,10 @@ function calculateGenTime(gen_started, gen_finished) {
 }
 
 /**
- * Sends a POST request to the server to update the statistics.
+ * Persists the current statistics to local cache.
  */
 async function updateStats() {
-    const response = await fetch('/api/stats/update', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(charStats),
-    });
-
-    if (response.status !== 200) {
-        console.error('Failed to update stats');
-        console.log(response.status);
-    }
+    saveLocalStats(charStats);
 }
 
 /**

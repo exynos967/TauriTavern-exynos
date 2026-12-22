@@ -410,7 +410,10 @@ fn should_include_user_backup_entry(
         return false;
     }
 
-    if sqlite_authoritative && is_sqlite_owned_preset_json_entry(relative_path) {
+    if sqlite_authoritative
+        && (is_sqlite_owned_preset_json_entry(relative_path)
+            || is_sqlite_owned_character_png_entry(relative_path))
+    {
         return false;
     }
 
@@ -431,12 +434,25 @@ fn should_include_user_backup_entry(
 fn is_sqlite_owned_preset_json_entry(relative_path: &Path) -> bool {
     let components = path_components(relative_path);
     match components.as_slice() {
-        [directory, file_name] => SQLITE_OWNED_PRESET_TYPES.iter().any(|preset_type| {
-            preset_type.directory_name() == directory.as_str()
-                && file_name
-                    .to_ascii_lowercase()
-                    .ends_with(preset_type.extension())
-        }),
+        [directory, file_name] => {
+            let lower_file = file_name.to_ascii_lowercase();
+            let is_standard_preset = SQLITE_OWNED_PRESET_TYPES.iter().any(|preset_type| {
+                preset_type.directory_name() == directory.as_str()
+                    && lower_file.ends_with(preset_type.extension())
+            });
+            let is_moving_ui_preset = directory == "movingUI" && lower_file.ends_with(".json");
+            is_standard_preset || is_moving_ui_preset
+        }
+        _ => false,
+    }
+}
+
+fn is_sqlite_owned_character_png_entry(relative_path: &Path) -> bool {
+    let components = path_components(relative_path);
+    match components.as_slice() {
+        [directory, file_name] if directory == "characters" => {
+            file_name.to_ascii_lowercase().ends_with(".png")
+        }
         _ => false,
     }
 }
@@ -727,21 +743,27 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            user_root.join("movingUI/DeletedLayout.json"),
+            br#"{"name":"DeletedLayout","panel":"right"}"#,
+        )
+        .unwrap();
+        fs::write(
             user_root.join("movingUI/Layout.json"),
-            br#"{"panel":"left"}"#,
+            br#"{"name":"Layout","panel":"left"}"#,
         )
         .unwrap();
 
         let sqlite_kept = br#"{"name":"Kept","temperature":0.9}"#.to_vec();
+        let sqlite_layout = br#"{"name":"Layout","panel":"center"}"#.to_vec();
         let structured_output = temp.path().join("sqlite-user-backup.zip");
         run_export_user_backup_archive(
             &user_root,
             &structured_output,
             false,
-            Some(vec![(
-                "OpenAI Settings/Kept.json".to_string(),
-                sqlite_kept.clone(),
-            )]),
+            Some(vec![
+                ("OpenAI Settings/Kept.json".to_string(), sqlite_kept.clone()),
+                ("movingUI/Layout.json".to_string(), sqlite_layout.clone()),
+            ]),
             &mut |_, _, _| {},
             &|| false,
             |_| Ok(Personas::new()),
@@ -762,6 +784,10 @@ mod tests {
             !structured_names.contains(&"instruct/DeletedInstruct.json".to_string()),
             "deleted physical instruct preset must not leak into SQLite user backup: {structured_names:?}"
         );
+        assert!(
+            !structured_names.contains(&"movingUI/DeletedLayout.json".to_string()),
+            "deleted physical movingUI preset must not leak into SQLite user backup: {structured_names:?}"
+        );
         assert!(structured_names.contains(&"OpenAI Settings/Kept.json".to_string()));
         assert!(structured_names.contains(&"OpenAI Settings/notes.txt".to_string()));
         assert!(structured_names.contains(&"movingUI/Layout.json".to_string()));
@@ -775,6 +801,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept_bytes, sqlite_kept);
+
+        let mut layout_bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut structured_archive.by_name("movingUI/Layout.json").unwrap(),
+            &mut layout_bytes,
+        )
+        .unwrap();
+        assert_eq!(layout_bytes, sqlite_layout);
 
         // Legacy mode (structured_files == None) continues exporting physical preset files from disk.
         let legacy_output = temp.path().join("legacy-user-backup.zip");
@@ -797,6 +831,61 @@ mod tests {
         assert!(legacy_names.contains(&"OpenAI Settings/Deleted.json".to_string()));
         assert!(legacy_names.contains(&"OpenAI Settings/Kept.json".to_string()));
         assert!(legacy_names.contains(&"instruct/DeletedInstruct.json".to_string()));
+        assert!(legacy_names.contains(&"movingUI/DeletedLayout.json".to_string()));
         assert!(legacy_names.contains(&"movingUI/Layout.json".to_string()));
+    }
+
+    #[test]
+    fn user_backup_with_structured_files_excludes_physical_character_pngs_but_keeps_sprites() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let user_root = temp.path().join("default-user");
+        fs::create_dir_all(user_root.join("characters/Alice")).unwrap();
+
+        fs::write(user_root.join("characters/DeletedGhost.png"), b"ghost-png").unwrap();
+        fs::write(user_root.join("characters/Alice.png"), b"pure-avatar-only").unwrap();
+        fs::write(
+            user_root.join("characters/Alice/happy.png"),
+            b"sprite-happy",
+        )
+        .unwrap();
+
+        let projected_alice = b"sqlite-projected-sillytavern-png".to_vec();
+        let structured_output = temp.path().join("sqlite-chars-backup.zip");
+        run_export_user_backup_archive(
+            &user_root,
+            &structured_output,
+            false,
+            Some(vec![(
+                "characters/Alice.png".to_string(),
+                projected_alice.clone(),
+            )]),
+            &mut |_, _, _| {},
+            &|| false,
+            |_| Ok(Personas::new()),
+        )
+        .expect("export sqlite-authoritative character user backup");
+
+        let mut archive = zip::ZipArchive::new(File::open(&structured_output).unwrap()).unwrap();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert!(
+            !names.contains(&"characters/DeletedGhost.png".to_string()),
+            "deleted physical character PNG must not leak into SQLite user backup: {names:?}"
+        );
+        assert!(names.contains(&"characters/Alice.png".to_string()));
+        assert!(
+            names.contains(&"characters/Alice/happy.png".to_string()),
+            "character sprite subdirectories must remain intact: {names:?}"
+        );
+
+        let mut alice_bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("characters/Alice.png").unwrap(),
+            &mut alice_bytes,
+        )
+        .unwrap();
+        assert_eq!(alice_bytes, projected_alice);
     }
 }

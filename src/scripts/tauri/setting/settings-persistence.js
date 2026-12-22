@@ -11,18 +11,22 @@ import {
     serializeSettingsSections,
 } from './settings-sections.js';
 import {
+    cancelPendingGlobalVariablesSaves,
     createDebouncedGlobalVariablesPersister,
     flushGlobalVariables,
     patchGlobalVariablesDelta,
     persistGlobalVariablesSnapshot,
+    registerGlobalVariablesCanceller,
     registerGlobalVariablesFlusher,
 } from './global-variables-persistence.js';
 
 export {
+    cancelPendingGlobalVariablesSaves,
     createDebouncedGlobalVariablesPersister,
     flushGlobalVariables,
     patchGlobalVariablesDelta,
     persistGlobalVariablesSnapshot,
+    registerGlobalVariablesCanceller,
     registerGlobalVariablesFlusher,
 };
 

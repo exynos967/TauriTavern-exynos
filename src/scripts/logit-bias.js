@@ -1,5 +1,5 @@
 import { saveSettingsDebounced } from '../script.js';
-import { getTextTokens } from './tokenizers.js';
+import { getTextTokens, getTextTokensAsync } from './tokenizers.js';
 import { getSortableDelay, uuidv4 } from './utils.js';
 import { cloneTemplateElement } from './templates.js';
 
@@ -101,47 +101,108 @@ function createLogitBiasListItem(entry, logitBias, containerSelector) {
 }
 
 /**
+ * Parses a raw JSON-serialized integer token id list such as "[1, 2, 3]".
+ * @param {string} text Trimmed bias entry text
+ * @returns {number[] | null} Parsed token id array, or null if invalid
+ */
+function parseRawLogitBiasTokenList(text) {
+    try {
+        const tokens = JSON.parse(text);
+
+        if (Array.isArray(tokens) && tokens.every(t => Number.isInteger(t))) {
+            return tokens;
+        }
+        throw new Error('Not an array of integers');
+    } catch (err) {
+        console.log(`Failed to parse logit bias token list: ${text}`, err);
+        return null;
+    }
+}
+
+/**
+ * Classifies a logit bias preset entry into either raw token ids or text to tokenize.
+ * @param {object} entry Bias preset entry
+ * @returns {{ kind: 'raw', tokens: number[] } | { kind: 'text', text: string } | null}
+ */
+function parseLogitBiasEntry(entry) {
+    if (!(entry?.text?.length > 0)) {
+        return null;
+    }
+
+    const text = entry.text.trim();
+
+    // Skip empty lines
+    if (text.length === 0) {
+        return null;
+    }
+
+    // Verbatim text
+    if (text.startsWith('{') && text.endsWith('}')) {
+        return { kind: 'text', text: text.slice(1, -1) };
+    }
+
+    // Raw token ids, JSON serialized
+    if (text.startsWith('[') && text.endsWith(']')) {
+        const tokens = parseRawLogitBiasTokenList(text);
+        return tokens ? { kind: 'raw', tokens } : null;
+    }
+
+    // Text with a leading space
+    return { kind: 'text', text: ` ${text}` };
+}
+
+/**
  * Populate logit bias list from preset.
  * @param {object[]} biasPreset Bias preset
  * @param {number} tokenizerType Tokenizer type (see tokenizers.js)
  * @param {(bias: number, sequence: number[]) => object} getBiasObject Transformer function to create bias object
  * @returns {object[]} Array of logit bias objects
+ * @deprecated Use getLogitBiasListResultAsync instead.
  */
 export function getLogitBiasListResult(biasPreset, tokenizerType, getBiasObject) {
     const result = [];
 
     for (const entry of biasPreset) {
-        if (entry.text?.length > 0) {
-            const text = entry.text.trim();
+        const parsed = parseLogitBiasEntry(entry);
+        if (!parsed) {
+            continue;
+        }
 
-            // Skip empty lines
-            if (text.length === 0) {
-                continue;
-            }
+        const tokens = parsed.kind === 'raw'
+            ? parsed.tokens
+            : getTextTokens(tokenizerType, parsed.text);
+        result.push(getBiasObject(entry.value, tokens));
+    }
+    return result;
+}
 
-            // Verbatim text
-            if (text.startsWith('{') && text.endsWith('}')) {
-                const tokens = getTextTokens(tokenizerType, text.slice(1, -1));
-                result.push(getBiasObject(entry.value, tokens));
-            } else if (text.startsWith('[') && text.endsWith(']')) {
-                // Raw token ids, JSON serialized
-                try {
-                    const tokens = JSON.parse(text);
+/**
+ * Populate logit bias list from preset asynchronously.
+ * @param {object[]} biasPreset Bias preset
+ * @param {number} tokenizerType Tokenizer type (see tokenizers.js)
+ * @param {(bias: number, sequence: number[]) => object} getBiasObject Transformer function to create bias object
+ * @returns {Promise<object[]>} Array of logit bias objects
+ */
+export async function getLogitBiasListResultAsync(biasPreset, tokenizerType, getBiasObject) {
+    const result = [];
 
-                    if (Array.isArray(tokens) && tokens.every(t => Number.isInteger(t))) {
-                        result.push(getBiasObject(entry.value, tokens));
-                    } else {
-                        throw new Error('Not an array of integers');
-                    }
-                } catch (err) {
-                    console.log(`Failed to parse logit bias token list: ${text}`, err);
-                }
-            } else {
-                // Text with a leading space
-                const biasText = ` ${text}`;
-                const tokens = getTextTokens(tokenizerType, biasText);
-                result.push(getBiasObject(entry.value, tokens));
-            }
+    for (const entry of biasPreset) {
+        const parsed = parseLogitBiasEntry(entry);
+        if (!parsed) {
+            continue;
+        }
+
+        if (parsed.kind === 'raw') {
+            result.push(getBiasObject(entry.value, parsed.tokens));
+            continue;
+        }
+
+        try {
+            const tokens = await getTextTokensAsync(tokenizerType, parsed.text);
+            result.push(getBiasObject(entry.value, Array.isArray(tokens) ? tokens : []));
+        } catch (err) {
+            console.log(`Failed to tokenize logit bias entry: ${entry.text}`, err);
+            result.push(getBiasObject(entry.value, []));
         }
     }
     return result;

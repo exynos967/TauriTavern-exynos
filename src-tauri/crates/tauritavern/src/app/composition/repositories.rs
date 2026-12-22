@@ -8,14 +8,16 @@ use crate::infrastructure::builtin_skills::materialize_builtin_skills;
 use crate::infrastructure::logging::llm_api_logs::{
     LoggingChatCompletionRepository, LoggingTextCompletionRepository,
 };
-use crate::infrastructure::repositories::file_content_repository::FileContentRepository;
+use tt_adapter_llm_http::{
+    HttpChatCompletionRepository, HttpProviderMetadataRepository, HttpTextCompletionRepository,
+    HttpVertexAiAccessTokenProvider,
+};
 use tt_adapter_media::{
     FileAvatarRepository, FileBackgroundRepository, FileImageMetadataRepository,
     MediaAvatarImageProcessor,
 };
-use tt_adapter_provider_http::{
-    HttpChatCompletionRepository, HttpCorsProxyRepository, HttpEmbeddingRepository,
-    HttpProviderMetadataRepository, HttpSearxngSearchRepository, HttpTextCompletionRepository,
+use tt_adapter_media_http::{
+    HttpCorsProxyRepository, HttpEmbeddingRepository, HttpSearxngSearchRepository,
     HttpTranslateRepository, HttpTtsRepository,
 };
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
@@ -28,8 +30,8 @@ use tt_adapter_storage_core::{
 };
 use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_progress;
 use tt_adapter_storage_userdata::{
-    FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
-    SqliteCharacterRepository, SqliteWorldInfoRepository,
+    FileContentRepository, FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository,
+    SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldInfoRepository,
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
 use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorStore};
@@ -250,13 +252,22 @@ pub(super) async fn build(
     sqlite_chat_repository
         .cleanup_orphaned_chat_commit_staging()
         .await;
-    let character_repository: Arc<dyn CharacterRepository> =
-        Arc::new(SqliteCharacterRepository::new(
-            Arc::clone(&sqlite_library),
-            data_directory.characters().to_path_buf(),
-            data_directory.default_avatar().to_path_buf(),
-            Arc::new(MediaAvatarImageProcessor),
-        ));
+    let sqlite_character_repository = Arc::new(SqliteCharacterRepository::new(
+        Arc::clone(&sqlite_library),
+        data_directory.characters().to_path_buf(),
+        data_directory.default_avatar().to_path_buf(),
+        Arc::new(MediaAvatarImageProcessor),
+    ));
+    let migrated_characters = sqlite_character_repository
+        .migrate_legacy_disk_characters()
+        .await?;
+    if migrated_characters > 0 {
+        tracing::info!(
+            migrated_characters,
+            "Migrated legacy disk character PNG metadata into SQLite v9 sole truth"
+        );
+    }
+    let character_repository: Arc<dyn CharacterRepository> = sqlite_character_repository;
     let chat_repository: Arc<dyn ChatRepository> = sqlite_chat_repository.clone();
     let chat_commit_repository: Arc<dyn ChatCommitRepository> = sqlite_chat_repository.clone();
     let chat_backup_runtime: Arc<dyn ChatBackupRuntime> = sqlite_chat_repository.clone();
@@ -345,6 +356,13 @@ pub(super) async fn build(
         tracing::info!(
             migrated_presets,
             "Migrated legacy flat preset files into SQLite v8 presets table"
+        );
+    }
+    let migrated_moving_ui = settings_repository.migrate_legacy_moving_ui_files().await?;
+    if migrated_moving_ui > 0 {
+        tracing::info!(
+            migrated_moving_ui,
+            "Migrated legacy flat movingUI preset files into SQLite v9 moving_ui_presets table"
         );
     }
     let preset_repository: Arc<dyn PresetRepository> = sqlite_preset_repository;
@@ -456,8 +474,13 @@ pub(super) async fn build(
         Arc::new(vector_store.namespaced("st_vectors"));
     let worldinfo_vector_repository: Arc<dyn VectorRepository> =
         Arc::new(vector_store.namespaced("worldinfo"));
-    let remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository> =
-        Arc::new(HttpEmbeddingRepository::new(http_client_pool.clone()));
+    let remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository> = Arc::new(
+        HttpEmbeddingRepository::new(http_client_pool.clone()).with_vertex_ai_token_provider(
+            Arc::new(HttpVertexAiAccessTokenProvider::new(
+                http_client_pool.clone(),
+            )),
+        ),
+    );
     #[cfg(desktop)]
     const LOCAL_EMBEDDING_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
     #[cfg(mobile)]

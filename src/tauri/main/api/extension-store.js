@@ -1,10 +1,9 @@
 // @ts-check
 
 import { decodeBase64ToBytes, encodeBytesToBase64 } from '../binary-utils.js';
-import { streamResponse } from '../http-utils.js';
 import { textFragmentsToByteChunks } from '../kernel/utf8.js';
-import { commitBytes } from '../services/files/byte-commit.js';
-import { createByteStreamService } from '../services/files/byte-stream-service.js';
+import { commitChunkedDomain } from '../services/files/byte-commit.js';
+import { createByteStreamService, readStreamToBlob } from '../services/files/byte-stream-service.js';
 import { requireNonEmptyString } from './api-helpers.js';
 
 /**
@@ -93,26 +92,16 @@ function createExtensionStoreApi({ safeInvoke, invokeTransport }) {
      * @param {(maxBytes: number) => Iterable<Uint8Array> | AsyncIterable<Uint8Array>} frames
      */
     function commit(entry, operation, frames) {
-        return commitBytes({
-            begin: () => invokeTransport('begin_extension_store_commit', { ...entry, operation }),
+        return commitChunkedDomain({
+            invoke: invokeTransport,
+            domain: 'extension_store',
+            beginPayload: {
+                namespace: entry.namespace,
+                key: entry.key,
+                ...(entry.table != null ? { table: entry.table } : {}),
+                operation,
+            },
             frames,
-            /**
-             * @param {Uint8Array | { data: string }} body
-             * @param {{ headers: Record<string, string> }} options
-             */
-            append: (body, options) => invokeTransport(
-                'append_extension_store_commit_chunk', body, options,
-            ),
-            /**
-             * @param {string} sessionId
-             * @param {number} expectedSize
-             */
-            finish: (sessionId, expectedSize) => invokeTransport('finish_extension_store_commit', {
-                sessionId,
-                expectedSize,
-            }),
-            /** @param {string} sessionId */
-            abort: sessionId => invokeTransport('abort_extension_store_commit', { sessionId }),
         });
     }
 
@@ -199,7 +188,7 @@ function createExtensionStoreApi({ safeInvoke, invokeTransport }) {
     /** @param {StoreEntryOptions} options */
     async function getBlob(options) {
         const { stream, mimeType } = await openBlob(options);
-        return streamResponse(stream, { headers: { 'Content-Type': mimeType } }).blob();
+        return readStreamToBlob(stream, mimeType ?? '');
     }
 
     /** @param {StoreEntryOptions} options */

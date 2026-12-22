@@ -15,9 +15,7 @@ use tt_domain::models::endpoint_url::{
     HostLabel, append_endpoint_segments, parse_user_http_endpoint,
 };
 use tt_domain::models::siliconflow::SiliconFlowEndpoint;
-use tt_domain::models::vertex_ai::{
-    VERTEX_AI_GLOBAL_HOST, VertexAiAuthMode, VertexAiCredential, VertexAiSettings,
-};
+use tt_domain::models::vertex_ai::{VertexAiAuthMode, VertexAiCredential, VertexAiSettings};
 use tt_domain::models::workers_ai::WorkersAiAccount;
 use tt_ports::repositories::chat_completion_repository::{
     AnthropicBetaHeaderMode, ChatCompletionApiConfig, ChatCompletionSource,
@@ -27,33 +25,14 @@ use tt_ports::repositories::secret_repository::SecretRepository;
 use super::additional_parameters::AdditionalParameters;
 use super::opencode::{self, OpenCodeApiFormat};
 
-const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
-const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
-const CLAUDE_API_BASE: &str = "https://api.anthropic.com/v1";
-const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
-const DEEPSEEK_API_BASE: &str = "https://api.deepseek.com/beta";
-const DEEPSEEK_STATUS_API_BASE: &str = "https://api.deepseek.com";
-const COHERE_STATUS_API_BASE: &str = "https://api.cohere.ai/v1";
-const COHERE_API_BASE: &str = "https://api.cohere.ai/v2";
-const GROQ_API_BASE: &str = "https://api.groq.com/openai/v1";
 const MOONSHOT_API_BASE: &str = "https://api.moonshot.ai/v1";
 const MOONSHOT_API_BASE_CN: &str = "https://api.moonshot.cn/v1";
-const NANOGPT_API_BASE: &str = "https://nano-gpt.com/api/v1";
-const CHUTES_API_BASE: &str = "https://llm.chutes.ai/v1";
 const ZAI_API_BASE_COMMON: &str = "https://api.z.ai/api/paas/v4";
 const ZAI_API_BASE_CODING: &str = "https://api.z.ai/api/coding/paas/v4";
 const MINIMAX_API_BASE: &str = "https://api.minimax.io/v1";
 const MINIMAX_API_BASE_CN: &str = "https://api.minimaxi.com/v1";
 const AWS_BEDROCK_DEFAULT_REGION: &str = "us-east-1";
-const XAI_API_BASE: &str = "https://api.x.ai/v1";
-const POLLINATIONS_API_BASE: &str = "https://gen.pollinations.ai/v1";
 const POLLINATIONS_API_BASE_ANONYMOUS: &str = "https://text.pollinations.ai/v1";
-const POLLINATIONS_STATUS_API_BASE: &str = "https://gen.pollinations.ai/text";
-const ELECTRONHUB_API_BASE: &str = "https://api.electronhub.ai/v1";
-const FIREWORKS_API_BASE: &str = "https://api.fireworks.ai/inference/v1";
-const FIREWORKS_STATUS_API_BASE: &str = "https://api.fireworks.ai/v1";
-const PERPLEXITY_API_BASE: &str = "https://api.perplexity.ai";
-const MISTRALAI_API_BASE: &str = "https://api.mistral.ai/v1";
 
 const ZAI_ENDPOINT_CODING: &str = "coding";
 const MINIMAX_ENDPOINT_CN: &str = "cn";
@@ -443,24 +422,8 @@ fn default_base_url(
     hints: &ApiConfigHints<'_>,
 ) -> Result<String, ApplicationError> {
     let base_url = match source {
-        ChatCompletionSource::OpenAi => OPENAI_API_BASE.to_string(),
         ChatCompletionSource::OpenCode => opencode::base_url(hints.opencode_endpoint)?.to_string(),
-        ChatCompletionSource::OpenRouter => OPENROUTER_API_BASE.to_string(),
-        ChatCompletionSource::Claude => CLAUDE_API_BASE.to_string(),
-        ChatCompletionSource::Makersuite => GEMINI_API_BASE.to_string(),
-        ChatCompletionSource::VertexAi => VERTEX_AI_GLOBAL_HOST.to_string(),
-        ChatCompletionSource::DeepSeek => match purpose {
-            ApiConfigPurpose::Status => DEEPSEEK_STATUS_API_BASE.to_string(),
-            ApiConfigPurpose::Generate => DEEPSEEK_API_BASE.to_string(),
-        },
-        ChatCompletionSource::Cohere => match purpose {
-            ApiConfigPurpose::Status => COHERE_STATUS_API_BASE.to_string(),
-            ApiConfigPurpose::Generate => COHERE_API_BASE.to_string(),
-        },
-        ChatCompletionSource::Groq => GROQ_API_BASE.to_string(),
         ChatCompletionSource::Moonshot => moonshot_base_url(hints.moonshot_endpoint)?.to_string(),
-        ChatCompletionSource::NanoGpt => NANOGPT_API_BASE.to_string(),
-        ChatCompletionSource::Chutes => CHUTES_API_BASE.to_string(),
         ChatCompletionSource::SiliconFlow => {
             SiliconFlowEndpoint::parse(hints.siliconflow_endpoint)?
                 .base_url()
@@ -478,24 +441,28 @@ fn default_base_url(
         }
         ChatCompletionSource::MiniMax => minimax_base_url(hints.minimax_endpoint)?.to_string(),
         ChatCompletionSource::AwsBedrock => aws_bedrock_base_url(hints.aws_bedrock_region)?,
-        ChatCompletionSource::Xai => XAI_API_BASE.to_string(),
-        ChatCompletionSource::Pollinations => match purpose {
-            ApiConfigPurpose::Status => POLLINATIONS_STATUS_API_BASE.to_string(),
-            ApiConfigPurpose::Generate
-                if is_pollinations_anonymous(hints.pollinations_endpoint) =>
-            {
-                POLLINATIONS_API_BASE_ANONYMOUS.to_string()
-            }
-            ApiConfigPurpose::Generate => POLLINATIONS_API_BASE.to_string(),
-        },
-        ChatCompletionSource::ElectronHub => ELECTRONHUB_API_BASE.to_string(),
-        ChatCompletionSource::Fireworks => match purpose {
-            ApiConfigPurpose::Status => FIREWORKS_STATUS_API_BASE.to_string(),
-            ApiConfigPurpose::Generate => FIREWORKS_API_BASE.to_string(),
-        },
-        ChatCompletionSource::Perplexity => PERPLEXITY_API_BASE.to_string(),
-        ChatCompletionSource::MistralAi => MISTRALAI_API_BASE.to_string(),
-        ChatCompletionSource::Custom => OPENAI_API_BASE.to_string(),
+        ChatCompletionSource::Pollinations
+            if purpose == ApiConfigPurpose::Generate
+                && is_pollinations_anonymous(hints.pollinations_endpoint) =>
+        {
+            POLLINATIONS_API_BASE_ANONYMOUS.to_string()
+        }
+        ChatCompletionSource::Custom => {
+            return Err(ApplicationError::ValidationError(
+                "Custom endpoint is missing. Please configure custom_url.".to_string(),
+            ));
+        }
+        static_source => match purpose {
+            ApiConfigPurpose::Status => static_source.status_base_url(),
+            ApiConfigPurpose::Generate => static_source.default_base_url(),
+        }
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ApplicationError::ValidationError(format!(
+                "Missing default base URL for provider source: {}",
+                static_source.key()
+            ))
+        })?,
     };
 
     Ok(base_url)
@@ -1240,6 +1207,79 @@ mod tests {
         assert_eq!(
             config.additional_headers.get("X-Debug").map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn default_base_url_delegates_static_sources_and_resolves_dynamic_endpoints() {
+        use super::{ApiConfigHints, ApiConfigPurpose, default_base_url};
+
+        let hints = ApiConfigHints::default();
+        for source in [
+            ChatCompletionSource::OpenAi,
+            ChatCompletionSource::OpenRouter,
+            ChatCompletionSource::Claude,
+            ChatCompletionSource::Makersuite,
+            ChatCompletionSource::VertexAi,
+            ChatCompletionSource::DeepSeek,
+            ChatCompletionSource::Cohere,
+            ChatCompletionSource::Groq,
+            ChatCompletionSource::NanoGpt,
+            ChatCompletionSource::Chutes,
+            ChatCompletionSource::Xai,
+            ChatCompletionSource::Pollinations,
+            ChatCompletionSource::ElectronHub,
+            ChatCompletionSource::Fireworks,
+            ChatCompletionSource::Perplexity,
+            ChatCompletionSource::MistralAi,
+        ] {
+            assert_eq!(
+                default_base_url(source, ApiConfigPurpose::Generate, &hints).unwrap(),
+                source.default_base_url().unwrap(),
+                "generate base URL mismatch for {source:?}"
+            );
+            assert_eq!(
+                default_base_url(source, ApiConfigPurpose::Status, &hints).unwrap(),
+                source.status_base_url().unwrap(),
+                "status base URL mismatch for {source:?}"
+            );
+        }
+
+        assert_eq!(
+            default_base_url(
+                ChatCompletionSource::Pollinations,
+                ApiConfigPurpose::Generate,
+                &ApiConfigHints {
+                    pollinations_endpoint: "anonymous",
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "https://text.pollinations.ai/v1"
+        );
+        assert_eq!(
+            default_base_url(
+                ChatCompletionSource::Moonshot,
+                ApiConfigPurpose::Generate,
+                &ApiConfigHints {
+                    moonshot_endpoint: "cn",
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "https://api.moonshot.cn/v1"
+        );
+        assert_eq!(
+            default_base_url(
+                ChatCompletionSource::Zai,
+                ApiConfigPurpose::Generate,
+                &ApiConfigHints {
+                    zai_endpoint: "coding",
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "https://api.z.ai/api/coding/paas/v4"
         );
     }
 }

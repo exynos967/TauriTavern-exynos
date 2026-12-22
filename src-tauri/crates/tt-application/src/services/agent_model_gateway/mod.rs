@@ -26,6 +26,9 @@ mod tests;
 pub use decode::decode_chat_completion_response;
 pub(crate) use encode::call_model_alias;
 pub use provider_state::reset_transport_for_resume;
+#[cfg(feature = "test-support")]
+pub use request_messages::canonical_request_messages;
+#[cfg(not(feature = "test-support"))]
 pub(crate) use request_messages::canonical_request_messages;
 pub(crate) use request_tools::canonical_request_tools;
 

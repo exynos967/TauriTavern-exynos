@@ -1,4 +1,3 @@
-import { getRequestHeaders } from '../script.js';
 import { VIDEO_EXTENSIONS } from './constants.js';
 import { t } from './i18n.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
@@ -11,6 +10,8 @@ import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-h
  * @property {import('../../src/endpoints/data-maid.js').DataMaidSanitizedReport} report - The sanitized report of the Data Maid.
  * @property {string} token - The token to use for the Data Maid report.
  */
+
+const DATA_MAID_UNSUPPORTED_ERROR = 'Data Maid server endpoint is not available in TauriTavern.';
 
 /**
  * Data Maid Dialog class for managing the cleanup dialog interface.
@@ -67,16 +68,7 @@ class DataMaidDialog {
      * @private
      */
     async getReport() {
-        const response = await fetch('/api/data-maid/report', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-
-        if (!response.ok) {
-            throw new Error(`Error fetching Data Maid report: ${response.statusText}`);
-        }
-
-        return await response.json();
+        throw new Error(DATA_MAID_UNSUPPORTED_ERROR);
     }
 
     /**
@@ -85,15 +77,7 @@ class DataMaidDialog {
      * @private
      */
     async finalize() {
-        const response = await fetch('/api/data-maid/finalize', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ token: this.token }),
-        });
-
-        if (!response.ok) {
-            throw new Error(`Error finalizing Data Maid: ${response.statusText}`);
-        }
+        throw new Error(DATA_MAID_UNSUPPORTED_ERROR);
     }
 
     /**
@@ -283,7 +267,8 @@ class DataMaidDialog {
      * @private
      */
     getViewUrl(hash) {
-        return `/api/data-maid/view?hash=${encodeURIComponent(hash)}&token=${encodeURIComponent(this.token)}`;
+        void hash;
+        throw new Error(DATA_MAID_UNSUPPORTED_ERROR);
     }
 
     /**
@@ -329,22 +314,9 @@ class DataMaidDialog {
      * @private
      */
     async delete(hashes) {
-        try {
-            const response = await fetch('/api/data-maid/delete', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({ hashes: hashes, token: this.token }),
-            });
-
-            if (!response.ok) {
-                throw new Error(`Error deleting item: ${response.statusText}`);
-            }
-
-            return true;
-        } catch (error) {
-            console.error('Error deleting item:', error);
-            return false;
-        }
+        void hashes;
+        console.error(DATA_MAID_UNSUPPORTED_ERROR);
+        return false;
     }
 
     /**

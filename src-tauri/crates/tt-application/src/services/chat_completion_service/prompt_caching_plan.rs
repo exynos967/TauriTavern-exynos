@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::errors::ApplicationError;
 use crate::services::hashing::hex_lower;
+use tt_domain::models::claude_model::parse_vertex_ai_claude_endpoint_model;
 use tt_ports::repositories::chat_completion_repository::{
     AnthropicBetaHeaderMode, CHAT_COMPLETION_PROVIDER_STATE_FIELD, ChatCompletionApiConfig,
     ChatCompletionSource,
@@ -146,11 +147,21 @@ pub(super) enum PromptCachingPlan {
     OpenAiCompatibleClaude {
         key: PromptCacheKey,
     },
-    VertexClaude {
+    ExplicitClaude {
         key: PromptCacheKey,
-        model: String,
     },
-    NanoGptClaude,
+    StatelessWire,
+}
+
+impl PromptCachingPlan {
+    pub(super) fn cache_scope_key(&self) -> Option<String> {
+        match self {
+            Self::Claude { key, .. }
+            | Self::OpenAiCompatibleClaude { key }
+            | Self::ExplicitClaude { key } => Some(format!("{key:?}")),
+            Self::StatelessWire => None,
+        }
+    }
 }
 
 pub(super) fn resolve_prompt_caching_plan(
@@ -184,34 +195,21 @@ pub(super) fn resolve_prompt_caching_plan(
                     scope: session_scope,
                 },
             })),
-        ChatCompletionSource::VertexAi => {
-            Ok(vertexai_claude_model_id(endpoint_path).map(|model| {
+        ChatCompletionSource::VertexAi => Ok(parse_vertex_ai_claude_endpoint_model(endpoint_path)
+            .map(|_| {
                 let base_scope = vertexai_claude_prompt_cache_scope(config, endpoint_path);
-                PromptCachingPlan::VertexClaude {
+                PromptCachingPlan::ExplicitClaude {
                     key: PromptCacheKey::VertexAiClaude {
                         scope: combine_scope(&base_scope, &session_scope),
                     },
-                    model: model.to_string(),
                 }
-            }))
-        }
-        ChatCompletionSource::NanoGpt => {
-            Ok(is_nanogpt_claude_payload(upstream_payload)
-                .then_some(PromptCachingPlan::NanoGptClaude))
-        }
+            })),
+        ChatCompletionSource::NanoGpt => Ok(Some(PromptCachingPlan::StatelessWire)),
         ChatCompletionSource::Custom => {
             resolve_custom_claude_prompt_caching_plan(endpoint_path, config, hints)
         }
         _ => Ok(None),
     }
-}
-
-pub(super) fn is_nanogpt_claude_model_name(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    model.starts_with("claude-")
-        || model.starts_with("claude_")
-        || model.contains("/claude-")
-        || model.contains("/claude_")
 }
 
 fn resolve_custom_claude_prompt_caching_plan(
@@ -235,18 +233,6 @@ fn resolve_custom_claude_prompt_caching_plan(
         key: PromptCacheKey::CustomClaudeMessages { scope },
         anthropic_beta_header_mode: AnthropicBetaHeaderMode::PromptCachingOnly,
     }))
-}
-
-fn vertexai_claude_model_id(endpoint_path: &str) -> Option<&str> {
-    let endpoint = endpoint_path.trim().trim_matches('/');
-    let rest = endpoint.strip_prefix("publishers/anthropic/models/")?;
-    let (model, method) = rest.rsplit_once(':')?;
-    let method = method.to_ascii_lowercase();
-    if model.is_empty() || (method != "rawpredict" && method != "streamrawpredict") {
-        return None;
-    }
-
-    Some(model)
 }
 
 fn vertexai_claude_prompt_cache_scope(
@@ -280,15 +266,6 @@ fn is_electronhub_claude_model(payload: &Value) -> bool {
         .and_then(|object| object.get("model"))
         .and_then(Value::as_str)
         .is_some_and(|model| model.starts_with("claude-"))
-}
-
-fn is_nanogpt_claude_payload(payload: &Value) -> bool {
-    payload
-        .as_object()
-        .and_then(|object| object.get("model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(is_nanogpt_claude_model_name)
 }
 
 fn custom_prompt_cache_scope(base_url: &str) -> String {
@@ -383,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn vertexai_claude_raw_predict_uses_vertex_strategy() {
+    fn vertexai_claude_raw_predict_uses_explicit_claude_strategy() {
         let config = custom_config(
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1",
         );
@@ -399,15 +376,27 @@ mod tests {
         .expect("plan should exist");
 
         match plan {
-            PromptCachingPlan::VertexClaude {
+            PromptCachingPlan::ExplicitClaude {
                 key: PromptCacheKey::VertexAiClaude { scope },
-                model,
             } => {
-                assert_eq!(model, "claude-sonnet-4-5@20250929");
                 assert!(!scope.is_empty());
             }
             other => panic!("unexpected plan: {other:?}"),
         }
+    }
+
+    #[test]
+    fn nanogpt_uses_stateless_wire_caching_plan() {
+        let plan = resolve_prompt_caching_plan(
+            ChatCompletionSource::NanoGpt,
+            "/chat/completions",
+            &custom_config("https://nano-gpt.com/api/v1"),
+            &json!({ "model": "anthropic/claude-sonnet-4-5" }),
+            &PromptCachingRequestHints::default(),
+        )
+        .expect("resolution should succeed");
+
+        assert_eq!(plan, Some(PromptCachingPlan::StatelessWire));
     }
 
     #[test]

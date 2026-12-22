@@ -1,9 +1,10 @@
 import { t } from './i18n.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
 import { sortMoments, timestampToMoment, timestampsForList } from './utils.js';
-import { displayPastChats, getRequestHeaders, importCharacterChat } from '/script.js';
+import { displayPastChats, importCharacterChat } from '/script.js';
 import { importGroupChat } from './group-chats.js';
 import { visitJsonlStream } from './tauri/chat/jsonl.js';
+import { deleteChatBackup, downloadChatBackupBlob, getChatBackups } from './tauri/ipc/backups-ipc.js';
 
 class BackupsBrowser {
     /** @type {HTMLElement} */
@@ -19,21 +20,18 @@ class BackupsBrowser {
      * @returns {Promise<void>}
      */
     async viewBackup(name) {
-        const response = await fetch('/api/backups/chat/download', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name: name }),
-        });
-
-        if (!response.ok) {
+        let blob;
+        try {
+            blob = await downloadChatBackupBlob(name);
+        } catch (error) {
             toastr.error(t`Failed to download backup, try again later.`);
-            console.error('Failed to download chat backup:', response.statusText);
+            console.error('Failed to download chat backup:', error);
             return;
         }
 
         try {
             const formattedMessages = [];
-            await visitJsonlStream(response.body, (lineData) => {
+            await visitJsonlStream(blob.stream(), (lineData) => {
                 if (lineData?.mes) {
                     formattedMessages.push(`${lineData.name} [${timestampToMoment(lineData.send_date).format('lll')}]\n${lineData.mes}`);
                 }
@@ -88,15 +86,11 @@ class BackupsBrowser {
             return false;
         }
 
-        const response = await fetch('/api/backups/chat/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name: name }),
-        });
-
-        if (!response.ok) {
+        try {
+            await deleteChatBackup(name);
+        } catch (error) {
             toastr.error(t`Failed to delete backup, try again later.`);
-            console.error('Failed to delete chat backup:', response.statusText);
+            console.error('Failed to delete chat backup:', error);
             return false;
         }
 
@@ -114,16 +108,8 @@ class BackupsBrowser {
             return;
         }
 
-        const response = await fetch('/api/backups/chat/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ detail: 'catalog' }),
-            signal,
-        });
-
         if (signal.aborted) return;
-        if (!response.ok) throw new Error(`Could not load chat backups: ${response.status} ${response.statusText}`);
-        const backupsList = await response.json();
+        const backupsList = await getChatBackups({ detail: 'catalog' });
         if (signal.aborted) return;
 
         const date = timestampsForList(backupsList.length);

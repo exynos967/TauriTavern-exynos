@@ -6,7 +6,6 @@ import {
     event_types,
     eventSource,
     getCharacters,
-    getRequestHeaders,
     buildAvatarList,
     characterToEntity,
     printCharactersDebounced,
@@ -20,6 +19,7 @@ import { callGenericPopup, POPUP_TYPE, Popup } from './popup.js';
 import { createTagInput, getTagKeyForEntity, getTagsList, printTagList, tag_map, compareTagsForSort, removeTagFromMap, importTags, tag_import_setting } from './tags.js';
 import { t } from './i18n.js';
 import { initPopupMenu } from './popup-menu.js';
+import { duplicateCharacterByAvatar, mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
 
 /**
  * Static object representing the actions of the
@@ -46,17 +46,13 @@ class CharacterContextMenu {
         const character = CharacterContextMenu.#getCharacter(characterId);
         const body = { avatar_url: character.avatar };
 
-        const result = await fetch('/api/characters/duplicate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(body),
-        });
-
-        if (!result.ok) {
-            throw new Error('Character not duplicated');
+        let data;
+        try {
+            data = await duplicateCharacterByAvatar(body);
+        } catch (error) {
+            throw new Error('Character not duplicated', { cause: error });
         }
 
-        const data = await result.json();
         await eventSource.emit(event_types.CHARACTER_DUPLICATED, { oldAvatar: body.avatar_url, newAvatar: data.path });
     };
 
@@ -82,14 +78,10 @@ class CharacterContextMenu {
             fav: newFavState,
         };
 
-        const mergeResponse = await fetch('/api/characters/merge-attributes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(data),
-        });
-
-        if (!mergeResponse.ok) {
-            mergeResponse.json().then(json => toastr.error(`Character not saved. Error: ${json.message}. Field: ${json.error}`));
+        try {
+            await mergeCharacterAttributes(data);
+        } catch (error) {
+            toastr.error(`Character not saved. Error: ${error?.message || error}`);
         }
 
         const element = document.getElementById(`CharID${characterId}`);

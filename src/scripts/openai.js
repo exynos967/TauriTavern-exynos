@@ -14,10 +14,6 @@ import {
     event_types,
     eventSource,
     Generate,
-    getInChatInjectionDepths,
-    getMediaDisplay,
-    getMediaIndex,
-    getRequestHeaders,
     isConnectionValidationSuspended,
     is_send_press,
     main_api,
@@ -28,64 +24,49 @@ import {
     setOnlineStatus,
     startStatusLoading,
     substituteParams,
-    system_message_types,
     this_chid,
 } from '../script.js';
 import { getGroupNames, selected_group } from './group-chats.js';
-import { extension_prompt_roles, extension_prompt_types } from './extension-prompts.js';
 import { chatCompletionSources } from '../tauri/main/adapters/st/host-availability.js';
-import { fetchChatCompletion } from '../tauri/main/services/ai/fetch-rewrite-observer.js';
-import { projectToolTurns } from './tauritavern/tool-turn-projection.js';
-import { canReplayProviderMetadata, getChatCompletionRequestContext } from './tauritavern/provider-replay.js';
+import { checkChatCompletionStatus, generateChatCompletion } from './tauri/ipc/ai-generation-ipc.js';
+import { getChatCompletionRequestContext } from './tauritavern/provider-replay.js';
 import { applyParamOmissions, getEffectiveGenerationSettings } from './tauri/generation-params/omission.js';
 import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 import {
     chatCompletionDefaultPrompts,
-    Prompt,
     PromptManager,
     promptManagerDefaultPromptOrders,
 } from './PromptManager.js';
-import {
-    INJECTION_POSITION,
-    applyAttachedPromptsToMessages,
-    applyPromptManagerOverrides,
-    getPromptInjectionGroups,
-    getRelativePromptById,
-    isPromptInjectionPosition,
-} from './prompt-injections.js';
-import { PromptEntryError, TOOL_DEFINITION_ROLE, toolDefinitionFromEntry } from './prompt-entry-fields.js';
+import { prepareEntryFields, TOOL_DEFINITION_ROLE, toolDefinitionFromEntry } from './prompt-entry-fields.js';
 
-import { forceCharacterEditorTokenize, getCustomStoppingStrings, persona_description_positions, power_user } from './power-user.js';
-import { parsePrefillReasoning } from './reasoning.js';
+import { forceCharacterEditorTokenize, getCustomStoppingStrings, power_user } from './power-user.js';
 import { readSecretState, resolveSecretKey, SECRET_KEYS, secret_state, writeSecret } from './secrets.js';
 
 import { getEventSourceStream } from './sse-stream.js';
 import { getCustomEndpointPreview } from './tauritavern/custom-endpoint.js';
 import { appendClaudeRefusalWarning, ClaudeNativeStreamAccumulator, getClaudeStopStatus, hasClaudeToolUse } from './tauritavern/claude-native-stream.js';
 import {
-    createThumbnail,
     delay,
     download,
-    getAudioDurationFromDataURL,
-    getBase64Async,
     getFileText,
-    getImageSizeFromDataURL,
     clamp,
     getSortableDelay,
     getStringHash,
-    getVideoDurationFromDataURL,
     isDataURL,
     isUuid,
     isValidUrl,
     parseJsonFile,
     resetScrollHeight,
-    stringFormat,
     textValueMatcher,
     uuidv4,
 } from './utils.js';
-import { countOpenAIMessageTokensBatchAsync, getTokenizerModel } from './tokenizers.js';
-import { getOpenAIConversationTokenCount } from './util/openai-token-count.js';
+import { getTokenizerModel } from './tokenizers.js';
+import { computeOpenAiLogitBias } from './tauri/ipc/tokenizer-ipc.js';
+import {
+    deletePreset as deletePresetIpc,
+    getSillyTavernSettingsSnapshot,
+} from './tauri/ipc/settings-ipc.js';
 import { modelAcceptsImages } from './util/model-image-input.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
@@ -108,25 +89,19 @@ import {
 import { promptPresetConflictResolution } from './preset-conflict-prompt.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
-import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
+import { COMETAPI_IGNORE_PATTERNS } from './constants.js';
 import { macros } from './macros/macro-system.js';
 import { applySavedModelProviders, syncModelProviders, updateModelProvidersWarning } from './textgen-models.js';
 
 export {
-    openai_messages_count,
     oai_settings,
     loadOpenAISettings,
-    setOpenAIMessages,
-    setOpenAIMessageExamples,
     setupChatCompletionPromptManager,
     sendOpenAIRequest,
     TokenHandler,
-    IdentifierNotFoundError,
     Message,
     MessageCollection,
 };
-
-let openai_messages_count = 0;
 
 const default_main_prompt = 'Write {{char}}\'s next reply in a fictional chat between {{charIfNotGroup}} and {{user}}.';
 const default_nsfw_prompt = '';
@@ -142,10 +117,6 @@ const default_bias = 'Default (none)';
 const default_personality_format = '{{personality}}';
 const default_scenario_format = '{{scenario}}';
 const default_group_nudge_prompt = '[Write the next reply only as {{char}}.]';
-const AGENT_SYSTEM_PROMPT_IDENTIFIER = 'agentSystemPrompt';
-const AGENT_RESULTS_PROMPT_IDENTIFIER = 'agentResults';
-const AGENT_TASK_PROMPT_IDENTIFIER = 'agentTask';
-const AGENT_ONLY_PROMPT_IDENTIFIERS = new Set([AGENT_SYSTEM_PROMPT_IDENTIFIER, AGENT_RESULTS_PROMPT_IDENTIFIER, AGENT_TASK_PROMPT_IDENTIFIER]);
 const default_bias_presets = {
     [default_bias]: [],
     'Anti-bond': [
@@ -380,19 +351,6 @@ export const tool_reasoning_modes = {
     ACTIVE_CHAIN: 'active_chain',
 };
 
-// Providers that support plaintext reasoning forwarding in legacy tool-call chains.
-const interleaved_reasoning_providers = [
-    chat_completion_sources.OPENROUTER,
-    chat_completion_sources.CUSTOM,
-];
-
-const reasoning_content_replay_providers = [
-    chat_completion_sources.DEEPSEEK,
-    chat_completion_sources.MOONSHOT,
-    chat_completion_sources.ZAI,
-    chat_completion_sources.MINIMAX,
-];
-
 export const ZAI_ENDPOINT = {
     COMMON: 'common',
     CODING: 'coding',
@@ -464,16 +422,6 @@ function usesGeminiGenerateContent(settings, model = getChatCompletionModel(sett
         default:
             return false;
     }
-}
-
-function replaysNativeContent(settings, native) {
-    const model = getChatCompletionModel(settings);
-    if (usesClaudeMessagesSemantics(settings, model)) {
-        return hasClaudeToolUse(native);
-    }
-    return usesGeminiGenerateContent(settings, model)
-        || (settings.chat_completion_source === chat_completion_sources.CUSTOM
-            && settings.custom_api_format === custom_api_formats.GEMINI_INTERACTIONS);
 }
 
 /**
@@ -1032,150 +980,6 @@ async function validateReverseProxy() {
     accountStorage.setItem(rememberKey, String(true));
 }
 
-export const CHAT_MESSAGE_ID = Symbol('chatMessageId');
-
-/**
- * @typedef {object} PromptPiece
- * @property {'prompt'|'extensionPrompt'|'chat'} type
- * @property {string} [identifier]
- * @property {number} [messageId]
- * @property {number} [depth]
- * @property {string} [text]
- * @property {number} [tokens]
- * @property {{ identifier: string, text: string }[]} [attached]
- */
-
-/**
- * @param {{ identifier?: string, extension_key?: string }} prompt
- * @returns {PromptPiece}
- */
-function promptPiece(prompt) {
-    return prompt.extension_key
-        ? { type: 'extensionPrompt', identifier: prompt.extension_key }
-        : { type: 'prompt', identifier: prompt.identifier };
-}
-
-/**
- * Formats chat messages into chat completion messages.
- * @param {ChatMessage[]} chat - Array containing all messages.
- * @param {boolean} stripOldToolCalls - Whether to omit completed tool turns before the latest user message.
- * @returns {object[]} - Array containing all messages formatted for chat completion.
- */
-function setOpenAIMessages(chat, stripOldToolCalls = false) {
-    let j = 0;
-    // clean openai msgs
-    const messages = [];
-    const projectedChat = projectToolTurns(chat, stripOldToolCalls);
-    // Get current API and model for thought signature validation
-    const currentApi = oai_settings.chat_completion_source;
-    const currentModel = getChatCompletionModel();
-    const requestContext = getChatCompletionRequestContext(oai_settings, currentModel);
-    const includeReasoningContent = oai_settings.show_thoughts
-        && replaysToolReasoningContent(oai_settings, currentModel);
-
-    for (let i = projectedChat.length - 1; i >= 0; i--) {
-        const entry = projectedChat[j];
-        const contentMessage = entry.type === 'tool-turn' ? entry.assistantMessage : entry.message;
-        const metadataMessage = entry.type === 'tool-turn' ? entry.metadataMessage : entry.message;
-        const sourceMessage = contentMessage ?? metadataMessage;
-        let role = contentMessage?.is_user ? 'user' : 'assistant';
-        let content = contentMessage?.mes;
-
-        // If this symbol flag is set, completely ignore the message.
-        // This can be used to hide messages without affecting the number of messages in the chat.
-        if (sourceMessage.extra?.[IGNORE_SYMBOL]) {
-            j++;
-            continue;
-        }
-
-        // 100% legal way to send a message as system
-        if (contentMessage?.extra?.type === system_message_types.NARRATOR) {
-            role = 'system';
-        }
-
-        // for groups or sendas command - prepend a character's name
-        if (contentMessage) {
-            switch (oai_settings.names_behavior) {
-                case character_names_behavior.NONE:
-                    break;
-                case character_names_behavior.DEFAULT:
-                    if ((selected_group && contentMessage.name !== name1) || (contentMessage.force_avatar && contentMessage.name !== name1 && contentMessage.extra?.type !== system_message_types.NARRATOR)) {
-                        content = `${contentMessage.name}: ${content}`;
-                    }
-                    break;
-                case character_names_behavior.CONTENT:
-                    if (contentMessage.extra?.type !== system_message_types.NARRATOR) {
-                        content = `${contentMessage.name}: ${content}`;
-                    }
-                    break;
-                case character_names_behavior.COMPLETION:
-                    break;
-                default:
-                    break;
-            }
-
-            // remove caret return (waste of tokens)
-            content = content.replace(/\r/gm, '');
-        }
-
-        const name = contentMessage?.name;
-        const media = contentMessage?.extra?.media;
-        const mediaDisplay = contentMessage ? getMediaDisplay(contentMessage) : undefined;
-        const mediaIndex = contentMessage ? getMediaIndex(contentMessage) : undefined;
-        const invocations = entry.type === 'tool-turn' ? entry.invocations.slice() : undefined;
-
-        // Only send provider thought artifacts if they were generated by the same API and model
-        const originApi = metadataMessage?.extra?.api;
-        const originModel = metadataMessage?.extra?.model;
-        const isSameModel = originApi === currentApi && originModel === currentModel;
-        const isOtherGroupMember = selected_group && sourceMessage.name !== name2 && !Array.isArray(invocations);
-        const canReplayProviderTurnMetadata = !isOtherGroupMember
-            && canReplayProviderMetadata(metadataMessage, contentMessage?.mes ?? '', requestContext);
-        const signature = canReplayProviderTurnMetadata ? contentMessage?.extra?.reasoning_signature : null;
-        const reasoning = isSameModel && !isOtherGroupMember ? String(contentMessage?.extra?.reasoning ?? '') : '';
-        const native = canReplayProviderTurnMetadata ? metadataMessage?.extra?.native : null;
-        const reasoningContent = includeReasoningContent && isSameModel && !isOtherGroupMember
-            ? metadataMessage?.extra?.tool_reasoning_content : null;
-        // Remove provider metadata from invocations if the API/model/speaker don't match.
-        if (Array.isArray(invocations) && invocations.length > 0) {
-            invocations.forEach((invocation, index) => {
-                if (!canReplayProviderTurnMetadata
-                    && (invocation.signature || invocation.reasoning || Object.hasOwn(invocation, 'extra_content'))) {
-                    const cloneInvocation = structuredClone(invocation);
-                    delete cloneInvocation.signature;
-                    delete cloneInvocation.reasoning;
-                    delete cloneInvocation.extra_content;
-                    invocations[index] = cloneInvocation;
-                }
-            });
-        }
-
-        const sourceCount = entry.type === 'tool-turn' ? entry.sourceIndices.length : 1;
-        messages[i] = { 'role': role, 'content': content, name: name, 'media': media, 'mediaDisplay': mediaDisplay, 'mediaIndex': mediaIndex, 'invocations': invocations, 'signature': signature, 'reasoning': reasoning, 'native': native, 'reasoningContent': reasoningContent, sourceCount, messageId: sourceMessage[CHAT_MESSAGE_ID] };
-        j++;
-    }
-
-    return messages;
-}
-
-/**
- * Formats chat examples into chat completion messages.
- * @param {string[]} mesExamplesArray - Array containing all examples.
- * @returns {object[]} - Array containing all examples formatted for chat completion.
- */
-function setOpenAIMessageExamples(mesExamplesArray) {
-    // get a nice array of all blocks of all example messages = array of arrays (important!)
-    const examples = [];
-    for (let item of mesExamplesArray) {
-        // remove <START> {Example Dialogue:} and replace \r\n with just \n
-        let replaced = item.replace(/<START>/i, '{Example Dialogue:}').replace(/\r/gm, '');
-        let parsed = parseExampleIntoIndividual(replaced, true);
-        // add to the example message blocks array
-        examples.push(parsed);
-    }
-    return examples;
-}
-
 /**
  * One-time setup for prompt manager module.
  *
@@ -1234,104 +1038,6 @@ function getChatCompletionPromptManagerConfiguration() {
     };
 }
 
-function createPromptAssemblyRuntime({
-    promptManager: assemblyPromptManager,
-    settings = null,
-    tokenHandler: assemblyTokenHandler = null,
-    macroContext = null,
-    extensionPrompts = null,
-    model = null,
-    emitPromptReady = true,
-    updatePromptManager = true,
-    renderPromptManager = true,
-    showToasts = true,
-    contextKind = 'chat',
-} = {}) {
-    if (!assemblyPromptManager) {
-        throw new Error('prompt_assembly.prompt_manager_required: Prompt assembly requires a PromptManager instance');
-    }
-
-    const serviceSettings = settings ?? assemblyPromptManager.serviceSettings;
-    if (!serviceSettings || typeof serviceSettings !== 'object' || Array.isArray(serviceSettings)) {
-        throw new Error('prompt_assembly.settings_required: Prompt assembly requires chat-completion settings');
-    }
-
-    const serviceTokenHandler = assemblyTokenHandler ?? assemblyPromptManager.tokenHandler;
-    if (!serviceTokenHandler) {
-        throw new Error('prompt_assembly.token_handler_required: Prompt assembly requires a token handler');
-    }
-
-    return {
-        promptManager: assemblyPromptManager,
-        settings: getEffectiveGenerationSettings(serviceSettings),
-        tokenHandler: serviceTokenHandler,
-        macroContext,
-        extensionPrompts: normalizePromptAssemblyExtensionPrompts(extensionPrompts),
-        model: normalizePromptAssemblyString(model),
-        emitPromptReady: Boolean(emitPromptReady),
-        updatePromptManager: Boolean(updatePromptManager),
-        renderPromptManager: Boolean(renderPromptManager),
-        showToasts: Boolean(showToasts),
-        contextKind,
-    };
-}
-
-function getPromptAssemblyRuntime(runtime = null) {
-    if (runtime) {
-        return createPromptAssemblyRuntime(runtime);
-    }
-
-    return createPromptAssemblyRuntime({
-        promptManager,
-        settings: oai_settings,
-        tokenHandler,
-    });
-}
-
-function createHeadlessChatCompletionPromptManager(settings, {
-    macroContext,
-    contextKind,
-} = {}) {
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-        throw new Error('prompt_assembly.settings_required: Headless prompt assembly requires chat-completion settings');
-    }
-
-    const serviceSettings = structuredClone(settings);
-    const assemblyPromptManager = new PromptManager();
-    const configuration = getChatCompletionPromptManagerConfiguration();
-
-    assemblyPromptManager.configuration = Object.assign(assemblyPromptManager.configuration, configuration);
-    assemblyPromptManager.serviceSettings = serviceSettings;
-    assemblyPromptManager.activeCharacter = { id: configuration.promptOrder.dummyId };
-    assemblyPromptManager.saveServiceSettings = () => Promise.resolve();
-    assemblyPromptManager.tryGenerate = () => Promise.resolve();
-    // The Agent runtime counts a session's context itself; here its messages count nothing.
-    assemblyPromptManager.tokenHandler = new TokenHandler(contextKind === 'session'
-        ? async messages => messages.map(() => 0)
-        : messages => countOpenAIMessageTokensBatchAsync(messages, serviceSettings));
-    assemblyPromptManager.substituteParams = (content, options = {}) => substitutePromptParams(content ?? '', options, {
-        macroContext,
-    });
-    assemblyPromptManager.sanitizeServiceSettings();
-
-    return assemblyPromptManager;
-}
-
-function normalizePromptAssemblyExtensionPrompts(value) {
-    if (value == null) {
-        return null;
-    }
-    if (typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('prompt_assembly.extension_prompts_invalid: extensionPrompts must be an object');
-    }
-    return value;
-}
-
-function normalizePromptAssemblyString(value) {
-    const text = String(value ?? '').trim();
-    return text || null;
-}
-
 function substitutePromptParams(content, options = {}, runtime = null) {
     if (runtime?.macroContext) {
         return macros.evaluateWithContext(content, runtime.macroContext, options);
@@ -1340,10 +1046,6 @@ function substitutePromptParams(content, options = {}, runtime = null) {
         ...options,
         dynamicMacros: { model: runtime.model, ...options.dynamicMacros },
     } : options);
-}
-
-function stringOrEmpty(value) {
-    return value == null ? '' : String(value);
 }
 
 /**
@@ -1419,1374 +1121,6 @@ export function parseExampleIntoIndividual(messageExampleString, appendNamesForG
     return result;
 }
 
-export function formatWorldInfo(value, { wiFormat = null, settings = oai_settings } = {}) {
-    if (!value) {
-        return '';
-    }
-
-    const format = wiFormat ?? settings.wi_format;
-
-    if (!format.trim()) {
-        return value;
-    }
-
-    return stringFormat(format, value);
-}
-
-/**
- * This function populates the injections in the conversation.
- *
- * @param {Prompt[]} prompts - Array containing injection prompts.
- * @param {Object[]} messages - Array containing all messages.
- * @returns {Promise<Object[]>} - Array containing all messages with injections.
- */
-async function populationInjectionPrompts(prompts, messages, extensionPrompts = null, runtime = null) {
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    let totalInsertedMessages = 0;
-
-    const roleTypes = {
-        'system': extension_prompt_roles.SYSTEM,
-        'user': extension_prompt_roles.USER,
-        'assistant': extension_prompt_roles.ASSISTANT,
-    };
-
-    const producesMessage = prompt => Boolean(prompt.content || prompt.fields);
-    const injectedDepths = prompts.filter(producesMessage).map(prompt => prompt.injection_depth);
-    let injectionGroup = 0;
-    for (const i of getInChatInjectionDepths(normalizePromptAssemblyExtensionPrompts(extensionPrompts), injectedDepths)) {
-        // Get prompts for current depth
-        const depthPrompts = prompts.filter(prompt => prompt.injection_depth === i && producesMessage(prompt));
-
-        const roleMessages = [];
-        const separator = '\n';
-        const wrap = false;
-
-        // Group prompts by priority
-        const extensionPromptsOrder = '100';
-        const orderGroups = {
-            [extensionPromptsOrder]: [],
-        };
-        for (const prompt of depthPrompts) {
-            const order = prompt.injection_order ?? 100;
-            if (!orderGroups[order]) {
-                orderGroups[order] = [];
-            }
-            orderGroups[order].push(prompt);
-        }
-
-        // Process each order group in order (b - a = low to high ; a - b = high to low)
-        const orders = Object.keys(orderGroups).sort((a, b) => +b - +a);
-        for (const order of orders) {
-            const orderPrompts = orderGroups[order];
-
-            // Order of priority for roles (most important go lower)
-            const roles = ['system', 'user', 'assistant'];
-            for (const role of roles) {
-                const promptPieces = orderPrompts
-                    .filter(prompt => prompt.role === role && !prompt.fields)
-                    .map(prompt => ({ ...promptPiece(prompt), depth: i, text: prompt.content }));
-                const rolePrompts = promptPieces.map(piece => piece.text).join(separator);
-
-                // Get extension prompt
-                const extensionPrompt = order === extensionPromptsOrder
-                    ? await getPromptAssemblyExtensionPrompt(extensionPrompts, extension_prompt_types.IN_CHAT, i, separator, roleTypes[role], wrap, assemblyRuntime)
-                    : { text: '', pieces: [] };
-                const jointPrompt = [rolePrompts, extensionPrompt.text].filter(x => x).map(x => x.trim()).join(separator);
-
-                if (jointPrompt && jointPrompt.length) {
-                    const pieces = [...promptPieces, ...(extensionPrompt.text.trim() ? extensionPrompt.pieces : [])].filter(piece => piece.text.trim());
-                    roleMessages.push({ 'role': role, 'content': jointPrompt, injected: true, pieces });
-                }
-            }
-
-            // Reverse for chronological list order; the group has an atomic budget.
-            const entries = orderPrompts.filter(prompt => prompt.fields);
-            if (entries.length) {
-                for (const { identifier, role, content, fields } of entries.reverse()) {
-                    roleMessages.push({ identifier, role, content, fields, injected: true, injectionGroup, pieces: [{ type: 'prompt', identifier, depth: i }] });
-                }
-                injectionGroup += 1;
-            }
-        }
-
-        if (roleMessages.length) {
-            const injectIdx = i + totalInsertedMessages;
-            messages.splice(injectIdx, 0, ...roleMessages);
-            totalInsertedMessages += roleMessages.length;
-        }
-    }
-
-    messages = messages.reverse();
-    return messages;
-}
-
-/** @returns {Promise<{ text: string, pieces: PromptPiece[] }>} */
-async function getPromptAssemblyExtensionPrompt(extensionPrompts, position, depth, separator, role, wrap, runtime = null) {
-    const source = normalizePromptAssemblyExtensionPrompts(extensionPrompts);
-    if (!source) {
-        return { text: '', pieces: [] };
-    }
-
-    const promptPromises = Object.keys(source)
-        .sort()
-        .map(key => ({ key, prompt: source[key] }))
-        .filter(({ prompt }) => prompt.position == position && prompt.value)
-        .filter(({ prompt }) => depth === undefined || prompt.depth === undefined || prompt.depth === depth)
-        .filter(({ prompt }) => role === undefined || prompt.role === undefined || prompt.role === role)
-        .map(async entry => {
-            if (typeof entry.prompt.filter === 'function' && !await entry.prompt.filter()) {
-                return null;
-            }
-            return entry;
-        });
-    const pieces = (await Promise.all(promptPromises)).filter(Boolean)
-        .map(({ key, prompt }) => ({ type: 'extensionPrompt', identifier: key, depth, text: String(prompt.value).trim() }));
-
-    let values = pieces.map(piece => piece.text).join(separator);
-    if (wrap && values.length && !values.startsWith(separator)) {
-        values = separator + values;
-    }
-    if (wrap && values.length && !values.endsWith(separator)) {
-        values = values + separator;
-    }
-    if (values.length) {
-        values = substitutePromptParams(values, {}, runtime);
-    }
-    return { text: values, pieces };
-}
-
-/**
- * Populates the chat history of the conversation.
- * @param {object[]} messages - Array containing all messages.
- * @param {import('./PromptManager').PromptCollection} prompts - Map object containing all prompts where the key is the prompt identifier and the value is the prompt object.
- * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
- * @param type
- * @param cyclePrompt
- * @returns {Promise<number>} Number of raw chat records included in the prompt.
- */
-async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null, runtime = null) {
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    const activePromptManager = assemblyRuntime.promptManager;
-    const settings = assemblyRuntime.settings;
-    const assemblyTokenHandler = assemblyRuntime.tokenHandler;
-    const isGroup = assemblyRuntime.contextKind === 'chat' && (assemblyRuntime.macroContext
-        ? assemblyRuntime.macroContext.settings.isGroup
-        : Boolean(selected_group));
-
-    if (!prompts.has('chatHistory')) {
-        if (assemblyRuntime.contextKind === 'session') {
-            throw new Error('agent.session_history_prompt_missing: the Session preset must include chatHistory');
-        }
-        return 0;
-    }
-
-    let sourceCount = 0;
-
-    chatCompletion.add(new MessageCollection('chatHistory'), prompts.index('chatHistory'));
-
-    const newChat = isGroup ? settings.new_group_chat_prompt : settings.new_chat_prompt;
-    const newChatMessage = new Message('system', substitutePromptParams(newChat, {}, assemblyRuntime), 'newMainChat');
-
-    let groupNudgeMessage = null;
-    const noGroupNudgeTypes = ['impersonate'];
-    const groupNudgePrompt = getRelativePromptById(prompts, 'groupNudge');
-    if (isGroup && groupNudgePrompt && !noGroupNudgeTypes.includes(type)) {
-        groupNudgeMessage = Message.fromPrompt(groupNudgePrompt);
-    }
-
-    let continueMessageCollection = null;
-    if (type === 'continue' && cyclePrompt && !settings.continue_prefill) {
-        const promptObject = {
-            identifier: 'continueNudge',
-            role: 'system',
-            content: substitutePromptParams(settings.continue_nudge_prompt, {
-                dynamicMacros: { lastChatMessage: String(cyclePrompt).trim() },
-            }, assemblyRuntime),
-            system_prompt: true,
-        };
-        continueMessageCollection = new MessageCollection('continueNudge');
-        const continueMessageIndex = messages.findLastIndex(x => !x.injected);
-        if (continueMessageIndex >= 0) {
-            const continueMessage = messages.splice(continueMessageIndex, 1)[0];
-            const prompt = new Prompt(continueMessage);
-            continueMessageCollection.add(Message.fromPrompt(activePromptManager.preparePrompt(prompt)));
-        }
-        const continueNudgePrompt = new Prompt(promptObject);
-        const preparedNudgePrompt = activePromptManager.preparePrompt(continueNudgePrompt);
-        continueMessageCollection.add(Message.fromPrompt(preparedNudgePrompt));
-    }
-
-    const lastChatPrompt = messages[messages.length - 1];
-    const emptyUserMessage = new Message('user', settings.send_if_empty, 'emptyUserMessageReplacement');
-    await Message.countAllAsync([
-        newChatMessage,
-        groupNudgeMessage,
-        ...(continueMessageCollection?.collection ?? []),
-        emptyUserMessage,
-    ].filter(Boolean), assemblyTokenHandler);
-
-    // Reserve budget for the new chat message, the group nudge and the continue nudge
-    chatCompletion.reserveBudget(newChatMessage);
-    if (groupNudgeMessage) {
-        chatCompletion.reserveBudget(groupNudgeMessage);
-    }
-    if (continueMessageCollection) {
-        chatCompletion.reserveBudget(continueMessageCollection);
-    }
-
-    if (lastChatPrompt && lastChatPrompt.role === 'assistant' && settings.send_if_empty && chatCompletion.canAfford(emptyUserMessage)) {
-        chatCompletion.insert(emptyUserMessage, 'chatHistory');
-    }
-
-    const imageInlining = isImageInliningSupported(settings);
-    const videoInlining = isVideoInliningSupported(settings);
-    const audioInlining = isAudioInliningSupported(settings);
-    const includeSignature = isReasoningSignatureSupported(settings);
-    // A connection replays tool reasoning through reasoning_content or interleaved reasoning, never both.
-    const isToolReasoningProvider = interleaved_reasoning_providers.includes(settings.chat_completion_source)
-        && !replaysToolReasoningContent(settings);
-    const toolReasoningMode = isToolReasoningProvider
-        ? getEffectiveToolReasoningMode(settings)
-        : tool_reasoning_modes.DISABLED;
-    const includeToolReasoning = toolReasoningMode !== tool_reasoning_modes.DISABLED;
-    const lastUserIdx = messages.findLastIndex(x => x.role === 'user');
-    const namesInCompletion = activePromptManager.serviceSettings.names_behavior === character_names_behavior.COMPLETION;
-
-    /**
-     * @param {object} record
-     * @returns {PromptPiece}
-     */
-    const chatPiece = record => ({
-        type: 'chat',
-        ...(record.messageId !== undefined && { messageId: record.messageId }),
-        ...(record.attached && { attached: record.attached }),
-    });
-
-    /**
-     * @param {object} record
-     * @param {number} index
-     * @returns {Message}
-     */
-    const buildHistoryMessage = (record, index) => {
-        const prompt = new Prompt(record);
-        prompt.identifier = `chatHistory-${messages.length - index}`;
-        const chatMessage = Message.fromPrompt(activePromptManager.preparePrompt(prompt));
-        if (namesInCompletion && prompt.name) {
-            chatMessage.name = activePromptManager.isValidName(prompt.name) ? prompt.name : activePromptManager.sanitizeName(prompt.name);
-        }
-        chatMessage.pieces = record.pieces ?? [chatPiece(record)];
-        return chatMessage;
-    };
-
-    /**
-     * Inline a media attachment into the chat message.
-     * @param {Message} chatMessage - The target chat message.
-     * @param {MediaAttachment} media - The media attachment to inline.
-     */
-    async function inlineMediaAttachment(chatMessage, media) {
-        if (!media || !media.url) {
-            return;
-        }
-        if (!media.type) {
-            media.type = MEDIA_TYPE.IMAGE;
-        }
-        if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
-            await chatMessage.addImage(media.url, settings);
-        }
-        if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
-            await chatMessage.addVideo(media.url, settings);
-        }
-        if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
-            await chatMessage.addAudio(media.url);
-        }
-    }
-
-    // Insert chat messages as long as there is budget available. They are counted a chunk at a time, each chunk twice
-    // the last: a long history takes a few requests, and at most the last chunk is counted past the budget.
-    const chatPool = [...messages].reverse();
-    let chunkSize = 12;
-    for (let index = 0; index < chatPool.length;) {
-        const chatPrompt = chatPool[index];
-
-        if (Array.isArray(chatPrompt.agentMessages)) {
-            const group = chatPrompt.agentMessages.map((message, partIndex) =>
-                Message.fromAgentMessage(message, `agentHistory-${index}-${partIndex}`));
-            for (const message of group.reverse()) chatCompletion.insertAtStart(message, 'chatHistory');
-            sourceCount += chatPrompt.sourceCount;
-            index += 1;
-            continue;
-        }
-
-        if (chatPrompt.injectionGroup !== undefined) {
-            // Do not re-expand macros in already serialized arguments.
-            const entries = [];
-            for (; chatPool[index]?.injectionGroup === chatPrompt.injectionGroup; index += 1) {
-                entries.push(chatPool[index]);
-            }
-            const group = entries.map(entry => {
-                const message = Message.fromPrompt(entry);
-                message.pieces = entry.pieces;
-                return message;
-            });
-            await Message.countAllAsync(group, assemblyTokenHandler);
-            if (!chatCompletion.canAffordAll(group)) {
-                break;
-            }
-            for (const message of group) chatCompletion.insertAtStart(message, 'chatHistory');
-            continue;
-        }
-
-        if (Array.isArray(chatPrompt.invocations)) {
-            const chatMessage = buildHistoryMessage(chatPrompt, index);
-
-            const promptIdx = messages.indexOf(chatPrompt);
-            const reasoningIsEligible = toolReasoningMode !== tool_reasoning_modes.DISABLED
-                && promptIdx > lastUserIdx;
-            let previousAssistantReasoning = '';
-            if (reasoningIsEligible) {
-                if (toolReasoningMode === tool_reasoning_modes.ACTIVE_CHAIN) {
-                    for (let idx = promptIdx - 1; idx > lastUserIdx; idx--) {
-                        const candidate = messages[idx];
-                        if (candidate?.role === 'tool') {
-                            continue;
-                        }
-                        if (candidate?.role === 'assistant' && Array.isArray(candidate.invocations)) {
-                            continue;
-                        }
-                        const hasAssistantText = candidate?.role === 'assistant'
-                            && !Array.isArray(candidate.invocations)
-                            && typeof candidate.content === 'string'
-                            && candidate.content.trim().length > 0;
-                        if (hasAssistantText) {
-                            previousAssistantReasoning = String(candidate.reasoning ?? '');
-                        }
-                        break;
-                    }
-                } else if (toolReasoningMode === tool_reasoning_modes.SINCE_LAST_USER) {
-                    for (let idx = promptIdx - 1; idx > lastUserIdx; idx--) {
-                        const candidate = messages[idx];
-                        const hasAssistantText = candidate?.role === 'assistant'
-                            && !Array.isArray(candidate.invocations)
-                            && typeof candidate.content === 'string'
-                            && candidate.content.trim().length > 0;
-                        if (!hasAssistantText) {
-                            continue;
-                        }
-                        const candidateReasoning = String(candidate.reasoning ?? '');
-                        if (candidateReasoning) {
-                            previousAssistantReasoning = candidateReasoning;
-                            break;
-                        }
-                    }
-                }
-            }
-            /** @type {import('./tool-calling.js').ToolInvocation[]} */
-            const invocations = chatPrompt.invocations.map(invocation => {
-                const clone = structuredClone(invocation);
-                if (!reasoningIsEligible) {
-                    delete clone.reasoning;
-                } else if (!clone.reasoning) {
-                    clone.reasoning = String(chatPrompt.reasoning || previousAssistantReasoning || '');
-                }
-                return clone;
-            });
-            const toolResultMessages = invocations.slice().reverse().map((invocation) => {
-                const resultMessage = new Message('tool', invocation.result, invocation.id);
-                resultMessage.pieces = [{ type: 'chat' }];
-                return resultMessage;
-            });
-            chatMessage.reasoningContent = chatPrompt.reasoningContent ?? null;
-            await Promise.all([
-                chatMessage.setToolCalls(invocations, includeSignature, includeToolReasoning, assemblyTokenHandler),
-                Message.countAllAsync(toolResultMessages, assemblyTokenHandler),
-            ]);
-            if (includeSignature && chatPrompt.signature) {
-                chatMessage.signature = chatPrompt.signature;
-            }
-            if (replaysNativeContent(settings, chatPrompt.native)) {
-                chatMessage.native = chatPrompt.native;
-            }
-            if (Array.isArray(chatPrompt.media) && chatPrompt.media.length) {
-                if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.LIST) {
-                    for (const media of chatPrompt.media) {
-                        await inlineMediaAttachment(chatMessage, media);
-                    }
-                }
-                if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
-                    const media = chatPrompt.media[chatPrompt.mediaIndex];
-                    await inlineMediaAttachment(chatMessage, media);
-                }
-            }
-            if (chatCompletion.canAffordAll([chatMessage, ...toolResultMessages])) {
-                for (const resultMessage of toolResultMessages) {
-                    chatCompletion.insertAtStart(resultMessage, 'chatHistory');
-                }
-                chatCompletion.insertAtStart(chatMessage, 'chatHistory');
-                sourceCount += chatPrompt.sourceCount ?? 0;
-            } else {
-                break;
-            }
-
-            index += 1;
-            continue;
-        }
-
-        const batch = [];
-        for (; index < chatPool.length && batch.length < chunkSize; index += 1) {
-            const candidate = chatPool[index];
-            if (Array.isArray(candidate.invocations) || Array.isArray(candidate.agentMessages) || candidate.injectionGroup !== undefined) {
-                break;
-            }
-
-            batch.push({ chatPrompt: candidate, chatMessage: buildHistoryMessage(candidate, index) });
-        }
-        chunkSize *= 2;
-        await Message.countAllAsync(batch.map(item => item.chatMessage), assemblyTokenHandler);
-
-        let outOfBudget = false;
-        for (const { chatPrompt: promptSource, chatMessage } of batch) {
-            if (Array.isArray(promptSource.media) && promptSource.media.length) {
-                if (promptSource.mediaDisplay === MEDIA_DISPLAY.LIST) {
-                    for (const media of promptSource.media) {
-                        await inlineMediaAttachment(chatMessage, media);
-                    }
-                }
-                if (promptSource.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
-                    const media = promptSource.media[promptSource.mediaIndex];
-                    await inlineMediaAttachment(chatMessage, media);
-                }
-            }
-
-            if (includeSignature && promptSource.signature) {
-                chatMessage.signature = promptSource.signature;
-            }
-            if (replaysNativeContent(settings, promptSource.native)) {
-                chatMessage.native = promptSource.native;
-            }
-
-            if (chatCompletion.canAfford(chatMessage)) {
-                chatCompletion.insertAtStart(chatMessage, 'chatHistory');
-                sourceCount += promptSource.sourceCount ?? 0;
-            } else {
-                outOfBudget = true;
-                break;
-            }
-        }
-
-        if (outOfBudget) {
-            break;
-        }
-    }
-
-    // Insert and free new chat
-    chatCompletion.freeBudget(newChatMessage);
-    chatCompletion.insertAtStart(newChatMessage, 'chatHistory');
-
-    // Reserve budget for group nudge
-    if (isGroup && groupNudgeMessage) {
-        chatCompletion.freeBudget(groupNudgeMessage);
-        chatCompletion.insertAtEnd(groupNudgeMessage, 'chatHistory');
-    }
-
-    // Insert and free continue nudge
-    if (type === 'continue' && continueMessageCollection) {
-        chatCompletion.freeBudget(continueMessageCollection);
-        chatCompletion.add(continueMessageCollection, -1);
-    }
-
-    return sourceCount;
-}
-
-/**
- * This function populates the dialogue examples in the conversation.
- *
- * @param {import('./PromptManager').PromptCollection} prompts - Map object containing all prompts where the key is the prompt identifier and the value is the prompt object.
- * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
- * @param {Object[]} messageExamples - Array containing all message examples.
- */
-async function populateDialogueExamples(prompts, chatCompletion, messageExamples, runtime = null) {
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    const settings = assemblyRuntime.settings;
-    const assemblyTokenHandler = assemblyRuntime.tokenHandler;
-
-    if (!prompts.has('dialogueExamples')) {
-        return;
-    }
-
-    chatCompletion.add(new MessageCollection('dialogueExamples'), prompts.index('dialogueExamples'));
-    if (Array.isArray(messageExamples) && messageExamples.length) {
-        const newExampleChat = new Message('system', substitutePromptParams(settings.new_example_chat_prompt, {}, assemblyRuntime), 'newChat');
-        const dialogues = messageExamples.map((dialogue, dialogueIndex) => dialogue.map((prompt, promptIndex) => {
-            const chatMessage = new Message('system', prompt.content || '', `dialogueExamples ${dialogueIndex}-${promptIndex}`);
-            chatMessage.name = prompt.name;
-            return chatMessage;
-        }));
-        await Message.countAllAsync([newExampleChat, ...dialogues.flat()], assemblyTokenHandler);
-
-        for (const chatMessages of dialogues) {
-            if (!chatCompletion.canAffordAll([newExampleChat, ...chatMessages])) {
-                break;
-            }
-
-            chatCompletion.insert(newExampleChat, 'dialogueExamples');
-            for (const chatMessage of chatMessages) {
-                chatCompletion.insert(chatMessage, 'dialogueExamples');
-            }
-        }
-    }
-}
-
-/**
- * Remove Agent-only PromptManager entries from Legacy generation assembly.
- *
- * @param {import('./PromptManager.js').PromptCollection} prompts - Prompt collection to mutate.
- */
-function removeAgentOnlyPrompts(prompts) {
-    prompts.collection = prompts.collection.filter(prompt => !AGENT_ONLY_PROMPT_IDENTIFIERS.has(prompt.identifier));
-}
-
-/**
- * @param {import('./PromptManager.js').PromptCollection} prompts
- * @returns {object[]}
- */
-function takeToolDefinitionEntries(prompts) {
-    const entries = prompts.collection.filter(prompt => prompt.role === TOOL_DEFINITION_ROLE);
-    prompts.collection = prompts.collection.filter(prompt => prompt.role !== TOOL_DEFINITION_ROLE);
-    return entries;
-}
-
-/**
- * @typedef {object} ToolSource
- * @property {string} name
- * @property {'prompt'|'mcp'|'function'} type
- * @property {string} [identifier]
- * @property {string} [server]
- */
-
-/**
- * Preset definitions take precedence over registered tools with the same name.
- * @param {object|null} toolData
- * @param {object[]} toolEntries
- * @param {object|null} legacyMcpToolRound
- * @returns {ToolSource[]}
- */
-function getToolSources(toolData, toolEntries, legacyMcpToolRound) {
-    return (toolData?.tools ?? []).map(tool => {
-        const name = tool.function?.name;
-        const entry = toolEntries.find(entry => entry.fields.name === name);
-        if (entry) {
-            return { name, type: 'prompt', identifier: entry.identifier };
-        }
-        const server = legacyMcpToolRound?.serverDisplayName(name);
-        return server ? { name, type: 'mcp', server } : { name, type: 'function' };
-    });
-}
-
-/**
- * Materializes the resolved Agent System Prompt at the PromptManager-controlled position.
- *
- * @param {import('./PromptManager.js').PromptCollection} prompts - PromptCollection containing all prompts.
- * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
- * @param {boolean} agentMode - Whether this prompt snapshot is owned by the Agent runtime.
- * @param {string|null} agentSystemPrompt - Resolved Agent system prompt content.
- */
-async function populateAgentSystemPrompt(prompts, chatCompletion, agentMode, agentSystemPrompt, runtime = null) {
-    if (!agentMode) {
-        return;
-    }
-    if (!prompts.has(AGENT_SYSTEM_PROMPT_IDENTIFIER)) {
-        throw new Error('agent.system_prompt_component_missing: PromptManager must include agentSystemPrompt in Agent Mode');
-    }
-
-    const content = String(agentSystemPrompt ?? '');
-    if (!content.trim()) {
-        throw new Error('agent.system_prompt_required: Agent Mode requires a resolved Agent system prompt');
-    }
-
-    const prompt = prompts.get(AGENT_SYSTEM_PROMPT_IDENTIFIER);
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    const materializedPrompt = assemblyRuntime.promptManager.preparePrompt({
-        ...prompt,
-        content,
-    });
-
-    chatCompletion.add(new MessageCollection(AGENT_SYSTEM_PROMPT_IDENTIFIER), prompts.index(AGENT_SYSTEM_PROMPT_IDENTIFIER));
-    const message = await Message.fromPromptAsync(materializedPrompt, assemblyRuntime.tokenHandler);
-    chatCompletion.insertAtEnd(message, AGENT_SYSTEM_PROMPT_IDENTIFIER);
-}
-
-/**
- * Materializes the invocation-scoped Agent task prompt at the PromptManager-controlled position.
- *
- * @param {import('./PromptManager.js').PromptCollection} prompts - PromptCollection containing all prompts.
- * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
- * @param {boolean} agentMode - Whether this prompt snapshot is owned by the Agent runtime.
- * @param {string|null} agentTaskPrompt - Invocation task prompt content.
- */
-async function populateAgentTaskPrompt(prompts, chatCompletion, agentMode, agentTaskPrompt, runtime = null) {
-    if (!agentMode) {
-        return;
-    }
-
-    const content = String(agentTaskPrompt ?? '');
-    if (!content.trim()) {
-        return;
-    }
-    if (!prompts.has(AGENT_TASK_PROMPT_IDENTIFIER)) {
-        throw new Error('agent.task_prompt_component_missing: PromptManager must include agentTask in Agent Mode when agentTaskPrompt is provided');
-    }
-
-    const prompt = prompts.get(AGENT_TASK_PROMPT_IDENTIFIER);
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    const materializedPrompt = assemblyRuntime.promptManager.preparePrompt({
-        ...prompt,
-        content,
-    });
-
-    chatCompletion.add(new MessageCollection(AGENT_TASK_PROMPT_IDENTIFIER), prompts.index(AGENT_TASK_PROMPT_IDENTIFIER));
-    const message = await Message.fromPromptAsync(materializedPrompt, assemblyRuntime.tokenHandler);
-    chatCompletion.insertAtEnd(message, AGENT_TASK_PROMPT_IDENTIFIER);
-}
-
-/**
- * @param {number} position - Prompt position in the extensions object.
- * @returns {string|false} - The prompt position for prompt collection.
- */
-export function getPromptPosition(position) {
-    if (position == extension_prompt_types.BEFORE_PROMPT) {
-        return 'start';
-    }
-
-    if (position == extension_prompt_types.IN_PROMPT) {
-        return 'end';
-    }
-
-    return false;
-}
-
-/**
- * Gets a Chat Completion role based on the prompt role.
- * @param {number} role Role of the prompt.
- * @returns {string} Mapped role.
- */
-export function getPromptRole(role) {
-    switch (role) {
-        case extension_prompt_roles.SYSTEM:
-            return 'system';
-        case extension_prompt_roles.USER:
-            return 'user';
-        case extension_prompt_roles.ASSISTANT:
-            return 'assistant';
-        default:
-            return 'system';
-    }
-}
-
-/**
- * Populate a chat conversation by adding prompts to the conversation and managing system and user prompts.
- *
- * @param {import('./PromptManager.js').PromptCollection} prompts - PromptCollection containing all prompts where the key is the prompt identifier and the value is the prompt object.
- * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
- * @param {Object} options - An object with optional settings.
- * @param {string} options.bias - A bias to be added in the conversation.
- * @param {string} options.quietPrompt - Instruction prompt for extras
- * @param {string} options.quietImage - Image prompt for extras
- * @param {string} options.type - The type of the chat, can be 'impersonate'.
- * @param {string} options.cyclePrompt - The last prompt in the conversation.
- * @param {object[]} options.messages - Array containing all messages.
- * @param {object[]} options.messageExamples - Array containing all message examples.
- * @param {object} options.extensionPrompts - Frozen/materialized extension prompt snapshot.
- * @param {(message: string) => void} options.attachWarning - Warning sink for attach-existing prompt issues.
- * @param {boolean} [options.agentMode] Skip legacy frontend tool registration for Agent-owned tool loops.
- * @param {string|null} [options.agentSystemPrompt] Resolved Agent system prompt content.
- * @param {string|null} [options.agentTaskPrompt] Invocation task prompt content.
- * @param {boolean} [options.allowToolCalls] Whether this request can register legacy frontend tools.
- * @param {object|null} [options.legacyMcpToolRound] Private MCP tools for this Legacy generation round.
- * @param {import('../script.js').QuietToolRequest|null} [options.quietToolRequest] One-shot tools and a literal control message.
- * @returns {Promise<[number, object|null, ToolSource[]]>} [chat record count, tool data, tool sources]
- */
-async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, extensionPrompts, attachWarning, agentMode = false, agentSystemPrompt = null, agentTaskPrompt = null, allowToolCalls = true, legacyMcpToolRound = null, quietToolRequest = null }, runtime = null) {
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    const activePromptManager = assemblyRuntime.promptManager;
-    const settings = assemblyRuntime.settings;
-    const assemblyTokenHandler = assemblyRuntime.tokenHandler;
-
-    if (!agentMode) {
-        removeAgentOnlyPrompts(prompts);
-    }
-    const toolEntries = takeToolDefinitionEntries(prompts);
-
-    /**
-     * Adds prompts that already exist within the prompt collection to the completion, in order, counted together.
-     * @param {string[]} sources Prompt identifiers
-     */
-    const addToChatCompletion = async (sources) => {
-        const entries = [];
-        for (const source of sources) {
-            // We need the prompts array to determine a position for the source.
-            if (false === prompts.has(source)) continue;
-
-            if (activePromptManager.isPromptDisabledForActiveCharacter(source) && source !== 'main') {
-                activePromptManager.log(`Skipping prompt ${source} because it is disabled`);
-                continue;
-            }
-
-            const prompt = prompts.get(source);
-
-            if (!isPromptInjectionPosition(prompt, INJECTION_POSITION.RELATIVE)) {
-                activePromptManager.log(`Skipping prompt ${source} because it is not a relative prompt`);
-                continue;
-            }
-
-            entries.push({ source, message: Message.fromPrompt(prompt) });
-        }
-
-        await Message.countAllAsync(entries.map(entry => entry.message), assemblyTokenHandler);
-        for (const { source, message } of entries) {
-            chatCompletion.add(new MessageCollection(source, message), prompts.index(source));
-        }
-    };
-
-    chatCompletion.reserveBudget(3); // every reply is primed with <|start|>assistant<|message|>
-    await populateAgentSystemPrompt(prompts, chatCompletion, agentMode, agentSystemPrompt, assemblyRuntime);
-    await populateAgentTaskPrompt(prompts, chatCompletion, agentMode, agentTaskPrompt, assemblyRuntime);
-
-    // Character and world information
-    await addToChatCompletion(['worldInfoBefore', 'main', 'worldInfoAfter', 'charDescription', 'charPersonality', 'scenario', 'personaDescription']);
-
-    // Collection of control prompts that will always be positioned last
-    chatCompletion.setOverriddenPrompts(prompts.overriddenPrompts);
-    const controlPrompts = new MessageCollection('controlPrompts');
-
-    const impersonatePrompt = getRelativePromptById(prompts, 'impersonate');
-    const impersonateMessage = impersonatePrompt ? Message.fromPrompt(impersonatePrompt) : null;
-    const quietPromptEntry = getRelativePromptById(prompts, 'quietPrompt');
-    const quietPromptMessage = quietPromptEntry ? Message.fromPrompt(quietPromptEntry) : null;
-    // Exact edits need the saved text, without prompt regex or macro expansion.
-    const quietToolMessage = quietToolRequest ? new Message('user', quietToolRequest.prompt, 'quietToolRequest') : null;
-    await Message.countAllAsync([impersonateMessage, quietPromptMessage, quietToolMessage].filter(Boolean), assemblyTokenHandler);
-
-    if (type === 'impersonate' && impersonateMessage) controlPrompts.add(impersonateMessage);
-
-    // Add quiet prompt to control prompts
-    // This should always be last, even in control prompts. Add all further control prompts BEFORE this prompt
-    if (quietPromptMessage && quietPromptMessage.content) {
-        if (isImageInliningSupported(settings) && quietImage) {
-            await quietPromptMessage.addImage(quietImage, settings);
-        }
-
-        controlPrompts.add(quietPromptMessage);
-    }
-
-    if (quietToolMessage) {
-        controlPrompts.add(quietToolMessage);
-    }
-    chatCompletion.reserveBudget(controlPrompts);
-
-    // Add ordered system and user prompts, the enhance definition instruction and the bias
-    const systemPrompts = ['nsfw', 'jailbreak'];
-    const { userRelativePromptIds, absolutePrompts, attachedPrompts } = getPromptInjectionGroups(prompts);
-    await addToChatCompletion([
-        ...systemPrompts,
-        ...userRelativePromptIds,
-        'enhanceDefinitions',
-        ...(bias && bias.trim().length ? ['bias'] : []),
-    ]);
-
-    const knownPrompts = [
-        'summary',
-        'authorsNote',
-        'vectorsMemory',
-        'vectorsDataBank',
-        'smartContext',
-    ];
-
-    // Known relative extension prompts, then the other relative extension prompts
-    const mainInjections = [
-        ...knownPrompts.filter(key => prompts.has(key)).map(key => prompts.get(key)).filter(prompt => prompt.position),
-        ...prompts.collection.filter(p => p.extension && p.position),
-    ].filter(prompt => isPromptInjectionPosition(prompt, INJECTION_POSITION.RELATIVE));
-
-    if (chatCompletion.has('main')) {
-        const injections = mainInjections.map(prompt => Message.fromPrompt(prompt));
-        await Message.countAllAsync(injections, assemblyTokenHandler);
-        injections.forEach((message, index) => chatCompletion.insert(message, 'main', mainInjections[index].position));
-    } else {
-        for (const prompt of mainInjections) {
-            // Convert the relative prompt to an injection and place it relative to main prompt
-            // Keeping prompts in the same order bucket will squash them together during in-chat injection
-            const indexOfMain = absolutePrompts.findIndex(p => p.identifier === 'main');
-            if (indexOfMain >= 0) {
-                const main = absolutePrompts[indexOfMain];
-                const promptCopy = new Prompt(prompt);
-                promptCopy.role = main.role;
-                promptCopy.injection_position = main.injection_position;
-                promptCopy.injection_depth = main.injection_depth;
-                promptCopy.injection_order = main.injection_order;
-                const newIndex = prompt.position === 'end' ? indexOfMain + 1 : indexOfMain;
-                absolutePrompts.splice(newIndex, 0, promptCopy);
-            }
-        }
-    }
-
-    // Pre-allocation of tokens for tool data
-    const toolData = await createToolData({ type, settings, agentMode, allowToolCalls, quietToolRequest, legacyMcpToolRound, toolDefinitions: toolEntries.map(toolDefinitionFromEntry) });
-    if (toolData) {
-        const toolMessage = [{ role: 'user', content: JSON.stringify(toolData) }];
-        const toolTokens = await assemblyTokenHandler.countAsync(toolMessage);
-        chatCompletion.reserveBudget(toolTokens);
-    }
-
-    // Apply attach-existing prompts before later prompt assembly mutates the history.
-    // This keeps indexing anchored to real chat turns instead of synthetic completion rows.
-    if (attachedPrompts.length > 0) {
-        applyAttachedPromptsToMessages(attachedPrompts, messages, { warn: attachWarning });
-    }
-
-    // Displace the message to be continued from its original position before performing in-chat injections
-    // In case if it is an assistant message, we want to prepend the users assistant prefill on the message
-    if (type === 'continue' && settings.continue_prefill && messages.length) {
-        const chatMessage = messages.shift();
-        const isAssistantRole = chatMessage.role === 'assistant';
-        const supportsAssistantPrefill = buildsClaudeMessagesRequest(settings);
-        const namesInCompletion = settings.names_behavior === character_names_behavior.COMPLETION;
-        const assistantPrefill = isAssistantRole && supportsAssistantPrefill ? substitutePromptParams(settings.assistant_prefill, {}, assemblyRuntime) : '';
-        const messageContent = [assistantPrefill, chatMessage.content].filter(x => x).join('\n\n');
-        const continueMessage = new Message(chatMessage.role, messageContent, 'continuePrefill');
-        if (chatMessage.name && namesInCompletion) {
-            continueMessage.name = activePromptManager.sanitizeName(chatMessage.name);
-        }
-        await Message.countAllAsync([continueMessage], assemblyTokenHandler);
-        controlPrompts.add(continueMessage);
-        chatCompletion.reserveBudget(continueMessage);
-    }
-
-    // Add in-chat injections
-    messages = await populationInjectionPrompts(absolutePrompts, messages, extensionPrompts ?? assemblyRuntime.extensionPrompts, assemblyRuntime);
-
-    // Decide whether dialogue examples should always be added
-    let chatSourceCount;
-    const pinExamples = assemblyRuntime.macroContext
-        ? assemblyRuntime.macroContext.settings.pin_examples
-        : power_user.pin_examples;
-    if (pinExamples) {
-        await populateDialogueExamples(prompts, chatCompletion, messageExamples, assemblyRuntime);
-        chatSourceCount = await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime);
-    } else {
-        chatSourceCount = await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime);
-        await populateDialogueExamples(prompts, chatCompletion, messageExamples, assemblyRuntime);
-    }
-
-    chatCompletion.freeBudget(controlPrompts);
-    if (controlPrompts.collection.length) chatCompletion.add(controlPrompts);
-    return [chatSourceCount, toolData, getToolSources(toolData, toolEntries, legacyMcpToolRound)];
-}
-
-/**
- * Combines system prompts with prompt manager prompts
- *
- * @param {Object} options - An object with optional settings.
- * @param {string} options.scenario - The scenario or context of the dialogue.
- * @param {string} options.charPersonality - Description of the character's personality.
- * @param {string} options.name2 - The second name to be used in the messages.
- * @param {string} options.worldInfoBefore - The world info to be added before the main conversation.
- * @param {string} options.worldInfoAfter - The world info to be added after the main conversation.
- * @param {string} options.charDescription - Description of the character.
- * @param {string} options.quietPrompt - The quiet prompt to be used in the conversation.
- * @param {string} options.bias - The bias to be added in the conversation.
- * @param {Object} options.extensionPrompts - An object containing additional prompts.
- * @param {string} options.systemPromptOverride - Character card override of the main prompt
- * @param {string} options.jailbreakPromptOverride - Character card override of the PHI
- * @param {string} options.type - The type of generation that triggered the prompt
- * @returns {Promise<Object>} prompts - The prepared and merged system and user-defined prompts.
- */
-async function preparePromptsForChatCompletion({ scenario, charPersonality, name2, worldInfoBefore, worldInfoAfter, charDescription, quietPrompt, bias, extensionPrompts, systemPromptOverride, jailbreakPromptOverride, type }, runtime = null) {
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
-    const activePromptManager = assemblyRuntime.promptManager;
-    const settings = assemblyRuntime.settings;
-    extensionPrompts = normalizePromptAssemblyExtensionPrompts(extensionPrompts) ?? {};
-    const scenarioText = scenario && settings.scenario_format ? substitutePromptParams(settings.scenario_format, {}, assemblyRuntime) : (scenario || '');
-    const charPersonalityText = charPersonality && settings.personality_format ? substitutePromptParams(settings.personality_format, {}, assemblyRuntime) : (charPersonality || '');
-    const groupNudge = substitutePromptParams(settings.group_nudge_prompt, {}, assemblyRuntime);
-    const impersonationPrompt = settings.impersonation_prompt ? substitutePromptParams(settings.impersonation_prompt, {}, assemblyRuntime) : '';
-
-    // Create entries for system prompts
-    const systemPrompts = [
-        // Ordered prompts for which a marker should exist
-        { role: 'system', content: formatWorldInfo(worldInfoBefore, { settings }), identifier: 'worldInfoBefore' },
-        { role: 'system', content: formatWorldInfo(worldInfoAfter, { settings }), identifier: 'worldInfoAfter' },
-        { role: 'system', content: charDescription, identifier: 'charDescription' },
-        { role: 'system', content: charPersonalityText, identifier: 'charPersonality' },
-        { role: 'system', content: scenarioText, identifier: 'scenario' },
-        // Unordered prompts without marker
-        { role: 'system', content: impersonationPrompt, identifier: 'impersonate' },
-        { role: 'system', content: quietPrompt, identifier: 'quietPrompt' },
-        { role: 'system', content: groupNudge, identifier: 'groupNudge' },
-        { role: 'assistant', content: bias, identifier: 'bias' },
-    ];
-
-    // Tavern Extras - Summary
-    const summary = extensionPrompts['1_memory'];
-    if (summary && summary.value) systemPrompts.push({
-        role: getPromptRole(summary.role),
-        content: summary.value,
-        identifier: 'summary',
-        extension_key: '1_memory',
-        position: getPromptPosition(summary.position),
-    });
-
-    // Authors Note
-    const authorsNote = extensionPrompts['2_floating_prompt'];
-    if (authorsNote && authorsNote.value) systemPrompts.push({
-        role: getPromptRole(authorsNote.role),
-        content: authorsNote.value,
-        identifier: 'authorsNote',
-        extension_key: '2_floating_prompt',
-        position: getPromptPosition(authorsNote.position),
-    });
-
-    // Vectors Memory
-    const vectorsMemory = extensionPrompts['3_vectors'];
-    if (vectorsMemory && vectorsMemory.value) systemPrompts.push({
-        role: 'system',
-        content: vectorsMemory.value,
-        identifier: 'vectorsMemory',
-        extension_key: '3_vectors',
-        position: getPromptPosition(vectorsMemory.position),
-    });
-
-    const vectorsDataBank = extensionPrompts['4_vectors_data_bank'];
-    if (vectorsDataBank && vectorsDataBank.value) systemPrompts.push({
-        role: getPromptRole(vectorsDataBank.role),
-        content: vectorsDataBank.value,
-        identifier: 'vectorsDataBank',
-        extension_key: '4_vectors_data_bank',
-        position: getPromptPosition(vectorsDataBank.position),
-    });
-
-    // Smart Context (ChromaDB)
-    const smartContext = extensionPrompts.chromadb;
-    if (smartContext && smartContext.value) systemPrompts.push({
-        role: 'system',
-        content: smartContext.value,
-        identifier: 'smartContext',
-        extension_key: 'chromadb',
-        position: getPromptPosition(smartContext.position),
-    });
-
-    // Persona Description
-    const personaDescription = assemblyRuntime.macroContext
-        ? stringOrEmpty(assemblyRuntime.macroContext.character?.persona)
-        : power_user.persona_description;
-    const personaPosition = assemblyRuntime.macroContext
-        ? Number(assemblyRuntime.macroContext.character?.personaPosition)
-        : power_user.persona_description_position;
-    if (personaDescription && personaPosition === persona_description_positions.IN_PROMPT) {
-        systemPrompts.push({ role: 'system', content: personaDescription, identifier: 'personaDescription' });
-    }
-
-    const knownExtensionPrompts = [
-        '1_memory',
-        '2_floating_prompt',
-        '3_vectors',
-        '4_vectors_data_bank',
-        'chromadb',
-        'PERSONA_DESCRIPTION',
-        'QUIET_PROMPT',
-        'DEPTH_PROMPT',
-    ];
-
-    // Anything that is not a known extension prompt
-    for (const key in extensionPrompts) {
-        if (Object.hasOwn(extensionPrompts, key)) {
-            const prompt = extensionPrompts[key];
-            if (knownExtensionPrompts.includes(key)) continue;
-            if (!extensionPrompts[key].value) continue;
-            if (![extension_prompt_types.BEFORE_PROMPT, extension_prompt_types.IN_PROMPT].includes(prompt.position)) continue;
-
-            const hasFilter = typeof prompt.filter === 'function';
-            if (hasFilter && !await prompt.filter()) continue;
-
-            systemPrompts.push({
-                identifier: key.replace(/\W/g, '_'),
-                extension_key: key,
-                position: getPromptPosition(prompt.position),
-                role: getPromptRole(prompt.role),
-                content: prompt.value,
-                extension: true,
-            });
-        }
-    }
-
-    // This is the prompt order defined by the user
-    const prompts = activePromptManager.getPromptCollection(type);
-
-    // Merge system prompts with prompt manager prompts
-    systemPrompts.forEach(prompt => {
-        const collectionPrompt = prompts.get(prompt.identifier);
-
-        // Apply system prompt role/depth overrides if they set in the prompt manager
-        applyPromptManagerOverrides(prompt, collectionPrompt);
-
-        const newPrompt = activePromptManager.preparePrompt(prompt);
-        const markerIndex = prompts.index(prompt.identifier);
-
-        if (-1 !== markerIndex) prompts.collection[markerIndex] = newPrompt;
-        else prompts.add(newPrompt);
-    });
-
-    // Re-evaluate raw fields, never expanded macro results; {{original}} applies only to content.
-    const applyCharacterOverride = (identifier, override) => {
-        const prompt = prompts.get(identifier);
-        if (!override || !prompt || prompt.forbid_overrides === true || activePromptManager.isPromptDisabledForActiveCharacter(identifier)) return;
-        const replacement = activePromptManager.preparePrompt({ ...activePromptManager.getPromptById(identifier), content: override }, prompt.content);
-        prompts.override(replacement, prompts.index(identifier));
-    };
-    applyCharacterOverride('main', systemPromptOverride);
-    applyCharacterOverride('jailbreak', jailbreakPromptOverride);
-
-    return prompts;
-}
-
-/**
- * Take a configuration object and prepares messages for a chat with OpenAI's chat completion API.
- * Handles prompts, prepares chat history, manages token budget, and processes various user settings.
- *
- * @param {Object} content - System prompts provided by SillyTavern
- * @param {string} content.name2 - The second name to be used in the messages.
- * @param {string} content.charDescription - Description of the character.
- * @param {string} content.charPersonality - Description of the character's personality.
- * @param {string} content.scenario - The scenario or context of the dialogue.
- * @param {string} content.worldInfoBefore - The world info to be added before the main conversation.
- * @param {string} content.worldInfoAfter - The world info to be added after the main conversation.
- * @param {string} content.bias - The bias to be added in the conversation.
- * @param {string} content.type - The type of the chat, can be 'impersonate'.
- * @param {string} content.quietPrompt - The quiet prompt to be used in the conversation.
- * @param {string} content.quietImage - Image prompt for extras
- * @param {string} content.cyclePrompt - The last prompt used for chat message continuation.
- * @param {string} content.systemPromptOverride - The system prompt override.
- * @param {string} content.jailbreakPromptOverride - The jailbreak prompt override.
- * @param {object} content.extensionPrompts - An array of additional prompts.
- * @param {object[]} content.messages - An array of messages to be used as chat history.
- * @param {string[]} content.messageExamples - An array of messages to be used as dialogue examples.
- * @param {boolean} [content.allowToolCalls] Whether this request can register legacy frontend tools.
- * @param {boolean} [content.agentMode] Skip legacy frontend tool state for Agent-owned tool loops.
- * @param {string|null} [content.agentSystemPrompt] Resolved Agent system prompt content.
- * @param {string|null} [content.agentTaskPrompt] Invocation task prompt content.
- * @param {object|null} [content.legacyMcpToolRound] Private MCP tools for this Legacy generation round.
- * @param {import('../script.js').QuietToolRequest|null} [content.quietToolRequest] One-shot tools and a literal control message.
- * @param dryRun - Whether this is a live call or not.
- * @returns {Promise<[ChatCompletionMessage[]|null, object|boolean, object|null|undefined, PromptAssembly|undefined]>} [chat, token counts, tool data, assembly]
- */
-export async function prepareOpenAIMessages({
-    name2,
-    charDescription,
-    charPersonality,
-    scenario,
-    worldInfoBefore,
-    worldInfoAfter,
-    bias,
-    type,
-    quietPrompt,
-    quietImage,
-    extensionPrompts,
-    cyclePrompt,
-    systemPromptOverride,
-    jailbreakPromptOverride,
-    messages,
-    messageExamples,
-    agentMode = false,
-    agentSystemPrompt = null,
-    agentTaskPrompt = null,
-    allowToolCalls = true,
-    legacyMcpToolRound = null,
-    quietToolRequest = null,
-}, dryRun, runtime = null) {
-    const assemblyRuntime = runtime
-        ? getPromptAssemblyRuntime({
-            ...runtime,
-            extensionPrompts: extensionPrompts ?? runtime.extensionPrompts ?? null,
-        })
-        : getPromptAssemblyRuntime();
-    if (!runtime && extensionPrompts) {
-        assemblyRuntime.extensionPrompts = normalizePromptAssemblyExtensionPrompts(extensionPrompts);
-    }
-    const activePromptManager = assemblyRuntime.promptManager;
-    const settings = assemblyRuntime.settings;
-
-    // Without a character selected, there is no way to accurately calculate tokens
-    if (!activePromptManager.activeCharacter && dryRun) return [null, false];
-
-    // Errors belong to the current assembly, not to its UI refresh.
-    activePromptManager.error = null;
-
-    const chatCompletion = new ChatCompletion();
-    if (power_user.console_log_prompts) chatCompletion.enableLogging();
-
-    const userSettings = activePromptManager.serviceSettings;
-    // Runtime compaction owns the budget for the entire Session prompt.
-    chatCompletion.setTokenBudget(
-        assemblyRuntime.contextKind === 'session' ? Number.POSITIVE_INFINITY : userSettings.openai_max_context,
-        assemblyRuntime.contextKind === 'session' ? 0 : userSettings.openai_max_tokens,
-    );
-    let chatSourceCount = 0;
-    let toolData = null;
-    let toolSources = [];
-    let chatCandidateCount = 0;
-    let assemblyError = null;
-
-    try {
-        // Merge markers and ordered user prompts with system prompts
-        const prompts = await preparePromptsForChatCompletion({
-            scenario,
-            charPersonality,
-            name2,
-            worldInfoBefore,
-            worldInfoAfter,
-            charDescription,
-            quietPrompt,
-            bias,
-            extensionPrompts,
-            systemPromptOverride,
-            jailbreakPromptOverride,
-            type,
-        }, assemblyRuntime);
-
-        const attachWarning = (message) => {
-            console.warn(message);
-            if (dryRun === false) {
-                assemblyRuntime.showToasts && toastr.warning(message);
-            }
-        };
-
-        chatCandidateCount = messages.reduce((count, message) => count + (message.sourceCount ?? 0), 0);
-        // Fill the chat completion with as much context as the budget allows
-        [chatSourceCount, toolData, toolSources] = await populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, extensionPrompts, attachWarning, agentMode, agentSystemPrompt, agentTaskPrompt, allowToolCalls, legacyMcpToolRound, quietToolRequest }, assemblyRuntime);
-    } catch (error) {
-        if (error instanceof TokenBudgetExceededError) {
-            assemblyRuntime.showToasts && toastr.error(t`Mandatory prompts exceed the context size.`);
-            chatCompletion.log('Mandatory prompts exceed the context size.');
-            activePromptManager.error = t`Not enough free tokens for mandatory prompts. Raise your token limit or disable custom prompts.`;
-        } else if (error instanceof PromptEntryError) {
-            dryRun === false && assemblyRuntime.showToasts && toastr.error(error.message);
-            activePromptManager.error = error.message;
-        } else if (error instanceof InvalidCharacterNameError) {
-            assemblyRuntime.showToasts && toastr.warning(t`An error occurred while counting tokens: Invalid character name`);
-            chatCompletion.log('Invalid character name');
-            activePromptManager.error = t`The name of at least one character contained whitespaces or special characters. Please check your user and character name.`;
-        } else {
-            assemblyRuntime.showToasts && toastr.error(t`An unknown error occurred while counting tokens. Further information may be available in console.`);
-            chatCompletion.log('----- Unexpected error while preparing prompts -----');
-            chatCompletion.log(error);
-            chatCompletion.log(error.stack);
-            chatCompletion.log('----------------------------------------------------');
-        }
-        if (agentMode || quietToolRequest || error instanceof PromptEntryError) {
-            throw error;
-        }
-        assemblyError = activePromptManager.error ?? (error instanceof Error ? error.message : String(error));
-    } finally {
-        if (assemblyRuntime.updatePromptManager) {
-            activePromptManager.setChatCompletion(chatCompletion);
-        }
-
-        if (assemblyRuntime.renderPromptManager && false === dryRun) activePromptManager.render(false);
-    }
-
-    if (settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
-        moveHiddenPrefillReasoning(chatCompletion);
-    }
-
-    // Merging system messages discards individual prompt identifiers.
-    const promptSources = getPromptSources(chatCompletion.getMessages());
-    if (settings.squash_system_messages) {
-        await chatCompletion.squashSystemMessages(assemblyRuntime.tokenHandler);
-        // Prompt Manager keeps unmerged messages after a dry run.
-        if (dryRun === false && assemblyRuntime.updatePromptManager) {
-            activePromptManager.setMessages(chatCompletion.getMessages());
-        }
-    }
-
-    const chat = chatCompletion.getChat();
-
-    if (assemblyRuntime.emitPromptReady) {
-        const eventData = { chat, dryRun };
-        await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, eventData);
-    }
-
-    if (assemblyRuntime.emitPromptReady) {
-        openai_messages_count = chatSourceCount;
-    }
-
-    return [chat, activePromptManager.tokenHandler.counts, toolData, {
-        sources: promptSources,
-        tools: toolSources,
-        chatHistory: { included: chatSourceCount, candidates: chatCandidateCount },
-        error: assemblyError,
-    }];
-}
-
-/**
- * @typedef {object} PromptSource
- * @property {string} role
- * @property {number} tokens
- * @property {string[]} [toolCallIds]
- * @property {string} [toolCallId]
- * @property {(PromptPiece & { text: string, tokens: number })[]} pieces
- */
-
-/**
- * @typedef {object} PromptAssembly
- * @property {PromptSource[]} sources
- * @property {ToolSource[]} tools
- * @property {{ included: number, candidates: number }} chatHistory
- * @property {string|null} error
- */
-
-/**
- * @param {MessageCollection} messages
- * @returns {PromptSource[]}
- */
-function getPromptSources(messages) {
-    return messages.flatten().filter(message => message.isSendable()).map(message => {
-        const sent = message.toChatMessage();
-        const text = Array.isArray(sent.content)
-            ? sent.content.map(part => part.text ?? '').join('')
-            : String(sent.content ?? '');
-        const pieces = message.pieces ?? [{ type: 'prompt', identifier: message.identifier }];
-        return {
-            role: sent.role,
-            tokens: message.tokens,
-            ...(Array.isArray(sent.tool_calls) && { toolCallIds: sent.tool_calls.map(call => call.id) }),
-            ...(sent.tool_call_id && { toolCallId: sent.tool_call_id }),
-            pieces: pieces.length > 1
-                ? sharePieceTokens(pieces, message.tokens)
-                : [{ ...pieces[0], text, tokens: message.tokens }],
-        };
-    });
-}
-
-/**
- * Rounded shares must sum to the message's token count.
- * @param {PromptPiece[]} pieces
- * @param {number} tokens
- * @returns {PromptPiece[]}
- */
-function sharePieceTokens(pieces, tokens) {
-    const total = pieces.reduce((sum, piece) => sum + piece.tokens, 0);
-    let counted = 0;
-    let shared = 0;
-    return pieces.map((piece, index) => {
-        counted += piece.tokens;
-        const upTo = index === pieces.length - 1 ? tokens : Math.round(tokens * counted / (total || 1));
-        const share = upTo - shared;
-        shared = upTo;
-        return { ...piece, tokens: share };
-    });
-}
-
-/**
- * @param {{
- *   settings?: Record<string, unknown>;
- *   model?: string | null;
- *   generationType?: string;
- *   promptInputs?: Record<string, unknown>;
- *   macroContext?: Record<string, unknown> | null;
- *   jsonSchema?: unknown;
- *   agentMode?: boolean;
- *   agentSystemPrompt?: string | null;
- *   agentTaskPrompt?: string | null;
- *   contextKind?: 'chat' | 'session';
- * }} [options]
- */
-export async function assembleOpenAIChatCompletionPrompt({
-    settings,
-    model = null,
-    generationType = 'normal',
-    promptInputs,
-    macroContext = null,
-    jsonSchema = null,
-    agentMode = true,
-    agentSystemPrompt = null,
-    agentTaskPrompt = null,
-    contextKind = 'chat',
-} = {}) {
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-        throw new Error('prompt_assembly.settings_required: Prompt assembly requires chat-completion settings');
-    }
-    if (!promptInputs || typeof promptInputs !== 'object' || Array.isArray(promptInputs)) {
-        throw new Error('prompt_assembly.inputs_required: Prompt assembly requires promptInputs');
-    }
-
-    const normalizedGenerationType = String(generationType || promptInputs.type || 'normal').trim() || 'normal';
-    const resolvedModel = String(model || getChatCompletionModel(settings) || '').trim();
-    if (!resolvedModel) {
-        throw new Error('prompt_assembly.model_required: chat-completion settings did not resolve a model');
-    }
-    macroContext = createChatCompletionMacroContext(macroContext, settings, resolvedModel);
-    const extensionPrompts = normalizePromptAssemblyExtensionPrompts(promptInputs.extensionPrompts);
-    const assemblyPromptManager = createHeadlessChatCompletionPromptManager(settings, {
-        macroContext,
-        contextKind,
-    });
-    const runtime = createPromptAssemblyRuntime({
-        promptManager: assemblyPromptManager,
-        settings: assemblyPromptManager.serviceSettings,
-        tokenHandler: assemblyPromptManager.tokenHandler,
-        macroContext,
-        extensionPrompts,
-        model: resolvedModel,
-        emitPromptReady: false,
-        updatePromptManager: true,
-        renderPromptManager: false,
-        showToasts: false,
-        contextKind,
-    });
-
-    const [messages, tokenCounts, toolData] = await prepareOpenAIMessages({
-        ...promptInputs,
-        type: normalizedGenerationType,
-        agentMode,
-        agentSystemPrompt,
-        agentTaskPrompt,
-    }, true, runtime);
-
-    if (!Array.isArray(messages)) {
-        throw new Error('prompt_assembly.messages_required: Prompt assembly did not produce chat-completion messages');
-    }
-
-    const { generate_data: chatCompletionPayload } = await createGenerationParameters(
-        runtime.settings,
-        resolvedModel,
-        normalizedGenerationType,
-        structuredClone(messages),
-        {
-            jsonSchema,
-            agentMode,
-            macroContext,
-            toolData,
-        },
-    );
-
-    return {
-        messages,
-        chatCompletionPayload,
-        ...(contextKind === 'chat' ? { tokenCounts } : {}),
-    };
-}
-
-/** Create the one variable workspace shared by this assembly's prompts and parameters. */
-export function createChatCompletionMacroContext(context, settings, model) {
-    const macroContext = structuredClone(context);
-    Object.assign(macroContext.system, {
-        model,
-        api: 'openai',
-        maxContext: Number(settings.openai_max_context),
-        maxResponse: Number(settings.openai_max_tokens),
-        maxPrompt: Number(settings.openai_max_context) - Number(settings.openai_max_tokens),
-    });
-    return macroContext;
-}
 
 /**
  * Builds deterministic chat-completion settings for headless Agent prompt assembly.
@@ -3984,6 +2318,39 @@ function getVerbosity(settings = null) {
 }
 
 /**
+ * Collects enabled preset `tool_definition` entries in prompt order.
+ * @param {ChatCompletionSettings} [settings=oai_settings]
+ * @param {string} [generationType='normal']
+ * @param {{ substitute?: (text: string) => string }} [options]
+ * @returns {Array<{ type: 'function', function: Record<string, any> }>}
+ */
+export function getEnabledPresetToolDefinitions(settings = oai_settings, generationType = 'normal', { substitute = substituteParams } = {}) {
+    const prompts = Array.isArray(settings?.prompts) ? settings.prompts : [];
+    if (!prompts.length) {
+        return [];
+    }
+    const normalizedType = String(generationType || 'normal').toLowerCase().trim();
+    const promptOrderEntry = Array.isArray(settings?.prompt_order)
+        ? (settings.prompt_order.find(entry => Number(entry?.character_id) === 100001) ?? settings.prompt_order[0])
+        : null;
+    const order = Array.isArray(promptOrderEntry?.order) ? promptOrderEntry.order : [];
+    const promptById = new Map(prompts.filter(Boolean).map(prompt => [prompt.identifier, prompt]));
+    const definitions = [];
+    for (const item of order) {
+        if (!item?.enabled) continue;
+        const prompt = promptById.get(item.identifier);
+        if (!prompt || prompt.role !== TOOL_DEFINITION_ROLE) continue;
+        if (Array.isArray(prompt.injection_trigger) && prompt.injection_trigger.length && !prompt.injection_trigger.includes(normalizedType)) {
+            continue;
+        }
+        const content = substitute(prompt.content ?? '');
+        const fields = prepareEntryFields(prompt, substitute);
+        definitions.push(toolDefinitionFromEntry({ ...prompt, content, fields }));
+    }
+    return definitions;
+}
+
+/**
  * Preset definitions change model-facing schemas, never execution permissions.
  * @param {object} options
  * @param {string} options.type
@@ -3996,7 +2363,7 @@ function getVerbosity(settings = null) {
  * @param {object[]} [options.toolDefinitions]
  * @returns {Promise<object|null>}
  */
-async function createToolData({ type, settings, model = null, agentMode, allowToolCalls, quietToolRequest = null, legacyMcpToolRound = null, toolDefinitions = [] }) {
+export async function createToolData({ type, settings, model = null, agentMode, allowToolCalls, quietToolRequest = null, legacyMcpToolRound = null, toolDefinitions = [] }) {
     let toolData = quietToolRequest ? { ...quietToolRequest.toolData } : null;
     if (!toolData && !agentMode && allowToolCalls && ToolManager.canAdvertiseToolCalls(type, settings, model)) {
         toolData = {};
@@ -4482,12 +2849,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
     const requestContext = getChatCompletionRequestContext(generate_data);
     const isClaudeMessagesRequest = usesClaudeMessagesSemantics(generate_data, requestContext.model);
 
-    const response = await fetchChatCompletion({
-        method: 'POST',
-        body: JSON.stringify(generate_data),
-        headers: getRequestHeaders(),
-        signal: signal,
-    });
+    const response = await generateChatCompletion(generate_data, { signal });
 
     if (!response.ok) {
         tryParseStreamingError(response, await response.text());
@@ -4807,17 +3169,11 @@ function parseOpenAITextLogprobs(logprobs) {
 }
 
 async function calculateLogitBias() {
-    const body = JSON.stringify(oai_settings.bias_presets[oai_settings.bias_preset_selected]);
+    const entries = oai_settings.bias_presets[oai_settings.bias_preset_selected];
     let result = {};
 
     try {
-        const reply = await fetch(`/api/backends/chat-completions/bias?model=${getTokenizerModel()}`, {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body,
-        });
-
-        result = await reply.json();
+        result = await computeOpenAiLogitBias(getTokenizerModel(), entries);
     }
     catch (err) {
         result = {};
@@ -4827,22 +3183,9 @@ async function calculateLogitBias() {
 }
 
 class TokenHandler {
-    /**
-     * @param {(messages: object[]) => Promise<number[]>} countMessagesAsync Counts each message apart from the others,
-     * all in one request, in order.
-     */
-    constructor(countMessagesAsync) {
+    constructor(countMessagesAsync = null) {
         this.countMessagesAsync = countMessagesAsync;
-        this.counts = {
-            'start_chat': 0,
-            'prompt': 0,
-            'bias': 0,
-            'nudge': 0,
-            'jailbreak': 0,
-            'impersonate': 0,
-            'examples': 0,
-            'conversation': 0,
-        };
+        this.counts = {};
     }
 
     getCounts() {
@@ -4850,40 +3193,34 @@ class TokenHandler {
     }
 
     resetCounts() {
-        Object.keys(this.counts).forEach((key) => this.counts[key] = 0);
+        this.counts = {};
     }
 
     setCounts(counts) {
-        this.counts = counts;
+        this.counts = counts && typeof counts === 'object' ? counts : {};
     }
 
     uncount(value, type) {
-        this.counts[type] -= value;
+        this.counts[type] = (this.counts[type] ?? 0) - value;
     }
 
     /**
-     * Count tokens for a message or messages, as one conversation.
-     * @param {object|any[]} messages Messages to count tokens for
-     * @param {boolean} [full] Count full tokens
-     * @param {string} [type] Identifier for the token count
-     * @returns {Promise<number>} The token count
+     * Populates per-prompt token counts from Rust compiler provenance pieces.
+     * @param {object | null | undefined} provenance
+     * @returns {number} Total token count
      */
-    async countAsync(messages, full, type) {
-        const counts = await this.countMessagesAsync(Array.isArray(messages) ? messages : [messages]);
-        const token_count = getOpenAIConversationTokenCount(counts, full);
-        this.counts[type] += token_count;
-
-        return token_count;
-    }
-
-    /**
-     * Counts each message as `countAsync` counts it alone, all in one request.
-     * @param {object[]} messages Messages to count
-     * @returns {Promise<number[]>} Each message's token count, in order
-     */
-    async countEachAsync(messages) {
-        const counts = await this.countMessagesAsync(messages);
-        return counts.map(count => getOpenAIConversationTokenCount([count]));
+    syncFromProvenance(provenance) {
+        this.resetCounts();
+        const pieces = Array.isArray(provenance?.pieces) ? provenance.pieces : [];
+        for (const piece of pieces) {
+            const identifier = resolvePromptManagerIdentifierForPiece(piece);
+            if (!identifier) continue;
+            const tokens = Number(piece.tokens ?? 0);
+            if (!Number.isFinite(tokens)) continue;
+            this.counts[identifier] = (this.counts[identifier] ?? 0) + tokens;
+        }
+        const total = Number(provenance?.totalTokens);
+        return Number.isFinite(total) && total > 0 ? total : this.getTotal();
     }
 
     getTokensForIdentifier(identifier) {
@@ -4891,7 +3228,7 @@ class TokenHandler {
     }
 
     getTotal() {
-        return Object.values(this.counts).reduce((a, b) => a + (isNaN(b) ? 0 : b), 0);
+        return Object.values(this.counts).reduce((a, b) => a + (Number.isFinite(Number(b)) ? Number(b) : 0), 0);
     }
 
     log() {
@@ -4899,887 +3236,116 @@ class TokenHandler {
     }
 }
 
+const tokenHandler = new TokenHandler();
 
-const tokenHandler = new TokenHandler(countOpenAIMessageTokensBatchAsync);
-
-// Thrown by ChatCompletion when a requested prompt couldn't be found.
-class IdentifierNotFoundError extends Error {
-    constructor(identifier) {
-        super(`Identifier ${identifier} not found.`);
-        this.name = 'IdentifierNotFoundError';
+function resolvePromptManagerIdentifierForPiece(piece) {
+    if (!piece || typeof piece !== 'object') return null;
+    if (piece.sourceKind === 'chat') return 'chatHistory';
+    if (piece.sourceKind === 'persona' || piece.identifier === 'persona_description') return 'personaDescription';
+    switch (piece.identifier) {
+        case 'char_description': return 'charDescription';
+        case 'char_personality': return 'charPersonality';
+        case 'char_scenario': return 'scenario';
+        case 'char_mes_example': return 'dialogueExamples';
+        case 'char_system_prompt': return 'main';
+        default: break;
     }
-}
-
-// Thrown by ChatCompletion when the token budget is unexpectedly exceeded
-class TokenBudgetExceededError extends Error {
-    constructor(identifier = '') {
-        super(`Token budged exceeded. Message: ${identifier}`);
-        this.name = 'TokenBudgetExceeded';
+    if (piece.sourceKind === 'worldinfo_l0' || piece.sourceKind === 'worldinfo_l1' || piece.sourceKind === 'worldinfo_l2') {
+        return piece.segment === 'ephemeral_tail' ? 'worldInfoAfter' : 'worldInfoBefore';
     }
-}
-
-// Thrown when a character name is invalid
-class InvalidCharacterNameError extends Error {
-    constructor(identifier = '') {
-        super(`Invalid character name. Message: ${identifier}`);
-        this.name = 'InvalidCharacterName';
-    }
+    return typeof piece.identifier === 'string' && piece.identifier ? piece.identifier : null;
 }
 
 /**
- * Used for creating, managing, and interacting with a specific message object.
+ * Lightweight inspect-only message view populated from Rust compiler provenance for PromptManager UI.
  */
 class Message {
-    static tokensPerImage = 85;
-
-    /** @type {number} */
-    tokens;
-    /** @type {string} */
-    identifier;
-    /** @type {string} */
-    role;
-    /** @type {string|any[]} */
-    content;
-    /** @type {string} */
-    name;
-    /** @type {object} */
-    tool_call = null;
-    /** @type {string?} */
-    signature = null;
-    /** @type {string?} */
-    reasoning = null;
-    /** @type {any?} */
-    native = null;
-    /** @type {string?} */
-    reasoningContent = null;
-    /** Canonical history is carried through layout without a provider-format round trip. */
-    agentMessage = null;
-    /** @type {Record<string, unknown>|null} */
-    fields = null;
-    /** @type {PromptPiece[]|null} */
-    pieces = null;
-
-    /**
-     * @constructor
-     * @param {string} role - The role of the entity creating the message.
-     * @param {string} content - The actual content of the message.
-     * @param {string} identifier - A unique identifier for the message.
-     * @private Builds the message without counting it: use createAsync, or count built messages with countAllAsync.
-     */
-    constructor(role, content, identifier) {
+    constructor(role, content, identifier, tokens = 0) {
         this.identifier = identifier;
-        this.role = role;
-        this.content = content;
-
-        if (!this.role) {
-            console.log(`Message role not set, defaulting to 'system' for identifier '${this.identifier}'`);
-            this.role = 'system';
-        }
-
-        this.tokens = 0;
+        this.role = role || 'system';
+        this.content = content ?? '';
+        this.tokens = Number(tokens) || 0;
     }
 
-    /**
-     * Create a new Message instance.
-     * @param {string} role
-     * @param {string} content
-     * @param {string} identifier
-     * @returns {Promise<Message>} Message instance
-     */
-    static async createAsync(role, content, identifier, messageTokenHandler = tokenHandler) {
-        const message = new Message(role, content, identifier);
-        await Message.countAllAsync([message], messageTokenHandler);
-        return message;
+    getTokens() {
+        return this.tokens;
     }
-
-    /**
-     * Count pieces in the message batch; attribution must not add tokenizer round trips.
-     * @param {Message[]} messages
-     * @param {TokenHandler} messageTokenHandler
-     * @returns {Promise<void>}
-     */
-    static async countAllAsync(messages, messageTokenHandler = tokenHandler) {
-        const counted = messages.filter(message => message.#hasTokens());
-        const pieces = counted.flatMap(message => message.pieces?.length > 1
-            ? message.pieces.map(piece => ({ piece, role: message.role }))
-            : []);
-        const tokens = await messageTokenHandler.countEachAsync([
-            ...counted.map(message => message.#countedMessage()),
-            ...pieces.map(({ piece, role }) => ({ role, content: piece.text })),
-        ]);
-        counted.forEach((message, index) => {
-            message.tokens = tokens[index];
-        });
-        pieces.forEach(({ piece }, index) => {
-            piece.tokens = tokens[counted.length + index];
-        });
-    }
-
-    /**
-     * Whether the message has anything its tokens count: fields, a name, tool calls or text.
-     * @returns {boolean}
-     */
-    #hasTokens() {
-        return Boolean(this.fields || this.name || this.tool_calls)
-            || (typeof this.content === 'string' && this.content.length > 0);
-    }
-
-    /**
-     * The chat message the message's tokens count. Tool calls carry their reasoning; media are counted where they
-     * are added.
-     * @returns {object}
-     */
-    #countedMessage() {
-        if (this.fields) {
-            return this.toChatMessage();
-        }
-        return {
-            role: this.role,
-            content: this.content,
-            ...(this.name ? { name: this.name } : {}),
-            ...(this.tool_calls ? {
-                tool_calls: JSON.stringify(this.tool_calls),
-                ...(this.reasoning ? { reasoning: this.reasoning } : {}),
-                ...(this.reasoningContent ? { reasoning_content: this.reasoningContent } : {}),
-            } : {}),
-        };
-    }
-
-    static fromAgentMessage(agentMessage, identifier) {
-        const message = new Message(agentMessage.role, '', identifier);
-        message.agentMessage = agentMessage;
-        message.pieces = [{ type: 'chat' }];
-        return message;
-    }
-
-    isSendable() {
-        return Boolean(this.agentMessage || this.content || this.tool_calls || this.reasoningContent || this.fields || this.role === 'tool');
-    }
-
-    /**
-     * Entry tool_call_id must override the prompt identifier.
-     * @returns {object}
-     */
-    toChatMessage() {
-        if (this.agentMessage) {
-            return this.agentMessage;
-        }
-        return {
-            role: this.role,
-            content: this.content,
-            ...(this.identifier === AGENT_SYSTEM_PROMPT_IDENTIFIER && { _tauritavern_prompt_component: AGENT_SYSTEM_PROMPT_IDENTIFIER }),
-            ...(this.name && { name: this.name }),
-            ...(this.tool_calls && { tool_calls: this.tool_calls }),
-            ...(this.role === 'tool' && { tool_call_id: this.identifier }),
-            ...(this.signature && { signature: this.signature }),
-            ...(this.reasoning && { reasoning: this.reasoning }),
-            ...(this.native && { native: this.native }),
-            ...(this.reasoningContent && { reasoning_content: this.reasoningContent }),
-            ...this.fields,
-        };
-    }
-
-    /**
-     * Reconstruct the message from a tool invocation.
-     * @param {import('./tool-calling.js').ToolInvocation[]} invocations - The tool invocations to reconstruct the message from.
-     * @param {boolean} includeSignature Whether to include the signature in the tool calls.
-     * @param {boolean} includeReasoning Whether to include plaintext reasoning fallback.
-     * @param {TokenHandler} messageTokenHandler Token handler for the active prompt assembly runtime.
-     * @returns {Promise<void>}
-     */
-    async setToolCalls(invocations, includeSignature, includeReasoning = false, messageTokenHandler = tokenHandler) {
-        this.tool_calls = invocations.map(i => ({
-            id: i.id,
-            type: 'function',
-            function: {
-                arguments: i.parameters,
-                name: i.name,
-            },
-            ...(includeSignature && i.signature ? { signature: i.signature } : {}),
-            ...(Object.hasOwn(i, 'extra_content') ? { extra_content: i.extra_content } : {}),
-        }));
-        const fallbackReasoning = invocations.find(i => typeof i.reasoning === 'string' && i.reasoning.length > 0)?.reasoning || null;
-        this.reasoning = includeReasoning ? fallbackReasoning : null;
-        await Message.countAllAsync([this], messageTokenHandler);
-    }
-
-    /**
-     * Add a name to the message.
-     * @param {string} name Name to set for the message.
-     * @returns {Promise<void>}
-     */
-    async setName(name, messageTokenHandler = tokenHandler) {
-        this.name = name;
-        await Message.countAllAsync([this], messageTokenHandler);
-    }
-
-    /**
-     * Ensures the content is an array. If it's a string, converts it to an array with a single text object.
-     * @returns {any[]} Content as an array
-     */
-    ensureContentIsArray() {
-        const textContent = this.content;
-        if (!Array.isArray(this.content)) {
-            this.content = [];
-            if (typeof textContent === 'string') {
-                this.content.push({ type: 'text', text: textContent });
-            }
-        }
-        return this.content;
-    }
-
-    /**
-     * Adds an image to the message.
-     * @param {string} image Image URL or Data URL.
-     * @returns {Promise<void>}
-     */
-    async addImage(image, settings = oai_settings) {
-        this.content = this.ensureContentIsArray();
-        const isDataUrl = isDataURL(image);
-        if (!isDataUrl) {
-            try {
-                const response = await fetch(image);
-                if (!response.ok) throw new Error('Failed to fetch image');
-                const blob = await response.blob();
-                image = await getBase64Async(blob);
-            } catch (error) {
-                console.error('Image adding skipped', error);
-                return;
-            }
-        }
-
-        image = await this.compressImage(image, settings);
-
-        const quality = settings.inline_image_quality || default_settings.inline_image_quality;
-        this.content.push({ type: 'image_url', image_url: { 'url': image, 'detail': quality } });
-
-        try {
-            const tokens = await this.getImageTokenCost(image, quality);
-            this.tokens += tokens;
-        } catch (error) {
-            this.tokens += Message.tokensPerImage;
-            console.error('Failed to get image token cost', error);
-        }
-    }
-
-    /**
-     * Adds a video to the message.
-     * @param {string} video Video URL or Data URL.
-     * @returns {Promise<void>}
-     */
-    async addVideo(video, settings = oai_settings) {
-        this.content = this.ensureContentIsArray();
-        const isDataUrl = isDataURL(video);
-        if (!isDataUrl) {
-            try {
-                const response = await fetch(video);
-                if (!response.ok) throw new Error('Failed to fetch video');
-                const blob = await response.blob();
-                video = await getBase64Async(blob);
-            } catch (error) {
-                console.error('Video adding skipped', error);
-                return;
-            }
-        }
-
-        // Note: No compression for videos (unlike images)
-        const quality = settings.inline_image_quality || default_settings.inline_image_quality;
-        this.content.push({ type: 'video_url', video_url: { 'url': video, 'detail': quality } });
-
-        try {
-            // Using Gemini calculation (263 tokens per second)
-            const duration = await getVideoDurationFromDataURL(video);
-            this.tokens += 263 * Math.ceil(duration);
-        } catch (error) {
-            // Convservative estimate for video token cost without knowing duration
-            this.tokens += 263 * 40; // ~40 second video (60 seconds max)
-            console.error('Failed to get video token cost', error);
-        }
-    }
-
-    /**
-     * Adds a audio to the message.
-     * @param {string} audio Audio URL or Data URL.
-     * @returns {Promise<void>}
-     */
-    async addAudio(audio) {
-        this.content = this.ensureContentIsArray();
-        const isDataUrl = isDataURL(audio);
-        if (!isDataUrl) {
-            try {
-                const response = await fetch(audio);
-                if (!response.ok) throw new Error('Failed to fetch audio');
-                const blob = await response.blob();
-                audio = await getBase64Async(blob);
-            } catch (error) {
-                console.error('Audio adding skipped', error);
-                return;
-            }
-        }
-
-        this.content.push({ type: 'audio_url', audio_url: { 'url': audio } });
-
-        try {
-            // Using Gemini calculation (32 tokens per second)
-            const duration = await getAudioDurationFromDataURL(audio);
-            this.tokens += 32 * Math.ceil(duration);
-        } catch (error) {
-            // Estimate for audio token cost without knowing duration
-            const tokens = 32 * 300; // ~5 minute audio
-            this.tokens += tokens;
-            console.error('Failed to get audio token cost', error);
-        }
-    }
-
-    /**
-     * Compress an image if it exceeds the size threshold for the current chat completion source.
-     * @param {string} image Data URL of the image.
-     * @returns {Promise<string>} Compressed image as a Data URL.
-     */
-    async compressImage(image, settings = oai_settings) {
-        const compressImageSources = [
-            chat_completion_sources.OPENROUTER,
-            chat_completion_sources.MAKERSUITE,
-            chat_completion_sources.MISTRALAI,
-            chat_completion_sources.VERTEXAI,
-        ];
-        const sizeThreshold = 2 * 1024 * 1024;
-        const dataSize = image.length * 0.75;
-        const safeMimeTypes = ['image/jpeg', 'image/png', 'image/webp'];
-        const mimeType = image?.split(';')?.[0]?.split(':')?.[1];
-        if (compressImageSources.includes(settings.chat_completion_source) && dataSize > sizeThreshold) {
-            const maxSide = 2048;
-            image = await createThumbnail(image, maxSide, maxSide);
-        } else if (!safeMimeTypes.includes(mimeType)) {
-            image = await createThumbnail(image, null, null);
-        }
-        return image;
-    }
-
-    /**
-     * Get the token cost of an image.
-     * @param {string} dataUrl Data URL of the image.
-     * @param {string} quality String representing the quality of the image. Can be 'low', 'auto', or 'high'.
-     * @returns {Promise<number>} The token cost of the image.
-     */
-    async getImageTokenCost(dataUrl, quality) {
-        if (quality === 'low') {
-            return Message.tokensPerImage;
-        }
-
-        const size = await getImageSizeFromDataURL(dataUrl);
-
-        // If the image is small enough, we can use the low quality token cost
-        if (quality === 'auto' && size.width <= 512 && size.height <= 512) {
-            return Message.tokensPerImage;
-        }
-
-        /*
-        * Images are first scaled to fit within a 2048 x 2048 square, maintaining their aspect ratio.
-        * Then, they are scaled such that the shortest side of the image is 768px long.
-        * Finally, we count how many 512px squares the image consists of.
-        * Each of those squares costs 170 tokens. Another 85 tokens are always added to the final total.
-        * https://platform.openai.com/docs/guides/vision/calculating-costs
-        */
-
-        const scale = 2048 / Math.min(size.width, size.height);
-        const scaledWidth = Math.round(size.width * scale);
-        const scaledHeight = Math.round(size.height * scale);
-
-        const finalScale = 768 / Math.min(scaledWidth, scaledHeight);
-        const finalWidth = Math.round(scaledWidth * finalScale);
-        const finalHeight = Math.round(scaledHeight * finalScale);
-
-        const squares = Math.ceil(finalWidth / 512) * Math.ceil(finalHeight / 512);
-        const tokens = squares * 170 + 85;
-        return tokens;
-    }
-
-    /**
-     * Create a new Message instance from a prompt asynchronously.
-     * @static
-     * @param {Object} prompt - The prompt object.
-     * @returns {Promise<Message>} A new instance of Message.
-     */
-    static async fromPromptAsync(prompt, messageTokenHandler = tokenHandler) {
-        const message = Message.fromPrompt(prompt);
-        await Message.countAllAsync([message], messageTokenHandler);
-        return message;
-    }
-
-    /**
-     * Builds a message from a prompt without counting it.
-     * @param {Object} prompt - The prompt object.
-     * @returns {Message} A new instance of Message.
-     */
-    static fromPrompt(prompt) {
-        const message = new Message(prompt.role, prompt.content, prompt.identifier);
-        if (prompt.fields) {
-            message.fields = prompt.fields;
-        }
-        message.pieces = [promptPiece(prompt)];
-        return message;
-    }
-
-    /**
-     * Returns the number of tokens in the message.
-     * @returns {number} Number of tokens in the message.
-     */
-    getTokens() { return this.tokens; }
 }
 
 /**
- * Used for creating, managing, and interacting with a collection of Message instances.
- *
- * @class MessageCollection
+ * Lightweight inspect-only collection populated from Rust compiler provenance for PromptManager UI.
  */
 class MessageCollection {
-    collection = [];
-    identifier;
-
-    /**
-     * @constructor
-     * @param {string} identifier - A unique identifier for the MessageCollection.
-     * @param {...Object} items - An array of Message or MessageCollection instances to be added to the collection.
-     */
     constructor(identifier, ...items) {
-        for (let item of items) {
-            if (!(item instanceof Message || item instanceof MessageCollection)) {
-                throw new Error('Only Message and MessageCollection instances can be added to MessageCollection');
-            }
-        }
-
-        this.collection.push(...items);
         this.identifier = identifier;
+        this.collection = [...items];
     }
 
-    /**
-     * Get chat in the format of {role, name, content, tool_calls}.
-     * @returns {Array} Array of objects with role, name, and content properties.
-     */
-    getChat() {
-        return this.collection
-            .filter(message => message.isSendable())
-            .map(message => message.toChatMessage());
-    }
-
-    /**
-     * Method to get the collection of messages.
-     * @returns {Array} The collection of Message instances.
-     */
     getCollection() {
         return this.collection;
     }
 
-    /**
-     * Add a new item to the collection.
-     * @param {Object} item - The Message or MessageCollection instance to be added.
-     */
     add(item) {
         this.collection.push(item);
     }
 
-    /**
-     * Get an item from the collection by its identifier.
-     * @param {string} identifier - The identifier of the item to be found.
-     * @returns {Object} The found item, or undefined if no item was found.
-     */
     getItemByIdentifier(identifier) {
         return this.collection.find(item => item?.identifier === identifier);
     }
 
-    /**
-     * Check if an item with the given identifier exists in the collection.
-     * @param {string} identifier - The identifier to check.
-     * @returns {boolean} True if an item with the given identifier exists, false otherwise.
-     */
     hasItemWithIdentifier(identifier) {
-        return this.collection.some(message => message.identifier === identifier);
+        return this.collection.some(item => item?.identifier === identifier);
     }
 
-    /**
-     * Get the total number of tokens in the collection.
-     * @returns {number} The total number of tokens.
-     */
     getTokens() {
-        return this.collection.reduce((tokens, message) => tokens + message.getTokens(), 0);
-    }
-
-    /**
-     * Combines message collections into a single collection.
-     * @returns {Message[]} The collection of messages flattened into a single array.
-     */
-    flatten() {
-        return this.collection.reduce((acc, message) => {
-            if (message instanceof MessageCollection) {
-                acc.push(...message.flatten());
-            } else {
-                acc.push(message);
-            }
-            return acc;
-        }, []);
+        return this.collection.reduce((tokens, item) => tokens + (item?.getTokens?.() ?? 0), 0);
     }
 }
 
+function extractMessageText(message) {
+    if (!message) return '';
+    if (typeof message.content === 'string') return message.content;
+    if (Array.isArray(message.content)) {
+        return message.content
+            .map(part => (typeof part === 'string' ? part : String(part?.text ?? '')))
+            .filter(Boolean)
+            .join('\n');
+    }
+    return '';
+}
+
 /**
- * OpenAI API chat completion representation
- * const map = [{identifier: 'example', message: {role: 'system', content: 'exampleContent'}}, ...];
- *
- * This class creates a chat context that can be sent to Open AI's api
- * Includes message management and token budgeting.
- *
- * @see https://platform.openai.com/docs/guides/gpt/chat-completions-api
- *
+ * Projects Rust compile_chat_context provenance into PromptManager token counts and inspect view.
+ * @param {object | null | undefined} compiled
+ * @param {{ render?: boolean }} [options]
  */
-export class ChatCompletion {
-    /**
-     * Combines consecutive system messages into one if they have no name attached.
-     * @returns {Promise<void>}
-     */
-    async squashSystemMessages(messageTokenHandler = tokenHandler) {
-        const excludeList = ['newMainChat', 'newChat', 'groupNudge', AGENT_SYSTEM_PROMPT_IDENTIFIER];
+export function syncPromptManagerFromProvenance(compiled, { render = false } = {}) {
+    if (!promptManager?.tokenHandler) {
+        return;
+    }
+    promptManager.error = null;
+    const provenance = compiled?.provenance ?? null;
+    promptManager.tokenUsage = promptManager.tokenHandler.syncFromProvenance(provenance);
 
-        let lastMessage = null;
-        let squashedMessages = [];
-        const merged = new Set();
-
-        for (let message of this.messages.flatten()) {
-            // Force exclude empty messages
-            if (message.role === 'system' && !message.isSendable()) {
-                continue;
-            }
-
-            const shouldSquash = (message) => {
-                return !message.agentMessage && !message.fields && !excludeList.includes(message.identifier) && message.role === 'system' && !message.name;
-            };
-
-            if (shouldSquash(message)) {
-                if (lastMessage && shouldSquash(lastMessage)) {
-                    // Prompt Manager still holds the originals.
-                    if (!merged.has(lastMessage)) {
-                        lastMessage = Object.assign(new Message(lastMessage.role, lastMessage.content, lastMessage.identifier), lastMessage, { pieces: null });
-                        squashedMessages[squashedMessages.length - 1] = lastMessage;
-                        merged.add(lastMessage);
-                    }
-                    lastMessage.content += '\n' + message.content;
-                }
-                else {
-                    squashedMessages.push(message);
-                    lastMessage = message;
-                }
-            }
-            else {
-                squashedMessages.push(message);
-                lastMessage = message;
-            }
+    const messages = Array.isArray(compiled?.messages) ? compiled.messages : [];
+    const pieces = Array.isArray(provenance?.pieces) ? provenance.pieces : [];
+    const buckets = new Map();
+    for (const piece of pieces) {
+        const identifier = resolvePromptManagerIdentifierForPiece(piece);
+        if (!identifier) continue;
+        let bucket = buckets.get(identifier);
+        if (!bucket) {
+            bucket = new MessageCollection(identifier);
+            buckets.set(identifier, bucket);
         }
-
-        await Message.countAllAsync([...merged], messageTokenHandler);
-        this.messages = new MessageCollection('root', ...squashedMessages);
+        const msg = Number.isInteger(piece.messageIndex) ? messages[piece.messageIndex] : null;
+        const role = msg?.role ?? (piece.sourceKind === 'chat' ? 'assistant' : 'system');
+        const content = extractMessageText(msg) || String(piece.label ?? '');
+        bucket.add(new Message(role, content, piece.label || piece.identifier || identifier, piece.tokens ?? 0));
     }
-
-    /**
-     * Initializes a new instance of ChatCompletion.
-     * Sets up the initial token budget and a new message collection.
-     */
-    constructor() {
-        this.tokenBudget = 0;
-        this.messages = new MessageCollection('root');
-        this.loggingEnabled = false;
-        this.overriddenPrompts = [];
-    }
-
-    /**
-     * Retrieves all messages.
-     *
-     * @returns {MessageCollection} The MessageCollection instance holding all messages.
-     */
-    getMessages() {
-        return this.messages;
-    }
-
-    /**
-     * Calculates and sets the token budget based on context and response.
-     *
-     * @param {number} context - Number of tokens in the context.
-     * @param {number} response - Number of tokens in the response.
-     */
-    setTokenBudget(context, response) {
-        this.log(`Prompt tokens: ${context}`);
-        this.log(`Completion tokens: ${response}`);
-
-        this.tokenBudget = context - response;
-
-        this.log(`Token budget: ${this.tokenBudget}`);
-    }
-
-    /**
-     * Adds a message or message collection to the collection.
-     *
-     * @param {Message|MessageCollection} collection - The message or message collection to add.
-     * @param {number|null} position - The position at which to add the collection.
-     * @returns {ChatCompletion} The current instance for chaining.
-     */
-    add(collection, position = null) {
-        this.validateMessageCollection(collection);
-        this.checkTokenBudget(collection, collection.identifier);
-
-        if (null !== position && -1 !== position) {
-            this.messages.collection[position] = collection;
-        } else {
-            this.messages.collection.push(collection);
-        }
-
-        this.decreaseTokenBudgetBy(collection.getTokens());
-
-        this.log(`Added ${collection.identifier}. Remaining tokens: ${this.tokenBudget}`);
-
-        return this;
-    }
-
-    /**
-     * Inserts a message at the start of the specified collection.
-     *
-     * @param {Message} message - The message to insert.
-     * @param {string} identifier - The identifier of the collection where to insert the message.
-     */
-    insertAtStart(message, identifier) {
-        this.insert(message, identifier, 'start');
-    }
-
-    /**
-     * Inserts a message at the end of the specified collection.
-     *
-     * @param {Message} message - The message to insert.
-     * @param {string} identifier - The identifier of the collection where to insert the message.
-     */
-    insertAtEnd(message, identifier) {
-        this.insert(message, identifier, 'end');
-    }
-
-    /**
-     * Inserts a message at the specified position in the specified collection.
-     *
-     * @param {Message} message - The message to insert.
-     * @param {string} identifier - The identifier of the collection where to insert the message.
-     * @param {string|number} position - The position at which to insert the message ('start' or 'end').
-     */
-    insert(message, identifier, position = 'end') {
-        this.validateMessage(message);
-        this.checkTokenBudget(message, message.identifier);
-
-        const index = this.findMessageIndex(identifier);
-        if (message.isSendable()) {
-            if ('start' === position) this.messages.collection[index].collection.unshift(message);
-            else if ('end' === position) this.messages.collection[index].collection.push(message);
-            else if (typeof position === 'number') this.messages.collection[index].collection.splice(position, 0, message);
-
-            this.decreaseTokenBudgetBy(message.getTokens());
-
-            this.log(`Inserted ${message.identifier} into ${identifier}. Remaining tokens: ${this.tokenBudget}`);
-        }
-    }
-
-    /**
-     * Remove the last item of the collection
-     *
-     * @param identifier
-     */
-    removeLastFrom(identifier) {
-        const index = this.findMessageIndex(identifier);
-        const message = this.messages.collection[index].collection.pop();
-
-        if (!message) {
-            this.log(`No message to remove from ${identifier}`);
-            return;
-        }
-
-        this.increaseTokenBudgetBy(message.getTokens());
-
-        this.log(`Removed ${message.identifier} from ${identifier}. Remaining tokens: ${this.tokenBudget}`);
-    }
-
-    /**
-     * Checks if the token budget can afford the tokens of the specified message.
-     *
-     * @param {Message|MessageCollection} message - The message to check for affordability.
-     * @returns {boolean} True if the budget can afford the message, false otherwise.
-     */
-    canAfford(message) {
-        return 0 <= this.tokenBudget - message.getTokens();
-    }
-
-    /**
-     * Checks if the token budget can afford the tokens of all the specified messages.
-     * @param {Message[]} messages - The messages to check for affordability.
-     * @returns {boolean} True if the budget can afford all the messages, false otherwise.
-     */
-    canAffordAll(messages) {
-        return 0 <= this.tokenBudget - messages.reduce((total, message) => total + message.getTokens(), 0);
-    }
-
-    /**
-     * Checks if a message with the specified identifier exists in the collection.
-     *
-     * @param {string} identifier - The identifier to check for existence.
-     * @returns {boolean} True if a message with the specified identifier exists, false otherwise.
-     */
-    has(identifier) {
-        return this.messages.hasItemWithIdentifier(identifier);
-    }
-
-    /**
-     * Retrieves the total number of tokens in the collection.
-     *
-     * @returns {number} The total number of tokens.
-     */
-    getTotalTokenCount() {
-        return this.messages.getTokens();
-    }
-
-    /**
-     * Retrieves the chat as a flattened array of messages.
-     *
-     * @returns {Array} The chat messages.
-     */
-    getChat() {
-        const chat = [];
-        for (let item of this.messages.collection) {
-            if (item instanceof MessageCollection) {
-                chat.push(...item.getChat());
-            } else if (item instanceof Message && item.isSendable()) {
-                chat.push(item.toChatMessage());
-            } else {
-                this.log(`Skipping invalid or empty message in collection: ${JSON.stringify(item)}`);
-            }
-        }
-        return chat;
-    }
-
-    /**
-     * Logs an output message to the console if logging is enabled.
-     *
-     * @param {string} output - The output message to log.
-     */
-    log(output) {
-        if (this.loggingEnabled) console.log('[ChatCompletion] ' + output);
-    }
-
-    /**
-     * Enables logging of output messages to the console.
-     */
-    enableLogging() {
-        this.loggingEnabled = true;
-    }
-
-    /**
-     * Disables logging of output messages to the console.
-     */
-    disableLogging() {
-        this.loggingEnabled = false;
-    }
-
-    /**
-     * Validates if the given argument is an instance of MessageCollection.
-     * Throws an error if the validation fails.
-     *
-     * @param {MessageCollection|Message} collection - The collection to validate.
-     */
-    validateMessageCollection(collection) {
-        if (!(collection instanceof MessageCollection)) {
-            console.log(collection);
-            throw new Error('Argument must be an instance of MessageCollection');
-        }
-    }
-
-    /**
-     * Validates if the given argument is an instance of Message.
-     * Throws an error if the validation fails.
-     *
-     * @param {Message} message - The message to validate.
-     */
-    validateMessage(message) {
-        if (!(message instanceof Message)) {
-            console.log(message);
-            throw new Error('Argument must be an instance of Message');
-        }
-    }
-
-    /**
-     * Checks if the token budget can afford the tokens of the given message.
-     * Throws an error if the budget can't afford the message.
-     *
-     * @param {Message|MessageCollection} message - The message to check.
-     * @param {string} identifier - The identifier of the message.
-     */
-    checkTokenBudget(message, identifier) {
-        if (!this.canAfford(message)) {
-            throw new TokenBudgetExceededError(identifier);
-        }
-    }
-
-    /**
-     * Reserves the tokens required by the given message from the token budget.
-     *
-     * @param {Message|MessageCollection|number} message - The message whose tokens to reserve.
-     */
-    reserveBudget(message) {
-        const tokens = typeof message === 'number' ? message : message.getTokens();
-        this.decreaseTokenBudgetBy(tokens);
-    }
-
-    /**
-     * Frees up the tokens used by the given message from the token budget.
-     *
-     * @param {Message|MessageCollection} message - The message whose tokens to free.
-     */
-    freeBudget(message) { this.increaseTokenBudgetBy(message.getTokens()); }
-
-    /**
-     * Increases the token budget by the given number of tokens.
-     * This function should be used sparingly, per design the completion should be able to work with its initial budget.
-     *
-     * @param {number} tokens - The number of tokens to increase the budget by.
-     */
-    increaseTokenBudgetBy(tokens) {
-        this.tokenBudget += tokens;
-    }
-
-    /**
-     * Decreases the token budget by the given number of tokens.
-     * This function should be used sparingly, per design the completion should be able to work with its initial budget.
-     *
-     * @param {number} tokens - The number of tokens to decrease the budget by.
-     */
-    decreaseTokenBudgetBy(tokens) {
-        this.tokenBudget -= tokens;
-    }
-
-    /**
-     * Finds the index of a message in the collection by its identifier.
-     * Throws an error if a message with the given identifier is not found.
-     *
-     * @param {string} identifier - The identifier of the message to find.
-     * @returns {number} The index of the message in the collection.
-     */
-    findMessageIndex(identifier) {
-        const index = this.messages.collection.findIndex(item => item?.identifier === identifier);
-        if (index < 0) {
-            throw new IdentifierNotFoundError(identifier);
-        }
-        return index;
-    }
-
-    /**
-     * Sets the list of overridden prompts.
-     * @param {string[]} list A list of prompts that were overridden.
-     */
-    setOverriddenPrompts(list) {
-        this.overriddenPrompts = list;
-    }
-
-    getOverriddenPrompts() {
-        return this.overriddenPrompts ?? [];
+    promptManager.setMessages(new MessageCollection('root', ...buckets.values()));
+    if (render) {
+        promptManager.render(false);
     }
 }
 
@@ -6264,12 +3830,8 @@ async function getStatusOpen() {
     }
 
     try {
-        const response = await fetch('/api/backends/chat-completions/status', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(data),
+        const response = await checkChatCompletionStatus(data, {
             signal: abortStatusCheck.signal,
-            cache: 'no-cache',
         });
 
         if (!response.ok) {
@@ -6321,16 +3883,12 @@ export function getChatCompletionPreset(settings = oai_settings) {
 }
 
 async function reloadLatestOpenAIPresetFromServer(name) {
-    const response = await fetch('/api/settings/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-        cache: 'no-cache',
-    });
-    if (!response.ok) {
-        throw new Error(t`Failed to reload latest preset from server`);
+    let snapshot;
+    try {
+        snapshot = await getSillyTavernSettingsSnapshot();
+    } catch (error) {
+        throw new Error(t`Failed to reload latest preset from server`, { cause: error });
     }
-    const snapshot = await response.json();
 
     const extracted = extractPresetFromSettingsSnapshot(snapshot, 'openai', name);
     if (extracted.found && extracted.preset) {
@@ -6373,7 +3931,6 @@ async function persistOpenAIPreset(name, presetBody, triggerUi = true, options =
             force: options.force === true,
             expectedRevision: options.expectedRevision,
             allowConflictPrompt: options.allowConflictPrompt !== false,
-            headers: getRequestHeaders(),
             onConflict: () => promptPresetConflictResolution({ name, isTemplate: false }),
             reloadLatest: () => reloadLatestOpenAIPresetFromServer(name),
         });
@@ -6765,13 +4322,15 @@ async function onDeletePresetClick() {
         $('#settings_preset_openai').trigger('change');
     }
 
-    const response = await fetch('/api/presets/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ apiId: 'openai', name: nameToDelete }),
-    });
+    let deleted = false;
+    try {
+        await deletePresetIpc({ apiId: 'openai', name: nameToDelete });
+        deleted = true;
+    } catch {
+        deleted = false;
+    }
 
-    if (!response.ok) {
+    if (!deleted) {
         toastr.warning(t`Preset was not deleted from server`);
     } else {
         deletePresetRevision('openai', nameToDelete);
@@ -7898,65 +5457,9 @@ function getToolReasoningMode(settings = oai_settings) {
     return tool_reasoning_modes.DISABLED;
 }
 
-/**
- * Gets the effective tool-call reasoning forwarding mode.
- * Interleaved thinking requires explicit reasoning requests.
- * @param {ChatCompletionSettings} settings Settings object to use
- * @returns {string} Effective reasoning forwarding mode
- */
-function getEffectiveToolReasoningMode(settings = oai_settings) {
-    if (!settings.show_thoughts) {
-        return tool_reasoning_modes.DISABLED;
-    }
-
-    return getToolReasoningMode(settings);
-}
-
 function isCustomGeminiGenerateContent(settings = oai_settings) {
     return settings.chat_completion_source === chat_completion_sources.CUSTOM
         && settings.custom_api_format === custom_api_formats.GEMINI_GENERATE_CONTENT;
-}
-
-/**
- * Check whether legacy tool continuations replay the turn's reasoning_content.
- * Keep this replay predicate scoped to Chat Completions; native-format continuations
- * have their own representation. Request normalization remains in the backend.
- * @param {ChatCompletionSettings} settings Settings object to use
- * @param {string} model Model id
- * @returns {boolean} Whether tool turns replay reasoning_content
- */
-function replaysToolReasoningContent(settings, model = getChatCompletionModel(settings)) {
-    const source = settings.chat_completion_source;
-    if (reasoning_content_replay_providers.includes(source)) {
-        return true;
-    }
-    const isCompat = (source === chat_completion_sources.CUSTOM
-        && (settings.custom_api_format ?? custom_api_formats.OPENAI_COMPAT) === custom_api_formats.OPENAI_COMPAT)
-        || (source === chat_completion_sources.OPENCODE
-            && (settings.opencode_api_format ?? OPENCODE_API_FORMAT.OPENAI_COMPAT) === OPENCODE_API_FORMAT.OPENAI_COMPAT);
-    if (!isCompat) {
-        return false;
-    }
-    const lastSegment = String(model ?? '').trim().toLowerCase().split('/').pop() ?? '';
-    return lastSegment.startsWith('deepseek-v4') || lastSegment.startsWith('deepseek-flash');
-}
-
-/**
- * Moonshot partial mode continues reasoning natively only from reasoning_content. Start Reply With and the
- * continued message stay text: they are part of the reply, whose reasoning is parsed from the reply text.
- * @param {ChatCompletion} chatCompletion
- */
-function moveHiddenPrefillReasoning(chatCompletion) {
-    const prefill = chatCompletion.getMessages().flatten().findLast(message => message.isSendable());
-    if (prefill?.role !== 'assistant' || prefill.fields || typeof prefill.content !== 'string'
-        || prefill.identifier === 'bias' || prefill.identifier === 'continuePrefill') {
-        return;
-    }
-    const parsed = parsePrefillReasoning(prefill.content);
-    if (parsed) {
-        prefill.content = parsed.content;
-        prefill.reasoningContent = parsed.reasoning;
-    }
 }
 
 /**

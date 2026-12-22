@@ -3,34 +3,75 @@ function decodeFrames(frames) {
     return frames.map(frame => decoder.decode(frame, { stream: true })).join('') + decoder.decode();
 }
 
+function readCommitDomainHeader(options) {
+    const headers = options?.headers;
+    if (!headers || typeof headers !== 'object') {
+        return '';
+    }
+    if (typeof headers['commit-domain'] === 'string') {
+        return headers['commit-domain'];
+    }
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === 'commit-domain' && typeof value === 'string') {
+            return value;
+        }
+    }
+    return '';
+}
+
 /**
- * Create invoke handlers for a `begin/append/finish/abort_<prefix>_commit` byte-commit session.
+ * Create invoke handlers for a unified `chunked_commit` session scoped to a single
+ * commit `domain` (`chat`, `settings`, `world_info`, `extension_store`).
+ * Calls for other domains are forwarded to `fallback` when provided.
  */
-export function createByteCommitHandlers(prefix, onFinish) {
+export function createByteCommitHandlers(domain, onFinish) {
     const sessions = new Map();
     let nextId = 1;
 
+    function forwardOrThrow(command, args, options, fallback, actualDomain) {
+        if (typeof fallback === 'function') {
+            return fallback(command, args, options);
+        }
+        throw new Error(`Unexpected ${command} domain: expected ${domain}, got ${actualDomain || '(missing)'}`);
+    }
+
     return {
-        [`begin_${prefix}_commit`]: (args) => {
-            const sessionId = `${prefix}-${nextId++}`;
-            sessions.set(sessionId, { metadata: args ?? {}, frames: [] });
+        begin_chunked_commit: (args, options, fallback) => {
+            const req = args?.request ?? {};
+            if (req.domain !== domain) {
+                return forwardOrThrow('begin_chunked_commit', args, options, fallback, req.domain);
+            }
+            const sessionId = `${domain}-${nextId++}`;
+            sessions.set(sessionId, { metadata: req, frames: [] });
             return { sessionId, maxFrameBytes: 1024 * 1024 };
         },
-        [`append_${prefix}_commit_chunk`]: (data, options) => {
+        append_chunked_commit_chunk: (data, options, fallback) => {
+            const headerDomain = readCommitDomainHeader(options);
+            if (headerDomain !== domain) {
+                return forwardOrThrow('append_chunked_commit_chunk', data, options, fallback, headerDomain);
+            }
             const sessionId = options?.headers?.['session-id'];
             const session = sessions.get(sessionId);
-            if (!session) throw new Error(`Unknown ${prefix} commit session: ${sessionId}`);
+            if (!session) throw new Error(`Unknown ${domain} commit session: ${sessionId}`);
             const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
             session.frames.push(bytes);
             return session.frames.reduce((sum, frame) => sum + frame.byteLength, 0);
         },
-        [`finish_${prefix}_commit`]: (args) => {
-            const session = sessions.get(args.sessionId);
-            sessions.delete(args.sessionId);
+        finish_chunked_commit: (args, options, fallback) => {
+            const req = args?.request ?? {};
+            if (req.domain !== domain) {
+                return forwardOrThrow('finish_chunked_commit', args, options, fallback, req.domain);
+            }
+            const session = sessions.get(req.sessionId);
+            sessions.delete(req.sessionId);
             return onFinish({ metadata: session?.metadata ?? {}, text: decodeFrames(session?.frames ?? []) });
         },
-        [`abort_${prefix}_commit`]: (args) => {
-            sessions.delete(args?.sessionId);
+        abort_chunked_commit: (args, options, fallback) => {
+            const req = args?.request ?? {};
+            if (req.domain !== domain) {
+                return forwardOrThrow('abort_chunked_commit', args, options, fallback, req.domain);
+            }
+            sessions.delete(req.sessionId);
         },
     };
 }

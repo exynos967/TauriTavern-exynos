@@ -1,4 +1,5 @@
 use crate::models::secret::SecretKeys;
+use crate::models::vertex_ai::VERTEX_AI_GLOBAL_HOST;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatCompletionSource {
@@ -218,5 +219,167 @@ impl ChatCompletionSource {
                 | Self::Xai
                 | Self::MistralAi
         )
+    }
+
+    /// Canonical default base URL for generation requests on providers with a static
+    /// upstream endpoint.
+    ///
+    /// Endpoint-parameterized sources (`OpenCode`, `Moonshot`, `SiliconFlow`, `WorkersAi`,
+    /// `Zai`, `MiniMax`, `AwsBedrock`) and user-configured `Custom` endpoints return `None`.
+    pub const fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("https://api.openai.com/v1"),
+            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            Self::Claude => Some("https://api.anthropic.com/v1"),
+            Self::Makersuite => Some("https://generativelanguage.googleapis.com"),
+            Self::VertexAi => Some(VERTEX_AI_GLOBAL_HOST),
+            Self::DeepSeek => Some("https://api.deepseek.com/beta"),
+            Self::Cohere => Some("https://api.cohere.ai/v2"),
+            Self::Groq => Some("https://api.groq.com/openai/v1"),
+            Self::NanoGpt => Some("https://nano-gpt.com/api/v1"),
+            Self::Chutes => Some("https://llm.chutes.ai/v1"),
+            Self::Xai => Some("https://api.x.ai/v1"),
+            Self::Pollinations => Some("https://gen.pollinations.ai/v1"),
+            Self::ElectronHub => Some("https://api.electronhub.ai/v1"),
+            Self::Fireworks => Some("https://api.fireworks.ai/inference/v1"),
+            Self::Perplexity => Some("https://api.perplexity.ai"),
+            Self::MistralAi => Some("https://api.mistral.ai/v1"),
+            Self::Custom
+            | Self::OpenCode
+            | Self::Moonshot
+            | Self::SiliconFlow
+            | Self::WorkersAi
+            | Self::Zai
+            | Self::MiniMax
+            | Self::AwsBedrock => None,
+        }
+    }
+
+    /// Canonical base URL for status / model-catalog requests on providers with a static
+    /// upstream endpoint.
+    ///
+    /// Falls back to [`Self::default_base_url`] except for providers whose catalog lives
+    /// under a distinct API prefix (`DeepSeek`, `Cohere`, `Pollinations`, `Fireworks`).
+    pub const fn status_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::DeepSeek => Some("https://api.deepseek.com"),
+            Self::Cohere => Some("https://api.cohere.ai/v1"),
+            Self::Pollinations => Some("https://gen.pollinations.ai/text"),
+            Self::Fireworks => Some("https://api.fireworks.ai/v1"),
+            other => other.default_base_url(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatCompletionSource;
+
+    #[test]
+    fn static_and_dynamic_provider_base_urls_match_contract() {
+        let expected: &[(ChatCompletionSource, Option<&str>, Option<&str>)] = &[
+            (
+                ChatCompletionSource::OpenAi,
+                Some("https://api.openai.com/v1"),
+                Some("https://api.openai.com/v1"),
+            ),
+            (ChatCompletionSource::OpenCode, None, None),
+            (
+                ChatCompletionSource::OpenRouter,
+                Some("https://openrouter.ai/api/v1"),
+                Some("https://openrouter.ai/api/v1"),
+            ),
+            (ChatCompletionSource::Custom, None, None),
+            (
+                ChatCompletionSource::Claude,
+                Some("https://api.anthropic.com/v1"),
+                Some("https://api.anthropic.com/v1"),
+            ),
+            (
+                ChatCompletionSource::Makersuite,
+                Some("https://generativelanguage.googleapis.com"),
+                Some("https://generativelanguage.googleapis.com"),
+            ),
+            (
+                ChatCompletionSource::VertexAi,
+                Some("https://aiplatform.googleapis.com"),
+                Some("https://aiplatform.googleapis.com"),
+            ),
+            (
+                ChatCompletionSource::DeepSeek,
+                Some("https://api.deepseek.com/beta"),
+                Some("https://api.deepseek.com"),
+            ),
+            (
+                ChatCompletionSource::Cohere,
+                Some("https://api.cohere.ai/v2"),
+                Some("https://api.cohere.ai/v1"),
+            ),
+            (
+                ChatCompletionSource::Groq,
+                Some("https://api.groq.com/openai/v1"),
+                Some("https://api.groq.com/openai/v1"),
+            ),
+            (ChatCompletionSource::Moonshot, None, None),
+            (
+                ChatCompletionSource::NanoGpt,
+                Some("https://nano-gpt.com/api/v1"),
+                Some("https://nano-gpt.com/api/v1"),
+            ),
+            (
+                ChatCompletionSource::Chutes,
+                Some("https://llm.chutes.ai/v1"),
+                Some("https://llm.chutes.ai/v1"),
+            ),
+            (ChatCompletionSource::SiliconFlow, None, None),
+            (ChatCompletionSource::WorkersAi, None, None),
+            (ChatCompletionSource::Zai, None, None),
+            (ChatCompletionSource::MiniMax, None, None),
+            (ChatCompletionSource::AwsBedrock, None, None),
+            (
+                ChatCompletionSource::Xai,
+                Some("https://api.x.ai/v1"),
+                Some("https://api.x.ai/v1"),
+            ),
+            (
+                ChatCompletionSource::Pollinations,
+                Some("https://gen.pollinations.ai/v1"),
+                Some("https://gen.pollinations.ai/text"),
+            ),
+            (
+                ChatCompletionSource::ElectronHub,
+                Some("https://api.electronhub.ai/v1"),
+                Some("https://api.electronhub.ai/v1"),
+            ),
+            (
+                ChatCompletionSource::Fireworks,
+                Some("https://api.fireworks.ai/inference/v1"),
+                Some("https://api.fireworks.ai/v1"),
+            ),
+            (
+                ChatCompletionSource::Perplexity,
+                Some("https://api.perplexity.ai"),
+                Some("https://api.perplexity.ai"),
+            ),
+            (
+                ChatCompletionSource::MistralAi,
+                Some("https://api.mistral.ai/v1"),
+                Some("https://api.mistral.ai/v1"),
+            ),
+        ];
+
+        assert_eq!(expected.len(), ChatCompletionSource::ALL.len());
+        for &(source, expected_default, expected_status) in expected {
+            assert_eq!(
+                source.default_base_url(),
+                expected_default,
+                "default_base_url mismatch for {source:?}"
+            );
+            assert_eq!(
+                source.status_base_url(),
+                expected_status,
+                "status_base_url mismatch for {source:?}"
+            );
+        }
     }
 }

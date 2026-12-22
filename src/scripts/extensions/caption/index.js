@@ -1,8 +1,9 @@
 import { ensureImageFormatSupported, getBase64Async, getFileExtension, isTrueBoolean, saveBase64AsFile } from '../../utils.js';
 import { getContext, getApiUrl, doExtrasFetch, extension_settings, modules, renderExtensionTemplateAsync } from '../../extensions.js';
-import { appendMediaToMessage, chat_metadata, eventSource, event_types, getRequestHeaders, saveChatConditional, saveSettingsDebounced, substituteParamsExtended, withChatSurfaceStructureMutation } from '../../../script.js';
+import { appendMediaToMessage, chat_metadata, eventSource, event_types, saveChatConditional, saveSettingsDebounced, substituteParamsExtended, withChatSurfaceStructureMutation } from '../../../script.js';
 import { getMessageTimeStamp } from '../../RossAscends-mods.js';
 import { oai_settings } from '../../openai.js';
+import { listMultimodalModels } from '../../tauri/ipc/caption-ipc.js';
 import { getMultimodalCaption, NATIVE_CAPTION_UNAVAILABLE_MESSAGE } from '../shared.js';
 import { textgenerationwebui_settings } from '../../textgen-settings.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
@@ -495,7 +496,7 @@ export async function init() {
     }
 
     async function addRemoteEndpointModels() {
-        async function processEndpoint(api, url, additionalParams = {}) {
+        async function processEndpoint(api, additionalParams = {}) {
             const dropdown = document.getElementById('caption_multimodal_model');
             if (!(dropdown instanceof HTMLSelectElement)) {
                 return;
@@ -504,16 +505,16 @@ export async function init() {
                 return;
             }
             const options = Array.from(dropdown.options);
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify(additionalParams),
-            });
-            if (!response.ok) {
-                console.warn(`Caption: ${api} multimodal models fetch failed: HTTP ${response.status}`);
+            let modelIds;
+            try {
+                modelIds = await listMultimodalModels(api, additionalParams);
+            } catch (error) {
+                const status = error && typeof error === 'object' && 'status' in error
+                    ? `HTTP ${error.status}`
+                    : (error instanceof Error ? error.message : String(error));
+                console.warn(`Caption: ${api} multimodal models fetch failed: ${status}`);
                 return;
             }
-            const modelIds = await response.json();
             if (Array.isArray(modelIds) && modelIds.length > 0) {
                 modelIds.sort().forEach((modelId) => {
                     if (!modelId || typeof modelId !== 'string' || options.some(o => o.value === modelId && o.dataset.type === api)) {
@@ -528,16 +529,16 @@ export async function init() {
             }
         }
 
-        await processEndpoint('openrouter', '/api/openrouter/models/multimodal');
-        await processEndpoint('aimlapi', '/api/backends/chat-completions/multimodal-models/aimlapi');
-        await processEndpoint('pollinations', '/api/backends/chat-completions/multimodal-models/pollinations', { pollinations_endpoint: oai_settings.pollinations_endpoint });
-        await processEndpoint('nanogpt', '/api/backends/chat-completions/multimodal-models/nanogpt');
-        await processEndpoint('chutes', '/api/backends/chat-completions/multimodal-models/chutes');
-        await processEndpoint('electronhub', '/api/backends/chat-completions/multimodal-models/electronhub');
-        await processEndpoint('mistral', '/api/backends/chat-completions/multimodal-models/mistral');
-        await processEndpoint('xai', '/api/backends/chat-completions/multimodal-models/xai');
-        await processEndpoint('moonshot', '/api/backends/chat-completions/multimodal-models/moonshot', { moonshot_endpoint: oai_settings.moonshot_endpoint });
-        await processEndpoint('workers_ai', '/api/backends/chat-completions/multimodal-models/workers_ai', { workers_ai_account_id: oai_settings.workers_ai_account_id });
+        await processEndpoint('openrouter');
+        await processEndpoint('aimlapi');
+        await processEndpoint('pollinations', { pollinations_endpoint: oai_settings.pollinations_endpoint });
+        await processEndpoint('nanogpt');
+        await processEndpoint('chutes');
+        await processEndpoint('electronhub');
+        await processEndpoint('mistral');
+        await processEndpoint('xai');
+        await processEndpoint('moonshot', { moonshot_endpoint: oai_settings.moonshot_endpoint });
+        await processEndpoint('workers_ai', { workers_ai_account_id: oai_settings.workers_ai_account_id });
     }
 
     await addSettings();

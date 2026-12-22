@@ -13,11 +13,11 @@ pub mod sqlite;
 pub use file_system::DataDirectory;
 pub use repositories::{
     ALL_PRESET_TYPES, DefaultPresetAssetReader, FileAssetRepository, FileGrantRepository,
-    FileLaunchRecordRepository, SqliteChatRepository, SqliteExtensionStoreRepository,
-    SqliteGroupRepository, SqliteLlmConnectionRepository, SqliteMcpServerRepository,
-    SqlitePresetRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
-    SqliteScriptRepository, SqliteSecretRepository, SqliteSettingsRepository,
-    SqliteThemeRepository, load_native_settings_from_sqlite,
+    FileLaunchRecordRepository, META_LEGACY_MOVING_UI_MIGRATED, SqliteChatRepository,
+    SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
+    SqliteMcpServerRepository, SqlitePresetRepository, SqlitePromptCacheRepository,
+    SqliteQuickReplyRepository, SqliteScriptRepository, SqliteSecretRepository,
+    SqliteSettingsRepository, SqliteThemeRepository, load_native_settings_from_sqlite,
     load_tauritavern_settings_for_data_root, load_tauritavern_settings_for_data_root_with_progress,
     preset_type_db_key, validate_preset_name, validate_user_settings_blocking,
 };

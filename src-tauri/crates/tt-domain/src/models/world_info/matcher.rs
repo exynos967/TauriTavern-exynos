@@ -26,6 +26,10 @@ pub struct GreenLightConfig {
     pub match_whole_words: bool,
     pub recursive: bool,
     pub max_recursion_steps: usize,
+    pub min_activations: usize,
+    pub min_activations_depth_max: usize,
+    /// Forced `(book_name, uid_string)` activations (`WORLDINFO_FORCE_ACTIVATE`).
+    pub forced_refs: HashSet<(String, String)>,
     pub insertion_strategy: WorldInfoInsertionStrategy,
     pub use_group_scoring: bool,
     pub generation_type: String,
@@ -40,6 +44,9 @@ impl Default for GreenLightConfig {
             match_whole_words: true,
             recursive: true,
             max_recursion_steps: 4,
+            min_activations: 0,
+            min_activations_depth_max: 0,
+            forced_refs: HashSet::new(),
             insertion_strategy: WorldInfoInsertionStrategy::Evenly,
             use_group_scoring: false,
             generation_type: "normal".to_string(),
@@ -69,6 +76,7 @@ pub enum GreenLightHitReason {
     Constant,
     Sticky,
     DecoratorActivate,
+    ForcedActivate,
     KeywordDirect,
     KeywordRecursive,
 }
@@ -114,7 +122,8 @@ pub fn evaluate_green_light(
     let mut hits = Vec::<GreenLightHit>::new();
     let mut recursion_buffer = String::new();
 
-    // Pass 0: Constant (blue-light), @@activate decorator, and active sticky entries.
+    // Pass 0: Constant (blue-light), forced activation (WORLDINFO_FORCE_ACTIVATE),
+    // @@activate decorator, and active sticky entries.
     for &idx in &order {
         let entry = &candidates[idx].entry;
         if entry.disabled {
@@ -123,7 +132,14 @@ pub fn evaluate_green_light(
         if has_decorator(entry, "@@dont_activate") {
             continue;
         }
-        if !passes_triggers(entry, &config.generation_type) || !passes_character_filter(entry, scan)
+
+        let is_forced = !config.forced_refs.is_empty()
+            && config
+                .forced_refs
+                .contains(&(entry.book_name.clone(), entry.uid.to_string()));
+        if !is_forced
+            && (!passes_triggers(entry, &config.generation_type)
+                || !passes_character_filter(entry, scan))
         {
             continue;
         }
@@ -140,6 +156,8 @@ pub fn evaluate_green_light(
 
         let reason = if entry.constant {
             Some(GreenLightHitReason::Constant)
+        } else if is_forced {
+            Some(GreenLightHitReason::ForcedActivate)
         } else if is_sticky {
             Some(GreenLightHitReason::Sticky)
         } else if is_decorator {
@@ -167,135 +185,185 @@ pub fn evaluate_green_light(
         }
     }
 
-    // Pass 1..=N: Direct scan (step 0) + recursive passes (steps 1..=max_recursion_steps).
+    // Pass 1..=N: Direct scan (step 0) + recursive passes (steps 1..=max_recursion_steps),
+    // plus optional `min_activations` depth expansion passes when enabled.
     let max_steps = if config.recursive {
-        config.max_recursion_steps
+        if config.max_recursion_steps == 0 {
+            candidates.len().min(32)
+        } else {
+            config.max_recursion_steps
+        }
     } else {
         0
     };
 
-    for step in 0..=max_steps {
-        if step > 0 && recursion_buffer.trim().is_empty() {
-            break;
-        }
-        let mut step_matched = Vec::<(usize, usize, Vec<String>)>::new();
+    let mut depth_skew = 0usize;
+    loop {
+        let mut step_recursion_buffer = if depth_skew == 0 {
+            std::mem::take(&mut recursion_buffer)
+        } else {
+            String::new()
+        };
 
-        for &idx in &order {
-            if activated_indices.contains(&idx) {
-                continue;
+        for step in 0..=max_steps {
+            if step > 0 && step_recursion_buffer.trim().is_empty() {
+                break;
             }
-            let entry = &candidates[idx].entry;
-            if entry.disabled || entry.constant || has_decorator(entry, "@@dont_activate") {
-                continue;
-            }
-            if !passes_triggers(entry, &config.generation_type)
-                || !passes_character_filter(entry, scan)
-            {
-                continue;
-            }
-            if let Some(delay) = entry.delay
-                && delay > 0
-                && scan.total_chat_messages < delay as usize
-            {
-                continue;
-            }
-            let timed_key = entry.timed_key();
-            if scan
-                .timed_state
-                .cooldown
-                .get(&timed_key)
-                .copied()
-                .unwrap_or(0)
-                > 0
-            {
-                continue;
-            }
-            if !entry.inclusion_group.is_empty()
-                && activated_groups.contains(&entry.inclusion_group)
-            {
-                continue;
-            }
+            let mut step_matched = Vec::<(usize, usize, Vec<String>)>::new();
 
-            if step == 0 {
-                if entry.delay_until_recursion > 0 {
+            for &idx in &order {
+                if activated_indices.contains(&idx) {
                     continue;
                 }
-            } else {
-                if entry.exclude_recursion {
+                let entry = &candidates[idx].entry;
+                if entry.disabled || entry.constant || has_decorator(entry, "@@dont_activate") {
                     continue;
                 }
-                if entry.delay_until_recursion > 0 && (step as i32) < entry.delay_until_recursion {
+                if !passes_triggers(entry, &config.generation_type)
+                    || !passes_character_filter(entry, scan)
+                {
                     continue;
                 }
-            }
-
-            let haystack = build_scan_haystack(entry, scan, config, step, &recursion_buffer);
-            if haystack.is_empty() {
-                continue;
-            }
-
-            match match_entry_keys(entry, &haystack, config, macros, &mut diagnostics) {
-                Some((score, matched_keys)) => {
-                    step_matched.push((idx, score, matched_keys));
-                }
-                None => continue,
-            }
-        }
-
-        if step_matched.is_empty() {
-            break;
-        }
-
-        // Arbitrate inclusion groups before applying probability rolls.
-        let winners =
-            arbitrate_inclusion_groups(candidates, step_matched, &activated_groups, config, step);
-
-        let mut next_recursion_additions = String::new();
-        let mut any_new = false;
-
-        for (idx, score, matched_keys) in winners {
-            let entry = &candidates[idx].entry;
-            if entry.use_probability && entry.probability < 100 {
-                if entry.probability <= 0 {
+                if let Some(delay) = entry.delay
+                    && delay > 0
+                    && scan.total_chat_messages < delay as usize
+                {
                     continue;
                 }
-                let roll = deterministic_percent(
-                    config.deterministic_seed,
-                    &entry.book_name,
-                    entry.uid,
-                    "prob",
-                );
-                if roll >= entry.probability as u32 {
+                let timed_key = entry.timed_key();
+                if scan
+                    .timed_state
+                    .cooldown
+                    .get(&timed_key)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+                {
                     continue;
                 }
-            }
+                if !entry.inclusion_group.is_empty()
+                    && activated_groups.contains(&entry.inclusion_group)
+                {
+                    continue;
+                }
 
-            activated_indices.insert(idx);
-            if !entry.inclusion_group.is_empty() {
-                activated_groups.insert(entry.inclusion_group.clone());
-            }
-            if !entry.prevent_recursion {
-                next_recursion_additions.push('\n');
-                next_recursion_additions.push_str(&entry.content);
-            }
-            hits.push(GreenLightHit {
-                candidate_index: idx,
-                reason: if step == 0 {
-                    GreenLightHitReason::KeywordDirect
+                if step == 0 {
+                    if entry.delay_until_recursion > 0 {
+                        continue;
+                    }
                 } else {
-                    GreenLightHitReason::KeywordRecursive
-                },
-                match_score: score,
-                recursion_step: step,
-                matched_keys,
-            });
-            any_new = true;
+                    if entry.exclude_recursion {
+                        continue;
+                    }
+                    if entry.delay_until_recursion > 0
+                        && (step as i32) < entry.delay_until_recursion
+                    {
+                        continue;
+                    }
+                }
+
+                let haystack = build_scan_haystack(
+                    entry,
+                    scan,
+                    config,
+                    depth_skew,
+                    step,
+                    &step_recursion_buffer,
+                );
+                if haystack.is_empty() {
+                    continue;
+                }
+
+                match match_entry_keys(entry, &haystack, config, macros, &mut diagnostics) {
+                    Some((score, matched_keys)) => {
+                        step_matched.push((idx, score, matched_keys));
+                    }
+                    None => continue,
+                }
+            }
+
+            if step_matched.is_empty() {
+                if step == 0 && !step_recursion_buffer.trim().is_empty() {
+                    continue;
+                }
+                break;
+            }
+
+            // Arbitrate inclusion groups before applying probability rolls.
+            let winners = arbitrate_inclusion_groups(
+                candidates,
+                step_matched,
+                &activated_groups,
+                config,
+                step,
+            );
+
+            let mut next_recursion_additions = String::new();
+            let mut any_new = false;
+
+            for (idx, score, matched_keys) in winners {
+                let entry = &candidates[idx].entry;
+                if entry.use_probability && entry.probability < 100 {
+                    if entry.probability <= 0 {
+                        continue;
+                    }
+                    let roll = deterministic_percent(
+                        config.deterministic_seed,
+                        &entry.book_name,
+                        entry.uid,
+                        "prob",
+                    );
+                    if roll >= entry.probability as u32 {
+                        continue;
+                    }
+                }
+
+                activated_indices.insert(idx);
+                if !entry.inclusion_group.is_empty() {
+                    activated_groups.insert(entry.inclusion_group.clone());
+                }
+                if !entry.prevent_recursion {
+                    next_recursion_additions.push('\n');
+                    next_recursion_additions.push_str(&entry.content);
+                }
+                hits.push(GreenLightHit {
+                    candidate_index: idx,
+                    reason: if step == 0 {
+                        GreenLightHitReason::KeywordDirect
+                    } else {
+                        GreenLightHitReason::KeywordRecursive
+                    },
+                    match_score: score,
+                    recursion_step: step,
+                    matched_keys,
+                });
+                any_new = true;
+            }
+
+            if !any_new {
+                if step == 0 && !step_recursion_buffer.trim().is_empty() {
+                    continue;
+                }
+                break;
+            }
+            if step == 0 && !step_recursion_buffer.trim().is_empty() {
+                step_recursion_buffer.push('\n');
+                step_recursion_buffer.push_str(&next_recursion_additions);
+            } else {
+                step_recursion_buffer = next_recursion_additions;
+            }
         }
 
-        if !any_new {
+        if config.min_activations == 0 || activated_indices.len() >= config.min_activations {
             break;
         }
-        recursion_buffer = next_recursion_additions;
+        depth_skew += 1;
+        let next_depth = config.scan_depth.saturating_add(depth_skew);
+        let exceeds_cap =
+            config.min_activations_depth_max > 0 && next_depth > config.min_activations_depth_max;
+        if exceeds_cap || next_depth > scan.messages.len() {
+            break;
+        }
     }
 
     let next_timed_state = compute_next_timed_state(candidates, &hits, &scan.timed_state);
@@ -377,6 +445,7 @@ fn build_scan_haystack(
     entry: &WorldEntry,
     scan: &GreenLightScanContext,
     config: &GreenLightConfig,
+    depth_skew: usize,
     step: usize,
     recursion_buffer: &str,
 ) -> String {
@@ -387,7 +456,8 @@ fn build_scan_haystack(
         .scan_depth
         .filter(|&d| d >= 0)
         .map(|d| d as usize)
-        .unwrap_or(config.scan_depth);
+        .unwrap_or(config.scan_depth)
+        .saturating_add(depth_skew);
 
     let mut parts = Vec::<&str>::new();
     if depth > 0 && !scan.messages.is_empty() {
@@ -829,6 +899,70 @@ mod tests {
                 .iter()
                 .any(|h| candidates[h.candidate_index].entry.uid == 1
                     && h.reason == GreenLightHitReason::Sticky)
+        );
+    }
+
+    #[test]
+    fn forced_refs_bypass_keywords_while_respecting_disabled_and_min_activations_expands_depth() {
+        let mut forced_ok = make_entry(10, &["unmatched_key"], "Forced lore content.");
+        forced_ok.book_name = "BookA".to_string();
+        let mut forced_disabled = make_entry(11, &["unmatched_key"], "Disabled forced lore.");
+        forced_disabled.book_name = "BookA".to_string();
+        forced_disabled.disabled = true;
+        let mut older_lore = make_entry(12, &["ancient_relic"], "Older message lore.");
+        older_lore.book_name = "BookA".to_string();
+
+        let candidates = vec![
+            GreenLightCandidate {
+                scope: WorldBookScope::Global,
+                book_rank: 0,
+                entry: forced_ok,
+            },
+            GreenLightCandidate {
+                scope: WorldBookScope::Global,
+                book_rank: 0,
+                entry: forced_disabled,
+            },
+            GreenLightCandidate {
+                scope: WorldBookScope::Global,
+                book_rank: 0,
+                entry: older_lore,
+            },
+        ];
+
+        let scan = GreenLightScanContext {
+            messages: vec![
+                "We found the ancient_relic long ago.".into(),
+                "Recent turn 1.".into(),
+                "Recent turn 2.".into(),
+            ],
+            total_chat_messages: 3,
+            ..Default::default()
+        };
+
+        let mut cfg = GreenLightConfig {
+            scan_depth: 1,
+            min_activations: 2,
+            min_activations_depth_max: 3,
+            ..Default::default()
+        };
+        cfg.forced_refs
+            .insert(("BookA".to_string(), "10".to_string()));
+        cfg.forced_refs
+            .insert(("BookA".to_string(), "11".to_string()));
+
+        let out = evaluate_green_light(&candidates, &scan, &cfg, &MacroEngine::default());
+        let hit_pairs: Vec<(i64, GreenLightHitReason)> = out
+            .hits
+            .iter()
+            .map(|h| (candidates[h.candidate_index].entry.uid, h.reason))
+            .collect();
+        assert_eq!(
+            hit_pairs,
+            vec![
+                (10, GreenLightHitReason::ForcedActivate),
+                (12, GreenLightHitReason::KeywordDirect),
+            ]
         );
     }
 }

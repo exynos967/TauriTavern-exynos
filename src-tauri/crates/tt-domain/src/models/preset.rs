@@ -176,6 +176,28 @@ pub struct PresetPromptEntry {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub injection_trigger: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Value>,
+}
+
+pub const PROMPT_ROLE_TOOL_DEFINITION: &str = "tool_definition";
+pub const INJECTION_POSITION_RELATIVE: i32 = 0;
+pub const INJECTION_POSITION_IN_CHAT: i32 = 1;
+pub const INJECTION_POSITION_ATTACH_EXISTING: i32 = 2;
+
+/// Partitioned enabled preset prompt entries preserving SillyTavern ordering and injection semantics.
+#[derive(Debug, Default)]
+pub struct PresetPromptPartitions<'a> {
+    /// Enabled `role == "tool_definition"` entries (compiled to tool declarations, never messages).
+    pub tool_definitions: Vec<&'a PresetPromptEntry>,
+    /// Relative entries (`injection_position == 0`) ordered before `chatHistory`.
+    pub static_prefix: Vec<&'a PresetPromptEntry>,
+    /// In-chat entries (`injection_position == 1`) injected at `injection_depth`.
+    pub in_chat: Vec<&'a PresetPromptEntry>,
+    /// Relative entries (`injection_position == 0`) ordered after `chatHistory`.
+    pub ephemeral_tail: Vec<&'a PresetPromptEntry>,
+    /// Attach-existing entries (`injection_position == 2`), validated against forbidden `fields`.
+    pub attach_existing: Vec<&'a PresetPromptEntry>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -273,6 +295,36 @@ impl PresetDocument {
             .collect()
     }
 
+    /// Partitions enabled non-marker prompt entries into tool definitions, static prefix,
+    /// in-chat depth injections, ephemeral tail, and attach-existing entries without dropping
+    /// empty-content entries that carry custom `fields`, tool roles, or override targets.
+    pub fn partition_prompt_entries(&self) -> PresetPromptPartitions<'_> {
+        let ordered = self.ordered_enabled_prompts();
+        let mut seen_chat_history = false;
+        let mut partitions = PresetPromptPartitions::default();
+
+        for entry in ordered {
+            if entry.identifier == "chatHistory" {
+                seen_chat_history = true;
+                continue;
+            }
+            if entry.marker || BUILTIN_DYNAMIC_MARKERS.contains(&entry.identifier.as_str()) {
+                continue;
+            }
+            if entry.role.eq_ignore_ascii_case(PROMPT_ROLE_TOOL_DEFINITION) {
+                partitions.tool_definitions.push(entry);
+                continue;
+            }
+            match entry.injection_position {
+                INJECTION_POSITION_IN_CHAT => partitions.in_chat.push(entry),
+                INJECTION_POSITION_ATTACH_EXISTING => partitions.attach_existing.push(entry),
+                _ if seen_chat_history => partitions.ephemeral_tail.push(entry),
+                _ => partitions.static_prefix.push(entry),
+            }
+        }
+        partitions
+    }
+
     /// Splits enabled non-marker prompt entries into:
     /// - `static_prefix`: entries ordered before `chatHistory` (frozen in Segment 1 for KV Cache)
     /// - `ephemeral_tail`: entries ordered after `chatHistory` or marked `injection_position == 1` (Segment 3)
@@ -290,10 +342,13 @@ impl PresetDocument {
             if entry.marker || BUILTIN_DYNAMIC_MARKERS.contains(&entry.identifier.as_str()) {
                 continue;
             }
-            if entry.content.trim().is_empty() {
+            if entry.role.eq_ignore_ascii_case(PROMPT_ROLE_TOOL_DEFINITION) {
                 continue;
             }
-            if seen_chat_history || entry.injection_position == 1 {
+            if entry.content.trim().is_empty() && entry.fields.as_ref().is_none_or(Value::is_null) {
+                continue;
+            }
+            if seen_chat_history || entry.injection_position == INJECTION_POSITION_IN_CHAT {
                 ephemeral_tail.push(entry);
             } else {
                 static_prefix.push(entry);

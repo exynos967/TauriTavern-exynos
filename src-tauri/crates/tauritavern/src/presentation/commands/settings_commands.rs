@@ -4,9 +4,6 @@ use tauri::{State, WebviewWindow};
 
 use crate::app::AppState;
 use crate::app::dev_observability::DevObservabilityHub;
-use crate::presentation::commands::chunked_commit::{
-    abort_commit, append_commit_chunk, finish_commit,
-};
 use crate::presentation::commands::helpers::{
     ensure_ios_policy_allows, log_command, map_command_error,
 };
@@ -16,10 +13,8 @@ use crate::presentation::errors::CommandError;
 use tt_application::dto::settings_dto::{
     CommitSettingsSectionsRequestDto, CommitSettingsSectionsResultDto, RequestProxySettingsDto,
     SettingsSnapshotDto, TauriTavernSettingsDto, UpdateTauriTavernSettingsDto,
-    UserSettingsRevisionDto, UserSettingsSaveResultDto,
 };
 use tt_application::services::host_resource_service::HostResourceService;
-use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::chat::ChatBackupStorageStats;
 
 #[tauri::command]
@@ -170,51 +165,6 @@ pub async fn set_request_proxy(
         .set_request_proxy(proxy)
         .await
         .map_err(map_command_error("Failed to set request proxy"))
-}
-
-#[tauri::command]
-pub async fn begin_settings_commit(
-    expected_revision: Option<UserSettingsRevisionDto>,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<CommitBegin, CommandError> {
-    app_state
-        .services
-        .library
-        .settings_service
-        .begin_commit(expected_revision)
-        .await
-        .map_err(Into::into)
-}
-
-#[tauri::command]
-pub async fn append_settings_commit_chunk(
-    request: tauri::ipc::Request<'_>,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<u64, CommandError> {
-    append_commit_chunk(&*app_state.services.library.settings_service, request).await
-}
-
-#[tauri::command]
-pub async fn finish_settings_commit(
-    session_id: String,
-    expected_size: u64,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<UserSettingsSaveResultDto, CommandError> {
-    finish_commit(
-        &*app_state.services.library.settings_service,
-        &session_id,
-        expected_size,
-        (),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn abort_settings_commit(
-    session_id: String,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    abort_commit(&*app_state.services.library.settings_service, &session_id).await
 }
 
 #[tauri::command]

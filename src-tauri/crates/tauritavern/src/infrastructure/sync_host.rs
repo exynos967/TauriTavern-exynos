@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, oneshot};
 
 use tt_contracts::lan_discovery::LanDiscoveredDevice;
-use tt_contracts::sync::SyncJobEvent;
+use tt_contracts::sync::{SyncAppliedEvent, SyncJobEvent, TAURI_SYNC_APPLIED_EVENT};
 use tt_contracts::sync_automation::{SyncAutomationStatus, SyncAutomationToastEvent};
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::LanSyncPairingReviewEvent;
@@ -68,6 +68,12 @@ impl SyncHostEvents for TauriSyncHostEvents {
     fn publish_lan_devices_changed(&self, devices: Vec<LanDiscoveredDevice>) {
         if let Err(error) = self.app_handle.emit("lan_sync:devices_changed", devices) {
             tracing::warn!("Failed to publish nearby LAN devices: {error}");
+        }
+    }
+
+    fn publish_sync_applied(&self, event: SyncAppliedEvent) {
+        if let Err(error) = self.app_handle.emit(TAURI_SYNC_APPLIED_EVENT, event) {
+            tracing::warn!("Failed to emit sync:applied event: {error}");
         }
     }
 }

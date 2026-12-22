@@ -28,17 +28,27 @@ use tt_adapter_storage_core::sqlite::world_info_sql::{
     upsert_world_book_from_json_with_revision_in_tx,
 };
 use tt_adapter_storage_core::sqlite::{
-    SqliteLibrary, exec, map_sqlite_error, mark_migration_completed_in_tx, set_meta_in_tx,
+    SqliteLibrary, exec, map_sqlite_error, mark_migration_completed_in_tx, now_epoch_ms,
+    set_meta_in_tx,
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::chat_state::compute_chat_state_digest;
 use uuid::Uuid;
 
-use crate::png_card_metadata::read_character_data_from_png;
+use crate::png_card_metadata::{
+    CharacterPngReadOutcome, read_character_data_from_png_classified, strip_character_data_from_png,
+};
+use crate::repositories::character_avatar_outbox::{
+    canonical_character_avatar, enqueue_pending_avatar_write_in_tx,
+    list_character_png_files_ci_blocking, publish_avatar_write_blocking,
+    reconcile_pending_character_avatars_blocking, wipe_character_ownership_in_tx,
+};
 use crate::repositories::character_card_codec::{
     decode_character, file_ctime_millis, file_modified_millis,
 };
-use crate::repositories::{CharacterDbRow, SqliteCharacterRepository};
+use crate::repositories::{
+    CharacterDbRow, META_CHARACTERS_SQLITE_TRUTH_MIGRATED, SqliteCharacterRepository,
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct UserdataMigrationCounts {
@@ -152,6 +162,11 @@ where
             let (fingerprinted_files, legacy_paths) =
                 parse_pending_cleanup_manifest(&pending_json)?;
             cleanup_migrated_files_strict(&data_root, &fingerprinted_files)?;
+            reconcile_pending_character_avatars_blocking(
+                library,
+                &data_root.join("default-user").join("characters"),
+                None,
+            )?;
             let retained_legacy =
                 collect_existing_legacy_unverified_paths(&data_root, &legacy_paths)?;
             let retained_json = if retained_legacy.is_empty() {
@@ -351,6 +366,12 @@ where
             &report_json,
             "Record migration report JSON",
         )?;
+        set_meta_in_tx(
+            tx,
+            META_CHARACTERS_SQLITE_TRUTH_MIGRATED,
+            "1",
+            "Record character SQLite truth migration flag",
+        )?;
 
         if let Some(ref staged_avatars) = staged_avatars_dir {
             publish_staged_avatars(
@@ -396,6 +417,14 @@ where
     // `schema_meta[flat_migration_state] = cleanup_pending` for clean startup retry.
     on_stage("migrating_cleanup");
     cleanup_migrated_files_strict(&data_root, &migrated_files)?;
+
+    // 4b. Publish stripped pure-avatar character PNGs (and canonical lowercase `.png`
+    // filenames) queued inside the migration transaction.
+    reconcile_pending_character_avatars_blocking(
+        library,
+        &data_root.join("default-user").join("characters"),
+        None,
+    )?;
 
     // 5. Mark migration completed and drop the pending cleanup manifest.
     library.with_tx(mark_migration_completed_in_tx)?;
@@ -539,18 +568,23 @@ fn restore_avatars_from_backup(
 /// Imports a normalized legacy flat directory (e.g., from a legacy SillyTavern or
 /// pre-SQLite TauriTavern Data Archive) into an existing `SqliteLibrary` as an
 /// atomic overlay transaction, returning the report and exact migrated file list.
+///
+/// After the SQLite transaction commits, strips embedded `chara`/`ccv3` metadata from
+/// imported character PNGs in `normalized_root` (normalizing extension case to `.png`)
+/// so the subsequent overlay copy lands strictly pure avatar PNGs on disk (P2-01, P2-02).
 pub fn import_flat_directory_overlay(
     library: &SqliteLibrary,
     normalized_root: &Path,
 ) -> Result<(FullMigrationReport, Vec<MigratedFileRecord>), DomainError> {
-    library.with_tx(|tx| {
+    let (report, migrated_files, overlay_pure_avatars) = library.with_tx(|tx| {
         let (core, mut migrated_files) =
             migrate_core_flat_data_in_tx(tx, normalized_root, MigrationMode::ArchiveOverlayImport)?;
-        let (userdata, world_info_digest, userdata_files) = migrate_userdata_flat_data_in_tx(
-            tx,
-            normalized_root,
-            MigrationMode::ArchiveOverlayImport,
-        )?;
+        let (userdata, world_info_digest, userdata_files, overlay_pure_avatars) =
+            migrate_userdata_flat_data_with_avatars_in_tx(
+                tx,
+                normalized_root,
+                MigrationMode::ArchiveOverlayImport,
+            )?;
         migrated_files.extend(userdata_files);
         Ok((
             FullMigrationReport {
@@ -561,8 +595,23 @@ pub fn import_flat_directory_overlay(
                 retained_legacy_cleanup_paths: Vec::new(),
             },
             migrated_files,
+            overlay_pure_avatars,
         ))
-    })
+    })?;
+
+    if !overlay_pure_avatars.is_empty() {
+        let staged_chars_dir = normalized_root.join("default-user").join("characters");
+        for (canonical_avatar, pure_avatar_bytes) in overlay_pure_avatars {
+            publish_avatar_write_blocking(
+                &staged_chars_dir,
+                &canonical_avatar,
+                &pure_avatar_bytes,
+                None,
+            )?;
+        }
+    }
+
+    Ok((report, migrated_files))
 }
 
 /// Inserts or incrementally updates a world info document into `world_books` + `world_entries`
@@ -599,11 +648,31 @@ pub fn migrate_userdata_flat_data_in_tx(
     source_root: &Path,
     mode: MigrationMode,
 ) -> Result<(UserdataMigrationCounts, String, Vec<MigratedFileRecord>), DomainError> {
+    let (counts, digest, files, _) =
+        migrate_userdata_flat_data_with_avatars_in_tx(tx, source_root, mode)?;
+    Ok((counts, digest, files))
+}
+
+#[allow(clippy::type_complexity)]
+fn migrate_userdata_flat_data_with_avatars_in_tx(
+    tx: &Transaction<'_>,
+    source_root: &Path,
+    mode: MigrationMode,
+) -> Result<
+    (
+        UserdataMigrationCounts,
+        String,
+        Vec<MigratedFileRecord>,
+        Vec<(String, Vec<u8>)>,
+    ),
+    DomainError,
+> {
     let default_user = source_root.join("default-user");
     let private_root = source_root.join("_tauritavern");
     let mut counts = UserdataMigrationCounts::default();
     let mut expected_world_hashes = BTreeMap::<String, String>::new();
     let mut migrated_files = Vec::<MigratedFileRecord>::new();
+    let mut overlay_pure_avatars = Vec::<(String, Vec<u8>)>::new();
 
     // 1. World infos (`default-user/worlds/*.json`, strict lowercase `.json`, exact whitespace preserved)
     let worlds_dir = default_user.join("worlds");
@@ -642,56 +711,53 @@ pub fn migrate_userdata_flat_data_in_tx(
         }
     }
 
-    // 2. Character PNG metadata index (physical PNG files stay on disk untouched)
+    // 2. Character PNG metadata import + pure-avatar strip & lowercase `.png` normalization
     let characters_dir = default_user.join("characters");
     if existing_dir(&characters_dir)? {
-        for png_path in read_dir_entries_sorted(&characters_dir)? {
+        for (stem, png_path) in list_character_png_files_ci_blocking(&characters_dir)? {
             let Some(meta) = probe_path_metadata(&png_path)? else {
                 continue;
             };
-            if !meta.is_file()
-                || !png_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-            {
+            if !meta.is_file() {
                 continue;
             }
-            let Some(avatar) = png_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+            let avatar = canonical_character_avatar(&stem);
             let bytes = fs::read(&png_path).map_err(|e| {
                 DomainError::InternalError(format!(
                     "Failed to read character PNG {}: {e}",
                     png_path.display()
                 ))
             })?;
-            let Ok(card_json) = read_character_data_from_png(&bytes) else {
-                // Non-character PNG assets inside `characters/` are skipped safely.
-                continue;
+            let card_json = match read_character_data_from_png_classified(&bytes) {
+                CharacterPngReadOutcome::CardJson(json) => json,
+                CharacterPngReadOutcome::PureAvatar => continue,
+                CharacterPngReadOutcome::CorruptCard(reason) => {
+                    tracing::warn!(
+                        path = %png_path.display(),
+                        "Skipped corrupt character PNG during flat migration: {reason}"
+                    );
+                    continue;
+                }
             };
             let parsed_value: Value = match serde_json::from_str(&card_json) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            let pure_avatar = strip_character_data_from_png(&bytes)?;
             let char_name = parsed_value
                 .get("data")
                 .and_then(|d| d.get("name"))
                 .and_then(|v| v.as_str())
                 .or_else(|| parsed_value.get("name").and_then(|v| v.as_str()))
-                .unwrap_or_else(|| avatar.strip_suffix(".png").unwrap_or(avatar))
+                .unwrap_or(&stem)
                 .to_string();
             let chat_stem = parsed_value
                 .get("chat")
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned);
-            let png_size = meta.len() as i64;
+            let png_size = pure_avatar.len() as i64;
             let png_mtime_ms = file_modified_millis(&meta);
             let png_ctime_ms = file_ctime_millis(&meta).unwrap_or(png_mtime_ms);
-            let stem = png_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_else(|| avatar.strip_suffix(".png").unwrap_or(avatar));
             let shallow_json = match decode_character(card_json.clone()) {
                 Ok(mut decoded) => {
                     if png_ctime_ms > 0 {
@@ -699,8 +765,8 @@ pub fn migrate_userdata_flat_data_in_tx(
                     } else if png_mtime_ms > 0 {
                         decoded.date_added = png_mtime_ms;
                     }
-                    decoded.avatar = avatar.to_owned();
-                    decoded.file_name = Some(stem.to_owned());
+                    decoded.avatar = avatar.clone();
+                    decoded.file_name = Some(stem.clone());
                     let shallow = decoded.into_shallow();
                     serde_json::to_string(&shallow).unwrap_or_else(|_| {
                         serde_json::json!({
@@ -722,7 +788,7 @@ pub fn migrate_userdata_flat_data_in_tx(
             SqliteCharacterRepository::upsert_row_in_conn(
                 tx,
                 &CharacterDbRow {
-                    avatar: avatar.to_owned(),
+                    avatar: avatar.clone(),
                     name: char_name,
                     chat_stem,
                     shallow_json,
@@ -732,6 +798,15 @@ pub fn migrate_userdata_flat_data_in_tx(
                     png_ctime_ms,
                 },
             )?;
+            if mode == MigrationMode::ArchiveOverlayImport {
+                // P1-01 / P2-01: Archive overlay character overwrite must not inherit prior
+                // local character script ownership or approvals.
+                wipe_character_ownership_in_tx(tx, &stem)?;
+                overlay_pure_avatars.push((avatar, pure_avatar));
+            } else {
+                let _ =
+                    enqueue_pending_avatar_write_in_tx(tx, &avatar, &pure_avatar, now_epoch_ms())?;
+            }
             counts.characters += 1;
         }
     }
@@ -770,7 +845,12 @@ pub fn migrate_userdata_flat_data_in_tx(
         verify_userdata_migration_in_tx(tx, &counts, &expected_world_hashes)?;
     }
 
-    Ok((counts, world_info_digest, migrated_files))
+    Ok((
+        counts,
+        world_info_digest,
+        migrated_files,
+        overlay_pure_avatars,
+    ))
 }
 
 fn migrate_agent_workspaces_in_tx(
@@ -1670,6 +1750,110 @@ mod tests {
         assert_eq!(
             reopened.legacy_unverified_cleanup_paths().unwrap(),
             vec!["default-user/chats/Alice/c1.jsonl".to_string()]
+        );
+    }
+
+    #[test]
+    fn archive_overlay_import_strips_character_png_chunks_normalizes_case_and_wipes_old_approvals()
+    {
+        use crate::png_card_metadata::{read_character_data_from_png, write_character_data_to_png};
+        use crate::repositories::character_card_codec::PLACEHOLDER_AVATAR_PNG;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let live_root = temp.path().join("live");
+        let overlay_root = temp.path().join("overlay");
+        let overlay_chars = overlay_root.join("default-user").join("characters");
+        fs::create_dir_all(&overlay_chars).unwrap();
+
+        let lib = SqliteLibrary::open(&live_root).expect("open live sqlite");
+        // Seed existing local character + approved script + seed state that MUST NOT survive overlay overwrite.
+        lib.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO scripts (
+                    scope_kind, owner_id, id, name, enabled, content, content_sha256,
+                    approved_sha256, updated_at_ms
+                 ) VALUES ('character', 'OverlayHero', 's1', 'Old Script', 1, 'old()', 'sha-old', 'sha-old', 1000)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed script", e))?;
+            tx.execute(
+                "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
+                 VALUES ('character', 'OverlayHero', 1000)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed script state", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let card_json = serde_json::json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "name": "OverlayHero",
+            "data": { "name": "OverlayHero", "description": "from legacy archive" }
+        })
+        .to_string();
+        let legacy_card_png =
+            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &card_json).unwrap();
+        // Use uppercase `.PNG` extension to verify P2-01 + P2-02 normalization together.
+        fs::write(overlay_chars.join("OverlayHero.PNG"), &legacy_card_png).unwrap();
+
+        let (report, _migrated) =
+            import_flat_directory_overlay(&lib, &overlay_root).expect("overlay import succeeds");
+        assert_eq!(report.userdata.characters, 1);
+
+        // 1. SQLite has canonical lowercase avatar key & full card JSON.
+        let stored_card: String = lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT full_card_json FROM characters WHERE avatar = 'OverlayHero.png'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read overlay character", e))
+            })
+            .unwrap();
+        assert!(stored_card.contains("from legacy archive"));
+
+        // 2. Prior local scripts, approvals, and seed state were atomically wiped (P1-01/P2-01).
+        let (scripts_left, seeds_left): (i64, i64) = lib
+            .with_read(|conn| {
+                let s: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'OverlayHero'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count scripts", e))?;
+                let st: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = 'OverlayHero'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count seed state", e))?;
+                Ok((s, st))
+            })
+            .unwrap();
+        assert_eq!(
+            scripts_left, 0,
+            "overlay character overwrite must wipe old scripts"
+        );
+        assert_eq!(
+            seeds_left, 0,
+            "overlay character overwrite must wipe old seed state"
+        );
+
+        // 3. Staged physical PNG in `overlay_root` is now exact lowercase `.png` and stripped of chara/ccv3!
+        let names: Vec<String> = fs::read_dir(&overlay_chars)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["OverlayHero.png".to_string()]);
+        let disk_bytes = fs::read(overlay_chars.join("OverlayHero.png")).unwrap();
+        assert!(
+            read_character_data_from_png(&disk_bytes).is_err(),
+            "overlay-imported physical PNG MUST be pure avatar with zero chara/ccv3 chunks"
         );
     }
 }

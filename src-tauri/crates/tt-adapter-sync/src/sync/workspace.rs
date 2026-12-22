@@ -8,7 +8,7 @@ use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedEntry, SyncProje
 use ttsync_core::database::namespace_directory;
 use ttsync_fs::databases::DatabaseTransfer;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use ttsync_client::{ClientWorkspace, WorkspaceWriteError};
 use ttsync_contract::manifest::{ManifestEntryV2, ManifestV2};
 use ttsync_contract::path::SyncPath;
@@ -16,6 +16,7 @@ use ttsync_core::dataset::ResolvedDatasetPolicy;
 use ttsync_core::error::SyncError;
 
 use crate::sync::http_client::domain_error_to_sync;
+use crate::sync::staging::{StagedPullWorkspace, cleanup_orphan_sync_pull_staging_dirs};
 use crate::tt_sync::fs::scan_manifest_with_policy;
 use crate::{sync_fs, sync_transfer};
 
@@ -23,6 +24,7 @@ struct PreparedProjectionState {
     policy: ResolvedDatasetPolicy,
     snapshot: BTreeMap<String, SyncProjectedEntry>,
     staged_mutations: Mutex<Vec<SyncProjectedMutation>>,
+    staging: Arc<StagedPullWorkspace>,
     committed: AtomicBool,
 }
 
@@ -100,6 +102,16 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             };
 
         let prepared_projection = if let Some(projection) = self.projection.clone() {
+            if receiving {
+                let sweep_root = self.sync_root.clone();
+                let blocking_guard = guard.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = blocking_guard;
+                    cleanup_orphan_sync_pull_staging_dirs(&sweep_root)
+                })
+                .await
+                .map_err(|error| SyncError::Internal(error.to_string()))??;
+            }
             let scan_policy = policy.clone();
             let holds_exclusive_lease = guard.is_some();
             let blocking_guard = guard.clone();
@@ -123,6 +135,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 policy,
                 snapshot,
                 staged_mutations: Mutex::new(Vec::new()),
+                staging: Arc::new(StagedPullWorkspace::new(self.sync_root.clone())),
                 committed: AtomicBool::new(false),
             })
         } else {
@@ -206,15 +219,23 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             // cleanup leaves the SQLite row intact so the next sync retries it instead of leaving
             // an orphaned shadow file that a disk fallback could resurrect.
             for relative_path in final_deleted_paths(&mutations) {
-                let sync_path = SyncPath::new(relative_path).map_err(|error| {
-                    commit_error(SyncError::InvalidData(error.to_string()), shadow_changed)
-                })?;
+                let sync_path = match SyncPath::new(relative_path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        prepared.staging.cleanup();
+                        return Err(commit_error(
+                            SyncError::InvalidData(error.to_string()),
+                            shadow_changed,
+                        ));
+                    }
+                };
                 let full_path = self.resolve(&sync_path);
                 match tokio::fs::symlink_metadata(&full_path).await {
                     Ok(_) => {
                         if let Err(error) =
                             sync_fs::delete_sync_file(&self.sync_root, &sync_path).await
                         {
+                            prepared.staging.cleanup();
                             let target_changed = error.target_changed();
                             return Err(commit_error(
                                 error.into_error(),
@@ -225,6 +246,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
+                        prepared.staging.cleanup();
                         return Err(commit_error(
                             SyncError::Io(format!("inspect shadow sync file {sync_path}: {error}")),
                             shadow_changed,
@@ -235,12 +257,15 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
 
             if !mutations.is_empty() {
                 let blocking_guard = self._guard.clone();
+                let staging_guard = Arc::clone(&prepared.staging);
                 let holds_exclusive_lease = blocking_guard.is_some();
                 let apply_result = tokio::task::spawn_blocking(move || {
-                    // Keep the exclusive guard alive inside the blocking task even if `commit`
-                    // is cancelled and the last external Arc<TauriTavernSyncWorkspace> is dropped.
+                    // Keep BOTH the exclusive guard AND disk staging dir alive until
+                    // `apply_mutations` completes, even if `commit` is cancelled mid-flight.
                     let _guard = blocking_guard;
-                    projection.apply_mutations(&mutations, holds_exclusive_lease)
+                    let result = projection.apply_mutations(&mutations, holds_exclusive_lease);
+                    staging_guard.cleanup();
+                    result
                 })
                 .await
                 .map_err(|error| SyncError::Internal(error.to_string()))
@@ -248,6 +273,8 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 if let Err(error) = apply_result {
                     return Err(commit_error(error, shadow_changed));
                 }
+            } else {
+                prepared.staging.cleanup();
             }
             prepared.committed.store(true, Ordering::Release);
         }
@@ -348,20 +375,49 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     format!("Refused sync write outside selected datasets: {path}"),
                 )));
             }
-            let mut bytes = Vec::new();
-            data.read_to_end(&mut bytes).await.map_err(|error| {
-                WorkspaceWriteError::unchanged(SyncError::Io(format!(
-                    "Failed to buffer incoming sync payload {path}: {error}"
-                )))
-            })?;
+            // Phase E1-B: Stream incoming payload straight into a capability-bound disk staging
+            // file opened via verified directory descriptors (eliminating ancestor-swap TOCTOU)
+            // using bounded copy buffers rather than accumulating `Vec<u8>` in RAM.
+            let staging = Arc::clone(&prepared.staging);
+            let opened =
+                tokio::task::spawn_blocking(move || staging.open_new_staged_file_blocking())
+                    .await
+                    .map_err(|error| {
+                        WorkspaceWriteError::unchanged(SyncError::Internal(error.to_string()))
+                    })?
+                    .map_err(WorkspaceWriteError::unchanged)?;
+
+            let mut file = tokio::fs::File::from_std(opened.file);
+            let copy_res = async {
+                tokio::io::copy(data, &mut file).await?;
+                file.flush().await
+            }
+            .await;
+            drop(file);
+            if let Err(error) = copy_res {
+                let staging_unlink = Arc::clone(&prepared.staging);
+                let unlink_name = opened.file_name;
+                let _ = tokio::task::spawn_blocking(move || {
+                    staging_unlink.unlink_staged_file_blocking(&unlink_name);
+                })
+                .await;
+                return Err(WorkspaceWriteError::unchanged(SyncError::Io(format!(
+                    "Failed to stream incoming sync payload {path} to disk staging: {error}"
+                ))));
+            }
+
             let mut staged = prepared.staged_mutations.lock().map_err(|_| {
+                prepared
+                    .staging
+                    .unlink_staged_file_blocking(&opened.file_name);
                 WorkspaceWriteError::unchanged(SyncError::Internal(
                     "Sync projection staging lock poisoned".to_string(),
                 ))
             })?;
-            staged.push(SyncProjectedMutation::Upsert {
+            staged.push(SyncProjectedMutation::UpsertStaged {
                 relative_path: path.as_str().to_owned(),
-                bytes,
+                staged_path: opened.staged_path,
+                staged_reader: Some(opened.reader),
                 modified_ms,
             });
             return Ok(());
@@ -476,7 +532,8 @@ fn final_deleted_paths(mutations: &[SyncProjectedMutation]) -> Vec<String> {
     let mut deleted = BTreeMap::<&str, bool>::new();
     for mutation in mutations {
         match mutation {
-            SyncProjectedMutation::Upsert { relative_path, .. } => {
+            SyncProjectedMutation::Upsert { relative_path, .. }
+            | SyncProjectedMutation::UpsertStaged { relative_path, .. } => {
                 deleted.insert(relative_path.as_str(), false);
             }
             SyncProjectedMutation::Delete { relative_path } => {
@@ -776,5 +833,413 @@ mod tests {
         assert!(prepared_blocked.clone().commit().await.is_err());
         assert!(!prepared_blocked.is_applied(rel_blocked));
         assert!(projection.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn streaming_pull_staging_writes_to_disk_cleans_up_on_commit_drop_and_sweeps_orphans() {
+        use std::sync::{Arc, Mutex};
+        use tt_domain::errors::DomainError;
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+
+        struct StagedRecordingProjection(Mutex<Vec<(String, Vec<u8>, u64)>>);
+        impl SyncPrimaryStorageProjection for StagedRecordingProjection {
+            fn owns_sync_path(&self, relative_path: &str) -> bool {
+                relative_path.starts_with("default-user/chats/")
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                _holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                mutations: &[SyncProjectedMutation],
+                _holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                let mut recorded = self.0.lock().unwrap();
+                for mutation in mutations {
+                    match mutation {
+                        SyncProjectedMutation::UpsertStaged {
+                            relative_path,
+                            staged_path: _,
+                            staged_reader,
+                            modified_ms,
+                        } => {
+                            let bytes = staged_reader
+                                .as_ref()
+                                .expect("TauriTavernSyncWorkspace must bind staged_reader")
+                                .read_bytes()?;
+                            recorded.push((relative_path.clone(), bytes, *modified_ms));
+                        }
+                        other => panic!("expected UpsertStaged, got {other:?}"),
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let staging_parent = temp.path().join("_tauritavern").join(".staging");
+
+        // 1. Seed a valid UUID orphan staging dir AND a non-UUID sibling sharing the same prefix
+        // (P2-02: only valid `sync-pull-<uuid>` directories may be swept).
+        let orphan_dir = staging_parent.join("sync-pull-11111111-2222-4333-8444-555555555555");
+        let non_uuid_sibling = staging_parent.join("sync-pull-custom-keep");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("00000001.bin"), b"stale orphan bytes").unwrap();
+        std::fs::create_dir_all(&non_uuid_sibling).unwrap();
+        std::fs::write(non_uuid_sibling.join("notes.txt"), b"keep me").unwrap();
+
+        let projection = Arc::new(StagedRecordingProjection(Mutex::new(Vec::new())));
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["chat.character.history".to_string()],
+        ))
+        .unwrap();
+        let ws = Arc::new(
+            TauriTavernSyncWorkspace::new(
+                temp.path().to_path_buf(),
+                super::empty_database_access(),
+            )
+            .with_projection(Some(projection.clone())),
+        );
+
+        // `prepare(receiving = true)` sweeps valid UUID orphan dirs while preserving non-UUID siblings.
+        let prepared = ws.clone().prepare(policy.clone(), true).await.unwrap();
+        assert!(
+            !orphan_dir.exists(),
+            "prepare(receiving=true) must sweep leftover sync-pull-<uuid> staging dirs"
+        );
+        assert!(
+            non_uuid_sibling.join("notes.txt").is_file(),
+            "non-UUID directory sharing `sync-pull-` prefix MUST be preserved (P2-02)"
+        );
+        // Remove the test-created non-UUID dir so subsequent assertions can verify empty `.staging` pruning.
+        std::fs::remove_dir_all(&non_uuid_sibling).unwrap();
+
+        let path_a = SyncPath::new("default-user/chats/Alice/c1.jsonl".to_string()).unwrap();
+        let path_b = SyncPath::new("default-user/chats/Alice/c2.jsonl".to_string()).unwrap();
+        let payload_a = vec![b'A'; 128 * 1024];
+        let payload_b = vec![b'B'; 64 * 1024];
+        let mut reader_a = Cursor::new(payload_a.clone());
+        let mut reader_b = Cursor::new(payload_b.clone());
+        prepared
+            .write_file(&path_a, &mut reader_a, 1001)
+            .await
+            .unwrap();
+        prepared
+            .write_file(&path_b, &mut reader_b, 1002)
+            .await
+            .unwrap();
+
+        // While staged (before commit), files live on disk under `_tauritavern/.staging/sync-pull-*`
+        // and are NEVER exposed by `scan()`.
+        assert!(staging_parent.is_dir());
+        assert!(
+            prepared
+                .scan(policy.clone())
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+
+        // On commit, projection streams staged files and staging directory is cleaned up completely.
+        prepared.commit().await.unwrap();
+        {
+            let recorded = projection.0.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0], (path_a.as_str().to_string(), payload_a, 1001));
+            assert_eq!(recorded[1], (path_b.as_str().to_string(), payload_b, 1002));
+        }
+        assert!(
+            !staging_parent.exists(),
+            "staging directory must be removed after commit"
+        );
+
+        // 2. Dropping an uncommitted prepared workspace MUST also unconditionally clean up staging!
+        {
+            let prepared_aborted = ws.clone().prepare(policy.clone(), true).await.unwrap();
+            let mut reader = Cursor::new(b"aborted pull payload".to_vec());
+            prepared_aborted
+                .write_file(&path_a, &mut reader, 2000)
+                .await
+                .unwrap();
+            assert!(staging_parent.is_dir());
+        }
+        assert!(
+            !staging_parent.exists(),
+            "dropping an uncommitted pull workspace MUST remove its staged files"
+        );
+
+        // 3. Mid-stream reader I/O failure MUST remove the partial file and leave zero mutations!
+        struct FailingReader;
+        impl tokio::io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "network reset mid-stream",
+                )))
+            }
+        }
+        {
+            let prepared_fail = ws.clone().prepare(policy.clone(), true).await.unwrap();
+            let mut failing = FailingReader;
+            assert!(
+                prepared_fail
+                    .write_file(&path_a, &mut failing, 3000)
+                    .await
+                    .is_err()
+            );
+            projection.0.lock().unwrap().clear();
+            prepared_fail.commit().await.unwrap();
+            assert!(projection.0.lock().unwrap().is_empty());
+        }
+        assert!(!staging_parent.exists());
+
+        // 4. P1-03 Ancestor-directory swap protection: after staging file #1, replace `.staging`
+        // with a symlink pointing outside `sync_root`. Subsequent `write_file` and `commit` MUST
+        // fail closed, NO data may be written into the external victim directory, AND cleanup MUST
+        // NOT delete anything inside the victim directory!
+        #[cfg(unix)]
+        {
+            let outside_temp = tempfile::tempdir().unwrap();
+            let victim_dir = outside_temp.path().join("victim-outside");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            let victim_file = victim_dir.join("do-not-touch.txt");
+            std::fs::write(&victim_file, b"precious external file").unwrap();
+            let moved_staging = outside_temp.path().join("moved-original-staging");
+
+            {
+                let prepared_swap = ws.clone().prepare(policy.clone(), true).await.unwrap();
+                let mut r1 = Cursor::new(b"first staged payload".to_vec());
+                prepared_swap
+                    .write_file(&path_a, &mut r1, 4001)
+                    .await
+                    .unwrap();
+
+                // Swap `_tauritavern/.staging` with a symlink to `victim_dir`.
+                std::fs::rename(&staging_parent, &moved_staging).unwrap();
+                std::os::unix::fs::symlink(&victim_dir, &staging_parent).unwrap();
+
+                // Second write MUST detect ancestor replacement and refuse to write!
+                let mut r2 = Cursor::new(b"must never reach victim".to_vec());
+                let write_err = prepared_swap
+                    .write_file(&path_b, &mut r2, 4002)
+                    .await
+                    .expect_err("ancestor symlink swap MUST reject subsequent staged write");
+                let err_msg = write_err.into_error().to_string();
+                assert!(
+                    err_msg.contains("symlink") || err_msg.contains("replaced"),
+                    "unexpected ancestor-swap rejection error: {err_msg}"
+                );
+
+                // Commit MUST also fail closed when verifying bound staging ancestors!
+                assert!(
+                    prepared_swap.commit().await.is_err(),
+                    "commit MUST reject reading staged payload after ancestor swap"
+                );
+            }
+
+            // External victim directory and its file MUST be completely untouched (no writes, no deletes).
+            assert_eq!(
+                std::fs::read(&victim_file).unwrap(),
+                b"precious external file",
+                "victim file outside sync_root MUST remain intact"
+            );
+            let victim_entries: Vec<_> = std::fs::read_dir(&victim_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                victim_entries.len(),
+                1,
+                "no staged files may ever leak into symlink-swapped victim dir"
+            );
+            // Bound cleanup still unlinked the original staged file inside `moved_staging` via its bound fd!
+            let moved_remaining: Vec<_> = std::fs::read_dir(&moved_staging).unwrap().collect();
+            assert!(
+                moved_remaining.is_empty(),
+                "bound cleanup should have cleanly unlinked original pull dir without touching symlink target"
+            );
+            // Restore clean `.staging` slot for subsequent test sections.
+            std::fs::remove_file(&staging_parent).unwrap();
+
+            // 5. P1-03-R Plain directory rename + same-name replacement (NO symlink involved!):
+            // Renaming `sync-pull-<uuid>` and creating a new ordinary directory with the same name
+            // and a forged `00000001.bin` MUST be rejected on write/commit AND cleanup MUST NOT
+            // delete the forged directory!
+            {
+                let renamed_orig = outside_temp.path().join("renamed-plain-orig");
+                let forged_dir_holder: std::path::PathBuf;
+                {
+                    let prepared_plain = ws.clone().prepare(policy.clone(), true).await.unwrap();
+                    let mut r1 = Cursor::new(b"authentic payload".to_vec());
+                    prepared_plain
+                        .write_file(&path_a, &mut r1, 5001)
+                        .await
+                        .unwrap();
+
+                    let pull_dir = std::fs::read_dir(&staging_parent)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|p| p.is_dir())
+                        .expect("created pull staging dir");
+                    forged_dir_holder = pull_dir.clone();
+
+                    std::fs::rename(&pull_dir, &renamed_orig).unwrap();
+                    std::fs::create_dir_all(&pull_dir).unwrap();
+                    std::fs::write(pull_dir.join("00000001.bin"), b"forged payload").unwrap();
+                    std::fs::write(pull_dir.join("innocent.txt"), b"keep innocent").unwrap();
+
+                    let mut r2 = Cursor::new(b"blocked second write".to_vec());
+                    assert!(
+                        prepared_plain
+                            .write_file(&path_b, &mut r2, 5002)
+                            .await
+                            .is_err(),
+                        "plain directory replacement MUST reject subsequent staged write"
+                    );
+                    projection.0.lock().unwrap().clear();
+                    assert!(
+                        prepared_plain.commit().await.is_err(),
+                        "plain directory replacement MUST reject forged payload on commit"
+                    );
+                    assert!(
+                        projection.0.lock().unwrap().is_empty(),
+                        "forged payload MUST never be applied to SQLite"
+                    );
+                }
+                // Forged same-name ordinary directory MUST NOT be deleted by cleanup!
+                assert_eq!(
+                    std::fs::read(forged_dir_holder.join("innocent.txt")).unwrap(),
+                    b"keep innocent",
+                    "cleanup MUST NOT delete a replaced same-name ordinary directory"
+                );
+                // Meanwhile our originally bound directory's `00000001.bin` was unlinked via fd.
+                assert!(
+                    !renamed_orig.join("00000001.bin").exists(),
+                    "bound fd cleanup should have removed our original staged file"
+                );
+                std::fs::remove_dir_all(&forged_dir_holder).unwrap();
+                let _ = std::fs::remove_dir(&staging_parent);
+            }
+
+            // 6. P1-04 Unix FIFO replacement MUST fail immediately via O_NONBLOCK without hanging
+            // commit or holding the maintenance lock indefinitely!
+            {
+                let prepared_fifo = ws.clone().prepare(policy.clone(), true).await.unwrap();
+                let mut r1 = Cursor::new(b"regular payload before fifo swap".to_vec());
+                prepared_fifo
+                    .write_file(&path_a, &mut r1, 6001)
+                    .await
+                    .unwrap();
+
+                let pull_dir = std::fs::read_dir(&staging_parent)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.is_dir())
+                    .expect("created pull staging dir for fifo test");
+                let staged_file = pull_dir.join("00000001.bin");
+                std::fs::remove_file(&staged_file).unwrap();
+                let c_fifo = std::ffi::CString::new(staged_file.to_str().unwrap()).unwrap();
+                // SAFETY: `c_fifo` is NUL-terminated and targets the unlinked test file inside tempdir.
+                assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+                projection.0.lock().unwrap().clear();
+                let commit_outcome =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), prepared_fifo.commit())
+                        .await
+                        .expect("FIFO replacement MUST fail promptly instead of blocking forever");
+                assert!(
+                    commit_outcome.is_err(),
+                    "FIFO replacement MUST be rejected on commit"
+                );
+                assert!(projection.0.lock().unwrap().is_empty());
+            }
+            // Subsequent prepare acquires maintenance lock cleanly and sees clean staging root.
+            let _prepared_after_fifo = ws.prepare(policy, true).await.unwrap();
+            assert!(!staging_parent.exists());
+        }
+
+        // 7. P1-03-R2 Windows same-dir / same-filename / different Win32 identity replacement:
+        // Replacing `00000001.bin` inside the active pull dir with a new ordinary file MUST cause
+        // `commit()` to reject it, active `cleanup()` to preserve (not recursively delete!) the
+        // replaced file by quarantining the directory, AND subsequent orphan sweeps to leave the
+        // preserved file untouched!
+        #[cfg(windows)]
+        {
+            let pull_dir_name: String;
+            {
+                let prepared_win = ws.clone().prepare(policy.clone(), true).await.unwrap();
+                let mut r1 = Cursor::new(b"authentic windows payload".to_vec());
+                prepared_win
+                    .write_file(&path_a, &mut r1, 7001)
+                    .await
+                    .unwrap();
+
+                let pull_dir = std::fs::read_dir(&staging_parent)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.is_dir())
+                    .expect("created Windows pull staging dir");
+                pull_dir_name = pull_dir.file_name().unwrap().to_string_lossy().into_owned();
+
+                // Replace `00000001.bin` with a brand-new ordinary file (different Win32 FileIndex)
+                // inside the exact same directory!
+                let staged_file = pull_dir.join("00000001.bin");
+                let replacement_tmp = pull_dir.join("replacement-other-identity.bin");
+                std::fs::write(&replacement_tmp, b"replaced external file").unwrap();
+                std::fs::remove_file(&staged_file).unwrap();
+                std::fs::rename(&replacement_tmp, &staged_file).unwrap();
+
+                projection.0.lock().unwrap().clear();
+                assert!(
+                    prepared_win.commit().await.is_err(),
+                    "Windows commit MUST reject same-name file whose Win32 identity changed"
+                );
+                assert!(
+                    projection.0.lock().unwrap().is_empty(),
+                    "replaced Windows file MUST NOT be applied to SQLite"
+                );
+            }
+
+            // Active cleanup MUST have preserved the replaced file (quarantined to
+            // `preserved-sync-pull-<uuid>` or protected by sibling `.preserve-<uuid>`).
+            let uuid_suffix = pull_dir_name
+                .strip_prefix("sync-pull-")
+                .expect("pull_dir_name starts with sync-pull-");
+            let preserved_dir = staging_parent.join(format!("preserved-sync-pull-{uuid_suffix}"));
+            let orig_dir = staging_parent.join(&pull_dir_name);
+            let surviving_dir = if preserved_dir.is_dir() {
+                preserved_dir
+            } else {
+                orig_dir
+            };
+            assert_eq!(
+                std::fs::read(surviving_dir.join("00000001.bin")).unwrap(),
+                b"replaced external file",
+                "active Windows cleanup MUST NOT delete an identity-mismatched file via recursion"
+            );
+
+            // Subsequent `prepare(receiving = true)` orphan sweep MUST ALSO leave the preserved
+            // anomalous directory and its replaced file completely untouched!
+            let _prepared_after_win = ws.prepare(policy, true).await.unwrap();
+            assert_eq!(
+                std::fs::read(surviving_dir.join("00000001.bin")).unwrap(),
+                b"replaced external file",
+                "subsequent orphan sweep MUST NOT delete a preserved anomalous staging directory"
+            );
+        }
     }
 }

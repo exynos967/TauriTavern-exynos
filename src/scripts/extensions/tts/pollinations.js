@@ -26,7 +26,7 @@ export class PollinationsTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsVoiceObjects() {
-        const response = await this.postTtsApi('/api/speech/pollinations/voices', { model: this.settings.model }, { toastOnError: false });
+        const response = await this.postTtsApi('speech/pollinations/voices', { model: this.settings.model }, { toastOnError: false });
         const responseJson = await response.json();
         return responseJson.sort().map(x => ({ name: x, voice_id: x, preview_url: false, lang: 'en-US' }));
     }
@@ -39,7 +39,7 @@ export class PollinationsTtsProvider extends BaseTtsProvider {
     async* fetchTtsGeneration(text, voiceId) {
         console.info(`Generating new TTS for voice_id ${voiceId}`);
         for (const chunk of splitRecursive(text, 1000)) {
-            yield await this.postTtsApi('/api/speech/pollinations/generate', {
+            yield await this.postTtsApi('speech/pollinations/generate', {
                 model: this.settings.model,
                 text: `Say exactly this and nothing else:\n${chunk}`,
                 voice: voiceId,

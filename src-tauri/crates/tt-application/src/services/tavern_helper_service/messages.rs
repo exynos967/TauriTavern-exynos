@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::dto::chat_history_dto::{ChatHistoryLocator, CurrentCommitReason};
 use crate::errors::ApplicationError;
-use crate::services::prompt_template_service::{chat_scope_lock_key, lock_host_variable_scope};
+use crate::services::prompt_template_service::chat_scope_lock_key;
 
 use super::{TavernHelperService, require_chat_ref};
 
@@ -55,7 +55,10 @@ impl TavernHelperService {
     ) -> Result<Vec<TavernChatMessageDto>, ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
         let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
-        let _guard = lock_host_variable_scope(&chat_scope_lock_key(&chat_key)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&chat_scope_lock_key(&chat_key))
+            .await;
         let (header, mut messages) = self.load_raw_chat_records(ctx).await?;
         let mut touched = Vec::with_capacity(patches.len());
 
@@ -181,7 +184,10 @@ impl TavernHelperService {
     ) -> Result<Vec<TavernChatMessageDto>, ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
         let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
-        let _guard = lock_host_variable_scope(&chat_scope_lock_key(&chat_key)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&chat_scope_lock_key(&chat_key))
+            .await;
         let (header, mut messages) = self.load_raw_chat_records(ctx).await?;
         let default_user = ctx
             .user_name
@@ -248,7 +254,10 @@ impl TavernHelperService {
     ) -> Result<usize, ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
         let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
-        let _guard = lock_host_variable_scope(&chat_scope_lock_key(&chat_key)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&chat_scope_lock_key(&chat_key))
+            .await;
         let (header, mut messages) = self.load_raw_chat_records(ctx).await?;
         ids.sort_unstable();
         ids.dedup();

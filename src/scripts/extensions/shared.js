@@ -1,38 +1,15 @@
 import { chatCompletionSources, textCompletionTypes } from '../../tauri/main/adapters/st/host-availability.js';
 import { isMainApiAvailable } from '../../tauri/main/adapters/st/host-availability.js';
-import { CONNECT_API_MAP, createModelIcon, getRequestHeaders } from '../../script.js';
+import { CONNECT_API_MAP, createModelIcon } from '../../script.js';
 import { extension_settings } from '../extensions.js';
 import { t } from '../i18n.js';
 import { applyAdditionalParametersToRequest, oai_settings, POLLINATIONS_ENDPOINT, proxies, ZAI_ENDPOINT } from '../openai.js';
+import { captionImage } from '../tauri/ipc/caption-ipc.js';
 import { textgen_types, textgenerationwebui_settings } from '../textgen-settings.js';
 import { getTokenCountAsync } from '../tokenizers.js';
 import { createThumbnail, isValidUrl } from '../utils.js';
 
 export const NATIVE_CAPTION_UNAVAILABLE_MESSAGE = 'Image captioning is not implemented in the TauriTavern native backend.';
-
-async function getCaptionErrorMessage(response) {
-    const fallback = `Failed to caption image via Multimodal API. HTTP ${response.status}`;
-    const text = await response.text();
-    if (!text) {
-        return fallback;
-    }
-
-    try {
-        const data = JSON.parse(text);
-        if (typeof data.message === 'string' && data.message.trim()) {
-            return data.message;
-        }
-        if (typeof data.error === 'string' && data.error.trim()) {
-            return data.error;
-        }
-        if (typeof data.error?.message === 'string' && data.error.message.trim()) {
-            return data.error.message;
-        }
-        return `${fallback}: ${text}`;
-    } catch {
-        return text;
-    }
-}
 
 /**
  * Generates a caption for an image using a multimodal model.
@@ -162,32 +139,11 @@ export async function getMultimodalCaption(base64Img, prompt, signal) {
         requestBody.moonshot_endpoint = oai_settings.moonshot_endpoint;
     }
 
-    function getEndpointUrl() {
-        switch (extension_settings.caption.multimodal_api) {
-            case 'google':
-            case 'vertexai':
-                return '/api/google/caption-image';
-            case 'anthropic':
-                return '/api/anthropic/caption-image';
-            case 'ollama':
-                return '/api/backends/text-completions/ollama/caption-image';
-            default:
-                return '/api/openai/caption-image';
-        }
-    }
-
-    const apiResult = await fetch(getEndpointUrl(), {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(requestBody),
-        signal,
-    });
-
-    if (!apiResult.ok) {
-        throw new Error(await getCaptionErrorMessage(apiResult));
-    }
-
-    const { caption } = await apiResult.json();
+    const { caption } = await captionImage(
+        extension_settings.caption.multimodal_api || 'openai',
+        requestBody,
+        { signal },
+    );
     if (typeof caption !== 'string' || !caption.trim()) {
         throw new Error('Image captioning response is missing caption text.');
     }

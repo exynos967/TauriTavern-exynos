@@ -4,7 +4,6 @@ import { createFrontend } from '../helpers/frontend.mjs';
 const { window, load, startHost } = await createFrontend();
 
 await startHost();
-await load('script.js');
 const script = (await load('script.js'));
 const openai = (await load('scripts/openai.js'));
 const { macros, initRegisterMacros } = (await load('scripts/macros/macro-system.js'));
@@ -14,89 +13,6 @@ power_user.experimental_macro_engine = true;
 extension_settings.variables = { global: {} };
 script.chat_metadata.variables = { phase: 'live', count: '0' };
 initRegisterMacros();
-const ajax = window.jQuery.ajax;
-window.jQuery.ajax = options => options.url?.startsWith('/api/tokenizers/openai/count-batch')
-    ? Promise.resolve({ token_counts: JSON.parse(options.data).map(() => 1) })
-    : ajax(options);
-
-test('independent assembly shares variables across prompt, stops, prefill and parameters', async () => {
-    const settings = openai.normalizeChatCompletionSettingsForPromptAssembly({
-        chat_completion_source: 'claude', claude_model: 'claude-3-5-sonnet-latest',
-        openai_max_context: 1024, openai_max_tokens: 64, new_chat_prompt: '',
-        assistant_prefill: '{{setvar::phase::prefill}}Prefill {{getvar::count}}',
-    });
-    settings.prompts.find(prompt => prompt.identifier === 'main').content =
-        '{{setvar::phase::prompt}}Main {{greeting::1}} / {{outlet::probe}}';
-    settings.prompt_order = [{ character_id: 100001, order: ['main', 'agentSystemPrompt', 'chatHistory']
-        .map(identifier => ({ identifier, enabled: true })) }];
-    Object.assign(openai.getAdditionalParametersForSource(settings), {
-        include_body: 'phase: {{getvar::phase}}\ncount: {{getvar::count}}',
-        exclude_body: '["{{getvar::phase}}"]',
-        include_headers: 'X-Model: {{model}}\nX-Budget: {{maxPrompt}}',
-    });
-    const savedSettings = JSON.stringify(settings);
-    const source = macros.captureContext();
-    source.character.alternateGreetings = ['Alternate {{getvar::phase}}'];
-    source.extensionPrompts = { customWIOutlet_probe: { value: 'Captured outlet' } };
-    source.settings.custom_stopping_strings = '["{{getvar::phase}}/{{incvar::count}}"]';
-    source.settings.custom_stopping_strings_macro = true;
-    source.state.ephemeralStoppingStrings = ['literal {{char}}'];
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-        const { messages, chatCompletionPayload: payload } = await openai.assembleOpenAIChatCompletionPrompt({
-            settings, model: 'claude-3-5-sonnet-latest', macroContext: source,
-            promptInputs: { messages: [], messageExamples: [], extensionPrompts: source.extensionPrompts },
-            agentSystemPrompt: 'Complete the task.',
-        });
-        expect(messages.some(message => message.content.includes('Main Alternate prompt / Captured outlet')), JSON.stringify(messages)).toBeTruthy();
-        expect(Array.from(payload.stop)).toEqual(['prompt/1', 'literal {{char}}']);
-        expect(payload.assistant_prefill).toBe('Prefill 1');
-        expect(payload.custom_include_body).toBe('phase: prefill\ncount: 1');
-        expect(payload.custom_exclude_body).toBe('["prefill"]');
-        expect(payload.custom_include_headers).toBe('X-Model: claude-3-5-sonnet-latest\nX-Budget: 960');
-    }
-    expect(JSON.stringify(settings)).toBe(savedSettings);
-    expect(source.variables.local).toEqual({ phase: 'live', count: '0' });
-    expect(script.chat_metadata.variables.phase).toBe('live');
-    expect(script.chat_metadata.variables.count).toBe('0');
-});
-
-test('independent assembly keeps group and example priority after live settings change', async () => {
-    const originalPinExamples = power_user.pin_examples;
-    const originalAjax = window.jQuery.ajax;
-    try {
-        power_user.pin_examples = true;
-        const source = macros.captureContext();
-        source.settings.isGroup = true;
-        power_user.pin_examples = false;
-        window.jQuery.ajax = options => options.url?.startsWith('/api/tokenizers/openai/count-batch')
-            ? Promise.resolve({ token_counts: JSON.parse(options.data).map(item =>
-                /(?:example|history)-priority/.test(JSON.stringify(item)) ? 60 : 1) })
-            : originalAjax(options);
-        const settings = openai.normalizeChatCompletionSettingsForPromptAssembly({
-            chat_completion_source: 'custom', custom_model: 'test-model',
-            openai_max_context: 100, openai_max_tokens: 16,
-            new_chat_prompt: 'Live solo header', new_group_chat_prompt: 'Captured group header',
-        });
-        settings.prompt_order = [{ character_id: 100001, order: ['main', 'agentSystemPrompt', 'dialogueExamples', 'chatHistory']
-            .map(identifier => ({ identifier, enabled: true })) }];
-        const { messages } = await openai.assembleOpenAIChatCompletionPrompt({
-            settings, macroContext: source,
-            promptInputs: {
-                messages: [{ role: 'user', content: 'history-priority' }],
-                messageExamples: [[{ content: 'example-priority', name: 'example_user' }]],
-                extensionPrompts: {},
-            },
-            agentSystemPrompt: 'Complete the task.',
-        });
-        expect(messages.some(message => message.content === 'Captured group header'), JSON.stringify(messages)).toBeTruthy();
-        expect(messages.some(message => message.content === 'example-priority'), JSON.stringify(messages)).toBeTruthy();
-        expect(messages.some(message => message.content === 'history-priority')).toBe(false);
-    } finally {
-        power_user.pin_examples = originalPinExamples;
-        window.jQuery.ajax = originalAjax;
-    }
-});
 
 test('empty explicit parameter templates do not execute character write macros', () => {
     const settings = openai.normalizeChatCompletionSettingsForPromptAssembly({
@@ -134,13 +50,20 @@ test('Custom Caption uses its own source bucket and actual model', async () => {
         multimodal_api: 'custom', multimodal_model: 'custom_custom', custom_model: 'caption-model',
     };
     let request;
-    window.fetch = async (url, options) => {
-        expect(url).toBe('/api/openai/caption-image');
-        request = JSON.parse(options.body);
-        return { ok: true, json: async () => ({ caption: 'A caption.' }) };
+    const originalInvoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'generate_chat_completion') {
+            request = args?.dto;
+            return { choices: [{ message: { content: 'A caption.' } }] };
+        }
+        return originalInvoke(command, args, options);
     };
-    const { getMultimodalCaption } = (await load('scripts/extensions/shared.js'));
-    await getMultimodalCaption('data:image/png;base64,AA==', 'Describe it.');
-    expect(request.custom_include_body).toBe('model_seen: caption-model');
-    expect(request.custom_include_headers).toBe('X-Phase: live');
+    try {
+        const { getMultimodalCaption } = (await load('scripts/extensions/shared.js'));
+        await getMultimodalCaption('data:image/png;base64,AA==', 'Describe it.');
+        expect(request.custom_include_body).toBe('model_seen: caption-model');
+        expect(request.custom_include_headers).toBe('X-Phase: live');
+    } finally {
+        window.__TAURI_INTERNALS__.invoke = originalInvoke;
+    }
 });

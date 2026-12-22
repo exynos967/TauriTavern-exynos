@@ -1,21 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerCaptionRoutes } from '../src/tauri/main/routes/caption-routes.js';
+import {
+    CAPTION_UNAVAILABLE_MESSAGE,
+    CaptionRequestError,
+    createCaptionIpc,
+} from '../src/scripts/tauri/ipc/caption-ipc.js';
 
 const IMAGE = 'data:image/png;base64,AAAA';
 
-function createCaptionRouter(invokeChatCompletion, listModels = async () => ({ data: [] })) {
-    const router = createRouteRegistry();
-    registerCaptionRoutes(router, { jsonResponse, invokeChatCompletion, listModels });
-    return router;
+function createCaptionClient(invokeChatCompletion, listModels = async () => ({ data: [] })) {
+    return createCaptionIpc({ invokeChatCompletion, listModels });
 }
 
-test('native caption routes delegate supported providers to quiet multimodal chat completion', async () => {
+test('caption IPC delegates supported providers to quiet multimodal chat completion', async () => {
     const calls = [];
-    const router = createCaptionRouter(async (dto, signal) => {
+    const client = createCaptionClient(async (dto, signal) => {
         calls.push({ dto, signal });
         return {
             choices: [{ message: { content: `  ${dto.chat_completion_source} caption  ` } }],
@@ -23,30 +23,29 @@ test('native caption routes delegate supported providers to quiet multimodal cha
     });
     const signal = {};
     const cases = [
-        ['openai', '/api/openai/caption-image', 'openai'],
-        ['openrouter', '/api/openai/caption-image', 'openrouter'],
-        ['custom', '/api/openai/caption-image', 'custom'],
-        ['anthropic', '/api/anthropic/caption-image', 'claude'],
-        ['google', '/api/google/caption-image', 'makersuite'],
-        ['vertexai', '/api/google/caption-image', 'vertexai'],
-        ['cohere', '/api/openai/caption-image', 'cohere'],
-        ['groq', '/api/openai/caption-image', 'groq'],
-        ['mistral', '/api/openai/caption-image', 'mistralai'],
-        ['xai', '/api/openai/caption-image', 'xai'],
-        ['moonshot', '/api/openai/caption-image', 'moonshot'],
-        ['nanogpt', '/api/openai/caption-image', 'nanogpt'],
-        ['chutes', '/api/openai/caption-image', 'chutes'],
-        ['electronhub', '/api/openai/caption-image', 'electronhub'],
-        ['pollinations', '/api/openai/caption-image', 'pollinations'],
-        ['workers_ai', '/api/openai/caption-image', 'workers_ai'],
-        ['zai', '/api/openai/caption-image', 'zai'],
+        ['openai', 'openai', 'openai'],
+        ['openrouter', 'openai', 'openrouter'],
+        ['custom', 'openai', 'custom'],
+        ['anthropic', 'anthropic', 'claude'],
+        ['google', 'google', 'makersuite'],
+        ['vertexai', 'google', 'vertexai'],
+        ['cohere', 'openai', 'cohere'],
+        ['groq', 'openai', 'groq'],
+        ['mistral', 'openai', 'mistralai'],
+        ['xai', 'openai', 'xai'],
+        ['moonshot', 'openai', 'moonshot'],
+        ['nanogpt', 'openai', 'nanogpt'],
+        ['chutes', 'openai', 'chutes'],
+        ['electronhub', 'openai', 'electronhub'],
+        ['pollinations', 'openai', 'pollinations'],
+        ['workers_ai', 'openai', 'workers_ai'],
+        ['zai', 'openai', 'zai'],
     ];
 
-    for (const [api, path, source] of cases) {
-        const response = await router.handle({
-            method: 'POST',
-            path,
-            body: {
+    for (const [api, group, source] of cases) {
+        const result = await client.captionImage(
+            group,
+            {
                 api,
                 image: IMAGE,
                 prompt: 'Describe this image.',
@@ -65,11 +64,10 @@ test('native caption routes delegate supported providers to quiet multimodal cha
                 moonshot_endpoint: 'cn',
                 pollinations_endpoint: 'anonymous',
             },
-            init: { signal },
-        });
+            { signal },
+        );
 
-        assert.equal(response.status, 200, api);
-        assert.deepEqual(await response.json(), { caption: `${source} caption` }, api);
+        assert.deepEqual(result, { caption: `${source} caption` }, api);
         const call = calls.at(-1);
         assert.equal(call.signal, signal, api);
         assert.equal(call.dto.chat_completion_source, source, api);
@@ -95,121 +93,162 @@ test('native caption routes delegate supported providers to quiet multimodal cha
     assert.equal(bySource.zai.max_tokens, 4096);
 });
 
-test('native caption routes reject unsupported sources and invalid media before invoking Rust', async () => {
+test('caption IPC accepts direct provider names as the first argument', async () => {
+    const calls = [];
+    const client = createCaptionClient(async (dto) => {
+        calls.push(dto);
+        return { choices: [{ message: { content: 'direct provider caption' } }] };
+    });
+
+    const result = await client.captionImage('zai', {
+        image: IMAGE,
+        prompt: 'Describe.',
+        model: 'glm-4v',
+        zai_endpoint: 'coding',
+    });
+
+    assert.deepEqual(result, { caption: 'direct provider caption' });
+    assert.equal(calls[0].chat_completion_source, 'zai');
+    assert.equal(calls[0].zai_endpoint, 'coding');
+    assert.equal(calls[0].max_tokens, 4096);
+});
+
+test('caption IPC rejects unsupported sources and invalid media before invoking Rust', async () => {
     let invokeCount = 0;
-    const router = createCaptionRouter(async () => {
+    const client = createCaptionClient(async () => {
         invokeCount += 1;
         return { choices: [{ message: { content: 'caption' } }] };
     });
 
-    for (const path of [
-        '/api/extra/caption',
-        '/api/horde/caption-image',
-        '/api/backends/text-completions/ollama/caption-image',
-    ]) {
-        const response = await router.handle({ method: 'POST', path, body: {} });
-        assert.equal(response.status, 501, path);
+    for (const provider of ['extra', 'horde', 'ollama']) {
+        await assert.rejects(
+            client.captionImage(provider, {}),
+            (error) => error instanceof CaptionRequestError
+                && error.status === 501
+                && error.message === CAPTION_UNAVAILABLE_MESSAGE,
+            provider,
+        );
     }
 
-    const unsupported = await router.handle({
-        method: 'POST',
-        path: '/api/openai/caption-image',
-        body: { api: 'aimlapi', image: IMAGE, prompt: 'Describe.', model: 'gpt-4o' },
-    });
-    assert.equal(unsupported.status, 501);
-    assert.match((await unsupported.json()).message, /aimlapi/);
+    await assert.rejects(
+        client.captionImage('openai', { api: 'aimlapi', image: IMAGE, prompt: 'Describe.', model: 'gpt-4o' }),
+        (error) => error instanceof CaptionRequestError
+            && error.status === 501
+            && /aimlapi/.test(error.message),
+    );
 
-    const invalidImage = await router.handle({
-        method: 'POST',
-        path: '/api/openai/caption-image',
-        body: { api: 'openai', image: 'AAAA', prompt: 'Describe.', model: 'gpt-4o' },
-    });
-    assert.equal(invalidImage.status, 400);
+    await assert.rejects(
+        client.captionImage('openai', { api: 'openai', image: 'AAAA', prompt: 'Describe.', model: 'gpt-4o' }),
+        (error) => error instanceof CaptionRequestError && error.status === 400,
+    );
 
-    const unsupportedVideo = await router.handle({
-        method: 'POST',
-        path: '/api/openai/caption-image',
-        body: { api: 'openai', image: 'data:video/mp4;base64,AAAA', prompt: 'Describe.', model: 'gpt-4o' },
-    });
-    assert.equal(unsupportedVideo.status, 400);
+    await assert.rejects(
+        client.captionImage('openai', { api: 'openai', image: 'data:video/mp4;base64,AAAA', prompt: 'Describe.', model: 'gpt-4o' }),
+        (error) => error instanceof CaptionRequestError && error.status === 400,
+    );
 
-    const wrongRoute = await router.handle({
-        method: 'POST',
-        path: '/api/openai/caption-image',
-        body: { api: 'anthropic', image: IMAGE, prompt: 'Describe.', model: 'claude' },
-    });
-    assert.equal(wrongRoute.status, 400);
+    await assert.rejects(
+        client.captionImage('openai', { api: 'anthropic', image: IMAGE, prompt: 'Describe.', model: 'claude' }),
+        (error) => error instanceof CaptionRequestError && error.status === 400,
+    );
     assert.equal(invokeCount, 0);
 });
 
-test('native caption routes preserve video parts and fail on missing or failed model output', async () => {
+test('caption IPC preserves video parts, aborts on cancellation, and fails with 502 on missing or failed model output', async () => {
     let nextResult = {
         choices: [{ message: { content: 'video caption' } }],
     };
     const calls = [];
-    const router = createCaptionRouter(async (dto) => {
+    const client = createCaptionClient(async (dto) => {
         calls.push(dto);
-        if (nextResult instanceof Error) {
+        if (nextResult instanceof Error || (nextResult && typeof nextResult === 'object' && 'Cancelled' in nextResult)) {
             throw nextResult;
         }
         return nextResult;
     });
-    const request = {
-        method: 'POST',
-        path: '/api/openai/caption-image',
-        body: {
-            api: 'zai',
-            image: 'data:video/mp4;base64,AAAA',
-            prompt: 'Describe this video.',
-            model: 'glm-4v',
-        },
+    const body = {
+        api: 'zai',
+        image: 'data:video/mp4;base64,AAAA',
+        prompt: 'Describe this video.',
+        model: 'glm-4v',
     };
 
-    const success = await router.handle(request);
-    assert.equal(success.status, 200);
+    const success = await client.captionImage('openai', body);
+    assert.deepEqual(success, { caption: 'video caption' });
     assert.equal(calls[0].messages[0].content[1].type, 'video_url');
 
-    nextResult = { choices: [{ message: { content: '' } }] };
-    const empty = await router.handle(request);
-    assert.equal(empty.status, 502);
-    assert.match((await empty.json()).error.message, /missing assistant text/);
+    const originalConsoleError = console.error;
+    console.error = () => {};
+    try {
+        nextResult = { choices: [{ message: { content: '' } }] };
+        await assert.rejects(
+            client.captionImage('openai', body),
+            (error) => error instanceof CaptionRequestError
+                && error.status === 502
+                && /missing assistant text/.test(error.message),
+        );
 
-    nextResult = new Error('provider unavailable');
-    const failed = await router.handle(request);
-    assert.equal(failed.status, 502);
-    assert.equal((await failed.json()).error.message, 'provider unavailable');
+        nextResult = new Error('provider unavailable');
+        await assert.rejects(
+            client.captionImage('openai', body),
+            (error) => error instanceof CaptionRequestError
+                && error.status === 502
+                && error.message === 'provider unavailable'
+                && error.payload?.error?.message === 'provider unavailable',
+        );
+    } finally {
+        console.error = originalConsoleError;
+    }
+
+    nextResult = { Cancelled: 'User cancelled captioning' };
+    await assert.rejects(
+        client.captionImage('openai', body),
+        { name: 'AbortError' },
+    );
 });
 
-test('multimodal model routes list the vision models of the mapped source', async () => {
+test('listMultimodalModels lists vision models for supported providers and rejects unsupported ones with 404', async () => {
     const requests = [];
-    const router = createCaptionRouter(async () => {
+    const client = createCaptionClient(async () => {
         throw new Error('captioning is not expected');
     }, async (dto) => {
         requests.push(dto);
-        return {
-            data: dto.chat_completion_source === 'openrouter'
-                ? [
+        if (dto.chat_completion_source === 'openrouter') {
+            return {
+                data: [
                     { id: 'vision', architecture: { input_modalities: ['text', 'image'] } },
                     { id: 'text', architecture: { input_modalities: ['text'] } },
-                ]
-                : [
-                    { id: 'kimi-vision', supports_image_in: true },
-                    { id: 'kimi', supports_image_in: false },
                 ],
+            };
+        }
+        if (dto.chat_completion_source === 'mistralai') {
+            return {
+                data: [
+                    { id: 'pixtral', capabilities: { vision: true } },
+                    { id: 'mistral-small', capabilities: { vision: false } },
+                ],
+            };
+        }
+        return {
+            data: [
+                { id: 'kimi-vision', supports_image_in: true },
+                { id: 'kimi', supports_image_in: false },
+            ],
         };
     });
 
-    const openrouter = await router.handle({ method: 'POST', path: '/api/openrouter/models/multimodal', body: {} });
-    assert.deepEqual(await openrouter.json(), ['vision']);
+    assert.deepEqual(await client.listMultimodalModels('openrouter', {}), ['vision']);
+    assert.deepEqual(await client.listMultimodalModels('mistral', {}), ['pixtral']);
+    assert.deepEqual(await client.listMultimodalModels('moonshot', { moonshot_endpoint: 'cn' }), ['kimi-vision']);
 
-    const moonshot = await router.handle({
-        method: 'POST',
-        path: '/api/backends/chat-completions/multimodal-models/moonshot',
-        body: { moonshot_endpoint: 'cn' },
-    });
-    assert.deepEqual(await moonshot.json(), ['kimi-vision']);
+    await assert.rejects(
+        client.listMultimodalModels('aimlapi', {}),
+        (error) => error instanceof CaptionRequestError && error.status === 404,
+    );
+
     assert.deepEqual(requests, [
         { chat_completion_source: 'openrouter' },
+        { chat_completion_source: 'mistralai' },
         { moonshot_endpoint: 'cn', chat_completion_source: 'moonshot' },
     ]);
 });

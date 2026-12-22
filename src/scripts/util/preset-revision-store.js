@@ -1,5 +1,7 @@
 // @ts-check
 
+import { savePreset } from '../tauri/ipc/settings-ipc.js';
+
 /**
  * Authoritative client-side optimistic-locking revision tracking and save protocol
  * for presets across PresetManager and OpenAI chat-completion preset flows.
@@ -40,7 +42,7 @@ function isPlainObject(value) {
 export class PresetConflictError extends Error {
     /**
      * @param {string} message
-     * @param {{ apiId: string; presetName: string; expectedRevision?: number | undefined; resolution?: PresetConflictResolution }} details
+     * @param {{ apiId: string; presetName: string; expectedRevision?: number | undefined; currentRevision?: number | undefined; resolution?: PresetConflictResolution }} details
      */
     constructor(message, details) {
         super(message || 'Preset revision conflict');
@@ -49,6 +51,7 @@ export class PresetConflictError extends Error {
         this.apiId = normalizePresetApiId(details.apiId);
         this.presetName = details.presetName;
         this.expectedRevision = details.expectedRevision;
+        this.currentRevision = details.currentRevision;
         /** @type {PresetConflictResolution} */
         this.resolution = details.resolution ?? 'unresolved';
     }
@@ -71,7 +74,7 @@ export class PresetRevisionStore {
     }
 
     /**
-     * Captures authoritative `preset_revisions` from a `/api/settings/get` payload.
+     * Captures authoritative `preset_revisions` from a settings snapshot payload.
      * Passing the same object reference repeatedly within one load cycle is a cheap no-op.
      * Passing `undefined` or `null` preserves existing tracked baselines for legacy callers.
      * @param {unknown} presetRevisions
@@ -105,7 +108,7 @@ export class PresetRevisionStore {
 
     /**
      * Synchronizes the tracked revision for a single `(apiId, name)` preset from a
-     * `/api/settings/get` snapshot's `preset_revisions` map without touching any
+     * settings snapshot's `preset_revisions` map without touching any
      * other preset's tracked baseline.
      *
      * If a valid revision exists for `(apiId, name)`, updates only that entry;
@@ -291,7 +294,7 @@ export function resetPresetRevisionsForTest() {
 }
 
 /**
- * Extracts a parsed preset document for `(apiId, name)` from a `/api/settings/get` snapshot.
+ * Extracts a parsed preset document for `(apiId, name)` from a settings snapshot.
  * @param {unknown} snapshot
  * @param {string} apiId
  * @param {string} name
@@ -362,35 +365,28 @@ export function extractPresetFromSettingsSnapshot(snapshot, apiId, name) {
 }
 
 /**
- * Safely reads an error description from a non-OK Fetch Response without throwing.
- * @param {Response} response
- * @returns {Promise<string>}
+ * Extracts a human-readable message from an IPC save error without throwing.
+ * @param {unknown} error
+ * @returns {string}
  */
-async function readResponseErrorMessage(response) {
-    try {
-        const text = await response.text();
-        if (!text) {
-            return response.statusText || `HTTP ${response.status}`;
-        }
-        try {
-            const parsed = JSON.parse(text);
-            if (isPlainObject(parsed)) {
-                const candidate = parsed.error ?? parsed.message;
-                if (typeof candidate === 'string' && candidate.trim()) {
-                    return candidate.trim();
-                }
-            }
-        } catch {
-            // Fall through to raw text.
-        }
-        return text.trim();
-    } catch {
-        return response.statusText || `HTTP ${response.status}`;
+function readSaveErrorMessage(error) {
+    if (error instanceof Error && error.message.trim()) {
+        return error.message.trim();
     }
+    if (typeof error === 'string' && error.trim()) {
+        return error.trim();
+    }
+    if (isPlainObject(error)) {
+        const candidate = error.error ?? error.message;
+        if (typeof candidate === 'string' && candidate.trim()) {
+            return candidate.trim();
+        }
+    }
+    return 'Preset could not be saved';
 }
 
 /**
- * Executes a preset save through `/api/presets/save` with optimistic locking:
+ * Executes a preset save through `settings-ipc.js` (`savePreset`) with optimistic locking:
  * - Attaches `expectedRevision` (or `force: true` when explicitly overwriting).
  * - Updates the revision baseline store with the server-returned `revision`.
  * - On HTTP 409 Conflict, never silently overwrites and never loops retries; delegates
@@ -405,16 +401,15 @@ async function readResponseErrorMessage(response) {
  *   expectedRevision?: number | undefined;
  *   allowConflictPrompt?: boolean;
  *   store?: PresetRevisionStore;
- *   fetchFn?: typeof fetch;
- *   headers?: HeadersInit;
- *   onConflict?: (info: { apiId: string; name: string; expectedRevision: number | undefined; message: string }) => Promise<PresetConflictAction> | PresetConflictAction;
+ *   savePresetFn?: typeof savePreset;
+ *   onConflict?: (info: { apiId: string; name: string; expectedRevision: number | undefined; currentRevision?: number | undefined; message: string }) => Promise<PresetConflictAction> | PresetConflictAction;
  *   reloadLatest?: () => Promise<void>;
  * }} params
  * @returns {Promise<{ data: { name: string; revision?: number }; forced: boolean }>}
  */
 export async function savePresetWithOptimisticLock(params) {
     const store = params.store ?? defaultPresetRevisionStore;
-    const fetchFn = params.fetchFn ?? globalThis.fetch;
+    const savePresetFn = params.savePresetFn ?? savePreset;
     const canonicalApiId = normalizePresetApiId(params.apiId);
     const force = params.force === true;
     const expectedRevision = store.resolveExpectedRevision(canonicalApiId, params.name, {
@@ -423,26 +418,14 @@ export async function savePresetWithOptimisticLock(params) {
         explicitExpectedRevision: params.expectedRevision,
     });
 
-    /** @type {Record<string, unknown>} */
-    const requestBody = {
-        preset: params.preset,
-        name: params.name,
-        apiId: canonicalApiId,
-    };
-    if (force) {
-        requestBody.force = true;
-    } else if (expectedRevision !== undefined) {
-        requestBody.expectedRevision = expectedRevision;
-    }
-
-    const response = await fetchFn('/api/presets/save', {
-        method: 'POST',
-        ...(params.headers !== undefined ? { headers: params.headers } : {}),
-        body: JSON.stringify(requestBody),
-    });
-
-    if (response.ok) {
-        const rawData = await response.json();
+    try {
+        const rawData = await savePresetFn({
+            preset: params.preset,
+            name: params.name,
+            apiId: canonicalApiId,
+            ...(force ? { force: true } : {}),
+            ...(!force && expectedRevision !== undefined ? { expectedRevision } : {}),
+        });
         const savedName = (isPlainObject(rawData) && typeof rawData.name === 'string' && rawData.name)
             ? rawData.name
             : params.name;
@@ -458,67 +441,79 @@ export async function savePresetWithOptimisticLock(params) {
                 : { name: savedName },
             forced: force,
         };
-    }
+    } catch (error) {
+        const errorRecord = /** @type {{ status?: unknown; conflict?: unknown; currentRevision?: unknown } | null} */ (
+            error && typeof error === 'object' ? error : null
+        );
+        const status = typeof errorRecord?.status === 'number' ? errorRecord.status : undefined;
+        const isConflict = status === 409 || errorRecord?.conflict === true;
+        const currentRevision = isValidPresetRevision(errorRecord?.currentRevision)
+            ? errorRecord.currentRevision
+            : undefined;
+        const errorMessage = readSaveErrorMessage(error);
 
-    const errorMessage = await readResponseErrorMessage(response);
-
-    if (response.status === 409) {
-        const onConflict = params.onConflict;
-        const allowPrompt = params.allowConflictPrompt !== false && !force && typeof onConflict === 'function';
-        if (!allowPrompt) {
-            throw new PresetConflictError(errorMessage, {
-                apiId: canonicalApiId,
-                presetName: params.name,
-                expectedRevision,
-                resolution: 'unresolved',
-            });
-        }
-
-        const action = await onConflict({
-            apiId: canonicalApiId,
-            name: params.name,
-            expectedRevision,
-            message: errorMessage,
-        });
-
-        if (action === 'reload') {
-            if (typeof params.reloadLatest === 'function') {
-                await params.reloadLatest();
+        if (isConflict) {
+            const onConflict = params.onConflict;
+            const allowPrompt = params.allowConflictPrompt !== false && !force && typeof onConflict === 'function';
+            if (!allowPrompt) {
+                throw new PresetConflictError(errorMessage, {
+                    apiId: canonicalApiId,
+                    presetName: params.name,
+                    expectedRevision,
+                    currentRevision,
+                    resolution: 'unresolved',
+                });
             }
-            throw new PresetConflictError(errorMessage, {
-                apiId: canonicalApiId,
-                presetName: params.name,
-                expectedRevision,
-                resolution: 'reloaded',
-            });
-        }
 
-        if (action === 'force') {
-            // Single explicit force overwrite attempt; never loop retries on failure.
-            return savePresetWithOptimisticLock({
+            const action = await onConflict({
                 apiId: canonicalApiId,
                 name: params.name,
-                preset: params.preset,
-                force: true,
-                allowConflictPrompt: false,
-                store,
-                fetchFn,
-                ...(params.headers !== undefined ? { headers: params.headers } : {}),
+                expectedRevision,
+                currentRevision,
+                message: errorMessage,
+            });
+
+            if (action === 'reload') {
+                if (typeof params.reloadLatest === 'function') {
+                    await params.reloadLatest();
+                }
+                throw new PresetConflictError(errorMessage, {
+                    apiId: canonicalApiId,
+                    presetName: params.name,
+                    expectedRevision,
+                    currentRevision,
+                    resolution: 'reloaded',
+                });
+            }
+
+            if (action === 'force') {
+                // Single explicit force overwrite attempt; never loop retries on failure.
+                return savePresetWithOptimisticLock({
+                    apiId: canonicalApiId,
+                    name: params.name,
+                    preset: params.preset,
+                    force: true,
+                    allowConflictPrompt: false,
+                    store,
+                    savePresetFn,
+                });
+            }
+
+            throw new PresetConflictError(errorMessage, {
+                apiId: canonicalApiId,
+                presetName: params.name,
+                expectedRevision,
+                currentRevision,
+                resolution: 'cancelled',
             });
         }
 
-        throw new PresetConflictError(errorMessage, {
-            apiId: canonicalApiId,
-            presetName: params.name,
-            expectedRevision,
-            resolution: 'cancelled',
-        });
+        const wrapped = /** @type {Error & { status?: number }} */ (
+            new Error(errorMessage || 'Preset could not be saved', { cause: error })
+        );
+        if (status !== undefined) {
+            wrapped.status = status;
+        }
+        throw wrapped;
     }
-
-    const error = /** @type {Error & { status?: number; response?: Response }} */ (
-        new Error(errorMessage || 'Preset could not be saved')
-    );
-    error.status = response.status;
-    error.response = response;
-    throw error;
 }

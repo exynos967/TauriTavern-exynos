@@ -16,19 +16,18 @@ async function bootOpenAI(overrides, { presets = [], secrets = {}, onStatusReque
     const app = await createFrontend();
     const { window, load, startHost } = app;
     await startHost();
-    const originalFetch = window.fetch.bind(window);
-    window.fetch = async (url, options) => {
-        const href = String(url);
-        if (href.startsWith('/api/secrets/read')) {
-            return window.Response.json(secrets);
+    const originalInvoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'secret_handle' && args?.request?.action === 'read_state') {
+            return secrets;
         }
-        if (href.startsWith('/api/backends/chat-completions/status')) {
-            const body = options?.body ? JSON.parse(String(options.body)) : {};
-            const payload = onStatusRequest ? await onStatusRequest(body) : { data: [] };
-            return window.Response.json(payload);
+        if (command === 'get_chat_completions_status') {
+            const body = args?.dto ?? {};
+            return onStatusRequest ? await onStatusRequest(body) : { data: [] };
         }
-        return originalFetch(url, options);
+        return originalInvoke(command, args, options);
     };
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('secret_handle');
     const script = await load('script.js');
     const domHandlers = await load('scripts/dom-handlers.js');
     domHandlers.initDomHandlers();

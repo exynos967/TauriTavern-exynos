@@ -23,6 +23,9 @@ tt-contracts = { path = "../tt-contracts" }
 tt-domain = { path = "../tt-domain" }
 tt-ports = { path = "../tt-ports" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 flate2 = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -23,12 +23,38 @@ use tt_ports::external_import::CharacterCardEmbedder;
 const CHUNK_NAME_V2: &str = "chara";
 const CHUNK_NAME_V3: &str = "ccv3";
 
+/// Classified result of inspecting a PNG for SillyTavern character card metadata.
+///
+/// Allows migrations to distinguish provably metadata-free pure avatars and permanently
+/// corrupt PNG/JSON payloads from transient I/O errors (which must abort migration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharacterPngReadOutcome {
+    /// Valid PNG containing decodable character card JSON (`ccv3` or `chara`).
+    CardJson(String),
+    /// Valid PNG file that provably contains no `chara`/`ccv3` metadata chunks.
+    PureAvatar,
+    /// File was readable, but PNG structure, text chunk, or base64/UTF-8 payload is malformed.
+    CorruptCard(String),
+}
+
 /// V3 takes precedence; once found, unrelated metadata cannot invalidate the card.
 pub fn read_character_data_from_png(image_data: &[u8]) -> Result<String, DomainError> {
     decode_character_chunk(read_preferred_text_chunk(
         Cursor::new(image_data),
         &[CHUNK_NAME_V3, CHUNK_NAME_V2],
     )?)
+}
+
+/// Classifies in-memory PNG bytes into card JSON, pure avatar, or corrupt card.
+pub fn read_character_data_from_png_classified(image_data: &[u8]) -> CharacterPngReadOutcome {
+    match read_preferred_text_chunk(Cursor::new(image_data), &[CHUNK_NAME_V3, CHUNK_NAME_V2]) {
+        Ok(Some(chunk)) => match decode_base64(&chunk.text) {
+            Ok(json) => CharacterPngReadOutcome::CardJson(json),
+            Err(error) => CharacterPngReadOutcome::CorruptCard(error.to_string()),
+        },
+        Ok(None) => CharacterPngReadOutcome::PureAvatar,
+        Err(error) => CharacterPngReadOutcome::CorruptCard(error.to_string()),
+    }
 }
 
 /// Read metadata without loading or decoding image pixels.
@@ -45,6 +71,42 @@ pub async fn read_character_data_from_png_file(path: &Path) -> Result<String, Do
             file,
             &[CHUNK_NAME_V3, CHUNK_NAME_V2],
         )?)
+    })
+    .await
+    .map_err(|error| DomainError::InternalError(error.to_string()))?
+}
+
+/// Classified file reader for legacy character migration (P1-05):
+/// - Real filesystem/task I/O failures (other than `NotFound`) return `Err(InternalError)`.
+/// - `NotFound` returns `Err(NotFound)`.
+/// - Valid PNGs with no `chara`/`ccv3` chunk return `Ok(PureAvatar)`.
+/// - Structurally invalid PNGs or corrupt metadata payloads return `Ok(CorruptCard)`.
+pub async fn read_character_data_from_png_file_classified(
+    path: &Path,
+) -> Result<CharacterPngReadOutcome, DomainError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                DomainError::NotFound(format!("Character PNG not found: {}", path.display()))
+            } else {
+                DomainError::InternalError(format!(
+                    "Failed to open character PNG {}: {error}",
+                    path.display()
+                ))
+            }
+        })?;
+        match read_preferred_text_chunk(file, &[CHUNK_NAME_V3, CHUNK_NAME_V2]) {
+            Ok(Some(chunk)) => match decode_base64(&chunk.text) {
+                Ok(json) => Ok(CharacterPngReadOutcome::CardJson(json)),
+                Err(error) => Ok(CharacterPngReadOutcome::CorruptCard(error.to_string())),
+            },
+            Ok(None) => Ok(CharacterPngReadOutcome::PureAvatar),
+            Err(DomainError::InvalidData(reason)) => {
+                Ok(CharacterPngReadOutcome::CorruptCard(reason))
+            }
+            Err(error) => Err(error),
+        }
     })
     .await
     .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -76,6 +138,12 @@ pub fn write_character_data_to_png(
         write_text_chunk(&mut chunks, CHUNK_NAME_V3, &payload);
     }
     replace_text_chunks(image_data, &[CHUNK_NAME_V2, CHUNK_NAME_V3], &chunks)
+}
+
+/// Strips embedded SillyTavern character metadata chunks (`chara` / `ccv3` across
+/// `tEXt`, `zTXt`, and `iTXt`) from PNG bytes, returning a pure avatar PNG.
+pub fn strip_character_data_from_png(image_data: &[u8]) -> Result<Vec<u8>, DomainError> {
+    replace_text_chunks(image_data, &[CHUNK_NAME_V2, CHUNK_NAME_V3], &[])
 }
 
 pub(crate) fn is_png_bytes(image_data: &[u8]) -> bool {
@@ -131,8 +199,8 @@ mod tests {
     use super::{
         CHUNK_TYPE_IEND, CHUNK_TYPE_ITXT, CHUNK_TYPE_ZTXT, PNG_SIGNATURE, decode_base64,
         encode_base64, read_character_data_from_png, read_character_data_from_png_file,
-        read_next_png_chunk, read_text_chunks_from_png, write_character_data_to_png, write_chunk,
-        write_text_chunk,
+        read_next_png_chunk, read_text_chunks_from_png, strip_character_data_from_png,
+        write_character_data_to_png, write_chunk, write_text_chunk,
     };
     use flate2::{Compression, write::ZlibEncoder};
     use image::{DynamicImage, ImageFormat, RgbaImage};
@@ -378,5 +446,41 @@ mod tests {
             parsed_json.get("name").and_then(Value::as_str),
             Some("Seraphina")
         );
+    }
+
+    #[test]
+    fn strip_removes_chara_and_ccv3_while_preserving_valid_png_chunks() {
+        let base_png = build_minimal_png();
+        let json = r#"{"spec":"chara_card_v2","spec_version":"2.0","name":"Seraphina"}"#;
+        let with_v2_and_v3 =
+            write_character_data_to_png(&base_png, json).expect("embed chara + ccv3");
+        assert!(read_character_data_from_png(&with_v2_and_v3).is_ok());
+
+        let stripped =
+            strip_character_data_from_png(&with_v2_and_v3).expect("strip character chunks");
+        assert!(
+            read_character_data_from_png(&stripped).is_err(),
+            "stripped PNG must not contain character metadata"
+        );
+        assert!(stripped.starts_with(&PNG_SIGNATURE));
+
+        let mut offset = PNG_SIGNATURE.len();
+        let mut chunk_types = Vec::new();
+        while let Some(chunk) = read_next_png_chunk(&stripped, &mut offset).expect("read chunk") {
+            chunk_types.push(chunk.chunk_type);
+        }
+        assert!(chunk_types.contains(b"IHDR"), "IHDR preserved");
+        assert!(chunk_types.contains(b"IDAT"), "IDAT preserved");
+        assert_eq!(chunk_types.last(), Some(&CHUNK_TYPE_IEND), "IEND preserved");
+        assert!(
+            read_text_chunks_from_png(&stripped)
+                .expect("read remaining text chunks")
+                .iter()
+                .all(|chunk| !chunk.keyword.eq_ignore_ascii_case("chara")
+                    && !chunk.keyword.eq_ignore_ascii_case("ccv3"))
+        );
+        let decoded = image::load_from_memory(&stripped).expect("valid PNG image");
+        assert_eq!(decoded.width(), 1);
+        assert_eq!(decoded.height(), 1);
     }
 }

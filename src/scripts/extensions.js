@@ -13,6 +13,8 @@ import { SimpleMutex } from './util/SimpleMutex.js';
 import { initPopupMenu } from './popup-menu.js';
 import { createExtensionAssetLoader } from './extensions/runtime/asset-loader.js';
 import { getExtensionResourceUrl } from './extensions/runtime/resource-paths.js';
+import { hostInvoke } from './tauri/host-invoke.js';
+import { mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
 
 export {
     getContext,
@@ -423,13 +425,13 @@ export async function doExtrasFetch(endpoint, args = {}) {
  * @returns {Promise<{name: string, type: string}[]>}
  */
 async function discoverExtensions() {
-    const response = await fetch('/api/extensions/discover');
-    if (!response.ok) {
-        const message = await response.text();
-        throw new Error(message || `Extension discovery failed: HTTP ${response.status}`);
-    }
-
-    return response.json();
+    const extensions = await hostInvoke('get_extensions');
+    return Array.isArray(extensions)
+        ? extensions.map(extension => ({
+            name: extension.name,
+            type: String(extension.extension_type || 'system').toLowerCase(),
+        }))
+        : [];
 }
 
 export function isOfflineExtensionsDiscoveryReady() {
@@ -1388,14 +1390,10 @@ export async function writeExtensionField(characterId, key, value) {
             },
         },
     };
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(saveDataRequest),
-    });
-
-    if (!mergeResponse.ok) {
-        console.error('Failed to save extension field', mergeResponse.statusText);
+    try {
+        await mergeCharacterAttributes(saveDataRequest);
+    } catch (error) {
+        console.error('Failed to save extension field', error);
     }
 }
 
@@ -1452,19 +1450,14 @@ export async function writeExtensionFieldBulk(avatars, key, value, { filterPath 
         requestBody.filter = { path: resolvedFilterPath };
     }
 
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(requestBody),
-    });
-
-    if (!mergeResponse.ok) {
-        console.error('Bulk extension field update failed', mergeResponse.statusText);
+    /** @type {BulkExtensionFieldResult} */
+    let result;
+    try {
+        result = await mergeCharacterAttributes(requestBody);
+    } catch (error) {
+        console.error('Bulk extension field update failed', error);
         return { updated: [], skipped: [], failed: [] };
     }
-
-    /** @type {BulkExtensionFieldResult} */
-    const result = await mergeResponse.json();
 
     // Sync in-memory character objects for successfully updated characters
     const updatedSet = new Set(result.updated);

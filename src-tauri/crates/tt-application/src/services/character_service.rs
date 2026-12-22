@@ -15,6 +15,7 @@ use crate::services::agent_workspace_lifecycle_service::{
     AgentChatWorkspaceTarget, AgentWorkspaceLifecycleService,
 };
 use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
+use crate::services::prompt_template_service::HostVariableScopeCoordinator;
 use crate::services::script_service::ScriptService;
 use chrono::{SecondsFormat, Utc};
 use serde::de::IgnoredAny;
@@ -42,6 +43,7 @@ pub struct CharacterService {
     agent_workspace_lifecycle_service: Arc<AgentWorkspaceLifecycleService>,
     chat_history_coordinator: Arc<ChatHistoryCoordinator>,
     script_service: Option<Arc<ScriptService>>,
+    host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
 }
 
 impl CharacterService {
@@ -60,11 +62,20 @@ impl CharacterService {
             agent_workspace_lifecycle_service,
             chat_history_coordinator,
             script_service: None,
+            host_scope_coordinator: Arc::new(HostVariableScopeCoordinator::new()),
         }
     }
 
     pub fn with_script_service(mut self, script_service: Arc<ScriptService>) -> Self {
         self.script_service = Some(script_service);
+        self
+    }
+
+    pub fn with_host_scope_coordinator(
+        mut self,
+        coordinator: Arc<HostVariableScopeCoordinator>,
+    ) -> Self {
+        self.host_scope_coordinator = coordinator;
         self
     }
 
@@ -85,25 +96,14 @@ impl CharacterService {
         Ok(CharacterDto::from(character))
     }
 
-    /// Get a pre-serialized `CharacterDto` JSON string for IPC, sharing lifecycle and byte budget
-    /// with the repository's unified character cache.
+    /// Get a serialized `CharacterDto` JSON string for IPC directly from the repository.
     pub async fn get_character_json(&self, name: &str) -> Result<Arc<String>, ApplicationError> {
-        tracing::debug!("Getting character (cached json): {}", name);
-        let (shared, cached_json) = self.repository.find_shared_with_cached_json(name).await?;
-        if let Some(json) = cached_json {
-            return Ok(json);
-        }
-
-        let json = Arc::new(CharacterDto::serialize_from_ref(&shared).map_err(|error| {
+        tracing::debug!("Getting character (json): {}", name);
+        let shared = self.repository.find_shared_by_name(name).await?;
+        let json = CharacterDto::serialize_from_ref(&shared).map_err(|error| {
             ApplicationError::InternalError(format!("Failed to serialize character: {error}"))
-        })?);
-
-        let _ = self
-            .repository
-            .cache_serialized_json(name, &shared, Arc::clone(&json))
-            .await;
-
-        Ok(json)
+        })?;
+        Ok(Arc::new(json))
     }
 
     /// Create a new character
@@ -325,12 +325,13 @@ impl CharacterService {
             });
         let _char_scope_guard = if !canonical_stem.is_empty() {
             Some(
-                crate::services::prompt_template_service::lock_host_variable_scope(
-                    &crate::services::prompt_template_service::character_scope_lock_key(
-                        &canonical_stem,
-                    ),
-                )
-                .await,
+                self.host_scope_coordinator
+                    .lock_scope(
+                        &crate::services::prompt_template_service::character_scope_lock_key(
+                            &canonical_stem,
+                        ),
+                    )
+                    .await,
             )
         } else {
             None
@@ -340,9 +341,8 @@ impl CharacterService {
             .await;
         self.repository.delete(&dto.name, dto.delete_chats).await?;
         if !canonical_stem.is_empty() {
-            crate::services::prompt_template_service::advance_host_scope_revision(&format!(
-                "character:{canonical_stem}"
-            ));
+            self.host_scope_coordinator
+                .advance_scope_revision(&format!("character:{canonical_stem}"));
         }
         self.chat_history_coordinator
             .invalidate_character(&dto.name)
@@ -439,10 +439,9 @@ impl CharacterService {
                     ),
                 );
             }
-            let _char_rename_guards =
-                crate::services::prompt_template_service::lock_host_variable_scopes(
-                    &rename_lock_keys,
-                )
+            let _char_rename_guards = self
+                .host_scope_coordinator
+                .lock_scopes(&rename_lock_keys)
                 .await;
             let verified_target_stem = self
                 .repository
@@ -500,6 +499,10 @@ impl CharacterService {
                 .or_else(|| character.avatar.strip_suffix(".PNG"))
                 .unwrap_or(&resolved_target_stem);
             if let Some(script_service) = &self.script_service
+                && frozen_old_stem != new_stem
+                && script_service
+                    .has_scope_scripts_unlocked(ScriptScopeKind::Character, &frozen_old_stem)
+                    .await?
                 && let Err(script_err) = script_service
                     .rename_scope_owner_exact_unlocked(
                         ScriptScopeKind::Character,
@@ -531,14 +534,12 @@ impl CharacterService {
                 return Err(script_err);
             }
             if !frozen_old_stem.is_empty() {
-                crate::services::prompt_template_service::advance_host_scope_revision(&format!(
-                    "character:{frozen_old_stem}"
-                ));
+                self.host_scope_coordinator
+                    .advance_scope_revision(&format!("character:{frozen_old_stem}"));
             }
             if !new_stem.is_empty() {
-                crate::services::prompt_template_service::advance_host_scope_revision(&format!(
-                    "character:{new_stem}"
-                ));
+                self.host_scope_coordinator
+                    .advance_scope_revision(&format!("character:{new_stem}"));
             }
             break (character, resolved_target_stem);
         };
@@ -580,12 +581,13 @@ impl CharacterService {
                     .unwrap_or(raw.trim());
                 if !stem.is_empty() {
                     Some(
-                        crate::services::prompt_template_service::lock_host_variable_scope(
-                            &crate::services::prompt_template_service::character_scope_lock_key(
-                                stem,
-                            ),
-                        )
-                        .await,
+                        self.host_scope_coordinator
+                            .lock_scope(
+                                &crate::services::prompt_template_service::character_scope_lock_key(
+                                    stem,
+                                ),
+                            )
+                            .await,
                     )
                 } else {
                     None
@@ -651,12 +653,13 @@ impl CharacterService {
         // atomically inside the SAME SQLite Immediate tx as the `characters` upsert.
         let _char_scope_guard = if !frozen_stem.is_empty() {
             Some(
-                crate::services::prompt_template_service::lock_host_variable_scope(
-                    &crate::services::prompt_template_service::character_scope_lock_key(
-                        &frozen_stem,
-                    ),
-                )
-                .await,
+                self.host_scope_coordinator
+                    .lock_scope(
+                        &crate::services::prompt_template_service::character_scope_lock_key(
+                            &frozen_stem,
+                        ),
+                    )
+                    .await,
             )
         } else {
             None
@@ -666,9 +669,8 @@ impl CharacterService {
             .replace_character(Path::new(&dto.file_path), &dto.name, &primary_lorebook)
             .await?;
         if !frozen_stem.is_empty() {
-            crate::services::prompt_template_service::advance_host_scope_revision(&format!(
-                "character:{frozen_stem}"
-            ));
+            self.host_scope_coordinator
+                .advance_scope_revision(&format!("character:{frozen_stem}"));
         }
 
         Ok(self
@@ -712,20 +714,56 @@ impl CharacterService {
             )));
         }
 
-        let card = self.build_export_card(&dto.name).await?;
+        const MAX_EXPORT_CONSISTENCY_ATTEMPTS: usize = 4;
+        for attempt in 0..MAX_EXPORT_CONSISTENCY_ATTEMPTS {
+            let snapshot = self
+                .repository
+                .read_character_export_snapshot(&dto.name)
+                .await?;
+            let card = self
+                .build_export_card_from_raw(&dto.name, &snapshot.card_json)
+                .await?;
 
-        if format == "json" {
-            return Ok(ExportCharacterContentResultDto {
-                data: card.to_pretty_vec(),
-            });
+            if format == "json" {
+                match self
+                    .repository
+                    .verify_character_export_snapshot_revision(&dto.name, &snapshot)
+                    .await
+                {
+                    Ok(()) => {
+                        return Ok(ExportCharacterContentResultDto {
+                            data: card.to_pretty_vec(),
+                        });
+                    }
+                    Err(DomainError::Conflict(_))
+                        if attempt + 1 < MAX_EXPORT_CONSISTENCY_ATTEMPTS =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            match self
+                .repository
+                .export_character_png_bytes_from_snapshot(&dto.name, &snapshot, &card.to_string())
+                .await
+            {
+                Ok(png_bytes) => {
+                    return Ok(ExportCharacterContentResultDto { data: png_bytes });
+                }
+                Err(DomainError::Conflict(_)) if attempt + 1 < MAX_EXPORT_CONSISTENCY_ATTEMPTS => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
 
-        let png_bytes = self
-            .repository
-            .export_character_png_bytes(&dto.name, &card.to_string())
-            .await?;
-
-        Ok(ExportCharacterContentResultDto { data: png_bytes })
+        Err(DomainError::Conflict(format!(
+            "Character '{}' changed continuously during export; retry again",
+            dto.name
+        ))
+        .into())
     }
 
     /// Update a character's avatar
@@ -846,9 +884,12 @@ impl CharacterService {
             .map_err(Into::into)
     }
 
-    async fn build_export_card(&self, name: &str) -> Result<JsonDocument, DomainError> {
-        let raw_json = self.repository.read_character_card_json(name).await?;
-        let mut card = card_contract::parse_character_card_json(&raw_json)?;
+    async fn build_export_card_from_raw(
+        &self,
+        name: &str,
+        raw_json: &str,
+    ) -> Result<JsonDocument, DomainError> {
+        let mut card = card_contract::parse_character_card_json(raw_json)?;
 
         if let Err(error) = self.materialize_primary_lorebook(&mut card).await {
             tracing::error!(

@@ -111,7 +111,7 @@ class ElectronHubTtsProvider extends BaseTtsProvider {
 
     async loadModels() {
         try {
-            const response = await this.postTtsApi('/api/openai/electronhub/models', undefined, { toastOnError: false, omitContentType: true });
+            const response = await this.postTtsApi('openai/electronhub/models', undefined, { toastOnError: false });
             const data = await response.json();
             const allModels = Array.isArray(data) ? data : [];
             this.models = allModels.filter(m => {
@@ -262,6 +262,6 @@ class ElectronHubTtsProvider extends BaseTtsProvider {
             if (val !== undefined && val !== '') body[key] = val;
         }
 
-        return await this.postTtsApi('/api/openai/electronhub/generate-voice', body, { toastOnError: false });
+        return await this.postTtsApi('openai/electronhub/generate-voice', body, { toastOnError: false });
     }
 }

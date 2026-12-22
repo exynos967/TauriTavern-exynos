@@ -359,6 +359,7 @@ impl ContextCompilerService {
             macro_engine: Arc::new(finalized_tpl.macro_engine),
             state_binding: None,
             is_live_tail_bound: false,
+            read_only_preview: true,
             effective_state: empty_state,
             next_variables: Map::new(),
             next_global_variables: None,
@@ -368,6 +369,7 @@ impl ContextCompilerService {
             next_preset_variables: None,
             next_scene_working_set: SceneWorkingSet::default(),
             provenance,
+            preset_tool_definitions: Vec::new(),
         })
     }
 }

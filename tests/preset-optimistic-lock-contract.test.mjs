@@ -2,11 +2,13 @@ import { installHostIdentity } from './helpers/host-identity.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { jsonResponse, textResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerSettingsRoutes } from '../src/tauri/main/routes/settings-routes.js';
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
 import { createHostInvokePolicies } from '../src/tauri/main/kernel/invokes/invoke-policies.js';
+import {
+    deletePreset,
+    getSillyTavernSettingsSnapshot,
+    savePreset,
+} from '../src/scripts/tauri/ipc/settings-ipc.js';
 import {
     capturePresetRevisions,
     captureSinglePresetRevision,
@@ -25,7 +27,7 @@ const encoder = new TextEncoder();
 /**
  * In-memory authoritative CAS backend mirroring `SqlitePresetRepository::save_preset_with_revision`,
  * `preset_commands::save_preset`, and `SettingsService::get_sillytavern_settings`, wired behind the
- * real production `registerSettingsRoutes` + `createInvokeService` stack.
+ * real production `settings-ipc.js` + `createInvokeService` stack.
  */
 function createProductionPresetStack(initialPresets = {}) {
     /** @type {Map<string, Map<string, { preset: Record<string, any>; revision: number }>>} */
@@ -130,21 +132,16 @@ function createProductionPresetStack(initialPresets = {}) {
         },
     });
 
-    const router = createRouteRegistry();
-    registerSettingsRoutes(router, invokeService, { jsonResponse, textResponse });
-
-    /** @type {typeof fetch} */
-    const routeFetch = async (input, init = {}) => {
-        const path = typeof input === 'string' ? input : input.toString();
-        const method = init.method || 'GET';
-        const body = typeof init.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : {};
-        const response = await router.handle({ method, path, body, init });
-        assert.ok(response, `Route must handle ${method} ${path}`);
-        return response;
+    const ipcDeps = {
+        invoke: invokeService.safeInvoke,
+        invalidate: invokeService.invalidateInvoke,
+        invalidateAll: invokeService.invalidateInvokeAll,
     };
 
     return {
-        routeFetch,
+        getSettingsSnapshot: () => getSillyTavernSettingsSnapshot(ipcDeps),
+        savePresetFn: (params) => savePreset(params, ipcDeps),
+        deletePreset: (params) => deletePreset(params, ipcDeps),
         getStored(apiId, name) {
             return table.get(canonicalApi(apiId))?.get(name) ?? null;
         },
@@ -165,11 +162,9 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
     const windowAStore = createPresetRevisionStore();
     const windowBStore = createPresetRevisionStore();
 
-    // Both windows load settings through production /api/settings/get and capture revision 1.
+    // Both windows load settings through production settings-ipc and capture revision 1.
     const loadForWindow = async (store) => {
-        const res = await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' });
-        assert.equal(res.status, 200);
-        const snapshot = await res.json();
+        const snapshot = await stack.getSettingsSnapshot();
         store.captureFromSettingsSnapshot(snapshot.preset_revisions);
         return snapshot;
     };
@@ -186,7 +181,7 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
         preset: { temperature: 1.15, marker: 'window-a-win' },
         existsLocally: true,
         store: windowAStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.deepEqual(saveA.data, { name: 'Shared', revision: 2 });
@@ -205,13 +200,14 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
             preset: { temperature: 0.25, marker: 'window-b-stale' },
             existsLocally: true,
             store: windowBStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             allowConflictPrompt: false,
         }),
         (error) => {
             assert.ok(isPresetConflictError(error));
             assert.equal(error.status, 409);
             assert.equal(error.expectedRevision, 1);
+            assert.equal(error.currentRevision, 2);
             assert.equal(error.resolution, 'unresolved');
             return true;
         },
@@ -233,7 +229,7 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
             preset: { temperature: 0.25, marker: 'window-b-stale' },
             existsLocally: true,
             store: windowBStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             onConflict: () => 'reload',
             reloadLatest: async () => {
                 const refreshed = await loadForWindow(windowBStore);
@@ -253,7 +249,7 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
         preset: { ...reloadedPreset, temperature: 0.85, marker: 'window-b-merged' },
         existsLocally: true,
         store: windowBStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.deepEqual(saveBAfterReload.data, { name: 'Shared', revision: 3 });
@@ -268,7 +264,7 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
         preset: { temperature: 1.3, marker: 'window-a-forced' },
         existsLocally: true,
         store: windowAStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         onConflict: () => 'force',
     });
     assert.equal(forcedA.forced, true);
@@ -290,7 +286,7 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
         preset: { name: 'NewTemplate', input_sequence: '<|A|>', output_sequence: '<|end|>' },
         existsLocally: false,
         store: windowAStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.deepEqual(createdA.data, { name: 'NewTemplate', revision: 1 });
@@ -304,7 +300,7 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
             preset: { name: 'NewTemplate', input_sequence: '<|B|>', output_sequence: '<|end|>' },
             existsLocally: false,
             store: windowBStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             allowConflictPrompt: false,
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === 0,
@@ -315,11 +311,8 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
     // Deleting clears baseline so re-creation passes expectedRevision=0 and allocates a strictly
     // higher monotonic revision (> deletedRevision), blocking stale pre-delete ABA writes with 409.
     const deletedRevision = stack.getStored('instruct', 'NewTemplate')?.revision ?? 0;
-    const deleteRes = await stack.routeFetch('/api/presets/delete', {
-        method: 'POST',
-        body: JSON.stringify({ apiId: 'instruct', name: 'NewTemplate' }),
-    });
-    assert.equal(deleteRes.status, 200);
+    const deleteRes = await stack.deletePreset({ apiId: 'instruct', name: 'NewTemplate' });
+    assert.deepEqual(deleteRes, { ok: true });
     windowAStore.delete('instruct', 'NewTemplate');
 
     const recreated = await savePresetWithOptimisticLock({
@@ -328,7 +321,7 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
         preset: { name: 'NewTemplate', input_sequence: '<|recreated|>', output_sequence: '<|end|>' },
         existsLocally: false,
         store: windowAStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.equal(recreated.data.name, 'NewTemplate');
@@ -348,7 +341,7 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
             preset: { name: 'NewTemplate', input_sequence: '<|stale-aba|>', output_sequence: '<|end|>' },
             existsLocally: true,
             store: staleAbaStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             allowConflictPrompt: false,
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === deletedRevision,
@@ -371,9 +364,9 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
     const remoteStore = createPresetRevisionStore();
 
     // Both windows load initial settings: A@1, B@1, TemplateC@1.
-    const initialLocal = await (await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' })).json();
+    const initialLocal = await stack.getSettingsSnapshot();
     localStore.captureFromSettingsSnapshot(initialLocal.preset_revisions);
-    const initialRemote = await (await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' })).json();
+    const initialRemote = await stack.getSettingsSnapshot();
     remoteStore.captureFromSettingsSnapshot(initialRemote.preset_revisions);
 
     assert.equal(localStore.get('openai', 'PresetA'), 1);
@@ -387,7 +380,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
         preset: { temperature: 0.9, marker: 'a-remote' },
         existsLocally: true,
         store: remoteStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     const remoteSaveB = await savePresetWithOptimisticLock({
@@ -396,7 +389,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
         preset: { temperature: 1.1, marker: 'b-remote' },
         existsLocally: true,
         store: remoteStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     const remoteSaveC = await savePresetWithOptimisticLock({
@@ -405,7 +398,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
         preset: { name: 'TemplateC', input_sequence: 'c-remote' },
         existsLocally: true,
         store: remoteStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.ok((remoteSaveA.data.revision ?? 0) > 1);
@@ -425,11 +418,10 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
             preset: { temperature: 0.2, marker: 'a-local-stale' },
             existsLocally: true,
             store: localStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             onConflict: () => 'reload',
             reloadLatest: async () => {
-                const res = await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' });
-                const snapshot = await res.json();
+                const snapshot = await stack.getSettingsSnapshot();
                 const extracted = extractPresetFromSettingsSnapshot(snapshot, 'openai', 'PresetA');
                 assert.equal(extracted.found, true);
                 localBodies.PresetA = extracted.preset;
@@ -453,7 +445,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
             preset: { ...localBodies.PresetB, marker: 'b-local-stale-clobber' },
             existsLocally: true,
             store: localStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             allowConflictPrompt: false,
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === 1,
@@ -468,7 +460,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
             preset: { name: 'TemplateC', input_sequence: 'c-stale-clobber' },
             existsLocally: true,
             store: localStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             allowConflictPrompt: false,
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === 1,
@@ -503,19 +495,16 @@ test('R3-04: deleting and recreating a preset with the same name never reuses pr
     const windowAStore = createPresetRevisionStore();
     const windowBStore = createPresetRevisionStore();
 
-    const snapA = await (await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' })).json();
+    const snapA = await stack.getSettingsSnapshot();
     windowAStore.captureFromSettingsSnapshot(snapA.preset_revisions);
-    const snapB = await (await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' })).json();
+    const snapB = await stack.getSettingsSnapshot();
     windowBStore.captureFromSettingsSnapshot(snapB.preset_revisions);
     assert.equal(windowAStore.get('openai', 'Shared'), 1);
     assert.equal(windowBStore.get('openai', 'Shared'), 1);
 
     // Window A deletes Shared@1 and recreates Shared with existsLocally: false (expectedRevision=0).
-    const delRes = await stack.routeFetch('/api/presets/delete', {
-        method: 'POST',
-        body: JSON.stringify({ apiId: 'openai', name: 'Shared' }),
-    });
-    assert.equal(delRes.status, 200);
+    const delRes = await stack.deletePreset({ apiId: 'openai', name: 'Shared' });
+    assert.deepEqual(delRes, { ok: true });
     windowAStore.delete('openai', 'Shared');
 
     const recreated = await savePresetWithOptimisticLock({
@@ -524,7 +513,7 @@ test('R3-04: deleting and recreating a preset with the same name never reuses pr
         preset: { temperature: 1.25, marker: 'recreated-fresh' },
         existsLocally: false,
         store: windowAStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.ok((recreated.data.revision ?? 0) > 1);
@@ -538,7 +527,7 @@ test('R3-04: deleting and recreating a preset with the same name never reuses pr
             preset: { temperature: 0.1, marker: 'stale-window-b-aba' },
             existsLocally: true,
             store: windowBStore,
-            fetchFn: stack.routeFetch,
+            savePresetFn: stack.savePresetFn,
             allowConflictPrompt: false,
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === 1,
@@ -556,8 +545,8 @@ test('A-06: koboldhorde aliases normalize to canonical kobold revisions and lega
         },
     });
     const store = createPresetRevisionStore();
-    const res = await stack.routeFetch('/api/settings/get', { method: 'POST', body: '{}' });
-    store.captureFromSettingsSnapshot((await res.json()).preset_revisions);
+    const snapshot = await stack.getSettingsSnapshot();
+    store.captureFromSettingsSnapshot(snapshot.preset_revisions);
 
     assert.equal(store.get('koboldhorde', 'Classic'), 1);
 
@@ -567,7 +556,7 @@ test('A-06: koboldhorde aliases normalize to canonical kobold revisions and lega
         preset: { temp: 0.95 },
         existsLocally: true,
         store,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.deepEqual(saved.data, { name: 'Classic', revision: 2 });
@@ -584,7 +573,7 @@ test('A-06: koboldhorde aliases normalize to canonical kobold revisions and lega
         preset: { temp: 1.05 },
         existsLocally: true,
         store: legacyStore,
-        fetchFn: stack.routeFetch,
+        savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.deepEqual(legacySaved.data, { name: 'Classic', revision: 3 });

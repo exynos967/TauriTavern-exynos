@@ -1,7 +1,17 @@
 import { DOMPurify, moment, sha256 } from '../lib.js';
-import { event_types, eventSource, getRequestHeaders } from '../script.js';
+import { event_types, eventSource } from '../script.js';
 import { exchangeOpenRouterCode, openExternalUrl } from '../tauri-bridge.js';
 import { t } from './i18n.js';
+import {
+    deleteSecret as deleteSecretIpc,
+    findSecret as findSecretIpc,
+    getSecretsSettings,
+    readSecretsState as readSecretsStateIpc,
+    renameSecret as renameSecretIpc,
+    rotateSecret as rotateSecretIpc,
+    viewSecrets as viewSecretsIpc,
+    writeSecret as writeSecretIpc,
+} from './tauri/ipc/settings-ipc.js';
 import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { chat_completion_sources } from './openai.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
@@ -296,16 +306,7 @@ function getActiveSecretLabel(key) {
  */
 export async function canViewSecrets() {
     try {
-        const response = await fetch('/api/secrets/settings', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-
-        if (!response.ok) {
-            return null;
-        }
-
-        const data = await response.json();
+        const data = await getSecretsSettings();
         return data?.allowKeysExposure === true;
     } catch (error) {
         console.error('Error getting secrets settings:', error);
@@ -314,22 +315,17 @@ export async function canViewSecrets() {
 }
 
 async function viewSecrets() {
-    const response = await fetch('/api/secrets/view', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (response.status == 403) {
-        const hint = t`To view your API keys here, enable Allow Keys Exposure in TauriTavern Settings and restart the app.`;
-        await Popup.show.text(t`Forbidden`, hint);
+    let data;
+    try {
+        data = await viewSecretsIpc();
+    } catch (error) {
+        if (error?.status == 403) {
+            const hint = t`To view your API keys here, enable Allow Keys Exposure in TauriTavern Settings and restart the app.`;
+            await Popup.show.text(t`Forbidden`, hint);
+        }
         return;
     }
 
-    if (!response.ok) {
-        return;
-    }
-
-    const data = await response.json();
     const table = document.createElement('table');
     table.setAttribute('data-tt-sensitive', '');
     table.classList.add('responsiveTable');
@@ -366,8 +362,10 @@ export async function writeSecret(key, value, label, { allowEmpty } = {}) {
         await deleteSecret(key);
         return null;
     }
-    const response = await requestSecret('write', { key, value, label: label || getLabel() }, t`Could not save API key`);
-    const { id } = await response.json();
+    const { id } = await requestSecret(
+        () => writeSecretIpc({ key, value, label: label || getLabel() }),
+        t`Could not save API key`,
+    );
     // The key is persisted. A subsequent refresh failure must not cause a duplicate write on retry.
     $(INPUT_MAP[key]).val('').trigger('input');
     await readSecretState();
@@ -377,7 +375,7 @@ export async function writeSecret(key, value, label, { allowEmpty } = {}) {
 
 /** Delete the active key, or a specific saved key. Rejects on deletion or refresh failure. */
 export async function deleteSecret(key, id) {
-    await requestSecret('delete', { key, id }, t`Could not delete API key`);
+    await requestSecret(() => deleteSecretIpc({ key, id }), t`Could not delete API key`);
     await readSecretState();
     $('#main_api').trigger('change');
     await eventSource.emit(event_types.SECRET_DELETED, key);
@@ -389,27 +387,16 @@ export async function readSecretState() {
         secret_state = primedSecretState;
         primedSecretState = null;
     } else {
-        const response = await requestSecret('read', undefined, t`Could not refresh API key state`);
-        secret_state = await response.json();
+        secret_state = await requestSecret(() => readSecretsStateIpc(), t`Could not refresh API key state`);
     }
     updateSecretDisplay();
     updateInputDataLists();
 }
 
 /** The secrets API shares one request/error boundary; each UI or script entry owns notification. */
-async function requestSecret(action, body, message) {
+async function requestSecret(run, message) {
     try {
-        const response = await fetch(`/api/secrets/${action}`, {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: body === undefined }),
-            body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        if (!response.ok) {
-            const detail = response.headers.get('content-type')?.includes('application/json')
-                ? await response.json() : await response.text();
-            throw new Error(toUserFacingErrorText(detail) || response.statusText);
-        }
-        return response;
+        return await run();
     } catch (error) {
         throw new Error(`${message}: ${toUserFacingErrorText(error)}`, { cause: error });
     }
@@ -423,20 +410,12 @@ async function requestSecret(action, body, message) {
  */
 export async function findSecret(key, id) {
     try {
-        const response = await fetch('/api/secrets/find', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ key, id }),
-        });
-
-        if (!response.ok) {
-            return null;
-        }
-
-        const data = await response.json();
+        const data = await findSecretIpc({ key, id });
         return data.value;
-    } catch {
-        console.error('Could not find secret value: ', key);
+    } catch (error) {
+        if (!(error?.status >= 400 && error?.status < 500)) {
+            console.error('Could not find secret value: ', key);
+        }
         return null;
     }
 }
@@ -448,7 +427,7 @@ export async function findSecret(key, id) {
  * @returns {Promise<boolean>} Whether the secret was activated successfully
  */
 export async function rotateSecret(key, id) {
-    await requestSecret('rotate', { key, id }, t`Could not switch API key`);
+    await requestSecret(() => rotateSecretIpc({ key, id }), t`Could not switch API key`);
     await readSecretState();
     $('#main_api').trigger('change');
     await eventSource.emit(event_types.SECRET_ROTATED, key);
@@ -457,7 +436,7 @@ export async function rotateSecret(key, id) {
 
 /** Rename a saved key. Rejects on rename or refresh failure. */
 export async function renameSecret(key, id, label) {
-    await requestSecret('rename', { key, id, label }, t`Could not rename API key`);
+    await requestSecret(() => renameSecretIpc({ key, id, label }), t`Could not rename API key`);
     await readSecretState();
     await eventSource.emit(event_types.SECRET_EDITED, key);
 }

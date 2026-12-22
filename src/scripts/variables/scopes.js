@@ -4,6 +4,7 @@ import { extension_settings, saveMetadataDebounced } from '../extensions.js';
 import {
     createDebouncedGlobalVariablesPersister,
     flushGlobalVariables,
+    registerGlobalVariablesCanceller,
     registerGlobalVariablesFlusher,
 } from '../tauri/setting/global-variables-persistence.js';
 import { convertValueType } from '../utils.js';
@@ -111,6 +112,7 @@ const saveGlobalVariablesDebounced = createDebouncedGlobalVariablesPersister({
 });
 
 registerGlobalVariablesFlusher(() => saveGlobalVariablesDebounced.flush());
+registerGlobalVariablesCanceller(() => saveGlobalVariablesDebounced.reset());
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     registerLifecycleFlushHandler(

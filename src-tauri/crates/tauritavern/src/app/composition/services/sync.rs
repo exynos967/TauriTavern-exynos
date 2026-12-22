@@ -37,8 +37,10 @@ pub(super) fn build(
     local_mutation_gate: Arc<Semaphore>,
     database: Arc<dyn tt_ports::database::DatabaseFileAccess>,
 ) -> SyncServices {
-    let sqlite_projection: Arc<dyn tt_ports::sync::SyncPrimaryStorageProjection> =
-        Arc::new(SqliteSyncProjection::new(sqlite_library));
+    let sqlite_projection: Arc<dyn tt_ports::sync::SyncPrimaryStorageProjection> = Arc::new(
+        SqliteSyncProjection::new(sqlite_library)
+            .with_characters_dir(data_directory.characters().to_path_buf()),
+    );
     let product_user_agent = crate::product::USER_AGENT;
     let lan_runtime_state = Arc::new(LanSyncRuntimeState::new());
     let lan_settings_store = Arc::new(LanSyncStore::new(

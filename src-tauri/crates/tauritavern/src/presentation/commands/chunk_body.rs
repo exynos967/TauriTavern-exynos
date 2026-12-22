@@ -18,6 +18,12 @@ pub(super) fn commit_headers<'a>(
     Ok((session_id, offset))
 }
 
+pub(super) fn commit_domain_header<'a>(
+    request: &'a tauri::ipc::Request<'_>,
+) -> Result<&'a str, CommandError> {
+    required_header(request, "commit-domain")
+}
+
 fn required_header<'a>(
     request: &'a tauri::ipc::Request<'_>,
     name: &str,

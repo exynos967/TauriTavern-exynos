@@ -1,11 +1,8 @@
 import { getPageForItem, initPagination } from './scripts/pagination.js';
-import { hostPlatform, isMobileHost } from './scripts/util/host-identity.js';
+import { hostPlatform } from './scripts/util/host-identity.js';
 import {
     showdown,
-    moment,
     DOMPurify,
-    Handlebars,
-    SVGInject,
     Popper,
     initLibraryShims,
     default as libs,
@@ -14,17 +11,11 @@ import {
 import { getClientVersion as getBridgeClientVersion, getTauriTavernSettings, invoke, updateTauriTavernSettings } from './tauri-bridge.js';
 import { SILLYTAVERN_COMPAT_VERSION } from './compat-version.js';
 import { getPromptCacheUsage } from './scripts/util/prompt-cache-usage.js';
-import { formatGenerationTimer, updateMessageGenerationInfo } from './scripts/message-generation-info.js';
 import { registerLifecycleFlushHandler } from './tauri/main/services/lifecycle/lifecycle-flush-service.js';
 import { ensureIzoomifyLoaded, ensureSelect2Loaded } from './tauri/main/services/asset-loader/lazy-assets.js';
 import {
     prepareMesTextHtmlWithRuntimePolicy,
-    replaceMesTextHtmlWithRuntimePolicy,
-    replaceTransientMesTextHtmlWithRuntimePolicy,
-    writeStreamingMesText,
 } from './scripts/tauri/message/mes-text-write.js';
-import { createBlockContent } from './scripts/tauri/message/block-content.js';
-import { splitMessageBlocks } from './scripts/tauri/message/message-blocks.js';
 import { getCodeHighlightCoordinator } from './scripts/tauri/perf/code-highlight-coordinator.js';
 import { installModalSelectionRelease } from './scripts/tauri/perf/modal-selection.js';
 import { installChatSurfaceRuntime } from './tauri/main/services/chat-surface/install.js';
@@ -35,7 +26,6 @@ import {
 import { initDrawers, getTopLevelDrawerPanel, isTopLevelDrawerOpen, setTopLevelDrawerOpen, toggleInlineDrawer } from './scripts/drawers.js';
 import { initializeCodeMirrorEditor } from './scripts/tauri/codemirror-editor.js';
 import { getListThumbnailUrl, initializeListThumbnails } from './scripts/tauri/list-thumbnails.js';
-import { getStreamingRenderInterval, normalizeStreamingFps } from './scripts/tauri/perf/streaming-render-policy.js';
 import {
     CHAT_COMMIT_REASON,
     initializeColdSwipes,
@@ -54,7 +44,6 @@ import {
     buildGroupChatTarget,
     resolveCharacterDirectoryId,
     loadCharacterChatPayload,
-    loadGroupChatPayload,
     normalizeChatFileName,
     saveCharacterChatPayload,
     saveCharacterChatMetadata,
@@ -67,10 +56,37 @@ import {
     updateChatMessageCommit,
     updateChatMetadataDirect,
 } from './scripts/tauri/chat/transport.js';
+import {
+    fetchBootstrapMetadata as fetchBootstrapMetadataIpc,
+    getCsrfToken,
+    pingBackend,
+} from './scripts/tauri/ipc/system-ipc.js';
+import { generateTextCompletion } from './scripts/tauri/ipc/ai-generation-ipc.js';
+import { getSillyTavernSettingsSnapshot } from './scripts/tauri/ipc/settings-ipc.js';
+import {
+    CHARACTER_CREATE_WARNINGS,
+    createCharacter,
+    deleteCharacterByAvatar,
+    duplicateCharacterByAvatar,
+    editCharacter,
+    exportCharacterCard,
+    getAllCharactersList,
+    getCharacterByAvatar,
+    getCharacterChats,
+    importCharacterFromForm,
+    mergeCharacterAttributes,
+    renameCharacterByAvatar,
+} from './scripts/tauri/ipc/character-ipc.js';
+import {
+    deleteCharacterChatFile,
+    exportChatPayload,
+    importCharacterChatFromForm,
+    renameCharacterChatFile,
+} from './scripts/tauri/ipc/chat-ops-ipc.js';
 import { extractErrorText } from './scripts/util/command-error-utils.js';
 import { getActiveChatSnapshot } from './tauri/main/adapters/st/active-chat-ref.js';
 import { chatCompletionSources, textCompletionTypes } from './tauri/main/adapters/st/host-availability.js';
-import { composeAuthorsNote, extension_prompt_roles, extension_prompt_types, isWorldInfoInjection } from './scripts/extension-prompts.js';
+import { extension_prompt_roles, extension_prompt_types, isWorldInfoInjection } from './scripts/extension-prompts.js';
 import {
     ChatInputFocusIntent,
     focusChatInput,
@@ -82,16 +98,15 @@ import { applyIosPolicyUiProjection } from './scripts/tauritavern/ios-policy-ui.
 import { onDocumentInput } from './scripts/tauri/document-input-dispatch.js';
 import {
     registerMessageStyleDedupParticipant,
-    resetMessageStyleRegistry,
 } from './scripts/tauri/message/style-dedup.js';
 import {
     createLegacyMcpGenerationContext,
     createUnavailableLegacyMcpGenerationContext,
-    LegacyMcpOutcomeUnknownError,
 } from './scripts/tauritavern/legacy-mcp-tools.js';
 import { applyOutputPatches, buildOutputRevisionRequest } from './scripts/tauritavern/legacy-output-revision.js';
 import { getAgentGenerationOptions } from './scripts/tauritavern/agent/agent-generation-router.js';
 import {
+    AGENT_RUN_STATE_CHANGED_EVENT,
     cancelActiveAgentRun,
     hasActiveAgentRun,
     resumeAndWaitForAgentRun,
@@ -100,7 +115,6 @@ import {
     subscribeAgentRunState,
 } from './scripts/tauritavern/agent/agent-run-controller.js';
 import { agentErrorMessage } from './scripts/tauritavern/agent/agent-error-presenter.js';
-import { readLegacyToolInvocations, stripOldToolTurns } from './scripts/tauritavern/tool-turn-projection.js';
 import {
     enqueueImportedCharacterAgentAssetScan,
     pauseImportedCharacterAgentAssetQueue,
@@ -108,16 +122,11 @@ import {
 } from './scripts/tauri/agent-import-postprocess.js';
 import { StagedFile } from './tauri/main/services/files/staged-file.js';
 import { isRemoteSource } from './tauri/main/kernel/remote-source.js';
-import {
-    createVariableProjectionCommitContext,
-    reconcileCommittedVariableProjection,
-} from './tauri/main/kernel/variable-projection.js';
 import { buildThumbnailUrl } from './tauri/main/context/asset-path-helpers.js';
 import {
-    advanceSettingsRevisionAfterNativeGlobalWrite,
+    cancelPendingGlobalVariablesSaves,
     captureSettingsSaveState,
     isSettingsConflictError,
-    mergeGlobalVariablesThreeWay,
     saveSettingsSnapshot,
 } from './scripts/tauri/setting/settings-persistence.js';
 
@@ -138,14 +147,14 @@ import {
     generateTextGenWithStreaming,
     getTextGenGenerationData,
     textgen_types,
-    parseTextgenLogprobs,
-    parseTabbyLogprobs,
     initTextGenSettings,
 } from './scripts/textgen-settings.js';
 
 import {
     world_info,
-    getWorldInfoPrompt,
+    snapshotForcedWorldInfoRefs,
+    acknowledgeForcedWorldInfoRefs,
+    projectTimedWorldInfoToMetadata,
     getWorldInfoSettings,
     setWorldInfoSettings,
     world_names,
@@ -156,16 +165,16 @@ import {
     completeCharacterLorebookAdoption,
     checkEmbeddedWorld,
     setWorldInfoButtonClass,
-    wi_anchor_position,
-    world_info_include_names,
     initWorldInfo,
     charUpdatePrimaryWorld,
     charSetAuxWorlds,
+    cancelPendingWorldInfoSettingsSave,
     flushPendingWorldInfoSettings,
 } from './scripts/world-info.js';
 
 import {
     groups,
+    group_generation_mode,
     selected_group,
     saveGroupChat,
     saveGroupMetadata,
@@ -185,17 +194,12 @@ import {
     renameGroupChat,
     importGroupChat,
     getGroupBlock,
-    getGroupCharacterCardsLazy,
-    getGroupCharacterCardsSource,
     getGroupDepthPrompts,
 } from './scripts/group-chats.js';
 
 import {
-    collapseNewlines,
     loadPowerUserSettings,
     playMessageSound,
-    fixMarkdown,
-    MARKDOWN_FIX_PAIRS,
     power_user,
     persona_description_positions,
     loadMovingUIState,
@@ -203,7 +207,6 @@ import {
     getCustomStoppingStrings,
     MAX_CONTEXT_DEFAULT,
     MAX_RESPONSE_DEFAULT,
-    renderStoryString,
     sortEntitiesList,
     registerDebugFunction,
     flushEphemeralStoppingStrings,
@@ -216,18 +219,15 @@ import {
 } from './scripts/power-user.js';
 
 import {
-    CHAT_MESSAGE_ID,
-    setOpenAIMessageExamples,
-    setOpenAIMessages,
+    createToolData,
+    getEnabledPresetToolDefinitions,
+    isImageInliningSupported,
     setupChatCompletionPromptManager,
-    prepareOpenAIMessages,
     sendOpenAIRequest,
+    syncPromptManagerFromProvenance,
     loadOpenAISettings,
     oai_settings,
-    openai_messages_count,
-    chat_completion_sources,
     getChatCompletionModel,
-    isVertexAiClaudeModelId,
     proxies,
     loadProxyPresets,
     selected_proxy,
@@ -237,7 +237,6 @@ import {
 import {
     initBookmarks,
     showBookmarksButtons,
-    updateBookmarkDisplay,
 } from './scripts/bookmarks.js';
 
 import {
@@ -250,7 +249,6 @@ import {
     cancelDebounce,
     debounce,
     delay,
-    trimToEndSentence,
     countOccurrences,
     isOdd,
     sortMoments,
@@ -260,12 +258,8 @@ import {
     isDataURL,
     getCharaFilename,
     waitUntilCondition,
-    escapeRegex,
     resetScrollHeight,
-    onlyUnique,
     getBase64Async,
-    humanFileSize,
-    Stopwatch,
     isValidUrl,
     ensureImageFormatSupported,
     flashHighlight,
@@ -273,22 +267,18 @@ import {
     isElementInViewport,
     copyText,
     escapeHtml,
-    saveBase64AsFile,
     uuidv4,
     equalsIgnoreCaseAndAccents,
     importFromExternalUrl,
-    shiftUpByOne,
-    shiftDownByOne,
-    canUseNegativeLookbehind,
     trimSpaces,
     clamp,
     shakeElement,
     createTimeout,
 } from './scripts/utils.js';
-import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
+import { debounce_timeout, IGNORE_SYMBOL, inject_ids, MEDIA_SOURCE, MEDIA_TYPE, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
 import { activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, extension_settings, flushPendingMetadataSave, initExtensions, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
-import { CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
+import { CONNECT_API_MAP, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
     tag_map,
@@ -316,19 +306,16 @@ import {
 import { initSecrets, primeSecretStateSnapshot, readSecretState, secret_state } from './scripts/secrets.js';
 import { markdownExclusionExt } from './scripts/showdown-exclusion.js';
 import { markdownUnderscoreExt } from './scripts/showdown-underscore.js';
-import { NOTE_MODULE_NAME, initAuthorsNote, setFloatingPrompt, shouldWIAddPrompt } from './scripts/authors-note.js';
+import { initAuthorsNote, setFloatingPrompt } from './scripts/authors-note.js';
 import { registerPromptManagerMigration } from './scripts/PromptManager.js';
-import { getRegexedString, getRegexedStringBatchAsync, regex_placement } from './scripts/extensions/regex/engine.js';
-import { initLogprobs, saveLogprobsForActiveMessage } from './scripts/logprobs.js';
+import { getRegexedString, regex_placement } from './scripts/extensions/regex/engine.js';
+import { initLogprobs } from './scripts/logprobs.js';
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
 import { getCfgPrompt, getGuidanceScale, initCfg } from './scripts/cfg-scale.js';
 import {
-    force_output_sequence,
     formatInstructModeChat,
     formatInstructModePrompt,
-    formatInstructModeExamples,
     formatInstructModeStoryString,
-    getInstructStoppingSequences,
     getInstructMacroValues,
 } from './scripts/instruct-mode.js';
 import { getCurrentLocale, initLocales, populateLanguageSelect, t, translate } from './scripts/i18n.js';
@@ -351,7 +338,7 @@ import { hideLoader, showLoader, removePreloader } from './scripts/loader.js';
 import { loader } from './scripts/action-loader.js';
 import { BulkEditOverlay } from './scripts/BulkEditOverlay.js';
 import { initTextGenModels } from './scripts/textgen-models.js';
-import { appendFileContent, hasPendingFileAttachment, populateFileAttachment, decodeStyleTags, encodeStyleTags, isExternalMediaAllowed, preserveNeutralChat, restoreNeutralChat, formatCreatorNotes, initChatUtilities, addDOMPurifyHooks } from './scripts/chats.js';
+import { hasPendingFileAttachment, populateFileAttachment, isExternalMediaAllowed, preserveNeutralChat, restoreNeutralChat, formatCreatorNotes, initChatUtilities, addDOMPurifyHooks } from './scripts/chats.js';
 import {
     registerHtmlCodePreviewParticipant,
 } from './scripts/html-code-preview.js';
@@ -383,11 +370,11 @@ import { initServerHistory } from './scripts/server-history.js';
 import { initSettingsSearch } from './scripts/setting-search.js';
 import { initBulkEdit } from './scripts/bulk-edit.js';
 import { getContext } from './scripts/st-context.js';
-import { extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, prepareReasoningDisplay, PromptReasoning, ReasoningHandler, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
+import { extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, PromptReasoning, updateReasoningUI } from './scripts/reasoning.js';
 import { accountStorage } from './scripts/util/AccountStorage.js';
 import { initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar } from './scripts/welcome-screen.js';
 import { initDataMaid } from './scripts/data-maid.js';
-import { captureItemizedPromptsSaveSnapshot, clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, hasItemizedPromptForMessage, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, promptItemize, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts, unloadItemizedPrompts, upsertItemizedPromptRecord } from './scripts/itemized-prompts.js';
+import { captureItemizedPromptsSaveSnapshot, clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, promptItemize, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts, unloadItemizedPrompts, upsertItemizedPromptRecord } from './scripts/itemized-prompts.js';
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
@@ -399,20 +386,404 @@ import { yieldIfNeeded } from './scripts/util/main-thread-yield.js';
 import { initPopupMenu } from './scripts/popup-menu.js';
 import { createGenerationIdleGate } from './scripts/util/generation-idle-gate.js';
 import { shouldEmitCharacterMessageEvents, shouldUnblockGenerationAfterUnhandledError } from './scripts/util/generation-lifecycle.js';
-import { AudioPlayer } from './scripts/audio-player.js';
-import { evaluateMacroEnv, hasPotentialMacroSyntax } from './scripts/macros/macro-system.js';
-import {
-    extractTopLevelFencedCodeBlocks,
-    restoreFencedCodePlaceholders,
-    sanitizeMessageHtml,
-    wrapDialogueQuotesLinear,
-} from './scripts/tauri/message/linear-pipeline.js';
-import { MacroEnvBuilder } from './scripts/macros/engine/MacroEnvBuilder.js';
-import { MessageFormatter } from './scripts/message-formatter.js';
 import { addChatBackupsBrowser, releaseChatBackups } from './scripts/chat-backups.js';
 import { createStartupStatusOverlay, showStartupFailure } from './scripts/tauri/startup/startup-status-overlay.js';
 import { loadUserStylesheet, settleSafeModePrompt } from './scripts/tauri/startup/safe-mode.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
+
+import { registerScriptRuntime } from './scripts/core/script-runtime.js';
+import {
+    invalidateMessageDepths,
+    getNonSystemDepth,
+    messageFormatting,
+    formattedMessageHtmlCache,
+    invalidateMessageFormattingCache,
+    setLastFinalFormattedMessage,
+    createStreamingMessageFormatter,
+    createStreamingMesTextWriter,
+    balanceStreamingMarkup,
+    createModelIcon,
+    addCopyToCodeBlocks,
+    getMessageTextHTML,
+    prepareMessageContent,
+} from './scripts/core/message-formatting.js';
+import {
+    setElementDisplayVisible,
+    updateMessageBlock,
+    ensureMessageMediaIsArray,
+    getMediaDisplay,
+    getMediaIndex,
+    appendMediaToMessage,
+    showPendingToolCalls,
+    completePendingToolCall,
+    clearPendingToolCalls,
+    handleToolInvocationError,
+    addOneMessage,
+    updateMessageElement,
+    getCharacterAvatar,
+    formatCharacterAvatar,
+    shouldCountMessageTokens,
+    cancelChatBottomFrame,
+    scrollChatToBottom,
+} from './scripts/core/message-render.js';
+import {
+    substituteParamsExtended,
+    substituteParamsLegacy,
+    substituteParams,
+    getStoppingStrings,
+    generateQuietPrompt,
+    processCommands,
+    extractMessageBias,
+    preparePersonaDescriptionExtensionPrompt,
+    getExtensionPromptByName,
+    getExtensionPromptMaxDepth,
+    getInChatInjectionDepths,
+    getExtensionPrompt,
+    baseChatReplace,
+    createLazyFields,
+    getCharacterCardFieldsSource,
+    createCharacterCardFields,
+    getCharacterCardFieldsLazy,
+    getCharacterCardFields,
+    parseMesExamples,
+    isStreamingEnabled,
+    showStopButton,
+    hideStopButton,
+} from './scripts/core/prompt-helpers.js';
+import { StreamingProcessor } from './scripts/core/streaming-processor.js';
+import { installSyncAppliedReconciler } from './scripts/core/sync-applied-reconciler.js';
+import {
+    extractTitleFromData,
+    extractImagesFromData,
+    parseAndSaveLogprobs,
+    extractMessageFromData,
+    extractJsonFromData,
+    extractMultiSwipes,
+    cleanUpMessage,
+    processImageAttachment,
+} from './scripts/core/response-extractors.js';
+import {
+    isSameChatRef,
+    getProjectedChatStateId,
+    setProjectedChatStateId,
+    restoreChatMetadataProjectionSnapshot,
+    safeSnapshotVariablesJson,
+    snapshotGlobalVariablesObject,
+    applyReconciledGlobalVariablesUpdate,
+    reconcileNativeGlobalVariablesWrite,
+    captureVariableProjectionCommitContext,
+    applyCommittedVariableProjection,
+    extractBranchStateIdFromExtra,
+    syncBranchStateProjectionForActiveSwipe,
+    resolveFrozenTurnSpeakerAndPreset,
+    broadcastCommittedScopesToTavernHelper,
+    syncAuthoritativeGlobalWorldbooks,
+    applyNativeOutputSideEffects,
+} from './scripts/core/variable-projection.js';
+import {
+    updateViewMessageIds,
+    syncMountedDeleteState,
+    syncMountedChatViewState,
+    shouldUseBoundedChatSurface,
+    reconcileMountedChatSurface,
+    resetChatSurfaceView,
+    rerenderChatMessage,
+    isBoundedChatSurfaceView,
+    jumpBoundedChatSurfaceToMessage,
+    syncChatSurfaceProjectionHold,
+    withChatSurfaceStructureMutation,
+    getChatScrollTop,
+    getChatScrollHeight,
+    setChatScrollTop,
+    offsetChatScrollTop,
+    scrollChatSurfaceTo,
+    animateChatScrollTop,
+    getFirstDisplayedMessageId,
+} from './scripts/core/chat-surface-proxies.js';
+import {
+    ensureSwipes,
+    syncMesToSwipe,
+    syncSwipeToMes,
+    updateSwipeCounter,
+    isSwipingAllowed,
+    isMessageSwipeable,
+    getOverswipeBehavior,
+    refreshSwipeButtons,
+    refreshActiveSwipeButtons,
+    showSwipeButtons,
+    hideSwipeButtons,
+    deleteSwipe,
+    swipe,
+    swipe_left,
+    swipe_right,
+} from './scripts/core/swipe-controller.js';
+import {
+    setMessageText,
+    openMessageDelete,
+    setMessageActionsExpanded,
+    messageEditAuto,
+    messageEdit,
+    messageEditCancel,
+    messageEditMove,
+    messageEditDone,
+    getChatsFromFiles,
+    getPastCharacterChats,
+    getCurrentChatDetails,
+    displayPastChats,
+    setChatHistoryOpen,
+    updateEditArrowClasses,
+    closeMessageEditor,
+} from './scripts/core/message-edit-and-history.js';
+
+export {
+    invalidateMessageDepths,
+    messageFormatting,
+    invalidateMessageFormattingCache,
+    createStreamingMessageFormatter,
+    createStreamingMesTextWriter,
+    balanceStreamingMarkup,
+    createModelIcon,
+    addCopyToCodeBlocks,
+    updateMessageBlock,
+    ensureMessageMediaIsArray,
+    getMediaDisplay,
+    getMediaIndex,
+    appendMediaToMessage,
+    addOneMessage,
+    updateMessageElement,
+    getCharacterAvatar,
+    formatCharacterAvatar,
+    scrollChatToBottom,
+    substituteParamsExtended,
+    substituteParamsLegacy,
+    substituteParams,
+    getStoppingStrings,
+    generateQuietPrompt,
+    processCommands,
+    extractMessageBias,
+    getExtensionPromptByName,
+    getExtensionPromptMaxDepth,
+    getInChatInjectionDepths,
+    getExtensionPrompt,
+    baseChatReplace,
+    createLazyFields,
+    getCharacterCardFieldsSource,
+    createCharacterCardFields,
+    getCharacterCardFieldsLazy,
+    getCharacterCardFields,
+    parseMesExamples,
+    isStreamingEnabled,
+    extractMessageFromData,
+    extractJsonFromData,
+    cleanUpMessage,
+    captureVariableProjectionCommitContext,
+    applyCommittedVariableProjection,
+    updateViewMessageIds,
+    resetChatSurfaceView,
+    rerenderChatMessage,
+    isBoundedChatSurfaceView,
+    jumpBoundedChatSurfaceToMessage,
+    syncChatSurfaceProjectionHold,
+    withChatSurfaceStructureMutation,
+    getChatScrollTop,
+    getChatScrollHeight,
+    setChatScrollTop,
+    offsetChatScrollTop,
+    scrollChatSurfaceTo,
+    animateChatScrollTop,
+    getFirstDisplayedMessageId,
+    ensureSwipes,
+    syncMesToSwipe,
+    syncSwipeToMes,
+    updateSwipeCounter,
+    isSwipingAllowed,
+    isMessageSwipeable,
+    getOverswipeBehavior,
+    refreshSwipeButtons,
+    refreshActiveSwipeButtons,
+    showSwipeButtons,
+    hideSwipeButtons,
+    deleteSwipe,
+    swipe,
+    swipe_left,
+    swipe_right,
+    messageEdit,
+    getChatsFromFiles,
+    getPastCharacterChats,
+    getCurrentChatDetails,
+    displayPastChats,
+    setChatHistoryOpen,
+    updateEditArrowClasses,
+    closeMessageEditor,
+};
+
+registerScriptRuntime({
+    // Mutable state (read + write)
+    get is_delete_mode() { return is_delete_mode; },
+    set is_delete_mode(v) { is_delete_mode = v; },
+    get is_send_press() { return is_send_press; },
+    set is_send_press(v) { is_send_press = v; },
+    set lastFinalFormattedMessage(v) { setLastFinalFormattedMessage(v); },
+    get lastSwipeInfo() { return lastSwipeInfo; },
+    set lastSwipeInfo(v) { lastSwipeInfo = v; },
+    get mesForShowdownParse() { return mesForShowdownParse; },
+    set mesForShowdownParse(v) { mesForShowdownParse = v; },
+    get pendingBranchStateRealignment() { return pendingBranchStateRealignment; },
+    set pendingBranchStateRealignment(v) { pendingBranchStateRealignment = v; },
+    get recentSwipes() { return recentSwipes; },
+    set recentSwipes(v) { recentSwipes = v; },
+    get scrollLock() { return scrollLock; },
+    set scrollLock(v) { scrollLock = v; },
+    get swipeState() { return swipeState; },
+    set swipeState(v) { swipeState = v; },
+    get swipeableMessageId() { return swipeableMessageId; },
+    set swipeableMessageId(v) { swipeableMessageId = v; },
+    get swipesHidden() { return swipesHidden; },
+    set swipesHidden(v) { swipesHidden = v; },
+    get this_del_mes() { return this_del_mes; },
+    set this_del_mes(v) { this_del_mes = v; },
+    get this_edit_mes_chname() { return this_edit_mes_chname; },
+    set this_edit_mes_chname(v) { this_edit_mes_chname = v; },
+    get this_edit_mes_id() { return this_edit_mes_id; },
+    set this_edit_mes_id(v) { this_edit_mes_id = v; },
+
+    // Live state & callbacks (read-only getters avoid any TDZ across script.js)
+    get Generate() { return Generate; },
+    get MAX_INJECTION_DEPTH() { return MAX_INJECTION_DEPTH; },
+    get Popup() { return Popup; },
+    get TempResponseLength() { return TempResponseLength; },
+    get activeChatSessionEpoch() { return activeChatSessionEpoch; },
+    get addChatBackupsBrowser() { return addChatBackupsBrowser; },
+    get addOneMessage() { return addOneMessage; },
+    get animation_duration() { return animation_duration; },
+    get appendMediaToMessage() { return appendMediaToMessage; },
+    get applyCharacterTagsToMessageDivs() { return applyCharacterTagsToMessageDivs; },
+    get applyNativeOutputSideEffects() { return applyNativeOutputSideEffects; },
+    get applyStylePins() { return applyStylePins; },
+    get balanceStreamingMarkup() { return balanceStreamingMarkup; },
+    get bumpChatStateMutationEpoch() { return bumpChatStateMutationEpoch; },
+    get canJumpToSwipeForMessage() { return canJumpToSwipeForMessage; },
+    get canOpenSwipePickerForMessage() { return canOpenSwipePickerForMessage; },
+    get cancelChatBottomFrame() { return cancelChatBottomFrame; },
+    get cancelDebounce() { return cancelDebounce; },
+    get cancelDebouncedChatSave() { return cancelDebouncedChatSave; },
+    get cancelMediaScroll() { return cancelMediaScroll; },
+    get captureActiveChatStableTarget() { return captureActiveChatStableTarget; },
+    get captureChatSessionGuard() { return captureChatSessionGuard; },
+    get characters() { return characters; },
+    get chat() { return chat; },
+    get chatElement() { return chatElement; },
+    get chatSaveTimeout() { return chatSaveTimeout; },
+    get chatStateMutationEpoch() { return chatStateMutationEpoch; },
+    get chatSurface() { return chatSurface; },
+    get chat_metadata() { return chat_metadata; },
+    get clamp() { return clamp; },
+    get clearPendingBranchStateRealignment() { return clearPendingBranchStateRealignment; },
+    get closeMessageEditor() { return closeMessageEditor; },
+    get collectAgentPersistStateIdsFromExtra() { return collectAgentPersistStateIdsFromExtra; },
+    get collectBranchStateIdFromExtra() { return collectBranchStateIdFromExtra; },
+    get completedChatSaveSeq() { return completedChatSaveSeq; },
+    get converter() { return converter; },
+    get createStreamingMesTextWriter() { return createStreamingMesTextWriter; },
+    get createTimeout() { return createTimeout; },
+    get deactivateSendButtons() { return deactivateSendButtons; },
+    get debounce() { return debounce; },
+    get default_avatar() { return default_avatar; },
+    get extension_prompts() { return extension_prompts; },
+    get extension_settings() { return extension_settings; },
+    get extractMessageBias() { return extractMessageBias; },
+    get finalizeMessageContent() { return finalizeMessageContent; },
+    get flashHighlight() { return flashHighlight; },
+    get flushPendingSettingsSave() { return flushPendingSettingsSave; },
+    get flushPendingWorldInfoSettings() { return flushPendingWorldInfoSettings; },
+    get formattedMessageHtmlCache() { return formattedMessageHtmlCache; },
+    get getChatScrollHeight() { return getChatScrollHeight; },
+    get getChatScrollTop() { return getChatScrollTop; },
+    get getContext() { return getContext; },
+    get getMessageTextHTML() { return getMessageTextHTML; },
+    get getNonSystemDepth() { return getNonSystemDepth; },
+    get getPresetManager() { return getPresetManager; },
+    get getRegexedString() { return getRegexedString; },
+    get getThumbnailUrl() { return getThumbnailUrl; },
+    get getTokenCountAsync() { return getTokenCountAsync; },
+    get globalVariablesMutationEpoch() { return globalVariablesMutationEpoch; },
+    get groups() { return groups; },
+    get hideSwipeButtons() { return hideSwipeButtons; },
+    get hostSupportsNativeChatCompiler() { return hostSupportsNativeChatCompiler; },
+    get hydrateChatMessageSwipes() { return hydrateChatMessageSwipes; },
+    get invalidateMessageDepths() { return invalidateMessageDepths; },
+    get invalidateMessageFormattingCache() { return invalidateMessageFormattingCache; },
+    get isGenerating() { return isGenerating; },
+    get isHordeGenerationNotAllowed() { return isHordeGenerationNotAllowed; },
+    get isMatchingPendingChatSaveKind() { return isMatchingPendingChatSaveKind; },
+    get isPendingBranchStateRealignmentForActiveSession() { return isPendingBranchStateRealignmentForActiveSession; },
+    get isSameActiveChatSession() { return isSameActiveChatSession; },
+    get isStreamingEnabled() { return isStreamingEnabled; },
+    get is_group_generating() { return is_group_generating; },
+    get keepFocus() { return keepFocus; },
+    get main_api() { return main_api; },
+    get messageFormatting() { return messageFormatting; },
+    get messageTemplate() { return messageTemplate; },
+    get name1() { return name1; },
+    get name2() { return name2; },
+    get notifyGlobalVariablesMutated() { return notifyGlobalVariablesMutated; },
+    get oai_settings() { return oai_settings; },
+    get pendingChatSaveKind() { return pendingChatSaveKind; },
+    get pendingChatSaveTask() { return pendingChatSaveTask; },
+    get power_user() { return power_user; },
+    get projectTimedWorldInfoToMetadata() { return projectTimedWorldInfoToMetadata; },
+    get pruneAgentPersistentStatesAfterDeletion() { return pruneAgentPersistentStatesAfterDeletion; },
+    get pruneBranchStatesAfterDeletion() { return pruneBranchStatesAfterDeletion; },
+    get reconcileMountedChatSurface() { return reconcileMountedChatSurface; },
+    get redisplayChat() { return redisplayChat; },
+    get refreshActiveSwipeButtons() { return refreshActiveSwipeButtons; },
+    get regex_placement() { return regex_placement; },
+    get releaseChatBackups() { return releaseChatBackups; },
+    get reloadCurrentChat() { return reloadCurrentChat; },
+    get removeMacros() { return removeMacros; },
+    get saveChatConditional() { return saveChatConditional; },
+    get saveChatDebounced() { return saveChatDebounced; },
+    get saveChatMessageAppend() { return saveChatMessageAppend; },
+    get saveChatMessageUpdate() { return saveChatMessageUpdate; },
+    get saveChatSwipeSwitch() { return saveChatSwipeSwitch; },
+    get saveImageToMessage() { return saveImageToMessage; },
+    get saveReply() { return saveReply; },
+    get saveSettingsDebounced() { return saveSettingsDebounced; },
+    get scheduleDebouncedGranularChatSave() { return scheduleDebouncedGranularChatSave; },
+    get scrollChatToBottom() { return scrollChatToBottom; },
+    get selected_group() { return selected_group; },
+    get selected_world_info() { return selected_world_info; },
+    get setAriaRelation() { return setAriaRelation; },
+    get setChatScrollTop() { return setChatScrollTop; },
+    get setElementDisplayVisible() { return setElementDisplayVisible; },
+    get setExtensionPrompt() { return setExtensionPrompt; },
+    get settings() { return settings; },
+    get settingsReady() { return settingsReady; },
+    get settingsSavePending() { return settingsSavePending; },
+    get settingsSavePromise() { return settingsSavePromise; },
+    get shakeElement() { return shakeElement; },
+    get shouldCountMessageTokens() { return shouldCountMessageTokens; },
+    get sortMoments() { return sortMoments; },
+    get streamingProcessor() { return streamingProcessor; },
+    get substituteParams() { return substituteParams; },
+    get swapItemizedPrompts() { return swapItemizedPrompts; },
+    get swipe() { return swipe; },
+    get swipes() { return swipes; },
+    get syncLastInContextMessageMarker() { return syncLastInContextMessageMarker; },
+    get syncMesToSwipe() { return syncMesToSwipe; },
+    get systemUserName() { return systemUserName; },
+    get system_avatar() { return system_avatar; },
+    get system_message_types() { return system_message_types; },
+    get this_chid() { return this_chid; },
+    get timestampsForList() { return timestampsForList; },
+    get trimSpaces() { return trimSpaces; },
+    get tryGetActiveChatRef() { return tryGetActiveChatRef; },
+    get unblockGeneration() { return unblockGeneration; },
+    get updateEditArrowClasses() { return updateEditArrowClasses; },
+    get updateReasoningUI() { return updateReasoningUI; },
+    get updateSwipeCounter() { return updateSwipeCounter; },
+    get world_info() { return world_info; },
+});
 
 // API OBJECT FOR EXTERNAL WIRING
 globalThis.SillyTavern = {
@@ -996,9 +1367,6 @@ export let chat_metadata = {};
 export let streamingProcessor = null;
 let crop_data = undefined;
 let is_delete_mode = false;
-/** @type {{ firstMessage: ChatMessage | null; firstMessageMounted: boolean } | null} */
-let stylePinProjectionState = null;
-let chatSurfaceStructureMutationDepth = 0;
 let fav_ch_checked = false;
 let scrollLock = false;
 export let abortStatusCheck = new AbortController();
@@ -1292,6 +1660,7 @@ export let online_status = 'no_connection';
 
 export let is_send_press = false; //Send generation
 export const isGenerating = () => (is_send_press || is_group_generating);
+let syncAppliedReconciler = null;
 
 let this_del_mes = -1;
 
@@ -1365,16 +1734,8 @@ $.ajaxPrefilter((options, originalOptions, xhr) => {
  */
 export async function pingServer() {
     try {
-        const result = await fetch('api/ping', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-
-        if (!result.ok) {
-            return false;
-        }
-
-        return true;
+        const result = await pingBackend();
+        return result?.result === 'ok';
     } catch (error) {
         console.error('Error pinging server', error);
         return false;
@@ -1382,34 +1743,26 @@ export async function pingServer() {
 }
 
 /** The startup failure dialog shows only this message, so it carries the host's reason. */
-async function startupRequestError(name, response) {
-    return new Error(`${name} request failed with status ${response.status}: ${await response.text()}`);
+function startupRequestError(name, error) {
+    const status = typeof error?.status === 'number' ? error.status : 500;
+    const reason = extractErrorText(error) || 'Unknown error';
+    return new Error(`${name} request failed with status ${status}: ${reason}`, { cause: error });
 }
 
 async function fetchBootstrapMetadata() {
-    const response = await fetch('/api/bootstrap', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (!response.ok) {
-        throw await startupRequestError('Bootstrap metadata', response);
+    try {
+        return await fetchBootstrapMetadataIpc();
+    } catch (error) {
+        throw startupRequestError('Bootstrap metadata', error);
     }
-
-    return response.json();
 }
 
 async function fetchSettingsSnapshot() {
-    const response = await fetch('/api/settings/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-        cache: 'no-cache',
-    });
-    if (!response.ok) {
-        throw await startupRequestError('Settings', response);
+    try {
+        return await getSillyTavernSettingsSnapshot();
+    } catch (error) {
+        throw startupRequestError('Settings', error);
     }
-    return response.json();
 }
 
 //MARK: firstLoadInit
@@ -1491,11 +1844,12 @@ async function firstLoadInit() {
         initializeCodeMirrorEditor(tauriTavernSettings);
         initializeListThumbnails(tauriTavernSettings);
 
-        const tokenResponse = await fetch('/csrf-token');
-        if (!tokenResponse.ok) {
-            throw await startupRequestError('CSRF', tokenResponse);
+        let tokenData;
+        try {
+            tokenData = await getCsrfToken();
+        } catch (error) {
+            throw startupRequestError('CSRF', error);
         }
-        const tokenData = await tokenResponse.json();
         if (typeof tokenData?.token !== 'string' || !tokenData.token) {
             throw new Error('CSRF token is missing');
         }
@@ -1748,18 +2102,14 @@ async function listPersistedCharacterChats(avatar, { simple }) {
         return [];
     }
 
-    const response = await fetch('/api/characters/chats', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: character.avatar, ch_name: character.name, simple }),
-    });
-
-    if (!response.ok) {
-        throw new Error('Character chat list could not be loaded');
+    let data;
+    try {
+        data = await getCharacterChats({ avatar_url: character.avatar, ch_name: character.name, simple });
+    } catch (error) {
+        throw new Error('Character chat list could not be loaded', { cause: error });
     }
 
-    const data = await response.json();
-    if (data && typeof data === 'object' && data.error === true) {
+    if (data && typeof data === 'object' && !Array.isArray(data) && data.error === true) {
         throw new Error('Character chat list could not be loaded');
     }
 
@@ -2185,26 +2535,29 @@ export function getEntitiesList({ doFilter = false, doSort = true } = {}) {
 }
 
 export async function getOneCharacter(avatarUrl) {
-    const response = await fetch('/api/characters/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            avatar_url: avatarUrl,
-        }),
-    });
-
-    if (response.ok) {
-        const getData = await response.json();
-        getData.name = DOMPurify.sanitize(getData.name);
-        getData.chat = String(getData.chat);
-
-        const indexOf = characters.findIndex(x => x.avatar === avatarUrl);
-
-        if (indexOf !== -1) {
-            characters[indexOf] = getData;
-        } else {
-            toastr.error(t`Character ${avatarUrl} not found in the list`, t`Error`, { timeOut: 5000, preventDuplicates: true });
+    let getData = null;
+    try {
+        getData = await getCharacterByAvatar({ avatar_url: avatarUrl });
+    } catch (error) {
+        if (error?.status !== 404) {
+            console.error(`Failed to fetch character ${avatarUrl}:`, error);
         }
+        return;
+    }
+
+    if (!getData) {
+        return;
+    }
+
+    getData.name = DOMPurify.sanitize(getData.name);
+    getData.chat = String(getData.chat);
+
+    const indexOf = characters.findIndex(x => x.avatar === avatarUrl);
+
+    if (indexOf !== -1) {
+        characters[indexOf] = getData;
+    } else {
+        toastr.error(t`Character ${avatarUrl} not found in the list`, t`Error`, { timeOut: 5000, preventDuplicates: true });
     }
 }
 
@@ -2280,27 +2633,24 @@ async function applyCharactersSnapshot(getData) {
 }
 
 export async function getCharacters() {
-    const response = await fetch('/api/characters/all', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-    });
-    if (response.ok) {
-        const getData = await response.json();
-        const applied = await applyCharactersSnapshot(getData);
-        if (!applied) {
-            return;
-        }
-
-        await getGroups();
-        await printCharacters(true);
-    } else {
-        console.error('Failed to fetch characters:', response.statusText);
-        const errorData = await response.json();
-        if (errorData?.overflow) {
+    let getData;
+    try {
+        getData = await getAllCharactersList();
+    } catch (error) {
+        console.error('Failed to fetch characters:', error);
+        if (error?.overflow) {
             await Popup.show.text(t`Character data length limit reached`, t`The character list payload is too large. Restart the app and report this issue if it persists.`);
         }
+        return;
     }
+
+    const applied = await applyCharactersSnapshot(getData);
+    if (!applied) {
+        return;
+    }
+
+    await getGroups();
+    await printCharacters(true);
 }
 
 /**
@@ -2331,12 +2681,12 @@ export async function deleteCharacterChat(avatar, fileName) {
         await prepareCurrentChatFileChange({ saveEdits: false });
     }
 
-    const response = await fetch('/api/chats/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ chatfile: `${fileName}.jsonl`, avatar_url: avatar }),
-    });
-    if (!response.ok) throw new Error(`Could not delete chat "${fileName}": ${response.status} ${response.statusText}`);
+    try {
+        await deleteCharacterChatFile({ chatfile: `${fileName}.jsonl`, avatar_url: avatar });
+    } catch (error) {
+        const reason = extractErrorText(error) || (error?.status ? String(error.status) : 'Unknown error');
+        throw new Error(`Could not delete chat "${fileName}": ${reason}`, { cause: error });
+    }
 
     try {
         await replaceCurrentChat(avatar, fileName);
@@ -2852,2724 +3202,6 @@ async function maybeSubmitAgentGuidanceFromComposer() {
     return true;
 }
 
-let nonSystemDepthByMesId = null;
-
-// Hiding, reordering and switching chats can change regex depths without changing the length.
-export function invalidateMessageDepths() {
-    nonSystemDepthByMesId = null;
-}
-
-function rebuildNonSystemDepthByMesId() {
-    const depthByMesId = new Int32Array(chat.length);
-    depthByMesId.fill(-1);
-
-    let depth = 0;
-    for (let id = chat.length - 1; id >= 0; id -= 1) {
-        if (!chat[id].is_system) {
-            depthByMesId[id] = depth;
-            depth += 1;
-        }
-    }
-
-    nonSystemDepthByMesId = depthByMesId;
-}
-
-function getNonSystemDepth(messageId) {
-    if (!Number.isInteger(messageId) || messageId < 0) {
-        return undefined;
-    }
-
-    if (!nonSystemDepthByMesId || nonSystemDepthByMesId.length !== chat.length) {
-        rebuildNonSystemDepthByMesId();
-    }
-
-    const depth = nonSystemDepthByMesId[messageId];
-    return depth >= 0 ? depth : undefined;
-}
-
-function getMessageFormattingRegexContext(isUser, messageId, isReasoning = false) {
-    const numericMessageId = Number(messageId);
-    const placement = isReasoning
-        ? regex_placement.REASONING
-        : (isUser
-            ? regex_placement.USER_INPUT
-            : (chat[numericMessageId]?.extra?.type === 'narrator'
-                ? regex_placement.SLASH_COMMAND
-                : regex_placement.AI_OUTPUT));
-
-    return {
-        placement,
-        depth: getNonSystemDepth(numericMessageId),
-    };
-}
-
-const MESSAGE_TAG_QUOTES = /<([^>]+)>/g;
-const MESSAGE_QUOTES = /<style>[\s\S]*?<\/style>|```[\s\S]*?```|~~~[\s\S]*?~~~|``[\s\S]*?``|`[\s\S]*?`|(".*?")|(\u201C.*?\u201D)|(\u00AB.*?\u00BB)|(\u300C.*?\u300D)|(\u300E.*?\u300F)|(\uFF02.*?\uFF02)/gim;
-
-// Preparation and completion stay inside the formatter; callers only receive HTML.
-function prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) {
-    if (!mes) return null;
-    if (Number(messageId) === 0 && !isSystem && !isUser && !isReasoning) {
-        // Display substitution must not rewrite the saved greeting or its swipe.
-        mes = substituteParams(mes, { name2Override: ch_name });
-    }
-    const sourceText = mes;
-    isSystem = isSystem && ch_name === systemUserName;
-    const promptBias = power_user.user_prompt_bias && substituteParams(power_user.user_prompt_bias);
-    if (!power_user.show_user_prompt_bias && ch_name && !isUser && !isSystem && promptBias && mes.startsWith(promptBias)) {
-        mes = mes.slice(promptBias.length);
-    }
-
-    const context = { ch_name, isSystem, isUser, messageId, isReasoning };
-    const { placement, depth } = getMessageFormattingRegexContext(isUser, messageId, isReasoning);
-    const regex = isSystem ? null : {
-        placement,
-        params: { characterOverride: ch_name, isMarkdown: true, depth },
-    };
-    if (regex) mes = MessageFormatter.runStage(MessageFormatter.stage.BEFORE_REGEX, mes, context);
-    return { sourceText, text: mes, context, regex, sanitizerOverrides };
-}
-
-/**
- * Formats the message text into an HTML string using Markdown and other formatting.
- * @param {string} mes Message text
- * @param {string} ch_name Character name
- * @param {boolean} isSystem If the message was sent by the system
- * @param {boolean} isUser If the message was sent by the user
- * @param {number} messageId Message index in chat array
- * @param {Partial<DOMPurify.Config>} [sanitizerOverrides] DOMPurify sanitizer option overrides
- * @param {boolean} [isReasoning] If the message is reasoning output
- * @returns {string} HTML string
- */
-export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) {
-    const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
-    const text = input?.regex
-        ? getRegexedString(input.text, input.regex.placement, input.regex.params)
-        : input?.text;
-    return finishMessageFormatting(input, text);
-}
-
-/** @type {RegExp | null} */
-let ENCODE_TAGS_GT_RE = null;
-const CODE_AMP_RE = /<code(.*)>[\s\S]*?<\/code>/g;
-let cachedCharNamePrefixKey = '';
-/** @type {RegExp | null} */
-let cachedCharNamePrefixRe = null;
-/** @type {{ message: any; messageId: number; depth: number | undefined; text: string; name: string; isSystem: boolean; isUser: boolean; html: string } | null} */
-let lastFinalFormattedMessage = null;
-let messageFormattingCacheEpoch = 0;
-/**
- * Bounded per-message formatted HTML cache keyed by `ChatMessage` identity so virtualized
- * chat scrolling does not re-run Showdown + DOMPurify on unchanged messages during remounts.
- * Automatically invalidated via WeakMap GC, epoch bumps, and config signature checks.
- * @type {WeakMap<object, { sig: string; html: string }>}
- */
-const formattedMessageHtmlCache = new WeakMap();
-/** @type {Map<string, string>} */
-const formattedTimestampCache = new Map();
-const MAX_FORMATTED_TIMESTAMP_CACHE = 256;
-
-export function invalidateMessageFormattingCache() {
-    messageFormattingCacheEpoch += 1;
-    lastFinalFormattedMessage = null;
-}
-
-/** @param {string | number | Date | undefined} sendDate */
-function formatMessageTimestampCached(sendDate) {
-    if (sendDate === undefined || sendDate === null || sendDate === '') {
-        return '';
-    }
-    const key = `${moment.locale()}\0${typeof sendDate === 'string' ? sendDate : String(sendDate)}`;
-    const cached = formattedTimestampCache.get(key);
-    if (cached !== undefined) {
-        return cached;
-    }
-    const momentDate = timestampToMoment(sendDate);
-    const formatted = momentDate.isValid() ? momentDate.format('LL LT') : '';
-    if (formattedTimestampCache.size >= MAX_FORMATTED_TIMESTAMP_CACHE) {
-        formattedTimestampCache.clear();
-    }
-    formattedTimestampCache.set(key, formatted);
-    return formatted;
-}
-
-/**
- * Builds a compact cache signature capturing all formatting-affecting settings and depth.
- * @param {number} messageId
- * @param {number | undefined} depth
- * @param {string} text
- * @param {string} name
- * @param {boolean} isSystem
- * @param {boolean} isUser
- */
-function buildMessageFormatCacheSignature(messageId, depth, text, name, isSystem, isUser) {
-    return `${messageFormattingCacheEpoch}|${MessageFormatter.epoch}|${messageId}|${depth ?? -1}|${isSystem ? 1 : 0}|${isUser ? 1 : 0}|${power_user.encode_tags ? 1 : 0}|${power_user.auto_fix_generated_markdown ? 1 : 0}|${power_user.allow_name2_display ? 1 : 0}|${power_user.show_user_prompt_bias ? 1 : 0}|${power_user.user_prompt_bias || ''}|${power_user.reasoning?.prefix || ''}|${power_user.reasoning?.suffix || ''}|${name || ''}\0${text}`;
-}
-
-/** @type {DOMPurify.Config} */
-const DEFAULT_MESSAGE_SANITIZE_CONFIG = Object.freeze({
-    RETURN_DOM: false,
-    RETURN_DOM_FRAGMENT: false,
-    RETURN_TRUSTED_TYPE: false,
-    MESSAGE_SANITIZE: true,
-    ADD_TAGS: ['custom-style'],
-});
-
-function hasOwnKeys(object) {
-    if (!object || typeof object !== 'object') {
-        return false;
-    }
-    for (const _ in object) {
-        if (Object.prototype.hasOwnProperty.call(object, _)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-function getCharacterNamePrefixRegex(chName) {
-    if (chName !== cachedCharNamePrefixKey || !cachedCharNamePrefixRe) {
-        cachedCharNamePrefixKey = chName;
-        cachedCharNamePrefixRe = new RegExp(`(^|\n)${escapeRegex(chName)}:`, 'g');
-    }
-    return cachedCharNamePrefixRe;
-}
-
-/**
- * Toggles element display without triggering jQuery's `getComputedStyle` layout flush.
- * @param {Element | null | undefined} element
- * @param {boolean} visible
- */
-function setElementDisplayVisible(element, visible) {
-    if (!(element instanceof HTMLElement)) {
-        return;
-    }
-    const nextDisplay = visible ? '' : 'none';
-    if (element.style.display !== nextDisplay) {
-        element.style.display = nextDisplay;
-    }
-}
-
-function finishMessageFormatting(input, mes = input?.text) {
-    if (!input) return '';
-    const { ch_name, isSystem, isUser } = input.context;
-    const { sanitizerOverrides } = input;
-    const hasOverrides = hasOwnKeys(sanitizerOverrides);
-    mesForShowdownParse = input.sourceText;
-    if (!isSystem) mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_REGEX, mes, input.context);
-
-    // Make sure reasoning strings are always shown, even if they include "<" or ">"
-    const reasoningPrefix = power_user.reasoning.prefix;
-    if (reasoningPrefix && reasoningPrefix.trim().length && mes.includes(reasoningPrefix)) {
-        mes = mes.replace(reasoningPrefix, escapeHtml(reasoningPrefix));
-    }
-    const reasoningSuffix = power_user.reasoning.suffix;
-    if (reasoningSuffix && reasoningSuffix.trim().length && mes.includes(reasoningSuffix)) {
-        mes = mes.replace(reasoningSuffix, escapeHtml(reasoningSuffix));
-    }
-
-    /** @type {Array<{ language: string; code: string }>} */
-    let shieldedCodeBlocks = [];
-    if (!isSystem && !power_user.encode_tags && !hasOverrides) {
-        const extracted = extractTopLevelFencedCodeBlocks(mes);
-        mes = extracted.text;
-        shieldedCodeBlocks = extracted.blocks;
-    }
-
-    if (power_user.auto_fix_generated_markdown) {
-        mes = fixMarkdown(mes, true);
-    }
-
-    if (!isSystem && power_user.encode_tags) {
-        if (canUseNegativeLookbehind()) {
-            ENCODE_TAGS_GT_RE ??= new RegExp('(?<!^|\\n\\s*)>', 'g');
-            ENCODE_TAGS_GT_RE.lastIndex = 0;
-            mes = mes.replaceAll('<', '&lt;').replace(ENCODE_TAGS_GT_RE, '&gt;');
-        } else {
-            mes = mes.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-        }
-    }
-
-    if (!isSystem) {
-        mes = wrapDialogueQuotesLinear(mes, { protectHtmlTags: !power_user.encode_tags });
-
-        if (mes.includes('\\begin{align*}')) {
-            mes = mes.replaceAll('\\begin{align*}', '$$');
-        }
-        if (mes.includes('\\end{align*}')) {
-            mes = mes.replaceAll('\\end{align*}', '$$');
-        }
-        mes = converter.makeHtml(mes);
-        if (mes.includes('\u0000')) {
-            mes = mes.replaceAll('\u0000', '\n');
-        }
-        mes = mes.trim();
-
-        if (mes.includes('<code')) {
-            CODE_AMP_RE.lastIndex = 0;
-            mes = mes.replace(CODE_AMP_RE, function (match) {
-                return match.replace(/&amp;/g, '&');
-            });
-        }
-
-        if (shieldedCodeBlocks.length > 0 && MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN)) {
-            mes = restoreFencedCodePlaceholders(mes, shieldedCodeBlocks, { prefixClasses: false });
-            shieldedCodeBlocks = [];
-        }
-
-        mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_MARKDOWN, mes, input.context);
-    }
-
-    if (!power_user.allow_name2_display && ch_name && !isUser && !isSystem) {
-        const nameRegex = getCharacterNamePrefixRegex(ch_name);
-        nameRegex.lastIndex = 0;
-        mes = mes.replace(nameRegex, '$1');
-    }
-
-    const config = hasOverrides
-        ? { ...DEFAULT_MESSAGE_SANITIZE_CONFIG, ...sanitizerOverrides }
-        : DEFAULT_MESSAGE_SANITIZE_CONFIG;
-    mes = encodeStyleTags(mes);
-    mes = sanitizeMessageHtml(mes, config);
-    mes = decodeStyleTags(mes, { prefix: '.mes_text ' });
-
-    if (shieldedCodeBlocks.length > 0) {
-        mes = restoreFencedCodePlaceholders(mes, shieldedCodeBlocks, { prefixClasses: true });
-    }
-
-    return mes;
-}
-
-/**
- * The ranges that a whole-text pass of finishMessageFormatting reads across lines, end exclusive.
- * @param {string} text
- * @returns {Array<[number, number]>}
- */
-function getMessageFormattingSpans(text) {
-    /** @type {Array<[number, number]>} */
-    const spans = [];
-    /** @param {RegExp} regex */
-    const add = regex => {
-        for (const match of text.matchAll(regex)) {
-            if (match[0].includes('\n')) spans.push([match.index, match.index + match[0].length]);
-        }
-    };
-    if (power_user.auto_fix_generated_markdown) add(MARKDOWN_FIX_PAIRS);
-    if (!power_user.encode_tags) add(MESSAGE_TAG_QUOTES);
-    add(MESSAGE_QUOTES);
-    // Only the first occurrence of a reasoning string is escaped.
-    for (const reasoningString of [power_user.reasoning.prefix, power_user.reasoning.suffix]) {
-        const first = reasoningString?.trim() ? text.indexOf(reasoningString) : -1;
-        if (first !== -1) spans.push([first, text.lastIndexOf(reasoningString) + reasoningString.length]);
-    }
-    return spans;
-}
-
-/**
- * Formats successive versions of one streaming message as top-level blocks. Joined by line breaks, the blocks are the
- * message's messageFormatting HTML, except that showdown numbers repeated heading ids per block. An unchanged block
- * keeps its HTML. Display hooks receive whole messages, so with any registered the message is one block.
- * @returns {(...args: Parameters<typeof messageFormatting>) => string[]}
- */
-export function createStreamingMessageFormatter() {
-    /** @type {string | null} */
-    let lastMes = null;
-    /** @type {string[]} */
-    let lastBlocks = [];
-    /** @type {Map<string, string>} */
-    let held = new Map();
-    return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
-        if (mes === lastMes) {
-            return lastBlocks;
-        }
-        const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
-        const text = input?.regex ? getRegexedString(input.text, input.regex.placement, input.regex.params) : input?.text;
-        const blocks = !input ? []
-            : MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_REGEX) || MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN)
-                ? [text]
-                : splitMessageBlocks(text, getMessageFormattingSpans(text));
-        /** @type {Map<string, string>} */
-        const next = new Map();
-        lastBlocks = blocks.map(block => {
-            const html = held.get(block) ?? finishMessageFormatting(input, block);
-            next.set(block, html);
-            return html;
-        });
-        held = next;
-        lastMes = mes;
-        return lastBlocks;
-    };
-}
-
-/**
- * Creates the writer of one streaming message's preview. Each write formats a version of the message text with
- * {@link createStreamingMessageFormatter} and writes the blocks that changed into the message's `.mes_text` as
- * transient content. A message that is not mounted is not written.
- * @returns {(messageId: number, text: string) => void}
- */
-export function createStreamingMesTextWriter() {
-    const format = createStreamingMessageFormatter();
-    const content = createBlockContent();
-    return (messageId, text) => {
-        const element = chatSurface.getMessageElement(messageId);
-        if (!element) {
-            return;
-        }
-        const { name, is_system, is_user } = chat[messageId];
-        writeStreamingMesText(element, content, format(text, name, is_system, is_user, messageId), {
-            fadeIn: power_user.stream_fade_in,
-        });
-    };
-}
-
-/**
- * Closes the emphasis, quotes and code fences a streaming text leaves open, so its preview renders them closed.
- * @param {string} text Display text of an unfinished reply.
- * @returns {string}
- */
-export function balanceStreamingMarkup(text) {
-    for (const mark of ['*', '"', '```', '~~~']) {
-        if (isOdd(countOccurrences(text, mark))) {
-            text = text.trimEnd() + (mark.length > 1 ? '\n' : '') + mark;
-        }
-    }
-    return text;
-}
-
-/**
- * Creates an Image element for the given API/model icon.
- * The image references the matching SVG file from `/img/` and includes a tooltip with API and model info.
- * The caller is responsible for appending the image to the DOM and optionally calling `SVGInject` on it.
- *
- * @param {string} apiName - API identifier matching an SVG file in /img/ (e.g. 'openai', 'openrouter', 'claude')
- * @param {string} [modelName=''] - Model name shown in the tooltip
- * @returns {HTMLImageElement} The image element (not yet in the DOM)
- */
-export function createModelIcon(apiName, modelName = '') {
-    const image = new Image();
-    image.classList.add('icon-svg');
-    image.src = `/img/${apiName}.svg`;
-    image.title = modelName ? `${apiName} - ${modelName}` : apiName;
-    return image;
-}
-
-/** @type {Map<string, SVGElement>} */
-const modelIconSvgCache = new Map();
-/** @type {Map<string, Promise<SVGElement | null>>} */
-const modelIconSvgPending = new Map();
-
-/**
- * Loads and injects a model SVG icon once per API name so virtualized message
- * remounts clone the cached `<svg>` synchronously without repeating `Image` loads
- * or `SVGInject` passes.
- * @param {string} apiName
- * @returns {Promise<SVGElement | null>}
- */
-function loadModelIconSvg(apiName) {
-    const cached = modelIconSvgCache.get(apiName);
-    if (cached) {
-        return Promise.resolve(cached);
-    }
-    const pending = modelIconSvgPending.get(apiName);
-    if (pending) {
-        return pending;
-    }
-    const promise = new Promise((resolve) => {
-        const image = createModelIcon(apiName);
-        image.onload = async function () {
-            try {
-                const host = document.createElement('div');
-                host.appendChild(image);
-                await SVGInject(image);
-                const injected = host.firstElementChild;
-                if (injected instanceof SVGElement) {
-                    injected.removeAttribute('title');
-                    modelIconSvgCache.set(apiName, injected);
-                    resolve(injected);
-                    return;
-                }
-            } catch (error) {
-                console.warn(`Failed to inject model icon for ${apiName}:`, error);
-            }
-            resolve(null);
-        };
-        image.onerror = () => resolve(null);
-    }).finally(() => {
-        modelIconSvgPending.delete(apiName);
-    });
-    modelIconSvgPending.set(apiName, promise);
-    return promise;
-}
-
-/**
- * Inserts or replaces an SVG icon adjacent to the provided message's timestamp.
- *
- * @param {JQuery<HTMLElement>} mes - The message element containing the timestamp where the icon should be inserted or replaced.
- * @param {ChatMessageExtra} extra - Contains the API and model details.
- */
-function insertSVGIcon(mes, extra) {
-    const apiName = extra?.api || '';
-    const root = mes?.[0];
-
-    if (!apiName || !(root instanceof HTMLElement)) {
-        return;
-    }
-
-    const tooltip = extra?.model ? `${apiName} - ${extra.model}` : apiName;
-    /** @param {Element} target @param {string} className @param {boolean} insertBefore @param {SVGElement} template */
-    const placeSvg = (target, className, insertBefore, template) => {
-        const svg = /** @type {SVGElement} */ (template.cloneNode(true));
-        svg.classList.add(className);
-        svg.setAttribute('title', tooltip);
-        const existing = insertBefore ? target.previousElementSibling : target.nextElementSibling;
-        if (existing?.classList.contains(className)) {
-            existing.replaceWith(svg);
-        } else if (insertBefore) {
-            target.before(svg);
-        } else {
-            target.after(svg);
-        }
-    };
-
-    const insertIcon = (className, targetSelector, insertBefore) => {
-        const target = root.querySelector(targetSelector);
-        if (!target) {
-            return;
-        }
-        const cached = modelIconSvgCache.get(apiName);
-        if (cached) {
-            placeSvg(target, className, insertBefore, cached);
-            return;
-        }
-        void loadModelIconSvg(apiName).then((template) => {
-            if (template) {
-                placeSvg(target, className, insertBefore, template);
-            }
-        });
-    };
-
-    insertIcon('timestamp-icon', '.timestamp', false);
-    insertIcon('thinking-icon', '.mes_reasoning_header_title', true);
-}
-
-/**
- * Re-renders a message block with updated content.
- * @param {number} messageId Message ID
- * @param {object} message Message object
- * @param {object} [options={}] Optional arguments
- * @param {boolean} [options.rerenderMessage=true] Whether to re-render the message content (inside <c>.mes_text</c>)
- */
-export function updateMessageBlock(messageId, message, { rerenderMessage = true } = {}) {
-    if (message && typeof message === 'object') {
-        formattedMessageHtmlCache.delete(message);
-    }
-    const messageElement = chatElement.find(`[mesid="${messageId}"]`);
-    if (messageElement.length === 0) {
-        return;
-    }
-    if (rerenderMessage) {
-        replaceMesTextHtmlWithRuntimePolicy(
-            /** @type {HTMLElement} */ (messageElement[0]),
-            getMessageTextHTML(message, { messageId }),
-        );
-    }
-
-    const { tokenRate } = formatGenerationTimer(message.gen_started, message.gen_finished, message.extra?.token_count);
-    updateMessageGenerationInfo(messageElement[0], message, tokenRate);
-    updateReasoningUI(messageElement);
-
-    appendMediaToMessage(message, messageElement);
-}
-
-// Accessors are installed on every message, including history outside the DOM.
-// They read the receiver's current array without capturing a message or its attachments.
-function legacyMediaAlias(name, collection, filter = () => true, select = item => item) {
-    return {
-        get() {
-            console.trace(`Attempting to GET an array-wrapped property '${name}'. Use the array property '${collection}' instead.`);
-            const values = this[collection];
-            return Array.isArray(values) ? values.filter(filter).map(select)[0] : undefined;
-        },
-        set() {
-            console.trace(`Attempting to SET an array-wrapped property '${name}'. Use the array property '${collection}' instead.`);
-        },
-        enumerable: false,
-        configurable: false,
-    };
-}
-
-const legacyMediaAliases = Object.entries({
-    file: legacyMediaAlias('file', 'files'),
-    image: legacyMediaAlias('image', 'media', item => item.type === MEDIA_TYPE.IMAGE, item => item.url),
-    video: legacyMediaAlias('video', 'media', item => item.type === MEDIA_TYPE.VIDEO, item => item.url),
-});
-
-/**
- * Ensures that the message media properties are arrays, adding getters/setters for single media items.
- * @param {ChatMessage} mes Message object
- */
-export function ensureMessageMediaIsArray(mes) {
-    function isPlainObjectProperty(obj, name) {
-        const descriptor = Object.getOwnPropertyDescriptor(obj, name);
-        return descriptor?.enumerable && descriptor.configurable && descriptor.writable;
-    }
-
-    /**
-     * Migrates image swipes from a single image property to an array.
-     * @param {ChatMessageExtra} obj
-     */
-    function migrateMediaToArray(obj) {
-        if (isPlainObjectProperty(obj, 'file')) {
-            if (!Array.isArray(obj.files)) {
-                obj.files = [];
-            }
-            const fileValue = obj.file;
-            delete obj.file;
-            if (fileValue) {
-                obj.files.push(fileValue);
-            }
-        }
-
-        if (Array.isArray(obj.image_swipes)) {
-            if (!Array.isArray(obj.media)) {
-                obj.media = [];
-            }
-            for (const swipe of obj.image_swipes) {
-                if (swipe && typeof swipe === 'string') {
-                    obj.media_display = MEDIA_DISPLAY.GALLERY;
-                    obj.media.push({ type: MEDIA_TYPE.IMAGE, url: swipe });
-                }
-            }
-            delete obj.image_swipes;
-        }
-
-        if (isPlainObjectProperty(obj, 'image')) {
-            if (!Array.isArray(obj.media)) {
-                obj.media = [];
-            }
-            const imageValue = obj.image;
-            delete obj.image;
-            if (imageValue && typeof imageValue === 'string') {
-                obj.media.push({ type: MEDIA_TYPE.IMAGE, url: imageValue });
-            }
-            if (obj.media_display === MEDIA_DISPLAY.GALLERY) {
-                const selectedIndex = obj.media.findIndex(t => t.url === imageValue);
-                if (selectedIndex > -1) {
-                    obj.media_index = selectedIndex;
-                }
-            }
-            obj.media = obj.media.filter((v, i, a) => i === a.findIndex(t => t.url === v.url));
-        }
-
-        if (isPlainObjectProperty(obj, 'video')) {
-            if (!Array.isArray(obj.media)) {
-                obj.media = [];
-            }
-            const videoValue = obj.video;
-            delete obj.video;
-            if (videoValue && typeof videoValue === 'string') {
-                obj.media.push({ type: MEDIA_TYPE.VIDEO, url: videoValue });
-            }
-        }
-    }
-
-    if (!mes || !mes.extra || typeof mes.extra !== 'object') {
-        return;
-    }
-
-    migrateMediaToArray(mes.extra);
-    for (const [name, descriptor] of legacyMediaAliases) {
-        if (!Object.getOwnPropertyDescriptor(mes.extra, name)?.get) {
-            Object.defineProperty(mes.extra, name, descriptor);
-        }
-    }
-}
-
-/**
- * Gets the media display setting for a message.
- * @param {ChatMessage} mes Message object
- * @returns {MEDIA_DISPLAY} Media display setting
- */
-export function getMediaDisplay(mes) {
-    const value = mes?.extra?.media_display || power_user.media_display || MEDIA_DISPLAY.LIST;
-    return Object.values(MEDIA_DISPLAY).includes(value) ? value : MEDIA_DISPLAY.LIST;
-}
-
-/**
- * Gets the media index for a message.
- * @param {ChatMessage} mes Message object
- * @returns {number} Media index
- */
-export function getMediaIndex(mes) {
-    if (!Array.isArray(mes?.extra?.media)) {
-        return 0;
-    }
-    const value = mes.extra?.media_index;
-    if (isNaN(value) || value < 0 || value >= mes.extra.media.length) {
-        return 0;
-    }
-    return value;
-}
-
-/**
- * Appends image or file to the message element.
- * @param {ChatMessage} mes Message object
- * @param {JQuery<HTMLElement>} messageElement Message element
- * @param {string} [scrollBehavior] Scroll behavior when adjusting scroll position
- */
-export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROLL_BEHAVIOR.ADJUST) {
-    ensureMessageMediaIsArray(mes);
-
-    const fileWrapper = messageElement.find('.mes_file_wrapper');
-    const mediaWrapper = messageElement.find('.mes_media_wrapper');
-
-    const hasMedia = Array.isArray(mes?.extra?.media) && mes.extra.media.length > 0;
-    const hasFiles = Array.isArray(mes?.extra?.files) && mes.extra.files.length > 0;
-    const mediaDisplay = hasMedia ? getMediaDisplay(mes) : null;
-    const hideMessageText = hasMedia && mes?.extra?.inline_image === false;
-
-    const mediaBlocks = [];
-    const mediaPromises = [];
-
-    const shouldScroll = (hasMedia || hasFiles) && scrollBehavior !== SCROLL_BEHAVIOR.NONE;
-    const chatHeight = shouldScroll && scrollBehavior !== SCROLL_BEHAVIOR.KEEP ? getChatScrollHeight() : 0;
-    const scrollPosition = shouldScroll ? getChatScrollTop() : 0;
-    const doAdjustScroll = () => {
-        if (!shouldScroll || !chatElement[0].contains(messageElement[0])) return;
-        if (scrollBehavior === SCROLL_BEHAVIOR.KEEP) {
-            setChatScrollTop(scrollPosition);
-            return;
-        }
-        const newChatHeight = getChatScrollHeight();
-        const diff = newChatHeight - chatHeight;
-        setChatScrollTop(scrollPosition + diff);
-    };
-
-    // Set media display attribute
-    messageElement.attr('data-media-display', mediaDisplay);
-    // Toggle text visibility
-    messageElement.find('.mes_text').toggleClass('inline_media', hideMessageText);
-
-    /**
-     * Appends a single image attachment to the message element.
-     * @param {MediaAttachment} attachment Image attachment object
-     * @param {number} index Index of the image attachment
-     * @returns {JQuery<HTMLElement>} The appended image container element
-     */
-    function appendImageAttachment(attachment, index) {
-        const template = cloneTemplateElement('#message_image_template', '.mes_img_container');
-        template.attr('data-index', index);
-
-        const image = template.find('.mes_img');
-        image.attr('src', attachment.url);
-        image.attr('title', attachment.title || mes.extra.title || '');
-        mediaPromises.push(new Promise((resolve) => {
-            function onLoad() {
-                image.removeAttr('alt');
-                image.removeClass('error');
-                resolve();
-            }
-            function onError() {
-                image.attr('alt', '');
-                image.addClass('error');
-                resolve();
-            }
-            if (image.prop('complete')) {
-                onLoad();
-            } else {
-                image.off('load').on('load', onLoad);
-                image.off('error').on('error', onError);
-            }
-        }));
-
-        mediaBlocks.push(template);
-        return template;
-    }
-
-    /**
-     * Appends a single video attachment to the message element.
-     * @param {MediaAttachment} attachment Video attachment object
-     * @param {number} index Index of the video attachment
-     * @returns {JQuery<HTMLElement>} The appended video container element
-     */
-    function appendVideoAttachment(attachment, index) {
-        const template = cloneTemplateElement('#message_video_template', '.mes_video_container');
-        template.attr('data-index', index);
-
-        const video = template.find('.mes_video');
-        video.attr('src', attachment.url);
-        video.attr('title', attachment.title || mes.extra.title || '');
-        mediaPromises.push(new Promise((resolve) => {
-            function onLoad() {
-                resolve();
-            }
-            function onError() {
-                video.addClass('error');
-                resolve();
-            }
-            if (video.prop('readyState') >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-                onLoad();
-            } else {
-                video.off('loadeddata').on('loadeddata', onLoad);
-                video.off('error').on('error', onError);
-            }
-        }));
-
-        mediaBlocks.push(template);
-        return template;
-    }
-
-    /**
-     * Appends a single audio attachment to the message element.
-     * @param {MediaAttachment} attachment Audio attachment object
-     * @param {number} index Index of the audio attachment
-     * @returns {JQuery<HTMLElement>} The appended audio container element
-     */
-    function appendAudioAttachment(attachment, index) {
-        const template = cloneTemplateElement('#message_audio_template', '.mes_audio_container');
-        template.attr('data-index', index);
-        const audio = template.find('.mes_audio');
-        audio.attr('src', attachment.url);
-        audio.attr('title', attachment.title || mes.extra.title || '');
-
-        mediaPromises.push(new Promise((resolve) => {
-            function onLoad() {
-                resolve();
-            }
-            function onError() {
-                audio.addClass('error');
-                resolve();
-            }
-            if (audio.prop('readyState') >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-                onLoad();
-            } else {
-                audio.off('loadeddata').on('loadeddata', onLoad);
-                audio.off('error').on('error', onError);
-            }
-        }));
-
-        new AudioPlayer(audio.get(0), template.get(0));
-
-        mediaBlocks.push(template);
-        return template;
-    }
-
-    /**
-     * Appends a media attachment to the message element.
-     * @param {MediaAttachment} attachment Media attachment object
-     * @param {number} index Index of the media attachment
-     * @returns {JQuery<HTMLElement>} The appended media container element
-     */
-    function appendMediaAttachment(attachment, index) {
-        if (!attachment.type) {
-            attachment.type = MEDIA_TYPE.IMAGE;
-        }
-        switch (attachment.type) {
-            case MEDIA_TYPE.IMAGE:
-                return appendImageAttachment(attachment, index);
-            case MEDIA_TYPE.VIDEO:
-                return appendVideoAttachment(attachment, index);
-            case MEDIA_TYPE.AUDIO:
-                return appendAudioAttachment(attachment, index);
-        }
-
-        console.warn(`Unknown media type: ${attachment.type}, defaulting to image.`, attachment);
-        return appendImageAttachment(attachment, index);
-    }
-
-    /**
-     * Saves the current playback times of media elements in the message.
-     * @returns {Map<string, MediaState>} Media playback times by source URL
-     */
-    function saveMediaStates() {
-        const states = new Map();
-        const media = mediaWrapper.find('video, audio');
-        media.each((_, element) => {
-            if (element instanceof HTMLMediaElement) {
-                if (!element.currentSrc || element.readyState === HTMLMediaElement.HAVE_NOTHING) {
-                    return;
-                }
-                const state = { currentTime: element.currentTime, paused: element.paused };
-                states.set(element.currentSrc, state);
-            }
-        });
-        return states;
-    }
-
-    /**
-     * Restores the playback times of media elements in the message.
-     * @param {Map<string, MediaState>} states Media playback times by source URL
-     */
-    function restoreMediaStates(states) {
-        const media = mediaWrapper.find('video, audio');
-        media.each((_, element) => {
-            if (element instanceof HTMLMediaElement) {
-                const restoreState = () => {
-                    if (!states.has(element.currentSrc)) {
-                        return;
-                    }
-                    const state = states.get(element.currentSrc);
-                    element.currentTime = state.currentTime;
-                    if (!state.paused) {
-                        element.play();
-                    }
-                };
-                if (element.readyState < HTMLMediaElement.HAVE_METADATA) {
-                    element.addEventListener('loadedmetadata', () => restoreState(), { once: true });
-                } else {
-                    restoreState();
-                }
-            }
-        });
-    }
-
-    // Add media gallery to message
-    if (hasMedia && mediaDisplay === MEDIA_DISPLAY.GALLERY) {
-        const mediaIndex = getMediaIndex(mes);
-        const selectedMedia = mes.extra.media[mediaIndex];
-
-        const galleryControls = cloneTemplateElement('#message_gallery_controls', '.mes_img_swipes');
-        const counter = galleryControls.find('.mes_img_swipe_counter');
-        counter.text(`${mediaIndex + 1}/${mes.extra.media.length}`);
-
-        const template = appendMediaAttachment(selectedMedia, mediaIndex);
-        template.addClass('img_swipes');
-        template.append(galleryControls);
-    }
-
-    // Add media as a list to message
-    if (hasMedia && mediaDisplay === MEDIA_DISPLAY.LIST) {
-        for (let index = 0; index < mes.extra.media.length; index++) {
-            const attachment = mes.extra.media[index];
-            appendMediaAttachment(attachment, index);
-        }
-    }
-
-    // Remove existing file containers
-    fileWrapper.empty();
-
-    // Add files to message
-    if (hasFiles) {
-        for (let index = 0; index < mes.extra.files.length; index++) {
-            const file = mes.extra.files[index];
-            const template = cloneTemplateElement('#message_file_template', '.mes_file_container');
-            template.attr('data-index', index);
-            template.find('.mes_file_name').text(file.name).attr('title', file.name);
-            template.find('.mes_file_size').text(humanFileSize(file.size)).attr('title', file.size);
-            fileWrapper.append(template);
-        }
-    }
-
-    // Early return if no media
-    if (!hasMedia) {
-        mediaWrapper.empty();
-        doAdjustScroll();
-        return;
-    }
-
-    // TODO: Consider making this awaitable
-    Promise.race([Promise.all(mediaPromises), delay(debounce_timeout.short)]).then(() => {
-        const states = saveMediaStates();
-        mediaWrapper.empty().append(mediaBlocks);
-        restoreMediaStates(states);
-        doAdjustScroll();
-    });
-}
-
-export function addCopyToCodeBlocks(messageElement) {
-    const coordinator = getCodeHighlightCoordinator();
-    const codeBlocks = $(messageElement).find('pre code');
-    for (let i = 0; i < codeBlocks.length; i++) {
-        const codeBlock = codeBlocks.get(i);
-        if (!codeBlock || !(codeBlock instanceof HTMLElement)) {
-            continue;
-        }
-        // Skip code blocks already hidden and claimed by interactive HTML preview.
-        if (codeBlock.parentElement?.hidden === true) {
-            continue;
-        }
-
-        if (codeBlock.querySelector('.code-copy')) {
-            continue;
-        }
-
-        const ensureCopyButton = () => {
-            if (codeBlock.querySelector('.code-copy')) {
-                return;
-            }
-
-            const copyButton = document.createElement('i');
-            copyButton.classList.add('fa-solid', 'fa-copy', 'code-copy', 'interactable');
-            copyButton.title = t`Copy code`;
-            copyButton.dataset.i18n = '[title]Copy code';
-            codeBlock.appendChild(copyButton);
-            copyButton.addEventListener('click', async function (e) {
-                e.stopPropagation();
-                const text = codeBlock.textContent;
-                await copyText(text);
-                toastr.info(t`Copied!`, '', { timeOut: 2000 });
-            });
-        };
-
-        if (codeBlock.classList.contains('hljs') || codeBlock.dataset.ttHljsState === 'done') {
-            ensureCopyButton();
-            continue;
-        }
-
-        coordinator.request(codeBlock, { afterHighlight: ensureCopyButton });
-    }
-}
-
-/**
- * Shows or hides the Prompt display button
- * @param {ChatMessage} message Message object
- * @param {object} options Options
- * @param {number} [options.messageId] Message ID
- * @param {JQuery<HTMLElement>} [options.messageElement] Message element
- * @return {void}
- */
-function updateMessageItemizedPromptButton(message, { messageId = chat.indexOf(message), messageElement = chatElement.find(`.mes[mesid="${messageId}"]`) }) {
-    if (!message.is_user && hasItemizedPromptForMessage(messageId)) {
-        const promptButton = messageElement[0]?.querySelector('.mes_prompt');
-        if (promptButton instanceof HTMLElement) {
-            promptButton.style.display = '';
-        }
-    }
-}
-
-/** @param {ChatMessage} message @param {number} messageId @returns {string | null} */
-function getToolMessageHTML(message, messageId) {
-    if (message.role !== 'tool') {
-        return null;
-    }
-
-    for (let index = messageId - 1; index >= 0; index--) {
-        const calls = chat[index]?.tool_calls;
-        const call = Array.isArray(calls) && calls.find(call => call.id === message.tool_call_id);
-        if (call) {
-            return ToolManager.formatToolInvocationMessage([{
-                ...call,
-                result: message.extra?.display_text ?? message.mes,
-            }]);
-        }
-    }
-    return null;
-}
-
-/** The message owns its display source and sanitizer policy in both execution modes. */
-function getMessageFormattingArgs(message, messageId) {
-    const isToolFloor = message.is_system === true
-        && message.is_user !== true
-        && Array.isArray(message.extra?.tool_invocations);
-    const text = isToolFloor
-        ? ToolManager.formatToolInvocationMessage(readLegacyToolInvocations(message, messageId).invocations)
-        : (message.extra?.display_text || message.mes);
-    return [
-        text,
-        isToolFloor ? systemUserName : message.name,
-        isToolFloor || message.is_system,
-        message.is_user,
-        messageId,
-        message.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {},
-    ];
-}
-
-/** @param {ChatMessage} message @param {{ messageId?: number }} options */
-function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
-    const toolHtml = getToolMessageHTML(message, messageId);
-    if (toolHtml !== null) {
-        return toolHtml;
-    }
-    const args = getMessageFormattingArgs(message, messageId);
-    const depth = getNonSystemDepth(messageId);
-    const cached = lastFinalFormattedMessage;
-    if (
-        cached
-        && cached.message === message
-        && cached.messageId === messageId
-        && cached.depth === depth
-        && cached.text === args[0]
-        && cached.name === args[1]
-        && Boolean(cached.isSystem) === Boolean(args[2])
-        && Boolean(cached.isUser) === Boolean(args[3])
-    ) {
-        lastFinalFormattedMessage = null;
-        return cached.html;
-    }
-    const text = args[0];
-    const canCache = Boolean(message && typeof message === 'object')
-        && typeof text === 'string'
-        && !text.includes('{{')
-        && !hasOwnKeys(args[5])
-        && !MessageFormatter.hasAnyHooks();
-    let cacheSig = '';
-    if (canCache) {
-        cacheSig = buildMessageFormatCacheSignature(messageId, depth, text, args[1], Boolean(args[2]), Boolean(args[3]));
-        const entry = formattedMessageHtmlCache.get(message);
-        if (entry && entry.sig === cacheSig) {
-            return entry.html;
-        }
-    }
-    const html = messageFormatting(...args);
-    if (canCache) {
-        formattedMessageHtmlCache.set(message, { sig: cacheSig, html });
-    }
-    return html;
-}
-
-/**
- * Batch formatting uses the same preparation and completion as messageFormatting.
- * Regex execution stays asynchronous only when no `BEFORE_REGEX` hook is registered;
- * otherwise each message runs synchronously end-to-end so hooks carrying per-turn or
- * microtask-scoped state across stages never lose it across an `await` or interleave.
- * @param {{ messages: ChatMessage[]; messageIds: number[]; detailIds?: number[]; isCurrent: () => boolean }} input
- * @returns {Promise<Map<number, { messageHtml: string; preparedReasoning?: ReturnType<typeof prepareReasoningDisplay> }>>}
- */
-async function prepareMessageContent({ messages, messageIds, detailIds = messageIds, isCurrent }) {
-    const startEpoch = MessageFormatter.epoch;
-    const results = new Map();
-    let start = performance.now();
-    const shouldStop = () => !isCurrent() || MessageFormatter.epoch !== startEpoch;
-    async function prepareEach(items, prepare) {
-        for (const item of items) {
-            if (shouldStop()) return;
-            prepare(item);
-            if (performance.now() - start > 8) {
-                await delay(0);
-                start = performance.now();
-            }
-        }
-    }
-
-    if (MessageFormatter.hasHooks(MessageFormatter.stage.BEFORE_REGEX)) {
-        await prepareEach(messageIds, messageId => {
-            const message = messages[messageId];
-            if (!message) return;
-            const messageHtml = getToolMessageHTML(message, messageId)
-                ?? messageFormatting(...getMessageFormattingArgs(message, messageId));
-            results.set(messageId, { messageHtml });
-        });
-    } else {
-        const entries = messageIds.map(messageId => {
-            const message = messages[messageId];
-            const html = getToolMessageHTML(message, messageId);
-            const input = html === null ? prepareMessageFormatting(...getMessageFormattingArgs(message, messageId)) : null;
-            const capturedDepth = input?.regex ? input.regex.params.depth : getNonSystemDepth(messageId);
-            return { messageId, message, html, input, capturedDepth };
-        });
-        const requests = entries.filter(entry => entry.input?.regex)
-            .map(({ input }) => ({ rawString: input.text, ...input.regex }));
-        const texts = await getRegexedStringBatchAsync(requests);
-        let regexIndex = 0;
-
-        await prepareEach(entries, ({ messageId, message, html, input, capturedDepth }) => {
-            const messageHtml = html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text);
-            if (
-                html === null
-                && input
-                && message
-                && messages[messageId] === message
-                && typeof message === 'object'
-                && typeof input.sourceText === 'string'
-                && !input.sourceText.includes('{{')
-                && !hasOwnKeys(input.sanitizerOverrides)
-                && !MessageFormatter.hasAnyHooks()
-            ) {
-                const { ch_name, isSystem, isUser } = input.context;
-                const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser));
-                formattedMessageHtmlCache.set(message, { sig, html: messageHtml });
-            }
-            results.set(messageId, { messageHtml });
-        });
-    }
-    // Keep body hooks ahead of reasoning hooks, but do not parse every long thought in one DOM commit.
-    await prepareEach(detailIds, messageId => {
-        const message = messages[messageId];
-        const entry = results.get(messageId);
-        if (!message || !entry) return;
-        const prepared = prepareReasoningDisplay(message, messageId);
-        if (prepared) entry.preparedReasoning = prepared;
-    });
-    // A late hook registered while this batch awaited the regex worker or a frame yield must
-    // not be skipped for messages that are about to mount with pre-hook output.
-    if (isCurrent() && MessageFormatter.epoch !== startEpoch) {
-        const isLive = (/** @type {number} */ messageId) => messages[messageId] !== undefined;
-        return prepareMessageContent({
-            messages,
-            messageIds: messageIds.filter(isLive),
-            detailIds: detailIds.filter(isLive),
-            isCurrent,
-        });
-    }
-    return results;
-}
-
-/** @type {WeakMap<ChatMessage, Array<ChatToolCall & { result?: string, error?: boolean }>>} */
-const pendingToolInvocations = new WeakMap();
-
-/** @param {ChatMessage} ownerMessage */
-function refreshToolCallUI(ownerMessage) {
-    const ownerId = chat.indexOf(ownerMessage);
-    const element = ownerId >= 0 ? chatSurface.getMessageElement(ownerId) : null;
-    if (element instanceof HTMLElement) {
-        try {
-            updateToolCallUI($(element), ownerId);
-        } catch (error) {
-            console.error('Failed to refresh pending tool calls:', error);
-        }
-    }
-}
-
-/** @param {ChatMessage} ownerMessage @param {ChatToolCall[]} calls */
-function showPendingToolCalls(ownerMessage, calls) {
-    pendingToolInvocations.set(ownerMessage, calls.map(call => ({ ...call })));
-    refreshToolCallUI(ownerMessage);
-}
-
-/** @param {ChatMessage} ownerMessage @param {import('./scripts/tool-calling.js').ToolInvocation} invocation */
-function completePendingToolCall(ownerMessage, invocation) {
-    const call = pendingToolInvocations.get(ownerMessage)?.find(call => call.id === invocation.id);
-    if (!call) {
-        console.error(`Pending tool call "${invocation.id}" is missing`);
-        return;
-    }
-    Object.assign(call, { result: invocation.result, error: invocation.error === true });
-    refreshToolCallUI(ownerMessage);
-}
-
-/** @param {ChatMessage} ownerMessage */
-function clearPendingToolCalls(ownerMessage) {
-    if (pendingToolInvocations.delete(ownerMessage)) {
-        refreshToolCallUI(ownerMessage);
-    }
-}
-
-function handleToolInvocationError(ownerMessage, error) {
-    clearPendingToolCalls(ownerMessage);
-    if (error instanceof LegacyMcpOutcomeUnknownError) {
-        toastr.warning(
-            `One or more tools in this batch may have executed, but an MCP result is unknown. TauriTavern did not retry or save a partial tool turn. Check the MCP server and affected systems before trying again.\n\n${error.message}`,
-            'MCP tool result unknown',
-            { timeOut: 0, extendedTimeOut: 0, closeButton: true },
-        );
-    }
-}
-
-/** @param {JQuery<HTMLElement>} messageElement @param {number} messageId */
-function updateToolCallUI(messageElement, messageId) {
-    const host = /** @type {HTMLElement & { __ttToolProjectionHtml?: string }} */ (messageElement.find('.mes_tool_calls')[0]);
-    if (!(host instanceof HTMLElement)) {
-        throw new Error(`Message ${messageId} is missing its tool-call projection host`);
-    }
-
-    const invocations = pendingToolInvocations.get(chat[messageId]) ?? [];
-    const html = invocations.length > 0 ? ToolManager.formatToolInvocationMessage(invocations) : '';
-    if (host.__ttToolProjectionHtml !== html) {
-        host.innerHTML = html;
-        host.__ttToolProjectionHtml = html;
-    }
-    host.hidden = invocations.length === 0;
-    host.setAttribute('aria-busy', invocations.length > 0 ? 'true' : 'false');
-}
-
-/**
- * Adds a single message to the chat.
- * @param {ChatMessage} mes Message object
- * @param {object} [options] Options
- * @param {string} [options.type=undefined|'swipe'] Deprecated. Use updateMessageElement instead.
- * @param {number} [options.insertAfter=null] Message ID to insert the new message after
- * @param {boolean} [options.scroll=true] Whether to scroll to the new message
- * @param {number} [options.insertBefore=null] Message ID to insert the new message before
- * @param {number} [options.forceId=null] Force the message ID
- * @param {boolean} [options.showSwipes=true] Whether to refresh the swipe buttons.
- * @param {boolean} [options.transient=false] Whether content is still being generated.
- * @returns {JQuery<HTMLElement>} The newly added message element
- */
-export function addOneMessage(mes, { type = undefined, insertAfter = null, scroll = true, insertBefore = null, forceId = null, showSwipes = true, transient = false } = {}) {
-    // Callers push the new message to chat before calling addOneMessage
-    const messageId = (() => {
-        if (typeof forceId === 'number') {
-            return forceId;
-        }
-        if (typeof insertBefore === 'number') {
-            return insertBefore - 1;
-        }
-        if (typeof insertAfter === 'number') {
-            return insertAfter + 1;
-        }
-        const index = chat.indexOf(mes);
-        if (index !== -1) {
-            return index;
-        }
-        return chat.length - 1;
-    })();
-
-    let messageElement;
-
-    if (type === 'swipe') {
-        // Forbidden black magic
-        // This allows to use "continue" on user messages
-        mes.swipe_id ??= 0;
-        mes.swipes ??= [mes.mes];
-        //This keeps listeners intact.
-        messageElement = chatElement.find(`[mesid="${messageId}"]`);
-        updateMessageElement(mes, { messageId, messageElement, adjustMediaScroll: scroll ? SCROLL_BEHAVIOR.ADJUST : SCROLL_BEHAVIOR.NONE, transient });
-    } else {
-        reconcileMountedChatSurface({
-            includeMessageIds: [messageId],
-            materializeOptionsByMessageId: new Map([[
-                messageId,
-                { adjustMediaScroll: scroll ? SCROLL_BEHAVIOR.ADJUST : SCROLL_BEHAVIOR.NONE, transient },
-            ]]),
-        });
-        messageElement = $(chatSurface.getMessageElement(messageId));
-    }
-
-    if (showSwipes) refreshActiveSwipeButtons([messageId]);
-    // Don't scroll if not inserting last
-    if (!insertAfter && !insertBefore && scroll) {
-        scrollChatToBottom({ waitForFrame: true });
-    }
-
-    applyCharacterTagsToMessageDivs({ mesIds: messageId });
-    updateEditArrowClasses();
-    return messageElement;
-}
-
-/**
- * Creates the element of a single message as if it were the last message or at forceMesId
- * @param {ChatMessage} mes Message object
- * @param {object} [options] Options
- * @param {number} [options.messageId=chat.length - 1] Force the message ID
- * @param {JQuery<HTMLElement>} [options.messageElement=messageTemplate.clone()] This message element will be updated with the ChatMessage object.
- * @param {SCROLL_BEHAVIOR} [options.adjustMediaScroll=SCROLL_BEHAVIOR.NONE] Scroll behavior option passed to appendMediaToMessage.
- * @param {string} [options.messageHtml] Fully formatted message body.
- * @param {ReturnType<typeof prepareReasoningDisplay>} [options.preparedReasoning]
- * @param {boolean} [options.transient=false] Whether to defer content processors and runtimes.
- * @returns {JQuery<HTMLElement>} Rendered HTMLElement.
- */
-export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement, adjustMediaScroll = SCROLL_BEHAVIOR.NONE, messageHtml, preparedReasoning, transient = false } = {}) {
-    const isFreshTemplate = messageElement === undefined;
-    if (isFreshTemplate) {
-        const templateRoot = messageTemplate[0];
-        messageElement = templateRoot ? $(/** @type {HTMLElement} */ (templateRoot.cloneNode(true))) : messageTemplate.clone();
-    }
-    let avatarImg = getThumbnailUrl('persona', user_avatar);
-
-    //for non-user messages
-    if (!mes.is_user) {
-        if (mes.force_avatar) {
-            avatarImg = mes.force_avatar;
-        } else if (this_chid === undefined) {
-            avatarImg = system_avatar;
-        } else if (characters[this_chid] && characters[this_chid].avatar !== 'none') {
-            avatarImg = getThumbnailUrl('avatar', characters[this_chid].avatar);
-        } else {
-            avatarImg = default_avatar;
-        }
-        //old processing:
-        //if message is from system, use the name provided in the message JSONL to proceed,
-        //if not system message, use name2 (char's name) to proceed
-        //characterName = mes.is_system || mes.force_avatar ? mes.name : name2;
-    } else if (mes.is_user && mes.force_avatar) {
-        // Special case for persona images.
-        avatarImg = mes.force_avatar;
-    }
-    const timestamp = formatMessageTimestampCached(mes.send_date);
-    const messageHTML = messageHtml ?? getMessageTextHTML(mes, { messageId });
-    const bookmarkLink = mes?.extra?.bookmark_link;
-    const tokenCount = mes.extra?.token_count;
-    const { timerValue, timerTitle, tokenRate } = formatGenerationTimer(mes.gen_started, mes.gen_finished, mes.extra?.token_count, mes.extra?.reasoning_duration, mes.extra?.time_to_first_token);
-
-    const root = messageElement[0];
-    root.setAttribute('mesid', String(messageId));
-    root.setAttribute('swipeid', String(mes.swipe_id ?? 0));
-    root.setAttribute('ch_name', String(mes.name ?? ''));
-    root.setAttribute('is_user', String(Boolean(mes.is_user)));
-    root.setAttribute('is_system', String(!!mes.is_system));
-    if (bookmarkLink !== undefined && bookmarkLink !== null) {
-        root.setAttribute('bookmark_link', String(bookmarkLink));
-    } else if (!isFreshTemplate) {
-        root.removeAttribute('bookmark_link');
-    }
-    root.setAttribute('force_avatar', String(!!mes.force_avatar));
-    root.setAttribute('timestamp', timestamp);
-    root.setAttribute('type', String(mes.extra?.type ?? ''));
-
-    const avatarEl = root.querySelector('.avatar img');
-    if (avatarEl instanceof HTMLImageElement) {
-        avatarEl.setAttribute('src', avatarImg);
-        avatarEl.addEventListener('error', function () {
-            this.style.display = 'none';
-            if (this.parentElement) {
-                this.parentElement.innerHTML = '<div class="missing-avatar fa-solid fa-user-slash"></div>';
-            }
-        }, { once: true });
-    }
-    const author = root.querySelector('.name_text');
-    if (author) author.textContent = mes.name ?? '';
-    const timestampEl = root.querySelector('.timestamp');
-    if (timestampEl) {
-        timestampEl.textContent = timestamp;
-        timestampEl.setAttribute('title', `${mes.extra?.api ? mes.extra.api + ' - ' : ''}${mes.extra?.model ?? ''}`);
-    }
-    const number = root.querySelector('.mesIDDisplay');
-    if (number) number.textContent = `#${messageId}`;
-    setAriaRelation(root, 'labelledby', author, number);
-    const actions = root.querySelector('.extraMesButtons');
-    setAriaRelation(root.querySelector('.extraMesButtonsHint'), 'controls', actions);
-    setAriaRelation(root.querySelector('.del_checkbox'), 'describedby', author, number);
-    if (tokenCount) {
-        const tokenEl = root.querySelector('.tokenCounterDisplay');
-        if (tokenEl) tokenEl.textContent = `${tokenCount}t`;
-    }
-    if (mes.title) root.setAttribute('title', mes.title);
-    if (timerValue) {
-        const timerEl = root.querySelector('.mes_timer');
-        if (timerEl) {
-            timerEl.setAttribute('title', timerTitle);
-            timerEl.textContent = timerValue;
-        }
-    }
-    updateMessageGenerationInfo(root, mes, tokenRate);
-    bookmarkLink && updateBookmarkDisplay(messageElement);
-
-    if (mes.extra?.bias) {
-        const bias = messageFormatting(mes.extra.bias, '', false, false, -1, {}, false);
-        const biasEl = root.querySelector('.mes_bias');
-        if (biasEl) biasEl.innerHTML = bias;
-    }
-
-    const hasReasoningState = Boolean(
-        preparedReasoning
-        || mes.extra?.reasoning
-        || mes.extra?.reasoning_duration
-        || mes.extra?.reasoning_display_text,
-    );
-    if (!isFreshTemplate || hasReasoningState) {
-        updateReasoningUI(messageElement, { preparedReasoning });
-    }
-    if (!isFreshTemplate || pendingToolInvocations.has(chat[messageId])) {
-        updateToolCallUI(messageElement, messageId);
-    }
-
-    if (power_user.timestamp_model_icon && mes.extra?.api) {
-        insertSVGIcon(messageElement, mes.extra);
-    }
-
-    const isSmallSys = mes?.extra?.isSmallSys === true || mes.role === 'tool';
-    const isToolCall = mes.role === 'tool' || Array.isArray(mes?.extra?.tool_invocations);
-    if (isSmallSys || !isFreshTemplate) root.classList.toggle('smallSysMes', isSmallSys);
-    if (isToolCall || !isFreshTemplate) root.classList.toggle('toolCall', isToolCall);
-    if (mes.role === 'tool') {
-        root.setAttribute('data-message-role', 'tool');
-    } else if (!isFreshTemplate) {
-        root.removeAttribute('data-message-role');
-    }
-
-    updateMessageItemizedPromptButton(mes, { messageId, messageElement });
-
-    const extra = mes.extra;
-    const hasExtraMediaOrFiles = Boolean(
-        extra && (
-            (Array.isArray(extra.media) && extra.media.length > 0)
-            || (Array.isArray(extra.files) && extra.files.length > 0)
-            || (Array.isArray(extra.image_swipes) && extra.image_swipes.length > 0)
-            || Object.getOwnPropertyDescriptor(extra, 'image')?.enumerable
-            || Object.getOwnPropertyDescriptor(extra, 'video')?.enumerable
-            || Object.getOwnPropertyDescriptor(extra, 'file')?.enumerable
-        ),
-    );
-    if (!isFreshTemplate || hasExtraMediaOrFiles || adjustMediaScroll !== SCROLL_BEHAVIOR.NONE) {
-        appendMediaToMessage(mes, messageElement, adjustMediaScroll);
-    }
-    const replaceContent = transient ? replaceTransientMesTextHtmlWithRuntimePolicy : replaceMesTextHtmlWithRuntimePolicy;
-    replaceContent(
-        /** @type {HTMLElement} */ (root),
-        messageHTML,
-    );
-    // Set the swipes counter for all non-user messages.
-    if (!mes.is_user && mes.role !== 'tool') {
-        updateSwipeCounter(messageId, { message: mes, messageElement });
-    }
-
-    return messageElement;
-}
-
-/**
- * Returns the URL of the avatar for the given character Id.
- * @param {number|string} characterId Character Id
- * @returns {string} Avatar URL
- */
-export function getCharacterAvatar(characterId) {
-    const character = characters[characterId];
-    const avatarImg = character?.avatar;
-
-    if (!avatarImg || avatarImg === 'none') {
-        return default_avatar;
-    }
-
-    return formatCharacterAvatar(avatarImg);
-}
-
-export function formatCharacterAvatar(characterAvatar) {
-    return `characters/${characterAvatar}`;
-}
-
-function shouldCountMessageTokens() {
-    return power_user.message_token_count_enabled || power_user.message_token_rate_enabled;
-}
-
-let chatBottomFrame = null;
-
-function cancelChatBottomFrame() {
-    // Animation frame IDs can wrap to zero.
-    if (chatBottomFrame !== null) cancelAnimationFrame(chatBottomFrame);
-    chatBottomFrame = null;
-}
-
-/**
- * Scrolls the chat to the bottom if configured to do so.
- * @param {object} [options] Options
- * @param {boolean} [options.waitForFrame] If true, waits for the animation frame before scrolling
- */
-export function scrollChatToBottom({ waitForFrame } = {}) {
-    if (!power_user.auto_scroll_chat_to_bottom) {
-        return;
-    }
-
-    const doScroll = () => {
-        let position = getChatScrollHeight();
-
-        if (power_user.waifuMode) {
-            const lastMessage = chatElement.find('.mes.last_mes');
-            if (lastMessage.length) {
-                const lastMessagePosition = lastMessage.position().top;
-                position = getChatScrollTop() + lastMessagePosition;
-            }
-        }
-
-        setChatScrollTop(position);
-        chatBottomFrame = null;
-    };
-
-    cancelChatBottomFrame();
-
-    if (!waitForFrame) {
-        doScroll();
-        return;
-    }
-
-    // This prevents layout thrashing.
-    // https://developer.mozilla.org/en-US/docs/Web/API/Window/requestAnimationFrame#return_value
-    // https://gist.github.com/paulirish/5d52fb081b3570c81e3a#file-what-forces-layout-md
-    chatBottomFrame = requestAnimationFrame(doScroll);
-}
-
-/**
- * @deprecated Function is not needed anymore, as the new signature of substituteParams is more flexible.
- *
- * Substitutes {{macro}} parameters in a string.
- * @returns {string} The string with substituted parameters.
- */
-export function substituteParamsExtended(content, additionalMacro = {}, postProcessFn = (x) => x) {
-    return substituteParams(content, { dynamicMacros: additionalMacro, postProcessFn });
-}
-
-/**
- * Substitutes {{macro}} parameters in a string.
- * @param {string} content - The string to substitute parameters in.
- * @param {string} [_name1] - The name of the user. Uses global name1 if not provided.
- * @param {string} [_name2] - The name of the character. Uses global name2 if not provided.
- * @param {string} [_original] - The original message for {{original}} substitution.
- * @param {string} [_group] - The group members list for {{group}} substitution.
- * @param {boolean} [_replaceCharacterCard] - Whether to replace character card macros.
- * @param {Record<string,any>} [additionalMacro] - Additional environment variables for substitution.
- * @param {(x: string) => string} [postProcessFn] - Post-processing function for each substituted macro.
- * @returns {string} The string with substituted parameters.
- */
-export function substituteParamsLegacy(content, _name1, _name2, _original, _group, _replaceCharacterCard = true, additionalMacro = {}, postProcessFn = (x) => x) {
-    return substituteParams(content, {
-        name1Override: _name1, name2Override: _name2, original: _original, groupOverride: _group,
-        replaceCharacterCard: _replaceCharacterCard, dynamicMacros: additionalMacro, postProcessFn,
-    });
-}
-
-/** @typedef {import('./scripts/macros/engine/MacroRegistry.js').MacroHandler} MacroHandler */
-
-/**
- * Substitutes {{macros}} in a string using the macro engine.
- *
- * This will replace all registered macros and dynamic additional macros as environment context.
- *
- * @param {string} content - The string to substitute parameters in.
- * @param {Object} [options={}] - Options for the substitution.
- * @param {string} [options.name1Override] - The name of the user. Uses global name1 if not provided.
- * @param {string} [options.name2Override] - The name of the character. Uses global name2 if not provided.
- * @param {string} [options.original] - The original message for {{original}} substitution.
- * @param {string} [options.groupOverride] - The group members list for {{group}} substitution.
- * @param {boolean} [options.replaceCharacterCard=true] - Whether to replace character card macros.
- * @param {Record<string, import('./scripts/macros/engine/MacroEnv.types.js').DynamicMacroValue>} [options.dynamicMacros={}] - Additional environment variables as dynamic macros for substitution. Registered as macro functions.
- * @param {(x: string) => string} [options.postProcessFn=(x) => x] - Post-processing function for each substituted macro.
- * @returns {string} The string with substituted parameters.
- */
-export function substituteParams(content, options = {}) {
-    if (!content) return '';
-    if (typeof content !== 'string') {
-        console.warn('substituteParams: content will be coerced to string', content);
-        content = String(content);
-    }
-    const isOptionsObject = options && typeof options === 'object' && !Array.isArray(options);
-    // An omitted user override is still a positional call when later arguments exist.
-    if (!isOptionsObject || (arguments.length > 2 && arguments[1] === undefined)) {
-        return substituteParamsLegacy.call(this, ...arguments);
-    }
-    if (!hasPotentialMacroSyntax(content)) {
-        return content;
-    }
-    const env = MacroEnvBuilder.buildFromRawEnv({
-        ...options, content, replaceCharacterCard: options.replaceCharacterCard ?? true,
-    });
-    return evaluateMacroEnv(content, env);
-}
-
-
-/**
- * Gets stopping sequences for the prompt.
- * @param {boolean} isImpersonate A request is made to impersonate a user
- * @param {boolean} isContinue A request is made to continue the message
- * @param {string} [api] Optional API name to get API-specific stopping sequences for
- * @returns {string[]} Array of stopping strings
- */
-export function getStoppingStrings(isImpersonate, isContinue, api = main_api) {
-    // Only custom stop strings apply to Chat Completion
-    if (api === 'openai') {
-        return getCustomStoppingStrings();
-    }
-
-    const result = [];
-
-    if (power_user.context.names_as_stop_strings) {
-        const charString = `\n${name2}:`;
-        const userString = `\n${name1}:`;
-        result.push(isImpersonate ? charString : userString);
-
-        result.push(userString);
-
-        if (isContinue && Array.isArray(chat) && chat[chat.length - 1]?.is_user) {
-            result.push(charString);
-        }
-
-        // Add group members as stopping strings if generating for a specific group member or user. (Allow slash commands to work around name stopping string restrictions)
-        if (selected_group && (name2 || isImpersonate)) {
-            const group = groups.find(x => x.id === selected_group);
-
-            if (group && Array.isArray(group.members)) {
-                const names = group.members
-                    .map(x => characters.find(y => y.avatar == x))
-                    .filter(x => x && x.name && x.name !== name2)
-                    .map(x => `\n${x.name}:`);
-                result.push(...names);
-            }
-        }
-    }
-
-    result.push(...getInstructStoppingSequences());
-    result.push(...getCustomStoppingStrings());
-
-    if (power_user.single_line) {
-        result.unshift('\n');
-    }
-
-    return result.filter(x => x).filter(onlyUnique);
-}
-
-/**
- * Background generation based on the provided prompt.
- * @typedef {object} GenerateQuietPromptParams
- * @prop {string} [quietPrompt] Instruction prompt for the AI
- * @prop {boolean} [quietToLoud] Whether the message should be sent in a foreground (loud) or background (quiet) mode
- * @prop {boolean} [skipWIAN] Whether to skip addition of World Info and Author's Note into the prompt
- * @prop {string} [quietImage] Image to use for the quiet prompt
- * @prop {string} [quietName] Name to use for the quiet prompt (defaults to "System:")
- * @prop {number} [responseLength] Maximum response length. If unset, the global default value is used.
- * @prop {number} [forceChId] Character ID to use for this generation run. Works in groups only.
- * @prop {object} [jsonSchema] JSON schema to use for the structured generation. Usually requires a special instruction.
- * @prop {boolean} [removeReasoning] Parses and removes the reasoning block according to reasoning format preferences
- * @prop {boolean} [trimToSentence] Whether to trim the response to the last complete sentence
- * @param {GenerateQuietPromptParams} params Parameters for the quiet prompt generation
- * @returns {Promise<string>} Generated text. If using structured output, will contain a serialized JSON object.
- */
-export async function generateQuietPrompt({ quietPrompt = '', quietToLoud = false, skipWIAN = false, quietImage = null, quietName = null, responseLength = null, forceChId = null, jsonSchema = null, removeReasoning = true, trimToSentence = false } = {}) {
-    if (arguments.length > 0 && typeof arguments[0] !== 'object') {
-        console.trace('generateQuietPrompt called with positional arguments. Please use an object instead.');
-        [quietPrompt, quietToLoud, skipWIAN, quietImage, quietName, responseLength, forceChId, jsonSchema] = arguments;
-    }
-
-    const responseLengthCustomized = typeof responseLength === 'number' && responseLength > 0;
-    let eventHook = () => { };
-    try {
-        /** @type {GenerateOptions} */
-        const generateOptions = {
-            quiet_prompt: quietPrompt ?? '',
-            quietToLoud: quietToLoud ?? false,
-            skipWIAN: skipWIAN ?? false,
-            force_name2: true,
-            quietImage: quietImage ?? null,
-            quietName: quietName ?? null,
-            force_chid: forceChId ?? null,
-            jsonSchema: jsonSchema ?? null,
-        };
-        if (responseLengthCustomized) {
-            TempResponseLength.save(main_api, responseLength);
-            eventHook = TempResponseLength.setupEventHook(main_api);
-        }
-        let result = await Generate('quiet', generateOptions);
-        result = trimToSentence ? trimToEndSentence(result) : result;
-        result = removeReasoning ? removeReasoningFromString(result) : result;
-        return result;
-    } finally {
-        if (responseLengthCustomized && TempResponseLength.isCustomized()) {
-            TempResponseLength.restore(main_api);
-            TempResponseLength.removeEventHook(main_api, eventHook);
-        }
-    }
-}
-
-/**
- * Executes slash commands and returns the new text and whether the generation was interrupted.
- * @param {string} message Text to be sent
- * @returns {Promise<boolean>} Whether the message sending was interrupted
- */
-export async function processCommands(message) {
-    if (!message || !message.trim().startsWith('/')) {
-        return false;
-    }
-    await executeSlashCommandsOnChatInput(message, {
-        clearChatInput: true,
-    });
-    return true;
-}
-
-/**
- * Extracts the contents of bias macros from a message.
- * @param {string} message Message text
- * @returns {string} Message bias extracted from the message (or an empty string if not found)
- */
-export function extractMessageBias(message) {
-    if (!message) {
-        return '';
-    }
-
-    try {
-        const biasHandlebars = Handlebars.create();
-        const biasMatches = [];
-        biasHandlebars.registerHelper('bias', function (text) {
-            biasMatches.push(text);
-            return '';
-        });
-        const template = biasHandlebars.compile(message);
-        template({});
-
-        if (biasMatches && biasMatches.length > 0) {
-            return ` ${biasMatches.join(' ')}`;
-        }
-
-        return '';
-    } catch {
-        return '';
-    }
-}
-
-/**
- * Removes impersonated group member lines from the group member messages.
- * Doesn't do anything if group reply trimming is disabled.
- * @param {string} getMessage Group message
- * @returns Cleaned-up group message
- */
-function cleanGroupMessage(getMessage) {
-    if (power_user.disable_group_trimming) {
-        return getMessage;
-    }
-
-    const group = groups.find((x) => x.id == selected_group);
-
-    if (group && Array.isArray(group.members) && group.members) {
-        for (let member of group.members) {
-            const character = characters.find(x => x.avatar == member);
-
-            if (!character) {
-                continue;
-            }
-
-            const name = character.name;
-
-            // Skip current speaker.
-            if (name === name2) {
-                continue;
-            }
-
-            const regex = new RegExp(`(^|\n)${escapeRegex(name)}:`);
-            const nameMatch = getMessage.match(regex);
-            if (nameMatch) {
-                getMessage = getMessage.substring(0, nameMatch.index);
-            }
-        }
-    }
-    return getMessage;
-}
-
-function preparePersonaDescriptionExtensionPrompt() {
-    const INJECT_TAG = 'PERSONA_DESCRIPTION';
-    setExtensionPrompt(INJECT_TAG, '', extension_prompt_types.IN_PROMPT, 0);
-
-    if (!power_user.persona_description || power_user.persona_description_position === persona_description_positions.NONE) {
-        return null;
-    }
-
-    const promptPositions = [persona_description_positions.BOTTOM_AN, persona_description_positions.TOP_AN];
-    let authorsNote = null;
-    if (promptPositions.includes(power_user.persona_description_position) && shouldWIAddPrompt) {
-        authorsNote = {
-            before: power_user.persona_description_position === persona_description_positions.TOP_AN ? power_user.persona_description : '',
-            after: power_user.persona_description_position === persona_description_positions.BOTTOM_AN ? power_user.persona_description : '',
-        };
-    }
-
-    if (power_user.persona_description_position === persona_description_positions.AT_DEPTH) {
-        setExtensionPrompt(INJECT_TAG, power_user.persona_description, extension_prompt_types.IN_CHAT, power_user.persona_description_depth, true, power_user.persona_description_role);
-    }
-    return authorsNote;
-}
-
-/**
- * Returns all extension prompts combined.
- * @returns {Promise<string>} Combined extension prompts
- */
-async function getAllExtensionPrompts() {
-    const values = [];
-
-    for (const prompt of Object.values(extension_prompts)) {
-        const value = prompt?.value?.trim();
-
-        if (!value) {
-            continue;
-        }
-
-        const hasFilter = typeof prompt.filter === 'function';
-        if (hasFilter && !await prompt.filter()) {
-            continue;
-        }
-
-        values.push(value);
-    }
-
-    return substituteParams(values.join('\n'));
-}
-
-/**
- * Wrapper to fetch extension prompts by module name
- * @param {string} moduleName Module name
- * @returns {Promise<string>} Extension prompt
- */
-export async function getExtensionPromptByName(moduleName) {
-    if (!moduleName) {
-        return '';
-    }
-
-    const prompt = extension_prompts[moduleName];
-
-    if (!prompt) {
-        return '';
-    }
-
-    const hasFilter = typeof prompt.filter === 'function';
-
-    if (hasFilter && !await prompt.filter()) {
-        return '';
-    }
-
-    return substituteParams(prompt.value);
-}
-
-/**
- * Gets the maximum depth of extension prompts.
- * @returns {number} Maximum depth of extension prompts
- */
-export function getExtensionPromptMaxDepth() {
-    return MAX_INJECTION_DEPTH;
-    /*
-    const prompts = Object.values(extension_prompts);
-    const maxDepth = Math.max(...prompts.map(x => x.depth ?? 0));
-    // Clamp to 1 <= depth <= MAX_INJECTION_DEPTH
-    return Math.max(Math.min(maxDepth, MAX_INJECTION_DEPTH), 1);
-    */
-}
-
-/**
- * Gets the depths, in ascending order, at which in-chat prompts can be injected.
- * @param {Record<string, object>|null} prompts Extension prompts by key
- * @param {Iterable<unknown>} [depths] Depths of other prompts that are injected
- * @returns {number[]} Depths from 0 to the maximum depth
- */
-export function getInChatInjectionDepths(prompts, depths = []) {
-    const maxDepth = getExtensionPromptMaxDepth();
-    const usedDepths = new Set(depths);
-    for (const prompt of Object.values(prompts ?? {})) {
-        if (prompt.position != extension_prompt_types.IN_CHAT || !prompt.value) continue;
-        // A prompt without a depth matches every depth.
-        if (prompt.depth === undefined) return Array.from({ length: maxDepth + 1 }, (_, depth) => depth);
-        usedDepths.add(prompt.depth);
-    }
-    return [...usedDepths].filter(depth => Number.isInteger(depth) && depth >= 0 && depth <= maxDepth).sort((a, b) => a - b);
-}
-
-/**
- * Returns the extension prompt for the given position, depth, and role.
- * If multiple prompts are found, they are joined with a separator.
- * @param {number} [position] Position of the prompt
- * @param {number} [depth] Depth of the prompt
- * @param {string} [separator] Separator for joining multiple prompts
- * @param {number} [role] Role of the prompt
- * @param {boolean} [wrap] Wrap start and end with a separator
- * @returns {Promise<string>} Extension prompt
- */
-export async function getExtensionPrompt(position = extension_prompt_types.IN_PROMPT, depth = undefined, separator = '\n', role = undefined, wrap = true) {
-    const filterByFunction = async (prompt) => {
-        const hasFilter = typeof prompt.filter === 'function';
-        if (hasFilter && !await prompt.filter()) {
-            return false;
-        }
-        return true;
-    };
-    const promptPromises = Object.keys(extension_prompts)
-        .sort()
-        .map((x) => extension_prompts[x])
-        .filter(x => x.position == position && x.value)
-        .filter(x => depth === undefined || x.depth === undefined || x.depth === depth)
-        .filter(x => role === undefined || x.role === undefined || x.role === role)
-        .filter(filterByFunction);
-    const prompts = await Promise.all(promptPromises);
-
-    let values = prompts.map(x => x.value.trim()).join(separator);
-    if (wrap && values.length && !values.startsWith(separator)) {
-        values = separator + values;
-    }
-    if (wrap && values.length && !values.endsWith(separator)) {
-        values = values + separator;
-    }
-    if (values.length) {
-        values = substituteParams(values);
-    }
-    return values;
-}
-
-/**
- * Base chat replacement function for character card fields.
- * 1. Substitutes macros using substituteParams.
- * 2. Collapses newlines if enabled in power user settings.
- * 3. Removes carriage return characters.
- * @param {string} value Input string
- * @param {string?} name1Override Override for name1
- * @param {string?} name2Override Override for name2
- * @returns {string} Processed string
- */
-export function baseChatReplace(value, name1Override = null, name2Override = null) {
-    if (typeof value === 'string' && value.length > 0) {
-        value = substituteParams(value, { name1Override, name2Override, replaceCharacterCard: false });
-
-        if (power_user.collapse_newlines) {
-            value = collapseNewlines(value);
-        }
-
-        value = value.replace(/\r/g, '');
-    }
-    return value;
-}
-
-/**
- * @typedef {Object} CharacterCardFields
- * @property {string} system System prompt
- * @property {string} mesExamples Message examples
- * @property {string} description Description
- * @property {string} personality Personality
- * @property {string} persona Persona
- * @property {string} scenario Scenario
- * @property {string} jailbreak Jailbreak instructions
- * @property {string} version Character version
- * @property {string} charDepthPrompt Character depth note
- * @property {string} creatorNotes Character creator notes
- * @property {string} firstMessage Character first message / greeting
- * @property {string[]} alternateGreetings Character alternate greetings
- */
-
-/**
- * Helper to create an object with lazy, memoized getters from a map of field resolvers.
- * @param {Record<string, () => string|string[]>} resolvers Map of field names to resolver functions
- * @returns {CharacterCardFields} Object with lazy getters
- */
-export function createLazyFields(resolvers) {
-    const result = /** @type {CharacterCardFields} */ ({});
-    for (const [key, resolver] of Object.entries(resolvers)) {
-        let cached;
-        let resolved = false;
-        Object.defineProperty(result, key, {
-            get() {
-                if (!resolved) {
-                    cached = resolver();
-                    resolved = true;
-                }
-                return cached;
-            },
-            enumerable: true,
-            configurable: true,
-        });
-    }
-    return result;
-}
-
-/**
- * Select raw character inputs without expanding their macros.
- * @param {Object} [options={}]
- * @param {number} [options.chid] Optional character index
- */
-export function getCharacterCardFieldsSource({ chid = undefined } = {}) {
-    const currentChid = chid ?? this_chid;
-    const character = characters[currentChid];
-    return {
-        persona: power_user.persona_description?.trim() ?? '',
-        system: character && power_user.prefer_character_prompt
-            ? (chat_metadata.system_prompt || character.data?.system_prompt || '').trim() : '',
-        jailbreak: character && power_user.prefer_character_jailbreak
-            ? character.data?.post_history_instructions?.trim() ?? '' : '',
-        version: character?.data?.character_version ?? '',
-        charDepthPrompt: character?.data?.extensions?.depth_prompt?.prompt?.trim() ?? '',
-        creatorNotes: character?.data?.creator_notes?.trim() ?? '',
-        description: character?.description?.trim() ?? '',
-        personality: character?.personality?.trim() ?? '',
-        scenario: character ? (chat_metadata.scenario || character.scenario || '').trim() : '',
-        mesExamples: character ? (chat_metadata.mes_example || character.mes_example || '').trim() : '',
-        firstMessage: character?.first_mes?.trim() ?? '',
-        alternateGreetings: Array.isArray(character?.data?.alternate_greetings)
-            ? character.data.alternate_greetings.map(value => value?.trim() ?? '') : [],
-        groupCards: selected_group && character ? getGroupCharacterCardsSource(selected_group, Number(currentChid)) : null,
-    };
-}
-
-/** Interpret selected card inputs lazily, using the caller's text evaluator. */
-export function createCharacterCardFields(source, replace = baseChatReplace) {
-    const groupCards = getGroupCharacterCardsLazy(null, null, { source: source.groupCards, replace });
-    const resolvers = {};
-    for (const key of ['system', 'jailbreak', 'persona', 'charDepthPrompt', 'creatorNotes', 'firstMessage']) {
-        resolvers[key] = () => replace(source[key]);
-    }
-    for (const key of ['description', 'personality', 'scenario', 'mesExamples']) {
-        resolvers[key] = () => groupCards ? groupCards[key] : replace(source[key]);
-    }
-    resolvers.version = () => source.version;
-    resolvers.alternateGreetings = () => source.alternateGreetings.map(value => replace(value));
-    return createLazyFields(resolvers);
-}
-
-export function getCharacterCardFieldsLazy({ chid = undefined } = {}) {
-    return createCharacterCardFields(getCharacterCardFieldsSource({ chid }));
-}
-
-/**
- * Returns the character card fields for the current character.
- * @param {Object} [options={}]
- * @param {number} [options.chid] Optional character index
- * @returns {CharacterCardFields} Character card fields
- */
-export function getCharacterCardFields({ chid = undefined } = {}) {
-    const lazy = getCharacterCardFieldsLazy({ chid });
-
-    // Resolve all lazy fields into a plain object
-    return {
-        system: lazy.system,
-        mesExamples: lazy.mesExamples,
-        description: lazy.description,
-        personality: lazy.personality,
-        persona: lazy.persona,
-        scenario: lazy.scenario,
-        jailbreak: lazy.jailbreak,
-        version: lazy.version,
-        charDepthPrompt: lazy.charDepthPrompt,
-        creatorNotes: lazy.creatorNotes,
-        firstMessage: lazy.firstMessage,
-        alternateGreetings: lazy.alternateGreetings,
-    };
-}
-
-/**
- * Parses an examples string.
- * @param {string} examplesStr
- * @returns {string[]} Examples array with block heading
- */
-export function parseMesExamples(examplesStr, isInstruct, { settings = power_user, api = main_api, substitute = substituteParams } = {}) {
-    if (!examplesStr || examplesStr.length === 0 || examplesStr === '<START>') {
-        return [];
-    }
-
-    if (!examplesStr.startsWith('<START>')) {
-        examplesStr = '<START>\n' + examplesStr.trim();
-    }
-
-    const exampleSeparator = settings.context.example_separator ? `${substitute(settings.context.example_separator)}\n` : '';
-    const blockHeading = (api === 'openai' || isInstruct) ? '<START>\n' : exampleSeparator;
-    const splitExamples = examplesStr.split(/<START>/gi).slice(1).map(block => `${blockHeading}${block.trim()}\n`);
-
-    return splitExamples;
-}
-
-export function isStreamingEnabled() {
-    return (
-        (main_api == 'openai' &&
-            oai_settings.stream_openai &&
-            !(oai_settings.chat_completion_source == chat_completion_sources.OPENAI && ['o1-2024-12-17', 'o1'].includes(oai_settings.openai_model))
-        )
-        || (main_api == 'textgenerationwebui' && textgen_settings.streaming));
-}
-
-let isStopButtonVisible = false;
-
-function showStopButton() {
-    isStopButtonVisible = true;
-    const stopButton = document.getElementById('mes_stop');
-    if (stopButton) {
-        stopButton.style.display = 'flex';
-    }
-}
-
-function hideStopButton() {
-    const stopButton = document.getElementById('mes_stop');
-    // prevent NOOP, because hideStopButton() gets called multiple times
-    if (isStopButtonVisible || (stopButton && stopButton.style.display && stopButton.style.display !== 'none')) {
-        isStopButtonVisible = false;
-        const restoreFocus = document.activeElement === stopButton;
-        if (stopButton) {
-            stopButton.style.display = 'none';
-        }
-        if (restoreFocus) focusChatInput(ChatInputFocusIntent.RESTORATION);
-        eventSource.emit(event_types.GENERATION_ENDED, chat.length);
-    }
-}
-
-class StreamingProcessor {
-    /**
-     * Creates a new streaming processor.
-     * @param {string} type Generation type
-     * @param {boolean} forceName2 If true, force the use of name2
-     * @param {Date} timeStarted Date when generation was started
-     * @param {string} continueMessage Previous message if the type is 'continue'
-     * @param {PromptReasoning} promptReasoning Prompt reasoning instance
-     */
-    constructor(type, forceName2, timeStarted, continueMessage, promptReasoning, compiledTurnState = null, generationSessionGuard = null) {
-        this.result = '';
-        this.compiledTurnState = compiledTurnState;
-        this.sessionGuard = generationSessionGuard ?? captureChatSessionGuard();
-        this.abortedBySessionChange = false;
-        this.targetMessage = null;
-        this.messageId = -1;
-        /** @type {HTMLElement} */
-        this.messageDom = null;
-        /** @type {HTMLElement} */
-        this.messageTextDom = null;
-        this.writeMesText = createStreamingMesTextWriter();
-        /** @type {HTMLElement} */
-        this.messageTimerDom = null;
-        /** @type {HTMLElement} */
-        this.messageTokenCounterDom = null;
-        /** @type {HTMLTextAreaElement} */
-        this.sendTextarea = document.querySelector('#send_textarea');
-        this.type = type;
-        this.force_name2 = forceName2;
-        this.isStopped = false;
-        this.isFinished = false;
-        this.generator = this.nullStreamingGeneration;
-        this.abortController = new AbortController();
-        this.firstMessageText = '...';
-        this.timeStarted = timeStarted;
-        /** @type {number?} */
-        this.timeToFirstToken = null;
-        this.createdAt = new Date();
-        this.continueMessage = type === 'continue' ? continueMessage : '';
-        this.swipes = [];
-        /** @type {import('./scripts/logprobs.js').TokenLogprobs[]} */
-        this.messageLogprobs = [];
-        this.toolCalls = [];
-        // Initialize reasoning in its own handler
-        this.reasoningHandler = new ReasoningHandler(timeStarted);
-        /** @type {PromptReasoning} */
-        this.promptReasoning = promptReasoning;
-        /** @type {string[]} */
-        this.images = [];
-        /** @type {string?} */
-        this.reasoningSignature = null;
-        /** @type {any?} */
-        this.native = null;
-        this.promptCache = null;
-    }
-
-    /**
-     * Initializes DOM elements for the current message.
-     * @param {number} messageId Current message ID
-     * @param {boolean?} continueOnReasoning If continuing on reasoning
-     */
-    async #checkDomElements(messageId, continueOnReasoning = null) {
-        if (this.messageDom === null || this.messageTextDom === null) {
-            this.messageDom = document.querySelector(`#chat .mes[mesid="${messageId}"]`);
-            this.messageTextDom = this.messageDom?.querySelector('.mes_text');
-            this.messageTimerDom = this.messageDom?.querySelector('.mes_timer');
-            this.messageTokenCounterDom = this.messageDom?.querySelector('.tokenCounterDisplay');
-        }
-        if (continueOnReasoning) {
-            await this.reasoningHandler.process(messageId, false, this.promptReasoning);
-        }
-        this.reasoningHandler.updateDom(messageId);
-    }
-
-    markUIGenStarted() {
-        deactivateSendButtons();
-    }
-
-    markUIGenStopped() {
-        unblockGeneration();
-    }
-
-    abortIfSessionInvalidated() {
-        if (this.abortedBySessionChange) {
-            return true;
-        }
-        const validSession = isSameActiveChatSession(this.sessionGuard);
-        const validTarget = this.type === 'impersonate'
-            || (this.messageId >= 0 && this.targetMessage !== null && chat[this.messageId] === this.targetMessage);
-        if (!validSession || !validTarget) {
-            this.abortedBySessionChange = true;
-            this.isStopped = true;
-            this.abortController.abort();
-            return true;
-        }
-        return false;
-    }
-
-    async onStartStreaming(text) {
-        if (!isSameActiveChatSession(this.sessionGuard)) {
-            this.abortedBySessionChange = true;
-            this.isStopped = true;
-            this.abortController.abort();
-            return -1;
-        }
-        const continueOnReasoning = !!(this.type === 'continue' && this.promptReasoning.prefixReasoning);
-        if (continueOnReasoning) {
-            this.reasoningHandler.initContinue(this.promptReasoning);
-        }
-
-        let messageId = -1;
-
-        if (this.type == 'impersonate') {
-            this.sendTextarea.value = '';
-            this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
-        } else {
-            const replyRes = await saveReply({
-                type: this.type,
-                getMessage: text,
-                fromStreaming: true,
-                generationSessionGuard: this.sessionGuard,
-            });
-            if (replyRes?.abortedBySessionChange || !isSameActiveChatSession(this.sessionGuard)) {
-                this.abortedBySessionChange = true;
-                this.isStopped = true;
-                this.abortController.abort();
-                return -1;
-            }
-            this.appendedNewMessage = Boolean(replyRes?.appendedNewMessage);
-            this.saveSeqBeforeReply = replyRes?.saveSeqBeforeReply ?? completedChatSaveSeq;
-            this.chatLengthAfterReply = replyRes?.chatLengthAfterReply ?? chat.length;
-            const resolvedTarget = replyRes?.targetMessage ?? null;
-            messageId = resolvedTarget ? chat.indexOf(resolvedTarget) : -1;
-            if (messageId < 0) {
-                this.abortedBySessionChange = true;
-                this.isStopped = true;
-                this.abortController.abort();
-                return -1;
-            }
-            this.targetMessage = resolvedTarget;
-            await this.#checkDomElements(messageId, continueOnReasoning);
-            if (!isSameActiveChatSession(this.sessionGuard) || chat[messageId] !== this.targetMessage) {
-                this.abortedBySessionChange = true;
-                this.isStopped = true;
-                this.abortController.abort();
-                return -1;
-            }
-            delete chat[messageId].extra.token_count;
-            $(this.messageDom).find('.mes_generation_info, .tokenCounterDisplay').empty();
-            this.markUIGenStarted();
-        }
-        hideSwipeButtons({ hideCounters: true });
-        scrollChatToBottom({ waitForFrame: true });
-        return messageId;
-    }
-
-    async onProgressStreaming(messageId, text, isFinal) {
-        const isImpersonate = this.type == 'impersonate';
-        const isContinue = this.type == 'continue';
-
-        if (!isImpersonate && !isContinue && Array.isArray(this.swipes) && this.swipes.length > 0) {
-            for (let i = 0; i < this.swipes.length; i++) {
-                this.swipes[i] = cleanUpMessage({
-                    getMessage: this.swipes[i],
-                    isImpersonate: false,
-                    isContinue: false,
-                    displayIncompleteSentences: true,
-                    stoppingStrings: this.stoppingStrings,
-                });
-            }
-        }
-
-        let processedText = cleanUpMessage({
-            getMessage: text,
-            isImpersonate: isImpersonate,
-            isContinue: isContinue,
-            displayIncompleteSentences: !isFinal,
-            stoppingStrings: this.stoppingStrings,
-        });
-
-        if (!isFinal) {
-            processedText = balanceStreamingMarkup(processedText);
-        }
-
-        if (this.abortIfSessionInvalidated()) {
-            return;
-        }
-        if (isImpersonate) {
-            this.sendTextarea.value = processedText;
-            this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
-        } else {
-            const mesChanged = chat[messageId].mes !== processedText;
-            await this.#checkDomElements(messageId);
-            if (this.abortIfSessionInvalidated()) {
-                return;
-            }
-            const currentTime = new Date();
-            chat[messageId].mes = processedText;
-            chat[messageId].gen_started = this.timeStarted;
-            chat[messageId].gen_finished = currentTime;
-            if (!chat[messageId].extra) {
-                chat[messageId].extra = {};
-            }
-            chat[messageId].extra.time_to_first_token = this.timeToFirstToken;
-            chat[messageId].extra.prompt_cache = this.promptCache ?? undefined;
-
-            // Update reasoning
-            await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
-            if (this.abortIfSessionInvalidated()) {
-                return;
-            }
-            processedText = chat[messageId].mes;
-
-            // Token count update.
-            const tokenCountText = this.reasoningHandler.reasoning + processedText;
-            const currentTokenCount = isFinal && shouldCountMessageTokens() ? await getTokenCountAsync(tokenCountText, 0) : 0;
-            if (this.abortIfSessionInvalidated()) {
-                return;
-            }
-            if (currentTokenCount) {
-                chat[messageId].extra.token_count = currentTokenCount;
-                if (this.messageTokenCounterDom instanceof HTMLElement) {
-                    this.messageTokenCounterDom.textContent = `${currentTokenCount}t`;
-                }
-            }
-
-            if ((this.type == 'swipe' || this.type === 'continue') && Array.isArray(chat[messageId].swipes)) {
-                chat[messageId].swipes[chat[messageId].swipe_id] = processedText;
-                chat[messageId].swipe_info[chat[messageId].swipe_id] = {
-                    'send_date': chat[messageId].send_date,
-                    'gen_started': chat[messageId].gen_started,
-                    'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
-                };
-            }
-
-            if (this.messageDom instanceof HTMLElement && this.messageTextDom instanceof HTMLElement) {
-                if (isFinal) {
-                    const msg = chat[messageId];
-                    const { name, is_system, is_user } = msg;
-                    const formattedHtml = messageFormatting(processedText, name, is_system, is_user, messageId);
-                    lastFinalFormattedMessage = {
-                        message: msg,
-                        messageId,
-                        depth: getNonSystemDepth(messageId),
-                        text: processedText,
-                        name,
-                        isSystem: is_system,
-                        isUser: is_user,
-                        html: formattedHtml,
-                    };
-                    replaceTransientMesTextHtmlWithRuntimePolicy(this.messageDom, formattedHtml);
-                } else {
-                    this.writeMesText(messageId, processedText);
-                }
-            }
-
-            const timePassed = formatGenerationTimer(this.timeStarted, currentTime, currentTokenCount, this.reasoningHandler.getDuration(), this.timeToFirstToken);
-            if (isFinal) {
-                updateMessageGenerationInfo(this.messageDom, chat[messageId], timePassed.tokenRate);
-            }
-            if (this.messageTimerDom instanceof HTMLElement) {
-                if (this.messageTimerDom.textContent !== timePassed.timerValue) {
-                    this.messageTimerDom.textContent = timePassed.timerValue;
-                }
-                if (this.messageTimerDom.title !== timePassed.timerTitle) {
-                    this.messageTimerDom.title = timePassed.timerTitle;
-                }
-            }
-
-            this.setFirstSwipe(messageId);
-        }
-
-        if (!scrollLock) {
-            scrollChatToBottom({ waitForFrame: true });
-        }
-    }
-
-    /**
-     * Finalizes an intermediary message after generation is complete, or a tool call is performed.
-     * Performs essential message processing (code blocks, reasoning, swipes, attachments, events)
-     * without the heavier finish operations (UI unlock - optional, auto-swipe, sound, save chat).
-     * @param {number} messageId - The message ID to finalize.
-     * @param {string} text - The message text.
-     * @param {Object} options - Additional options for finalization.
-     * @param {boolean} options.unlockUI - Whether to unlock the generation UI.
-     * @param {boolean} options.hasToolCalls - Whether the message owns tool calls.
-     */
-    async finalizeIntermediaryMessage(messageId, text, { unlockUI = true, hasToolCalls = false }) {
-        if (this.abortIfSessionInvalidated()) {
-            if (unlockUI) this.markUIGenStopped();
-            return false;
-        }
-        await this.onProgressStreaming(messageId, text, true);
-        if (this.abortIfSessionInvalidated()) {
-            if (unlockUI) this.markUIGenStopped();
-            return false;
-        }
-        const messageElement = chatElement.find(`.mes[mesid="${messageId}"]`);
-        const message = this.type === 'impersonate' ? null : (this.targetMessage ?? chat[messageId]);
-        if (this.type !== 'impersonate' && (!message || chat[messageId] !== message)) {
-            this.abortedBySessionChange = true;
-            this.isStopped = true;
-            this.abortController.abort();
-            if (unlockUI) this.markUIGenStopped();
-            return false;
-        }
-
-        if (this.type !== 'impersonate') {
-            await this.reasoningHandler.finish(messageId);
-            if (this.abortIfSessionInvalidated()) {
-                if (unlockUI) this.markUIGenStopped();
-                return false;
-            }
-        }
-
-        if (message && Array.isArray(this.swipes) && this.swipes.length > 0) {
-            const swipeInfoExtra = structuredClone(message.extra ?? {});
-            delete swipeInfoExtra.token_count;
-            delete swipeInfoExtra.reasoning;
-            delete swipeInfoExtra.reasoning_duration;
-            const swipeInfo = {
-                send_date: message.send_date,
-                gen_started: message.gen_started,
-                gen_finished: message.gen_finished,
-                extra: swipeInfoExtra,
-            };
-            const swipeInfoArray = Array(this.swipes.length).fill().map(() => structuredClone(swipeInfo));
-            parseReasoningInSwipes(this.swipes, swipeInfoArray, message.extra?.reasoning_duration);
-            message.swipes.push(...this.swipes);
-            message.swipe_info.push(...swipeInfoArray);
-        }
-
-        if (this.type !== 'impersonate' && message) {
-            // Store provider metadata before syncing the active swipe.
-            if (this.reasoningSignature) {
-                message.extra.reasoning_signature = this.reasoningSignature;
-            }
-            if (this.native) {
-                message.extra.native = this.native;
-            }
-            if (this.requestContext) {
-                message.extra.api = this.requestContext.chatCompletionSource;
-                message.extra.model = this.requestContext.model;
-                if (this.native || this.reasoningSignature || hasToolCalls) {
-                    message.extra.provider_replay = { ...this.requestContext, text: this.result };
-                }
-            }
-        }
-
-        syncMesToSwipe(messageId);
-        saveLogprobsForActiveMessage(this.messageLogprobs.filter(Boolean), this.continueMessage);
-
-        if (message && Array.isArray(this.images) && this.images.length > 0) {
-            await processImageAttachment(message, { imageUrls: this.images });
-            if (this.abortIfSessionInvalidated()) {
-                if (unlockUI) this.markUIGenStopped();
-                return false;
-            }
-            appendMediaToMessage(message, $(this.messageDom));
-        }
-
-        if (unlockUI) {
-            this.markUIGenStopped();
-        }
-
-        if (this.type !== 'impersonate') {
-            const emitMessageEvents = shouldEmitCharacterMessageEvents(message, hasToolCalls);
-            if (emitMessageEvents) {
-                await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-                if (this.abortIfSessionInvalidated()) {
-                    return false;
-                }
-            }
-            await finalizeMessageContent(messageId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, this.type);
-            if (this.abortIfSessionInvalidated()) {
-                return false;
-            }
-        } else {
-            await eventSource.emit(event_types.IMPERSONATE_READY, text);
-            if (this.abortIfSessionInvalidated()) {
-                return false;
-            }
-        }
-
-        updateSwipeCounter(messageId, { message, messageElement });
-        return true;
-    }
-
-    async onFinishStreaming(messageId, text) {
-        const capturedMessage = this.targetMessage ?? chat[messageId] ?? null;
-        const sessionGuard = this.sessionGuard ?? captureChatSessionGuard(capturedMessage);
-        const capturedSwipeId = capturedMessage ? Number(capturedMessage.swipe_id ?? 0) : 0;
-
-        try {
-            if (this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard) || (this.type !== 'impersonate' && chat[messageId] !== capturedMessage)) {
-                return;
-            }
-            const finalized = await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: false });
-
-            if (!finalized || this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard) || (this.type !== 'impersonate' && chat[messageId] !== capturedMessage)) {
-                return;
-            }
-
-            const streamCommitReason = this.type === 'impersonate'
-                ? CHAT_COMMIT_REASON.MUTATION
-                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT;
-            const canUseGranularReplySave = this.type !== 'impersonate'
-                && Boolean(capturedMessage)
-                && chat.length === this.chatLengthAfterReply
-                && completedChatSaveSeq === this.saveSeqBeforeReply;
-            if (canUseGranularReplySave && this.appendedNewMessage && messageId === chat.length - 1 && chat[messageId] === capturedMessage) {
-                await saveChatMessageAppend(capturedMessage, streamCommitReason);
-            } else if (canUseGranularReplySave && !this.appendedNewMessage && chat[messageId] === capturedMessage) {
-                await saveChatMessageUpdate(messageId, streamCommitReason);
-            } else {
-                await saveChatConditional(streamCommitReason);
-            }
-
-            const isAborted = this.isStopped || this.abortController.signal.aborted;
-            if (this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard)) {
-                return;
-            }
-
-            const liveIdx = this.type !== 'impersonate' && capturedMessage
-                ? chat.indexOf(capturedMessage)
-                : -1;
-
-            if (!isAborted && this.type !== 'impersonate' && power_user.auto_swipe && generatedTextFiltered(text)
-                && liveIdx >= 0 && liveIdx === chat.length - 1) {
-                this.markUIGenStopped();
-                return await swipe(null, SWIPE_DIRECTION.RIGHT, {
-                    source: SWIPE_SOURCE.AUTO_SWIPE,
-                    repeated: true,
-                    forceMesId: liveIdx,
-                    sessionGuard,
-                });
-            }
-
-            if (!isAborted && this.type !== 'impersonate' && liveIdx >= 0) {
-                const streamContent = Number(capturedMessage.swipe_id ?? 0) === capturedSwipeId
-                    ? capturedMessage.mes
-                    : (capturedMessage.swipes?.[capturedSwipeId] ?? capturedMessage.mes);
-                const resolvedStableChatId = await sessionGuard.stableChatIdPromise;
-                if (this.isStopped || this.abortController.signal.aborted || this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard)) {
-                    return;
-                }
-                const freshIdx = chat.indexOf(capturedMessage);
-                if (freshIdx >= 0) {
-                    await applyNativeOutputSideEffects(freshIdx, this.type, {
-                        capturedChatRef: sessionGuard.chatRef,
-                        capturedStableChatId: resolvedStableChatId,
-                        capturedSessionEpoch: sessionGuard.sessionEpoch,
-                        capturedMessage,
-                        capturedSwipeId,
-                        capturedContent: streamContent,
-                        capturedActiveCharacterId: this.compiledTurnState?.activeCharacterId ?? sessionGuard?.frozenTurnSpeaker?.activeCharacterId ?? null,
-                        capturedActiveCharacterName: this.compiledTurnState?.activeCharacterName ?? sessionGuard?.frozenTurnSpeaker?.activeCharacterName ?? null,
-                        capturedPresetName: this.compiledTurnState?.presetName ?? sessionGuard?.frozenTurnSpeaker?.presetName ?? null,
-                        compiledTurnState: this.compiledTurnState,
-                        alreadySaved: true,
-                        abortSignal: this.abortController.signal,
-                    });
-                }
-            }
-
-            if (!this.isStopped && !this.abortController.signal.aborted) {
-                playMessageSound();
-            }
-        } finally {
-            this.markUIGenStopped();
-        }
-    }
-
-    async onErrorStreaming() {
-        this.abortController.abort();
-        this.isStopped = true;
-
-        this.markUIGenStopped();
-
-        if (this.abortIfSessionInvalidated()) {
-            return;
-        }
-
-        const emitMessageEvents = !['swipe', 'impersonate', 'continue'].includes(this.type);
-        if (emitMessageEvents) {
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            if (this.abortIfSessionInvalidated()) {
-                return;
-            }
-        }
-        if (this.type !== 'impersonate' && this.messageId >= 0) {
-            await finalizeMessageContent(this.messageId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, this.type);
-        }
-    }
-
-    setFirstSwipe(messageId) {
-        if (this.type !== 'swipe' && this.type !== 'impersonate') {
-            if (Array.isArray(chat[messageId].swipes) && chat[messageId].swipes.length === 1 && chat[messageId].swipe_id === 0) {
-                chat[messageId].swipes[0] = chat[messageId].mes;
-                chat[messageId].swipe_info[0] = {
-                    'send_date': chat[messageId].send_date,
-                    'gen_started': chat[messageId].gen_started,
-                    'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
-                };
-            }
-        }
-    }
-
-    onStopStreaming() {
-        this.abortController.abort();
-        this.isFinished = true;
-    }
-
-    /**
-     * @returns {AsyncGenerator<{ text: string, swipes: string[], logprobs: import('./scripts/logprobs.js').TokenLogprobs, toolCalls: any[], state: any }, void, void>}
-     */
-    async* nullStreamingGeneration() {
-        throw new Error('Generation function for streaming is not hooked up');
-    }
-
-    async generate() {
-        if (this.messageId == -1) {
-            this.messageId = await this.onStartStreaming(this.firstMessageText);
-            if (this.abortedBySessionChange || (this.type !== 'impersonate' && this.messageId < 0)) {
-                this.isStopped = true;
-                this.abortController.abort();
-                this.markUIGenStopped();
-                return this.result;
-            }
-            await delay(1); // delay for message to be rendered
-            scrollLock = false;
-        }
-
-        // Stopping strings are expensive to calculate, especially with macros enabled. To remove stopping strings
-        // when streaming, we cache the result of getStoppingStrings instead of calling it once per token.
-        const isImpersonate = this.type == 'impersonate';
-        const isContinue = this.type == 'continue';
-        this.stoppingStrings = getStoppingStrings(isImpersonate, isContinue, main_api);
-
-        try {
-            const streamingFps = normalizeStreamingFps(power_user.streaming_fps);
-            const sw = new Stopwatch(getStreamingRenderInterval({
-                configuredFps: streamingFps,
-                hidden: document.hidden,
-            }));
-            const timestamps = [];
-            for await (const { text, swipes, logprobs, toolCalls, state } of this.generator()) {
-                if (this.abortIfSessionInvalidated()) {
-                    this.markUIGenStopped();
-                    return this.result;
-                }
-                const now = Date.now();
-                timestamps.push(now);
-                if (!this.timeToFirstToken) {
-                    this.timeToFirstToken = now - this.createdAt.getTime();
-                }
-                if (this.isStopped || this.abortController.signal.aborted) {
-                    return this.result;
-                }
-
-                this.toolCalls = toolCalls;
-                this.result = text;
-                this.swipes = Array.from(swipes ?? []);
-                if (logprobs) {
-                    this.messageLogprobs.push(...(Array.isArray(logprobs) ? logprobs : [logprobs]));
-                }
-                // Get the updated reasoning string into the handler. Without returned reasoning it keeps its own, which auto-parse may have filled.
-                const continuation = this.promptReasoning.formatContinuation(state?.reasoning);
-                this.reasoningHandler.updateReasoning(this.messageId, continuation && this.promptReasoning.prefixReasoning + continuation);
-                this.images = state?.images ?? [];
-                this.reasoningSignature = state?.signature ?? null;
-                this.native = state?.native ?? null;
-                this.requestContext = state?.requestContext ?? null;
-                this.promptCache = getPromptCacheUsage(state?.usage);
-                await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, text);
-                if (this.abortIfSessionInvalidated()) {
-                    this.markUIGenStopped();
-                    return this.result;
-                }
-                sw.interval = getStreamingRenderInterval({
-                    configuredFps: streamingFps,
-                    hidden: document.hidden,
-                });
-                await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
-                if (this.abortIfSessionInvalidated()) {
-                    this.markUIGenStopped();
-                    return this.result;
-                }
-            }
-            if (this.abortIfSessionInvalidated()) {
-                this.markUIGenStopped();
-                return this.result;
-            }
-            const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
-            console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
-        } catch (err) {
-            // in the case of a self-inflicted abort, we have already cleaned up
-            if (!this.isFinished && !this.abortedBySessionChange) {
-                console.error(err);
-                await this.onErrorStreaming();
-            }
-            return this.result;
-        }
-
-        if (this.abortIfSessionInvalidated()) {
-            this.markUIGenStopped();
-            return this.result;
-        }
-        this.isFinished = true;
-        return this.result;
-    }
-}
-
 /**
  * Constructs a prompt to be used for either Text Completion or Chat Completion. Input is format-agnostic.
  * @param {string | object[]} prompt Input prompt. Can be a string or an array of chat-style messages, i.e. [{role: '', content: ''}, ...]
@@ -5718,21 +3350,16 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
 
         if (api === 'openai') {
             data = await sendOpenAIRequest('quiet', generateData, abortController.signal, { jsonSchema });
-        } else {
-            const generateUrl = getGenerateUrl(api);
-            const response = await fetch(generateUrl, {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                cache: 'no-cache',
-                body: JSON.stringify(generateData),
-                signal: abortController.signal,
-            });
+        } else if (api === 'textgenerationwebui') {
+            const response = await generateTextCompletion(generateData, { signal: abortController.signal });
 
             if (!response.ok) {
                 throw await response.json();
             }
 
             data = await response.json();
+        } else {
+            throw new Error(`Unknown API: ${api}`);
         }
 
         // should only happen for text completions
@@ -6122,8 +3749,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         },
     };
 
-    // OpenAI doesn't need instruct mode. Use OAI main prompt instead.
-    const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
     const isImpersonate = type == 'impersonate';
 
     if (!(dryRun || depth || type == 'regenerate' || type == 'swipe' || type == 'quiet')) {
@@ -6240,6 +3865,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     // assemble the prompt so we can count its tokens regardless of whether a chat is active.)
     if (!dryRun && !hasBackendConnection) {
         is_send_press = false;
+        syncAppliedReconciler?.notifyGenerationStateChanged();
         return Promise.resolve();
     }
 
@@ -6335,16 +3961,13 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     }
 
     const characterFields = getCharacterCardFields();
-    let {
+    const {
         description,
         personality,
         persona,
         scenario,
-        mesExamples,
         system,
-        jailbreak,
         charDepthPrompt,
-        creatorNotes,
     } = characterFields;
 
     // Depth prompt (character-specific A/N)
@@ -6411,81 +4034,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     if (type === 'swipe') {
         coreChat.pop();
     }
-    if (stripOldToolCalls) {
-        coreChat = stripOldToolTurns(coreChat);
-    }
     if (!dryRun && isContinue && (!pinnedGenerationTarget || coreChat.at(-1) !== pinnedGenerationTarget)) {
         unblockGeneration(type);
         return Promise.resolve();
-    }
-
-    const coreChatRegexedMessages = await getRegexedStringBatchAsync(coreChat.map((/** @type {ChatMessage} */ chatItem, index) => ({
-        rawString: chatItem.role === 'tool' ? '' : chatItem === chat[0] && firstMessageText !== null ? firstMessageText : chatItem.mes,
-        placement: chatItem.is_user ? regex_placement.USER_INPUT : regex_placement.AI_OUTPUT,
-        params: { isPrompt: true, depth: (coreChat.length - index - (isContinue ? 2 : 1)) },
-    })));
-
-    const chatMessageIds = new Map(chat.map((message, messageId) => [message, messageId]));
-    coreChat = await Promise.all(coreChat.map(async (/** @type {ChatMessage} */ chatItem, index) => {
-        if (chatItem.role === 'tool') {
-            return { ...chatItem, index };
-        }
-        let regexedMessage = coreChatRegexedMessages[index];
-        regexedMessage = await appendFileContent(chatItem, regexedMessage);
-
-        const titles = [];
-        if (chatItem?.extra?.append_title && chatItem?.extra?.title) {
-            titles.push(chatItem.extra.title);
-        }
-        if (Array.isArray(chatItem?.extra?.media)) {
-            for (const mediaItem of chatItem.extra.media) {
-                if (mediaItem?.title && mediaItem?.append_title) {
-                    titles.push(mediaItem.title);
-                }
-            }
-        }
-        if (titles.length > 0) {
-            regexedMessage = `${regexedMessage}\n\n${titles.join('\n\n')}`;
-        }
-
-        return {
-            ...chatItem,
-            mes: regexedMessage,
-            index,
-            [CHAT_MESSAGE_ID]: chatMessageIds.get(chatItem),
-        };
-    }));
-
-    const promptReasoning = new PromptReasoning();
-    const regexedReasoning = await getRegexedStringBatchAsync(coreChat.map((chatItem, index) => ({
-        rawString: String(chatItem.extra?.reasoning ?? ''),
-        placement: regex_placement.REASONING,
-        params: { isPrompt: true, depth: coreChat.length - index - (isContinue ? 2 : 1) },
-    })));
-
-    for (let i = coreChat.length - 1; i >= 0; i--) {
-        if (coreChat[i].role === 'tool') {
-            continue;
-        }
-        const isPrefix = isContinue && i === coreChat.length - 1;
-
-        // In group chats, only include reasoning from the currently generating character
-        const isOtherGroupMember = selected_group && coreChat[i].name !== name2;
-
-        coreChat[i] = {
-            ...coreChat[i],
-            mes: isOtherGroupMember
-                ? coreChat[i].mes
-                : promptReasoning.addToMessage(
-                    coreChat[i].mes,
-                    regexedReasoning[i],
-                    isPrefix,
-                    coreChat[i].extra?.reasoning_duration,
-                ),
-        };
-        if (promptReasoning.isLimitReached()) {
-            break;
-        }
     }
 
     if (!dryRun) {
@@ -6511,12 +4062,22 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         console.debug('Skipping extension interceptors for dry run');
     }
 
-    const chatApi = window.__TAURITAVERN__?.api?.chat;
-    const useNativeChatCompiler = hostSupportsNativeChatCompiler && main_api === 'openai' && !agentMode
-        && !quietToolRequest && !legacyMcpToolRound && !canAdvertiseToolCalls
-        && ['normal', 'regenerate', 'swipe', 'continue', 'impersonate', 'quiet', undefined].includes(type)
-        && (chat.length > 0 || dryRun || type === 'quiet')
-        && Boolean(chatApi?.current?.ref && chatApi?.current?.handle && tryGetActiveChatRef());
+    const promptReasoning = new PromptReasoning();
+    let continue_mag = '';
+    if (isContinue && coreChat.length > 0) {
+        const tail = coreChat.at(-1);
+        const rawMes = String(tail?.mes ?? '');
+        const isOtherGroupMember = selected_group && tail?.name !== name2;
+        const tailReasoning = isOtherGroupMember
+            ? ''
+            : getRegexedString(String(tail?.extra?.reasoning ?? ''), regex_placement.REASONING, { isPrompt: true, depth: 0 });
+        continue_mag = tail?.role === 'tool'
+            ? rawMes
+            : promptReasoning.addToMessage(rawMes, tailReasoning, true, tail?.extra?.reasoning_duration);
+        if (main_api === 'openai' && oai_settings?.continue_postfix && !continue_mag.endsWith(' ')) {
+            continue_mag += oai_settings.continue_postfix;
+        }
+    }
 
     if ((promptBias && !isUserPromptBias) || power_user.always_force_name2) {
         force_name2 = true;
@@ -6526,127 +4087,127 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         force_name2 = false;
     }
 
+    if (main_api !== 'openai' && main_api !== 'textgenerationwebui') {
+        throw new Error(`Unsupported generation API: ${main_api}`);
+    }
+
     let worldInfoString = '';
-    let storyString = '';
-    let beforeScenarioAnchor = '';
-    let afterScenarioAnchor = '';
-    let examplesString = '';
-    let mesSendString = '';
-    let generatedPromptCache = '';
-    let injectedIndices = [];
-    let arrMes = [];
-    let mesSend = [];
-    let mesExamplesArray = [];
-    let pinExmString;
-    let count_exm_add = 0;
-    let continue_mag = '';
     let finalPrompt = '';
     let oaiMessages = [];
-    let oaiMessageExamples = [];
-    let thisPromptBits = [];
+    let compiledHistoryCount = 0;
     let generate_data;
     let promptAssembly = null;
     let compiledTurnState = null;
     const originalType = type;
 
-    if (useNativeChatCompiler) {
-        flushWIInjections();
-        setFloatingPrompt();
-        preparePersonaDescriptionExtensionPrompt();
-        if (!dryRun) {
-            is_send_press = true;
-        }
+    flushWIInjections();
+    setFloatingPrompt();
+    preparePersonaDescriptionExtensionPrompt();
+    if (!dryRun) {
+        is_send_press = true;
+    }
+
+    if (main_api === 'openai') {
         await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, { prompt: '', dryRun });
         if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
             unblockGeneration(type);
             return Promise.resolve();
         }
+    }
 
-        const extensionPrompts = [];
-        for (const [identifier, entry] of Object.entries(extension_prompts)) {
-            if (!entry?.value || identifier === inject_ids.QUIET_PROMPT || identifier === inject_ids.STORY_STRING
-                || identifier.startsWith('1_wi_') || identifier.startsWith('outlet_')
-                || identifier.startsWith('custom_wi_')
-                || (typeof entry.filter === 'function' && !await entry.filter())) continue;
-            extensionPrompts.push({ identifier, value: substituteParams(entry.value), position: entry.position, depth: entry.depth ?? 0, role: entry.role ?? 0, scan: Boolean(entry.scan) });
-        }
+    const extensionPrompts = [];
+    for (const [identifier, entry] of Object.entries(extension_prompts)) {
+        if (!entry?.value || identifier === inject_ids.QUIET_PROMPT || identifier === inject_ids.STORY_STRING
+            || identifier.startsWith('1_wi_') || identifier.startsWith('outlet_')
+            || identifier.startsWith('custom_wi_')
+            || (typeof entry.filter === 'function' && !await entry.filter())) continue;
+        extensionPrompts.push({ identifier, value: substituteParams(entry.value), position: entry.position, depth: entry.depth ?? 0, role: entry.role ?? 0, scan: Boolean(entry.scan) });
+    }
 
-        // Flush pending settings, metadata, and chat writes AFTER prompt events/macro substitutions
-        // so Rust `compile_chat_context` always reads the latest persisted state and fails fast on write errors.
-        if (!dryRun) {
-            const [settingsSaved] = await Promise.all([
-                flushPendingSettingsSave(flushPendingWorldInfoSettings()),
-                flushPendingMetadataSave(),
-                flushAllPendingChatSaves(),
-            ]);
-            if (settingsSaved === false) {
-                throw new Error('Failed to persist pending settings before native context compilation');
-            }
-            if (!isSameActiveChatSession(generationSessionGuard)) {
-                unblockGeneration(type);
-                return;
-            }
+    // Flush pending settings, metadata, and chat writes AFTER prompt events/macro substitutions
+    // so Rust compilers always read the latest persisted state and fail fast on write errors.
+    if (!dryRun) {
+        const [settingsSaved] = await Promise.all([
+            flushPendingSettingsSave(flushPendingWorldInfoSettings()),
+            flushPendingMetadataSave(),
+            flushAllPendingChatSaves(),
+        ]);
+        if (settingsSaved === false) {
+            throw new Error('Failed to persist pending settings before native context compilation');
         }
-
-        const chatRef = generationSessionGuard.chatRef ?? chatApi.current.ref();
-        const stableChatId = await (generationSessionGuard.stableChatIdPromise ?? chatApi.current.handle().stableId());
-        if (!dryRun) {
-            const finalSettingsSaved = await flushPendingSettingsSave(flushPendingWorldInfoSettings());
-            if (finalSettingsSaved === false) {
-                throw new Error('Failed to persist pending settings before native context compilation');
-            }
-            if (!isSameActiveChatSession(generationSessionGuard)) {
-                unblockGeneration(type);
-                return;
-            }
-        }
-        const preCompileMutationEpoch = chatStateMutationEpoch;
-        const preCompileVariablesJson = safeSnapshotVariablesJson();
-        const preCompileGlobalEpoch = globalVariablesMutationEpoch;
-        const preCompileGlobalVarsSnapshot = snapshotGlobalVariablesObject();
-        const activeGroupObj = selected_group ? groups.find(g => g.id === selected_group) : null;
-        const resolvedTurnSpeaker = resolveFrozenTurnSpeakerAndPreset(chatRef, null, this_chid);
-        const frozenActiveCharacterId = frozenTurnSpeaker.activeCharacterId ?? resolvedTurnSpeaker.activeCharacterId;
-        const frozenActiveCharacterName = frozenTurnSpeaker.activeCharacterName ?? resolvedTurnSpeaker.activeCharacterName;
-        const frozenPresetName = frozenTurnSpeaker.presetName ?? resolvedTurnSpeaker.presetName;
-        const activeCharacterName = selected_group ? frozenActiveCharacterName : null;
-        const activeCharacterId = frozenActiveCharacterId;
-        const groupMemberNames = activeGroupObj && Array.isArray(activeGroupObj.members)
-            ? activeGroupObj.members
-                .filter(m => !(activeGroupObj.disabled_members || []).includes(m))
-                .map(avatar => characters.find(c => c.avatar === avatar)?.name)
-                .filter(Boolean)
-            : [];
-        if (isContinue && coreChat.length > 0) {
-            continue_mag = String(coreChat.at(-1)?.mes ?? '');
-            if (oai_settings?.continue_postfix && !continue_mag.endsWith(' ')) {
-                continue_mag += oai_settings.continue_postfix;
-            }
-        }
-        const authoritativeGlobalWorldBooks = await syncAuthoritativeGlobalWorldbooks();
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        if (!isSameActiveChatSession(generationSessionGuard)) {
             unblockGeneration(type);
             return;
         }
-        const normalizedQuietImage = typeof quietImage === 'string' && quietImage.trim()
-            ? quietImage.trim()
-            : null;
-        const compiled = await invoke('compile_chat_context', { dto: {
-            chatRef, stableChatId, generationType: type || 'normal', userName: name1,
-            presetName: frozenPresetName,
-            personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
-            extraWorldBooks: authoritativeGlobalWorldBooks, extensionPrompts,
-            upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
-            readOnlyPreview: dryRun,
-            evaluateEjs: true,
-            characterId: activeCharacterId,
-            activeCharacterName,
-            groupMemberNames,
-            continueMode: type === 'continue',
-            quietPrompt: type === 'quiet' ? (quiet_prompt ? substituteParams(quiet_prompt) : null) : null,
-            quietImage: normalizedQuietImage,
-            impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
-        } });
+    }
+
+    const chatApi = window.__TAURITAVERN__?.api?.chat;
+    const activeChatRef = generationSessionGuard.chatRef ?? tryGetActiveChatRef();
+    const hasPersistedChat = Boolean(activeChatRef && chatApi?.current?.handle);
+    const chatRef = hasPersistedChat ? activeChatRef : null;
+    const stableChatId = hasPersistedChat
+        ? String(await (generationSessionGuard.stableChatIdPromise ?? chatApi.current.handle().stableId()) ?? '')
+        : '';
+    const useInlineMessages = !chatRef;
+    const inlineMessages = useInlineMessages
+        ? coreChat.map(item => (item === chat[0] && firstMessageText !== null ? { ...item, mes: firstMessageText } : item))
+        : null;
+    const inlineHeaderMeta = useInlineMessages ? persistedChatMetadata() : null;
+
+    if (!dryRun) {
+        const finalSettingsSaved = await flushPendingSettingsSave(flushPendingWorldInfoSettings());
+        if (finalSettingsSaved === false) {
+            throw new Error('Failed to persist pending settings before native context compilation');
+        }
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
+    }
+
+    const preCompileMutationEpoch = chatStateMutationEpoch;
+    const preCompileVariablesJson = safeSnapshotVariablesJson();
+    const preCompileGlobalEpoch = globalVariablesMutationEpoch;
+    const preCompileGlobalVarsSnapshot = snapshotGlobalVariablesObject();
+    const activeGroupObj = selected_group ? groups.find(g => g.id === selected_group) : null;
+    const resolvedTurnSpeaker = resolveFrozenTurnSpeakerAndPreset(chatRef, null, this_chid);
+    const frozenActiveCharacterId = frozenTurnSpeaker.activeCharacterId ?? resolvedTurnSpeaker.activeCharacterId;
+    const frozenActiveCharacterName = frozenTurnSpeaker.activeCharacterName ?? resolvedTurnSpeaker.activeCharacterName;
+    const frozenPresetName = frozenTurnSpeaker.presetName ?? resolvedTurnSpeaker.presetName;
+    const activeCharacterName = selected_group ? frozenActiveCharacterName : null;
+    const activeCharacterId = frozenActiveCharacterId;
+    const activeGroupGenerationMode = activeGroupObj ? Number(activeGroupObj.generation_mode ?? group_generation_mode.SWAP) : null;
+    const activeGroupMembers = activeGroupObj && Array.isArray(activeGroupObj.members)
+        ? activeGroupObj.members.filter(m =>
+            activeGroupGenerationMode === group_generation_mode.APPEND_DISABLED
+            || !(activeGroupObj.disabled_members || []).includes(m))
+        : [];
+    const groupMemberNames = activeGroupMembers
+        .map(avatar => characters.find(c => c.avatar === avatar)?.name)
+        .filter(Boolean);
+    const groupMemberCharacterIds = activeGroupMembers
+        .map(avatar => resolveCharacterDirectoryId(avatar) || avatar)
+        .filter(Boolean);
+
+    const authoritativeGlobalWorldBooks = await syncAuthoritativeGlobalWorldbooks();
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return;
+    }
+
+    const forcedWorldInfoSnapshot = !skipWIAN ? snapshotForcedWorldInfoRefs() : null;
+    const forcedWorldInfoRefs = forcedWorldInfoSnapshot ? forcedWorldInfoSnapshot.refs : [];
+    const normalizedPromptBias = promptBias && promptBias.trim().length ? promptBias : null;
+
+    /**
+     * Reconciles transactional variable writes, WorldInfo events, and turn state after native Rust compilation.
+     * @param {Record<string, any>} compiled
+     * @returns {Promise<boolean>} False when the active chat session changed mid-flight.
+     */
+    async function reconcileCompiledContext(compiled) {
+        if (!dryRun && !skipWIAN && forcedWorldInfoSnapshot) {
+            acknowledgeForcedWorldInfoRefs(forcedWorldInfoSnapshot);
+        }
         if (!dryRun && (compiled?.settingsRevisionTransition || compiled?.nextGlobalVariables != null)) {
             reconcileNativeGlobalVariablesWrite({
                 preIpcGlobalEpoch: preCompileGlobalEpoch,
@@ -6660,7 +4221,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         }
         if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
             unblockGeneration(type);
-            return;
+            return false;
         }
         const entries = compiled.worldInfoActivation || [];
         worldInfoString = entries.map(entry => entry.content).join('\n');
@@ -6670,14 +4231,16 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         });
         if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
             unblockGeneration(type);
-            return;
+            return false;
         }
-        if (!dryRun && entries.length) await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, entries);
+        if (!dryRun && entries.length) {
+            await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, entries);
+        }
         if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
             unblockGeneration(type);
-            return;
+            return false;
         }
-        if (!dryRun) {
+        if (!dryRun && chatRef) {
             compiledTurnState = {
                 turnId: ++nativeGenerationTurnSeq,
                 chatRef,
@@ -6699,6 +4262,101 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             projectTimedWorldInfoToMetadata(chat_metadata, compiled.nextSceneWorkingSet?.timedWorldInfo);
             bumpChatStateMutationEpoch();
         }
+        return true;
+    }
+
+    if (main_api === 'openai') {
+        const presetToolDefinitions = getEnabledPresetToolDefinitions(oai_settings, type || 'normal');
+        let toolData = await createToolData({
+            type: type || 'normal',
+            settings: oai_settings,
+            agentMode: false,
+            allowToolCalls: canAdvertiseToolCalls,
+            quietToolRequest,
+            legacyMcpToolRound,
+            toolDefinitions: presetToolDefinitions,
+        });
+        const toolTokenOverhead = Array.isArray(toolData?.tools) && toolData.tools.length > 0
+            ? await getTokenCountAsync(JSON.stringify(toolData.tools))
+            : 0;
+        const normalizedQuietImage = typeof quietImage === 'string' && quietImage.trim()
+            ? quietImage.trim()
+            : null;
+        const chatMetadataOverrides = (chat_metadata?.system_prompt != null || chat_metadata?.scenario != null || chat_metadata?.mes_example != null)
+            ? {
+                systemPrompt: typeof chat_metadata.system_prompt === 'string' ? chat_metadata.system_prompt : null,
+                scenario: typeof chat_metadata.scenario === 'string' ? chat_metadata.scenario : null,
+                mesExample: typeof chat_metadata.mes_example === 'string' ? chat_metadata.mes_example : null,
+            }
+            : null;
+
+        const compiled = await invoke('compile_chat_context', {
+            dto: {
+                chatRef,
+                stableChatId,
+                generationType: type || 'normal',
+                userName: name1,
+                presetName: frozenPresetName,
+                personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
+                extraWorldBooks: authoritativeGlobalWorldBooks,
+                extensionPrompts,
+                includeWorldInfo: !skipWIAN,
+                upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
+                readOnlyPreview: dryRun,
+                evaluateEjs: true,
+                characterId: activeCharacterId,
+                activeCharacterName,
+                groupMemberNames,
+                groupGenerationMode: activeGroupGenerationMode,
+                groupJoinPrefix: activeGroupObj?.generation_mode_join_prefix ?? null,
+                groupJoinSuffix: activeGroupObj?.generation_mode_join_suffix ?? null,
+                groupMemberCharacterIds,
+                groupNudgePrompt: selected_group && oai_settings?.group_nudge_prompt ? substituteParams(oai_settings.group_nudge_prompt) : null,
+                continueMode: type === 'continue',
+                continuePrefill: Boolean(oai_settings?.continue_prefill),
+                quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
+                quietImage: normalizedQuietImage,
+                impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
+                inlineMessages,
+                inlineHeaderMeta,
+                toolTokenOverhead,
+                stripOldToolCalls: Boolean(stripOldToolCalls),
+                literalTailPrompt: quietToolRequest?.prompt ?? null,
+                promptBias: normalizedPromptBias,
+                promptBiasIsUser: Boolean(isUserPromptBias),
+                forcedWorldInfoRefs,
+                chatMetadataOverrides,
+                namesBehavior: typeof oai_settings?.names_behavior === 'number' ? oai_settings.names_behavior : null,
+                acceptsImages: isImageInliningSupported(oai_settings),
+                reasoningPrefix: power_user.reasoning?.prefix ?? null,
+                reasoningSuffix: power_user.reasoning?.suffix ?? null,
+                reasoningSeparator: power_user.reasoning?.separator ?? null,
+                reasoningAddToPrompts: typeof power_user.reasoning?.add_to_prompts === 'boolean' ? power_user.reasoning.add_to_prompts : null,
+                reasoningMaxAdditions: Number.isFinite(Number(power_user.reasoning?.max_additions)) ? Number(power_user.reasoning.max_additions) : null,
+            },
+        });
+
+        if (Array.isArray(compiled?.presetToolDefinitions) && compiled.presetToolDefinitions.length > 0) {
+            const compiledJson = JSON.stringify(compiled.presetToolDefinitions);
+            if (compiledJson !== JSON.stringify(presetToolDefinitions)) {
+                toolData = await createToolData({
+                    type: type || 'normal',
+                    settings: oai_settings,
+                    agentMode: false,
+                    allowToolCalls: canAdvertiseToolCalls,
+                    quietToolRequest,
+                    legacyMcpToolRound,
+                    toolDefinitions: compiled.presetToolDefinitions,
+                });
+            }
+        }
+
+        if (!await reconcileCompiledContext(compiled)) {
+            return;
+        }
+
+        syncPromptManagerFromProvenance(compiled, { render: !dryRun });
+
         const promptReady = { chat: compiled.messages, dryRun };
         await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, promptReady);
         if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
@@ -6708,7 +4366,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         oaiMessages = Array.isArray(promptReady.chat) ? promptReady.chat : [];
         generate_data = {
             prompt: promptReady.chat,
-            toolData: null,
+            toolData,
             _tauritavern_context: {
                 _tauritavern_stable_chat_id: stableChatId,
                 _tauritavern_cache_scope: compiled.cacheScope,
@@ -6717,713 +4375,171 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 _tauritavern_provenance: compiled.provenance,
             },
         };
+        promptAssembly = {
+            provenance: compiled.provenance ?? null,
+            tools: (toolData?.tools ?? []).map(tool => {
+                const name = tool?.function?.name;
+                const server = legacyMcpToolRound?.serverDisplayName?.(name);
+                return server ? { name, type: 'mcp', server } : { name, type: 'function' };
+            }),
+            mcpDiagnostics: legacyMcpToolRound ? (legacyMcpContext?.diagnostics ?? []) : [],
+            error: null,
+        };
+        const hasProvenancePieces = Array.isArray(compiled.provenance?.pieces) && compiled.provenance.pieces.length > 0;
+        compiledHistoryCount = hasProvenancePieces
+            ? new Set(
+                compiled.provenance.pieces
+                    .filter(piece => piece?.sourceKind === 'chat' && typeof piece.messageIndex === 'number')
+                    .map(piece => piece.messageIndex),
+            ).size
+            : Math.max(0, (compiled.historyEndIndex ?? 0) - (compiled.staticPrefixEndIndex ?? 0));
         if (!dryRun) {
-            const hasProvenancePieces = Array.isArray(compiled.provenance?.pieces) && compiled.provenance.pieces.length > 0;
-            const compiledHistoryCount = hasProvenancePieces
-                ? new Set(
-                    compiled.provenance.pieces
-                        .filter(piece => piece?.sourceKind === 'chat' && typeof piece.messageIndex === 'number')
-                        .map(piece => piece.messageIndex),
-                ).size
-                : Math.max(0, (compiled.historyEndIndex ?? 0) - (compiled.staticPrefixEndIndex ?? 0));
             setInContextMessages(compiledHistoryCount, type);
         }
     } else {
-        const fullContextCoreChat = coreChat;
-
-        // Fetches the combined prompt for both negative and positive prompts
         const cfgGuidanceScale = getGuidanceScale();
-        const useCfgPrompt = cfgGuidanceScale && cfgGuidanceScale.value !== 1;
-
-        // Adjust max context based on CFG prompt to prevent overfitting
-        if (useCfgPrompt) {
-            const negativePrompt = getCfgPrompt(cfgGuidanceScale, true, true)?.value || '';
-            const positivePrompt = getCfgPrompt(cfgGuidanceScale, false, true)?.value || '';
-            if (negativePrompt || positivePrompt) {
-                const previousMaxContext = this_max_context;
-                const [negativePromptTokenCount, positivePromptTokenCount] = await Promise.all([getTokenCountAsync(negativePrompt), getTokenCountAsync(positivePrompt)]);
-                const decrement = Math.max(negativePromptTokenCount, positivePromptTokenCount);
-                this_max_context -= decrement;
-                console.log(`Max context reduced by ${decrement} tokens of CFG prompt (${previousMaxContext} -> ${this_max_context})`);
-            }
-        }
-
-        console.log(`Core/all messages: ${coreChat.length}/${chat.length}`);
-
-        mesExamplesArray = parseMesExamples(mesExamples, isInstruct);
-
-        // Set non-WI AN
-        setFloatingPrompt();
-
-        // Add WI to prompt
-        // Make quiet prompt available for WIAN
-        setExtensionPrompt(inject_ids.QUIET_PROMPT, quiet_prompt || '', extension_prompt_types.IN_PROMPT, 0, true);
-        const chatForWI = fullContextCoreChat.map(x => world_info_include_names ? `${x.name}: ${x.mes}` : x.mes).reverse();
-        /** @type {import('./scripts/world-info.js').WIGlobalScanData} */
-        const globalScanData = {
-            personaDescription: persona,
-            characterDescription: description,
-            characterPersonality: personality,
-            characterDepthPrompt: charDepthPrompt,
-            scenario: scenario,
-            creatorNotes: creatorNotes,
-            trigger: GENERATION_TYPE_TRIGGERS.includes(type) ? type : 'normal',
-        };
-        let worldInfo;
-        try {
-            worldInfo = await getWorldInfoPrompt(chatForWI, this_max_context, dryRun, globalScanData);
-        } finally {
-            setExtensionPrompt(inject_ids.QUIET_PROMPT, '', extension_prompt_types.IN_PROMPT, 0, true);
-        }
-        const {
-            worldInfoBefore, worldInfoAfter, worldInfoExamples,
-            worldInfoDepth, outletEntries,
-        } = worldInfo;
-        worldInfoString = worldInfo.worldInfoString;
-        let exampleBlocks = { before: [], character: mesExamplesArray, after: [] };
-        for (const example of worldInfoExamples) {
-            if (example.content.length === 0) continue;
-            const cleanedExample = parseMesExamples(baseChatReplace(example.content), isInstruct);
-            if (example.position === wi_anchor_position.before) {
-                exampleBlocks.before.unshift(...cleanedExample);
-            } else {
-                exampleBlocks.after.push(...cleanedExample);
-            }
-        }
-        mesExamplesArray = [...exampleBlocks.before, ...exampleBlocks.character, ...exampleBlocks.after];
-
-        // At this point, the raw message examples can be created
-        const mesExamplesRawArray = [...mesExamplesArray];
-
-        if (mesExamplesArray && isInstruct) {
-            mesExamplesArray = formatInstructModeExamples(mesExamplesArray, name1, name2);
-        }
-
-        if (skipWIAN !== true) {
-            console.log('skipWIAN not active, adding WIAN');
-            // Add all depth WI entries to prompt
-            flushWIInjections();
-            if (Array.isArray(worldInfoDepth)) {
-                worldInfoDepth.forEach((e) => {
-                    const joinedEntries = e.entries.join('\n');
-                    setExtensionPrompt(inject_ids.CUSTOM_WI_DEPTH_ROLE(e.depth, e.role), joinedEntries, extension_prompt_types.IN_CHAT, e.depth, false, e.role);
-                });
-            }
-            if (outletEntries && typeof outletEntries === 'object' && Object.keys(outletEntries).length > 0) {
-                Object.entries(outletEntries).forEach(([key, value]) => {
-                    setExtensionPrompt(inject_ids.CUSTOM_WI_OUTLET(key), value.join('\n'), extension_prompt_types.NONE, 0);
-                });
-            }
-        } else {
-            console.log('skipping WIAN');
-        }
-
-        // Add persona description to prompt
-        const personaAuthorsNote = preparePersonaDescriptionExtensionPrompt();
-        const worldInfoAuthorsNote = worldInfo.anBefore.length || worldInfo.anAfter.length
-            ? { before: worldInfo.anBefore.join('\n'), after: worldInfo.anAfter.join('\n') }
-            : null;
-        const authorsNote = extension_prompts[NOTE_MODULE_NAME];
-        const authorsNoteAdditions = shouldWIAddPrompt && (worldInfoAuthorsNote || personaAuthorsNote) ? {
-            position: authorsNote.position,
-            depth: authorsNote.depth,
-            role: authorsNote.role,
-            worldInfo: worldInfoAuthorsNote,
-            persona: personaAuthorsNote,
+        const useCfgPrompt = Boolean(cfgGuidanceScale && cfgGuidanceScale.value !== 1);
+        const cfgPositive = useCfgPrompt ? getCfgPrompt(cfgGuidanceScale, false, true) : null;
+        const cfgNegative = useCfgPrompt ? getCfgPrompt(cfgGuidanceScale, true, true) : null;
+        const cfgConfig = useCfgPrompt ? {
+            guidance_scale: Number(cfgGuidanceScale.value),
+            positive_prompt: cfgPositive?.value || null,
+            negative_prompt: cfgNegative?.value || null,
+            insertion_depth: Number(cfgNegative?.depth ?? cfgPositive?.depth ?? 1),
+            separator: '\n',
+            combine_mode: 'replace',
         } : null;
-        if (!agentMode && authorsNoteAdditions) {
-            const note = composeAuthorsNote(authorsNote, authorsNoteAdditions);
-            setExtensionPrompt(NOTE_MODULE_NAME, note.value, note.position, note.depth, extension_settings.note.allowWIScan, note.role);
-        }
 
-        // Prepare the system prompt for Text Completion APIs
-        if (main_api !== 'openai') {
-            if (power_user.sysprompt.enabled) {
-                system = power_user.prefer_character_prompt && system
-                    ? substituteParams(system, { original: power_user.sysprompt.content ?? '' })
-                    : baseChatReplace(power_user.sysprompt.content);
-                system = isInstruct ? substituteParams(system, { original: power_user.sysprompt.content ?? '' }) : system;
-            } else {
-                // Nullify if it's not enabled
-                system = '';
-            }
-        }
-
-        // Collect before / after story string injections
-        beforeScenarioAnchor = await getExtensionPrompt(extension_prompt_types.BEFORE_PROMPT);
-        afterScenarioAnchor = await getExtensionPrompt(extension_prompt_types.IN_PROMPT);
-
-        const storyStringParams = {
-            description: description,
-            personality: personality,
-            persona: power_user.persona_description_position == persona_description_positions.IN_PROMPT ? persona : '',
-            scenario: scenario,
-            system: system,
-            char: name2,
-            user: name1,
-            wiBefore: worldInfoBefore,
-            wiAfter: worldInfoAfter,
-            loreBefore: worldInfoBefore,
-            loreAfter: worldInfoAfter,
-            anchorBefore: beforeScenarioAnchor.trim(),
-            anchorAfter: afterScenarioAnchor.trim(),
-            mesExamples: mesExamplesArray.join(''),
-            mesExamplesRaw: mesExamplesRawArray.join(''),
+        const storyStringConfig = {
+            story_string: String(power_user.context?.story_string ?? ''),
+            example_separator: String(power_user.context?.example_separator ?? ''),
+            chat_start: String(power_user.context?.chat_start ?? ''),
+            story_string_position: Number(power_user.context?.story_string_position ?? extension_prompt_types.IN_PROMPT),
+            story_string_depth: Number(power_user.context?.story_string_depth ?? 1),
+            story_string_role: Number(power_user.context?.story_string_role ?? extension_prompt_roles.SYSTEM),
+            use_stop_strings: Boolean(power_user.context?.use_stop_strings ?? true),
+            names_as_stop_strings: Boolean(power_user.context?.names_as_stop_strings ?? true),
+            always_force_name2: Boolean(power_user.always_force_name2),
+            trim_sentences: Boolean(power_user.trim_sentences),
+            single_line: Boolean(power_user.single_line),
+            collapse_newlines: Boolean(power_user.collapse_newlines),
+            pin_examples: Boolean(power_user.pin_examples),
+            strip_examples: Boolean(power_user.strip_examples),
+        };
+        const instructConfig = {
+            enabled: Boolean(power_user.instruct?.enabled),
+            input_sequence: String(power_user.instruct?.input_sequence ?? ''),
+            input_suffix: String(power_user.instruct?.input_suffix ?? ''),
+            output_sequence: String(power_user.instruct?.output_sequence ?? ''),
+            output_suffix: String(power_user.instruct?.output_suffix ?? ''),
+            system_sequence: String(power_user.instruct?.system_sequence ?? ''),
+            system_suffix: String(power_user.instruct?.system_suffix ?? ''),
+            stop_sequence: String(power_user.instruct?.stop_sequence ?? ''),
+            first_input_sequence: String(power_user.instruct?.first_input_sequence ?? ''),
+            first_output_sequence: String(power_user.instruct?.first_output_sequence ?? ''),
+            last_input_sequence: String(power_user.instruct?.last_input_sequence ?? ''),
+            last_output_sequence: String(power_user.instruct?.last_output_sequence ?? ''),
+            last_system_sequence: String(power_user.instruct?.last_system_sequence ?? ''),
+            story_string_prefix: String(power_user.instruct?.story_string_prefix ?? ''),
+            story_string_suffix: String(power_user.instruct?.story_string_suffix ?? ''),
+            user_alignment_message: String(power_user.instruct?.user_alignment_message ?? ''),
+            wrap: Boolean(power_user.instruct?.wrap ?? true),
+            macro_replace: Boolean(power_user.instruct?.macro ?? true),
+            names_behavior: power_user.instruct?.names_behavior ?? 1,
+            names_force_groups: Boolean(power_user.instruct?.names_force_groups),
+            system_same_as_user: Boolean(power_user.instruct?.system_same_as_user),
+            sequences_as_stop_strings: Boolean(power_user.instruct?.sequences_as_stop_strings ?? true),
+            skip_examples: Boolean(power_user.instruct?.skip_examples),
+        };
+        const syspromptConfig = {
+            enabled: Boolean(power_user.sysprompt?.enabled),
+            content: String(power_user.sysprompt?.content ?? ''),
+            post_history: String(power_user.sysprompt?.post_history ?? ''),
+            prefer_character_prompt: Boolean(power_user.prefer_character_prompt),
+            prefer_character_jailbreak: Boolean(power_user.prefer_character_jailbreak),
         };
 
-        // Render the story string and combine with injections
-        storyString = renderStoryString(storyStringParams);
-        let combinedStoryString = isInstruct ? formatInstructModeStoryString(storyString) : storyString;
+        const maxLength = Number(amount_gen);
+        const compiled = await invoke('compile_text_completion_context', {
+            dto: {
+                chatRef,
+                stableChatId: stableChatId || null,
+                generationType: type || 'normal',
+                inlineMessages,
+                inlineHeaderMeta,
+                characterId: activeCharacterId,
+                activeCharacterName,
+                groupId: selected_group || null,
+                groupMemberNames,
+                userName: name1,
+                personaDescription: power_user.persona_description || '',
+                personaDescriptionPosition: Number(power_user.persona_description_position ?? persona_description_positions.IN_PROMPT),
+                personaDescriptionDepth: Number(power_user.persona_description_depth ?? 2),
+                personaDescriptionRole: Number(power_user.persona_description_role ?? extension_prompt_roles.SYSTEM),
+                maxContext: getMaxContextTokens(),
+                maxResponse: maxLength,
+                tokenPadding: Number(power_user.token_padding ?? 64),
+                storyStringConfig,
+                instructConfig,
+                syspromptConfig,
+                cfgConfig,
+                alwaysForceName2: Boolean(power_user.always_force_name2),
+                customStoppingStrings: getCustomStoppingStrings(undefined, { substitute: text => text }),
+                customStoppingStringsMacro: Boolean(power_user.custom_stopping_strings_macro),
+                extraWorldBooks: authoritativeGlobalWorldBooks,
+                includeWorldInfo: !skipWIAN,
+                skipWian: Boolean(skipWIAN),
+                forcedWorldInfoRefs,
+                upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
+                evaluateEjs: true,
+                readOnlyPreview: dryRun,
+                extensionPrompts,
+                quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
+                quietToLoud: Boolean(quietToLoud),
+                quietName: quietName ?? null,
+                promptBias: normalizedPromptBias,
+                isUserPromptBias: Boolean(isUserPromptBias),
+                forceName2: Boolean(force_name2),
+            },
+        });
 
-        // Inject the story string as in-chat prompt (if needed)
-        const applyStoryStringInject = main_api !== 'openai' && power_user.context.story_string_position === extension_prompt_types.IN_CHAT;
-        if (applyStoryStringInject) {
-            const depth = power_user.context.story_string_depth ?? 1;
-            const role = power_user.context.story_string_role ?? extension_prompt_roles.SYSTEM;
-            setExtensionPrompt(inject_ids.STORY_STRING, combinedStoryString, extension_prompt_types.IN_CHAT, depth, false, role);
-            // Remove to prevent duplication
-            combinedStoryString = '';
-        } else {
-            setExtensionPrompt(inject_ids.STORY_STRING, '', extension_prompt_types.IN_CHAT, 0);
+        if (!await reconcileCompiledContext(compiled)) {
+            return;
         }
 
-        // Story string rendered, safe to remove
-        if (power_user.strip_examples) {
-            mesExamplesArray = [];
-            exampleBlocks = { before: [], character: [], after: [] };
-        }
-
-        // Inject all Depth prompts. Chat Completion does it separately
-        if (main_api !== 'openai') {
-            injectedIndices = await doChatInject(coreChat, isContinue);
-        }
-
-        if (main_api !== 'openai' && power_user.sysprompt.enabled) {
-            jailbreak = power_user.prefer_character_jailbreak && jailbreak
-                ? substituteParams(jailbreak, { original: power_user.sysprompt.post_history ?? '' })
-                : baseChatReplace(power_user.sysprompt.post_history);
-
-            // Only inject the jb if there is one
-            if (jailbreak) {
-                // When continuing generation of previous output, last user message precedes the message to continue
-                if (isContinue) {
-                    coreChat.splice(coreChat.length - 1, 0, { mes: jailbreak, is_user: true });
-                } else {
-                    // This operation will result in the injectedIndices indexes being off by one
-                    coreChat.push({ mes: jailbreak, is_user: true });
-                    // Add +1 to the elements to correct for the new PHI/Jailbreak message.
-                    injectedIndices.forEach(shiftUpByOne);
-                }
-            }
-        }
-
-        let chat2 = [];
-        let userMessageIndices = [];
-        const lastUserMessageIndex = coreChat.findLastIndex(x => x.is_user);
-
-        for (let i = coreChat.length - 1, j = 0; i >= 0; i--, j++) {
-            if (main_api == 'openai') {
-                chat2[i] = coreChat[j].mes;
-                if (i === 0 && isContinue) {
-                    chat2[i] = chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
-                    continue_mag = coreChat[j].mes;
-                }
-                continue;
-            }
-
-            chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, false);
-
-            if (j === 0 && isInstruct) {
-                // Reformat with the first output sequence (if any)
-                chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.FIRST);
-            }
-
-            if (lastUserMessageIndex >= 0 && j === lastUserMessageIndex && isInstruct && !isImpersonate) {
-                // Reformat with the last input sequence (if any)
-                chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
-            }
-
-            // Do not suffix the message for continuation
-            if (i === 0 && isContinue) {
-                // Pick something that's very unlikely to be in a message
-                const FORMAT_TOKEN = '\u0000\ufffc\u0000\ufffd';
-
-                if (isInstruct) {
-                    const originalMessage = String(coreChat[j].mes ?? '');
-                    coreChat[j].mes = originalMessage.replaceAll(FORMAT_TOKEN, '') + FORMAT_TOKEN;
-                    // Reformat with the last output sequence (if any)
-                    chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
-                    coreChat[j].mes = originalMessage;
-                }
-
-                chat2[i] = chat2[i].includes(FORMAT_TOKEN)
-                    ? chat2[i].slice(0, chat2[i].lastIndexOf(FORMAT_TOKEN))
-                    : chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
-                continue_mag = coreChat[j].mes;
-            }
-
-            if (coreChat[j].is_user) {
-                userMessageIndices.push(i);
-            }
-        }
-
-        let addUserAlignment = isInstruct && power_user.instruct.user_alignment_message;
-        let userAlignmentMessage = '';
-
-        if (addUserAlignment) {
-            const alignmentMessage = {
-                name: name1,
-                mes: substituteParams(power_user.instruct.user_alignment_message),
-                is_user: true,
-            };
-            userAlignmentMessage = formatMessageHistoryItem(alignmentMessage, isInstruct, force_output_sequence.FIRST);
-        }
-
-        let oaiExampleBlocks = null;
-
-        if (main_api === 'openai') {
-            oaiMessages = setOpenAIMessages(
-                coreChat,
-                stripOldToolCalls,
-            );
-            oaiExampleBlocks = {
-                before: setOpenAIMessageExamples(exampleBlocks.before),
-                character: setOpenAIMessageExamples(exampleBlocks.character),
-                after: setOpenAIMessageExamples(exampleBlocks.after),
-            };
-            oaiMessageExamples = [...oaiExampleBlocks.before, ...oaiExampleBlocks.character, ...oaiExampleBlocks.after];
-        }
-
-        // hack for regeneration of the first message
-        if (chat2.length == 0) {
-            chat2.push('');
-        }
-
-        let chatString = addChatsPreamble(addChatsSeparator(''));
-        let cyclePrompt = '';
-
-        async function getMessagesTokenCount() {
-            const encodeString = [
-                combinedStoryString,
-                examplesString,
-                userAlignmentMessage,
-                chatString,
-                modifyLastPromptLine(''),
-                cyclePrompt,
-            ].join('').replace(/\r/gm, '');
-            return getTokenCountAsync(encodeString, power_user.token_padding);
-        }
-
-        // Force pinned examples into the context
-        if (power_user.pin_examples) {
-            pinExmString = examplesString = mesExamplesArray.join('');
-        }
-
-        // Only add the chat in context if past the greeting message
-        if (isContinue && (chat2.length > 1 || main_api === 'openai')) {
-            cyclePrompt = chat2.shift();
-            // Adjust indices to account for the shift
-            injectedIndices = injectedIndices.map(shiftDownByOne).filter(x => x >= 0);
-            userMessageIndices = userMessageIndices.map(shiftDownByOne).filter(x => x >= 0);
-        }
-
-        // Collect enough messages to fill the context
-        arrMes = new Array(chat2.length);
-        let tokenCount = await getMessagesTokenCount();
-        let lastAddedIndex = 0;
-
-        // Pre-allocate all injections first.
-        // If it doesn't fit - user shot himself in the foot
-        for (const index of injectedIndices) {
-            // not needed for OAI prompting
-            if (main_api == 'openai') {
-                break;
-            }
-
-            const item = chat2[index];
-
-            if (typeof item !== 'string') {
-                continue;
-            }
-
-            tokenCount += await getTokenCountAsync(item.replace(/\r/gm, ''));
-            if (tokenCount < this_max_context) {
-                chatString = chatString + item;
-                arrMes[index] = item;
-                lastAddedIndex = Math.max(lastAddedIndex, index);
-            } else {
-                break;
-            }
-        }
-
-        for (let i = 0; i < chat2.length; i++) {
-            // not needed for OAI prompting
-            if (main_api == 'openai') {
-                break;
-            }
-
-            // Skip already injected messages
-            if (arrMes[i] !== undefined) {
-                continue;
-            }
-
-            const item = chat2[i];
-
-            if (typeof item !== 'string') {
-                continue;
-            }
-
-            tokenCount += await getTokenCountAsync(item.replace(/\r/gm, ''));
-            if (tokenCount < this_max_context) {
-                chatString = chatString + item;
-                arrMes[i] = item;
-                lastAddedIndex = Math.max(lastAddedIndex, i);
-            } else {
-                break;
-            }
-        }
-
-        // Add user alignment message if last message is not a user message
-        const stoppedAtUser = userMessageIndices.includes(lastAddedIndex);
-        if (addUserAlignment && !stoppedAtUser) {
-            tokenCount += await getTokenCountAsync(userAlignmentMessage.replace(/\r/gm, ''));
-            chatString = userAlignmentMessage + chatString;
-            arrMes.push(userAlignmentMessage);
-            injectedIndices.push(arrMes.length - 1);
-        }
-
-        // Unsparse the array. Adjust injected indices
-        const newArrMes = [];
-        const newInjectedIndices = [];
-        for (let i = 0; i < arrMes.length; i++) {
-            if (arrMes[i] !== undefined) {
-                newArrMes.push(arrMes[i]);
-                if (injectedIndices.includes(i)) {
-                    newInjectedIndices.push(newArrMes.length - 1);
-                }
-            }
-        }
-
-        arrMes = newArrMes;
-        injectedIndices = newInjectedIndices;
-
-        if (main_api !== 'openai') {
-            setInContextMessages(arrMes.length - injectedIndices.length, type);
-        }
-
-        // Estimate how many unpinned example messages fit in the context
-        tokenCount = await getMessagesTokenCount();
-        if (!power_user.pin_examples) {
-            for (let example of mesExamplesArray) {
-                tokenCount += await getTokenCountAsync(example.replace(/\r/gm, ''));
-                examplesString += example;
-                if (tokenCount < this_max_context) {
-                    count_exm_add++;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        console.debug('calling runGenerate');
-
-        if (isContinue) {
-            // Coping mechanism for OAI spacing
-            if (main_api === 'openai' && !cyclePrompt.endsWith(' ')) {
-                cyclePrompt += oai_settings.continue_postfix;
-                continue_mag += oai_settings.continue_postfix;
-            }
-        }
-
-        if (!dryRun) {
-            is_send_press = true;
-        }
-
-        generatedPromptCache = cyclePrompt || '';
-        if (generatedPromptCache.length == 0 || type === 'continue') {
-            console.debug('generating prompt');
-            chatString = '';
-            arrMes = arrMes.reverse();
-            arrMes.forEach(function (item, i) {
-                // OAI doesn't need all of this
-                if (main_api === 'openai') {
-                    return;
-                }
-
-                // Cohee: This removes a newline from the end of the last message in the context
-                // Last prompt line will add a newline if it's not a continuation
-                // In instruct mode it only removes it if wrap is enabled and it's not a quiet generation
-                if (i === arrMes.length - 1 && type !== 'continue') {
-                    if (!isInstruct || (power_user.instruct.wrap && type !== 'quiet')) {
-                        item = item.replace(/\n?$/, '');
-                    }
-                }
-
-                mesSend[mesSend.length] = { message: item, extensionPrompts: [] };
-            });
-        }
-
-        let mesExmString = '';
-
-        function setPromptString() {
-            if (main_api == 'openai') {
-                return;
-            }
-
-            console.debug('--setting Prompt string');
-            mesExmString = pinExmString ?? mesExamplesArray.slice(0, count_exm_add).join('');
-
-            if (mesSend.length) {
-                mesSend[mesSend.length - 1].message = modifyLastPromptLine(mesSend[mesSend.length - 1].message);
-            }
-        }
-
-        function modifyLastPromptLine(lastMesString) {
-            //#########QUIET PROMPT STUFF PT2##############
-
-            // Add quiet generation prompt at depth 0
-            if (quiet_prompt && quiet_prompt.length) {
-                // here name1 is forced for all quiet prompts..why?
-                const name = name1;
-                //checks if we are in instruct, if so, formats the chat as such, otherwise just adds the quiet prompt
-                const quietAppend = isInstruct ? formatInstructModeChat(name, quiet_prompt, false, true, '', name1, name2, false) : `\n${quiet_prompt}`;
-
-                if (isInstruct) {
-                    lastMesString += quietAppend; // + power_user.instruct.output_sequence + '\n';
-                } else {
-                    lastMesString += quietAppend;
-                }
-
-                // Bail out early?
-                if (!isInstruct && !quietToLoud) {
-                    return lastMesString;
-                }
-            }
-
-            // Get instruct mode line
-            if (isInstruct && !isContinue) {
-                const name = (quiet_prompt && !quietToLoud && !isImpersonate) ? (quietName ?? 'System') : (isImpersonate ? name1 : name2);
-                const isQuiet = quiet_prompt && type == 'quiet';
-                lastMesString += formatInstructModePrompt(name, isImpersonate, promptBias, name1, name2, isQuiet, quietToLoud);
-            }
-
-            // Get non-instruct impersonation line
-            if (!isInstruct && isImpersonate && !isContinue) {
-                const name = name1;
-                if (!lastMesString.endsWith('\n')) {
-                    lastMesString += '\n';
-                }
-                lastMesString += name + ':';
-            }
-
-            // Add character's name
-            // Force name append on continue (if not continuing on user message or first message)
-            const isContinuingOnFirstMessage = chat.length === 1 && isContinue;
-            if (!isInstruct && force_name2 && !isContinuingOnFirstMessage) {
-                if (!lastMesString.endsWith('\n')) {
-                    lastMesString += '\n';
-                }
-                if (!isContinue || !(chat[chat.length - 1]?.is_user)) {
-                    lastMesString += `${name2}:`;
-                }
-            }
-
-            return lastMesString;
-        }
-
-        async function checkPromptSize() {
-            console.debug('---checking Prompt size');
-            setPromptString();
-            const jointMessages = mesSend.map((e) => `${e.extensionPrompts.join('')}${e.message}`).join('');
-            const prompt = [
-                combinedStoryString,
-                mesExmString,
-                addChatsPreamble(addChatsSeparator(jointMessages)),
-                '\n',
-                modifyLastPromptLine(''),
-                generatedPromptCache,
-            ].join('').replace(/\r/gm, '');
-            let thisPromptContextSize = await getTokenCountAsync(prompt, power_user.token_padding);
-
-            if (thisPromptContextSize > this_max_context) {        //if the prepared prompt is larger than the max context size...
-                if (count_exm_add > 0) {                            // ..and we have example messages..
-                    count_exm_add--;                            // remove the example messages...
-                    await checkPromptSize();                            // and try agin...
-                } else if (mesSend.length > 0) {                    // if the chat history is longer than 0
-                    mesSend.shift();                            // remove the first (oldest) chat entry..
-                    await checkPromptSize();                            // and check size again..
-                } else {
-                    //end
-                    console.debug(`---mesSend.length = ${mesSend.length}`);
-                }
-            }
-        }
-
-        if (generatedPromptCache.length > 0 && main_api !== 'openai') {
-            console.debug('---Generated Prompt Cache length: ' + generatedPromptCache.length);
-            await checkPromptSize();
-        } else {
-            console.debug('---calling setPromptString ' + generatedPromptCache.length);
-            setPromptString();
-        }
-
-        async function getCombinedPrompt(isNegative) {
-            // Only return if the guidance scale doesn't exist or the value is 1
-            // Also don't return if constructing the neutral prompt
-            if (isNegative && !useCfgPrompt) {
-                return;
-            }
-
-            // OAI has its own prompt manager. No need to do anything here
-            if (main_api === 'openai') {
-                return '';
-            }
-
-            // Deep clone
-            let finalMesSend = structuredClone(mesSend);
-
-            if (useCfgPrompt) {
-                const cfgPrompt = getCfgPrompt(cfgGuidanceScale, isNegative);
-                if (cfgPrompt.value) {
-                    if (cfgPrompt.depth === 0) {
-                        finalMesSend[finalMesSend.length - 1].message +=
-                            /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
-                                ? cfgPrompt.value
-                                : ` ${cfgPrompt.value}`;
-                    } else {
-                        // TODO: Make all extension prompts use an array/splice method
-                        const lengthDiff = mesSend.length - cfgPrompt.depth;
-                        const cfgDepth = lengthDiff >= 0 ? lengthDiff : 0;
-                        const cfgMessage = finalMesSend[cfgDepth];
-                        if (cfgMessage) {
-                            if (!Array.isArray(finalMesSend[cfgDepth].extensionPrompts)) {
-                                finalMesSend[cfgDepth].extensionPrompts = [];
-                            }
-                            finalMesSend[cfgDepth].extensionPrompts.push(`${cfgPrompt.value}\n`);
-                        }
-                    }
-                }
-            }
-
-            // Add prompt bias after everything else
-            // Always run with continue
-            if (!isInstruct && !isImpersonate) {
-                if (promptBias.trim().length !== 0) {
-                    finalMesSend[finalMesSend.length - 1].message +=
-                        /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
-                            ? promptBias.trimStart()
-                            : ` ${promptBias.trimStart()}`;
-                }
-            }
-
-            // Flattens the multiple prompt objects to a string.
-            const combine = () => {
-                // Right now, everything is suffixed with a newline
-                mesSendString = finalMesSend.map((e) => `${e.extensionPrompts.join('')}${e.message}`).join('');
-
-                // add a custom dingus (if defined)
-                mesSendString = addChatsSeparator(mesSendString);
-
-                // add chat preamble
-                mesSendString = addChatsPreamble(mesSendString);
-
-                let combinedPrompt = [
-                    combinedStoryString,
-                    mesExmString,
-                    mesSendString,
-                    generatedPromptCache,
-                ].join('').replace(/\r/gm, '');
-
-                if (power_user.collapse_newlines) {
-                    combinedPrompt = collapseNewlines(combinedPrompt);
-                }
-
-                return combinedPrompt;
-            };
-
-            finalMesSend.forEach((item, i) => {
-                item.injected = injectedIndices.includes(finalMesSend.length - i - 1);
-            });
-
-            let data = {
-                api: main_api,
-                combinedPrompt: null,
-                description,
-                personality,
-                persona,
-                scenario,
-                char: name2,
-                user: name1,
-                worldInfoBefore,
-                worldInfoAfter,
-                beforeScenarioAnchor,
-                afterScenarioAnchor,
-                storyString,
-                mesExmString,
-                mesSendString,
-                finalMesSend,
-                generatedPromptCache,
-                main: system,
-                jailbreak,
-            };
-
-            // Before returning the combined prompt, give available context related information to all subscribers.
-            await eventSource.emit(event_types.GENERATE_BEFORE_COMBINE_PROMPTS, data);
-
-            // If one or multiple subscribers return a value, forfeit the responsibillity of flattening the context.
-            return !data.combinedPrompt ? combine() : data.combinedPrompt;
-        }
-
-        finalPrompt = await getCombinedPrompt(false);
-
-        const eventData = { prompt: finalPrompt, dryRun: dryRun };
+        const eventData = { prompt: String(compiled.prompt ?? ''), dryRun };
         await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, eventData);
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
         finalPrompt = eventData.prompt;
 
-        let maxLength = Number(amount_gen); // how many tokens the AI will be requested to generate
-
-        switch (main_api) {
-            case 'textgenerationwebui': {
-                const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale, negativePrompt: await getCombinedPrompt(true) } : null;
-                generate_data = await getTextGenGenerationData(finalPrompt, maxLength, isImpersonate, isContinue, cfgValues, type);
-                break;
+        const cfgValues = useCfgPrompt
+            ? {
+                guidanceScale: cfgGuidanceScale,
+                negativePrompt: compiled.negativePrompt ?? '',
+                ...(compiled.positivePrompt != null ? { positivePrompt: compiled.positivePrompt } : {}),
             }
-            case 'openai': {
-                const promptInputs = {
-                    name2: name2,
-                    charDescription: description,
-                    charPersonality: personality,
-                    scenario: scenario,
-                    worldInfoBefore,
-                    worldInfoAfter,
-                    extensionPrompts: extension_prompts,
-                    bias: promptBias,
-                    type: type,
-                    quietPrompt: quiet_prompt,
-                    quietImage: quietImage,
-                    cyclePrompt: cyclePrompt,
-                    systemPromptOverride: system,
-                    jailbreakPromptOverride: jailbreak,
-                    messages: oaiMessages,
-                    messageExamples: oaiMessageExamples,
-                };
-                const [prompt, counts, toolData, assembly] = await prepareOpenAIMessages({
-                    ...promptInputs,
-                    allowToolCalls: canAdvertiseToolCalls,
-                    legacyMcpToolRound,
-                    quietToolRequest,
-                }, dryRun);
-                generate_data = { prompt, toolData };
-                promptAssembly = assembly ? { ...assembly, mcpDiagnostics: legacyMcpToolRound ? legacyMcpContext.diagnostics : [] } : null;
-                if (counts) parseTokenCounts(counts, thisPromptBits);
-
-                // TODO: move these side-effects somewhere else, so this switch-case solely sets generate_data
-                // counts will return false if the user has not enabled the token breakdown feature
-                if (!dryRun) {
-                    setInContextMessages(openai_messages_count, type);
-                }
-                break;
-            }
+            : null;
+        generate_data = await getTextGenGenerationData(
+            finalPrompt,
+            maxLength,
+            isImpersonate,
+            isContinue,
+            cfgValues,
+            type,
+            { stopStrings: Array.isArray(compiled.stopStrings) ? compiled.stopStrings : null },
+        );
+        promptAssembly = {
+            provenance: compiled.provenance ?? null,
+            tools: [],
+            mcpDiagnostics: [],
+            error: null,
+        };
+        compiledHistoryCount = Number(compiled.historyMessageCount ?? 0);
+        if (!dryRun) {
+            setInContextMessages(compiledHistoryCount, type);
         }
     }
 
@@ -7457,25 +4573,23 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         showStopButton();
 
         //set array object for prompt token itemization of this message
-        let currentArrayEntry = Number(thisPromptBits.length - 1);
         let additionalPromptStuff = {
-            ...thisPromptBits[currentArrayEntry],
             rawPrompt: generate_data.prompt || generate_data.input,
             mesId: getNextMessageId(type),
             allAnchors: '',
-            chatInjects: injectedIndices?.map(index => arrMes[arrMes.length - index - 1])?.join('') || '',
+            chatInjects: '',
             summarizeString: (extension_prompts['1_memory']?.value || ''),
             authorsNoteString: (extension_prompts['2_floating_prompt']?.value || ''),
             smartContextString: (extension_prompts.chromadb?.value || ''),
             chatVectorsString: (extension_prompts['3_vectors']?.value || ''),
             dataBankVectorsString: (extension_prompts['4_vectors_data_bank']?.value || ''),
             worldInfoString: worldInfoString,
-            storyString: storyString,
-            beforeScenarioAnchor: beforeScenarioAnchor,
-            afterScenarioAnchor: afterScenarioAnchor,
-            examplesString: examplesString,
-            mesSendString: mesSendString,
-            generatedPromptCache: generatedPromptCache,
+            storyString: '',
+            beforeScenarioAnchor: '',
+            afterScenarioAnchor: '',
+            examplesString: '',
+            mesSendString: '',
+            generatedPromptCache: '',
             promptBias: promptBias,
             finalPrompt: finalPrompt,
             charDescription: description,
@@ -7488,8 +4602,8 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             userPersona: (power_user.persona_description_position == persona_description_positions.IN_PROMPT ? (persona || '') : ''),
             tokenizer: getFriendlyTokenizerName(main_api).tokenizerName || '',
             presetName: getPresetManager()?.getSelectedPresetName() || '',
-            messagesCount: main_api !== 'openai' ? mesSend.length : oaiMessages.length,
-            examplesCount: main_api !== 'openai' ? (pinExmString ? mesExamplesArray.length : count_exm_add) : oaiMessageExamples.length,
+            messagesCount: main_api !== 'openai' ? compiledHistoryCount : oaiMessages.length,
+            examplesCount: 0,
         };
 
         upsertItemizedPromptRecord(additionalPromptStuff);
@@ -8149,61 +5263,6 @@ export function stopGeneration() {
     return stopped;
 }
 
-/**
- * Injects extension prompts into chat messages.
- * @param {object[]} messages Array of chat messages
- * @param {boolean} isContinue Whether the generation is a continuation. If true, the extension prompts of depth 0 are injected at position 1.
- * @returns {Promise<number[]>} Array of indices where the extension prompts were injected
- */
-async function doChatInject(messages, isContinue) {
-    const injectedMessages = [];
-    let totalInsertedMessages = 0;
-    messages.reverse();
-
-    for (const i of getInChatInjectionDepths(extension_prompts)) {
-        // Order of priority (most important go lower)
-        const roles = [extension_prompt_roles.SYSTEM, extension_prompt_roles.USER, extension_prompt_roles.ASSISTANT];
-        const names = {
-            [extension_prompt_roles.SYSTEM]: '',
-            [extension_prompt_roles.USER]: name1,
-            [extension_prompt_roles.ASSISTANT]: name2,
-        };
-        const roleMessages = [];
-        const separator = '\n';
-        const wrap = false;
-
-        for (const role of roles) {
-            const extensionPrompt = String(await getExtensionPrompt(extension_prompt_types.IN_CHAT, i, separator, role, wrap)).trimStart();
-            const isNarrator = role === extension_prompt_roles.SYSTEM;
-            const isUser = role === extension_prompt_roles.USER;
-            const name = names[role];
-
-            if (extensionPrompt) {
-                roleMessages.push({
-                    name: name,
-                    is_user: isUser,
-                    mes: extensionPrompt,
-                    extra: {
-                        type: isNarrator ? system_message_types.NARRATOR : null,
-                    },
-                });
-            }
-        }
-
-        if (roleMessages.length) {
-            const depth = isContinue && i === 0 ? 1 : i;
-            const injectIdx = Math.min(depth + totalInsertedMessages, messages.length);
-            messages.splice(injectIdx, 0, ...roleMessages);
-            totalInsertedMessages += roleMessages.length;
-            injectedMessages.push(...roleMessages);
-        }
-    }
-
-    const injectedIndices = injectedMessages.map(msg => messages.indexOf(msg));
-    messages.reverse();
-    return injectedIndices;
-}
-
 function flushWIInjections() {
     for (const key of Object.keys(extension_prompts)) {
         if (isWorldInfoInjection(key)) {
@@ -8223,6 +5282,7 @@ function unblockGeneration(type) {
     }
 
     is_send_press = false;
+    syncAppliedReconciler?.notifyGenerationStateChanged();
     activateSendButtons();
     setGenerationProgress(0);
     flushEphemeralStoppingStrings();
@@ -8349,33 +5409,6 @@ export function getBiasStrings(textareaText, type) {
     promptBias = substituteParams(promptBias);
 
     return { messageBias, promptBias, isUserPromptBias };
-}
-
-/**
- * @param {Object} chatItem Message history item.
- * @param {boolean} isInstruct Whether instruct mode is enabled.
- * @param {boolean|number} forceOutputSequence Whether to force the first/last output sequence for instruct mode.
- */
-function formatMessageHistoryItem(chatItem, isInstruct, forceOutputSequence) {
-    const isNarratorType = chatItem?.extra?.type === system_message_types.NARRATOR;
-    const characterName = chatItem?.name ? chatItem.name : name2;
-    const itemName = chatItem.is_user ? chatItem.name : characterName;
-    const shouldPrependName = !isNarratorType;
-
-    // If this symbol flag is set, completely ignore the message.
-    // This can be used to hide messages without affecting the number of messages in the chat.
-    if (chatItem.extra?.[IGNORE_SYMBOL]) {
-        return '';
-    }
-
-    // Don't include a name if it's empty
-    let textResult = chatItem?.name && shouldPrependName ? `${itemName}: ${chatItem.mes}\n` : `${chatItem.mes}\n`;
-
-    if (isInstruct) {
-        textResult = formatInstructModeChat(itemName, chatItem.mes, chatItem.is_user, isNarratorType, chatItem.force_avatar, name1, name2, forceOutputSequence);
-    }
-
-    return textResult;
 }
 
 /**
@@ -8535,42 +5568,6 @@ export function getMaxPromptTokens(overrideResponseLength = null) {
     return getMaxContextTokens() - (overrideResponseLength || getMaxResponseTokens());
 }
 
-function parseTokenCounts(counts, thisPromptBits) {
-    /**
-     * @param {any[]} numbers
-     */
-    function getSum(...numbers) {
-        return numbers.map(x => Number(x)).filter(x => !Number.isNaN(x)).reduce((acc, val) => acc + val, 0);
-    }
-    const total = getSum(Object.values(counts));
-
-    thisPromptBits.push({
-        oaiStartTokens: (counts?.start + counts?.controlPrompts) || 0,
-        oaiPromptTokens: getSum(counts?.prompt, counts?.charDescription, counts?.charPersonality, counts?.scenario) || 0,
-        oaiBiasTokens: counts?.bias || 0,
-        oaiNudgeTokens: counts?.nudge || 0,
-        oaiJailbreakTokens: counts?.jailbreak || 0,
-        oaiImpersonateTokens: counts?.impersonate || 0,
-        oaiExamplesTokens: (counts?.dialogueExamples + counts?.examples) || 0,
-        oaiConversationTokens: (counts?.conversation + counts?.chatHistory) || 0,
-        oaiNsfwTokens: counts?.nsfw || 0,
-        oaiMainTokens: counts?.main || 0,
-        oaiTotalTokens: total,
-    });
-}
-
-function addChatsPreamble(mesSendString) {
-    return mesSendString;
-}
-
-function addChatsSeparator(mesSendString) {
-    if (power_user.context.chat_start) {
-        return substituteParams(power_user.context.chat_start + '\n') + mesSendString;
-    } else {
-        return mesSendString;
-    }
-}
-
 /**
  * Duplicates a character.
  * @param {object} [options={}] - Options
@@ -8607,20 +5604,16 @@ export async function duplicateCharacter({ avatar = null, silent = false } = {})
         }
     }
 
-    const body = { avatar_url: targetAvatar };
-    const response = await fetch('/api/characters/duplicate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(body),
-    });
-
-    if (!response.ok) {
+    let data;
+    try {
+        data = await duplicateCharacterByAvatar({ avatar_url: targetAvatar });
+    } catch (error) {
+        console.error('Failed to duplicate character:', error);
         toastr.error(t`Failed to duplicate character`);
         return '';
     }
 
     toastr.success(t`Character Duplicated`);
-    const data = await response.json();
     await eventSource.emit(event_types.CHARACTER_DUPLICATED, { oldAvatar: targetAvatar, newAvatar: data.path });
     await getCharacters();
 
@@ -8676,13 +5669,11 @@ export async function sendGenerationRequest(type, data, options = {}) {
         throw new Error(t`AI Horde is not available in TauriTavern.`);
     }
 
-    const response = await fetch(getGenerateUrl(main_api), {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        cache: 'no-cache',
-        body: JSON.stringify(data),
-        signal: abortController.signal,
-    });
+    if (main_api !== 'textgenerationwebui') {
+        throw new Error(`Unknown API: ${main_api}`);
+    }
+
+    const response = await generateTextCompletion(data, { signal: abortController.signal });
 
     if (!response.ok) {
         throw await response.json();
@@ -8727,436 +5718,6 @@ export function getGenerateUrl(api) {
             return '/api/backends/text-completions/generate';
         default:
             throw new Error(`Unknown API: ${api}`);
-    }
-}
-
-function extractTitleFromData() {
-    return undefined;
-}
-
-/**
- * Extracts the image from the response data.
- * @param {object} data Response data
- * @param {object} [options] Extraction options
- * @param {string} [options.mainApi] Main API to use
- * @param {string} [options.chatCompletionSource] Chat completion source
- * @returns {string[]} Extracted images or empty array
- */
-function extractImagesFromData(data, { mainApi = null, chatCompletionSource = null } = {}) {
-    switch (mainApi ?? main_api) {
-        case 'openai': {
-            switch (chatCompletionSource ?? oai_settings.chat_completion_source) {
-                case chat_completion_sources.VERTEXAI:
-                case chat_completion_sources.MAKERSUITE: {
-                    const inlineData = data?.responseContent?.parts?.filter(x => x.inlineData && !x.thought)?.map(x => x.inlineData);
-                    if (Array.isArray(inlineData) && inlineData.length > 0) {
-                        return inlineData.map(x => `data:${x.mimeType};base64,${x.data}`).filter(isDataURL);
-                    }
-                } break;
-                case chat_completion_sources.OPENROUTER: {
-                    const imageUrl = data?.choices[0]?.message?.images?.filter(x => x.type === 'image_url')?.map(x => x?.image_url?.url);
-                    if (Array.isArray(imageUrl) && imageUrl.length > 0) {
-                        return imageUrl.filter(isDataURL);
-                    }
-                    // TODO: Handle remote URLs
-                }
-            }
-        } break;
-    }
-
-    return [];
-}
-
-/**
- * parseAndSaveLogprobs receives the full data response for a non-streaming
- * generation, parses logprobs for all tokens in the message, and saves them
- * to the currently active message.
- * @param {object} data - response data containing all tokens/logprobs
- * @param {string} continueFrom - for 'continue' generations, the prompt
- *  */
-function parseAndSaveLogprobs(data, continueFrom) {
-    /** @type {import('./scripts/logprobs.js').TokenLogprobs[] | null} */
-    let logprobs = null;
-
-    switch (main_api) {
-        case 'openai':
-            // OAI and other chat completion APIs must handle this earlier in
-            // `sendOpenAIRequest`. `data` for these APIs is just a string with
-            // the text of the generated message, logprobs are not included.
-            return;
-        case 'textgenerationwebui':
-            switch (textgen_settings.type) {
-                case textgen_types.LLAMACPP: {
-                    logprobs = data?.completion_probabilities?.map(x => parseTextgenLogprobs(x.content, [x])) || null;
-                } break;
-                case textgen_types.KOBOLDCPP:
-                case textgen_types.VLLM:
-                case textgen_types.INFERMATICAI:
-                case textgen_types.APHRODITE:
-                case textgen_types.MANCER:
-                case textgen_types.TABBY: {
-                    logprobs = parseTabbyLogprobs(data) || null;
-                } break;
-            } break;
-        default:
-            return;
-    }
-
-    saveLogprobsForActiveMessage(logprobs, continueFrom);
-}
-
-/**
- * Extracts the message from the response data.
- * @param {object} data Response data
- * @param {string} activeApi If it's set, ignores active API
- * @returns {string} Extracted message
- */
-export function extractMessageFromData(data, activeApi = null) {
-    function getResult() {
-        if (typeof data === 'string') {
-            return data;
-        }
-
-        switch (activeApi ?? main_api) {
-            case 'textgenerationwebui':
-                return data.choices?.[0]?.text ?? data.choices?.[0]?.message?.content ?? data.content ?? data.response ?? data[0]?.content ?? '';
-            case 'openai':
-                return data?.content?.filter(p => p.type === 'text')?.map(p => p.text)?.join('\n\n') ?? data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.text ?? (Array.isArray(data?.message?.content) ? data.message.content.find(p => p?.type === 'text')?.text : (typeof data?.message?.content === 'string' ? data.message.content : undefined)) ?? data?.message?.tool_plan ?? '';
-            default:
-                return '';
-        }
-    }
-
-    const result = getResult();
-    return Array.isArray(result) ? result.map(x => x.text).filter(x => x).join('') : result;
-}
-
-/**
- * Extracts JSON from the response data.
- * @param {object} data Response data
- * @param {object} [options] Extraction options
- * @param {string} [options.mainApi] Main API to use
- * @param {string} [options.chatCompletionSource] Chat completion source
- * @param {string} [options.model] Chat completion model
- * @param {boolean} [options.returnInvalidJson=false] Whether to return the raw JSON string even if it fails to parse
- * @returns {string} Extracted JSON string from the response data
- */
-export function extractJsonFromData(data, { mainApi = null, chatCompletionSource = null, model = null, returnInvalidJson = false } = {}) {
-    mainApi = mainApi ?? main_api;
-    chatCompletionSource = chatCompletionSource ?? oai_settings.chat_completion_source;
-
-    const tryParse = (/** @type {string} */ value) => {
-        try {
-            return JSON.parse(value);
-        } catch (e) {
-            console.debug('Failed to parse content as JSON.', e);
-        }
-    };
-
-    let result = {};
-
-    switch (mainApi) {
-        case 'openai': {
-            const text = extractMessageFromData(data, mainApi);
-            switch (chatCompletionSource) {
-                case chat_completion_sources.CLAUDE:
-                    result = data?.content?.find(x => x.type === 'tool_use')?.input;
-                    break;
-                case chat_completion_sources.PERPLEXITY:
-                    result = tryParse(removeReasoningFromString(text));
-                    if (!result && returnInvalidJson) {
-                        return text;
-                    }
-                    break;
-                case chat_completion_sources.VERTEXAI:
-                    if (isVertexAiClaudeModelId((model ?? data?.model) || null)) {
-                        result = tryParse(data?.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments ?? '');
-                        if (result) {
-                            break;
-                        }
-                    }
-                    // fall through
-                case chat_completion_sources.MAKERSUITE:
-                case chat_completion_sources.DEEPSEEK:
-                case chat_completion_sources.AI21:
-                case chat_completion_sources.GROQ:
-                case chat_completion_sources.POLLINATIONS:
-                case chat_completion_sources.AIMLAPI:
-                case chat_completion_sources.OPENAI:
-                case chat_completion_sources.OPENROUTER:
-                case chat_completion_sources.MISTRALAI:
-                case chat_completion_sources.CUSTOM:
-                case chat_completion_sources.COHERE:
-                case chat_completion_sources.XAI:
-                case chat_completion_sources.ELECTRONHUB:
-                case chat_completion_sources.CHUTES:
-                case chat_completion_sources.AZURE_OPENAI:
-                case chat_completion_sources.ZAI:
-                default:
-                    result = tryParse(text);
-                    if (!result && returnInvalidJson) {
-                        return text;
-                    }
-                    break;
-            }
-        } break;
-    }
-
-    return JSON.stringify(result ?? {});
-}
-
-/**
- * Extracts multiswipe swipes from the response data.
- * @param {Object} data Response data
- * @param {string} type Type of generation
- * @returns {string[]} Array of extra swipes
- */
-function extractMultiSwipes(data, type) {
-    const swipes = [];
-
-    if (!data) {
-        return swipes;
-    }
-
-    if (type === 'continue' || type === 'impersonate' || type === 'quiet') {
-        return swipes;
-    }
-
-    if (main_api === 'textgenerationwebui' && textgen_settings.type === textgen_types.LLAMACPP) {
-        if (!Array.isArray(data)) {
-            return swipes;
-        }
-
-        const multiSwipeCount = data.length - 1;
-        if (multiSwipeCount <= 0) {
-            return swipes;
-        }
-
-        for (let i = 1; i < data.length; i++) {
-            const text = data?.[i]?.content ?? '';
-            swipes.push(text);
-        }
-    }
-
-    if (main_api === 'openai' || (main_api === 'textgenerationwebui' && [textgen_types.MANCER, textgen_types.VLLM, textgen_types.APHRODITE, textgen_types.TABBY, textgen_types.INFERMATICAI].includes(textgen_settings.type))) {
-        if (!Array.isArray(data.choices)) {
-            return swipes;
-        }
-
-        const multiSwipeCount = data.choices.length - 1;
-
-        if (multiSwipeCount <= 0) {
-            return swipes;
-        }
-
-        for (let i = 1; i < data.choices.length; i++) {
-            const text = data?.choices[i]?.message?.content ?? data?.choices[i]?.text ?? '';
-            swipes.push(text);
-        }
-    }
-
-    const cleanedSwipes = swipes.map(text => cleanUpMessage({
-        getMessage: text,
-        isImpersonate: false,
-        isContinue: false,
-        displayIncompleteSentences: false,
-    }));
-
-    return cleanedSwipes;
-}
-
-/**
- * Formats a message according to user settings
- * @param {object} [options] - Additional options.
- * @param {string} [options.getMessage] The message to clean up
- * @param {boolean} [options.isImpersonate] Whether this is an impersonated message
- * @param {boolean} [options.isContinue] Whether this is a continued message
- * @param {boolean} [options.displayIncompleteSentences] Whether to keep incomplete sentences at the end.
- * @param {array} [options.stoppingStrings] Array of stopping strings.
- * @param {boolean} [options.includeUserPromptBias] Whether to permit prepending the user prompt bias at the beginning.
- * @param {boolean} [options.trimNames] Whether to allow trimming "{{char}}:" or "{{user}}:" from the beginning.
- * @param {boolean} [options.trimWrongNames] Whether to allow deleting responses prefixed by the incorrect name, depending on isImpersonate
- *
- * @returns {string} The formatted message
- */
-export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayIncompleteSentences = false, stoppingStrings = null, includeUserPromptBias = true, trimNames = true, trimWrongNames = true } = {}) {
-    if (arguments.length > 0 && typeof arguments[0] !== 'object') {
-        console.trace('cleanUpMessage called with positional arguments. Please use an object instead.');
-        [getMessage, isImpersonate, isContinue, displayIncompleteSentences, stoppingStrings, includeUserPromptBias, trimNames, trimWrongNames] = arguments;
-    }
-
-    if (!getMessage) {
-        return '';
-    }
-
-    // Add the prompt bias before anything else
-    if (
-        includeUserPromptBias &&
-        power_user.user_prompt_bias &&
-        !isImpersonate &&
-        !isContinue &&
-        power_user.user_prompt_bias.length !== 0
-    ) {
-        getMessage = substituteParams(power_user.user_prompt_bias) + getMessage;
-    }
-
-    // Allow for caching of stopping strings. getStoppingStrings is an expensive function, especially with macros
-    // enabled, so for streaming, we call it once and then pass it into each cleanUpMessage call.
-    if (!stoppingStrings) {
-        stoppingStrings = getStoppingStrings(isImpersonate, isContinue, main_api);
-    }
-
-    for (const stoppingString of stoppingStrings) {
-        if (stoppingString.length) {
-            for (let j = stoppingString.length; j > 0; j--) {
-                if (getMessage.slice(-j) === stoppingString.slice(0, j)) {
-                    getMessage = getMessage.slice(0, -j);
-                    break;
-                }
-            }
-        }
-    }
-
-    // Regex uses vars, so add before formatting
-    getMessage = getRegexedString(getMessage, isImpersonate ? regex_placement.USER_INPUT : regex_placement.AI_OUTPUT);
-
-    if (power_user.collapse_newlines) {
-        getMessage = collapseNewlines(getMessage);
-    }
-
-    // trailing invisible whitespace before every newlines, on a multiline string
-    // "trailing whitespace on newlines       \nevery line of the string    \n?sample text" ->
-    // "trailing whitespace on newlines\nevery line of the string\nsample text"
-    getMessage = getMessage.replace(/[^\S\r\n]+$/gm, '');
-
-    if (trimWrongNames) {
-        // If this is an impersonation, delete the entire response if it starts with "{{char}}:"
-        // If this isn't an impersonation, delete the entire response if it starts with "{{user}}:"
-        // Also delete any trailing text that starts with the wrong name.
-        // This only occurs if the corresponding "power_user.allow_nameX_display" is false.
-
-        let wrongName = isImpersonate
-            ? (!power_user.allow_name2_display ? name2 : '')  // char
-            : (!power_user.allow_name1_display ? name1 : '');  // user
-
-        if (wrongName) {
-            // If the message starts with the wrong name, delete the entire response
-            let startIndex = getMessage.indexOf(`${wrongName}:`);
-            if (startIndex === 0) {
-                getMessage = '';
-                console.debug(`Message started with the wrong name: "${wrongName}" - response was deleted.`);
-            }
-
-            // If there is trailing text starting with the wrong name, trim it off.
-            startIndex = getMessage.indexOf(`\n${wrongName}:`);
-            if (startIndex >= 0) {
-                getMessage = getMessage.substring(0, startIndex);
-            }
-        }
-    }
-
-    if (getMessage.indexOf('<|endoftext|>') != -1) {
-        getMessage = getMessage.substring(0, getMessage.indexOf('<|endoftext|>'));
-    }
-    const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
-    const isNotEmpty = (str) => str && str.trim() !== '';
-    if (isInstruct && power_user.instruct.stop_sequence) {
-        if (getMessage.indexOf(power_user.instruct.stop_sequence) != -1) {
-            getMessage = getMessage.substring(0, getMessage.indexOf(power_user.instruct.stop_sequence));
-        }
-    }
-    // Hana: Only use the first sequence (should be <|model|>)
-    // of the prompt before <|user|> (as KoboldAI Lite does it).
-    if (isInstruct && isNotEmpty(power_user.instruct.input_sequence)) {
-        if (getMessage.indexOf(power_user.instruct.input_sequence) != -1) {
-            getMessage = getMessage.substring(0, getMessage.indexOf(power_user.instruct.input_sequence));
-        }
-    }
-
-    // Remove instruct sequences leaking to the output
-    if (isInstruct && power_user.instruct.sequences_as_stop_strings) {
-        const sequences = [
-            { value: power_user.instruct.input_sequence, apply: isImpersonate && isNotEmpty(power_user.instruct.input_sequence) },
-            { value: power_user.instruct.output_sequence, apply: !isImpersonate && isNotEmpty(power_user.instruct.output_sequence) },
-            { value: power_user.instruct.last_output_sequence, apply: !isImpersonate && isNotEmpty(power_user.instruct.last_output_sequence) },
-        ];
-        for (const seq of sequences.filter(s => s.apply)) {
-            seq.value.split('\n').filter(line => line.trim() !== '').forEach(line => { getMessage = getMessage.replaceAll(line, ''); });
-        }
-    }
-
-    // clean-up group message from excessive generations
-    if (selected_group) {
-        getMessage = cleanGroupMessage(getMessage);
-    }
-
-    if (!power_user.allow_name2_display) {
-        const name2Escaped = escapeRegex(name2);
-        getMessage = getMessage.replace(new RegExp(`(^|\n)${name2Escaped}:\\s*`, 'g'), '$1');
-    }
-
-    if (isImpersonate) {
-        getMessage = getMessage.trim();
-    }
-
-    if (power_user.auto_fix_generated_markdown) {
-        getMessage = fixMarkdown(getMessage, false);
-    }
-
-    if (trimNames) {
-        // If this is an impersonation, trim "{{user}}:" from the beginning
-        // If this isn't an impersonation, trim "{{char}}:" from the beginning.
-        // Only applied when the corresponding "power_user.allow_nameX_display" is false.
-        const nameToTrim2 = isImpersonate
-            ? (!power_user.allow_name1_display ? name1 : '')  // user
-            : (!power_user.allow_name2_display ? name2 : '');  // char
-
-        if (nameToTrim2 && getMessage.startsWith(nameToTrim2 + ':')) {
-            getMessage = getMessage.replace(nameToTrim2 + ':', '');
-            getMessage = getMessage.trimStart();
-        }
-    }
-
-    if (isImpersonate) {
-        getMessage = getMessage.trim();
-    }
-
-    if (!displayIncompleteSentences && power_user.trim_sentences) {
-        getMessage = trimToEndSentence(getMessage);
-    }
-
-    if (power_user.trim_spaces && !PromptReasoning.getLatestPrefix()) {
-        getMessage = getMessage.trim();
-    }
-
-    return getMessage;
-}
-
-/**
- * Adds an image to the message.
- * @param {object} message Message object
- * @param {object} sources Image sources
- * @param {string[]} [sources.imageUrls] Image URLs
- *
- * @returns {Promise<void>}
- */
-async function processImageAttachment(message, { imageUrls }) {
-    if (!Array.isArray(imageUrls) || imageUrls.length === 0) {
-        return;
-    }
-
-    for (const [index, imageUrl] of imageUrls.filter(onlyUnique).entries()) {
-        if (!imageUrl) {
-            continue;
-        }
-
-        let url = imageUrl;
-        if (isDataURL(url)) {
-            const fileName = `inline_image_${Date.now().toString()}_${index}`;
-            const [mime, base64] = /^data:(.*?);base64,(.*)$/.exec(imageUrl).slice(1);
-            url = await saveBase64AsFile(base64, message.name, fileName, mime.split('/')[1]);
-        }
-        saveImageToMessage({ image: url, inline: true }, message);
     }
 }
 
@@ -9546,849 +6107,6 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
     };
 }
 
-let branchStateProjectionEpoch = 0;
-
-function isSameChatRef(a, b) {
-    if (!a || !b) return false;
-    return a.kind === b.kind
-        && a.characterId === b.characterId
-        && a.fileName === b.fileName
-        && a.chatId === b.chatId;
-}
-
-function getProjectedChatStateId(meta) {
-    const canonical = meta?.extensions?.tauritavern?.projectedStateId;
-    if (typeof canonical === 'string' && canonical.trim()) {
-        return canonical.trim();
-    }
-    const legacy = meta?.tauritavern?.projectedStateId;
-    return typeof legacy === 'string' && legacy.trim() ? legacy.trim() : null;
-}
-
-function setProjectedChatStateId(meta, stateId) {
-    if (!meta || typeof meta !== 'object') {
-        return;
-    }
-    if (stateId) {
-        meta.extensions ??= {};
-        meta.extensions.tauritavern = {
-            ...meta.extensions.tauritavern,
-            projectedStateId: stateId,
-        };
-    } else if (meta.extensions?.tauritavern && Object.prototype.hasOwnProperty.call(meta.extensions.tauritavern, 'projectedStateId')) {
-        delete meta.extensions.tauritavern.projectedStateId;
-        if (Object.keys(meta.extensions.tauritavern).length === 0) {
-            delete meta.extensions.tauritavern;
-        }
-    }
-    if (meta.tauritavern && Object.prototype.hasOwnProperty.call(meta.tauritavern, 'projectedStateId')) {
-        delete meta.tauritavern.projectedStateId;
-        if (Object.keys(meta.tauritavern).length === 0) {
-            delete meta.tauritavern;
-        }
-    }
-}
-
-function projectTimedWorldInfoToMetadata(meta, timedWorldInfo) {
-    if (!meta || typeof meta !== 'object') return;
-    delete meta.timedWorldInfo;
-    const sticky = timedWorldInfo?.sticky && typeof timedWorldInfo.sticky === 'object' ? timedWorldInfo.sticky : {};
-    const cooldown = timedWorldInfo?.cooldown && typeof timedWorldInfo.cooldown === 'object' ? timedWorldInfo.cooldown : {};
-    if (Object.keys(sticky).length === 0 && Object.keys(cooldown).length === 0) {
-        delete meta.timed_world_info;
-    } else {
-        meta.timed_world_info = {
-            sticky: structuredClone(sticky),
-            cooldown: structuredClone(cooldown),
-        };
-    }
-}
-
-function restoreChatMetadataProjectionSnapshot({ prevMetaVariables, prevProjectedStateId, prevTimedSnake, prevTimedCamel }) {
-    if (prevMetaVariables === undefined) delete chat_metadata.variables;
-    else chat_metadata.variables = prevMetaVariables;
-    setProjectedChatStateId(chat_metadata, prevProjectedStateId);
-    if (prevTimedSnake === undefined) delete chat_metadata.timed_world_info;
-    else chat_metadata.timed_world_info = prevTimedSnake;
-    if (prevTimedCamel === undefined) delete chat_metadata.timedWorldInfo;
-    else chat_metadata.timedWorldInfo = prevTimedCamel;
-}
-
-function safeSnapshotVariablesJson() {
-    try {
-        return JSON.stringify(chat_metadata?.variables ?? null);
-    } catch {
-        return null;
-    }
-}
-
-function snapshotGlobalVariablesObject() {
-    const raw = extension_settings?.variables?.global;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return {};
-    }
-    try {
-        return JSON.parse(JSON.stringify(raw));
-    } catch {
-        return {};
-    }
-}
-
-function sameJsonSerialized(left, right) {
-    if (Object.is(left, right)) return true;
-    try {
-        return JSON.stringify(left) === JSON.stringify(right);
-    } catch {
-        return false;
-    }
-}
-
-function applyReconciledGlobalVariablesUpdate(previousCommittedGlobals, authoritativeGlobals, fallbackBase = {}) {
-    if (!authoritativeGlobals || typeof authoritativeGlobals !== 'object' || Array.isArray(authoritativeGlobals)) {
-        return;
-    }
-    const base = previousCommittedGlobals ?? fallbackBase ?? {};
-    const liveGlobals = snapshotGlobalVariablesObject();
-    const { value: merged, hasLocalDivergence } = mergeGlobalVariablesThreeWay(base, liveGlobals, authoritativeGlobals);
-    extension_settings.variables = {
-        ...extension_settings.variables,
-        global: merged,
-    };
-    notifyGlobalVariablesMutated();
-    if (hasLocalDivergence && !settingsSavePending) {
-        saveSettingsDebounced();
-    }
-}
-
-/**
- * Reconciles a native Rust global-variable write against in-memory `extension_settings.variables.global`
- * and the cached settings revision BEFORE any chat-session-switch early return, because global
- * variables and settings revisions are app-global (not chat-scoped).
- *
- * Only merges into memory once the revision state machine actually advances along a contiguous
- * transition chain, using the exact pre-transition committed baseline and post-chain authoritative
- * globals so:
- * - Uncommitted in-flight JS saves that later 409 are never mistaken for committed baselines.
- * - Out-of-order native writes (`B -> C` arriving before `A -> B`) merge using the latest state `C`
- *   instead of resurrecting stale `B`.
- * - Nested object edits (e.g. `hero.hp` vs `hero.mp`) are merged recursively without losing either key.
- */
-function reconcileNativeGlobalVariablesWrite({
-    preIpcGlobalEpoch,
-    preIpcGlobalVars,
-    nextGlobalVariables,
-    settingsRevisionTransition,
-}) {
-    const hasNextGlobals = Boolean(
-        nextGlobalVariables && typeof nextGlobalVariables === 'object' && !Array.isArray(nextGlobalVariables),
-    );
-    if (settingsRevisionTransition) {
-        const outcome = advanceSettingsRevisionAfterNativeGlobalWrite(
-            settingsRevisionTransition,
-            hasNextGlobals ? nextGlobalVariables : null,
-        );
-        if (!outcome.applied) {
-            return;
-        }
-        if (outcome.authoritativeGlobals) {
-            applyReconciledGlobalVariablesUpdate(
-                outcome.previousCommittedGlobals,
-                outcome.authoritativeGlobals,
-                preIpcGlobalVars,
-            );
-        }
-        // If an earlier JS save received a 409 before this native callback arrived (reverse race
-        // order), any pending/unpersisted settings changes (including non-global edits) must be
-        // re-scheduled now that `settingsRevision` has caught up to the native write.
-        if (outcome.resolvedPriorConflict && !settingsSavePending) {
-            saveSettingsDebounced();
-        }
-        return outcome;
-    }
-    if (!hasNextGlobals) {
-        return;
-    }
-    const liveGlobals = snapshotGlobalVariablesObject();
-    if (globalVariablesMutationEpoch === preIpcGlobalEpoch && sameJsonSerialized(liveGlobals, preIpcGlobalVars)) {
-        extension_settings.variables = {
-            ...extension_settings.variables,
-            global: structuredClone(nextGlobalVariables),
-        };
-        notifyGlobalVariablesMutated();
-    }
-}
-
-if (typeof globalThis === 'object' && globalThis !== null) {
-    globalThis.__tauritavernSettingsPersistence = {
-        ...(globalThis.__tauritavernSettingsPersistence || {}),
-        advanceSettingsRevisionAfterNativeGlobalWrite,
-        reconcileNativeSettingsWrite(transition, reconciledGlobals = null) {
-            return reconcileNativeGlobalVariablesWrite({
-                preIpcGlobalEpoch: globalVariablesMutationEpoch,
-                preIpcGlobalVars: snapshotGlobalVariablesObject(),
-                nextGlobalVariables: reconciledGlobals,
-                settingsRevisionTransition: transition,
-            });
-        },
-    };
-}
-
-export function captureVariableProjectionCommitContext(messages = chat) {
-    return createVariableProjectionCommitContext({
-        messages,
-        sessionEpoch: activeChatSessionEpoch,
-        stateMutationEpoch: chatStateMutationEpoch,
-        chatRef: tryGetActiveChatRef(),
-        chatArray: chat,
-        committedVariablesJson: safeSnapshotVariablesJson(),
-    });
-}
-
-/**
- * Applies a Rust `ChatVariableProjection` returned by `finish_chat_commit` back onto in-memory chat state.
- * Guarded by session epoch, state mutation epoch, live variables snapshot, active tail index/identity/swipe,
- * and `pointerWritten` so stale commits never overwrite newer edits/branches or fabricate pointers, while
- * safely backfilling committed `stateId` pointers (or marking backend realignment) during concurrent edits.
- */
-export function applyCommittedVariableProjection(projection, commitContext) {
-    const outcome = reconcileCommittedVariableProjection({
-        projection,
-        commitContext,
-        activeSessionEpoch: activeChatSessionEpoch,
-        currentStateMutationEpoch: chatStateMutationEpoch,
-        activeChatRef: tryGetActiveChatRef(),
-        liveChat: chat,
-        chatMetadata: chat_metadata,
-        liveVariablesJson: safeSnapshotVariablesJson(),
-        setProjectedChatStateId,
-        projectTimedWorldInfoToMetadata,
-    });
-
-    if (outcome.status === 'full') {
-        clearPendingBranchStateRealignment();
-    } else if (outcome.needsBackendRealignment && outcome.realignmentInfo) {
-        pendingBranchStateRealignment = outcome.realignmentInfo;
-        bumpChatStateMutationEpoch();
-        console.warn(
-            `Committed branch state "${outcome.realignmentInfo.committedStateId}" requires backend realignment (${outcome.realignmentInfo.reason})`,
-        );
-    }
-
-    return outcome;
-}
-
-/** Matches Rust `tt_domain::models::chat_state::extract_state_id_from_extra`. */
-function extractBranchStateIdFromExtra(extra) {
-    const direct = extra?.tauritavern?.stateId;
-    if (typeof direct === 'string' && direct.trim()) {
-        return direct.trim();
-    }
-    const agent = extra?.tauritavern?.agent;
-    if (!agent || typeof agent !== 'object') {
-        return null;
-    }
-    if (String(agent.persistStateStatus ?? '').trim() === 'not_committed') {
-        return null;
-    }
-    const persist = agent.persistStateId;
-    return typeof persist === 'string' && persist.trim() ? persist.trim() : null;
-}
-
-function resolveActiveBranchStateId(messages = chat) {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-        const message = messages[i];
-        if (!message || typeof message !== 'object') continue;
-        const swipeId = Number(message.swipe_id ?? 0);
-        const swipeStateId = extractBranchStateIdFromExtra(message.swipe_info?.[swipeId]?.extra);
-        if (swipeStateId) {
-            return swipeStateId;
-        }
-        const directStateId = extractBranchStateIdFromExtra(message.extra);
-        if (directStateId) {
-            return directStateId;
-        }
-    }
-    return null;
-}
-
-async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null, { throwOnError = false } = {}) {
-    if (typeof swipedMesId === 'number' && chat[swipedMesId]) {
-        const msg = chat[swipedMesId];
-        const swipeId = Number(msg.swipe_id ?? 0);
-        const swipeMessageVars = msg.extra?.tauritavern?.messageVars;
-        // Never overwrite an existing canonical `msg.variables[swipeId]` slot with legacy extra mirror.
-        const hasCanonicalSlot = Array.isArray(msg.variables) && msg.variables[swipeId] !== undefined;
-        if (!hasCanonicalSlot && swipeMessageVars && typeof swipeMessageVars === 'object' && !Array.isArray(swipeMessageVars)) {
-            msg.variables ??= [];
-            msg.variables[swipeId] = structuredClone(swipeMessageVars);
-        }
-    }
-
-    if (!hostSupportsNativeChatCompiler || !tryGetActiveChatRef()) {
-        return;
-    }
-    const chatApi = window.__TAURITAVERN__?.api?.chat;
-    const stateApi = chatApi?.state;
-    if (!chatApi?.current?.ref || !chatApi?.current?.handle || !stateApi?.getState || !stateApi?.resolveWorkspaceKey) {
-        return;
-    }
-
-    const currentProjectedId = getProjectedChatStateId(chat_metadata);
-    const targetStateId = resolveActiveBranchStateId(chat);
-    const needsBackendRealignment = isPendingBranchStateRealignmentForActiveSession();
-    if (!targetStateId) {
-        // Switching/deleting back to a branch with no committed state resets stale projected variables & timed effects.
-        if (currentProjectedId) {
-            branchStateProjectionEpoch += 1;
-            chat_metadata.variables = {};
-            setProjectedChatStateId(chat_metadata, null);
-            projectTimedWorldInfoToMetadata(chat_metadata, null);
-            bumpChatStateMutationEpoch();
-        }
-        clearPendingBranchStateRealignment();
-        return;
-    }
-    if (targetStateId === currentProjectedId && !needsBackendRealignment) {
-        return;
-    }
-
-    const epoch = ++branchStateProjectionEpoch;
-    const sessionGuard = captureChatSessionGuard();
-    try {
-        const chatRef = sessionGuard.chatRef;
-        const stableChatId = await sessionGuard.stableChatIdPromise;
-        if (!chatRef || !stableChatId) {
-            throw new Error(`Unable to resolve stable chat identity while projecting branch state "${targetStateId}"`);
-        }
-        if (epoch !== branchStateProjectionEpoch || !isSameActiveChatSession(sessionGuard)) {
-            return;
-        }
-        const workspaceKey = await stateApi.resolveWorkspaceKey(chatRef, String(stableChatId));
-        const state = await stateApi.getState(workspaceKey, targetStateId);
-        if (epoch !== branchStateProjectionEpoch || !isSameActiveChatSession(sessionGuard)) {
-            return;
-        }
-        if (!state) {
-            throw new Error(`Committed branch state "${targetStateId}" not found in workspace "${workspaceKey}"`);
-        }
-        if (resolveActiveBranchStateId(chat) !== targetStateId) {
-            return;
-        }
-
-        chat_metadata.variables = structuredClone(state.variables ?? {});
-        setProjectedChatStateId(chat_metadata, state.stateId);
-        projectTimedWorldInfoToMetadata(chat_metadata, state.sceneWorkingSet?.timedWorldInfo);
-        clearPendingBranchStateRealignment();
-        bumpChatStateMutationEpoch();
-    } catch (error) {
-        if (throwOnError) {
-            throw error;
-        }
-        console.warn(`Failed to project branch state "${targetStateId}"`, error);
-    }
-}
-
-function resolveFrozenTurnSpeakerAndPreset(chatRef = tryGetActiveChatRef(), message = null, chidOverride = undefined) {
-    const stripPng = (raw) => (typeof raw === 'string' && raw.trim() ? raw.trim().replace(/\.png$/i, '') : null);
-    const activeChid = chidOverride ?? this_chid;
-    const ch = activeChid !== undefined && activeChid !== null ? characters[activeChid] : null;
-    let activeCharacterId = null;
-    let activeCharacterName = null;
-    if (selected_group || chatRef?.kind === 'group') {
-        activeCharacterId = stripPng(ch?.avatar) ?? stripPng(message?.original_avatar);
-        activeCharacterName = (typeof ch?.name === 'string' && ch.name.trim())
-            ? ch.name.trim()
-            : ((typeof message?.name === 'string' && message.name.trim() && !message.is_user)
-                ? message.name.trim()
-                : (typeof name2 === 'string' && name2.trim() ? name2.trim() : null));
-        if (!activeCharacterId && activeCharacterName && Array.isArray(characters)) {
-            const matched = characters.find(c => c && c.name === activeCharacterName && typeof c.avatar === 'string');
-            activeCharacterId = stripPng(matched?.avatar);
-        }
-    } else {
-        activeCharacterId = stripPng(ch?.avatar) ?? (chatRef?.kind === 'character' ? stripPng(chatRef.characterId) : null);
-        activeCharacterName = (typeof ch?.name === 'string' && ch.name.trim())
-            ? ch.name.trim()
-            : (typeof name2 === 'string' && name2.trim() ? name2.trim() : null);
-    }
-    const rawPreset = (typeof oai_settings?.preset_settings_openai === 'string' && oai_settings.preset_settings_openai.trim())
-        ? oai_settings.preset_settings_openai.trim()
-        : (getPresetManager()?.getSelectedPresetName() || '');
-    const presetName = typeof rawPreset === 'string' && rawPreset.trim() ? rawPreset.trim() : null;
-    return { activeCharacterId, activeCharacterName, presetName };
-}
-
-function broadcastCommittedScopesToTavernHelper(committedScopes) {
-    if (!Array.isArray(committedScopes) || committedScopes.length === 0) return;
-    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
-    if (typeof helperApi?.emitMirrorSync !== 'function') return;
-    for (const entry of committedScopes) {
-        if (!entry || typeof entry !== 'object') continue;
-        if (typeof entry.scopeKey !== 'string' || !entry.scopeKey.trim()) continue;
-        helperApi.emitMirrorSync(entry);
-    }
-}
-
-/**
- * Syncs in-memory `selected_world_info` and `world_info_settings.world_info.globalSelect`
- * with the authoritative backend `world_info_settings.world_info.globalSelect` setting so
- * frontend state never diverges after `rebindGlobalWorldbooks` mutations. Preserves an
- * unpersisted local UI selection only during pre-hydration startup (`!settingsReady`) or
- * while a local settings save is pending (`settingsSavePending || settingsSavePromise`),
- * whereas a post-hydration authoritative empty backend list clears local selection to `[]`.
- *
- * @param {{ allowEmptyOverride?: boolean }} [options]
- * @returns {Promise<string[]>}
- */
-async function syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride } = {}) {
-    const fallback = Array.isArray(selected_world_info) ? [...selected_world_info] : [];
-    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
-    if (typeof helperApi?.getGlobalWorldbookNames !== 'function') {
-        return fallback;
-    }
-    try {
-        const names = await helperApi.getGlobalWorldbookNames();
-        if (!Array.isArray(names)) {
-            return fallback;
-        }
-        const normalized = [];
-        for (const raw of names) {
-            const trimmed = typeof raw === 'string' ? raw.trim() : '';
-            if (trimmed && !normalized.includes(trimmed)) {
-                normalized.push(trimmed);
-            }
-        }
-        // Preserve existing UI selection only before settings hydrate or while a local settings save is pending.
-        const hasPendingLocalSave = Boolean(settingsSavePending || settingsSavePromise);
-        if (normalized.length === 0 && fallback.length > 0 && (allowEmptyOverride === false || !settingsReady || hasPendingLocalSave)) {
-            return fallback;
-        }
-        const unchanged = Array.isArray(selected_world_info)
-            && selected_world_info.length === normalized.length
-            && selected_world_info.every((item, idx) => item === normalized[idx])
-            && (!world_info || world_info.globalSelect === selected_world_info)
-            && (!settings?.world_info_settings?.world_info || settings.world_info_settings.world_info.globalSelect === selected_world_info);
-        if (!unchanged && Array.isArray(selected_world_info)) {
-            selected_world_info.splice(0, selected_world_info.length, ...normalized);
-            if (world_info && typeof world_info === 'object') {
-                world_info.globalSelect = selected_world_info;
-            }
-            if (settings?.world_info_settings && typeof settings.world_info_settings === 'object') {
-                if (!settings.world_info_settings.world_info || typeof settings.world_info_settings.world_info !== 'object') {
-                    settings.world_info_settings.world_info = world_info;
-                } else if (settings.world_info_settings.world_info !== world_info) {
-                    settings.world_info_settings.world_info.globalSelect = selected_world_info;
-                }
-            }
-            const selectEl = document.getElementById('world_info');
-            if (selectEl instanceof HTMLSelectElement) {
-                for (const option of selectEl.options) {
-                    option.selected = normalized.includes(option.textContent?.trim() ?? '')
-                        || normalized.includes(option.value);
-                }
-            }
-        }
-        return normalized;
-    } catch (error) {
-        console.warn('[WorldInfo] Failed to sync global worldbooks from backend:', error);
-        return fallback;
-    }
-}
-
-async function applyNativeOutputSideEffects(messageId, type, options = {}) {
-    if (!hostSupportsNativeChatCompiler || main_api !== 'openai'
-        || !['normal', 'regenerate', 'swipe', 'continue', 'appendFinal', undefined].includes(type)) return false;
-    const api = window.__TAURITAVERN__?.api;
-    if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return false;
-    const message = options.capturedMessage ?? chat[messageId];
-    if (!message || chat[messageId] !== message) return false;
-
-    const capturedSessionEpoch = typeof options.capturedSessionEpoch === 'number'
-        ? options.capturedSessionEpoch
-        : activeChatSessionEpoch;
-    const capturedTarget = options.capturedChatRef
-        ? { chatRef: options.capturedChatRef, stableChatIdPromise: Promise.resolve(options.capturedStableChatId ?? null) }
-        : captureActiveChatStableTarget();
-    const chatRef = capturedTarget.chatRef;
-    const swipeId = typeof options.capturedSwipeId === 'number' ? options.capturedSwipeId : Number(message.swipe_id ?? 0);
-    const content = typeof options.capturedContent === 'string' ? options.capturedContent : message.mes;
-    const userNameSnapshot = name1;
-    const compiledTurnState = options.compiledTurnState ?? null;
-    const fallbackSpeaker = resolveFrozenTurnSpeakerAndPreset(chatRef, message, this_chid);
-
-    const stableChatId = await capturedTarget.stableChatIdPromise;
-    if (!chatRef || !stableChatId) return false;
-    const currentIndexBeforeSave = chat.indexOf(message);
-    if (activeChatSessionEpoch !== capturedSessionEpoch
-        || !isSameChatRef(tryGetActiveChatRef(), chatRef)
-        || currentIndexBeforeSave < 0) {
-        return false;
-    }
-
-    const matchedCompiled = compiledTurnState
-        && !compiledTurnState.consumed
-        && compiledTurnState.sessionEpoch === capturedSessionEpoch
-        && isSameChatRef(compiledTurnState.chatRef, chatRef)
-        && compiledTurnState.stableChatId === String(stableChatId)
-        ? compiledTurnState
-        : null;
-    if (matchedCompiled) {
-        matchedCompiled.consumed = true;
-    }
-
-    const activeCharacterId = matchedCompiled?.activeCharacterId
-        ?? options.capturedActiveCharacterId
-        ?? fallbackSpeaker.activeCharacterId
-        ?? undefined;
-    const activeCharacterName = matchedCompiled?.activeCharacterName
-        ?? options.capturedActiveCharacterName
-        ?? fallbackSpeaker.activeCharacterName
-        ?? undefined;
-    const presetName = matchedCompiled?.presetName
-        ?? options.capturedPresetName
-        ?? fallbackSpeaker.presetName
-        ?? undefined;
-
-    // When this turn's native compile produced an explicit effective state (including '' for an
-    // explicit empty root), pass it verbatim to Rust so it never falls back to a sibling state.
-    const preTurnParentStateId = resolveActiveBranchStateId(chat.slice(0, currentIndexBeforeSave));
-    const explicitParentStateParam = matchedCompiled
-        ? { parentStateId: matchedCompiled.effectiveStateId }
-        : (preTurnParentStateId ? { parentStateId: preTurnParentStateId } : {});
-
-    const isGenerationAborted = () => Boolean(options.abortSignal?.aborted);
-    if (isGenerationAborted()) {
-        return false;
-    }
-
-    // Ensure the target message exists in SQLite and pending settings (global variables) are
-    // persisted right before invoking Rust output side effects so persisted globals are never stale.
-    if (!options.alreadySaved) {
-        if (activeChatSessionEpoch !== capturedSessionEpoch
-            || !isSameChatRef(tryGetActiveChatRef(), chatRef)
-            || chat.indexOf(message) < 0
-            || isGenerationAborted()) {
-            return false;
-        }
-        await saveChatConditional(CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
-    }
-
-    if (isGenerationAborted()) {
-        return Boolean(!options.alreadySaved);
-    }
-
-    const settingsSaved = await flushPendingSettingsSave(flushPendingWorldInfoSettings());
-    if (settingsSaved === false) {
-        throw new Error('Failed to persist pending settings before applying native output side effects');
-    }
-
-    const activeBooksSnapshot = await syncAuthoritativeGlobalWorldbooks();
-    const liveMessageIndex = chat.indexOf(message);
-    if (isGenerationAborted()
-        || activeChatSessionEpoch !== capturedSessionEpoch
-        || !isSameChatRef(tryGetActiveChatRef(), chatRef)
-        || liveMessageIndex < 0) {
-        return Boolean(!options.alreadySaved);
-    }
-
-    const preIpcMutationEpoch = chatStateMutationEpoch;
-    const preIpcVariablesJson = safeSnapshotVariablesJson();
-    const preIpcGlobalEpoch = globalVariablesMutationEpoch;
-    const preIpcGlobalVarsSnapshot = snapshotGlobalVariablesObject();
-
-    const result = await api.promptTemplate.applyOutputSideEffects({
-        characterName: chatRef.kind === 'character' ? chatRef.characterId : undefined,
-        activeCharacterId,
-        activeCharacterName,
-        chatFile: chatRef.kind === 'character' ? chatRef.fileName : undefined,
-        groupId: chatRef.kind === 'group' ? chatRef.chatId : undefined,
-        stableChatId, messageIndex: liveMessageIndex, swipeId, content, userName: userNameSnapshot,
-        presetName,
-        activeWorldBooks: activeBooksSnapshot, ...explicitParentStateParam,
-    });
-    if (result?.settingsRevisionTransition || (result?.applied && result?.nextGlobalVariables != null)) {
-        reconcileNativeGlobalVariablesWrite({
-            preIpcGlobalEpoch,
-            preIpcGlobalVars: preIpcGlobalVarsSnapshot,
-            nextGlobalVariables: result.nextGlobalVariables,
-            settingsRevisionTransition: result.settingsRevisionTransition,
-        });
-    }
-    if (Array.isArray(result?.committedScopes)) {
-        broadcastCommittedScopesToTavernHelper(result.committedScopes);
-    }
-
-    // Re-verify chat/session/message identity after IPC before mutating live in-memory state.
-    const liveIdxAfterIpc = chat.indexOf(message);
-    if (activeChatSessionEpoch !== capturedSessionEpoch
-        || !isSameChatRef(tryGetActiveChatRef(), chatRef)
-        || liveIdxAfterIpc < 0) {
-        return true;
-    }
-
-    const swipeStillActive = Number(message.swipe_id ?? 0) === swipeId;
-    if (result?.stateId) {
-        if (swipeStillActive) {
-            message.extra ??= {};
-            message.extra.tauritavern = { ...message.extra.tauritavern, stateId: result.stateId };
-        }
-        if (message.swipe_info?.[swipeId]) {
-            message.swipe_info[swipeId].extra ??= {};
-            message.swipe_info[swipeId].extra.tauritavern = {
-                ...message.swipe_info[swipeId].extra.tauritavern,
-                stateId: result.stateId,
-            };
-        }
-    }
-    if (result?.applied) {
-        if (result.nextMessageVars && typeof result.nextMessageVars === 'object' && !Array.isArray(result.nextMessageVars)) {
-            message.variables ??= [];
-            message.variables[swipeId] = structuredClone(result.nextMessageVars);
-            if (swipeStillActive) {
-                message.extra ??= {};
-                message.extra.tauritavern = { ...message.extra.tauritavern, messageVars: structuredClone(result.nextMessageVars) };
-            }
-            if (message.swipe_info?.[swipeId]) {
-                message.swipe_info[swipeId].extra ??= {};
-                message.swipe_info[swipeId].extra.tauritavern = {
-                    ...message.swipe_info[swipeId].extra.tauritavern,
-                    messageVars: structuredClone(result.nextMessageVars),
-                };
-            }
-        }
-    }
-
-    // Strictly align with Rust `bind_chat_state`: only project onto chat-level metadata when this
-    // target is STILL the last message of the chat with its swipe active AND no newer local variable
-    // edit happened while the IPC was in flight.
-    const isTailMessage = liveIdxAfterIpc === chat.length - 1;
-    const localVarsUnchangedDuringIpc = chatStateMutationEpoch === preIpcMutationEpoch
-        && (preIpcVariablesJson === null || safeSnapshotVariablesJson() === preIpcVariablesJson);
-    const canProjectChatHeader = Boolean(result?.stateId)
-        && isTailMessage
-        && swipeStillActive
-        && resolveActiveBranchStateId(chat) === result.stateId
-        && localVarsUnchangedDuringIpc;
-    if (canProjectChatHeader) {
-        setProjectedChatStateId(chat_metadata, result.stateId);
-        if (result?.applied) {
-            chat_metadata.variables = structuredClone(result.nextVariables);
-        }
-        bumpChatStateMutationEpoch();
-    } else if (result?.stateId || result?.applied) {
-        bumpChatStateMutationEpoch();
-    }
-    return true;
-}
-
-/**
- * Creates a message's `swipes`, `swipe_id` and `swipe_info` if necessary.
- * @param {ChatMessage} message
- * @returns {boolean} true if the message was updated.
- */
-export function ensureSwipes(message) {
-    let updated = false;
-    if (message?.tt_swipe_cold) return updated;
-
-    if (!message || typeof message !== 'object') {
-        console.trace(`[ensureSwipes] failed. '${message}' is not an object.`);
-        return updated;
-    }
-
-    //Small system messages, Tool turns, and user messages should not have swipes.
-    if (message?.is_user || message?.role === 'tool' || Array.isArray(message?.tool_calls) || message?.extra?.isSmallSys) {
-        return updated;
-    }
-
-    if (!Array.isArray(message.swipes)) {
-        message.swipes = [message.mes ?? ''];
-        updated = true;
-    }
-
-    if (typeof message.swipe_id !== 'number') {
-        message.swipe_id = 0;
-        updated = true;
-    }
-
-    /** @type {(index: number) => SwipeInfo} */
-    const createSwipeInfo = (index) => (index === message.swipe_id
-        ? {
-            send_date: message.send_date,
-            gen_started: message.gen_started,
-            gen_finished: message.gen_finished,
-            extra: {},
-        }
-        : {
-            extra: {},
-        });
-
-    if (!Array.isArray(message.swipe_info)) {
-        message.swipe_info = message.swipes.map((_, index) => createSwipeInfo(index));
-        updated = true;
-    }
-
-    for (let i = 0; i < message.swipes.length; i++) {
-        if (typeof message.swipes[i] !== 'string') {
-            updated = true;
-            console.warn('The message had a swipe that is not a string. It has has been set to \'\'.', message);
-            message.swipes[i] = '';
-        }
-        if (!message.swipe_info[i] || typeof message.swipe_info[i] !== 'object') {
-            updated = true;
-            console.warn('The message had missing or invalid swipe_info for a swipe. It has been backfilled.', message);
-            message.swipe_info[i] = createSwipeInfo(i);
-        }
-    }
-
-    return updated;
-}
-
-/**
- * Syncs the current message and all its data into the swipe data at the given message ID (or the last message if no ID is given).
- *
- * If the swipe data is invalid in some way, this function will exit out without doing anything.
- * @param {number?} [messageId=null] - The ID of the message to sync with the swipe data. If no ID is given, the last message is used.
- * @returns {boolean} Whether the message was successfully synced
- */
-export function syncMesToSwipe(messageId = null) {
-    if (!chat.length) {
-        return false;
-    }
-
-    const targetMessageId = messageId ?? chat.length - 1;
-    if (targetMessageId >= chat.length || targetMessageId < 0) {
-        console.warn(`[syncMesToSwipe] Invalid message ID: ${messageId}`);
-        return false;
-    }
-
-    const targetMessage = chat[targetMessageId];
-    if (!targetMessage) {
-        return false;
-    }
-
-    // No swipe data there yet, exit out
-    if (typeof targetMessage.swipe_id !== 'number') {
-        return false;
-    }
-    // If swipes structure is invalid, exit out (for now?)
-    if (!Array.isArray(targetMessage.swipe_info) || !Array.isArray(targetMessage.swipes)) {
-        return false;
-    }
-    // If the swipe is not present yet, exit out (will likely be copied later)
-    // "" is falsy. An empty string is a valid message.
-    if (typeof targetMessage.swipes[targetMessage.swipe_id] !== 'string' || !targetMessage.swipe_info[targetMessage.swipe_id]) {
-        return false;
-    }
-
-    const targetSwipeInfo = targetMessage.swipe_info[targetMessage.swipe_id];
-    if (typeof targetSwipeInfo !== 'object') {
-        return false;
-    }
-
-    // Only sync swipes if the chat is not pristine, so that macros in the greeting can resolve again on swipe
-    if (chat_metadata.tainted || chat.length > 1) {
-        targetMessage.swipes[targetMessage.swipe_id] = targetMessage.mes;
-    }
-
-    targetSwipeInfo.send_date = targetMessage.send_date;
-    targetSwipeInfo.gen_started = targetMessage.gen_started;
-    targetSwipeInfo.gen_finished = targetMessage.gen_finished;
-    targetSwipeInfo.extra = structuredClone(targetMessage.extra);
-
-    return true;
-}
-
-/**
- * Syncs swipe data back to the message data at the given message ID (or the last message if no ID is given).
- * If the swipe ID is not provided, the current swipe ID in the message object is used.
- *
- * If the swipe data is invalid in some way, this function will exit out without doing anything.
- * @param {number?} [messageId=null] - The ID of the message to sync with the swipe data. If no ID is given, the last message is used.
- * @param {number?} [swipeId=null] - The ID of the swipe to sync. If no ID is given, the current swipe ID in the message object is used.
- * @param {ChatMessage?} [targetMessage=null] - The message object to sync instead of resolving one from `chat`.
- * @returns {boolean} Whether the swipe data was successfully synced to the message
- */
-export function syncSwipeToMes(messageId = null, swipeId = null, targetMessage = null) {
-    if (!targetMessage && !chat.length) {
-        return false;
-    }
-
-    if (!targetMessage) {
-        const targetMessageId = messageId ?? chat.length - 1;
-        if (targetMessageId >= chat.length || targetMessageId < 0) {
-            console.warn(`[syncSwipeToMes] Invalid message ID: ${messageId}`);
-            return false;
-        }
-
-        targetMessage = chat[targetMessageId];
-    }
-
-    if (!targetMessage) {
-        return false;
-    }
-
-    if (swipeId !== null) {
-        if (isNaN(swipeId) || swipeId < 0) {
-            console.warn(`[syncSwipeToMes] Invalid swipe ID: ${swipeId}`);
-            return false;
-        }
-        targetMessage.swipe_id = swipeId;
-    }
-
-    // No swipe data there yet, exit out
-    if (typeof targetMessage.swipe_id !== 'number') {
-        return false;
-    }
-    // If swipes structure is invalid, exit out
-    if (!Array.isArray(targetMessage.swipes)) {
-        return false;
-    }
-
-    // Backfill swipe_info if missing without copying another swipe's send_date.
-    if (!Array.isArray(targetMessage.swipe_info)) {
-        targetMessage.swipe_info = targetMessage.swipes.map(_ => ({
-            send_date: void 0,
-            gen_started: void 0,
-            gen_finished: void 0,
-            extra: {},
-        }));
-    }
-
-    const targetSwipeId = targetMessage.swipe_id;
-    if (typeof targetMessage.swipes[targetSwipeId] !== 'string') {
-        console.warn(`[syncSwipeToMes] Invalid swipe ID: ${targetSwipeId}`);
-        return false;
-    }
-
-    const targetSwipeInfo = targetMessage?.swipe_info?.[targetSwipeId];
-    const hasSwipeInfoObject = Boolean(targetSwipeInfo && typeof targetSwipeInfo === 'object' && !Array.isArray(targetSwipeInfo));
-    if (!hasSwipeInfoObject) {
-        console.warn(`[syncSwipeToMes] Invalid swipe info: ${targetSwipeId}`);
-    }
-
-    targetMessage.mes = targetMessage.swipes[targetSwipeId];
-    if (hasSwipeInfoObject && targetSwipeInfo.send_date != null) {
-        targetMessage.send_date = targetSwipeInfo.send_date;
-    } else {
-        delete targetMessage.send_date;
-    }
-    if (hasSwipeInfoObject && targetSwipeInfo.gen_started != null) {
-        targetMessage.gen_started = targetSwipeInfo.gen_started;
-    } else {
-        delete targetMessage.gen_started;
-    }
-    if (hasSwipeInfoObject && targetSwipeInfo.gen_finished != null) {
-        targetMessage.gen_finished = targetSwipeInfo.gen_finished;
-    } else {
-        delete targetMessage.gen_finished;
-    }
-    targetMessage.extra = (hasSwipeInfoObject && targetSwipeInfo.extra && typeof targetSwipeInfo.extra === 'object' && !Array.isArray(targetSwipeInfo.extra))
-        ? structuredClone(targetSwipeInfo.extra)
-        : {};
-
-    return true;
-}
-
 /**
  * Saves the image to the message object.
  * @param {ParsedImage} img Image object
@@ -10437,6 +6155,7 @@ export function getGeneratingModel(mes) {
  */
 export function activateSendButtons() {
     is_send_press = false;
+    syncAppliedReconciler?.notifyGenerationStateChanged();
     hideStopButton();
     showSwipeButtons();
     delete document.body.dataset.generating;
@@ -10530,6 +6249,9 @@ export function setEditedMessageId(value) {
 
 export function setSendButtonState(value) {
     is_send_press = value;
+    if (!value) {
+        syncAppliedReconciler?.notifyGenerationStateChanged();
+    }
 }
 
 /**
@@ -10571,90 +6293,82 @@ export async function renameCharacter(name = null, { silent = false, renameChats
         return false;
     }
 
-    const body = JSON.stringify({ avatar_url: oldAvatar, new_name: newValue });
-    const response = await fetch('/api/characters/rename', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body,
-    });
-
     try {
-        if (response.ok) {
-            const data = await response.json();
-            const newAvatar = data.avatar;
+        const data = await renameCharacterByAvatar({ avatar_url: oldAvatar, new_name: newValue });
+        if (!data?.avatar) {
+            throw new Error('Could not rename the character');
+        }
+        const newAvatar = data.avatar;
 
-            const oldName = getCharaFilename(null, { manualAvatarKey: oldAvatar });
-            const newName = getCharaFilename(null, { manualAvatarKey: newAvatar });
+        const oldName = getCharaFilename(null, { manualAvatarKey: oldAvatar });
+        const newName = getCharaFilename(null, { manualAvatarKey: newAvatar });
 
-            // Replace other auxiliary fields where was referenced by avatar key
-            // Tag List
-            renameTagKey(oldAvatar, newAvatar);
+        // Replace other auxiliary fields where was referenced by avatar key
+        // Tag List
+        renameTagKey(oldAvatar, newAvatar);
 
-            // Additional lore books
-            const charLore = world_info.charLore?.find(x => x.name == oldName);
-            if (charLore) {
-                charLore.name = newName;
-                saveSettingsDebounced();
+        // Additional lore books
+        const charLore = world_info.charLore?.find(x => x.name == oldName);
+        if (charLore) {
+            charLore.name = newName;
+            saveSettingsDebounced();
+        }
+
+        // Char-bound Author's Notes
+        const charNote = extension_settings.note.chara?.find(x => x.name == oldName);
+        if (charNote) {
+            charNote.name = newName;
+            saveSettingsDebounced();
+        }
+
+        // Update active character, if the current one was the currently active one
+        if (active_character === oldAvatar) {
+            active_character = newAvatar;
+            saveSettingsDebounced();
+        }
+
+        await eventSource.emit(event_types.CHARACTER_RENAMED, oldAvatar, newAvatar);
+
+        // Unload current character
+        setCharacterId(undefined);
+        // Reload characters list
+        await getCharacters();
+
+        // Find newly renamed character
+        const newChId = characters.findIndex(c => c.avatar == data.avatar);
+
+        if (newChId !== -1) {
+            // Select the character after the renaming
+            await selectCharacterById(newChId);
+
+            // Async delay to update UI
+            await delay(1);
+
+            if (this_chid === undefined) {
+                throw new Error('New character not selected');
             }
 
-            // Char-bound Author's Notes
-            const charNote = extension_settings.note.chara?.find(x => x.name == oldName);
-            if (charNote) {
-                charNote.name = newName;
-                saveSettingsDebounced();
-            }
+            // Also rename as a group member
+            await renameGroupMember(oldAvatar, newAvatar, newValue.toString());
+            const renamePastChatsConfirm = renameChats !== null
+                ? renameChats
+                : silent
+                    ? false
+                    : await Popup.show.confirm(
+                        t`Character renamed!`,
+                        `<p>${t`Past chats will still contain the old character name. Would you like to update the character name in previous chats as well?`}</p>
+                        <i><b>${t`Sprites folder (if any) should be renamed manually.`}</b></i>`,
+                    ) == POPUP_RESULT.AFFIRMATIVE;
 
-            // Update active character, if the current one was the currently active one
-            if (active_character === oldAvatar) {
-                active_character = newAvatar;
-                saveSettingsDebounced();
-            }
-
-            await eventSource.emit(event_types.CHARACTER_RENAMED, oldAvatar, newAvatar);
-
-            // Unload current character
-            setCharacterId(undefined);
-            // Reload characters list
-            await getCharacters();
-
-            // Find newly renamed character
-            const newChId = characters.findIndex(c => c.avatar == data.avatar);
-
-            if (newChId !== -1) {
-                // Select the character after the renaming
-                await selectCharacterById(newChId);
-
-                // Async delay to update UI
-                await delay(1);
-
-                if (this_chid === undefined) {
-                    throw new Error('New character not selected');
-                }
-
-                // Also rename as a group member
-                await renameGroupMember(oldAvatar, newAvatar, newValue.toString());
-                const renamePastChatsConfirm = renameChats !== null
-                    ? renameChats
-                    : silent
-                        ? false
-                        : await Popup.show.confirm(
-                            t`Character renamed!`,
-                            `<p>${t`Past chats will still contain the old character name. Would you like to update the character name in previous chats as well?`}</p>
-                            <i><b>${t`Sprites folder (if any) should be renamed manually.`}</b></i>`,
-                        ) == POPUP_RESULT.AFFIRMATIVE;
-
-                if (renamePastChatsConfirm) {
-                    await renamePastChats(oldAvatar, newAvatar, newValue);
-                    await reloadCurrentChat();
-                    toastr.success(t`Character renamed and past chats updated!`, t`Rename Character`);
-                } else {
-                    toastr.success(t`Character renamed!`, t`Rename Character`);
-                }
+            if (renamePastChatsConfirm) {
+                await renamePastChats(oldAvatar, newAvatar, newValue);
+                await reloadCurrentChat();
+                toastr.success(t`Character renamed and past chats updated!`, t`Rename Character`);
             } else {
-                throw new Error('Newly renamed character was lost?');
+                toastr.success(t`Character renamed!`, t`Rename Character`);
             }
         } else {
-            throw new Error('Could not rename the character');
+            throw new Error('Newly renamed character was lost?');
         }
     } catch (error) {
         // Reloading to prevent data corruption
@@ -12208,607 +7922,6 @@ export function setGenerationParamsFromPreset(preset, adjustments) {
     }
 }
 
-// Common code for message editor done and auto-save
-function updateMessage(div) {
-    const mesBlock = div.closest('.mes_block');
-    let text = mesBlock.find('.edit_textarea').val();
-    if (text === undefined) {
-        throw new Error('The message editor is no longer open');
-    }
-    const mesElement = div.closest('.mes');
-    const messageId = Number(mesElement.attr('mesid'));
-    const mes = chat[messageId];
-
-    // editing old messages
-    mes.extra ??= {};
-
-    let regexPlacement;
-    if (mes?.is_user) {
-        regexPlacement = regex_placement.USER_INPUT;
-    } else if (mes.extra?.type === 'narrator') {
-        regexPlacement = regex_placement.SLASH_COMMAND;
-    } else {
-        regexPlacement = regex_placement.AI_OUTPUT;
-    }
-
-    // Ignore character override if sent as system
-    text = getRegexedString(
-        text,
-        regexPlacement,
-        {
-            characterOverride: mes.extra?.type === 'narrator' ? undefined : mes.name,
-            isEdit: true,
-        },
-    );
-
-
-    if (power_user.trim_spaces) {
-        text = text.trim();
-    }
-
-    const bias = substituteParams(extractMessageBias(text));
-    text = substituteParams(text);
-    if (bias) {
-        text = removeMacros(text);
-    }
-    if (mes?.is_system || mes?.is_user || mes.extra?.type === system_message_types.NARRATOR) {
-        mes.extra.bias = bias ?? null;
-    } else {
-        mes.extra.bias = null;
-    }
-
-    setMessageText(messageId, text);
-
-    return { mesBlock, text, mes, bias, messageId };
-}
-
-function setMessageText(messageId, text) {
-    const message = chat[messageId];
-    message.extra ??= {};
-    if (message.mes !== text) {
-        delete message.extra.reasoning_signature;
-        delete message.extra.native;
-    }
-    message.mes = text;
-    chat_metadata.tainted = true;
-    if (message.swipe_id !== undefined) {
-        ensureSwipes(message);
-        syncMesToSwipe(messageId);
-    }
-}
-
-function openMessageDelete(fromSlashCommand) {
-    closeMessageEditor();
-    if (fromSlashCommand || (!is_send_press) || (selected_group && !is_group_generating)) {
-        hideSwipeButtons();
-        this_del_mes = -1;
-        is_delete_mode = true;
-        $('#dialogue_del_mes').css('display', 'block');
-        $('#send_form').css('display', 'none');
-        syncMountedDeleteState(chatSurface.getMountedMessageIds());
-        const target = chatElement[0].querySelector('.del_checkbox') ?? document.getElementById('dialogue_del_mes_cancel');
-        target.focus({ preventScroll: true });
-    } else {
-        console.debug(`
-            ERR -- could not enter del mode
-            this_chid: ${this_chid}
-            is_send_press: ${is_send_press}
-            selected_group: ${selected_group}
-            is_group_generating: ${is_group_generating}`);
-    }
-}
-
-function setMessageActionsExpanded(message, expanded) {
-    const actions = message.querySelector('.extraMesButtons');
-    const trigger = message.querySelector('.extraMesButtonsHint');
-    actions.classList.toggle('visible', expanded);
-    trigger.setAttribute('aria-expanded', String(expanded));
-    if (!expanded && actions.contains(document.activeElement)) trigger.focus({ preventScroll: true });
-}
-
-/**
- * Removes the message editor from its `.mes`. The edit session ends with the editor.
- * @param {JQuery<HTMLElement>} message
- * @param {number} messageId
- */
-function removeMessageEditor(message, messageId) {
-    message.find('.mes_edit_buttons').css('display', 'none');
-    message.find('.mes_buttons').css('display', '');
-    message.find('.edit_textarea').remove();
-    if (messageId === this_edit_mes_id) {
-        this_edit_mes_id = undefined;
-        syncChatSurfaceProjectionHold();
-    }
-}
-
-function restoreMessageEditFocus(element, ownedFocus) {
-    if (ownedFocus && element.isConnected
-        && (document.activeElement === document.body || element.contains(document.activeElement))) {
-        element.querySelector('.mes_edit').focus({ preventScroll: true });
-    }
-}
-
-function messageEditAuto(div) {
-    const { mesBlock, text, mes, bias, messageId } = updateMessage(div);
-
-    mesBlock.find('.mes_text').val('');
-    mesBlock.find('.mes_text').val(messageFormatting(
-        text,
-        this_edit_mes_chname,
-        mes.is_system,
-        mes.is_user,
-        this_edit_mes_id,
-        {},
-        false,
-    ));
-    mesBlock.find('.mes_bias').empty();
-    mesBlock.find('.mes_bias').append(messageFormatting(bias, '', false, false, -1, {}, false));
-    scheduleDebouncedGranularChatSave(
-        { kind: 'update', msgIdx: messageId },
-        () => saveChatMessageUpdate(messageId),
-    );
-}
-
-/**
- * Create the message edit UI.
- * @param {number} editMessageId The ID of the message to edit
- */
-export async function messageEdit(editMessageId) {
-    const editMessage = chat[editMessageId];
-    if (!editMessage) {
-        console.warn(`Message with id ${editMessageId} not found in chat array.`);
-        return;
-    }
-    const messageElement = chatElement.find(`.mes[mesid="${editMessageId}"]`);
-    if (messageElement.length === 0) {
-        console.warn(`Message element with id ${editMessageId} not found in DOM.`);
-        return;
-    }
-
-    this_edit_mes_id = editMessageId;
-    syncChatSurfaceProjectionHold();
-    this_edit_mes_chname = editMessage.name || (editMessage.is_user ? name1 : name2);
-
-    refreshActiveSwipeButtons();
-
-    const chatScrollPosition = getChatScrollTop();
-    const messageBlock = messageElement.find('.mes_block');
-    const messageText = messageBlock.find('.mes_text');
-
-    const messageTextDom = messageText.get(0);
-    if (!messageTextDom) {
-        throw new Error(`messageEdit: .mes_text missing for message ${editMessageId}`);
-    }
-
-    replaceTransientMesTextHtmlWithRuntimePolicy(
-        /** @type {HTMLElement} */ (messageElement[0]),
-        '<textarea id="curEditTextarea" class="edit_textarea mdHotkeys" data-macros=""></textarea>',
-    );
-    messageBlock.find('.mes_buttons').css('display', 'none');
-    messageBlock.find('.mes_edit_buttons').css('display', 'inline-flex');
-
-    // Also edit reasoning, if it exists
-    const reasoningEdit = messageBlock.find('.mes_reasoning_edit:visible');
-    if (reasoningEdit.length > 0) {
-        reasoningEdit.trigger('click');
-    }
-
-    const editTextArea = messageTextDom.querySelector('#curEditTextarea');
-    if (!(editTextArea instanceof HTMLTextAreaElement)) {
-        throw new Error(`messageEdit: edit textarea missing for message ${editMessageId}`);
-    }
-    editTextArea.setAttribute('aria-label', t`Edit Message`);
-    editTextArea.dataset.i18n = '[aria-label]Edit Message';
-    editTextArea.setAttribute('aria-describedby', messageElement[0].getAttribute('aria-labelledby'));
-
-    const text = trimSpaces(editMessage.mes || '');
-    const $editTextArea = $(editTextArea);
-    $editTextArea.val(text);
-
-    const cssAutofit = CSS.supports('field-sizing', 'content');
-    if (!cssAutofit) {
-        $editTextArea.height(0);
-        $editTextArea.height(editTextArea.scrollHeight);
-    }
-
-    $editTextArea.trigger('focus');
-
-    // Sets the cursor at the end of the text
-    editTextArea.setSelectionRange(text.length, text.length);
-
-    if (Number(this_edit_mes_id) === chat.length - 1) {
-        setChatScrollTop(chatScrollPosition);
-    }
-
-    updateEditArrowClasses();
-}
-
-/**
- * Close the open message editor.
- * This deletes the user's unsaved changes.
- * @param {number} [messageId=this_edit_mes_id]
- */
-async function messageEditCancel(messageId = this_edit_mes_id) {
-    let thisMesDiv;
-    // If this is the button then select it's parent. Otherwise, select by messageId.
-    if (this?.classList?.contains('mes_edit_cancel')) {
-        thisMesDiv = $(this).closest('.mes');
-    } else {
-        thisMesDiv = chatElement.children('.mes').filter(`[mesid="${messageId}"]`);
-    }
-
-    const thisMesBlock = thisMesDiv.find('.mes_block');
-    const ownedFocus = thisMesDiv[0].contains(document.activeElement);
-    removeMessageEditor(thisMesDiv, messageId);
-
-    replaceMesTextHtmlWithRuntimePolicy(
-        /** @type {HTMLElement} */ (thisMesDiv[0]),
-        getMessageTextHTML(chat[messageId], { messageId }),
-    );
-    appendMediaToMessage(chat[messageId], thisMesDiv);
-
-    const reasoningEditDone = thisMesBlock.find('.mes_reasoning_edit_cancel:visible');
-    if (reasoningEditDone.length > 0) {
-        reasoningEditDone.trigger('click');
-    }
-
-    await finalizeMessageContent(messageId, event_types.MESSAGE_UPDATED);
-    showSwipeButtons();
-    restoreMessageEditFocus(thisMesDiv[0], ownedFocus);
-}
-
-/**
- * Swaps chat[sourceId] with chat[targetId]. They must be adjacent.
- * @param {number} sourceId Index of the message to move
- * @param {number} targetId Index of the target message
- * @returns {Promise<boolean>} True if the messages were moved, false otherwise
- */
-async function messageEditMove(sourceId, targetId) {
-    if (is_send_press) {
-        console.warn(`The message #${sourceId} was not moved to #${targetId} because a generation is in progress.`);
-        return false;
-    }
-
-    if (Math.abs(sourceId - targetId) !== 1) {
-        console.error(`Message #${sourceId} and #${targetId} are not adjacent.`);
-        return false;
-    }
-
-    const sourceElement = chatSurface.getMessageElement(sourceId);
-    const targetElement = chatSurface.getMessageElement(targetId);
-
-    if (!chat[sourceId] || !chat[targetId] || !sourceElement || !targetElement) {
-        console.error(`Message #${sourceId} or #${targetId} is unavailable for move.`);
-        return false;
-    }
-    /** @param {string} selector */
-    const captureTextarea = (selector) => {
-        const textarea = sourceElement.querySelector(selector);
-        if (!(textarea instanceof HTMLTextAreaElement)) {
-            return null;
-        }
-        return {
-            value: textarea.value,
-            selectionStart: textarea.selectionStart,
-            selectionEnd: textarea.selectionEnd,
-            selectionDirection: textarea.selectionDirection,
-            scrollTop: textarea.scrollTop,
-            focused: document.activeElement === textarea,
-        };
-    };
-    const editorState = {
-        message: captureTextarea('#curEditTextarea'),
-        reasoning: captureTextarea('.reasoning_edit_textarea'),
-        chatScrollTop: getChatScrollTop(),
-    };
-
-    // Swap chat array entries.
-    [chat[sourceId], chat[targetId]] = [chat[targetId], chat[sourceId]];
-
-    // Update edited message id
-    if (this_edit_mes_id === sourceId) {
-        this_edit_mes_id = targetId;
-    }
-
-    swapItemizedPrompts(sourceId, targetId);
-    updateViewMessageIds();
-
-    const movedElement = chatSurface.getMessageElement(targetId);
-    if (editorState.message && movedElement && !movedElement.querySelector('#curEditTextarea')) {
-        await messageEdit(targetId);
-
-        /** @param {string} selector @param {ReturnType<typeof captureTextarea>} state */
-        const restoreTextarea = (selector, state) => {
-            if (!state) {
-                return;
-            }
-            const textarea = movedElement.querySelector(selector);
-            if (!(textarea instanceof HTMLTextAreaElement)) {
-                return;
-            }
-            textarea.value = state.value;
-            if (!CSS.supports('field-sizing', 'content')) {
-                textarea.style.height = '0px';
-                textarea.style.height = `${textarea.scrollHeight}px`;
-            }
-            textarea.scrollTop = state.scrollTop;
-            textarea.setSelectionRange(state.selectionStart, state.selectionEnd, state.selectionDirection);
-            if (state.focused) {
-                textarea.focus({ preventScroll: true });
-            }
-        };
-
-        restoreTextarea('#curEditTextarea', editorState.message);
-        restoreTextarea('.reasoning_edit_textarea', editorState.reasoning);
-        setChatScrollTop(editorState.chatScrollTop);
-    }
-
-    refreshActiveSwipeButtons([sourceId, targetId]);
-    await saveChatConditional();
-    return true;
-}
-
-async function messageEditDone(div) {
-    const messageId = this_edit_mes_id;
-    if (!(messageId >= 0)) {
-        console.trace('this_edit_mes_id cannot be blank when calling messageEditDone.');
-        return;
-    }
-
-    const element = div.closest('.mes')[0];
-    const ownedFocus = element.contains(document.activeElement);
-    const { mesBlock, bias } = updateMessage(div);
-    const editedMessage = chat[messageId];
-
-    await eventSource.emit(event_types.MESSAGE_EDITED, messageId);
-    const mes = chat[messageId];
-    removeMessageEditor(div.closest('.mes'), messageId);
-
-    replaceMesTextHtmlWithRuntimePolicy(
-        /** @type {HTMLElement} */ (div.closest('.mes')[0]),
-        getMessageTextHTML(mes, { messageId }),
-    );
-    mesBlock.find('.mes_bias').empty();
-    mesBlock.find('.mes_bias').append(messageFormatting(bias, '', false, false, -1, {}, false));
-    appendMediaToMessage(mes, div.closest('.mes'));
-
-    const reasoningEditDone = mesBlock.find('.mes_reasoning_edit_done:visible');
-    if (reasoningEditDone.length > 0) {
-        reasoningEditDone.trigger('click');
-    }
-
-    await finalizeMessageContent(messageId, event_types.MESSAGE_UPDATED);
-    try {
-        if (chat[messageId] === editedMessage) {
-            await saveChatMessageUpdate(messageId);
-        } else {
-            await saveChatConditional();
-        }
-    } finally {
-        showSwipeButtons();
-        restoreMessageEditFocus(element, ownedFocus);
-    }
-}
-
-/**
- * Loads each chat file through the internal payload transport and compiles them into a dictionary.
- * The function handles either individual or group chats based on the context.
- *
- * @param {Array} data - An array containing metadata about each chat such as file_name.
- * @param {boolean} isGroupChat - A flag indicating if the chat is a group chat.
- * @returns {Promise<Object>} chat_dict - A dictionary where each key is a file_name and the value is the
- * corresponding chat content fetched from the server.
- */
-export async function getChatsFromFiles(data, isGroupChat) {
-    const context = getContext();
-    const chat_dict = {};
-    const chat_list = Object.values(data).sort((a, b) => a.file_name.localeCompare(b.file_name)).reverse();
-
-    const chat_promise = chat_list.map(async ({ file_name }) => {
-        try {
-            const character = characters[context.characterId];
-            const currentChat = isGroupChat
-                ? await loadGroupChatPayload({ id: file_name })
-                : await loadCharacterChatPayload({
-                    characterName: character.name,
-                    avatarUrl: character.avatar,
-                    fileName: file_name.replace('.jsonl', ''),
-                });
-
-            if (!isGroupChat) {
-                // remove the first message, which is metadata, only for individual chats
-                currentChat.shift();
-            }
-            chat_dict[file_name] = currentChat;
-        } catch (error) {
-            console.error(error);
-        }
-    });
-
-    await Promise.all(chat_promise);
-
-    return chat_dict;
-}
-
-/**
- * Fetches the metadata of all past chats related to a specific character based on its avatar URL.
- * The function sends a POST request to the server to retrieve all chats for the character. It then
- * processes the received data, sorts it by the file name, and returns the sorted data.
- *
- * @param {null|number} [characterId=null] - When set, the function will use this character id instead of this_chid.
- *
- * @returns {Promise<Array>} - An array containing metadata of all past chats of the character, sorted
- * in descending order by file name. Returns an empty array if the fetch request is unsuccessful or the
- * response is an object with an `error` property set to `true`.
- */
-export async function getPastCharacterChats(characterId = null) {
-    characterId = characterId ?? parseInt(this_chid);
-    if (!characters[characterId]) return [];
-
-    const response = await fetch('/api/characters/chats', {
-        method: 'POST',
-        body: JSON.stringify({ avatar_url: characters[characterId].avatar }),
-        headers: getRequestHeaders(),
-    });
-
-    if (!response.ok) {
-        return [];
-    }
-
-    const data = await response.json();
-    if (typeof data === 'object' && data.error === true) {
-        return [];
-    }
-
-    const chats = Object.values(data);
-    return chats.sort((a, b) => a.file_name.localeCompare(b.file_name)).reverse();
-}
-
-/**
- * Helper for `displayPastChats`, to make the same info consistently available for other functions
- */
-export function getCurrentChatDetails() {
-    if (!characters[this_chid] && !selected_group) {
-        return { sessionName: '', group: null, characterName: '', avatarImgURL: '' };
-    }
-
-    const group = selected_group ? groups.find(x => x.id === selected_group) : null;
-    const currentChat = selected_group ? group?.chat_id : characters[this_chid].chat;
-    const displayName = selected_group ? group?.name : characters[this_chid].name;
-    const avatarImg = selected_group ? group?.avatar_url : getThumbnailUrl('avatar', characters[this_chid].avatar);
-    return { sessionName: currentChat, group: group, characterName: displayName, avatarImgURL: avatarImg };
-}
-
-let chatHistoryOpener;
-let chatHistoryRequest;
-const debouncedChatSearch = debounce(displayChats);
-
-function cancelChatHistorySearch() {
-    cancelDebounce(debouncedChatSearch);
-    chatHistoryRequest?.abort();
-    chatHistoryRequest = null;
-}
-
-function beginChatHistorySearch() {
-    cancelChatHistorySearch();
-    chatHistoryRequest = new AbortController();
-    return chatHistoryRequest.signal;
-}
-
-/** Refresh the open character or group history after a rename, deletion or import. */
-export async function displayPastChats(highlightNames = [], { focus = false } = {}) {
-    if (document.getElementById('shadow_select_chat_popup').style.display !== 'block') return;
-    const { characterName, sessionName } = getCurrentChatDetails();
-    const groupId = selected_group;
-    const avatar = groupId ? null : characters[this_chid]?.avatar;
-    $('#ChatHistoryCharName').text(`${characterName} `);
-    const search = document.getElementById('select_chat_search');
-    $(search).off('input.chatHistory').on('input.chatHistory', () => {
-        debouncedChatSearch(search.value, sessionName, avatar, groupId, [], beginChatHistorySearch());
-    });
-
-    addChatBackupsBrowser();
-    const signal = beginChatHistorySearch();
-    await displayChats(search.value, sessionName, avatar, groupId, highlightNames, signal);
-    if (focus && !signal.aborted) {
-        (isMobileHost() ? document.getElementById('select_chat_popup') : search).focus();
-    }
-}
-
-/** Own the nonmodal history panel's visibility and initial focus. */
-export async function setChatHistoryOpen(open) {
-    const panel = document.getElementById('select_chat_popup');
-    const shadow = document.getElementById('shadow_select_chat_popup');
-    if (open === (shadow.style.display === 'block')) return;
-    const focusInside = panel.contains(document.activeElement);
-    shadow.style.display = open ? 'block' : 'none';
-    if (open) {
-        chatHistoryOpener = document.activeElement;
-        $('#select_chat_search').val('');
-        await displayPastChats([], { focus: true });
-    } else {
-        cancelChatHistorySearch();
-        $('#select_chat_search').off('input.chatHistory');
-        $('#select_chat_div').empty();
-        releaseChatBackups();
-        if (focusInside && chatHistoryOpener?.isConnected) chatHistoryOpener.focus();
-        chatHistoryOpener = null;
-    }
-}
-
-async function displayChats(searchQuery, currentChat, avatar, groupId, highlightNames, signal) {
-    try {
-        const response = await fetch('/api/chats/search', {
-            method: 'POST',
-            signal,
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                query: searchQuery,
-                avatar_url: avatar,
-                group_id: groupId || null,
-            }),
-        });
-
-        if (!response.ok) {
-            throw new Error(`Could not search chats: ${response.status} ${response.statusText}`);
-        }
-
-        if (signal.aborted) return;
-        const filteredData = await response.json();
-        if (signal.aborted || selected_group !== groupId || (!groupId && characters[this_chid]?.avatar !== avatar)) return;
-        const date = timestampsForList(filteredData.length);
-        filteredData.sort((a, b) => sortMoments(date(a.last_mes), date(b.last_mes)));
-
-        const items = filteredData.map(chat => {
-            const isSelected = currentChat === chat.file_name;
-            const template = cloneTemplateElement('#past_chat_template', '.select_chat_block_wrapper');
-            template.attr({ 'data-avatar': avatar ?? '', 'data-group': groupId ?? '', 'data-file': chat.file_name });
-            template.find('.select_chat_block').attr('file_name', chat.file_name);
-            template.find('.select_chat_block_filename').text(chat.file_name);
-            const primary = template.find('.select_chat_block')[0].querySelector(':scope > .sr-only');
-            const name = template.find('.select_chat_block_filename')[0];
-            setAriaRelation(primary, 'labelledby', name);
-            setAriaRelation(primary, 'describedby', template.find('.select_chat_info')[0]);
-            template.find('button:not(.sr-only)').each((_, button) => setAriaRelation(button, 'labelledby', button, name));
-            if (isSelected) primary.setAttribute('aria-current', 'true');
-            template.find('.chat_file_size').text(`(${chat.file_size},`);
-            template.find('.chat_messages_num').empty().append(
-                $('<span>', { 'aria-hidden': 'true', text: `${chat.message_count} 💬` }),
-                $('<span>', { class: 'sr-only', text: t`Messages: ${chat.message_count}` }),
-                ')',
-            );
-            template.find('.select_chat_block_mes').text(chat.preview_message);
-            template.find('.PastChat_cross').attr('file_name', chat.file_name);
-            template.find('.chat_messages_date').text(date(chat.last_mes).format('lll'));
-
-            if (isSelected) {
-                template.find('.select_chat_block').attr('highlight', String(true));
-            }
-
-            return template[0];
-        });
-        const retained = keepFocus(
-            () => document.querySelectorAll('#select_chat_div > .select_chat_block_wrapper'),
-            item => item.dataset.file,
-            () => document.getElementById('select_chat_div').replaceChildren(...items),
-        );
-        if (!retained) document.getElementById('select_chat_search').focus();
-        for (const item of items) {
-            const template = $(item);
-            const fileName = item.dataset.file;
-            if (Array.isArray(highlightNames) && highlightNames.includes(fileName)) {
-                const templateOffset = template.offset().top - template.parent().offset().top;
-                $('#select_chat_div').scrollTop(templateOffset);
-                flashHighlight(template, debounce_timeout.extended);
-            }
-        }
-    } catch (error) {
-        if (signal.aborted) return;
-        console.error('Error loading chats:', error);
-        toastr.error(error.message, t`Chat history could not be loaded.`);
-    }
-}
-
 export function selectRightMenuWithAnimation(selectedMenuId) {
     const displayModes = {
         'rm_group_chats_block': 'flex',
@@ -13310,464 +8423,6 @@ export function callPopup(text, type, inputValue = '', { okButton, rows, wide, w
     });
 }
 
-/**
- * Update the swipe counter for mesId.
- * By default, the swipe counter's opacity will appear greyed out. The opacity is changed with CSS.
- * @param {Number} mesId
- * @param {object} [options] Options
- * @param {ChatMessage} [options.message=undefined] Swipe numbers from this message will be used instead of mesId.
- * @param {JQuery<HTMLElement>} [options.messageElement=undefined] Target Element. Passing in the message's element will save a DOM query.
- */
-/**
- * Sets or removes an attribute only when its current value differs.
- * @param {Element} element
- * @param {string} name
- * @param {string | null} value
- */
-function syncElementAttr(element, name, value) {
-    if (value === null) {
-        if (element.hasAttribute(name)) {
-            element.removeAttribute(name);
-        }
-    } else if (element.getAttribute(name) !== value) {
-        element.setAttribute(name, value);
-    }
-}
-
-export async function updateSwipeCounter(mesId, { message = undefined, messageElement = undefined } = {}) {
-    message ??= chat[mesId];
-    const root = messageElement instanceof HTMLElement
-        ? messageElement
-        : (messageElement?.[0] ?? chatSurface.getMessageElement(mesId) ?? chatElement[0]?.querySelector(`:scope > .mes[mesid="${mesId}"]`));
-
-    //If the message does not have swipes, create them.
-    if (ensureSwipes(message)) {
-        syncMesToSwipe(mesId);
-    }
-
-    if (!(root instanceof HTMLElement)) {
-        return;
-    }
-
-    const swipeCounterText = formatSwipeCounter((message?.swipe_id + 1), message?.swipes?.length);
-    const swipeCounter = root.querySelector('.swipes-counter');
-    const swipePickerButton = root.querySelector('.mes_swipe_picker');
-    const canOpenSwipePicker = canOpenSwipePickerForMessage(mesId);
-    const canJumpToSwipe = canJumpToSwipeForMessage(mesId);
-    const swipeAction = canJumpToSwipe ? t`Click to jump to a swipe` : canOpenSwipePicker ? t`Click to view swipe history` : null;
-
-    if (swipeCounter instanceof HTMLElement) {
-        if (swipeCounter.textContent !== swipeCounterText) {
-            swipeCounter.textContent = swipeCounterText;
-        }
-        if (swipeCounter.hidden) {
-            swipeCounter.hidden = false;
-        }
-        swipeCounter.classList.toggle('swipe-picker-enabled', canOpenSwipePicker);
-        swipeCounter.classList.toggle(INTERACTABLE_CONTROL_CLASS, canOpenSwipePicker);
-        syncElementAttr(swipeCounter, 'role', canOpenSwipePicker ? 'button' : null);
-        syncElementAttr(swipeCounter, 'aria-label', swipeAction);
-        syncElementAttr(swipeCounter, 'aria-description', canOpenSwipePicker ? swipeCounterText : null);
-        syncElementAttr(swipeCounter, 'title', swipeAction);
-        if (!canOpenSwipePicker && swipeCounter.hasAttribute('tabindex')) {
-            swipeCounter.removeAttribute('tabindex');
-        }
-    }
-    setElementDisplayVisible(swipePickerButton, canOpenSwipePicker);
-}
-
-/**
- * Returns true if messages are generally swipeable.
- * @returns {boolean}
- */
-export function isSwipingAllowed() {
-    return (
-        //Swipe cannot be called on an empty chat.
-        chat.length !== 0 &&
-        //The swipes setting must be enabled, and swipes can't be hidden.
-        swipes && !swipesHidden &&
-        //Cannot swipe while generating.
-        !isGenerating() &&
-        //If mid-swipe, the message cannot be swiped.
-        swipeState === SWIPE_STATE.NONE
-    );
-}
-
-/**
- * Returns true if the message is swipeable.
- * This does not check if messages are generally swipeable. See isSwipingAllowed().
- * This does not check if the swipes exist or are valid.
- * @param {number} messageId The message Id to check.
- * @param {ChatMessage} [message=undefined] If undefined, then the message checks will be skipped.
- * @returns {boolean}
- */
-export function isMessageSwipeable(messageId, message = undefined) {
-    message ??= chat[messageId];
-
-    //If the message does not have swipes, create them.
-    if (ensureSwipes(message)) {
-        syncMesToSwipe(messageId);
-    }
-
-    if (
-        //Only messages below the currently edited message can be swiped, if it's not mid-swipe edit.
-        ((messageId > (this_edit_mes_id ?? -1)) && (swipeState != SWIPE_STATE.EDITING)) &&
-
-        //If the message is the last message, and it exists.
-        (messageId === chat.length - 1) &&
-        (message &&
-            message.role !== 'tool' &&
-            !Array.isArray(message.tool_calls) &&
-            //Small system messages cannot be swiped.
-            !(message?.extra?.isSmallSys) &&
-            //Some messages, like the welcome screen, are not swipeable.
-            !(message?.extra?.swipeable === false) &&
-            //User messages are not swipeable.
-            !message.is_user
-        )
-    ) {
-        // The message is swipeable.
-        return true;
-    } else {
-        // The message is not swipeable.
-        return false;
-    }
-}
-
-/**
- * Returns the message's behavior when swiped past it's last branch.
- * This does not check if the message can currently be swiped. See isMessageSwipeable().
- * This does not check if messages are generally swipeable. See isSwipingAllowed().
- * This does not check if the swipes exist or are valid.
- * @param {number} messageId The message Id to check.
- * @param {ChatMessage} [message=undefined] If defined, this will be used instead of chat[messageId].
- * @returns {OVERSWIPE_BEHAVIOR}
- */
-export function getOverswipeBehavior(messageId, message = undefined) {
-    message ??= chat[messageId];
-
-    const isPristine = !chat_metadata?.tainted;
-    const isGreeting = messageId === 0;
-
-    //Do not override explicitly set overswipe_behavior.
-    if (typeof message?.extra?.overswipe_behavior == 'string') return message.extra.overswipe_behavior;
-    //Some messages, like the welcome screen, are not swipeable.
-    else if (message?.extra?.swipeable === false) return OVERSWIPE_BEHAVIOR.NONE;
-    //Small System messages can't be swiped.
-    else if (message?.extra?.isSmallSys) return OVERSWIPE_BEHAVIOR.NONE;
-    //The first message in a priistine chat will loop. It's chevrons will always be visible https://github.com/SillyTavern/SillyTavern/pull/4712#issuecomment-3557893373
-    else if (isGreeting && isPristine) return OVERSWIPE_BEHAVIOR.PRISTINE_GREETING;
-    //Non-user and non-prompt hidden messages will regenerate.
-    else if (!message?.is_user && !message?.is_system) return OVERSWIPE_BEHAVIOR.REGENERATE;
-    //By default, all other messages will loop. Their swipe chevrons will only be shown if there is more than one swipe.
-    else { return OVERSWIPE_BEHAVIOR.LOOP; }
-}
-
-/**
- * Refreshes all swipe buttons and updates their swipe counters.
- * This is the external compatibility and full-repair entry point. New internal callers must use refreshActiveSwipeButtons().
- * @param {boolean} updateCounters When true, the swipe counters will also be updated. Typically redundant because addOneMessage updates the counters.
- * @param {boolean} fade By default, the chevrons fade in and out.
- * @returns
- */
-export function refreshSwipeButtons(updateCounters = false, fade = true) {
-    if (!syncSwipeButtonVisibility()) return false;
-
-    swipeableMessageId = null;
-    refreshSwipeButtonElements(chatElement.children('.mes[mesid]'), updateCounters, fade);
-}
-
-/** @returns {boolean} Whether message-level swipe state should be refreshed. */
-function syncSwipeButtonVisibility() {
-    //Never show swipe buttons on an empty chat.
-    if (chat?.length === 0) return false;
-
-    const allowed = isSwipingAllowed();
-    document.body.classList.toggle('hideAllSwipeButtons', !allowed);
-    return allowed;
-}
-
-/**
- * @param {Iterable<HTMLElement>} messageElements
- * @param {boolean} updateCounters
- * @param {boolean} fade
- */
-function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
-    //Group each message.
-    for (const div of messageElements) {
-        const messageId = Number(div.getAttribute('mesid'));
-
-        const message = chat[messageId];
-
-        //Chevrons should not fade-in during printMessages. //https://github.com/SillyTavern/SillyTavern/pull/4712#issuecomment-3539315919
-        div.classList.toggle('fade', fade);
-
-        if (isMessageSwipeable(messageId, message)) {
-            swipeableMessageId = messageId;
-
-            //If a right swipe would trigger a generation or loop to the first swipe.
-            const isLastSwipe = (message?.swipes?.length ?? 1) - 1 <= (message?.swipe_id ?? 0);
-            const hasSwipes = (message?.swipes?.length > 1);
-            const overswipe = getOverswipeBehavior(messageId, message);
-            const swipePickerButton = div.querySelector('.mes_swipe_picker');
-            const canOpenSwipePicker = canOpenSwipePickerForMessage(messageId);
-
-            // Chevrons should always be shown on pristine greetings: https://github.com/SillyTavern/SillyTavern/pull/4712#issuecomment-3557893373
-            const pristineGreeting = overswipe == OVERSWIPE_BEHAVIOR.PRISTINE_GREETING;
-
-            //The swipe button will be shown if an overswipe would trigger REGENERATE or EDIT_GENERATE.
-            const isOverswipeable = isLastSwipe &&
-                overswipe == OVERSWIPE_BEHAVIOR.REGENERATE ||
-                overswipe == OVERSWIPE_BEHAVIOR.EDIT_GENERATE;
-
-            div.classList.toggle('last_swipe', isOverswipeable);
-
-            //If there's only one swipe, the left arrow should not be shown.
-            div.classList.toggle('swipes_visible', hasSwipes || pristineGreeting);
-            setElementDisplayVisible(swipePickerButton, canOpenSwipePicker);
-
-            //updateSwipeCounter does not need to be awaited, It can run a bit later.
-            if (updateCounters) updateSwipeCounter(messageId, { message, messageElement: div });
-        } else {
-            if (swipeableMessageId === messageId) swipeableMessageId = null;
-
-            //Hide all messages that are not swipeable.
-            div.classList.remove('swipes_visible', 'last_swipe');
-            setElementDisplayVisible(div.querySelector('.mes_swipe_picker'), canOpenSwipePickerForMessage(messageId));
-        }
-    }
-}
-
-/**
- * Refreshes the only messages whose swipe state can change during an incremental update.
- * @param {readonly number[]} [messageIds=[]] Additional changed message IDs.
- * @param {boolean} [fade=true] By default, the chevrons fade in and out.
- */
-export function refreshActiveSwipeButtons(messageIds = [], fade = true) {
-    if (!syncSwipeButtonVisibility()) return false;
-
-    const changedMessageIds = new Set();
-    if (swipeableMessageId !== null) changedMessageIds.add(swipeableMessageId);
-    changedMessageIds.add(chat.length - 1);
-    for (const messageId of messageIds) {
-        changedMessageIds.add(messageId);
-    }
-
-    const messageElements = [...changedMessageIds]
-        .map(messageId => chatSurface.getMessageElement(messageId))
-        .filter(Boolean);
-    refreshSwipeButtonElements(messageElements, false, fade);
-}
-
-/**
- * This function is misleadingly named. It allows generation then refreshes the swipe buttons and counters.
- */
-export function showSwipeButtons() {
-    swipesHidden = false;
-    refreshActiveSwipeButtons();
-}
-
-/**
- * This function is misleadingly named. It blocks generation then refreshes the swipe buttons and counters.
- * @param {object} [options] Options
- * @param {boolean} [options.hideCounters=false] Also hide the swipes counter.
- */
-export function hideSwipeButtons({ hideCounters = false } = {}) {
-    swipesHidden = true;
-    refreshActiveSwipeButtons();
-
-    if (hideCounters === true) {
-        chatElement.find('.last_mes .swipes-counter').prop('hidden', true);
-    }
-}
-
-/**
- * Deletes a swipe from the chat.
- *
- * @param {number?} [swipeId = null] - The ID of the swipe to delete. If not provided, the current swipe will be deleted.
- * @param {number?} [messageId = chat.length - 1] - The ID of the message to delete from. If not provided, the last message will be targeted.
- * @returns {Promise<number>|undefined} - The ID of the new swipe after deletion.
- */
-export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
-    if (swipeId != null) {
-        swipeId = Number(swipeId);
-        if (!Number.isInteger(swipeId) || swipeId < 0) {
-            toastr.warning(t`Invalid swipe ID.`);
-            return;
-        }
-    }
-
-    const message = chat[messageId];
-    if (!message || !Array.isArray(message.swipes) || !message.swipes.length) {
-        toastr.warning(t`No messages to delete swipes from.`);
-        return;
-    }
-
-    if (message.swipes.length <= 1) {
-        toastr.warning(t`Can't delete the last swipe.`);
-        return;
-    }
-
-    swipeId = Number(swipeId ?? message.swipe_id ?? 0);
-    const currentSwipeId = clamp(Number(message.swipe_id ?? 0), 0, message.swipes.length - 1);
-
-    if (!Number.isInteger(swipeId) || swipeId < 0 || swipeId >= message.swipes.length) {
-        toastr.warning(t`Invalid swipe ID: ${swipeId + 1}`);
-        return;
-    }
-
-    const sessionGuard = captureChatSessionGuard(message);
-    if (!await hydrateChatMessageSwipes(messageId)) return;
-    if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
-        return;
-    }
-
-    let newSwipeId;
-    if (swipeId < currentSwipeId) {
-        newSwipeId = currentSwipeId - 1;
-    } else if (swipeId > currentSwipeId) {
-        newSwipeId = currentSwipeId;
-    } else {
-        // Select the next swipe, or the one before if it was the last one.
-        newSwipeId = Math.min(swipeId, message.swipes.length - 2);
-        const replacementSwipeId = newSwipeId < swipeId ? newSwipeId : newSwipeId + 1;
-        if (typeof message.swipes[replacementSwipeId] !== 'string') {
-            toastr.warning(t`Invalid swipe ID: ${replacementSwipeId + 1}`);
-            return;
-        }
-    }
-
-    const preDeleteSnapshot = {
-        swipes: structuredClone(message.swipes),
-        swipe_info: message.swipe_info !== undefined ? structuredClone(message.swipe_info) : undefined,
-        variables: message.variables !== undefined ? structuredClone(message.variables) : undefined,
-        swipe_id: message.swipe_id,
-        mes: message.mes,
-        send_date: message.send_date,
-        gen_started: message.gen_started,
-        gen_finished: message.gen_finished,
-        extra: structuredClone(message.extra),
-        metaVariables: chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined,
-        projectedStateId: getProjectedChatStateId(chat_metadata),
-        timedSnake: chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined,
-        timedCamel: chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined,
-        tainted: chat_metadata.tainted,
-    };
-    const restoreDeleteSwipeSnapshot = () => {
-        if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
-            return;
-        }
-        message.swipes = preDeleteSnapshot.swipes;
-        if (preDeleteSnapshot.swipe_info === undefined) delete message.swipe_info;
-        else message.swipe_info = preDeleteSnapshot.swipe_info;
-        if (preDeleteSnapshot.variables === undefined) delete message.variables;
-        else message.variables = preDeleteSnapshot.variables;
-        message.swipe_id = preDeleteSnapshot.swipe_id;
-        message.mes = preDeleteSnapshot.mes;
-        message.send_date = preDeleteSnapshot.send_date;
-        message.gen_started = preDeleteSnapshot.gen_started;
-        message.gen_finished = preDeleteSnapshot.gen_finished;
-        message.extra = preDeleteSnapshot.extra;
-        restoreChatMetadataProjectionSnapshot({
-            prevMetaVariables: preDeleteSnapshot.metaVariables,
-            prevProjectedStateId: preDeleteSnapshot.projectedStateId,
-            prevTimedSnake: preDeleteSnapshot.timedSnake,
-            prevTimedCamel: preDeleteSnapshot.timedCamel,
-        });
-        chat_metadata.tainted = preDeleteSnapshot.tainted;
-        bumpChatStateMutationEpoch();
-    };
-
-    const deletedSwipeExtra = message.swipe_info?.[swipeId]?.extra;
-    const deletedAgentStateIds = collectAgentPersistStateIdsFromExtra(deletedSwipeExtra);
-    const deletedBranchStateIds = [];
-    collectBranchStateIdFromExtra(deletedSwipeExtra, deletedBranchStateIds);
-    message.swipes.splice(swipeId, 1);
-
-    if (Array.isArray(message.swipe_info) && message.swipe_info.length) {
-        message.swipe_info.splice(swipeId, 1);
-    }
-    if (Array.isArray(message.variables) && swipeId < message.variables.length) {
-        message.variables.splice(swipeId, 1);
-    }
-
-    chat_metadata.tainted = true;
-
-    messageId = Number(messageId);
-    swipeId = Number(swipeId);
-    message.swipe_id = newSwipeId;
-    bumpChatStateMutationEpoch();
-    const deletedCurrentSwipe = swipeId === currentSwipeId;
-    if (deletedCurrentSwipe && !syncSwipeToMes(messageId, newSwipeId, message)) {
-        restoreDeleteSwipeSnapshot();
-        throw new Error(`Failed to select swipe ${newSwipeId} after deleting swipe ${swipeId} from message ${messageId}`);
-    }
-    if (deletedCurrentSwipe) {
-        try {
-            await syncBranchStateProjectionForActiveSwipe(messageId, { throwOnError: true });
-        } catch (error) {
-            if (isSameActiveChatSession(sessionGuard) && chat[messageId] === message) {
-                restoreDeleteSwipeSnapshot();
-                toastr.error(t`Failed to load branch state after deleting swipe: ${error?.message ?? error}`);
-            } else {
-                console.warn('Skipped rollback for failed swipe delete after chat switch', error);
-            }
-            return currentSwipeId;
-        }
-        if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
-            return currentSwipeId;
-        }
-    }
-    await eventSource.emit(event_types.MESSAGE_SWIPE_DELETED, { messageId, swipeId, newSwipeId });
-    if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
-        return newSwipeId;
-    }
-
-    if (deletedCurrentSwipe && chatSurface.getMessageElement(messageId)) {
-        const direction = (swipeId <= newSwipeId) ? SWIPE_DIRECTION.RIGHT : SWIPE_DIRECTION.LEFT;
-        // Animate swipe and swap displayed message when the currently visible swipe was deleted.
-        await swipe(null, direction, {
-            source: SWIPE_SOURCE.DELETE,
-            repeated: false,
-            forceMesId: messageId,
-            forceSwipeId: newSwipeId,
-            sessionGuard,
-        });
-    } else {
-        if (deletedCurrentSwipe) {
-            await eventSource.emit(event_types.MESSAGE_SWIPED, messageId);
-            if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
-                return newSwipeId;
-            }
-        }
-        await updateSwipeCounter(messageId);
-        if (messageId !== chat.length - 1) {
-            await updateSwipeCounter(chat.length - 1);
-        }
-        refreshActiveSwipeButtons([messageId]);
-    }
-
-    if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
-        return newSwipeId;
-    }
-    await saveChatConditional();
-    try {
-        const deleteSwipeStableChatId = await sessionGuard.stableChatIdPromise;
-        const stateApi = window.__TAURITAVERN__?.api?.chat?.state;
-        const allDeletedIds = Array.from(new Set([...deletedAgentStateIds, ...deletedBranchStateIds]));
-        if (stateApi?.prunePersistedChatStates) {
-            await pruneBranchStatesAfterDeletion(allDeletedIds, sessionGuard.chatRef, deleteSwipeStableChatId);
-        } else if (sessionGuard.chatRef?.kind === 'character') {
-            await pruneAgentPersistentStatesAfterDeletion(deletedAgentStateIds, sessionGuard.chatRef);
-        }
-    } catch (error) {
-        // The swipe deletion is already persisted; GC refusal (e.g. active Agent run) must not mask success.
-        console.warn('Skipped persistent-state cleanup for deleted swipe', error);
-    }
-
-    return newSwipeId;
-}
-
 export async function saveMetadata() {
     if (selected_group) {
         return saveGroupMetadata(selected_group);
@@ -13882,215 +8537,15 @@ export async function saveChatConditional(commitReason = CHAT_COMMIT_REASON.MUTA
  * @returns {Promise<string[]>} List of imported file names.
  */
 export async function importCharacterChat(formData, { refresh = true } = {}) {
-    const fetchResult = await fetch('/api/chats/import', {
-        method: 'POST',
-        body: formData,
-        headers: getRequestHeaders({ omitContentType: true }),
-        cache: 'no-cache',
-    });
-
-    if (fetchResult.ok) {
-        const data = await fetchResult.json();
-        if (data.res && refresh) {
+    try {
+        const data = await importCharacterChatFromForm(formData);
+        if (data?.res && refresh) {
             await displayPastChats();
         }
         return data?.fileNames || [];
-    }
-
-    return [];
-}
-
-export function updateViewMessageIds() {
-    invalidateMessageDepths();
-    reconcileMountedChatSurface();
-    updateEditArrowClasses();
-}
-
-/** @param {readonly number[]} messageIds */
-function syncMountedDeleteState(messageIds) {
-    for (const messageId of messageIds) {
-        const element = chatSurface.getMessageElement(messageId);
-        const checkbox = element?.querySelector(':scope > .del_checkbox');
-        const placeholder = element?.querySelector(':scope > .for_checkbox');
-        if (!(element instanceof HTMLElement) || !(checkbox instanceof HTMLInputElement) || !(placeholder instanceof HTMLElement)) {
-            throw new Error(`Message ${messageId} is missing delete-mode controls`);
-        }
-
-        const selected = is_delete_mode && this_del_mes >= 0 && messageId >= this_del_mes;
-        element.classList.toggle('selected', selected);
-        checkbox.checked = selected;
-        checkbox.style.display = is_delete_mode ? 'grid' : 'none';
-        placeholder.style.display = is_delete_mode ? 'none' : 'block';
-    }
-}
-
-/** @param {readonly number[]} messageIds */
-function syncStylePinsOnProjectionEdge(messageIds) {
-    const nextState = {
-        firstMessage: chat[0] ?? null,
-        firstMessageMounted: messageIds.includes(0),
-    };
-    if (
-        stylePinProjectionState?.firstMessage === nextState.firstMessage
-        && stylePinProjectionState.firstMessageMounted === nextState.firstMessageMounted
-    ) {
-        return;
-    }
-    stylePinProjectionState = nextState;
-    applyStylePins();
-}
-
-/**
- * Replays core UI state that is intentionally not owned by message materialization.
- * @param {readonly number[]} messageIds Complete committed projection.
- */
-function syncMountedChatViewState(messageIds) {
-    if (messageIds.length > 0) {
-        applyCharacterTagsToMessageDivs({ mesIds: messageIds });
-    }
-    syncMountedDeleteState(messageIds);
-    refreshActiveSwipeButtons(messageIds);
-    syncStylePinsOnProjectionEdge(messageIds);
-    syncLastInContextMessageMarker();
-    updateEditArrowClasses();
-}
-
-function shouldUseBoundedChatSurface() {
-    return chatSurface.isBoundedView();
-}
-
-function reconcileMountedChatSurface(options = {}) {
-    return chatSurface.reconcileMounted(options);
-}
-
-export function resetChatSurfaceView({ includeAuxiliary = false } = {}) {
-    cancelMediaScroll();
-    cancelChatBottomFrame();
-    invalidateMessageDepths();
-    stylePinProjectionState = null;
-    swipeableMessageId = null;
-    invalidateMessageFormattingCache();
-    resetMessageStyleRegistry();
-    return chatSurface.resetEpoch({ includeAuxiliary });
-}
-
-export function rerenderChatMessage(messageId) {
-    const target = chat[messageId];
-    if (target && typeof target === 'object') {
-        formattedMessageHtmlCache.delete(target);
-    }
-    return chatSurface.rerenderMessage(messageId);
-}
-
-export function isBoundedChatSurfaceView() {
-    return shouldUseBoundedChatSurface();
-}
-
-export function jumpBoundedChatSurfaceToMessage(messageId) {
-    return chatSurface.jumpToMessage(messageId);
-}
-
-export function syncChatSurfaceProjectionHold() {
-    chatSurface.setProjectionHeld(
-        chatSurfaceStructureMutationDepth > 0
-        || Number.isInteger(this_edit_mes_id)
-        || document.querySelector('.reasoning_edit_textarea') !== null,
-    );
-}
-
-/**
- * Keeps geometry projection out of an upstream event-before-render structure write.
- * The callback must reconcile the final chat structure before it returns.
- * @template T
- * @param {() => Promise<T>} callback
- * @returns {Promise<T>}
- */
-export async function withChatSurfaceStructureMutation(callback) {
-    if (typeof callback !== 'function') {
-        throw new TypeError('ChatSurface structure mutation requires a callback');
-    }
-    chatSurfaceStructureMutationDepth++;
-    syncChatSurfaceProjectionHold();
-    try {
-        return await callback();
     } catch (error) {
-        reconcileMountedChatSurface();
-        throw error;
-    } finally {
-        chatSurfaceStructureMutationDepth--;
-        syncChatSurfaceProjectionHold();
-    }
-}
-
-export function getChatScrollTop() {
-    return chatSurface.scroll.top();
-}
-
-export function getChatScrollHeight() {
-    return chatSurface.scroll.height();
-}
-
-export function setChatScrollTop(top) {
-    chatSurface.scroll.setTop(top);
-}
-
-export function offsetChatScrollTop(offset) {
-    chatSurface.scroll.offsetTop(offset);
-}
-
-export function scrollChatSurfaceTo(options) {
-    chatSurface.scroll.scrollTo(options);
-}
-
-export function animateChatScrollTop(top, duration) {
-    chatSurface.scroll.animateTop(top, duration);
-}
-
-export function getFirstDisplayedMessageId() {
-    const allIds = Array.from(document.querySelectorAll('#chat > .mes[mesid]')).map(el => Number(el.getAttribute('mesid'))).filter(x => !isNaN(x));
-    const minId = Math.min(...allIds);
-    return minId;
-}
-
-export function updateEditArrowClasses() {
-    if (!(this_edit_mes_id >= 0)) {
-        return;
-    }
-
-    const message = chatElement.children('.mes').filter(`.mes[mesid="${this_edit_mes_id}"]`);
-
-    const downButton = message.find('.mes_edit_down');
-    const upButton = message.find('.mes_edit_up');
-    const copyButton = message.find('.mes_edit_copy');
-    const deleteButton = message.find('.mes_edit_delete');
-    copyButton.removeClass('disabled');
-    deleteButton.removeClass('disabled');
-
-    const messageId = Number(this_edit_mes_id);
-    const mountedIds = new Set(chatSurface.getMountedMessageIds());
-    const downDisabled = !mountedIds.has(messageId + 1);
-    const upDisabled = !mountedIds.has(messageId - 1);
-    downButton.toggleClass('disabled', downDisabled).attr('aria-disabled', String(downDisabled));
-    upButton.toggleClass('disabled', upDisabled).attr('aria-disabled', String(upDisabled));
-}
-
-/**
- * Closes the message editor.
- * @param {'message'|'reasoning'|'all'} what What to close. Default is 'all'.
- */
-export function closeMessageEditor(what = 'all') {
-    if (what === 'message' || what === 'all') {
-        if (this_edit_mes_id >= 0) {
-            chatElement.find(`.mes[mesid="${this_edit_mes_id}"] .mes_edit_cancel`).trigger('click');
-        }
-    }
-    if (what === 'reasoning' || what === 'all') {
-        document.querySelectorAll('.reasoning_edit_textarea').forEach((el) => {
-            const cancelButton = el.closest('.mes')?.querySelector('.mes_reasoning_edit_cancel');
-            if (cancelButton instanceof HTMLElement) {
-                cancelButton.click();
-            }
-        });
+        console.error('Failed to import character chat:', error);
+        return [];
     }
 }
 
@@ -14283,8 +8738,6 @@ export async function createOrEditCharacter(e) {
         formData.set('avatar', convertedFile);
     }
 
-    const headers = getRequestHeaders({ omitContentType: true });
-
     if ($('#form_create').attr('actiontype') == 'createcharacter') {
         if (String($('#character_name_pole').val()).length === 0) {
             $('#character_name_pole').attr('aria-invalid', 'true').trigger('focus');
@@ -14297,12 +8750,6 @@ export async function createOrEditCharacter(e) {
         }
         try {
             //if the character name text area isn't empty (only posible when creating a new character)
-            let url = '/api/characters/create';
-
-            if (crop_data != undefined) {
-                url += `?crop=${encodeURIComponent(JSON.stringify(crop_data))}`;
-            }
-
             formData.delete('alternate_greetings');
             for (const value of create_save.alternate_greetings) {
                 formData.append('alternate_greetings', value);
@@ -14310,22 +8757,13 @@ export async function createOrEditCharacter(e) {
 
             formData.append('extensions', JSON.stringify(create_save.extensions));
 
-            const fetchResult = await fetch(url, {
-                method: 'POST',
-                headers: headers,
-                body: formData,
-                cache: 'no-cache',
-            });
-
-            if (!fetchResult.ok) {
-                throw new Error('Fetch result is not ok');
-            }
-
-            const createWarnings = String(fetchResult.headers.get('x-tauritavern-warning') || '')
-                .split(',')
-                .map(warning => warning.trim())
-                .filter(Boolean);
-            const avatarId = await fetchResult.text();
+            const createResult = await createCharacter(formData, crop_data != undefined ? { crop: crop_data } : {});
+            const createWarnings = Array.isArray(createResult?.warnings)
+                ? createResult.warnings
+                    .map(warning => (typeof warning === 'string' ? warning : warning?.code))
+                    .filter(Boolean)
+                : [];
+            const avatarId = String(createResult?.avatar || '');
 
             setCharacterPopupOpen(false);
             const fields = [
@@ -14380,7 +8818,7 @@ export async function createOrEditCharacter(e) {
             }
 
             console.log(`new avatar id: ${avatarId}`);
-            if (createWarnings.includes('avatar-import-failed')) {
+            if (createWarnings.includes(CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED)) {
                 toastr.warning(t`Character created, but avatar import had a recoverable issue. Check the avatar and re-upload if needed.`);
             }
             createTagMapFromList('#tagList', avatarId);
@@ -14395,12 +8833,6 @@ export async function createOrEditCharacter(e) {
         }
     } else {
         try {
-            let url = '/api/characters/edit';
-
-            if (crop_data != undefined) {
-                url += `?crop=${encodeURIComponent(JSON.stringify(crop_data))}`;
-            }
-
             formData.delete('alternate_greetings');
             const chid = $('.open_alternate_greetings').data('chid');
             if (characters[chid] && Array.isArray(characters[chid]?.data?.alternate_greetings)) {
@@ -14409,16 +8841,7 @@ export async function createOrEditCharacter(e) {
                 }
             }
 
-            const fetchResult = await fetch(url, {
-                method: 'POST',
-                headers: headers,
-                body: formData,
-                cache: 'no-cache',
-            });
-
-            if (!fetchResult.ok) {
-                throw new Error('Fetch result is not ok');
-            }
+            await editCharacter(formData, crop_data != undefined ? { crop: crop_data } : {});
 
             await getOneCharacter(formData.get('avatar_url'));
             favsToHotswap(); // Update fav state
@@ -14456,715 +8879,6 @@ export async function createOrEditCharacter(e) {
             toastr.error(t`Something went wrong while saving the character, or the image file provided was in an invalid format. Double check that the image is not a webp.`);
         }
     }
-}
-
-/**
- * Formats a counter for a swipe view.
- * @param {number} current The current number of items.
- * @param {number} total The total number of items.
- * @returns {string} The formatted counter.
- */
-function formatSwipeCounter(current, total) {
-    if (isNaN(current) && isNaN(total)) {
-        return '';
-    }
-    return `${!isNaN(current) ? current : '?'}\u200b/\u200b${!isNaN(total) ? total : '?'}`;
-}
-
-/**
- * Handles the swipe event.
- * @param {SwipeEvent} event Event.
- * @param {SWIPE_DIRECTION} direction The direction to swipe.
- * @param {object} params Additional parameters.
- * @param {import('./scripts/constants.js').SWIPE_SOURCE} [params.source]  The source of the swipe event.
- * @param {boolean} [params.repeated] Is the swipe event repeated.
- * @param {ChatMessage} [params.message=chat[chat.length - 1]] The chat message to swipe.
- * @param {number} [params.forceMesId] The message id to swipe.
- * @param {number} [params.forceSwipeId] The target swipe_id. When out of range, it will be looped or clamped.
- * @param {number} [params.forceDuration] Overwrites the default swipe duration.
- */
-export async function swipe(event, direction, { source, repeated, message = chat[chat.length - 1], forceMesId, forceSwipeId, forceDuration, sessionGuard: externalSessionGuard = null } = {}) {
-    if (chat.length === 0) {
-        console.warn('Swipe was called on an empty chat.');
-        return;
-    }
-
-    let messageIndex;
-
-    //Only set messageIndex if message exists because -1 is truthy.
-    if (message) {
-        messageIndex = chat.indexOf(message);
-        if (messageIndex === -1 && typeof (forceMesId) != 'number') {
-            console.error(`The message must exist in chat. ${message};`);
-            return;
-        }
-    }
-
-    const mesId = Number(forceMesId ?? event?.currentTarget?.closest('.mes')?.getAttribute('mesid') ?? messageIndex ?? chat.length - 1);
-    const swipeTargetMessage = chat[mesId] ?? null;
-    const swipeSessionGuard = externalSessionGuard ?? captureChatSessionGuard(swipeTargetMessage);
-    const isSwipeSessionValid = () => isSameActiveChatSession(swipeSessionGuard) && chat[mesId] === swipeTargetMessage;
-
-    if ([SWIPE_SOURCE.DELETE, SWIPE_SOURCE.BACK, SWIPE_SOURCE.AUTO_SWIPE, SWIPE_SOURCE.SLASH_COMMAND, SWIPE_SOURCE.SWIPE_PICKER].includes(source)) {
-        console.info(`The ${direction} swipe source on message #${mesId} is ${source}, Most checks have been bypassed. `);
-    } else {
-        //Only show an error if swipes are not hidden and a message is generating.
-        if (isGenerating() && (swipes && !swipesHidden && (swipeState === SWIPE_STATE.NONE))) {
-            toastr.warning(t`Cannot swipe while generating. Stop the request and try again.`, t`Swipe aborted`);
-            return;
-        }
-        //Only allow one concurrent swipe.
-        if (!isSwipingAllowed()) {
-            console.info('The swipe has been ignored messages cannot currently be swiped.');
-            return;
-        }
-        if (!isMessageSwipeable(mesId, message)) {
-            console.info(`Message #${mesId} cannot be swiped. ${message}`);
-            return;
-        }
-    }
-
-    const thisMesDiv = chatElement.children('.mes').filter(`[mesid="${mesId}"]`);
-    const thisMesText = thisMesDiv.find('.mes_block .mes_text');
-    const thisMesDivHeight = thisMesDiv[0]?.scrollHeight;
-    const thisMesTextHeight = thisMesText[0]?.scrollHeight;
-    if (![thisMesDiv.length, thisMesText.length].every(num => num > 0)) {
-        console.error(`Message #${mesId}'s DOM element is not valid.`);
-        return;
-    }
-
-    // Preserve knowledge of unrelated pending edits before cancelling debounced timer.
-    const hadUnrelatedPendingDebouncedSave = Boolean(
-        chatSaveTimeout
-        && pendingChatSaveTask
-        && !isMatchingPendingChatSaveKind(pendingChatSaveKind, { kind: 'swipe', msgIdx: mesId }),
-    );
-    const hadPersistedSwipes = Array.isArray(chat[mesId]?.swipes)
-        && chat[mesId].swipes.length > 1
-        && typeof chat[mesId].swipe_id === 'number';
-    const originalSwipeCount = hadPersistedSwipes ? chat[mesId].swipes.length : 0;
-
-    // Cancel pending save to prevent accidental swipe_id overwrites.
-    cancelDebouncedChatSave();
-
-    let generation;
-    let saveSeqBeforeGen = completedChatSaveSeq;
-    const originalSwipeId = Number(chat[mesId]?.swipe_id ?? 0);
-    let newSwipeId = Number(forceSwipeId ?? originalSwipeId);
-
-    /**
-     * Calculates the next swipe duration with how many swipes have been repeated.
-     * @param {number} animation_duration
-     * @returns {number} The adjusted swipe duration.
-     */
-    function getSwipeDuration(animation_duration) {
-        const now = performance.now();
-        const resetTime = animation_duration * 2 + 300;
-
-        //Reset the counter if the last swipe was more than half a second ago.
-        if (now - lastSwipeInfo.now >= resetTime || direction !== lastSwipeInfo.direction) recentSwipes = 0;
-        recentSwipes++;
-        lastSwipeInfo = { now, direction };
-
-        //At 4 swipes, animation_duration will be halved.
-        const sigmoid = 1 / (1 + Math.exp(recentSwipes - 4));
-
-        return animation_duration * sigmoid;
-    }
-
-    const swipeDuration = forceDuration ?? getSwipeDuration(animation_duration);
-
-    //The offscreen messages may be visible if the user resizes the viewport during a swipe.
-    const thisMesDivWidth = thisMesDiv.width() + 30;
-    let swipeRange = (direction === SWIPE_DIRECTION.RIGHT) ? -thisMesDivWidth : thisMesDivWidth;
-
-    /**
-     * Waits for the generation to end, reverts the swipe if swipe_id has not changed.
-     * @param {boolean} revert Attept to revert the swipe without saving.
-     */
-    async function endSwipe(revert = false, { skipSave = false } = {}) {
-        if (!isSwipeSessionValid()) {
-            return;
-        }
-        //Wait for the generation to end.
-        try {
-            //`mes_buttons` need to be hidden until the animation completes.
-            if (generation) {
-                document.body.dataset.swiping = 'true';
-                await generation;
-            }
-        } catch (error) {
-            console.warn(`Swipe failed, Swiping back. ${error}`);
-        }
-        if (!isSwipeSessionValid()) {
-            return;
-        }
-
-        //Clamp Id between swipes.
-        let clampedId = clamp(chat[mesId].swipe_id, 0, Math.max(0, chat[mesId].swipes.length - 1));
-
-        await updateSwipeCounter(mesId);
-        if (!isSwipeSessionValid()) {
-            return;
-        }
-        //Fallback.
-        if (mesId !== chat.length - 1) {
-            await updateSwipeCounter(chat.length - 1);
-            if (!isSwipeSessionValid()) {
-                return;
-            }
-        }
-
-        // If swipe_id has not changed, give the user feedback.
-        if (clampedId == originalSwipeId && source != SWIPE_SOURCE.DELETE) {
-            try {
-                //Shake 700/140=5px
-                shakeElement(thisMesDiv, -swipeRange / 140, animation_duration, 'ease-in');
-                //Flash red.
-                const flashTime = Math.max(animation_duration * 2, 100);
-                await Promise.race([thisMesDiv.find('.swipes-counter').animate({ color: 'red' }, flashTime).animate({ color: '' }).promise(), createTimeout(flashTime * 4, `The shake animation did not end within ${flashTime * 4}ms`)].filter(Boolean));
-            } catch (error) {
-                console.warn(error);
-            }
-            if (!isSwipeSessionValid()) {
-                return;
-            }
-        }
-
-        //If the id is not within bounds, Swipe back.
-        if (chat[mesId]?.swipe_id !== clampedId || revert) {
-            // Prevent recursion.
-            if (source != SWIPE_SOURCE.BACK) {
-                source = SWIPE_SOURCE.BACK;
-                chat[mesId].swipe_id = clampedId;
-
-                //Update the chat.
-                await loadFromSwipeId(mesId, chat[mesId].swipe_id);
-                if (!isSwipeSessionValid()) {
-                    return;
-                }
-                await redisplayChat({ startIndex: mesId });
-            } else {
-                await Popup.show.confirm(
-                    t`ERROR: <code>syncSwipeToMes</code> has failed to revert the failed ${direction} swipe on message #${mesId}.`,
-                    t`<p>After you click OK, the chat will be reloaded to prevent data corruption.</p>`,
-                    { okButton: 'OK', cancelButton: false },
-                );
-                console.trace(`Error! Recursion detected when reverting failed ${direction} swipe on message #${mesId}. Something has broken.`);
-                if (isSwipeSessionValid()) {
-                    await reloadCurrentChat();
-                }
-            }
-            //Out of bounds swipes should not be saved.
-        } else if (source != SWIPE_SOURCE.BACK && !skipSave) {
-            // Avoid scheduling a redundant debounced save when generation already committed a checkpoint.
-            if (!generation || completedChatSaveSeq === saveSeqBeforeGen) {
-                const isExistingSwipeSwitch = !generation
-                    && !hadUnrelatedPendingDebouncedSave
-                    && source !== SWIPE_SOURCE.DELETE
-                    && hadPersistedSwipes
-                    && clampedId !== originalSwipeId
-                    && clampedId >= 0
-                    && clampedId < originalSwipeCount;
-                if (isExistingSwipeSwitch) {
-                    scheduleDebouncedGranularChatSave(
-                        { kind: 'swipe', msgIdx: mesId, swipeId: clampedId },
-                        () => saveChatSwipeSwitch(mesId, clampedId),
-                    );
-                } else {
-                    saveChatDebounced();
-                }
-            }
-        }
-
-    }
-
-    async function standardSwipe(newSwipeId) {
-        //If swipe_id has changed, or the source is being deleted.
-        if (newSwipeId !== originalSwipeId || source == SWIPE_SOURCE.DELETE || source == SWIPE_SOURCE.BACK) {
-            //Update the chat.
-            if (await loadFromSwipeId(mesId, newSwipeId) === false) {
-                return;
-            }
-            //Transition to the new chat.
-            await animateSwipe();
-        }
-        await endSwipe();
-    }
-
-    /**
-     * Removes a message's extra and gen times.
-     * @param {ChatMessage} message
-     */
-    function clearMessageData(message) {
-        if (message.extra && typeof message.extra === 'object') {
-            delete message.extra.memory;
-            delete message.extra.display_text;
-            delete message.extra.media;
-            delete message.extra.inline_image;
-            delete message.extra.files;
-            delete message.extra.fileLength;
-            delete message.extra.generationType;
-            delete message.extra.negative;
-            delete message.extra.title;
-            delete message.extra.append_title;
-            if (message.extra.tauritavern && typeof message.extra.tauritavern === 'object') {
-                delete message.extra.tauritavern.stateId;
-                delete message.extra.tauritavern.messageVars;
-                delete message.extra.tauritavern.agent;
-                if (Object.keys(message.extra.tauritavern).length === 0) {
-                    delete message.extra.tauritavern;
-                }
-            }
-        }
-        delete message.gen_started;
-        delete message.gen_finished;
-    }
-
-    /**
-     * Sets the message to the newSwipeId and loads it.
-     * @param {number} mesId
-     * @param {number} newSwipeId
-     */
-    async function loadFromSwipeId(mesId, newSwipeId) {
-        const targetMessage = chat[mesId];
-        const sessionGuard = captureChatSessionGuard(targetMessage);
-        const snapshot = {
-            swipe_id: targetMessage.swipe_id,
-            mes: targetMessage.mes,
-            send_date: targetMessage.send_date,
-            gen_started: targetMessage.gen_started,
-            gen_finished: targetMessage.gen_finished,
-            extra: structuredClone(targetMessage.extra),
-            variables: targetMessage.variables !== undefined ? structuredClone(targetMessage.variables) : undefined,
-            metaVariables: chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined,
-            projectedStateId: getProjectedChatStateId(chat_metadata),
-            timedSnake: chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined,
-            timedCamel: chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined,
-        };
-
-        //Update the swipe_id.
-        targetMessage.swipe_id = newSwipeId;
-
-        clearMessageData(targetMessage);
-
-        //Load from swipes.
-        if (syncSwipeToMes(mesId, newSwipeId) == false) {
-            let errorMessage = t`When swiping ${direction} on message ${mesId}, syncSwipeToMes has returned false. Attempting to swipe back!`;
-            toastr.error(errorMessage);
-
-            targetMessage.swipe_id = originalSwipeId;
-            await endSwipe(true);
-            return false;
-        }
-        bumpChatStateMutationEpoch();
-        try {
-            await syncBranchStateProjectionForActiveSwipe(mesId, { throwOnError: true });
-        } catch (error) {
-            if (!isSameActiveChatSession(sessionGuard) || chat[mesId] !== targetMessage) {
-                console.warn('Skipped swipe rollback after chat switch', error);
-                return false;
-            }
-            // Roll back message and metadata snapshot so swipe text and branch state never diverge.
-            targetMessage.swipe_id = snapshot.swipe_id;
-            targetMessage.mes = snapshot.mes;
-            targetMessage.send_date = snapshot.send_date;
-            targetMessage.gen_started = snapshot.gen_started;
-            targetMessage.gen_finished = snapshot.gen_finished;
-            targetMessage.extra = snapshot.extra;
-            if (snapshot.variables === undefined) {
-                delete targetMessage.variables;
-            } else {
-                targetMessage.variables = snapshot.variables;
-            }
-            restoreChatMetadataProjectionSnapshot({
-                prevMetaVariables: snapshot.metaVariables,
-                prevProjectedStateId: snapshot.projectedStateId,
-                prevTimedSnake: snapshot.timedSnake,
-                prevTimedCamel: snapshot.timedCamel,
-            });
-            bumpChatStateMutationEpoch();
-            toastr.error(t`Failed to load branch state for swipe #${newSwipeId + 1}: ${error?.message ?? error}`);
-            await endSwipe(true);
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * Animates a swipe for all messages >= mesId.
-     * @param {number} mesId
-     * @param {object} params
-     * @param {string} [params.xStart='opx']
-     * @param {string} [params.xEnd='0px']
-     * @param {number} [params.duration=animation_duration]
-     * @param {string} [params.classes=''] Additional CSS classes to target during the swipe.
-     * @param {boolean} [params.freeze=true] When true, do not remove the class from the animation, leaving it stuck at xEnd.
-     * @returns {Promise<boolean|Function>} endSlide unfreezes the messages from xEnd.
-     */
-    async function animateSwipeTransition(mesId, { xStart = '0px', xEnd = '0px', duration = animation_duration, classes = '', freeze = false } = {}) {
-        // If the animation_duration is zero, the 'animationend' promise will never resolve.
-        //Skip the animation if it's faster than 50ms.
-        if (duration <= 50) return;
-
-        //Select MAXIMUM_ANIMATED messages after mesId. Ideally, only visible messages would be animated.
-        const MAXIMUM_ANIMATED = 100;
-
-        const messages = chatElement.children('.mes');
-        const swipedMessagesDiv = messages.filter((_index, div) => {
-            const divMessageId = Number(div.getAttribute('mesid'));
-
-            return (divMessageId < mesId + MAXIMUM_ANIMATED && divMessageId >= mesId);
-        });
-        if (swipedMessagesDiv.length > 0) {
-            let swipeClasses = '.mes_block, .mesAvatarWrapper';
-            swipeClasses += classes;
-
-            //Select only the target classes.
-            const swipedElementsDiv = swipedMessagesDiv.children(swipeClasses);
-            if (swipedElementsDiv.length > 0) {
-                //This is a global variable, only one swipe transition can occur concurrently.
-                document.documentElement.style.setProperty('--slide-mes-x-start', xStart);
-                document.documentElement.style.setProperty('--slide-mes-x-end', xEnd);
-                document.documentElement.style.setProperty('--slide-mes-x-duration', `${duration}ms`);
-
-                //The class must be removed to unfreze previous slides.
-                swipedElementsDiv.removeClass('slide');
-                //CSS starts the animation.
-                void swipedElementsDiv[0].offsetWidth;
-                swipedElementsDiv.addClass('slide');
-
-                const endSlide = () => {
-                    //Remove the style when done.
-                    swipedElementsDiv.removeClass('slide');
-
-                    document.documentElement.style.setProperty('--slide-mes-x-start', '');
-                    document.documentElement.style.setProperty('--slide-mes-x-end', '');
-                    document.documentElement.style.setProperty('--slide-mes-duration', '');
-                    return true;
-                };
-                //Wait for the animation's end. https://developer.mozilla.org/en-US/docs/Web/API/Animation/finished
-                const animations = swipedElementsDiv[0]?.getAnimations() ?? [];
-                const animation = animations.filter((a) => a instanceof globalThis.CSSAnimation && a.animationName == 'slide')[0];
-                try {
-                    await Promise.race([animation?.finished, createTimeout(duration * 2, `The ${duration}ms swipe animation has not ended after ${duration * 2}ms. It has been skipped.`)].filter(Boolean));
-                } catch (error) {
-                    console.warn(error);
-                }
-
-                //If not frozen, end the slide now.
-                return freeze ? endSlide : endSlide();
-            }
-        }
-        console.warn(`No animatable messages were found after message #${mesId}.`);
-        return false;
-    }
-
-    function getMessageBottomHeight(thisMesDiv) {
-        const thisMesRect = thisMesDiv[0].getBoundingClientRect();
-        //Scroll position + Chat height = Bottom of chat height.
-        const chatBottom = getChatScrollTop() - chatElement.height();
-        //Message offset from viewport top + height = Bottom of message offset.
-        const messageBottom = thisMesRect.top + thisMesDiv.height();
-        // Bottom of chat + Bottom of message offset = target scroll position.
-        const scrollHeight = (chatBottom + messageBottom);
-        return scrollHeight;
-    }
-
-    function expandNewMessage(thisMesDiv) {
-        //Only scroll if the view is not near the bottom.
-        const is_animation_scroll = (getChatScrollTop() >= (getChatScrollHeight() - chatElement.outerHeight()) - 10);
-
-        let new_height = thisMesDivHeight - (thisMesTextHeight - thisMesText[0].scrollHeight);
-        if (new_height < 103) new_height = 103;
-
-        //Keep the swipe buttons at the same height when scrolling is finished.
-
-        //Expand new message.
-        thisMesDiv.animate({ height: new_height + 'px' }, {
-            duration: 0, //used to be 100 //Disabled on Cohee's request. https://github.com/SillyTavern/SillyTavern/pull/4610/files#r2408731744
-            queue: false,
-            progress: function (animation, progress, remainingMs) {
-                if (is_animation_scroll) setChatScrollTop(getMessageBottomHeight(thisMesDiv));
-            },
-            complete: function () {
-                thisMesDiv.css('height', 'auto');
-                //Correct height auto offset.
-                if (is_animation_scroll) setChatScrollTop(getMessageBottomHeight(thisMesDiv));
-            },
-        });
-    }
-
-    /**
-     * Anime a swipe, optionally running a generation.
-     * @param {boolean} run_generate
-     * @param {boolean} [skipSwipeOut=false]
-     */
-    async function animateSwipe(run_generate = false, skipSwipeOut = false) {
-        if (!isSwipeSessionValid()) {
-            return false;
-        }
-        if (!skipSwipeOut) {
-            //Swipe out.
-            await animateSwipeTransition(mesId, { xEnd: `${swipeRange}px`, duration: swipeDuration });
-            if (!isSwipeSessionValid()) {
-                return false;
-            }
-        }
-
-
-        if (run_generate) {
-            await updateSwipeCounter(mesId);
-            if (!isSwipeSessionValid()) {
-                return false;
-            }
-            //shows "..." while generating
-            replaceTransientMesTextHtmlWithRuntimePolicy(
-                /** @type {HTMLElement} */ (thisMesDiv[0]),
-                '...',
-            );
-            // resets the timer
-            thisMesDiv.find('.mes_timer').html('');
-            thisMesDiv.find('.tokenCounterDisplay').text('');
-            thisMesDiv.find('.mes_generation_info').empty();
-            updateReasoningUI(thisMesDiv, { reset: true });
-        } else {
-            //console.log('showing previously generated swipe candidate, or "..."');
-            //console.log('onclick right swipe calling addOneMessage');
-
-            //Only scroll when swiping the last message.
-            const scroll = (mesId == chat.length - 1);
-            //The swipe buttons will be refreshed in endSwipe(), refreshing them now will cause flickering.
-            addOneMessage(chat[mesId], { type: 'swipe', forceId: mesId, scroll: scroll, showSwipes: false });
-            await finalizeMessageContent(mesId);
-            if (!isSwipeSessionValid()) {
-                return false;
-            }
-
-            if (shouldCountMessageTokens()) {
-                if (!chat[mesId].extra) {
-                    chat[mesId].extra = {};
-                }
-
-                const tokenCountText = (chat[mesId]?.extra?.reasoning || '') + chat[mesId].mes;
-                const tokenCount = await getTokenCountAsync(tokenCountText, 0);
-                if (!isSwipeSessionValid()) {
-                    return false;
-                }
-                chat[mesId].extra.token_count = tokenCount;
-                thisMesDiv.find('.tokenCounterDisplay').text(`${tokenCount}t`);
-                const { tokenRate } = formatGenerationTimer(chat[mesId].gen_started, chat[mesId].gen_finished, tokenCount);
-                updateMessageGenerationInfo(thisMesDiv[0], chat[mesId], tokenRate);
-            }
-        }
-
-        //Animate expanding to the new message height.
-        thisMesDiv.css('height', thisMesDivHeight);
-        expandNewMessage(thisMesDiv);
-
-        if (run_generate) {
-            appendMediaToMessage(chat[mesId], thisMesDiv);
-        }
-
-        await eventSource.emit(event_types.MESSAGE_SWIPED, (mesId));
-        if (!isSwipeSessionValid()) {
-            return false;
-        }
-
-        if (run_generate && !is_send_press) {
-            saveSeqBeforeGen = completedChatSaveSeq;
-            generation = (async () => {
-                const agentOptions = await getAgentGenerationOptions({
-                    generationType: 'swipe',
-                    mainApi: main_api,
-                    selectedGroup: selected_group,
-                });
-                if (!isSwipeSessionValid()) {
-                    return;
-                }
-                is_send_press = true;
-                return Generate('swipe', agentOptions);
-            })();
-        }
-
-        //Swipe in from the opposite side.
-        await animateSwipeTransition(mesId, { xStart: `${-swipeRange}px`, xEnd: `${0}px`, duration: swipeDuration });
-        return isSwipeSessionValid();
-    }
-
-    swipeState = SWIPE_STATE.SWIPING;
-    try {
-        if (!await hydrateChatMessageSwipes(mesId)) return;
-        if (!isSwipeSessionValid()) return;
-        if (mesId === Number(this_edit_mes_id)) {
-            closeMessageEditor();
-        }
-        if (isStreamingEnabled() && streamingProcessor) {
-            streamingProcessor.onStopStreaming();
-        }
-
-        if (isHordeGenerationNotAllowed()) {
-            return unblockGeneration();
-        }
-
-        //If the swipe is not being deleted.
-        if (source != SWIPE_SOURCE.DELETE && source != SWIPE_SOURCE.BACK) {
-            // Make sure ad-hoc changes to extras are saved before swiping away
-            syncMesToSwipe(mesId);
-
-            if (chat[mesId].swipe_id === undefined) {              // if there is no swipe-message in the last spot of the chat array
-                chat[mesId].swipe_id = 0;                        // set it to id 0
-                chat[mesId].swipes = [];                         // empty the array
-                chat[mesId].swipe_info = [];
-                chat[mesId].swipes[0] = chat[mesId].mes;  //assign swipe array with last chat[mesId] from chat
-                chat[mesId].swipe_info[0] = {
-                    'send_date': chat[mesId].send_date,
-                    'gen_started': chat[mesId].gen_started,
-                    'gen_finished': chat[mesId].gen_finished,
-                    'extra': structuredClone(chat[mesId].extra),
-                };
-            }
-            // If the user is holding down the key and we're at the last or first swipe, don't do anything.
-            let isLastSwipe = (direction === SWIPE_DIRECTION.RIGHT) ? (chat[mesId].swipe_id === Math.max(0, chat[mesId].swipes.length - 1)) : chat[mesId].swipe_id === 0;
-            if (source === SWIPE_SOURCE.KEYBOARD && repeated && isLastSwipe) {
-                await endSwipe();
-                return;
-            }
-        } else if (source == SWIPE_SOURCE.DELETE || source == SWIPE_SOURCE.BACK) {
-            //If the swipe is being deleted or reverted.
-            await standardSwipe(newSwipeId);
-            return;
-        }
-
-        //If swiping left.
-        if (direction === SWIPE_DIRECTION.LEFT) {
-            if (forceSwipeId == null) newSwipeId--;
-            //Loop to last swipe if negative.
-            if (newSwipeId < 0) {
-                newSwipeId = Math.max(0, chat[mesId].swipes.length - 1);
-            }
-            //Limit swipe_id to swipes.
-            if (newSwipeId > chat[mesId].swipes.length - 1) {
-                toastr.warning(`The swipe_id for message #${mesId} was ${newSwipeId}. It has been reset to ${chat[mesId].swipes.length - 1}.`);
-                chat[mesId].swipe_id = chat[mesId].swipes.length - 1;
-                await endSwipe();
-                return;
-            }
-            await standardSwipe(newSwipeId);
-            return;
-        } else if (direction === SWIPE_DIRECTION.RIGHT) {
-            //If swiping right.
-            // make new slot in array
-            if (forceSwipeId == null) newSwipeId++;
-
-            //Minimum of zero.
-            if (newSwipeId < 0) {
-                toastr.warning(`The swipe_id for message #${mesId} was ${newSwipeId}. It has been reset to zero.`);
-                chat[mesId].swipe_id = 0;
-                await endSwipe();
-                return;
-            }
-
-            //If overswiping.
-            if (newSwipeId >= chat[mesId].swipes.length) {
-                newSwipeId = chat[mesId].swipes.length;
-
-                //Update the swipe_id.
-                chat[mesId].swipe_id = newSwipeId;
-
-                const overswipe = getOverswipeBehavior(mesId);
-
-                //Cancel the generation.
-                if (overswipe == OVERSWIPE_BEHAVIOR.NONE) {
-                    //Cancel swipe.
-                    chat[mesId].swipe_id = originalSwipeId;
-                    await endSwipe();
-                    return;
-                } else if (overswipe == OVERSWIPE_BEHAVIOR.REGENERATE) {
-                    //Regenerate the message: clear previous sibling state and re-project the parent
-                    // branch state (or clean root when no prior message carries a committed state).
-                    const regenerateMessage = chat[mesId];
-                    const regenerateGuard = captureChatSessionGuard(regenerateMessage);
-                    const regenerateSnapshot = {
-                        swipe_id: originalSwipeId,
-                        extra: structuredClone(regenerateMessage.extra),
-                        gen_started: regenerateMessage.gen_started,
-                        gen_finished: regenerateMessage.gen_finished,
-                        metaVariables: chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined,
-                        projectedStateId: getProjectedChatStateId(chat_metadata),
-                        timedSnake: chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined,
-                        timedCamel: chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined,
-                    };
-                    clearMessageData(regenerateMessage);
-                    bumpChatStateMutationEpoch();
-                    try {
-                        await syncBranchStateProjectionForActiveSwipe(null, { throwOnError: true });
-                    } catch (error) {
-                        if (isSameActiveChatSession(regenerateGuard) && chat[mesId] === regenerateMessage) {
-                            regenerateMessage.swipe_id = regenerateSnapshot.swipe_id;
-                            regenerateMessage.extra = regenerateSnapshot.extra;
-                            regenerateMessage.gen_started = regenerateSnapshot.gen_started;
-                            regenerateMessage.gen_finished = regenerateSnapshot.gen_finished;
-                            restoreChatMetadataProjectionSnapshot({
-                                prevMetaVariables: regenerateSnapshot.metaVariables,
-                                prevProjectedStateId: regenerateSnapshot.projectedStateId,
-                                prevTimedSnake: regenerateSnapshot.timedSnake,
-                                prevTimedCamel: regenerateSnapshot.timedCamel,
-                            });
-                            bumpChatStateMutationEpoch();
-                            toastr.error(t`Failed to restore parent branch state before regenerating swipe: ${error?.message ?? error}`);
-                            await endSwipe(false, { skipSave: true });
-                        }
-                        return;
-                    }
-                    if (!isSameActiveChatSession(regenerateGuard) || chat[mesId] !== regenerateMessage) {
-                        return;
-                    }
-                    let run_generate = true;
-                    //Generate.
-                    await animateSwipe(run_generate);
-                    await endSwipe();
-                    return;
-                } else if (overswipe == OVERSWIPE_BEHAVIOR.LOOP || overswipe == OVERSWIPE_BEHAVIOR.PRISTINE_GREETING) {
-                    // Loop to the first swipe.
-                    newSwipeId = 0;
-                }
-            }
-            await standardSwipe(newSwipeId);
-            return;
-        }
-    } finally {
-        swipeState = SWIPE_STATE.NONE;
-        delete document.body.dataset.swiping;
-        showSwipeButtons();
-    }
-}
-
-/**
- * @deprecated Use `swipe` instead.
- * Handles the swipe to the left event.
- * @param {SwipeEvent} [event] Event.
- * @param {object} params Additional parameters.
- * @param {import('./scripts/constants.js').SWIPE_SOURCE} [params.source]  The source of the swipe event.
- * @param {boolean} [params.repeated] Is the swipe event repeated.
- * @param {object} [params.message] The chat message to swipe.
- */
-export async function swipe_left(event, { source, repeated, message } = {}) {
-    await swipe.call(this, event, SWIPE_DIRECTION.LEFT, { source: source, repeated: repeated, message: message });
-}
-
-/**
- * @deprecated Use `swipe` instead.
- * Handles the swipe to the right event.
- * @param {SwipeEvent} [event] Event.
- * @param {object} params Additional parameters.
- * @param {import('./scripts/constants.js').SWIPE_SOURCE} [params.source] The source of the swipe event.
- * @param {boolean} [params.repeated] Is the swipe event repeated.
- * @param {object} [params.message] The chat message to swipe.
- */
-//MARK: swipe_right
-export async function swipe_right(event = null, { source, repeated, message } = {}) {
-    await swipe.call(this, event, SWIPE_DIRECTION.RIGHT, { source: source, repeated: repeated, message: message });
 }
 
 /**
@@ -15282,35 +8996,17 @@ async function importCharacter(file, { preserveFileName = '', replacement = fals
     if (preserveFileName) formData.append('preserved_name', preserveFileName);
 
     try {
-        const result = await fetch('/api/characters/import', {
-            method: 'POST',
-            body: formData,
-            headers: getRequestHeaders({ omitContentType: true }),
-            cache: 'no-cache',
-        });
-
-        if (!result.ok) {
-            let details = '';
-
-            try {
-                const payload = await result.clone().json();
-                details = String(payload?.error || '').trim();
-            } catch {
-                try {
-                    details = String(await result.text()).trim();
-                } catch {
-                    // noop
-                }
-            }
-
-            const fallback = result.statusText || `HTTP ${result.status}`;
-            const reason = details || fallback;
-            throw new Error(`Failed to import character: ${reason}`);
+        let data;
+        try {
+            data = await importCharacterFromForm(formData);
+        } catch (error) {
+            const details = extractErrorText(error);
+            const fallback = error?.status ? `HTTP ${error.status}` : '';
+            const reason = details || fallback || t`The file is likely invalid or corrupted.`;
+            throw new Error(`Failed to import character: ${reason}`, { cause: error });
         }
 
-        const data = await result.json();
-
-        if (data.error) {
+        if (data?.error) {
             throw new Error(`Server returned an error: ${data.error}`);
         }
 
@@ -15473,19 +9169,18 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
         if (isChatOpen({ avatar, groupId }, oldFileName)) {
             await prepareCurrentChatFileChange({ saveEdits: true });
         }
-        const response = await fetch('/api/chats/rename', {
-            method: 'POST',
-            body: JSON.stringify(body),
-            headers: getRequestHeaders(),
-        });
+        let data;
+        try {
+            data = await renameCharacterChatFile(body);
+        } catch (error) {
+            throw new Error(error?.details || extractErrorText(error) || 'Server returned an error.', { cause: error });
+        }
 
-        const data = await response.json();
-
-        if (!response.ok || data.error) {
+        if (data?.error) {
             throw new Error(data.details || (typeof data.error === 'string' ? data.error : 'Server returned an error.'));
         }
 
-        if (typeof data.sanitizedFileName !== 'string' || !data.sanitizedFileName) {
+        if (typeof data?.sanitizedFileName !== 'string' || !data.sanitizedFileName) {
             throw new Error('Server did not return renamed chat file name.');
         }
 
@@ -15578,13 +9273,11 @@ export async function updateRemoteChatName(characterId, newName) {
         avatar: character.avatar,
         chat: newName,
     };
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(mergeRequest),
-    });
-    if (!mergeResponse.ok) {
-        throw new Error(`Could not save the current chat for "${character.name}": ${mergeResponse.status} ${mergeResponse.statusText}`);
+    try {
+        await mergeCharacterAttributes(mergeRequest);
+    } catch (error) {
+        const reason = extractErrorText(error) || (error?.status ? String(error.status) : 'Unknown error');
+        throw new Error(`Could not save the current chat for "${character.name}": ${reason}`, { cause: error });
     }
 }
 
@@ -15663,15 +9356,14 @@ export async function deleteCharacter(characterKey, { deleteChats = true } = {})
 
         const msg = { avatar_url: character.avatar, delete_chats: deleteChats };
 
-        const response = await fetch('/api/characters/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(msg),
-            cache: 'no-cache',
-        });
-
-        if (!response.ok) {
-            toastr.error(`${response.status} ${response.statusText}`, t`Failed to delete character`);
+        try {
+            await deleteCharacterByAvatar(msg);
+        } catch (error) {
+            const detail = extractErrorText(error);
+            const statusText = typeof error?.status === 'number'
+                ? (detail ? `${error.status} ${detail}` : String(error.status))
+                : (detail || t`Unknown error`);
+            toastr.error(statusText, t`Failed to delete character`);
             continue;
         }
         deletedAvatars.add(character.avatar);
@@ -16282,18 +9974,12 @@ jQuery(async function () {
         };
         try {
             if (isChatOpen({ avatar, groupId }, fileName)) await saveChatConditional();
-            const response = await fetch('/api/chats/export', {
-                method: 'POST',
-                body: JSON.stringify(body),
-                headers: getRequestHeaders(),
-            });
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.message);
+            const data = await exportChatPayload(body);
             const mimeType = format == 'txt' ? 'text/plain' : 'application/octet-stream';
             download(data.result, body.exportfilename, mimeType);
         } catch (error) {
             console.error('Chat could not be exported:', error);
-            toastr.error(error.message, t`Chat could not be exported.`);
+            toastr.error(error?.message || extractErrorText(error), t`Chat could not be exported.`);
         }
     });
 
@@ -16770,28 +10456,13 @@ jQuery(async function () {
                 name: selectedCharacter.name,
             };
 
-            const response = await fetch('/api/characters/export', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify(body),
-            });
-
-            if (!response.ok) {
-                let errorText = '';
-                try {
-                    const contentType = String(response.headers.get('Content-Type') || '').toLowerCase();
-                    if (contentType.includes('application/json')) {
-                        const payload = await response.json();
-                        errorText = String(payload?.error || payload?.message || '').trim();
-                    } else {
-                        errorText = String(await response.text()).trim();
-                    }
-                } catch {
-                    // Ignore malformed error body payloads.
-                }
-
+            let exported;
+            try {
+                exported = await exportCharacterCard(body);
+            } catch (error) {
+                const errorText = extractErrorText(error);
                 console.error('Character export request failed', {
-                    status: response.status,
+                    status: error?.status,
                     format,
                     avatar: selectedCharacter.avatar,
                     name: selectedCharacter.name,
@@ -16803,7 +10474,7 @@ jQuery(async function () {
             }
 
             const filename = selectedCharacter.avatar.replace(/\.png$/i, `.${format}`);
-            const blob = await response.blob();
+            const blob = exported.blob;
 
             if (format === 'png' && blob.size === 0) {
                 throw new Error('Character export returned an empty PNG payload');
@@ -17312,6 +10983,25 @@ jQuery(async function () {
 
     // Added here to prevent execution before script.js is loaded and get rid of quirky timeouts
     await firstLoadInit();
+    syncAppliedReconciler = installSyncAppliedReconciler({
+        cancelPendingSettingsSave,
+        cancelPendingGlobalVariablesSaves,
+        cancelPendingWorldInfoSettingsSave,
+        cancelDebouncedChatSave,
+        cancelDebouncedMetadataSave,
+        getSettings,
+        getCharacters,
+        reloadCurrentChat,
+        isGenerationActive: () => Boolean(
+            isGenerating()
+            || (streamingProcessor && !streamingProcessor.isFinished)
+            || hasActiveAgentRun(),
+        ),
+        isGroupGenerating: () => is_group_generating,
+        eventSource,
+        eventTypes: event_types,
+        agentRunStateChangedEvent: AGENT_RUN_STATE_CHANGED_EVENT,
+    });
     initializeShareTargetImport({
         importFromExternalUrl,
         processDroppedFiles,

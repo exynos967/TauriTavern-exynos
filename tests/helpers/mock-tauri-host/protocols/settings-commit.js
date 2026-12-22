@@ -5,12 +5,12 @@ import { SETTINGS_SECTION_KEYS, mergeSettingsSections } from './settings-section
 
 const VALID_SECTION_KEYS = new Set(SETTINGS_SECTION_KEYS);
 
-export function createSettingsCommits({ json, request }) {
+export function createSettingsChunkedCommitDomain({ json, request }) {
     const commits = createByteCommits();
     return {
-        begin_settings_commit: commits.begin,
-        append_settings_commit_chunk: commits.append,
-        finish_settings_commit: args => {
+        begin: ({ expectedRevision }) => commits.begin({ expectedRevision }),
+        append: commits.append,
+        finish: args => {
             const { metadata: { expectedRevision }, text } = commits.finish(args);
             const current = json('/api/settings/get');
             const revision = settingsRevision(current.settings);
@@ -24,7 +24,12 @@ export function createSettingsCommits({ json, request }) {
             request('/api/settings/save', JSON.stringify(payload));
             return { result: 'ok', tauritavern_settings_revision: settingsRevision(json('/api/settings/get').settings), persona_errors: {} };
         },
-        abort_settings_commit: commits.abort,
+        abort: commits.abort,
+    };
+}
+
+export function createSettingsCommits({ json, request }) {
+    return {
         commit_settings_sections: ({ request: sectionReq }) => {
             const sections = sectionReq?.sections ?? {};
             const expectedSectionHashes = sectionReq?.expectedSectionHashes;

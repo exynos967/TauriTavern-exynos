@@ -56,7 +56,7 @@ class OpenAICompatibleTtsProvider extends BaseTtsProvider {
 
     async fetchTtsGeneration(inputText, voiceId) {
         console.info(`Generating new TTS for voice_id ${voiceId}`);
-        return await this.postTtsApi('/api/openai/custom/generate-voice', {
+        return await this.postTtsApi('openai/custom/generate-voice', {
             provider_endpoint: this.settings.provider_endpoint,
             model: this.settings.model,
             input: inputText,

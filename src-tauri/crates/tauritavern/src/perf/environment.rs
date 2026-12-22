@@ -11,9 +11,10 @@ use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 use crate::app::{AppState, HostEnvironment, SafeMode, StartupProfile};
 use crate::infrastructure::agent_extension_tools::AgentExtensionTools;
 use crate::infrastructure::assets::{
-    BundledResources, map_resource_error, normalize_resource_relative_path, read_resource_text,
+    BundledResources, list_default_files_under, map_resource_error,
+    normalize_resource_relative_path, read_resource_text,
 };
-use crate::infrastructure::logging::llm_api_logs::LlmApiLogStore;
+use crate::infrastructure::logging::llm_api_logs::new_tauri_llm_api_log_store;
 use crate::infrastructure::paths::{RuntimeMode, RuntimePaths};
 use crate::presentation::commands as c;
 use tt_adapter_http::HttpClientPool;
@@ -54,9 +55,10 @@ pub(super) fn mock_app(
             c::background_commands::get_all_background_metadata,
             c::extension_store_commands::open_extension_store_entry,
             c::byte_reader_commands::read_bytes,
-            c::extension_store_commands::begin_extension_store_commit,
-            c::extension_store_commands::append_extension_store_commit_chunk,
-            c::extension_store_commands::finish_extension_store_commit,
+            c::chunked_commit::begin_chunked_commit,
+            c::chunked_commit::append_chunked_commit_chunk,
+            c::chunked_commit::finish_chunked_commit,
+            c::chunked_commit::abort_chunked_commit,
             c::agent_commands::agent_profile_handle,
             c::skill_commands::list_skills,
             c::mcp_commands::mcp_handle,
@@ -70,18 +72,9 @@ pub(super) fn mock_app(
             c::tokenizer_commands::count_openai_tokens_batch,
             c::avatar_commands::get_personas,
             c::quick_reply_commands::save_quick_reply_set,
-            c::settings_commands::begin_settings_commit,
-            c::settings_commands::append_settings_commit_chunk,
-            c::settings_commands::finish_settings_commit,
             c::secret_commands::secret_handle,
             c::chat_commands::chat_history_generation_started,
-            c::chat_commit_commands::begin_chat_commit,
-            c::chat_commit_commands::append_chat_commit_chunk,
-            c::chat_commit_commands::finish_chat_commit,
             c::chat_commands::chat_history_generation_finished,
-            c::world_info_commands::begin_world_info_commit,
-            c::world_info_commands::append_world_info_commit_chunk,
-            c::world_info_commands::finish_world_info_commit,
         ])
         .build(mock_context(noop_assets()))
         .map_err(|error| error.to_string())?;
@@ -101,7 +94,7 @@ pub(super) async fn start_backend(app: &App<MockRuntime>, root: &Path) -> Result
     let environment = HostEnvironment {
         http_client_pool: Arc::new(HttpClientPool::new(crate::product::USER_AGENT)),
         page_generation: Arc::new(PageGeneration::default()),
-        llm_api_log_store: Arc::new(LlmApiLogStore::new(
+        llm_api_log_store: Arc::new(new_tauri_llm_api_log_store(
             app.handle().clone(),
             runtime_paths.log_root.clone(),
         )),
@@ -166,6 +159,10 @@ impl BundledResources for RepositoryResources {
             .find_map(|(target, source)| Some(source.join(normalized.strip_prefix(target)?)))
             .ok_or_else(|| DomainError::NotFound(format!("Resource not found: {normalized}")))?;
         std::fs::read(path).map_err(|error| map_resource_error(&normalized, error))
+    }
+
+    fn list_default_files_under(&self, root: &str, prefix: &str) -> Vec<String> {
+        list_default_files_under(root, prefix)
     }
 }
 

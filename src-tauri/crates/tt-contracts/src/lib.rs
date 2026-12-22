@@ -6,7 +6,6 @@ pub mod chat;
 pub mod chat_state;
 pub mod client_asset_paths;
 pub mod context_compiler;
-pub mod database;
 pub mod extension_store;
 pub mod extension_tools;
 pub mod host;

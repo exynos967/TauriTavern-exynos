@@ -8,7 +8,9 @@ use crate::services::chat_completion_service::{
     CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, PROVENANCE_FIELD,
 };
 use crate::services::world_info_engine_service::WorldInfoActivationResult;
-use tt_contracts::context_compiler::{CompilationMode, ExtensionPromptDto};
+use tt_contracts::context_compiler::{
+    ChatMetadataOverridesDto, CompilationMode, ExtensionPromptDto, ForcedWorldInfoEntryDto,
+};
 use tt_contracts::llm_ir::CanonicalMessage;
 use tt_contracts::observability::{PromptProvenanceDto, ProvenancePieceDto};
 use tt_domain::macro_engine::MacroEngine;
@@ -85,6 +87,211 @@ pub struct CompileChatContextRequest {
     pub character_id: Option<String>,
 }
 
+impl CompileChatContextRequest {
+    pub fn into_input(self) -> CompileChatContextInput {
+        self.into()
+    }
+}
+
+/// Full Tier 1 ChatCompletion compilation input supporting all SillyTavern semantics
+/// (inline/empty chats, group APPEND/APPEND_DISABLED, tool turn controls, forced WorldInfo,
+/// bias/continue_prefill/literal tail, chat_metadata overrides, reasoning, media, names_behavior).
+///
+/// `CompileChatContextRequest` converts losslessly into `CompileChatContextInput` via `From`,
+/// preserving 100% source compatibility for existing Rust callers.
+#[derive(Debug, Clone)]
+pub struct CompileChatContextInput {
+    pub chat_ref: Option<AgentChatRef>,
+    pub stable_chat_id: String,
+    pub generation_type: String,
+    pub preset_name: Option<String>,
+    pub inline_preset: Option<Value>,
+    pub connection_ref: Option<String>,
+    pub model_id: Option<String>,
+    pub user_name: Option<String>,
+    pub persona_description: Option<String>,
+    pub extra_world_books: Vec<(WorldBookScope, String)>,
+    pub compilation_mode: CompilationMode,
+    pub read_only_preview: bool,
+    pub agent_system_prompt: Option<String>,
+    pub agent_task_prompt: Option<String>,
+    pub cache_scope_suffix: Option<String>,
+    pub up_to_message_count: Option<usize>,
+    pub world_info_budget_pct: Option<f64>,
+    pub world_info_hard_token_cap: Option<usize>,
+    pub include_world_info: bool,
+    pub evaluate_ejs: bool,
+    pub extension_prompts: Vec<ExtensionPromptDto>,
+    pub active_character_name: Option<String>,
+    pub group_member_names: Vec<String>,
+    pub quiet_prompt: Option<String>,
+    pub quiet_image: Option<String>,
+    pub impersonate_prompt: Option<String>,
+    pub continue_mode: bool,
+    pub character_id: Option<String>,
+    /// Temporary / unpersisted in-memory chat messages (compiled as `read_only_preview = true`).
+    pub inline_messages: Option<Vec<Value>>,
+    /// Optional header / `chat_metadata` object accompanying `inline_messages`.
+    pub inline_header_meta: Option<Value>,
+    /// Group generation mode: `0=SWAP`, `1=APPEND`, `2=APPEND_DISABLED`.
+    pub group_generation_mode: Option<u8>,
+    pub group_join_prefix: Option<String>,
+    pub group_join_suffix: Option<String>,
+    /// Participating group member storage stems / avatars / names (ordered).
+    pub group_member_character_ids: Vec<String>,
+    pub group_nudge_prompt: Option<String>,
+    /// Token overhead reserved for tool definitions advertised to the model.
+    pub tool_token_overhead: usize,
+    /// Strip completed tool turns occurring before the latest user message.
+    pub strip_old_tool_calls: bool,
+    /// Literal user prompt appended verbatim at the very end of EphemeralTail (no macro/EJS).
+    pub literal_tail_prompt: Option<String>,
+    /// Optional prompt bias appended to EphemeralTail (assistant prefill or user message).
+    pub prompt_bias: Option<String>,
+    pub prompt_bias_is_user: bool,
+    /// Continue mode prefill: keep the final assistant message as prefill without `continue_nudge_prompt`.
+    pub continue_prefill: bool,
+    /// Explicitly force-activated WorldInfo entries (`WORLDINFO_FORCE_ACTIVATE`).
+    pub forced_world_info_refs: Vec<ForcedWorldInfoEntryDto>,
+    /// Explicit overrides for `system_prompt` / `scenario` / `mes_example` (also auto-read from `header_meta`).
+    pub chat_metadata_overrides: Option<ChatMetadataOverridesDto>,
+    /// Character names behavior (`-1=None`, `0=Default`, `1=Completion`, `2=Content`).
+    pub names_behavior: Option<i32>,
+    /// Whether multimodal image attachments from `extra.media` should be inlined.
+    pub accepts_images: Option<bool>,
+    /// Optional overrides for `power_user.reasoning` prompt injection settings.
+    pub reasoning_prefix: Option<String>,
+    pub reasoning_suffix: Option<String>,
+    pub reasoning_separator: Option<String>,
+    pub reasoning_add_to_prompts: Option<bool>,
+    pub reasoning_max_additions: Option<usize>,
+}
+
+impl Default for CompileChatContextInput {
+    fn default() -> Self {
+        Self {
+            chat_ref: None,
+            stable_chat_id: String::new(),
+            generation_type: "normal".to_string(),
+            preset_name: None,
+            inline_preset: None,
+            connection_ref: None,
+            model_id: None,
+            user_name: None,
+            persona_description: None,
+            extra_world_books: Vec::new(),
+            compilation_mode: CompilationMode::Standard,
+            read_only_preview: false,
+            agent_system_prompt: None,
+            agent_task_prompt: None,
+            cache_scope_suffix: None,
+            up_to_message_count: None,
+            world_info_budget_pct: None,
+            world_info_hard_token_cap: None,
+            include_world_info: true,
+            evaluate_ejs: true,
+            extension_prompts: Vec::new(),
+            active_character_name: None,
+            group_member_names: Vec::new(),
+            quiet_prompt: None,
+            quiet_image: None,
+            impersonate_prompt: None,
+            continue_mode: false,
+            character_id: None,
+            inline_messages: None,
+            inline_header_meta: None,
+            group_generation_mode: None,
+            group_join_prefix: None,
+            group_join_suffix: None,
+            group_member_character_ids: Vec::new(),
+            group_nudge_prompt: None,
+            tool_token_overhead: 0,
+            strip_old_tool_calls: false,
+            literal_tail_prompt: None,
+            prompt_bias: None,
+            prompt_bias_is_user: false,
+            continue_prefill: false,
+            forced_world_info_refs: Vec::new(),
+            chat_metadata_overrides: None,
+            names_behavior: None,
+            accepts_images: None,
+            reasoning_prefix: None,
+            reasoning_suffix: None,
+            reasoning_separator: None,
+            reasoning_add_to_prompts: None,
+            reasoning_max_additions: None,
+        }
+    }
+}
+
+impl From<CompileChatContextRequest> for CompileChatContextInput {
+    fn from(req: CompileChatContextRequest) -> Self {
+        Self {
+            chat_ref: Some(req.chat_ref),
+            stable_chat_id: req.stable_chat_id,
+            generation_type: req.generation_type,
+            preset_name: req.preset_name,
+            inline_preset: req.inline_preset,
+            connection_ref: req.connection_ref,
+            model_id: req.model_id,
+            user_name: req.user_name,
+            persona_description: req.persona_description,
+            extra_world_books: req.extra_world_books,
+            compilation_mode: req.compilation_mode,
+            read_only_preview: req.read_only_preview,
+            agent_system_prompt: req.agent_system_prompt,
+            agent_task_prompt: req.agent_task_prompt,
+            cache_scope_suffix: req.cache_scope_suffix,
+            up_to_message_count: req.up_to_message_count,
+            world_info_budget_pct: req.world_info_budget_pct,
+            world_info_hard_token_cap: req.world_info_hard_token_cap,
+            include_world_info: req.include_world_info,
+            evaluate_ejs: req.evaluate_ejs,
+            extension_prompts: req.extension_prompts,
+            active_character_name: req.active_character_name,
+            group_member_names: req.group_member_names,
+            quiet_prompt: req.quiet_prompt,
+            quiet_image: req.quiet_image,
+            impersonate_prompt: req.impersonate_prompt,
+            continue_mode: req.continue_mode,
+            character_id: req.character_id,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ResolvedCardFields {
+    pub(super) system_prompt: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) personality: Option<String>,
+    pub(super) scenario: Option<String>,
+    pub(super) mes_example: Option<String>,
+    pub(super) depth_prompt_scan_text: Option<String>,
+    pub(super) group_depth_prompts: Vec<ExtensionPromptDto>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReasoningPromptConfig {
+    pub(super) add_to_prompts: bool,
+    pub(super) max_additions: usize,
+    pub(super) prefix: String,
+    pub(super) suffix: String,
+    pub(super) separator: String,
+}
+
+impl Default for ReasoningPromptConfig {
+    fn default() -> Self {
+        Self {
+            add_to_prompts: false,
+            max_additions: 1,
+            prefix: "<think>\n".to_string(),
+            suffix: "\n</think>".to_string(),
+            separator: "\n\n".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompileAgentInvocationRequest {
     pub profile: ResolvedAgentProfile,
@@ -131,6 +338,8 @@ pub struct CompiledContext {
     pub state_binding: Option<tt_ports::repositories::chat_state_repository::ChatStateBinding>,
     /// True iff `state_binding` binds the live tail message's active swipe pointer (P1-R3-07).
     pub is_live_tail_bound: bool,
+    /// True when compilation ran in read-only preview mode (explicit preview or inline/unpersisted chat).
+    pub read_only_preview: bool,
     pub next_variables: Map<String, Value>,
     pub next_global_variables: Option<Map<String, Value>>,
     pub next_global_variable_ops: Vec<GlobalVariableOp>,
@@ -139,6 +348,7 @@ pub struct CompiledContext {
     pub next_preset_variables: Option<(String, Map<String, Value>)>,
     pub next_scene_working_set: SceneWorkingSet,
     pub provenance: PromptProvenanceDto,
+    pub preset_tool_definitions: Vec<Value>,
 }
 
 impl CompiledContext {
@@ -169,6 +379,12 @@ impl CompiledContext {
         let mut payload = self.generation_parameters.clone();
         payload.insert("stream".to_string(), Value::Bool(stream));
         payload.insert("messages".to_string(), Value::Array(openai_messages));
+        if !self.preset_tool_definitions.is_empty() && !payload.contains_key("tools") {
+            payload.insert(
+                "tools".to_string(),
+                Value::Array(self.preset_tool_definitions.clone()),
+            );
+        }
         payload.insert(
             CACHE_SCOPE_FIELD.to_string(),
             Value::String(self.cache_scope.clone()),
@@ -267,4 +483,5 @@ pub(super) struct PromptAssemblyState {
     pub(super) ephemeral_tail_tokens: usize,
     pub(super) static_prefix_end_index: usize,
     pub(super) history_end_index: usize,
+    pub(super) preset_tool_definitions: Vec<Value>,
 }

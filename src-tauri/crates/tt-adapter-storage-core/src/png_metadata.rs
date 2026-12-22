@@ -315,6 +315,9 @@ pub fn read_preferred_text_chunk(
 }
 
 fn io_error(error: std::io::Error) -> DomainError {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        return DomainError::InvalidData(format!("Failed to parse PNG metadata: {error}"));
+    }
     DomainError::InternalError(error.to_string())
 }
 

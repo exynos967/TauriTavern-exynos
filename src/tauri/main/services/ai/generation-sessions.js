@@ -8,7 +8,6 @@ import {
 import { estimateTokenCount } from '../../brokers/token-count-broker.js';
 import { createAbortError, isAbortError } from '../../kernel/abort-error.js';
 import { createRandomId } from '../../kernel/random-id.js';
-import { jsonResponse } from '../../http-utils.js';
 import { isCommandCancelled } from '../../../../scripts/util/command-error-utils.js';
 import { createSystemNotificationService } from '../notifications/system-notification-service.js';
 import {
@@ -32,6 +31,18 @@ import { createErrorStreamResponse, serveGenerationStream } from './generation-s
 const ANDROID_GENERATION_BRIDGE_NAME = 'TauriTavernAndroidAiBridge';
 const ANDROID_LIVE_UPDATE_TOKEN_THROTTLE_MS = 4000;
 const ANDROID_LIVE_UPDATE_TOKEN_MIN_CHARS_DELTA = 160;
+
+/**
+ * @param {unknown} data
+ * @param {number} [status]
+ * @returns {Response}
+ */
+function jsonResponse(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+    });
+}
 
 /**
  * Shallow-copies a plain object payload and normalizes non-objects to `{}`.

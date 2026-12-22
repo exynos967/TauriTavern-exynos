@@ -1,5 +1,5 @@
-import { getRequestHeaders } from '../../../script.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
+import { invokeTtsAction } from '../../tauri/ipc/tts-ipc.js';
 import { getPreviewString } from './index.js';
 import { BaseTtsProvider } from './tts-provider-base.js';
 
@@ -91,14 +91,10 @@ class ChutesTtsProvider extends BaseTtsProvider {
         if (!secret_state[SECRET_KEYS.CHUTES]) {
             throw new Error('No Chutes API key found');
         }
-        const response = await fetch('/api/openai/chutes/generate-voice', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                input: text,
-                voice: voiceId || 'af_heart',
-                speed: this.settings.speed || 1,
-            }),
+        const response = await invokeTtsAction('openai/chutes/generate-voice', {
+            input: text,
+            voice: voiceId || 'af_heart',
+            speed: this.settings.speed || 1,
         });
         if (!response.ok) {
             throw new Error(`Chutes TTS failed: ${await response.text()}`);

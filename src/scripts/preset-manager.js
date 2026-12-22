@@ -5,7 +5,6 @@ import {
     characters,
     eventSource,
     event_types,
-    getRequestHeaders,
     isConnectionValidationSuspended,
     koboldai_setting_names,
     koboldai_settings,
@@ -51,6 +50,11 @@ import {
     savePresetWithOptimisticLock,
 } from './util/preset-revision-store.js';
 import { promptPresetConflictResolution } from './preset-conflict-prompt.js';
+import {
+    deletePreset as deletePresetIpc,
+    getSillyTavernSettingsSnapshot,
+    restorePreset as restorePresetIpc,
+} from './tauri/ipc/settings-ipc.js';
 import { ensureDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const presetManagers = {};
@@ -607,16 +611,12 @@ class PresetManager {
      * @returns {Promise<void>}
      */
     async reloadLatestPresetFromServer(name) {
-        const response = await fetch('/api/settings/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({}),
-            cache: 'no-cache',
-        });
-        if (!response.ok) {
-            throw new Error(t`Failed to reload latest preset from server`);
+        let snapshot;
+        try {
+            snapshot = await getSillyTavernSettingsSnapshot();
+        } catch (error) {
+            throw new Error(t`Failed to reload latest preset from server`, { cause: error });
         }
-        const snapshot = await response.json();
 
         const extracted = extractPresetFromSettingsSnapshot(snapshot, this.apiId, name);
         if (extracted.found && extracted.preset) {
@@ -672,7 +672,6 @@ class PresetManager {
                 force,
                 expectedRevision,
                 allowConflictPrompt,
-                headers: getRequestHeaders(),
                 onConflict: () => promptPresetConflictResolution({ name, isTemplate }),
                 reloadLatest: () => this.reloadLatestPresetFromServer(name),
             });
@@ -1028,17 +1027,13 @@ class PresetManager {
             $(this.select).trigger('change');
         }
 
-        const response = await fetch('/api/presets/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name: nameToDelete, apiId: this.apiId }),
-        });
-
-        if (response.ok) {
+        try {
+            await deletePresetIpc({ name: nameToDelete, apiId: this.apiId });
             deletePresetRevision(this.apiId, nameToDelete);
+            return true;
+        } catch {
+            return false;
         }
-
-        return response.ok;
     }
 
     /**
@@ -1047,19 +1042,13 @@ class PresetManager {
      * @returns {Promise<any>} Default preset object, or undefined if the request fails
      */
     async getDefaultPreset(name) {
-        const response = await fetch('/api/presets/restore', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name, apiId: this.apiId }),
-        });
-
-        if (!response.ok) {
+        try {
+            return await restorePresetIpc({ name, apiId: this.apiId });
+        } catch {
             const errorToast = !this.isAdvancedFormatting() ? t`Failed to restore default preset` : t`Failed to restore default template`;
             toastr.error(errorToast);
             return;
         }
-
-        return await response.json();
     }
 
     /**

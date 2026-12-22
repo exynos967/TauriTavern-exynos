@@ -1,7 +1,7 @@
 // @ts-check
 
 import { getSillyTavernLocale } from '../../adapters/st/sillytavern-i18n.js';
-import { streamResponse } from '../../http-utils.js';
+import { readStreamToArrayBuffer } from './byte-stream-service.js';
 
 /**
  * @typedef {import('../../context/types.js').TauriMainContext} TauriMainContext
@@ -40,7 +40,7 @@ export async function takeUrlContent({ safeInvoke, adoptStagedFile, createByteSt
     const staged = adoptStagedFile(path);
     try {
         const rid = await safeInvoke('open_staged_file', { path });
-        const bytes = await streamResponse(createByteStream(rid)).arrayBuffer();
+        const bytes = await readStreamToArrayBuffer(createByteStream(rid));
         const format = /** @type {'png' | 'json'} */ (path.slice(path.lastIndexOf('.') + 1));
         return { bytes, type: CONTENT_TYPES[format] };
     } finally {

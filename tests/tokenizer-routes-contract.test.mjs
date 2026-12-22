@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createTokenCountBroker } from '../src/tauri/main/brokers/token-count-broker.js';
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerTokenizerRoutes } from '../src/tauri/main/routes/tokenizer-routes.js';
+import { getSillyTavernLocale } from '../src/tauri/main/adapters/st/sillytavern-i18n.js';
+import {
+    LOCAL_TOKENIZER_MODELS,
+    computeOpenAiLogitBias,
+    countOpenAiTokenBatch,
+    countOpenAiTokenPrefixBatch,
+    countOpenAiTokens,
+    countTextTokens,
+    createTokenizerIpc,
+    decodeTokens,
+    encodeRemoteTextgenTokens,
+    encodeTokens,
+    isLocalTokenizerModel,
+} from '../src/scripts/tauri/ipc/tokenizer-ipc.js';
 
-const LOCAL_TOKENIZERS = [
+const EXPECTED_LOCAL_TOKENIZERS = [
     'gpt2',
     'llama',
     'nerdstash',
@@ -24,31 +34,30 @@ const LOCAL_TOKENIZERS = [
     'deepseek',
 ];
 
-function createTokenizerRouter(context) {
-    const router = createRouteRegistry();
-    registerTokenizerRoutes(router, context, { jsonResponse });
-    return router;
+function withSilencedConsole(method, fn) {
+    const original = console[method];
+    console[method] = () => {};
+    return Promise.resolve().then(fn).finally(() => {
+        console[method] = original;
+    });
 }
 
-function tokenizerRequest(path, body, query = '') {
-    return {
-        method: 'POST',
-        path,
-        url: new URL(`http://tauri.local${path}${query}`),
-        body,
-    };
-}
+test('LOCAL_TOKENIZER_MODELS exposes all 15 local models and membership helper', () => {
+    assert.deepEqual([...LOCAL_TOKENIZER_MODELS], EXPECTED_LOCAL_TOKENIZERS);
+    for (const model of EXPECTED_LOCAL_TOKENIZERS) {
+        assert.equal(isLocalTokenizerModel(model), true);
+    }
+    assert.equal(isLocalTokenizerModel('gpt-4o'), false);
+    assert.equal(isLocalTokenizerModel(null), false);
+});
 
-
-
-
-test('OpenAI batch route preserves message fields and warms an empty batch', async () => {
+test('OpenAI batch IPC preserves message fields and warms an empty batch', async () => {
     const capturedDtos = [];
-    const router = createTokenizerRouter({
-        async safeInvoke(command, { dto }) {
+    const ipc = createTokenizerIpc({
+        async invokeFn(command, { dto }) {
             assert.equal(command, 'count_openai_tokens_batch');
             capturedDtos.push(dto);
-            return { token_counts: dto.requests.map(() => 7) };
+            return { token_counts: dto.requests.map(() => 7), fallback: false };
         },
     });
     const message = {
@@ -57,179 +66,266 @@ test('OpenAI batch route preserves message fields and warms an empty batch', asy
         experimental_field: ['kept'],
     };
 
-    const response = await router.handle(tokenizerRequest(
-        '/api/tokenizers/openai/count-batch',
-        [message],
-        '?model=gpt-4o',
-    ));
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { token_counts: [7] });
+    const result = await ipc.countOpenAiTokenBatch('gpt-4o', [message]);
+    assert.deepEqual(result, { token_counts: [7], fallback: false });
     assert.deepEqual(capturedDtos[0].requests[0].messages[0], message);
 
-    const warmResponse = await router.handle(tokenizerRequest(
-        '/api/tokenizers/openai/count-batch',
-        [],
-        '?model=gpt-4o',
-    ));
-    assert.equal(warmResponse.status, 200);
-    assert.deepEqual(await warmResponse.json(), { token_counts: [] });
+    const warmResult = await ipc.countOpenAiTokenBatch('gpt-4o', []);
+    assert.deepEqual(warmResult, { token_counts: [], fallback: false });
     assert.deepEqual(capturedDtos[1], { model: 'gpt-4o', requests: [] });
 });
 
-test('OpenAI prefix route preserves compact parts and rejects invalid bodies', async () => {
-    let capturedDto;
-    let invokeCount = 0;
-    const router = createTokenizerRouter({
-        async safeInvoke(command, { dto }) {
-            assert.equal(command, 'count_openai_token_prefixes');
-            invokeCount += 1;
-            capturedDto = dto;
-            return { token_counts: [8, 13] };
+test('OpenAI token count broker coalesces concurrent single and batch requests and splits over maxBatchRequests', async () => {
+    const capturedDtos = [];
+    const ipc = createTokenizerIpc({
+        maxBatchRequests: 3,
+        async invokeFn(command, { dto }) {
+            assert.equal(command, 'count_openai_tokens_batch');
+            capturedDtos.push(dto);
+            return {
+                token_counts: dto.requests.map((_, idx) => (capturedDtos.length * 10) + idx + 1),
+                fallback: false,
+            };
         },
     });
 
-    const response = await router.handle(tokenizerRequest(
-        '/api/tokenizers/openai/count-prefix-batch',
+    const single = ipc.countOpenAiTokens('gpt-4o', [{ role: 'user', content: 'a' }]);
+    const batch = ipc.countOpenAiTokenBatch('gpt-4o', [
+        { role: 'user', content: 'b' },
+        { role: 'assistant', content: 'c' },
+    ]);
+    const overflow = ipc.countOpenAiTokens('gpt-4o', [{ role: 'user', content: 'd' }]);
+
+    const [singleResult, batchResult, overflowResult] = await Promise.all([single, batch, overflow]);
+    assert.deepEqual(singleResult, { token_count: 11 });
+    assert.deepEqual(batchResult, { token_counts: [12, 13], fallback: false });
+    assert.deepEqual(overflowResult, { token_count: 21 });
+    assert.equal(capturedDtos.length, 2);
+    assert.equal(capturedDtos[0].requests.length, 3);
+    assert.equal(capturedDtos[1].requests.length, 1);
+
+    await assert.rejects(
+        () => ipc.countOpenAiTokens('gpt-4o', /** @type {any} */ ({ role: 'user' })),
+        /OpenAI token count body must be an array/,
+    );
+    await assert.rejects(
+        () => ipc.countOpenAiTokenBatch('gpt-4o', /** @type {any} */ ('invalid')),
+        /OpenAI token count batch body must be an array/,
+    );
+});
+
+test('OpenAI prefix IPC preserves compact parts, normalizes stop_at, and rejects invalid bodies', async () => {
+    const capturedDtos = [];
+    const invokeFn = async (command, { dto }) => {
+        assert.equal(command, 'count_openai_token_prefixes');
+        capturedDtos.push(dto);
+        return { token_counts: [8, 13] };
+    };
+
+    const result = await countOpenAiTokenPrefixBatch(
+        'gpt-4o',
         { base: 'base', suffixes: [' one', ' two'], stop_at: 12 },
-        '?model=gpt-4o',
-    ));
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { token_counts: [8, 13] });
-    assert.deepEqual(capturedDto, {
+        invokeFn,
+    );
+    assert.deepEqual(result, { token_counts: [8, 13] });
+    assert.deepEqual(capturedDtos[0], {
         model: 'gpt-4o',
         base: 'base',
         suffixes: [' one', ' two'],
         stop_at: 12,
     });
 
-    const invalidResponse = await router.handle(tokenizerRequest(
-        '/api/tokenizers/openai/count-prefix-batch',
-        { base: 42, suffixes: ['valid', 7] },
-        '?model=gpt-4o',
-    ));
-    assert.equal(invalidResponse.status, 400);
-    assert.deepEqual(await invalidResponse.json(), {
-        error: 'OpenAI token prefix count body must contain a string base and string suffixes',
-    });
-    assert.equal(invokeCount, 1);
+    await countOpenAiTokenPrefixBatch(
+        'gpt-4o',
+        { base: 'base', suffixes: [' a'], stopAt: -5 },
+        invokeFn,
+    );
+    assert.equal(capturedDtos[1].stop_at, null);
+
+    await assert.rejects(
+        () => countOpenAiTokenPrefixBatch(
+            'gpt-4o',
+            /** @type {any} */ ({ base: 42, suffixes: ['valid', 7] }),
+            invokeFn,
+        ),
+        /OpenAI token prefix count body must contain a string base and string suffixes/,
+    );
+    assert.equal(capturedDtos.length, 2);
 });
 
-
-
-test('Text count routes count plain text with each local tokenizer', async () => {
+test('Text count IPC counts plain text with each local tokenizer and OpenAI model', async () => {
     const capturedDtos = [];
-    const router = createTokenizerRouter({
-        async safeInvoke(command, { dto }) {
-            assert.equal(command, 'count_text_tokens');
-            capturedDtos.push(dto);
-            return { count: 5 };
-        },
-    });
+    const invokeFn = async (command, { dto }) => {
+        assert.equal(command, 'count_text_tokens');
+        capturedDtos.push(dto);
+        return { count: 5, fallback: false };
+    };
 
-    for (const model of LOCAL_TOKENIZERS) {
-        const response = await router.handle(tokenizerRequest(`/api/tokenizers/${model}/count-text`, { text: 'hello' }));
-        assert.equal(response.status, 200);
-        assert.deepEqual(await response.json(), { count: 5 });
+    for (const model of EXPECTED_LOCAL_TOKENIZERS) {
+        const result = await countTextTokens(model, 'hello', invokeFn);
+        assert.deepEqual(result, { count: 5, fallback: false });
     }
-    const openaiResponse = await router.handle(tokenizerRequest(
-        '/api/tokenizers/openai/count-text',
-        { text: 'hello' },
-        '?model=gpt-4o',
-    ));
-    assert.deepEqual(await openaiResponse.json(), { count: 5 });
+    const openaiResult = await countTextTokens('gpt-4o', 'hello', invokeFn);
+    assert.deepEqual(openaiResult, { count: 5, fallback: false });
+
+    const undefinedTextResult = await countTextTokens('gpt2', undefined, invokeFn);
+    assert.deepEqual(undefinedTextResult, { count: 5, fallback: false });
 
     assert.deepEqual(capturedDtos, [
-        ...LOCAL_TOKENIZERS.map(model => ({ model, text: 'hello' })),
+        ...EXPECTED_LOCAL_TOKENIZERS.map(model => ({ model, text: 'hello' })),
         { model: 'gpt-4o', text: 'hello' },
+        { model: 'gpt2', text: '' },
     ]);
 
-    const failingRouter = createTokenizerRouter({
-        async safeInvoke() {
-            throw new Error('model unavailable');
-        },
+    await withSilencedConsole('warn', async () => {
+        await assert.rejects(
+            () => countTextTokens('claude', 'hello', async () => {
+                throw new Error('model unavailable');
+            }),
+            /model unavailable/,
+        );
     });
-    const failedResponse = await failingRouter.handle(tokenizerRequest('/api/tokenizers/claude/count-text', { text: 'hello' }));
-    assert.equal(failedResponse.status, 500);
-    assert.deepEqual(await failedResponse.json(), { error: 'model unavailable' });
 });
 
-test('Tokenizer codec routes reject invalid text and token ids before invoke', async () => {
-    let invokeCount = 0;
-    const router = createTokenizerRouter({
-        async safeInvoke() {
-            invokeCount += 1;
-            throw new Error('invalid requests must not invoke Rust');
-        },
+test('Tokenizer codec IPC rejects invalid text and token ids before invoke and normalizes defaults', async () => {
+    const calls = [];
+    const invokeFn = async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'encode_tokens') {
+            return { ids: [1, 2], count: 2, chunks: ['a', 'b'] };
+        }
+        return { text: '', chunks: [] };
+    };
+
+    await assert.rejects(
+        () => encodeTokens('gpt2', /** @type {any} */ (42), invokeFn),
+        /Tokenizer encode body must contain text as a string/,
+    );
+    await assert.rejects(
+        () => countTextTokens('gpt2', /** @type {any} */ (42), invokeFn),
+        /Tokenizer count body must contain text as a string/,
+    );
+    await assert.rejects(
+        () => decodeTokens('gpt2', [0, -1, 0x1_0000_0000], invokeFn),
+        /Tokenizer decode body must contain non-negative 32-bit integer ids/,
+    );
+    assert.equal(calls.length, 0);
+
+    assert.deepEqual(await encodeTokens('gpt2', undefined, invokeFn), {
+        ids: [1, 2],
+        count: 2,
+        chunks: ['a', 'b'],
     });
-
-    const encodeResponse = await router.handle(tokenizerRequest(
-        '/api/tokenizers/gpt2/encode',
-        { text: 42 },
-    ));
-    assert.equal(encodeResponse.status, 400);
-
-    const countResponse = await router.handle(tokenizerRequest(
-        '/api/tokenizers/gpt2/count-text',
-        { text: 42 },
-    ));
-    assert.equal(countResponse.status, 400);
-
-    const decodeResponse = await router.handle(tokenizerRequest(
-        '/api/tokenizers/gpt2/decode',
-        { ids: [0, -1, 0x1_0000_0000] },
-    ));
-    assert.equal(decodeResponse.status, 400);
-    assert.equal(invokeCount, 0);
-});
-
-test('Tokenizer operational failures preserve upstream empty results and expose the error', async () => {
-    const router = createTokenizerRouter({
-        async safeInvoke() {
-            throw new Error('model unavailable');
-        },
-    });
-
-    const response = await router.handle(tokenizerRequest(
-        '/api/tokenizers/nerdstash_v2/encode',
-        { text: 'hello' },
-    ));
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), {
-        ids: [],
-        count: 0,
+    assert.deepEqual(await decodeTokens('gpt2', undefined, invokeFn), {
+        text: '',
         chunks: [],
-        error: 'model unavailable',
+    });
+    assert.deepEqual(calls, [
+        { command: 'encode_tokens', args: { dto: { model: 'gpt2', text: '' } } },
+        { command: 'decode_tokens', args: { dto: { model: 'gpt2', ids: [] } } },
+    ]);
+});
+
+test('Tokenizer encode/decode operational failures preserve upstream empty results and expose the error', async () => {
+    const failingInvoke = async () => {
+        throw new Error('model unavailable');
+    };
+
+    await withSilencedConsole('error', async () => {
+        assert.deepEqual(await encodeTokens('nerdstash_v2', 'hello', failingInvoke), {
+            ids: [],
+            count: 0,
+            chunks: [],
+            error: 'model unavailable',
+        });
+
+        assert.deepEqual(await decodeTokens('nerdstash_v2', [1, 2], failingInvoke), {
+            text: '',
+            chunks: [],
+            error: 'model unavailable',
+        });
     });
 });
 
 test('Remote text completion tokenization keeps the count and fails as upstream does', async () => {
     let failure = null;
-    const router = createTokenizerRouter({
-        async safeInvoke(command) {
-            assert.equal(command, 'encode_text_completion_tokens');
-            if (failure) {
-                throw failure;
-            }
-            return { count: 2, ids: [15043, 3186] };
-        },
-    });
-    const encode = () => router.handle(tokenizerRequest(
-        '/api/tokenizers/remote/textgenerationwebui/encode',
-        { text: 'Hello world', api_type: 'koboldcpp', url: 'http://127.0.0.1:5001' },
-    ));
+    const calls = [];
+    const invokeFn = async (command, args) => {
+        assert.equal(command, 'encode_text_completion_tokens');
+        calls.push(args);
+        if (failure) {
+            throw failure;
+        }
+        return { count: 2, ids: [15043, 3186] };
+    };
+    const params = { text: 'Hello world', api_type: 'koboldcpp', url: 'http://127.0.0.1:5001' };
 
-    const tokens = await encode();
-    assert.equal(tokens.status, 200);
-    assert.deepEqual(await tokens.json(), { count: 2, ids: [15043, 3186], fallback: false });
+    const tokens = await encodeRemoteTextgenTokens(params, invokeFn);
+    assert.deepEqual(tokens, { count: 2, ids: [15043, 3186], fallback: false });
+    assert.deepEqual(calls[0], { dto: params, locale: getSillyTavernLocale() });
 
     failure = { Unauthorized: 'KoboldCpp endpoint rejected the API key' };
-    const originalWarn = console.warn;
-    console.warn = () => {};
+    await withSilencedConsole('warn', async () => {
+        const failed = await encodeRemoteTextgenTokens(params, invokeFn);
+        assert.deepEqual(failed, { error: true });
+    });
+});
+
+test('OpenAI logit bias IPC normalizes entries and falls back to empty map on error', async () => {
+    const calls = [];
+    const invokeFn = async (command, args) => {
+        assert.equal(command, 'build_openai_logit_bias');
+        calls.push(args);
+        return { '15339': -50 };
+    };
+
+    const entries = [{ text: 'hello', value: -50 }];
+    assert.deepEqual(await computeOpenAiLogitBias('gpt-4o', entries, invokeFn), { '15339': -50 });
+    assert.deepEqual(calls[0], { dto: { model: 'gpt-4o', entries } });
+
+    assert.deepEqual(await computeOpenAiLogitBias('', undefined, invokeFn), { '15339': -50 });
+    assert.deepEqual(calls[1], { dto: { model: '', entries: [] } });
+
+    await withSilencedConsole('error', async () => {
+        assert.deepEqual(
+            await computeOpenAiLogitBias('gpt-4o', entries, async () => {
+                throw new Error('bias failed');
+            }),
+            {},
+        );
+    });
+});
+
+test('Default top-level tokenizer IPC functions route through hostInvoke when window.__TAURITAVERN__ is installed', async () => {
+    const calls = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = /** @type {any} */ ({
+        __TAURITAVERN__: {
+            invoke: {
+                async safeInvoke(command, args) {
+                    calls.push({ command, args });
+                    if (command === 'count_openai_tokens_batch') {
+                        return { token_counts: [4], fallback: false };
+                    }
+                    return { count: 3, fallback: false };
+                },
+            },
+        },
+    });
+
     try {
-        const failed = await encode();
-        assert.equal(failed.status, 200);
-        assert.deepEqual(await failed.json(), { error: true });
+        assert.deepEqual(await countTextTokens('gpt2', 'abc'), { count: 3, fallback: false });
+        assert.deepEqual(await countOpenAiTokens('gpt-4o', [{ role: 'user', content: 'abc' }]), { token_count: 4 });
+        assert.deepEqual(await countOpenAiTokenBatch('gpt-4o', [{ role: 'user', content: 'xyz' }]), {
+            token_counts: [4],
+            fallback: false,
+        });
+        assert.equal(calls.length, 3);
     } finally {
-        console.warn = originalWarn;
+        if (previousWindow === undefined) {
+            delete globalThis.window;
+        } else {
+            globalThis.window = previousWindow;
+        }
     }
 });

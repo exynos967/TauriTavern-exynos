@@ -84,7 +84,7 @@ import { addAndSelectCustomModelForSource, chat_completion_sources, getChatCompl
 import { user_avatar } from './personas.js';
 import { addEphemeralStoppingString, chat_styles, context_presets, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
 import { SERVER_INPUTS, textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
-import { decodeTextTokens, getAvailableTokenizers, getFriendlyTokenizerName, getTextTokens, getTokenCountAsync, selectTokenizer } from './tokenizers.js';
+import { decodeTextTokensAsync, getAvailableTokenizers, getFriendlyTokenizerName, getTextTokensAsync, getTokenCountAsync, selectTokenizer } from './tokenizers.js';
 import { debounce, delay, equalsIgnoreCaseAndAccents, findChar, getCharIndex, isFalseBoolean, isTrueBoolean, onlyUnique, regexFromString, showFontAwesomePicker, stringToRange, trimToEndSentence, trimToStartSentence, waitUntilCondition } from './utils.js';
 import { registerVariableCommands, resolveVariable } from './variables.js';
 import { registerActionLoaderSlashCommands } from './action-loader-slashcommands.js';
@@ -98,6 +98,7 @@ import { SlashCommandAbortController } from './slash-commands/SlashCommandAbortC
 import { SlashCommandNamedArgumentAssignment } from './slash-commands/SlashCommandNamedArgumentAssignment.js';
 import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandEnumValue.js';
 import { getActiveIosPolicyCapabilities } from './tauritavern/ios-policy.js';
+import { createCharacter, editCharacterAvatar, mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
 import { getAgentGenerationOptions } from './tauritavern/agent/agent-generation-router.js';
 import { reviseOutput } from './tauritavern/output-revision.js';
 import { agentErrorMessage } from './tauritavern/agent/agent-error-presenter.js';
@@ -3907,19 +3908,27 @@ async function trimTokensCallback(arg, value) {
     const { tokenizerName, tokenizerId } = getFriendlyTokenizerName(main_api);
     console.debug('Requesting tokenization for /trimtokens command', tokenizerName);
 
+    const estimateTrimmedText = () => {
+        const keepLength = Math.floor(value.length * (limit / tokenCount));
+        return direction === 'start'
+            ? value.substring(0, keepLength)
+            : value.substring(value.length - keepLength);
+    };
+
     try {
-        const textTokens = getTextTokens(tokenizerId, value);
+        const textTokens = await getTextTokensAsync(tokenizerId, value);
 
         if (!Array.isArray(textTokens) || !textTokens.length) {
             console.warn('WARN: No tokens returned for /trimtokens command, falling back to estimation');
-            const percentage = limit / tokenCount;
-            const trimIndex = Math.floor(value.length * percentage);
-            const trimmedText = direction === 'start' ? value.substring(trimIndex) : value.substring(0, value.length - trimIndex);
-            return trimmedText;
+            return estimateTrimmedText();
         }
 
         const sliceTokens = direction === 'start' ? textTokens.slice(0, limit) : textTokens.slice(-limit);
-        const { text } = decodeTextTokens(tokenizerId, sliceTokens);
+        const { text } = await decodeTextTokensAsync(tokenizerId, sliceTokens);
+        if (!text && sliceTokens.length > 0) {
+            console.warn('WARN: Failed to decode trimmed tokens for /trimtokens command, falling back to estimation');
+            return estimateTrimmedText();
+        }
         return text;
     } catch (error) {
         console.warn('WARN: Tokenization failed for /trimtokens command, returning original', error);
@@ -5012,16 +5021,7 @@ async function uploadCharacterAvatar(avatarKey, base64Data, { resizePrompt = fal
         formData.append('avatar', blob, 'avatar.png');
         formData.append('avatar_url', avatarKey);
 
-        const uploadResponse = await fetch('/api/characters/edit-avatar', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-            body: formData,
-        });
-
-        if (!uploadResponse.ok) {
-            const errorText = await uploadResponse.text();
-            throw new Error(errorText || `Avatar upload failed: ${uploadResponse.status}`);
-        }
+        await editCharacterAvatar(formData);
 
         await refreshCharacterAvatarImages(avatarKey);
 
@@ -5071,18 +5071,7 @@ async function createCharacterCallback(args) {
     };
 
     try {
-        const response = await fetch('/api/characters/create', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(characterData),
-        });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(errorText || `Character create failed: ${response.status}`);
-        }
-
-        const avatarKey = await response.text();
+        const { avatar: avatarKey } = await createCharacter(characterData);
 
         if (avatarData) {
             const resizePrompt = !isFalseBoolean(args.avatarPromptResize);
@@ -5229,16 +5218,7 @@ async function updateCharacterCallback(args) {
     }
 
     try {
-        const response = await fetch('/api/characters/merge-attributes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(updateData),
-        });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(errorText || `Character update failed: ${response.status}`);
-        }
+        await mergeCharacterAttributes(updateData);
 
         if (avatarData) {
             const resizePrompt = !isFalseBoolean(args.avatarPromptResize);

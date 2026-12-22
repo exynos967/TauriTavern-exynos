@@ -56,7 +56,6 @@ import {
     chat_metadata,
     updateChatMetadata,
     getThumbnailUrl,
-    getRequestHeaders,
     setMenuType,
     menu_type,
     select_selected_character,
@@ -96,6 +95,14 @@ import {
     withChatSurfaceStructureMutation,
 } from '../script.js';
 import { getListThumbnailUrl } from './tauri/list-thumbnails.js';
+import { deleteGroupChatFile, getGroupChatInfo, importGroupChatFromForm, searchCharacterChats } from './tauri/ipc/chat-ops-ipc.js';
+import {
+    createGroup as createGroupIpc,
+    deleteGroup as deleteGroupIpc,
+    editGroup as editGroupIpc,
+    getAllGroups,
+} from './tauri/ipc/resource-ipc.js';
+import { extractErrorText } from './util/command-error-utils.js';
 import { printTagList, createTagMapFromList, applyTagsOnCharacterSelect, tag_map, applyTagsOnGroupSelect, printTagFilters, tag_filter_type } from './tags.js';
 import { FILTER_TYPES, FilterHelper } from './filters.js';
 import { isExternalMediaAllowed } from './chats.js';
@@ -176,12 +183,12 @@ function setAutoModeWorker() {
  * @param {boolean} reload Whether to reload characters after saving
  */
 async function _save(group, reload = true) {
-    const response = await fetch('/api/groups/edit', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(group),
-    });
-    if (!response.ok) throw new Error(`Could not save group "${group.name}": ${response.status} ${response.statusText}`);
+    try {
+        await editGroupIpc(group);
+    } catch (error) {
+        const reason = extractErrorText(error) || (error?.status ? String(error.status) : 'Unknown error');
+        throw new Error(`Could not save group "${group.name}": ${reason}`, { cause: error });
+    }
     if (reload) {
         await getCharacters();
     }
@@ -230,17 +237,13 @@ async function loadGroupChat(chatId, { allowNotFound = false, coldSwipes = false
 }
 
 async function hasPersistedGroupChats(groupId) {
-    const response = await fetch('/api/chats/search', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ group_id: groupId }),
-    });
-
-    if (!response.ok) {
-        throw new Error('Group chat list could not be loaded');
+    let data;
+    try {
+        data = await searchCharacterChats({ group_id: groupId });
+    } catch (error) {
+        throw new Error('Group chat list could not be loaded', { cause: error });
     }
 
-    const data = await response.json();
     if (!Array.isArray(data)) {
         throw new Error('Group chat list response is invalid');
     }
@@ -905,15 +908,12 @@ export async function renameGroupMember(oldAvatar, newAvatar, newName) {
  * Fetches all groups from the server and processes them.
  */
 async function getGroups() {
-    const response = await fetch('/api/groups/all', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (response.ok) {
+    try {
         /** @type {Group[]} */
-        const data = await response.json();
+        const data = await getAllGroups();
         applyGroupsSnapshot(data);
+    } catch (error) {
+        console.error('Failed to fetch groups:', error);
     }
 }
 
@@ -1500,11 +1500,13 @@ function activateNaturalOrder(members, input, lastMessage, allowSelfResponses, i
 async function deleteGroup(id) {
     const group = groups.find((x) => x.id === id);
 
-    const response = await fetch('/api/groups/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: id }),
-    });
+    let deleted = false;
+    try {
+        await deleteGroupIpc(id);
+        deleted = true;
+    } catch (error) {
+        console.error('Failed to delete group:', error);
+    }
 
     if (group && Array.isArray(group.chats)) {
         for (const chatId of group.chats) {
@@ -1512,7 +1514,7 @@ async function deleteGroup(id) {
         }
     }
 
-    if (response.ok) {
+    if (deleted) {
         await clearChat();
         selected_group = null;
         delete tag_map[id];
@@ -2336,18 +2338,14 @@ async function createGroup() {
         auto_mode_delay: autoModeDelay,
     };
 
-    const createGroupResponse = await fetch('/api/groups/create', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(groupCreateModel),
-    });
-
-    if (createGroupResponse.ok) {
+    try {
+        const data = await createGroupIpc(groupCreateModel);
         newGroupMembers = [];
-        const data = await createGroupResponse.json();
         createTagMapFromList('#groupTagList', data.id);
         await getCharacters();
         select_rm_info('group_create', data.id);
+    } catch (error) {
+        console.error('Group creation unsuccessful', error);
     }
 }
 
@@ -2387,20 +2385,13 @@ export async function getGroupPastChats(groupId) {
 
     const chats = [];
 
-    try {
-        for (const chatId of group.chats) {
-            const response = await fetch('/api/chats/group/info', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({ id: chatId }),
-            });
-            if (response.ok) {
-                const data = await response.json();
-                chats.push(data);
-            }
+    for (const chatId of group.chats) {
+        try {
+            const data = await getGroupChatInfo({ id: chatId });
+            chats.push(data);
+        } catch (err) {
+            console.error(err);
         }
-    } catch (err) {
-        console.error(err);
     }
     return chats;
 }
@@ -2454,12 +2445,11 @@ export async function deleteGroupChat(groupId, chatId) {
     }
     if (isChatOpen({ groupId }, chatId)) await prepareCurrentChatFileChange({ saveEdits: false });
 
-    const response = await fetch('/api/chats/group/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId }),
-    });
-    if (!response.ok) throw new Error(`Could not delete group chat "${chatId}": ${response.status} ${response.statusText}`);
+    try {
+        await deleteGroupChatFile(chatId);
+    } catch (error) {
+        throw new Error(`Could not delete group chat "${chatId}": ${error?.message || error}`, { cause: error });
+    }
 
     try {
         if (isChatOpen({ groupId }, chatId)) {
@@ -2505,16 +2495,9 @@ export { deleteGroupChat as deleteGroupChatByName };
  * @returns {Promise<string[]>} List of imported file names
  */
 export async function importGroupChat(formData, { refresh = true } = {}) {
-    const fetchResult = await fetch('/api/chats/group/import', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-        body: formData,
-        cache: 'no-cache',
-    });
-
-    if (fetchResult.ok) {
-        const data = await fetchResult.json();
-        if (data.res) {
+    try {
+        const data = await importGroupChatFromForm(formData);
+        if (data?.res) {
             const chatId = data.res;
             const group = groups.find(x => x.id == selected_group);
 
@@ -2532,10 +2515,11 @@ export async function importGroupChat(formData, { refresh = true } = {}) {
             return [data.res];
         }
 
-        return data?.fileNames || [];
+        return [];
+    } catch (error) {
+        console.error('Failed to import group chat:', error);
+        return [];
     }
-
-    return [];
 }
 
 /**

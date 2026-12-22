@@ -257,7 +257,7 @@ fn is_vertexai_claude_payload(payload: &Map<String, Value>) -> bool {
 }
 
 /// Canonical request handed by `tt-application` across the port boundary to the
-/// provider wire-format adapter (`tt-adapter-provider-http`).
+/// provider wire-format adapter (`tt-adapter-llm-http`).
 #[derive(Debug, Clone)]
 pub struct ChatCompletionWirePayloadRequest {
     pub source: ChatCompletionSource,
@@ -297,12 +297,44 @@ pub struct EncodedWirePayload {
 }
 
 /// Pure wire-format encoder port separating `tt-application` orchestration from
-/// provider-specific request payload dialects in `tt-adapter-provider-http`.
+/// provider-specific request payload dialects in `tt-adapter-llm-http`.
 pub trait ChatCompletionWireCodec: Send + Sync {
     fn encode_request(
         &self,
         request: ChatCompletionWirePayloadRequest,
     ) -> Result<EncodedWirePayload, DomainError>;
+
+    /// Validates whether the requested prompt cache TTL is supported by the provider wire
+    /// target (for example, Vertex AI Claude models that reject 1h cache TTL).
+    fn validate_prompt_cache_ttl(
+        &self,
+        _source: ChatCompletionSource,
+        _endpoint_path: &str,
+        _ttl: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Applies provider-specific wire headers required by prompt caching (for example,
+    /// global Vertex AI session affinity headers).
+    fn decorate_prompt_cache_wire_headers(
+        &self,
+        _source: ChatCompletionSource,
+        _cache_scope_key: &str,
+        _config: &mut ChatCompletionApiConfig,
+    ) {
+    }
+
+    /// Applies stateless provider-specific prompt-cache payload controls that do not rely
+    /// on persisted prompt digest breakpoints. Returns `true` when the payload was modified.
+    fn apply_stateless_prompt_cache(
+        &self,
+        _source: ChatCompletionSource,
+        _ttl: &str,
+        _upstream_payload: &mut Value,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Default)]

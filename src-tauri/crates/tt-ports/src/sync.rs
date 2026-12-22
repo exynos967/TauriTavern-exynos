@@ -1,6 +1,11 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tt_contracts::lan_discovery::LanDiscoveredDevice;
-use tt_contracts::sync::{SyncExecutionFailure, SyncExecutionReport, SyncJob, SyncJobEvent};
+use tt_contracts::sync::{
+    SyncAppliedEvent, SyncExecutionFailure, SyncExecutionReport, SyncJob, SyncJobEvent,
+};
 use tt_contracts::sync_automation::{SyncAutomationStatus, SyncAutomationToastEvent};
 use tt_domain::errors::DomainError;
 use tt_domain::models::tt_sync::{TtSyncIdentity, TtSyncPairedServer};
@@ -10,6 +15,17 @@ use ttsync_contract::peer::DeviceId;
 #[async_trait]
 pub trait DataChangeReconciler: Send + Sync {
     async fn reconcile(&self, reason: &str) -> Result<(), DomainError>;
+
+    /// Reconciles backend caches and emits scoped frontend invalidation events for the given
+    /// `ttsync` dataset IDs. Defaults to `reconcile(reason)` for test doubles.
+    async fn reconcile_datasets(
+        &self,
+        reason: &str,
+        dataset_ids: &[String],
+    ) -> Result<(), DomainError> {
+        let _ = dataset_ids;
+        self.reconcile(reason).await
+    }
 }
 
 #[async_trait]
@@ -27,6 +43,7 @@ pub trait SyncHostEvents: Send + Sync {
     /// Acquire or release host resources required for multicast reception.
     async fn set_lan_discovery_enabled(&self, enabled: bool) -> Result<(), DomainError>;
     fn publish_lan_devices_changed(&self, devices: Vec<LanDiscoveredDevice>);
+    fn publish_sync_applied(&self, _event: SyncAppliedEvent) {}
 }
 
 #[async_trait]
@@ -62,6 +79,12 @@ pub struct SyncProjectedFile {
     pub modified_ms: u64,
 }
 
+/// Reads one disk-staged sync payload through a workspace-bound handle (Phase E1-B),
+/// eliminating path-resolution TOCTOU between pull staging writes and transactional SQLite apply.
+pub trait SyncStagedPayloadReader: Send + Sync + std::fmt::Debug {
+    fn read_bytes(&self) -> Result<Vec<u8>, DomainError>;
+}
+
 /// One incoming selective sync mutation targeting SQLite primary storage.
 #[derive(Clone, Debug)]
 pub enum SyncProjectedMutation {
@@ -70,9 +93,28 @@ pub enum SyncProjectedMutation {
         bytes: Vec<u8>,
         modified_ms: u64,
     },
+    /// Disk-backed streaming pull staging entry (Phase E1-B): payload bytes live in a private
+    /// temporary file on disk rather than accumulating in RAM, and are read one file at a time
+    /// inside `apply_mutations` before dropping immediately.
+    UpsertStaged {
+        relative_path: String,
+        staged_path: PathBuf,
+        staged_reader: Option<Arc<dyn SyncStagedPayloadReader>>,
+        modified_ms: u64,
+    },
     Delete {
         relative_path: String,
     },
+}
+
+impl SyncProjectedMutation {
+    pub fn relative_path(&self) -> &str {
+        match self {
+            Self::Upsert { relative_path, .. }
+            | Self::UpsertStaged { relative_path, .. }
+            | Self::Delete { relative_path } => relative_path,
+        }
+    }
 }
 
 /// Outbound port projecting selected datasets out of SQLite primary storage for

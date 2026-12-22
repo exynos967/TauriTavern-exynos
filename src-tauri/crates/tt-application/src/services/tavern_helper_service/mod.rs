@@ -28,13 +28,13 @@ use crate::services::chat_commit_service::ChatCommitService;
 use crate::services::chat_completion_service::ChatCompletionService;
 use crate::services::chat_payload_loader::load_chat_header_and_messages;
 use crate::services::chat_state_service::ChatStateService;
+use crate::services::compiled_turn_coordinator::CompiledTurnCoordinator;
 use crate::services::context_compiler_service::ContextCompilerService;
 use crate::services::generation_runtime::GenerationRuntime;
 use crate::services::llm_connection_service::LlmConnectionService;
 use crate::services::prompt_template_service::{
-    advance_host_scope_revision, current_host_scope_revision, current_host_variable_revision,
-    resolve_authoritative_chat_scope_key, resolve_canonical_openai_preset_name,
-    resolve_registered_character_stem,
+    HostVariableScopeCoordinator, resolve_authoritative_chat_scope_key,
+    resolve_canonical_openai_preset_name, resolve_registered_character_stem,
 };
 use crate::services::regex_service::RegexService;
 use crate::services::world_info_engine_service::WorldInfoEngineService;
@@ -42,6 +42,8 @@ use crate::services::world_info_engine_service::WorldInfoEngineService;
 use generation::ActiveTavernGeneration;
 
 pub use generation::PreparedTavernGeneration;
+#[cfg(test)]
+pub(crate) use generation::tests::NoopDeps;
 
 /// Unified native backend service backing `window.TavernHelper` protocol RPCs,
 /// thin `SillyTavern.getContext()` data proxies, and the high-frequency `triggerSlash` subset.
@@ -58,6 +60,8 @@ pub struct TavernHelperService {
     settings_repository: Arc<dyn SettingsRepository>,
     regex_service: Arc<RegexService>,
     context_compiler: Arc<ContextCompilerService>,
+    host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
+    compiled_turn_coordinator: Arc<CompiledTurnCoordinator>,
     chat_completion_service: Arc<ChatCompletionService>,
     generation_runtime: Arc<GenerationRuntime>,
     llm_connection_service: Arc<LlmConnectionService>,
@@ -85,6 +89,12 @@ impl TavernHelperService {
         generation_runtime: Arc<GenerationRuntime>,
         llm_connection_service: Arc<LlmConnectionService>,
     ) -> Self {
+        let host_scope_coordinator = Arc::clone(context_compiler.host_scope_coordinator());
+        let compiled_turn_coordinator = Arc::new(CompiledTurnCoordinator::new(
+            Arc::clone(&context_compiler),
+            Arc::clone(&chat_state_service),
+            Arc::clone(&host_scope_coordinator),
+        ));
         Self {
             chat_state_service,
             world_info_engine,
@@ -98,6 +108,8 @@ impl TavernHelperService {
             settings_repository,
             regex_service,
             context_compiler,
+            host_scope_coordinator,
+            compiled_turn_coordinator,
             chat_completion_service,
             generation_runtime,
             llm_connection_service,
@@ -106,8 +118,35 @@ impl TavernHelperService {
         }
     }
 
+    pub fn with_host_scope_coordinator(
+        mut self,
+        coordinator: Arc<HostVariableScopeCoordinator>,
+    ) -> Self {
+        self.compiled_turn_coordinator = Arc::new(CompiledTurnCoordinator::new(
+            Arc::clone(&self.context_compiler),
+            Arc::clone(&self.chat_state_service),
+            Arc::clone(&coordinator),
+        ));
+        self.host_scope_coordinator = coordinator;
+        self
+    }
+
+    pub fn with_compiled_turn_coordinator(
+        mut self,
+        coordinator: Arc<CompiledTurnCoordinator>,
+    ) -> Self {
+        self.host_scope_coordinator = Arc::clone(coordinator.host_scope_coordinator());
+        self.compiled_turn_coordinator = coordinator;
+        self
+    }
+
+    pub fn host_scope_coordinator(&self) -> &Arc<HostVariableScopeCoordinator> {
+        &self.host_scope_coordinator
+    }
+
     fn current_scope_revision(&self, scope_key: &str) -> u64 {
-        current_host_scope_revision(scope_key)
+        self.host_scope_coordinator
+            .current_scope_revision(scope_key)
     }
 
     fn verify_expected_revision(
@@ -117,7 +156,7 @@ impl TavernHelperService {
     ) -> Result<(), ApplicationError> {
         if let Some(expected_rev) = expected {
             let current = self.current_scope_revision(scope_key);
-            let global_now = current_host_variable_revision();
+            let global_now = self.host_scope_coordinator.current_variable_revision();
             if current > expected_rev || expected_rev > global_now {
                 return Err(ApplicationError::Conflict(format!(
                     "Variable revision mismatch for `{scope_key}`: expected {expected_rev}, current {current}"
@@ -128,7 +167,8 @@ impl TavernHelperService {
     }
 
     fn advance_scope_revision(&self, scope_key: &str) -> u64 {
-        advance_host_scope_revision(scope_key)
+        self.host_scope_coordinator
+            .advance_scope_revision(scope_key)
     }
 
     async fn lock_target(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {

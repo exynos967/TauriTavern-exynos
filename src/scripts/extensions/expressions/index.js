@@ -1,6 +1,6 @@
 import { Fuse } from '../../../lib.js';
 
-import { characters, eventSource, event_types, generateQuietPrompt, generateRaw, getRequestHeaders, online_status, saveSettingsDebounced, substituteParams, substituteParamsExtended, system_message_types, this_chid } from '../../../script.js';
+import { characters, eventSource, event_types, generateQuietPrompt, generateRaw, online_status, saveSettingsDebounced, substituteParams, substituteParamsExtended, system_message_types, this_chid } from '../../../script.js';
 import { dragElement, isMobile } from '../../RossAscends-mods.js';
 import { getContext, getApiUrl, modules, extension_settings, ModuleWorkerWrapper, doExtrasFetch, renderExtensionTemplateAsync } from '../../extensions.js';
 import { loadMovingUIState, performFuzzySearch, power_user } from '../../power-user.js';
@@ -19,6 +19,7 @@ import { Popup, POPUP_RESULT } from '../../popup.js';
 import { t } from '../../i18n.js';
 import { removeReasoningFromString } from '../../reasoning.js';
 import { macros } from '../../macros/macro-system.js';
+import { deleteSprite, listSprites, uploadSprite, uploadSpritePack } from '../../tauri/ipc/sprite-ipc.js';
 export { MODULE_NAME };
 
 /**
@@ -876,13 +877,10 @@ async function uploadSpriteCommand({ name, label, folder = null, spriteName = nu
         const blob = await response.blob();
         const file = new File([blob], 'image.png', { type: 'image/png' });
 
-        const formData = new FormData();
-        formData.append('name', folder); // this is the folder or character name
-        formData.append('label', label); // this is the expression label
-        formData.append('avatar', file); // this is the image file
-        formData.append('spriteName', spriteName); // this is a redundant comment
-
-        await handleFileUpload('/api/sprites/upload', formData);
+        await handleSpriteUpload(
+            () => uploadSprite({ name: folder, label, spriteName, file }),
+            folder,
+        );
         console.debug(`[${MODULE_NAME}] Upload of ${imageUrl} completed for ${name} with label ${label}`);
     } catch (error) {
         console.error(`[${MODULE_NAME}] Error uploading file:`, error);
@@ -1043,17 +1041,9 @@ export async function getExpressionLabel(text, expressionsApi = extension_settin
         switch (expressionsApi) {
             // Local BERT pipeline
             case EXPRESSION_API.local: {
-                const localResult = await fetch('/api/extra/classify', {
-                    method: 'POST',
-                    headers: getRequestHeaders(),
-                    body: JSON.stringify({ text: text }),
-                });
-
-                if (localResult.ok) {
-                    const data = await localResult.json();
-                    return data.classification[0].label;
-                }
-            } break;
+                console.warn('Local BERT expression classification is not supported in TauriTavern; falling back to default expression.');
+                return extension_settings.expressions.fallback_expression;
+            }
             // Using LLM
             case EXPRESSION_API.llm: {
                 try {
@@ -1288,9 +1278,8 @@ async function getSpritesList(name) {
     console.debug('getting sprites list');
 
     try {
-        const result = await fetch(`/api/sprites/get?name=${encodeURIComponent(name)}`);
         /** @type {{ label: string, path: string }[]} */
-        let sprites = result.ok ? (await result.json()) : [];
+        let sprites = name ? await listSprites(name) : [];
 
         /** @type {Expression[]} */
         const grouped = sprites.reduce((acc, sprite) => {
@@ -1436,18 +1425,9 @@ export async function getExpressionsList({ filterAvailable = false } = {}) {
                 }
             }
 
-            // If running the local classify model (not using the LLM), we ask that one
+            // Local classify server endpoint is unavailable in TauriTavern
             if (extension_settings.expressions.api == EXPRESSION_API.local) {
-                const apiResult = await fetch('/api/extra/classify/labels', {
-                    method: 'POST',
-                    headers: getRequestHeaders({ omitContentType: true }),
-                });
-
-                if (apiResult.ok) {
-                    const data = await apiResult.json();
-                    expressionsList = data.labels;
-                    return expressionsList;
-                }
+                console.warn('Local BERT expression labels are not supported in TauriTavern; falling back to default expression labels.');
             }
         } catch (error) {
             console.log(error);
@@ -1884,26 +1864,15 @@ async function setFallbackExpression(selectedValue) {
 }
 
 /**
- * Handles the file upload process for a sprite image.
- * @param {string} url URL to upload the file to
- * @param {FormData} formData FormData object containing the file and other data to upload
- * @returns {Promise<any>} - The response data from the server
+ * Handles the file upload process for a sprite image or sprite pack.
+ * @param {() => Promise<any>} uploadFn Async IPC uploader function
+ * @param {string} name Sprite folder or character name
+ * @returns {Promise<any>} - The response data from the host
  */
-async function handleFileUpload(url, formData) {
+async function handleSpriteUpload(uploadFn, name) {
     let data;
     try {
-        const result = await fetch(url, {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-            body: formData,
-            cache: 'no-cache',
-        });
-
-        if (!result.ok) {
-            throw new Error(`Upload failed with status ${result.status}`);
-        }
-
-        data = await result.json();
+        data = await uploadFn();
     } catch (error) {
         console.error('Error uploading image:', error);
         toastr.error('Failed to upload image');
@@ -1911,7 +1880,6 @@ async function handleFileUpload(url, formData) {
     }
 
     try {
-        const name = formData.get('name').toString();
         delete spriteCache[name];
         await fetchImagesNoCache();
         await validateImages(name);
@@ -2018,13 +1986,10 @@ async function onClickExpressionUpload(event) {
             return;
         }
 
-        const formData = new FormData();
-        formData.append('name', name);
-        formData.append('label', expression);
-        formData.append('avatar', file);
-        formData.append('spriteName', spriteName);
-
-        await handleFileUpload('/api/sprites/upload', formData);
+        await handleSpriteUpload(
+            () => uploadSprite({ name, label: expression, spriteName, file }),
+            name,
+        );
 
         // Reset the input
         e.target.form.reset();
@@ -2130,12 +2095,11 @@ async function onClickExpressionUploadPackButton() {
             return;
         }
 
-        const formData = new FormData();
-        formData.append('name', name);
-        formData.append('avatar', file);
-
         const uploadToast = toastr.info('Please wait...', 'Upload is processing', { timeOut: 0, extendedTimeOut: 0 });
-        const { count } = await handleFileUpload('/api/sprites/upload-zip', formData);
+        const { count } = await handleSpriteUpload(
+            () => uploadSpritePack({ name, file }),
+            name,
+        );
         toastr.clear(uploadToast);
 
         // Only show success message if at least one image was uploaded
@@ -2175,11 +2139,7 @@ async function onClickExpressionDelete(event) {
     const name = $('#image_list').data('name');
 
     try {
-        await fetch('/api/sprites/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name, label: expression, spriteName: fileName }),
-        });
+        await deleteSprite({ name, label: expression, spriteName: fileName });
     } catch (error) {
         toastr.error('Failed to delete image. Try again later.');
     }

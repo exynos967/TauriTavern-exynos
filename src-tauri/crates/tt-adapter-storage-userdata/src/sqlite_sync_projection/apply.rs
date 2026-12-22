@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tt_adapter_storage_core::sqlite::migration::{
     import_chat_backup_bytes_in_tx, parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
 };
@@ -17,6 +19,7 @@ use super::agent::{
     apply_agent_persistent_state_manifest_upsert_in_tx, apply_agent_run_delete_in_tx,
     apply_agent_run_upsert_in_tx,
 };
+use super::characters::{apply_character_delete_in_tx, apply_character_upsert_in_tx};
 use super::scripts::{apply_script_scope_delete_in_tx, apply_script_scope_upsert_in_tx};
 use super::targets::{SyncTarget, parse_sync_target};
 use super::validate_utf8_json;
@@ -61,6 +64,7 @@ fn max_preset_revision_in_tx(
 
 pub(super) fn apply_upsert_in_tx(
     tx: &Transaction<'_>,
+    characters_dir: Option<&Path>,
     relative_path: &str,
     bytes: &[u8],
     mtime_ms: i64,
@@ -143,6 +147,9 @@ pub(super) fn apply_upsert_in_tx(
                 params![raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Apply sync secrets", e))?;
+        }
+        SyncTarget::Character { stem } => {
+            apply_character_upsert_in_tx(tx, characters_dir, stem, bytes, mtime_ms)?;
         }
         SyncTarget::Chat {
             kind,
@@ -361,6 +368,7 @@ pub(super) fn apply_upsert_in_tx(
 
 pub(super) fn apply_delete_in_tx(
     tx: &Transaction<'_>,
+    characters_dir: Option<&Path>,
     relative_path: &str,
 ) -> Result<(), DomainError> {
     let Some(target) = parse_sync_target(relative_path) else {
@@ -391,6 +399,9 @@ pub(super) fn apply_delete_in_tx(
         SyncTarget::Secrets => {
             tx.execute("DELETE FROM secrets WHERE id = 1", [])
                 .map_err(|e| map_sqlite_error("Delete sync secrets", e))?;
+        }
+        SyncTarget::Character { stem } => {
+            apply_character_delete_in_tx(tx, characters_dir, stem)?;
         }
         SyncTarget::Chat {
             kind,

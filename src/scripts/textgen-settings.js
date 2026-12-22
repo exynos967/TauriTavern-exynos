@@ -6,7 +6,6 @@ import {
     abortStatusCheck,
     eventSource,
     event_types,
-    getRequestHeaders,
     getStoppingStrings,
     isConnectionValidationSuspended,
     main_api,
@@ -22,15 +21,16 @@ import {
 import { deriveTemplatesFromChatTemplate } from './chat-templates.js';
 import { t } from './i18n.js';
 import { autoSelectInstructPreset, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
-import { BIAS_CACHE, createNewLogitBiasEntry, displayLogitBias, getLogitBiasListResult } from './logit-bias.js';
+import { BIAS_CACHE, createNewLogitBiasEntry, displayLogitBias, getLogitBiasListResult, getLogitBiasListResultAsync } from './logit-bias.js';
 
 import { power_user, registerDebugFunction } from './power-user.js';
 import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPriorityEnabled } from './samplerSelect.js';
 import { SECRET_KEYS, readSecretState, writeSecret } from './secrets.js';
 import { getEventSourceStream } from './sse-stream.js';
+import { checkTextCompletionStatus, generateTextCompletion, getTextCompletionProps } from './tauri/ipc/ai-generation-ipc.js';
 import { textCompletionTypes } from '../tauri/main/adapters/st/host-availability.js';
 import { applySavedModelProviders, getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateModelProvidersWarning } from './textgen-models.js';
-import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
+import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTextTokensAsync, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
 import { capturePresetRevisions } from './util/preset-revision-store.js';
 import { onlyUnique, arraysEqual, isObject } from './utils.js';
@@ -440,26 +440,19 @@ function getTokenizerForTokenIds() {
 }
 
 /**
- * Gets the custom token bans from settings and macros.
+ * Collects and consumes ban sequences for the current generation turn.
+ * Clears `textgenerationwebui_banned_in_macros` once when active.
  * @param {TextCompletionSettings} settings Text completion settings to use
- * @typedef {{banned_tokens: string, banned_strings: string[]}} TokenBanResult
- * @returns {TokenBanResult} String with comma-separated banned token IDs
+ * @returns {string[] | null} Ban sequence lines, or null if disabled/empty
  */
-function getCustomTokenBans(settings = null) {
-    settings = settings ?? textgenerationwebui_settings;
+function consumeCustomTokenBanSequences(settings) {
     if (!settings.send_banned_tokens || (!settings.banned_tokens && !settings.global_banned_tokens && !textgenerationwebui_banned_in_macros.length)) {
-        return {
-            banned_tokens: '',
-            banned_strings: [],
-        };
+        return null;
     }
 
-    const tokenizer = getTokenizerForTokenIds();
-    const banned_tokens = [];
-    const banned_strings = [];
     const sequences = []
-        .concat(settings.banned_tokens.split('\n'))
-        .concat(settings.global_banned_tokens.split('\n'))
+        .concat((settings.banned_tokens || '').split('\n'))
+        .concat((settings.global_banned_tokens || '').split('\n'))
         .concat(textgenerationwebui_banned_in_macros)
         .filter(x => x.length > 0)
         .filter(onlyUnique)
@@ -473,38 +466,123 @@ function getCustomTokenBans(settings = null) {
     //clean old temporary bans found in macros before, for the next generation turn.
     textgenerationwebui_banned_in_macros = [];
 
-    for (const line of sequences) {
-        // Raw token ids, JSON serialized
-        if (line.startsWith('[') && line.endsWith(']')) {
-            try {
-                const tokens = JSON.parse(line);
+    return sequences;
+}
 
-                if (Array.isArray(tokens) && tokens.every(t => Number.isInteger(t))) {
-                    banned_tokens.push(...tokens);
-                } else {
-                    throw new Error('Not an array of integers');
-                }
-            } catch (err) {
-                console.log(`Failed to parse bad word token list: ${line}`, err);
-            }
-        } else if (line.startsWith('"') && line.endsWith('"')) {
-            // Remove the enclosing quotes
+/**
+ * Handles JSON integer array and quoted string ban entries without tokenization.
+ * @param {string} line Ban entry line
+ * @param {number[]} banned_tokens Accumulator for banned token ids
+ * @param {string[]} banned_strings Accumulator for banned strings
+ * @returns {boolean} True if handled without invoking a tokenizer
+ */
+function parseNonTokenizedBanLine(line, banned_tokens, banned_strings) {
+    // Raw token ids, JSON serialized
+    if (line.startsWith('[') && line.endsWith(']')) {
+        try {
+            const tokens = JSON.parse(line);
 
-            banned_strings.push(line.slice(1, -1));
-        } else {
-            try {
-                const tokens = getTextTokens(tokenizer, line);
+            if (Array.isArray(tokens) && tokens.every(t => Number.isInteger(t))) {
                 banned_tokens.push(...tokens);
-            } catch {
-                console.log(`Could not tokenize raw text: ${line}`);
+            } else {
+                throw new Error('Not an array of integers');
             }
+        } catch (err) {
+            console.log(`Failed to parse bad word token list: ${line}`, err);
+        }
+        return true;
+    }
+
+    if (line.startsWith('"') && line.endsWith('"')) {
+        // Remove the enclosing quotes
+        banned_strings.push(line.slice(1, -1));
+        return true;
+    }
+
+    return false;
+}
+
+/**
+ * Formats accumulated banned token ids and strings into the generation payload shape.
+ * @param {number[]} banned_tokens
+ * @param {string[]} banned_strings
+ * @returns {TokenBanResult}
+ */
+function formatCustomTokenBans(banned_tokens, banned_strings) {
+    return {
+        banned_tokens: banned_tokens.filter(onlyUnique).map(x => String(x)).join(','),
+        banned_strings,
+    };
+}
+
+/**
+ * Gets the custom token bans from settings and macros.
+ * @param {TextCompletionSettings} settings Text completion settings to use
+ * @typedef {{banned_tokens: string, banned_strings: string[]}} TokenBanResult
+ * @returns {TokenBanResult} String with comma-separated banned token IDs
+ * @deprecated Use getCustomTokenBansAsync instead.
+ */
+function getCustomTokenBans(settings = null) {
+    settings = settings ?? textgenerationwebui_settings;
+    const sequences = consumeCustomTokenBanSequences(settings);
+    if (!sequences) {
+        return {
+            banned_tokens: '',
+            banned_strings: [],
+        };
+    }
+
+    const tokenizer = getTokenizerForTokenIds();
+    const banned_tokens = [];
+    const banned_strings = [];
+
+    for (const line of sequences) {
+        if (parseNonTokenizedBanLine(line, banned_tokens, banned_strings)) {
+            continue;
+        }
+        try {
+            const tokens = getTextTokens(tokenizer, line);
+            banned_tokens.push(...tokens);
+        } catch {
+            console.log(`Could not tokenize raw text: ${line}`);
         }
     }
 
-    return {
-        banned_tokens: banned_tokens.filter(onlyUnique).map(x => String(x)).join(','),
-        banned_strings: banned_strings,
-    };
+    return formatCustomTokenBans(banned_tokens, banned_strings);
+}
+
+/**
+ * Gets the custom token bans from settings and macros asynchronously.
+ * @param {TextCompletionSettings} settings Text completion settings to use
+ * @returns {Promise<TokenBanResult>} String with comma-separated banned token IDs
+ */
+async function getCustomTokenBansAsync(settings = null) {
+    settings = settings ?? textgenerationwebui_settings;
+    const sequences = consumeCustomTokenBanSequences(settings);
+    if (!sequences) {
+        return {
+            banned_tokens: '',
+            banned_strings: [],
+        };
+    }
+
+    const tokenizer = getTokenizerForTokenIds();
+    const banned_tokens = [];
+    const banned_strings = [];
+
+    for (const line of sequences) {
+        if (parseNonTokenizedBanLine(line, banned_tokens, banned_strings)) {
+            continue;
+        }
+        try {
+            const tokens = await getTextTokensAsync(tokenizer, line);
+            banned_tokens.push(...tokens);
+        } catch {
+            console.log(`Could not tokenize raw text: ${line}`);
+        }
+    }
+
+    return formatCustomTokenBans(banned_tokens, banned_strings);
 }
 
 /**
@@ -520,28 +598,20 @@ function toggleBannedStringsKillSwitch(isEnabled, title) {
 }
 
 /**
- * Calculates logit bias object from the logit bias list.
- * @param {TextCompletionSettings} settings Text completion settings
- * @returns {object} Logit bias object
+ * Creates a logit bias map accumulator callback for text completion presets.
+ * @returns {{ result: Record<string, number>, addBias: (bias: number, sequence: number[]) => Record<string, number> | undefined }}
  */
-function calculateLogitBias(settings = null) {
-    settings = settings ?? textgenerationwebui_settings;
-
-    if (!Array.isArray(settings.logit_bias) || settings.logit_bias.length === 0) {
-        return {};
-    }
-
-    const tokenizer = getTokenizerForTokenIds();
+function createLogitBiasAccumulator() {
     const result = {};
 
     /**
      * Adds bias to the logit bias object.
      * @param {number} bias
      * @param {number[]} sequence
-     * @returns {object} Accumulated logit bias object
+     * @returns {Record<string, number> | undefined} Accumulated logit bias object
      */
     function addBias(bias, sequence) {
-        if (sequence.length === 0) {
+        if (!Array.isArray(sequence) || sequence.length === 0) {
             return;
         }
 
@@ -553,8 +623,43 @@ function calculateLogitBias(settings = null) {
         return result;
     }
 
-    getLogitBiasListResult(settings.logit_bias, tokenizer, addBias);
+    return { result, addBias };
+}
 
+/**
+ * Calculates logit bias object from the logit bias list.
+ * @param {TextCompletionSettings} settings Text completion settings
+ * @returns {object} Logit bias object
+ * @deprecated Use calculateLogitBiasAsync instead.
+ */
+function calculateLogitBias(settings = null) {
+    settings = settings ?? textgenerationwebui_settings;
+
+    if (!Array.isArray(settings.logit_bias) || settings.logit_bias.length === 0) {
+        return {};
+    }
+
+    const tokenizer = getTokenizerForTokenIds();
+    const { result, addBias } = createLogitBiasAccumulator();
+    getLogitBiasListResult(settings.logit_bias, tokenizer, addBias);
+    return result;
+}
+
+/**
+ * Calculates logit bias object from the logit bias list asynchronously.
+ * @param {TextCompletionSettings} settings Text completion settings
+ * @returns {Promise<object>} Logit bias object
+ */
+async function calculateLogitBiasAsync(settings = null) {
+    settings = settings ?? textgenerationwebui_settings;
+
+    if (!Array.isArray(settings.logit_bias) || settings.logit_bias.length === 0) {
+        return {};
+    }
+
+    const tokenizer = getTokenizerForTokenIds();
+    const { result, addBias } = createLogitBiasAccumulator();
+    await getLogitBiasListResultAsync(settings.logit_bias, tokenizer, addBias);
     return result;
 }
 
@@ -683,7 +788,7 @@ const TEXTGEN_STATUS_HANDLERS = {
     [GENERIC]: { load: loadGenericModels, status: (data) => textgenerationwebui_settings.generic_model || data?.result || t`Connected` },
 };
 
-const TEXTGEN_API_KEY_INPUTS = [
+const getTextGenApiKeyInputs = () => [
     ['api_key_mancer', SECRET_KEYS.MANCER],
     ['api_key_vllm', SECRET_KEYS.VLLM],
     ['api_key_aphrodite', SECRET_KEYS.APHRODITE],
@@ -716,8 +821,6 @@ const TEXTGEN_MODEL_SETTING_KEYS = {
 };
 
 async function getStatusTextgen() {
-    const url = '/api/backends/text-completions/status';
-
     const endpoint = getTextGenServer();
 
     if (!endpoint) {
@@ -735,13 +838,10 @@ async function getStatusTextgen() {
     }
 
     try {
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                api_server: endpoint,
-                api_type: textgenerationwebui_settings.type,
-            }),
+        const response = await checkTextCompletionStatus({
+            api_server: endpoint,
+            api_type: textgenerationwebui_settings.type,
+        }, {
             signal: abortStatusCheck.signal,
         });
 
@@ -777,14 +877,10 @@ async function getStatusTextgen() {
                 ? textgenerationwebui_settings.llamacpp_model
                 : undefined;
 
-            const response = await fetch('/api/backends/text-completions/props', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({
-                    api_server: endpoint,
-                    api_type: textgenerationwebui_settings.type,
-                    model: model,
-                }),
+            const response = await getTextCompletionProps({
+                api_server: endpoint,
+                api_type: textgenerationwebui_settings.type,
+                model: model,
             });
 
             if (response.ok) {
@@ -1067,7 +1163,7 @@ export function initTextGenSettings() {
 
             try {
                 await readSecretState();
-                for (const [id, secret] of TEXTGEN_API_KEY_INPUTS) {
+                for (const [id, secret] of getTextGenApiKeyInputs()) {
                     // Lazy drawers may omit inputs for unmounted or inactive API forms.
                     const rawValue = $(`#${id}`).val();
                     const keyValue = typeof rawValue === 'string' ? rawValue.trim() : '';
@@ -1227,14 +1323,7 @@ function setSettingByName(setting, value, adjustments) {
 export async function generateTextGenWithStreaming(generate_data, signal) {
     generate_data.stream = true;
 
-    const response = await fetch('/api/backends/text-completions/generate', {
-        headers: {
-            ...getRequestHeaders(),
-        },
-        body: JSON.stringify(generate_data),
-        method: 'POST',
-        signal: signal,
-    });
+    const response = await generateTextCompletion(generate_data, { signal });
 
     if (!response.ok) {
         tryParseStreamingError(response, await response.text());
@@ -1488,15 +1577,17 @@ export function replaceMacrosInList(str) {
  * @param {boolean} isContinue Whether this is for a continue
  * @param {object} cfgValues Additional parameters (guidanceScale, negativePrompt)
  * @param {string} type Request type (impersonate, quiet, continue, etc)
+ * @param {{ stopStrings?: string[] | null, customTokenBans?: TokenBanResult | null, logitBias?: object | null }} [options] Optional pre-compiled request overrides
  * @returns {object} Final generation parameters object appropriate for the text completion source
  */
-export function createTextGenGenerationData(settings, model, finalPrompt = null, maxTokens = null, isImpersonate = false, isContinue = false, cfgValues = null, type = 'quiet') {
+export function createTextGenGenerationData(settings, model, finalPrompt = null, maxTokens = null, isImpersonate = false, isContinue = false, cfgValues = null, type = 'quiet', { stopStrings = null, customTokenBans = null, logitBias = null } = {}) {
     settings = settings ?? textgenerationwebui_settings;
     model = model ?? getTextGenModel(settings);
 
     const canMultiSwipe = !isContinue && !isImpersonate && type !== 'quiet';
     const dynatemp = isDynamicTemperatureSupported(settings);
-    const { banned_tokens, banned_strings } = getCustomTokenBans(settings);
+    const { banned_tokens, banned_strings } = customTokenBans ?? getCustomTokenBans(settings);
+    const resolvedStopStrings = Array.isArray(stopStrings) ? stopStrings : getStoppingStrings(isImpersonate, isContinue);
     const jsonSchema = isObject(settings.json_schema)
         ? settings.json_schema_allow_empty
             ? settings.json_schema
@@ -1543,8 +1634,8 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
         'max_tokens_second': settings.max_tokens_second,
         'sampler_priority': settings.type === OOBA ? settings.sampler_priority : undefined,
         'samplers': settings.type === LLAMACPP ? settings.samplers : undefined,
-        'stopping_strings': getStoppingStrings(isImpersonate, isContinue),
-        'stop': getStoppingStrings(isImpersonate, isContinue),
+        'stopping_strings': resolvedStopStrings,
+        'stop': resolvedStopStrings,
         'truncation_length': max_context,
         'ban_eos_token': settings.ban_eos_token,
         'skip_special_tokens': settings.skip_special_tokens,
@@ -1620,7 +1711,7 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
         'presence_penalty': settings.presence_pen,
         'repetition_penalty': settings.rep_pen,
         'seed': settings.seed >= 0 ? settings.seed : undefined,
-        'stop': getStoppingStrings(isImpersonate, isContinue),
+        'stop': resolvedStopStrings,
         'temperature': dynatemp ? (settings.min_temp + settings.max_temp) / 2 : settings.temp,
         'temperature_last': settings.temperature_last,
         'top_p': settings.top_p,
@@ -1706,9 +1797,11 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
     }
 
     if (Array.isArray(settings.logit_bias) && settings.logit_bias.length) {
-        const logitBias = BIAS_CACHE.get(BIAS_KEY) || calculateLogitBias(settings);
-        BIAS_CACHE.set(BIAS_KEY, logitBias);
-        params.logit_bias = logitBias;
+        const useSharedBiasCache = settings === textgenerationwebui_settings;
+        // Synchronous compatibility calls cannot tokenize text entries, so they must never
+        // populate the shared BIAS_CACHE with partial raw-ID-only results.
+        const resolvedLogitBias = logitBias ?? (useSharedBiasCache ? BIAS_CACHE.get(BIAS_KEY) : undefined) ?? calculateLogitBias(settings);
+        params.logit_bias = resolvedLogitBias;
     }
 
     if (settings.type === LLAMACPP || settings.type === OLLAMA) {
@@ -1746,9 +1839,46 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
     return params;
 }
 
-export async function getTextGenGenerationData(finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type) {
+/**
+ * Build the generation parameter object for a text completion request asynchronously,
+ * resolving custom token bans and logit bias through async tokenizer IPC.
+ * @param {TextCompletionSettings} settings Text completion settings to use
+ * @param {string} model Model to use
+ * @param {string} finalPrompt The final prompt to send
+ * @param {number} maxTokens Max allowed generation tokens
+ * @param {boolean} isImpersonate Whether this is for an impersonation
+ * @param {boolean} isContinue Whether this is for a continue
+ * @param {object} cfgValues Additional parameters (guidanceScale, negativePrompt)
+ * @param {string} type Request type (impersonate, quiet, continue, etc)
+ * @param {{ stopStrings?: string[] | null, customTokenBans?: TokenBanResult | null, logitBias?: object | null }} [options] Optional pre-compiled request overrides
+ * @returns {Promise<object>} Final generation parameters object appropriate for the text completion source
+ */
+export async function createTextGenGenerationDataAsync(settings, model, finalPrompt = null, maxTokens = null, isImpersonate = false, isContinue = false, cfgValues = null, type = 'quiet', options = {}) {
+    settings = settings ?? textgenerationwebui_settings;
+    const customTokenBans = options.customTokenBans ?? await getCustomTokenBansAsync(settings);
+    let logitBias = options.logitBias ?? null;
+    if (logitBias == null && Array.isArray(settings.logit_bias) && settings.logit_bias.length) {
+        const useSharedBiasCache = settings === textgenerationwebui_settings;
+        const cachedBias = useSharedBiasCache ? BIAS_CACHE.get(BIAS_KEY) : undefined;
+        if (cachedBias) {
+            logitBias = cachedBias;
+        } else {
+            logitBias = await calculateLogitBiasAsync(settings);
+            if (useSharedBiasCache && Object.keys(logitBias).length > 0) {
+                BIAS_CACHE.set(BIAS_KEY, logitBias);
+            }
+        }
+    }
+    return createTextGenGenerationData(settings, model, finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type, {
+        ...options,
+        customTokenBans,
+        logitBias,
+    });
+}
+
+export async function getTextGenGenerationData(finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type, options = {}) {
     const model = getTextGenModel(textgenerationwebui_settings);
-    const params = createTextGenGenerationData(textgenerationwebui_settings, model, finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type);
+    const params = await createTextGenGenerationDataAsync(textgenerationwebui_settings, model, finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type, options);
     await eventSource.emit(event_types.TEXT_COMPLETION_SETTINGS_READY, params);
     return params;
 }

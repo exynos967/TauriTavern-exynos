@@ -1,7 +1,7 @@
 import { getPresetManager } from './preset-manager.js';
-import { fetchChatCompletion } from '../tauri/main/services/ai/fetch-rewrite-observer.js';
-import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequestHeaders, name1, name2 } from '../script.js';
-import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
+import { generateChatCompletion, generateTextCompletion } from './tauri/ipc/ai-generation-ipc.js';
+import { extractJsonFromData, extractMessageFromData, name1, name2 } from '../script.js';
+import { getTextGenServer, createTextGenGenerationData, createTextGenGenerationDataAsync, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
 import { extractReasoningFromData } from './reasoning.js';
 import { formatInstructModeChat, formatInstructModePrompt, getInstructStoppingSequences } from './instruct-mode.js';
 import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
@@ -119,11 +119,7 @@ export class TextCompletionService {
      */
     static async sendRequest(data, extractData = true, signal = null) {
         if (!data.stream) {
-            const response = await fetch(getGenerateUrl(this.TYPE), {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                cache: 'no-cache',
-                body: JSON.stringify(data),
+            const response = await generateTextCompletion(data, {
                 signal: signal ?? new AbortController().signal,
             });
 
@@ -146,11 +142,7 @@ export class TextCompletionService {
             };
         }
 
-        const response = await fetch('/api/backends/text-completions/generate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            cache: 'no-cache',
-            body: JSON.stringify(data),
+        const response = await generateTextCompletion(data, {
             signal: signal ?? new AbortController().signal,
         });
 
@@ -326,7 +318,7 @@ export class TextCompletionService {
                 const preset = presetManager.getCompletionPresetByName(presetName);
                 if (preset) {
                     // Convert preset to payload and merge with custom data
-                    requestData = this.presetToGeneratePayload(preset, {}, requestData);
+                    requestData = await this.presetToGeneratePayloadAsync(preset, {}, requestData);
                 } else {
                     console.warn(`Preset "${presetName}" not found, continuing with default settings`);
                 }
@@ -402,29 +394,60 @@ export class TextCompletionService {
      * @returns {Object} - Formatted payload for text completion API
      */
     static presetToGeneratePayload(preset, overridePreset = {}, overridePayload = {}) {
-        if (!preset || typeof preset !== 'object') {
-            throw new Error('Invalid preset: must be an object');
-        }
-
-        // apply preset overrides
-        preset = { ...preset, ...overridePreset };
-
-        // Only take fields from the preset specified in setting_names to use as TextCompletionSettings
-        const settings = structuredClone(textgenerationwebui_settings);
-        if (overridePayload.api_type) {
-            settings.type = overridePayload.api_type;
-        }
-        for (const [key, value] of Object.entries(preset)) {
-            if (!setting_names.includes(key)) continue;
-            settings[key] = value;
-        }
+        const { preset: mergedPreset, settings } = buildTextGenSettingsFromPreset(preset, overridePreset, overridePayload);
 
         // convert to a generation payload
-        const payload = createTextGenGenerationData(settings, overridePayload.model, overridePayload.prompt, preset.genamt);
+        const payload = createTextGenGenerationData(settings, overridePayload.model, overridePayload.prompt, mergedPreset.genamt);
 
         // apply overrides
         return this.createRequestData({ ...payload, ...overridePayload });
     }
+
+    /**
+     * Converts a preset to a valid text completion payload asynchronously,
+     * resolving token bans and logit bias through async tokenizer IPC.
+     * @param {Object} preset - The preset configuration
+     * @param {Object} overridePreset - Additional parameters to override preset values
+     * @param {Object} overridePayload - Additional parameters to override payload values
+     * @returns {Promise<Object>} - Formatted payload for text completion API
+     */
+    static async presetToGeneratePayloadAsync(preset, overridePreset = {}, overridePayload = {}) {
+        const { preset: mergedPreset, settings } = buildTextGenSettingsFromPreset(preset, overridePreset, overridePayload);
+
+        // convert to a generation payload
+        const payload = await createTextGenGenerationDataAsync(settings, overridePayload.model, overridePayload.prompt, mergedPreset.genamt);
+
+        // apply overrides
+        return this.createRequestData({ ...payload, ...overridePayload });
+    }
+}
+
+/**
+ * Builds a TextCompletionSettings copy with preset fields applied.
+ * @param {Object} preset
+ * @param {Object} overridePreset
+ * @param {Object} overridePayload
+ * @returns {{ preset: Object, settings: TextCompletionSettings }}
+ */
+function buildTextGenSettingsFromPreset(preset, overridePreset = {}, overridePayload = {}) {
+    if (!preset || typeof preset !== 'object') {
+        throw new Error('Invalid preset: must be an object');
+    }
+
+    // apply preset overrides
+    const mergedPreset = { ...preset, ...overridePreset };
+
+    // Only take fields from the preset specified in setting_names to use as TextCompletionSettings
+    const settings = structuredClone(textgenerationwebui_settings);
+    if (overridePayload.api_type) {
+        settings.type = overridePayload.api_type;
+    }
+    for (const [key, value] of Object.entries(mergedPreset)) {
+        if (!setting_names.includes(key)) continue;
+        settings[key] = value;
+    }
+
+    return { preset: mergedPreset, settings };
 }
 
 /**
@@ -474,11 +497,7 @@ export class ChatCompletionService {
      */
     static async sendRequest(data, extractData = true, signal = null) {
         const requestContext = getChatCompletionRequestContext(data);
-        const response = await fetchChatCompletion({
-            method: 'POST',
-            headers: getRequestHeaders(),
-            cache: 'no-cache',
-            body: JSON.stringify(data),
+        const response = await generateChatCompletion(data, {
             signal: signal ?? new AbortController().signal,
         });
 

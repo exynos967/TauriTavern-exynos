@@ -9,7 +9,9 @@ use crate::dto::vector_dto::{
     VectorRouteRequestDto, VectorRouteResponseDto, VectorRouteResponseKindDto,
 };
 use crate::errors::ApplicationError;
-use crate::services::embedding_service::{EmbeddingService, EmbeddingSourceContext, VectorSource};
+use crate::services::embedding_service::{
+    EmbeddingService, EmbeddingSourceContext, VectorSource, koboldcpp_embedding_retired_error,
+};
 use tt_ports::repositories::vector_repository::{
     VectorMatch, VectorMetadata, VectorRecord, VectorRepository,
 };
@@ -33,16 +35,15 @@ impl VectorService {
         }
     }
 
-    /// KoboldCpp inserts and queries consume vectors already computed by `koboldcpp-embed`.
     pub fn resolve_user_endpoint(
         &self,
         path: &str,
         request: &VectorRouteRequestDto,
     ) -> Result<Option<Url>, ApplicationError> {
         let source = match normalize_path(path).as_str() {
-            "koboldcpp-embed" => VectorSource::KoboldCpp,
+            "koboldcpp-embed" => return Err(koboldcpp_embedding_retired_error()),
             "insert" | "query" | "query-multi" => match VectorSource::parse(&request.source)? {
-                VectorSource::KoboldCpp => return Ok(None),
+                VectorSource::KoboldCpp => return Err(koboldcpp_embedding_retired_error()),
                 source => source,
             },
             _ => return Ok(None),
@@ -64,7 +65,7 @@ impl VectorService {
             "query-multi" => self.query_multi(request).await,
             "purge" => self.purge(request).await,
             "purge-all" => self.purge_all().await,
-            "koboldcpp-embed" => self.koboldcpp_embed(request).await,
+            "koboldcpp-embed" => Err(koboldcpp_embedding_retired_error()),
             "models" => self.models(request).await,
             other => Err(ApplicationError::NotFound(format!(
                 "Unsupported vector endpoint: {other}"
@@ -233,20 +234,6 @@ impl VectorService {
         Ok(empty_response())
     }
 
-    async fn koboldcpp_embed(
-        &self,
-        request: VectorRouteRequestDto,
-    ) -> Result<VectorRouteResponseDto, ApplicationError> {
-        let texts = request.texts.clone().ok_or_else(|| {
-            ApplicationError::ValidationError("items must be an array".to_string())
-        })?;
-        let (embeddings, model) = self
-            .embedding_service
-            .koboldcpp_embed_raw(&request, texts)
-            .await?;
-        json_response(KoboldCppEmbeddingResponseDto { embeddings, model })
-    }
-
     async fn models(
         &self,
         request: VectorRouteRequestDto,
@@ -259,12 +246,6 @@ impl VectorService {
 struct VectorQueryResultDto {
     hashes: Vec<i64>,
     metadata: Vec<VectorMetadata>,
-}
-
-#[derive(Serialize)]
-struct KoboldCppEmbeddingResponseDto {
-    embeddings: Vec<Vec<f32>>,
-    model: String,
 }
 
 fn query_result(matches: Vec<VectorMatch>, threshold: f32) -> VectorQueryResultDto {
@@ -446,16 +427,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn koboldcpp_scope_requires_the_server_reported_model() {
-        let error = EmbeddingSourceContext::from_request(&VectorRouteRequestDto {
-            source: "koboldcpp".to_string(),
-            api_url: "http://localhost:5001".to_string(),
-            ..Default::default()
-        })
-        .expect_err("KoboldCpp without a reported model must fail");
+    #[tokio::test]
+    async fn koboldcpp_vector_routes_and_sources_fail_fast_as_retired() {
+        use crate::services::embedding_service::KOBOLDCPP_EMBEDDING_RETIRED_ERROR;
 
-        assert!(error.to_string().contains("model is required"));
+        let embedding_service = Arc::new(EmbeddingService::new(
+            Arc::new(RecordingEmbeddings::default()),
+            Arc::new(NoLocalModel),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        ));
+        let service = VectorService::new(Arc::new(EmptyIndex), embedding_service);
+
+        let kobold_request = VectorRouteRequestDto {
+            source: "koboldcpp".to_string(),
+            collection_id: "chat".to_string(),
+            search_text: "hello".to_string(),
+            api_url: "http://localhost:5001".to_string(),
+            texts: Some(vec!["hello".to_string()]),
+            ..Default::default()
+        };
+
+        let ctx_err = EmbeddingSourceContext::from_request(&kobold_request)
+            .expect_err("KoboldCpp source context must be rejected");
+        assert!(
+            matches!(ctx_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let endpoint_err = service
+            .resolve_user_endpoint("koboldcpp-embed", &kobold_request)
+            .expect_err("koboldcpp-embed endpoint resolution must be rejected");
+        assert!(
+            matches!(endpoint_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let query_endpoint_err = service
+            .resolve_user_endpoint("query", &kobold_request)
+            .expect_err("koboldcpp query endpoint resolution must be rejected");
+        assert!(
+            matches!(query_endpoint_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let embed_err = service
+            .handle_request("koboldcpp-embed", kobold_request.clone())
+            .await
+            .expect_err("koboldcpp-embed action must be rejected");
+        assert!(
+            matches!(embed_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let query_err = service
+            .handle_request("query", kobold_request)
+            .await
+            .expect_err("koboldcpp query must be rejected");
+        assert!(
+            matches!(query_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
     }
 
     #[derive(Default)]

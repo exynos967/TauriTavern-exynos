@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
 import { consumeGenerationStream } from '../src/tauri/main/services/ai/generation-stream.js';
 
 function installBrowserShims() {
@@ -54,18 +52,16 @@ test('generation stream retries one failed cursor read', async () => {
     assert.equal(failedReads, 2);
 });
 
-test('generation stream advances afterSeq and closes the Rust session', async () => {
+test('generation stream advances afterSeq and closes the Rust session via ai-generation-ipc', async () => {
     installBrowserShims();
-    const { registerAiRoutes } = await import('../src/tauri/main/routes/ai-routes.js');
-    const { createGenerationSessions } = await import('../src/tauri/main/services/ai/generation-sessions.js');
-    const router = createRouteRegistry();
+    const { createAiGenerationIpc } = await import('../src/scripts/tauri/ipc/ai-generation-ipc.js');
     const calls = [];
     let closeSession;
     const closed = new Promise((resolve) => {
         closeSession = resolve;
     });
 
-    const context = {
+    const client = createAiGenerationIpc({
         safeInvoke: async (command, args) => {
             calls.push({ command, args });
             if (command === 'start_chat_completion_stream') {
@@ -91,15 +87,9 @@ test('generation stream advances afterSeq and closes the Rust session', async ()
             }
             throw new Error(`Unexpected invoke: ${command}`);
         },
-    };
-    registerAiRoutes(router, context, { jsonResponse }, createGenerationSessions(context));
-
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/backends/chat-completions/generate',
-        body: { stream: true, type: 'quiet' },
-        init: {},
     });
+
+    const response = await client.generateChatCompletion({ stream: true, type: 'quiet' });
 
     assert.equal(response.status, 200);
     assert.equal(await response.text(), 'data: {"choices":[]}\n\ndata: [DONE]\n\n');
@@ -113,4 +103,40 @@ test('generation stream advances afterSeq and closes the Rust session', async ()
         'close_generation_stream',
     ]);
     assert.equal(streamCalls[0].args.streamId, streamCalls[3].args.streamId);
+});
+
+test('quiet streaming errors fail the readable body and still close the Rust session', async () => {
+    installBrowserShims();
+    const { createAiGenerationIpc } = await import('../src/scripts/tauri/ipc/ai-generation-ipc.js');
+    let closedStreamId = null;
+
+    const client = createAiGenerationIpc({
+        safeInvoke: async (command, args) => {
+            if (command === 'start_chat_completion_stream') {
+                return null;
+            }
+            if (command === 'read_generation_stream') {
+                if (args.afterSeq === 0) {
+                    return {
+                        events: [{ type: 'chunk', seq: 1, data: '{"choices":[{"delta":{"content":"first"}}]}' }],
+                        status: 'running',
+                    };
+                }
+                return {
+                    events: [{ type: 'error', seq: 2, message: 'upstream dropped connection' }],
+                    status: 'error',
+                };
+            }
+            if (command === 'close_generation_stream') {
+                closedStreamId = args.streamId;
+                return null;
+            }
+            throw new Error(`Unexpected invoke: ${command}`);
+        },
+    });
+
+    const response = await client.generateChatCompletion({ stream: true, type: 'quiet' });
+    assert.equal(response.status, 200);
+    await assert.rejects(response.text(), /upstream dropped connection/);
+    assert.equal(typeof closedStreamId, 'string');
 });

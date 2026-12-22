@@ -1,6 +1,11 @@
 // @ts-check
 // Shared with hosts implementing the byte-read and byte-commit wire formats.
-export const BYTE_HEADERS = Object.freeze({ sessionId: 'session-id', offset: 'offset', encoding: 'chunk-encoding' });
+export const BYTE_HEADERS = Object.freeze({
+    sessionId: 'session-id',
+    offset: 'offset',
+    encoding: 'chunk-encoding',
+    commitDomain: 'commit-domain',
+});
 
 // Native Tauri delivers a byte response as an ArrayBuffer; in-process test hosts deliver a Uint8Array.
 /** @param {unknown} data */

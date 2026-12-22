@@ -1,7 +1,8 @@
 import { getPageForItem, initPagination } from './pagination.js';
 import { DOMPurify } from '../lib.js';
 import { isMobile } from './RossAscends-mods.js';
-import { amount_gen, eventSource, event_types, getRequestHeaders, isConnectionValidationSuspended, max_context, online_status, setGenerationParamsFromPreset } from '../script.js';
+import { amount_gen, eventSource, event_types, isConnectionValidationSuspended, max_context, online_status, setGenerationParamsFromPreset } from '../script.js';
+import { downloadOllamaModel as downloadOllamaModelIpc } from './tauri/ipc/ai-generation-ipc.js';
 import { textgenerationwebui_settings as textgen_settings, textgen_types } from './textgen-settings.js';
 import { tokenizers } from './tokenizers.js';
 import { renderTemplateAsync } from './templates.js';
@@ -725,13 +726,9 @@ async function downloadOllamaModel() {
 
         toastr.info('Download may take a while, please wait...', 'Working on it');
 
-        const response = await fetch('/api/backends/text-completions/ollama/download', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                name: name,
-                api_server: serverUrl,
-            }),
+        const response = await downloadOllamaModelIpc({
+            name: name,
+            api_server: serverUrl,
         });
 
         if (!response.ok) {
@@ -775,40 +772,7 @@ async function downloadTabbyModel() {
             return;
         }
 
-        const params = {
-            repo_id: repoId,
-            folder_name: downloadHtml.find('input[name="folder_name"]').val() || undefined,
-            revision: downloadHtml.find('input[name="revision"]').val() || undefined,
-            token: downloadHtml.find('input[name="hf_token"]').val() || undefined,
-        };
-
-        for (const suffix of ['include', 'exclude']) {
-            const patterns = downloadHtml.find(`textarea[name="tabby_download_${suffix}"]`).val().toString();
-            if (patterns) {
-                params[suffix] = patterns.split('\n');
-            }
-        }
-
-        // Params for the server side of ST
-        params.api_server = serverUrl;
-        params.api_type = textgen_settings.type;
-
-        toastr.info('Downloading. Check the Tabby console for progress reports.');
-
-        const response = await fetch('/api/backends/text-completions/tabby/download', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(params),
-        });
-
-        if (response.status === 403) {
-            toastr.error('The provided key has invalid permissions. Please use an admin key for downloading.');
-            return;
-        } else if (!response.ok) {
-            throw new Error(response.statusText);
-        }
-
-        toastr.success('Download complete.');
+        throw new Error('TabbyAPI model download is not implemented in the TauriTavern native backend.');
     } catch (err) {
         console.error(err);
         toastr.error('Failed to download HuggingFace model in TabbyAPI. Please try again.');

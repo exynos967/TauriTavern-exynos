@@ -1,6 +1,6 @@
 import { applyWindowBackdrop } from './window-backdrop.js';
 import { Fuse, localforage } from '../lib.js';
-import { characters, chat_metadata, eventSource, event_types, generateQuietPrompt, getCurrentChatId, getRequestHeaders, getThumbnailUrl, saveMetadata, saveSettingsDebounced, this_chid } from '../script.js';
+import { characters, chat_metadata, eventSource, event_types, generateQuietPrompt, getCurrentChatId, getThumbnailUrl, saveMetadata, saveSettingsDebounced, this_chid } from '../script.js';
 import { saveMetadataDebounced } from './extensions.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -15,6 +15,20 @@ import { consumeStartupPrefetch, startStartupPrefetch } from './tauri/startup/st
 import { buildThumbnailUrl } from '../tauri/main/context/asset-path-helpers.js';
 import { cloneTemplateElement } from './templates.js';
 import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
+import {
+    assignImageToFolder,
+    createImageFolder,
+    deleteBackground,
+    deleteImageFolder,
+    getAllImageMetadata,
+    listBackgroundFolders,
+    listBackgrounds,
+    renameBackground,
+    setImageFolderThumbnails,
+    unassignImageFromFolder,
+    updateImageFolder,
+    uploadBackground as uploadBackgroundIpc,
+} from './tauri/ipc/resource-ipc.js';
 
 const BG_METADATA_KEY = 'custom_background';
 const LIST_METADATA_KEY = 'chat_backgrounds';
@@ -635,15 +649,7 @@ async function onRenameBackgroundClick(e) {
         return;
     }
 
-    const data = { old_bg: bgNames.oldBg, new_bg: bgNames.newBg };
-    const response = await fetch('/api/backgrounds/rename', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(data),
-        cache: 'no-cache',
-    });
-
-    await requireOkResponse(response, 'Rename background');
+    await renameBackground({ oldBg: bgNames.oldBg, newBg: bgNames.newBg });
     await getBackgrounds();
     highlightNewBackground(bgNames.newBg);
 }
@@ -829,14 +835,7 @@ function renderChatBackgrounds(backgrounds) {
 }
 
 async function fetchSystemBackgroundsPayload() {
-    const response = await fetch('/api/backgrounds/all', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-    });
-    await requireOkResponse(response, 'Load backgrounds');
-
-    const { images, config } = await response.json();
+    const { images, config } = await listBackgrounds();
     if (!Array.isArray(images)) {
         throw new Error('Invalid backgrounds response: images must be an array');
     }
@@ -865,14 +864,7 @@ export async function refreshSystemBackgroundEntries() {
 }
 
 async function fetchBackgroundMetadataPayload() {
-    const response = await fetch('/api/image-metadata/all', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ prefix: 'backgrounds/' }),
-    });
-    await requireOkResponse(response, 'Load image metadata');
-
-    return response.json();
+    return getAllImageMetadata('backgrounds/');
 }
 
 function applyBackgroundMetadataPayload(data) {
@@ -885,14 +877,7 @@ function applyBackgroundMetadataPayload(data) {
 }
 
 async function fetchBackgroundFoldersPayload() {
-    const response = await fetch('/api/backgrounds/folders', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-    });
-    await requireOkResponse(response, 'Load background folders');
-
-    return response.json();
+    return listBackgroundFolders();
 }
 
 async function applyBackgroundFoldersPayload(data) {
@@ -917,12 +902,7 @@ async function applyBackgroundFoldersPayload(data) {
         }
     }
     if (thumbnailUpdates.length > 0) {
-        const thumbnailResponse = await fetch('/api/image-metadata/folders/set-thumbnails', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ updates: thumbnailUpdates }),
-        });
-        await requireOkResponse(thumbnailResponse, 'Set background folder thumbnails');
+        await setImageFolderThumbnails(thumbnailUpdates);
     }
 
     renderFolderGrid();
@@ -1205,15 +1185,11 @@ async function selectFoldersForGroupAction(headingText) {
  */
 async function updateFolderAssignments(bgFiles, folderId, isRemove) {
     const paths = bgFiles.map(getBackgroundRelativePath);
-    const endpoint = isRemove ? '/api/image-metadata/folders/unassign' : '/api/image-metadata/folders/assign';
-
-    const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: folderId, paths }),
-    });
-
-    await requireOkResponse(response, isRemove ? 'Unassign backgrounds from folder' : 'Assign backgrounds to folder');
+    if (isRemove) {
+        await unassignImageFromFolder({ id: folderId, paths });
+    } else {
+        await assignImageToFolder({ id: folderId, paths });
+    }
 
     for (const bgFile of bgFiles) {
         const currentFolderIds = imageFolderMap[bgFile] || [];
@@ -1327,14 +1303,7 @@ async function onCreateFolder() {
     if (!name || !name.trim()) return;
 
     try {
-        const response = await fetch('/api/image-metadata/folders/create', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name: name.trim() }),
-        });
-        await requireOkResponse(response, 'Create background folder');
-
-        const folder = await response.json();
+        const folder = await createImageFolder(name.trim());
         folderList.push(folder);
         renderFolderGrid();
         toastr.success(t`Folder created: ${folder.name}`);
@@ -1356,12 +1325,7 @@ async function onRenameFolder(folderId) {
     if (!newName || !newName.trim() || newName.trim() === folder.name) return;
 
     try {
-        const response = await fetch('/api/image-metadata/folders/update', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ id: folderId, name: newName.trim() }),
-        });
-        await requireOkResponse(response, 'Rename background folder');
+        await updateImageFolder({ id: folderId, name: newName.trim() });
 
         folder.name = newName.trim();
         renderFolderGrid();
@@ -1384,12 +1348,7 @@ async function onDeleteFolder(folderId) {
     if (!confirm) return;
 
     try {
-        const response = await fetch('/api/image-metadata/folders/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ id: folderId }),
-        });
-        await requireOkResponse(response, 'Delete background folder');
+        await deleteImageFolder(folderId);
 
         folderList = folderList.filter(f => f.id !== folderId);
         // Clean imageFolderMap
@@ -1492,12 +1451,7 @@ async function onSetFolderCover(bgFile) {
     if (!activeFolderId) return;
 
     try {
-        const response = await fetch('/api/image-metadata/folders/update', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ id: activeFolderId, thumbnailFile: bgFile }),
-        });
-        await requireOkResponse(response, 'Set background folder cover');
+        await updateImageFolder({ id: activeFolderId, thumbnailFile: bgFile });
 
         const folder = folderList.find(f => f.id === activeFolderId);
         if (folder) {
@@ -1639,15 +1593,7 @@ export async function applyGlobalBackground(bg) {
 }
 
 async function delBackground(bg) {
-    const response = await fetch('/api/backgrounds/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            bg: bg,
-        }),
-    });
-
-    await requireOkResponse(response, 'Delete background');
+    await deleteBackground(bg);
 }
 
 /**
@@ -1736,16 +1682,7 @@ async function uploadBackground(formData) {
             return;
         }
 
-        const response = await fetch('/api/backgrounds/upload', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-            body: formData,
-            cache: 'no-cache',
-        });
-
-        await requireOkResponse(response, 'Upload background');
-
-        bg = await response.text();
+        bg = await uploadBackgroundIpc(formData);
     } catch (error) {
         console.error('Error uploading background:', error);
         return;

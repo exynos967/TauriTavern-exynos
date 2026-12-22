@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -1119,15 +1118,27 @@ async fn character_auto_suffixed_rename_locks_actual_resolved_target_stem() {
         "auto-suffixed rename must target resolved stem `{auto_bob1}`"
     );
     assert!(
-        try_lock_host_variable_scope_now(&character_scope_lock_key(auto_bob1)).is_none(),
+        try_lock_host_variable_scope_now(
+            &fixture.host_scope_coordinator,
+            &character_scope_lock_key(auto_bob1)
+        )
+        .is_none(),
         "resolved target stem lock `2_character:{auto_bob1}` MUST be held during rename_to_exact_stem"
     );
     assert!(
-        try_lock_host_variable_scope_now(&character_scope_lock_key(auto_alice)).is_none(),
+        try_lock_host_variable_scope_now(
+            &fixture.host_scope_coordinator,
+            &character_scope_lock_key(auto_alice)
+        )
+        .is_none(),
         "source stem lock `2_character:{auto_alice}` MUST be held during rename_to_exact_stem"
     );
     assert!(
-        try_lock_host_variable_scope_now(&character_scope_lock_key(auto_bob)).is_some(),
+        try_lock_host_variable_scope_now(
+            &fixture.host_scope_coordinator,
+            &character_scope_lock_key(auto_bob)
+        )
+        .is_some(),
         "un-suffixed `{auto_bob}` lock should NOT be held when collision resolved to `{auto_bob1}`"
     );
 
@@ -1138,36 +1149,37 @@ async fn character_auto_suffixed_rename_locks_actual_resolved_target_stem() {
         .expect("auto rename completes cleanly after barrier release");
     assert_eq!(renamed_dto.avatar, format!("{auto_bob1}.png"));
     assert!(
-        try_lock_host_variable_scope_now(&character_scope_lock_key(auto_bob1)).is_some(),
+        try_lock_host_variable_scope_now(
+            &fixture.host_scope_coordinator,
+            &character_scope_lock_key(auto_bob1)
+        )
+        .is_some(),
         "resolved target stem lock MUST be released after rename completes"
     );
 }
 
 #[tokio::test]
-async fn character_delete_reports_both_sql_failure_and_png_rollback_failure() {
+async fn character_delete_sql_failure_leaves_row_and_avatar_png_untouched() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
 
-    // R9-17 (P2-R8-02): Delete SQL failure + PNG rollback failure MUST report BOTH errors.
-    let del_double_fail = "DeleteDoubleFailR8";
-    save_test_character(
-        &fixture.character_repository,
-        del_double_fail,
-        "",
-        json!({}),
-    )
-    .await;
+    // Under SQLite sole truth, `delete` commits SQLite FIRST before removing the disk avatar PNG,
+    // so a SQLite delete failure leaves BOTH the SQLite row and the disk avatar PNG 100% intact.
+    let del_fail_char = "DeleteSqlFailR9";
+    save_test_character(&fixture.character_repository, del_fail_char, "", json!({})).await;
     let chars_dir = temp.path().join("default-user").join("characters");
+    let avatar_path = chars_dir.join(format!("{del_fail_char}.png"));
+    let orig_avatar_bytes = std::fs::read(&avatar_path).expect("read original avatar png");
 
     fixture
         .sqlite_library
         .write_async(|conn| {
             conn.execute_batch(
-                "CREATE TRIGGER trg_double_fail_delete_r8
+                "CREATE TRIGGER trg_fail_delete_r9
                  BEFORE DELETE ON characters
-                 WHEN OLD.avatar = 'DeleteDoubleFailR8.png'
+                 WHEN OLD.avatar = 'DeleteSqlFailR9.png'
                  BEGIN
-                     SELECT RAISE(ABORT, 'simulated sql delete failure r8');
+                     SELECT RAISE(ABORT, 'simulated sql delete failure r9');
                  END;",
             )
             .unwrap();
@@ -1176,62 +1188,25 @@ async fn character_delete_reports_both_sql_failure_and_png_rollback_failure() {
         .await
         .unwrap();
 
-    // Deterministic cross-platform fault synchronization:
-    // Hold an independent SQLite IMMEDIATE write transaction so `SqliteCharacterRepository::delete()`
-    // invokes our writer connection's `busy_handler` strictly AFTER `fs::rename(file_path, staged_path)`
-    // has completed. Inside the busy handler, remove the staged `.tauritavern-*.tmp` file and roll
-    // back the blocker transaction so the `BEFORE DELETE` trigger fires and rollback `fs::rename`
-    // deterministically fails with `NotFound` across macOS, Linux, and Windows (zero polling, zero EISDIR).
-    let lock_conn = tt_adapter_storage_core::sqlite::rusqlite::Connection::open(
-        fixture.sqlite_library.db_path(),
-    )
-    .expect("open independent SQLite lock connection");
-    lock_conn
-        .execute_batch("BEGIN IMMEDIATE;")
-        .expect("acquire SQLite write lock");
-
-    let removed_staged = Arc::new(AtomicBool::new(false));
-    let removed_flag = Arc::clone(&removed_staged);
-    let chars_dir_for_hook = chars_dir.clone();
-    fixture
-        .sqlite_library
-        .write_async(move |conn| {
-            let mut held_lock = Some(lock_conn);
-            conn.busy_handler(Some(move |_retries| {
-                if let Some(blocker) = held_lock.take() {
-                    for entry in std::fs::read_dir(&chars_dir_for_hook).unwrap().flatten() {
-                        if entry.file_name().to_str().is_some_and(|name| {
-                            name.starts_with(".tauritavern-") && name.ends_with(".tmp")
-                        }) {
-                            std::fs::remove_file(entry.path()).unwrap();
-                            removed_flag.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    let _ = blocker.execute_batch("ROLLBACK;");
-                    drop(blocker);
-                    return true;
-                }
-                false
-            }))
-            .expect("register deterministic busy_handler");
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-    let double_del_err = fixture
+    let err = fixture
         .character_repository
-        .delete(del_double_fail, false)
+        .delete(del_fail_char, false)
         .await
-        .expect_err("double delete failure MUST return combined error");
+        .expect_err("SQLite delete failure MUST return error");
     assert!(
-        removed_staged.load(Ordering::SeqCst),
-        "busy_handler must have deterministically intercepted and removed the staged PNG"
+        err.to_string().contains("simulated sql delete failure r9"),
+        "unexpected error: {err}"
     );
-    let double_del_msg = double_del_err.to_string();
+    assert_eq!(
+        std::fs::read(&avatar_path).expect("avatar png must remain intact on disk"),
+        orig_avatar_bytes
+    );
     assert!(
-        double_del_msg.contains("simulated sql delete failure r8")
-            && double_del_msg.contains("additionally restoring staged PNG"),
-        "delete error MUST report BOTH SQL failure AND PNG rollback failure, got: {double_del_msg}"
+        fixture
+            .character_repository
+            .find_by_name(del_fail_char)
+            .await
+            .is_ok(),
+        "SQLite character row must remain intact after rolled-back delete"
     );
 }

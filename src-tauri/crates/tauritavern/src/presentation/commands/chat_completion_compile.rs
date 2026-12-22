@@ -4,24 +4,24 @@ use serde_json::Value;
 use crate::app::AppState;
 use crate::presentation::commands::helpers::map_command_error;
 use crate::presentation::errors::CommandError;
+use tt_application::services::compiled_turn_coordinator::ResolvedCompileScopes;
 use tt_application::services::context_compiler_service::{
-    CompileChatContextRequest, CompiledContext,
+    CompileChatContextInput, CompiledContext,
 };
-use tt_application::services::prompt_template_service::{
-    advance_host_scope_revision, character_scope_lock_key, chat_scope_lock_key,
-    global_scope_lock_key, lock_host_variable_scopes, preset_scope_lock_key,
+use tt_contracts::context_compiler::{
+    ChatMetadataOverridesDto, CompilationMode, ExtensionPromptDto, ForcedWorldInfoEntryDto,
 };
-use tt_contracts::context_compiler::{CompilationMode, ExtensionPromptDto};
 use tt_contracts::prompt_template::CommittedScopeUpdateDto;
 use tt_domain::models::agent::AgentChatRef;
-use tt_domain::models::settings::revision::GlobalVariablesUpdate;
 use tt_domain::models::world_info::WorldBookScope;
 use tt_ports::repositories::chat_state_repository::ChatStateCommitOutcome;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompileChatContextDto {
-    pub chat_ref: AgentChatRef,
+    #[serde(default)]
+    pub chat_ref: Option<AgentChatRef>,
+    #[serde(default)]
     pub stable_chat_id: String,
     #[serde(default = "default_generation_type")]
     pub generation_type: String,
@@ -69,6 +69,50 @@ pub struct CompileChatContextDto {
     pub continue_mode: bool,
     #[serde(default)]
     pub character_id: Option<String>,
+    #[serde(default)]
+    pub inline_messages: Option<Vec<Value>>,
+    #[serde(default)]
+    pub inline_header_meta: Option<Value>,
+    #[serde(default)]
+    pub group_generation_mode: Option<u8>,
+    #[serde(default)]
+    pub group_join_prefix: Option<String>,
+    #[serde(default)]
+    pub group_join_suffix: Option<String>,
+    #[serde(default)]
+    pub group_member_character_ids: Vec<String>,
+    #[serde(default)]
+    pub group_nudge_prompt: Option<String>,
+    #[serde(default)]
+    pub tool_token_overhead: usize,
+    #[serde(default)]
+    pub strip_old_tool_calls: bool,
+    #[serde(default)]
+    pub literal_tail_prompt: Option<String>,
+    #[serde(default)]
+    pub prompt_bias: Option<String>,
+    #[serde(default)]
+    pub prompt_bias_is_user: bool,
+    #[serde(default)]
+    pub continue_prefill: bool,
+    #[serde(default)]
+    pub forced_world_info_refs: Vec<ForcedWorldInfoEntryDto>,
+    #[serde(default)]
+    pub chat_metadata_overrides: Option<ChatMetadataOverridesDto>,
+    #[serde(default)]
+    pub names_behavior: Option<i32>,
+    #[serde(default)]
+    pub accepts_images: Option<bool>,
+    #[serde(default)]
+    pub reasoning_prefix: Option<String>,
+    #[serde(default)]
+    pub reasoning_suffix: Option<String>,
+    #[serde(default)]
+    pub reasoning_separator: Option<String>,
+    #[serde(default)]
+    pub reasoning_add_to_prompts: Option<bool>,
+    #[serde(default)]
+    pub reasoning_max_additions: Option<usize>,
 }
 
 fn default_generation_type() -> String {
@@ -79,15 +123,13 @@ fn default_true() -> bool {
     true
 }
 
-fn chat_locator_lock_key(character_id: &str, file_name: &str) -> String {
-    format!("chat_locator:{}:{}", character_id.trim(), file_name.trim())
-}
-
 pub(crate) fn into_compile_request(
     dto: CompileChatContextDto,
     read_only_preview: bool,
-) -> CompileChatContextRequest {
-    CompileChatContextRequest {
+) -> CompileChatContextInput {
+    let effective_preview =
+        read_only_preview || dto.inline_messages.is_some() || dto.chat_ref.is_none();
+    CompileChatContextInput {
         chat_ref: dto.chat_ref,
         stable_chat_id: dto.stable_chat_id,
         generation_type: dto.generation_type,
@@ -103,7 +145,7 @@ pub(crate) fn into_compile_request(
             .map(|name| (WorldBookScope::Global, name))
             .collect(),
         compilation_mode: dto.compilation_mode,
-        read_only_preview,
+        read_only_preview: effective_preview,
         agent_system_prompt: None,
         agent_task_prompt: None,
         cache_scope_suffix: None,
@@ -120,12 +162,29 @@ pub(crate) fn into_compile_request(
         impersonate_prompt: dto.impersonate_prompt,
         continue_mode: dto.continue_mode,
         character_id: dto.character_id,
+        inline_messages: dto.inline_messages,
+        inline_header_meta: dto.inline_header_meta,
+        group_generation_mode: dto.group_generation_mode,
+        group_join_prefix: dto.group_join_prefix,
+        group_join_suffix: dto.group_join_suffix,
+        group_member_character_ids: dto.group_member_character_ids,
+        group_nudge_prompt: dto.group_nudge_prompt,
+        tool_token_overhead: dto.tool_token_overhead,
+        strip_old_tool_calls: dto.strip_old_tool_calls,
+        literal_tail_prompt: dto.literal_tail_prompt,
+        prompt_bias: dto.prompt_bias,
+        prompt_bias_is_user: dto.prompt_bias_is_user,
+        continue_prefill: dto.continue_prefill,
+        forced_world_info_refs: dto.forced_world_info_refs,
+        chat_metadata_overrides: dto.chat_metadata_overrides,
+        names_behavior: dto.names_behavior,
+        accepts_images: dto.accepts_images,
+        reasoning_prefix: dto.reasoning_prefix,
+        reasoning_suffix: dto.reasoning_suffix,
+        reasoning_separator: dto.reasoning_separator,
+        reasoning_add_to_prompts: dto.reasoning_add_to_prompts,
+        reasoning_max_additions: dto.reasoning_max_additions,
     }
-}
-
-pub(crate) struct ResolvedCompileScopes {
-    pub(crate) stable_chat_id: String,
-    pub(crate) _guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 pub(crate) async fn resolve_compile_identities_and_locks(
@@ -133,80 +192,36 @@ pub(crate) async fn resolve_compile_identities_and_locks(
     preview: bool,
     app_state: &AppState,
 ) -> Result<ResolvedCompileScopes, CommandError> {
-    // Resolve and freeze the canonical `(chat_key, character_stem, preset_name)` ONCE BEFORE
-    // acquiring cross-service locks, computing workspace keys, or calling `compile_chat_context`
-    // so lock keys, workspace keys, character lookup, and preset loading (including `Default`)
-    // can NEVER diverge (P1-R4-06, P1-R5-05, P1-R6-04, P1-R6-05).
-    let (chat_key, char_stem, frozen_preset) = app_state
+    let effective_chat_ref = if dto.inline_messages.is_some() {
+        None
+    } else {
+        dto.chat_ref.as_ref()
+    };
+    let error_context = if effective_chat_ref.is_none() {
+        "Failed to resolve inline compile scope identities"
+    } else {
+        "Failed to resolve compile scope identities"
+    };
+    let resolved = app_state
         .services
         .runtime
-        .context_compiler_service
-        .resolve_compile_scope_lock_identities(
-            &dto.chat_ref,
+        .compiled_turn_coordinator
+        .resolve_and_lock_compile_scopes(
+            effective_chat_ref,
             Some(&dto.stable_chat_id),
             dto.character_id.as_deref(),
             dto.active_character_name.as_deref(),
             dto.preset_name.as_deref(),
             dto.inline_preset.as_ref(),
+            preview,
         )
         .await
-        .map_err(map_command_error(
-            "Failed to resolve compile scope identities",
-        ))?;
-    let trimmed_chat_key = chat_key.trim().to_string();
-    if trimmed_chat_key.is_empty() {
-        return Err(CommandError::BadRequest(
-            "Unable to resolve authoritative stableChatId for context compilation".to_string(),
-        ));
-    }
-    dto.stable_chat_id = trimmed_chat_key.clone();
-    if dto
-        .character_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty)
-        && let Some(ref stem) = char_stem
-    {
-        dto.character_id = Some(stem.clone());
-    }
-    if dto.inline_preset.is_none()
-        && dto
-            .preset_name
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        && let Some(ref preset) = frozen_preset
-    {
-        dto.preset_name = Some(preset.clone());
-    }
-    let mut keys = vec![
-        chat_scope_lock_key(&trimmed_chat_key),
-        global_scope_lock_key(),
-    ];
-    if let AgentChatRef::Character {
-        character_id,
-        file_name,
-    } = &dto.chat_ref
-        && !character_id.trim().is_empty()
-        && !file_name.trim().is_empty()
-    {
-        keys.push(chat_locator_lock_key(character_id, file_name));
-    }
-    if let Some(ref stem) = char_stem {
-        keys.push(character_scope_lock_key(stem));
-    }
-    if let Some(ref preset) = frozen_preset {
-        keys.push(preset_scope_lock_key(preset));
-    }
-    let guards = if preview {
-        Vec::new()
-    } else {
-        lock_host_variable_scopes(&keys).await
-    };
-    Ok(ResolvedCompileScopes {
-        stable_chat_id: trimmed_chat_key,
-        _guards: guards,
-    })
+        .map_err(map_command_error(error_context))?;
+
+    dto.stable_chat_id = resolved.stable_chat_id.clone();
+    dto.character_id = resolved.character_id.clone();
+    dto.preset_name = resolved.preset_name.clone();
+    Ok(resolved)
 }
 
 pub(crate) async fn commit_compiled_context_state_and_scopes(
@@ -215,111 +230,11 @@ pub(crate) async fn commit_compiled_context_state_and_scopes(
     preview: bool,
     compiled: &CompiledContext,
 ) -> Result<(ChatStateCommitOutcome, Vec<CommittedScopeUpdateDto>), CommandError> {
-    let mut committed_scopes = Vec::new();
-    let committed = if preview {
-        ChatStateCommitOutcome::default()
-    } else {
-        let chat_key = stable_chat_id.trim();
-        let chat_scope_key = if chat_key.is_empty() {
-            String::new()
-        } else if compiled.is_live_tail_bound {
-            format!("chat:{chat_key}")
-        } else if let Some(binding) = compiled
-            .state_binding
-            .as_ref()
-            .filter(|b| b.bind_chat_state_pointer)
-        {
-            format!(
-                "chat:{chat_key}:floor:{}:{}",
-                binding.message_index, binding.swipe_id
-            )
-        } else {
-            String::new()
-        };
-        let msg_scope_key = if let (Some(_), Some(binding)) =
-            (&compiled.next_message_variables, &compiled.state_binding)
-            && !chat_key.is_empty()
-        {
-            format!(
-                "message:{chat_key}:{}:{}",
-                binding.message_index, binding.swipe_id
-            )
-        } else {
-            String::new()
-        };
-
-        let global_update = (!compiled.next_global_variable_ops.is_empty())
-            .then(|| GlobalVariablesUpdate::Patch(compiled.next_global_variable_ops.clone()));
-        let outcome = app_state
-            .services
-            .runtime
-            .chat_state_service
-            .commit_compiled_context_state(
-                compiled.state_binding.clone(),
-                &compiled.effective_state,
-                compiled.next_variables.clone(),
-                compiled.next_scene_working_set.clone(),
-                global_update,
-            )
-            .await?;
-
-        if outcome.state.is_some() && !chat_scope_key.is_empty() {
-            let rev = advance_host_scope_revision(&chat_scope_key);
-            committed_scopes.push(CommittedScopeUpdateDto {
-                scope: "chat".to_string(),
-                scope_key: chat_scope_key,
-                revision: rev,
-                variables: compiled.next_variables.clone(),
-                resolved_message_id: compiled.state_binding.as_ref().map(|b| b.message_index),
-                resolved_swipe_id: compiled.state_binding.as_ref().map(|b| b.swipe_id),
-            });
-        }
-        if let (Some(msg_vars), Some(binding)) =
-            (&compiled.next_message_variables, &compiled.state_binding)
-            && !msg_scope_key.is_empty()
-        {
-            let rev = advance_host_scope_revision(&msg_scope_key);
-            committed_scopes.push(CommittedScopeUpdateDto {
-                scope: "message".to_string(),
-                scope_key: msg_scope_key,
-                revision: rev,
-                variables: msg_vars.clone(),
-                resolved_message_id: Some(binding.message_index),
-                resolved_swipe_id: Some(binding.swipe_id),
-            });
-        }
-        if let Some(ref globals) = outcome.global_variables {
-            let rev = advance_host_scope_revision("global");
-            committed_scopes.push(CommittedScopeUpdateDto {
-                scope: "global".to_string(),
-                scope_key: "global".to_string(),
-                revision: rev,
-                variables: globals.clone(),
-                resolved_message_id: None,
-                resolved_swipe_id: None,
-            });
-        }
-
-        let primary_committed = outcome.state.is_some()
-            || outcome.global_variables.is_some()
-            || (compiled.next_message_variables.is_some() && compiled.state_binding.is_some());
-        let aux_committed = app_state
-            .services
-            .runtime
-            .context_compiler_service
-            .persist_auxiliary_variable_mutations(compiled)
-            .await
-            .map_err(|err| {
-                if primary_committed {
-                    CommandError::InternalServerError(format!(
-                        "generation_commit.partial_state_committed: auxiliary variable commit failed after primary state commit: {err}"
-                    ))
-                } else {
-                    CommandError::from(err)
-                }
-            })?;
-        committed_scopes.extend(aux_committed);
-        outcome
-    };
-    Ok((committed, committed_scopes))
+    let outcome = app_state
+        .services
+        .runtime
+        .compiled_turn_coordinator
+        .commit_compiled_context_state_and_scopes(stable_chat_id, preview, compiled)
+        .await?;
+    Ok((outcome.state_commit, outcome.committed_scopes))
 }

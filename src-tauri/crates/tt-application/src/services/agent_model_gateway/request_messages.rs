@@ -15,7 +15,7 @@ use tt_domain::models::agent::{
 };
 use tt_domain::models::tool::{ToolId, ToolInvocation};
 
-pub(crate) fn canonical_request_messages(
+pub fn canonical_request_messages(
     messages: Vec<Value>,
 ) -> Result<Vec<AgentModelMessage>, ApplicationError> {
     // Call IDs can repeat across Session runs.
@@ -139,11 +139,17 @@ fn tool_result(
 
 fn tool_call(item: Value) -> Result<ToolInvocation, String> {
     let canonical = CanonicalToolCall::from_openai_value_strict(item, TOOL_CALL_STRUCTURE_KEYS)?;
+    let mut fields = canonical.extra;
+    if let Some(signature) = canonical.signature {
+        fields
+            .entry("signature".to_string())
+            .or_insert(Value::String(signature));
+    }
     Ok(ToolInvocation {
         call_id: canonical.id,
         tool_id: ToolId::prompt(canonical.name).map_err(|error| error.to_string())?,
         arguments: canonical.arguments,
-        provider_metadata: metadata_with_fields(Map::new(), canonical.extra),
+        provider_metadata: metadata_with_fields(Map::new(), fields),
     })
 }
 

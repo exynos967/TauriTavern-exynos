@@ -29,23 +29,28 @@ test('deleting characters keeps a shared lorebook until its last user is deleted
     let listReads = 0;
     const notices = [];
     window.toastr.success = message => notices.push(message);
-    stubWindowInvoke(window, {
+    const toCharacterDto = character => ({
+        ...character,
+        extensions: character.data?.extensions,
+        json_data: character.json_data ?? null,
+    });
+    const restoreInvoke = stubWindowInvoke(window, {
         ...createByteCommitHandlers('settings', () => ({ tauritavern_settings_revision: { token: 'saved' } })),
         delete_world_info: ({ dto }) => { worlds.delete(dto.name); },
+        delete_character: ({ dto }) => {
+            characters = characters.filter(character => character.avatar !== `${dto.name}.png` && character.name !== dto.name);
+        },
+        get_all_characters: () => (++listReads === 1 ? [] : characters.map(toCharacterDto)),
+        group_handle: ({ request }, options, fallback) => {
+            if (request?.action === 'get_all') return [];
+            return fallback('group_handle', { request }, options);
+        },
+        get_sillytavern_settings: () => encodeJson({ world_names: [...worlds] }),
     });
-    window.fetch = async (url, options) => {
-        const body = options?.body ? JSON.parse(options.body) : undefined;
-        switch (url) {
-            case '/api/characters/delete':
-                characters = characters.filter(character => character.avatar !== body.avatar_url);
-                return window.Response.json({ ok: true });
-            case '/api/characters/all':
-                return window.Response.json(++listReads === 1 ? [] : characters);
-            case '/api/groups/all': return window.Response.json([]);
-            case '/api/settings/get': return window.Response.json({ world_names: [...worlds] });
-            default: throw new Error(`Unexpected request: ${url}`);
-        }
-    };
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.world_info.charLore = [{ name: 'Bob', extraBooks: ['Shared'] }];
     main.characters.push(...characters);
@@ -73,14 +78,15 @@ test('editing after a backend lorebook update preserves the new document', async
     const oldDocument = { entries: { 0: entry(0, 'old content') } };
     const newDocument = { entries: { 0: entry(0, 'new content'), 1: entry(1, 'new entry') } };
     let saved;
-    stubWindowInvoke(window, {
+    const restoreInvoke = stubWindowInvoke(window, {
         ...createWorldInfoOpenHandlers(() => ({ bytes: encodeJson(newDocument), revision: 2 })),
         ...createByteCommitHandlers('world_info', ({ text }) => { saved = JSON.parse(text).data; return { revision: 3 }; }),
+        get_sillytavern_settings: () => encodeJson({ world_names: ['Book'] }),
     });
-    window.fetch = async (url) => {
-        if (url === '/api/settings/get') return new window.Response(JSON.stringify({ world_names: ['Book'] }));
-        throw new Error(`Unexpected request: ${url}`);
-    };
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.initWorldInfo();
     $('#world_editor_select').val('0');
@@ -192,9 +198,7 @@ test('performance HUD keeps world info byte commits intact', async () => {
         close();
     });
     const { createInvokeService } = (await load('tauri/main/services/invokes/invoke-service.js'));
-    const { createRouteRegistry } = (await load('tauri/main/router.js'));
-    const { jsonResponse } = (await load('tauri/main/http-utils.js'));
-    const { registerWorldInfoRoutes } = (await load('tauri/main/routes/worldinfo-routes.js'));
+    const { commitWorldInfoText } = (await load('tauri/main/services/world-info/world-info-ipc.js'));
     const { installPerfHud } = (await load('tauri/main/perf/perf-hud.js'));
     const frames = [];
     let saved;
@@ -202,23 +206,26 @@ test('performance HUD keeps world info byte commits intact', async () => {
         policies: {},
         async invoke(command, args, options) {
             switch (command) {
-                case 'begin_world_info_commit': return { sessionId: 'world', maxFrameBytes: 11 };
-                case 'append_world_info_commit_chunk': {
+                case 'begin_chunked_commit':
+                    expect(args?.request?.domain).toBe('world_info');
+                    return { sessionId: 'world', maxFrameBytes: 11 };
+                case 'append_chunked_commit_chunk': {
+                    expect(options?.headers?.['commit-domain']).toBe('world_info');
                     frames.push(new Uint8Array(args));
                     return Number(options?.headers?.offset) + args.byteLength;
                 }
-                case 'finish_world_info_commit': saved = decodeFrames(frames); return;
+                case 'finish_chunked_commit':
+                    expect(args?.request?.domain).toBe('world_info');
+                    saved = decodeFrames(frames);
+                    return;
                 default: throw new Error(`Unexpected command ${command}`);
             }
         },
     });
-    const router = createRouteRegistry();
-    registerWorldInfoRoutes(router, service, { jsonResponse });
     hud = installPerfHud({ context: service });
     hud.enable();
     const body = '{"name":"Book","data":{"entries":{},"text":"你好 👋"}}';
-    const response = await router.handle({ method: 'POST', path: '/api/worldinfo/edit', body });
-    expect(response.status).toBe(200);
+    await commitWorldInfoText(service.invokeTransport, body);
     expect(saved).toBe(body);
 });
 
@@ -287,7 +294,8 @@ test('A-04: createNewWorldInfo passes expectedRevision=0 and rejects concurrent 
 
     const books = new Map();
     const seenExpected = [];
-    stubWindowInvoke(window, {
+    const restoreInvoke = stubWindowInvoke(window, {
+        normalize_world_info_name: ({ dto }) => ({ name: dto.name }),
         ...createByteCommitHandlers('world_info', ({ metadata, text }) => {
             seenExpected.push(metadata?.expectedRevision);
             const { name, data } = JSON.parse(text);
@@ -299,17 +307,12 @@ test('A-04: createNewWorldInfo passes expectedRevision=0 and rejects concurrent 
             books.set(name, { data, revision: nextRevision });
             return { revision: nextRevision };
         }),
+        get_sillytavern_settings: () => encodeJson({ world_names: [...books.keys()] }),
     });
-    window.fetch = async (url, init) => {
-        if (url === '/api/worldinfo/sanitize-name') {
-            const body = JSON.parse(init?.body ?? '{}');
-            return window.Response.json({ name: body.name });
-        }
-        if (url === '/api/settings/get') {
-            return window.Response.json({ world_names: [...books.keys()] });
-        }
-        throw new Error(`Unexpected request: ${url}`);
-    };
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     const first = await worldInfo.createNewWorldInfo('RaceBook');
@@ -338,7 +341,7 @@ test('A-05: stale deleteWorldInfo passes tracked revision, rejects 409, and keep
         ['GuardedDelete', { data: { entries: { 0: { uid: 0, content: 'v1' } } }, revision: 1 }],
     ]);
     const deleteAttempts = [];
-    stubWindowInvoke(window, {
+    const restoreInvoke = stubWindowInvoke(window, {
         ...createWorldInfoOpenHandlers(({ dto }) => {
             const book = remote.get(dto.name);
             if (!book) return null;
@@ -353,11 +356,12 @@ test('A-05: stale deleteWorldInfo passes tracked revision, rejects 409, and keep
             }
             remote.delete(dto.name);
         },
+        get_sillytavern_settings: () => encodeJson({ world_names: [...remote.keys()] }),
     });
-    window.fetch = async (url) => {
-        if (url === '/api/settings/get') return window.Response.json({ world_names: [...remote.keys()] });
-        throw new Error(`Unexpected request: ${url}`);
-    };
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     worldInfo.selected_world_info.push('GuardedDelete');
@@ -403,7 +407,7 @@ test('A-08: 409 conflict pauses auto-save retries without livelock and recovers 
     const commitCalls = [];
     const openCalls = [];
 
-    stubWindowInvoke(window, {
+    const restoreInvoke = stubWindowInvoke(window, {
         ...createWorldInfoOpenHandlers(({ dto }) => {
             openCalls.push(dto.name);
             const book = remote.get(dto.name);
@@ -421,11 +425,12 @@ test('A-08: 409 conflict pauses auto-save retries without livelock and recovers 
             remote.set(name, { data, revision: nextRevision });
             return { revision: nextRevision };
         }),
+        get_sillytavern_settings: () => encodeJson({ world_names: [...remote.keys()] }),
     });
-    window.fetch = async (url) => {
-        if (url === '/api/settings/get') return window.Response.json({ world_names: [...remote.keys()] });
-        throw new Error(`Unexpected request: ${url}`);
-    };
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     worldInfo.initWorldInfo();

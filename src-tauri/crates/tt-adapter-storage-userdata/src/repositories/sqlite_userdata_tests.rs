@@ -237,25 +237,28 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
         "find_all(true) must hit SQLite shallow_json without rewriting characters"
     );
 
-    // Cache serialized JSON pointer identity check.
-    let (shared, cached) = repo
-        .find_shared_with_cached_json("Alice")
-        .await
-        .expect("find shared");
-    assert!(cached.is_none());
-    let json_arc = Arc::new("{\"cached\":true}".to_string());
+    // Verify disk PNG is a pure avatar (no chara/ccv3 chunks) and export round-trips metadata.
+    let disk_png = std::fs::read(chars_dir.join("Alice.png")).expect("read Alice avatar png");
     assert!(
-        repo.cache_serialized_json("Alice", &shared, Arc::clone(&json_arc))
-            .await
+        crate::png_card_metadata::read_character_data_from_png(&disk_png).is_err(),
+        "stored character disk PNG must be pure avatar without chara/ccv3 metadata"
     );
-    let (_, cached_hit) = repo
-        .find_shared_with_cached_json("Alice")
+    let stored_json = repo
+        .read_character_card_json("Alice")
         .await
-        .expect("find shared hit");
-    assert_eq!(
-        cached_hit.as_deref().map(String::as_str),
-        Some("{\"cached\":true}")
-    );
+        .expect("read stored card json");
+    let exported_png = repo
+        .export_character_png_bytes("Alice", &stored_json)
+        .await
+        .expect("export png bytes");
+    let round_tripped = crate::png_card_metadata::read_character_data_from_png(&exported_png)
+        .expect("read exported character png metadata");
+    let round_tripped_val: serde_json::Value =
+        serde_json::from_str(&round_tripped).expect("parse round-tripped json");
+    assert_eq!(round_tripped_val["spec"], "chara_card_v3");
+    assert_eq!(round_tripped_val["name"], "Alice");
+    assert_eq!(round_tripped_val["data"]["description"], "Curious explorer");
+    assert_eq!(round_tripped_val["data"]["first_mes"], "Hello!");
 
     // Rename moves chats to new owner_key atomically.
     let renamed = repo.rename("Alice", "Bob").await.expect("rename");
@@ -285,7 +288,9 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
 }
 
 #[tokio::test]
-async fn sqlite_character_rename_propagates_sql_compensation_rollback_failure() {
+async fn sqlite_character_rename_recovers_failed_old_avatar_delete_via_outbox() {
+    use crate::repositories::character_avatar_outbox::test_hooks::ScopedAvatarPublishFailure;
+
     let temp = tempfile::tempdir().expect("tempdir");
     let lib = open_test_library(temp.path());
     let chars_dir = temp.path().join("default-user").join("characters");
@@ -309,63 +314,46 @@ async fn sqlite_character_rename_propagates_sql_compensation_rollback_failure() 
     let old_png = chars_dir.join("Alpha.png");
     assert!(old_png.is_file());
 
-    // Install a SQLite trigger that ONLY fires during the rename compensation rollback
-    // (`DELETE FROM characters WHERE avatar = 'Beta.png'`), deterministically failing SQL rollback.
-    lib.with_write(|conn| {
-        conn.execute_batch(
-            "CREATE TRIGGER trg_fail_beta_rollback
-             BEFORE DELETE ON characters
-             WHEN OLD.avatar = 'Beta.png'
-             BEGIN
-                 SELECT RAISE(ABORT, 'simulated rollback tx failure');
-             END;",
-        )
-        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("create trigger", e))
-    })
-    .expect("install rollback failure trigger");
-
-    // Block deletion of `Alpha.png` so rename succeeds on SQL + new PNG write and then fails
-    // when deleting `old_path`, exercising the full compensation rollback path.
-    #[cfg(windows)]
-    let blocker = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1) // FILE_SHARE_READ only, prevents delete
-            .open(&old_png)
-            .unwrap()
-    };
-    // A read-only Unix directory would prevent staging Beta.png, before the
-    // transaction even starts. Fail only the removal of the original file.
-    #[cfg(not(windows))]
-    let repo = {
-        let mut repo = repo;
-        repo.blocked_rename_source = Some(old_png.clone());
-        repo
-    };
+    // Block deletion of `Alpha.png` via Outbox publish failure hook: SQLite commit point
+    // succeeds with both `Beta.png` write and `Alpha.png` delete durably queued in Outbox.
+    // `Beta.png` is published and cleared, while `Alpha.png` delete remains queued for recovery.
+    let fail_old = ScopedAvatarPublishFailure::persistent(
+        old_png.clone(),
+        "simulated locked old avatar delete failure",
+    );
 
     let err = repo
         .rename("Alpha", "Beta")
         .await
-        .expect_err("rename with locked old PNG + failing rollback tx must report both errors");
+        .expect_err("rename with blocked old PNG delete MUST surface publish failure");
+    assert!(err.to_string().contains("Alpha.png"), "{err}");
+    assert!(
+        chars_dir.join("Beta.png").is_file(),
+        "new Beta.png avatar is published"
+    );
+    assert!(
+        old_png.is_file(),
+        "blocked old Alpha.png remains until recovery"
+    );
 
-    #[cfg(windows)]
-    drop(blocker);
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("Failed to delete old character file"),
-        "missing original delete failure: {msg}"
+    // Once the filesystem lock clears, restarting / next operation reconciles the pending delete.
+    drop(fail_old);
+    let restarted = SqliteCharacterRepository::new(
+        Arc::clone(&lib),
+        chars_dir.clone(),
+        temp.path().join("default-user").join("default_avatar.png"),
+        Arc::new(PassThroughAvatarProcessor),
     );
+    let loaded = restarted
+        .find_by_name("Beta")
+        .await
+        .expect("Beta is readable and triggers restart outbox reconciliation");
+    assert_eq!(loaded.avatar, "Beta.png");
     assert!(
-        msg.contains("simulated rollback tx failure"),
-        "missing SQL compensation rollback failure context: {msg}"
+        !old_png.exists(),
+        "pending old Alpha.png delete must complete on recovery"
     );
-    assert!(old_png.is_file(), "original PNG must remain on disk");
-    assert!(
-        !chars_dir.join("Beta.png").exists(),
-        "staged PNG must be removed"
-    );
+    assert!(chars_dir.join("Beta.png").is_file());
 }
 
 #[tokio::test]

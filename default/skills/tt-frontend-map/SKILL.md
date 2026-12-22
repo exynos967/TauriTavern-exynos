@@ -12,7 +12,7 @@ The code you read from the page is the code the user is running.
 
 - **Fetching.** The app serves its frontend files as they are in the source tree. From the page, `await (await fetch('/scripts/world-info.js')).text()` returns that file as the user runs it.
 - **Missing paths.** In the installed app, a path that does not exist returns the app's HTML page with status 200, not a 404. Check that you got the file you asked for; for example, a `.js` file should not start with `<!DOCTYPE`.
-- **`/api/` paths** are requests to the backend, not files.
+- **Host IPC modules**, in `/scripts/tauri/ipc/`: direct typed IPC callers backed by `window.__TAURITAVERN__.invoke` (the legacy fake-HTTP `/api/*` bus has been retired).
 - **Large files.** Search in the page and return only the matching lines with their numbers, then read the range around a hit:
 
   ```js
@@ -32,7 +32,6 @@ The code you read from the page is the code the user is running.
 - **Upstream SillyTavern.** `/script.js` holds the core, generation and chat; `/scripts/` holds the features; `/scripts/extensions/<name>/` holds the built-in extensions. TauriTavern changes some of these files in place.
 - **TauriTavern host**, in `/tauri/main/`:
   - `bootstrap.js` starts the host and builds `window.__TAURITAVERN__`;
-  - `routes/` answers the page's `/api/*` requests by calling the Rust backend, one `<domain>-routes.js` file per area;
   - `api/` holds the page API modules;
   - `services/`, `adapters/` and `kernel/` hold chat rendering (ChatSurface), the embedded runtime, logging and the rest;
   - `compat/` holds the mobile compatibility code.

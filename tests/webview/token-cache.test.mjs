@@ -16,23 +16,32 @@ let fallback = false;
 let counted = [];
 const serverCounts = { 'model-a': 11, 'model-b': 29 };
 let serverModels = [];
-const ajax = window.jQuery.ajax;
-window.jQuery.ajax = options => {
-    if (options.url?.startsWith('/api/tokenizers/remote/textgenerationwebui/encode')) {
-        const { text, model } = JSON.parse(options.data);
+const originalSafeInvoke = window.__TAURITAVERN__.invoke.safeInvoke;
+window.__TAURITAVERN__.invoke.safeInvoke = async (command, args, options) => {
+    if (command === 'encode_text_completion_tokens') {
+        const dto = args?.dto ?? {};
+        const text = String(dto.text ?? '');
+        const model = String(dto.model ?? '');
         if (!text.startsWith(nonce)) {
-            return ajax(options);
+            return originalSafeInvoke(command, args, options);
         }
         serverModels.push(model);
-        queueMicrotask(() => options.success({ count: serverCounts[model], ids: [], fallback: false }));
-        return;
+        return { count: serverCounts[model], ids: [] };
     }
-    if (!options.url?.startsWith('/api/tokenizers/openai/count-batch')) {
-        return ajax(options);
+    if (command === 'count_openai_tokens_batch') {
+        const requests = Array.isArray(args?.dto?.requests) ? args.dto.requests : [];
+        const matched = requests.some((entry) => Array.isArray(entry?.messages) && entry.messages.some((m) => String(m?.content ?? '').startsWith(nonce)));
+        if (!matched) {
+            return originalSafeInvoke(command, args, options);
+        }
+        const token_counts = requests.map((entry) => {
+            const messages = Array.isArray(entry?.messages) ? entry.messages : [];
+            counted.push(...messages.map((message) => String(message.content ?? '').slice(nonce.length + 1)));
+            return messages.length * 5;
+        });
+        return { token_counts, fallback };
     }
-    const messages = JSON.parse(options.data);
-    counted.push(...messages.map(message => message.content.slice(nonce.length + 1)));
-    return Promise.resolve({ token_counts: messages.map(() => 5), fallback });
+    return originalSafeInvoke(command, args, options);
 };
 
 /** Counts the texts in the chat in use, and returns the texts the backend counted. */

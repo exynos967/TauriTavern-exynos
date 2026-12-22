@@ -1,23 +1,16 @@
 use serde_json::{Map, Value, json};
 use tt_contracts::context_compiler::CompilationMode;
-use tt_contracts::prompt_template::CommittedScopeUpdateDto;
 use tt_contracts::tavern_helper::{
     TavernChatContextDto, TavernGenerateConfigDto, TavernGenerateRawConfigDto,
     TavernGenerateResultDto, TavernStopGenerationResultDto,
 };
-use tt_domain::models::agent::AgentChatRef;
-use tt_domain::models::settings::revision::GlobalVariablesUpdate;
 use uuid::Uuid;
 
 use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
 use crate::errors::ApplicationError;
 use crate::services::context_compiler_service::{CompileChatContextRequest, CompiledContext};
-use crate::services::prompt_template_service::{
-    character_scope_lock_key, chat_scope_lock_key, current_host_variable_revision,
-    global_scope_lock_key, lock_host_variable_scopes, preset_scope_lock_key,
-};
 
-use super::{TavernHelperService, require_chat_ref, resolve_stable_chat_id};
+use super::{TavernHelperService, require_chat_ref};
 
 /// Uncommitted generation compilation result returned by `prepare_generate` so callers can
 /// perform endpoint authorization BEFORE persisting any variable/state side effects (P1-R3-11).
@@ -47,20 +40,6 @@ impl TavernHelperService {
         config: TavernGenerateConfigDto,
     ) -> Result<PreparedTavernGeneration, ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
-        let header = if ctx
-            .stable_chat_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-            || matches!(chat_ref, AgentChatRef::Group { .. })
-        {
-            None
-        } else {
-            let (header, _messages) = self.load_raw_chat_records(ctx).await?;
-            header
-        };
-        let stable_chat_id =
-            resolve_stable_chat_id(&chat_ref, ctx.stable_chat_id.as_deref(), header.as_ref())?;
         let explicit_preset = config
             .preset_name
             .as_deref()
@@ -68,45 +47,26 @@ impl TavernHelperService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let (_resolved_chat_key, char_stem, frozen_preset) = self
-            .context_compiler
-            .resolve_compile_scope_lock_identities(
-                &chat_ref,
-                Some(&stable_chat_id),
+
+        // Freeze canonical identities and acquire cross-service scope locks BEFORE capturing
+        // `base_clock` and reading variables/history inside `compile_chat_context`, then release
+        // before endpoint authorization (P1-R5-05, P1-R6-05).
+        let resolved_scopes = self
+            .compiled_turn_coordinator
+            .resolve_and_lock_compile_scopes(
+                Some(&chat_ref),
+                ctx.stable_chat_id.as_deref(),
                 ctx.character_id.as_deref(),
                 ctx.character_name.as_deref(),
                 explicit_preset.as_deref(),
                 config.inline_preset.as_ref(),
+                false,
             )
             .await?;
-        let compile_preset_name = if config.inline_preset.is_none() && explicit_preset.is_none() {
-            // Freeze EVERY resolved preset (including `Default`) into the compile request so
-            // `compile_chat_context` NEVER re-reads active settings after lock acquisition (P1-R6-05).
-            frozen_preset.clone()
-        } else {
-            explicit_preset
-        };
-        let compile_character_id = ctx
-            .character_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| char_stem.clone());
-
-        // Acquire canonical cross-service scope locks BEFORE capturing `base_clock` and reading
-        // variables/history inside `compile_chat_context`, then release before endpoint
-        // authorization (P1-R5-05).
-        let mut pre_lock_keys = vec![
-            chat_scope_lock_key(&stable_chat_id),
-            global_scope_lock_key(),
-        ];
-        if let Some(ref stem) = char_stem {
-            pre_lock_keys.push(character_scope_lock_key(stem));
-        }
-        if let Some(ref preset) = frozen_preset {
-            pre_lock_keys.push(preset_scope_lock_key(preset));
-        }
-        let compile_guards = lock_host_variable_scopes(&pre_lock_keys).await;
-        let base_clock = current_host_variable_revision();
+        let stable_chat_id = resolved_scopes.stable_chat_id.clone();
+        let base_clock = resolved_scopes.base_clock;
+        let compile_preset_name = resolved_scopes.preset_name.clone();
+        let compile_character_id = resolved_scopes.character_id.clone();
         let generation_id = config
             .generation_id
             .clone()
@@ -147,7 +107,7 @@ impl TavernHelperService {
                 character_id: compile_character_id,
             })
             .await?;
-        drop(compile_guards);
+        drop(resolved_scopes);
 
         // Append ad-hoc TavernHelper injects into the EphemeralTail before building wire DTO.
         for inject in config.injects {
@@ -206,148 +166,22 @@ impl TavernHelperService {
         &self,
         prepared: PreparedTavernGeneration,
     ) -> Result<TavernGenerateResultDto, ApplicationError> {
-        let chat_key = prepared.stable_chat_id.trim();
-        let chat_scope_key = if chat_key.is_empty() {
-            String::new()
-        } else if prepared.compiled.is_live_tail_bound {
-            format!("chat:{chat_key}")
-        } else if let Some(binding) = prepared
-            .compiled
-            .state_binding
-            .as_ref()
-            .filter(|b| b.bind_chat_state_pointer)
-        {
-            format!(
-                "chat:{chat_key}:floor:{}:{}",
-                binding.message_index, binding.swipe_id
-            )
-        } else {
-            String::new()
-        };
-        let msg_scope_key = if let (Some(_), Some(binding)) = (
-            &prepared.compiled.next_message_variables,
-            &prepared.compiled.state_binding,
-        ) && !chat_key.is_empty()
-        {
-            format!(
-                "message:{chat_key}:{}:{}",
-                binding.message_index, binding.swipe_id
-            )
-        } else {
-            String::new()
-        };
-
-        let mut lock_keys = Vec::new();
-        if !chat_key.is_empty() && (!chat_scope_key.is_empty() || !msg_scope_key.is_empty()) {
-            lock_keys.push(chat_scope_lock_key(chat_key));
-        }
-        if !prepared.compiled.next_global_variable_ops.is_empty() {
-            lock_keys.push(global_scope_lock_key());
-        }
-        if let Some((ref stem, _)) = prepared.compiled.next_character_variables {
-            lock_keys.push(character_scope_lock_key(stem));
-        }
-        if let Some((ref preset_name, _)) = prepared.compiled.next_preset_variables {
-            lock_keys.push(preset_scope_lock_key(preset_name));
-        }
-        let _scope_guards = lock_host_variable_scopes(&lock_keys).await;
-
-        // Verify no mutated scope was concurrently modified between `prepare_generate` and
-        // post-authorization commit (prevents stale compiled snapshots clobbering newer writes, P1-R4-06).
-        let chat_state_mutated = prepared.compiled.next_variables
-            != prepared.compiled.effective_state.variables
-            || prepared.compiled.next_scene_working_set
-                != prepared.compiled.effective_state.scene_working_set;
-        let mut mutated_scope_keys = Vec::new();
-        if chat_state_mutated && !chat_scope_key.is_empty() {
-            mutated_scope_keys.push(chat_scope_key.clone());
-        }
-        if prepared.compiled.next_message_variables.is_some() && !msg_scope_key.is_empty() {
-            mutated_scope_keys.push(msg_scope_key.clone());
-        }
-        if !prepared.compiled.next_global_variable_ops.is_empty() {
-            mutated_scope_keys.push("global".to_string());
-        }
-        if let Some((ref stem, _)) = prepared.compiled.next_character_variables {
-            mutated_scope_keys.push(format!("character:{stem}"));
-        }
-        if let Some((ref preset_name, _)) = prepared.compiled.next_preset_variables {
-            mutated_scope_keys.push(format!("preset:{preset_name}"));
-        }
-        for scope_key in &mutated_scope_keys {
-            let current_rev = self.current_scope_revision(scope_key);
-            if current_rev > prepared.base_clock {
-                return Err(ApplicationError::Conflict(format!(
-                    "Variable scope `{scope_key}` changed while generation authorization was pending (prepared clock {}, current revision {current_rev})",
-                    prepared.base_clock
-                )));
-            }
-        }
-
-        let global_update = (!prepared.compiled.next_global_variable_ops.is_empty()).then(|| {
-            GlobalVariablesUpdate::Patch(prepared.compiled.next_global_variable_ops.clone())
-        });
-        let commit_outcome = self
-            .chat_state_service
-            .commit_compiled_context_state(
-                prepared.compiled.state_binding.clone(),
-                &prepared.compiled.effective_state,
-                prepared.compiled.next_variables.clone(),
-                prepared.compiled.next_scene_working_set.clone(),
-                global_update,
+        let _scope_guards = self
+            .compiled_turn_coordinator
+            .lock_prepared_commit_scopes_and_check_conflicts(
+                &prepared.stable_chat_id,
+                prepared.base_clock,
+                &prepared.compiled,
             )
             .await?;
-
-        // Advance SQLite-committed scope revisions IMMEDIATELY before persisting auxiliary
-        // character/preset variables so a partial auxiliary failure can NEVER leave SQLite-committed
-        // chat/message/global state with a stale revision (P1-R5-05).
-        let mut committed_scopes = Vec::new();
-        if commit_outcome.state.is_some() && !chat_scope_key.is_empty() {
-            let rev = self.advance_scope_revision(&chat_scope_key);
-            committed_scopes.push(CommittedScopeUpdateDto {
-                scope: "chat".to_string(),
-                scope_key: chat_scope_key,
-                revision: rev,
-                variables: prepared.compiled.next_variables.clone(),
-                resolved_message_id: prepared
-                    .compiled
-                    .state_binding
-                    .as_ref()
-                    .map(|b| b.message_index),
-                resolved_swipe_id: prepared.compiled.state_binding.as_ref().map(|b| b.swipe_id),
-            });
-        }
-        if let (Some(msg_vars), Some(binding)) = (
-            &prepared.compiled.next_message_variables,
-            &prepared.compiled.state_binding,
-        ) && !msg_scope_key.is_empty()
-        {
-            let rev = self.advance_scope_revision(&msg_scope_key);
-            committed_scopes.push(CommittedScopeUpdateDto {
-                scope: "message".to_string(),
-                scope_key: msg_scope_key,
-                revision: rev,
-                variables: msg_vars.clone(),
-                resolved_message_id: Some(binding.message_index),
-                resolved_swipe_id: Some(binding.swipe_id),
-            });
-        }
-        if let Some(ref globals) = commit_outcome.global_variables {
-            let rev = self.advance_scope_revision("global");
-            committed_scopes.push(CommittedScopeUpdateDto {
-                scope: "global".to_string(),
-                scope_key: "global".to_string(),
-                revision: rev,
-                variables: globals.clone(),
-                resolved_message_id: None,
-                resolved_swipe_id: None,
-            });
-        }
-        let aux_committed = self
-            .context_compiler
-            .persist_auxiliary_variable_mutations(&prepared.compiled)
+        let commit = self
+            .compiled_turn_coordinator
+            .commit_compiled_context_state_and_scopes(
+                &prepared.stable_chat_id,
+                false,
+                &prepared.compiled,
+            )
             .await?;
-        committed_scopes.extend(aux_committed);
         drop(_scope_guards);
 
         let mut result = self
@@ -357,8 +191,8 @@ impl TavernHelperService {
                 prepared.request_dto,
             )
             .await?;
-        result.committed_scopes = committed_scopes;
-        result.settings_revision_transition = commit_outcome.settings_revision_transition;
+        result.committed_scopes = commit.committed_scopes;
+        result.settings_revision_transition = commit.state_commit.settings_revision_transition;
         Ok(result)
     }
 
@@ -664,7 +498,7 @@ fn extract_assistant_text_from_response(value: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::sync::Arc;
@@ -761,7 +595,7 @@ mod tests {
     use crate::services::tokenization_service::TokenizationService;
     use crate::services::world_info_engine_service::WorldInfoEngineService;
 
-    struct NoopDeps;
+    pub(crate) struct NoopDeps;
 
     #[async_trait]
     impl ChatStateRepository for NoopDeps {

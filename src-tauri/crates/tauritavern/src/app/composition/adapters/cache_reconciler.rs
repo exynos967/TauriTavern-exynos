@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, now_epoch_ms};
 use tt_application::services::character_service::CharacterService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::settings_service::SettingsService;
+use tt_contracts::sync::SyncAppliedEvent;
 use tt_domain::errors::DomainError;
-use tt_ports::sync::DataChangeReconciler;
+use tt_ports::sync::{DataChangeReconciler, SyncHostEvents};
 
 pub(in crate::app) struct ServiceCacheReconciler {
     pub(in crate::app) sqlite_library: Arc<SqliteLibrary>,
@@ -16,13 +17,20 @@ pub(in crate::app) struct ServiceCacheReconciler {
     pub(in crate::app) settings_service: Arc<SettingsService>,
     pub(in crate::app) mcp_service: Arc<McpService>,
     pub(in crate::app) chat_history_coordinator: Arc<ChatHistoryCoordinator>,
+    pub(in crate::app) sync_host_events: Option<Arc<dyn SyncHostEvents>>,
 }
 
-#[async_trait]
-impl DataChangeReconciler for ServiceCacheReconciler {
-    async fn reconcile(&self, reason: &str) -> Result<(), DomainError> {
+impl ServiceCacheReconciler {
+    async fn reconcile_inner(
+        &self,
+        reason: &str,
+        dataset_ids: &[String],
+        all_datasets: bool,
+    ) -> Result<(), DomainError> {
         tracing::info!(
             reason = reason,
+            dataset_count = dataset_ids.len(),
+            all_datasets = all_datasets,
             "Refreshing SQLite state and runtime caches after external data change"
         );
 
@@ -45,7 +53,32 @@ impl DataChangeReconciler for ServiceCacheReconciler {
         self.character_service.clear_cache().await?;
         self.settings_service.reload().await?;
 
+        if let Some(events) = &self.sync_host_events {
+            events.publish_sync_applied(SyncAppliedEvent::from_reconcile(
+                reason,
+                dataset_ids,
+                all_datasets,
+                now_epoch_ms(),
+            ));
+        }
+
         Ok(())
+    }
+}
+
+#[async_trait]
+impl DataChangeReconciler for ServiceCacheReconciler {
+    async fn reconcile(&self, reason: &str) -> Result<(), DomainError> {
+        self.reconcile_inner(reason, &[], true).await
+    }
+
+    async fn reconcile_datasets(
+        &self,
+        reason: &str,
+        dataset_ids: &[String],
+    ) -> Result<(), DomainError> {
+        self.reconcile_inner(reason, dataset_ids, dataset_ids.is_empty())
+            .await
     }
 }
 
@@ -168,6 +201,7 @@ mod tests {
                 false,
             )),
             chat_history_coordinator: coordinator,
+            sync_host_events: None,
         }
     }
 
@@ -353,5 +387,74 @@ mod tests {
             closed_epoch + 1,
             "reconcile(\"import\") must call reopen_and_verify and increment reopen_epoch"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_emits_sync_applied_event_with_exact_scopes_only_on_success() {
+        use std::sync::Mutex as StdMutex;
+        use tt_contracts::lan_discovery::LanDiscoveredDevice;
+        use tt_contracts::sync::SyncJobEvent;
+        use tt_contracts::sync_automation::{SyncAutomationStatus, SyncAutomationToastEvent};
+
+        struct RecordingEvents(StdMutex<Vec<SyncAppliedEvent>>);
+
+        #[async_trait]
+        impl SyncHostEvents for RecordingEvents {
+            fn publish_sync_job(&self, _: SyncJobEvent) {}
+            fn publish_automation_status(&self, _: SyncAutomationStatus) {}
+            fn publish_automation_toast(&self, _: SyncAutomationToastEvent) {}
+            fn report_lan_server_error(&self, _: String) {}
+            fn pairing_completed(&self) {}
+            async fn set_lan_discovery_enabled(&self, _: bool) -> Result<(), DomainError> {
+                Ok(())
+            }
+            fn publish_lan_devices_changed(&self, _: Vec<LanDiscoveredDevice>) {}
+            fn publish_sync_applied(&self, event: SyncAppliedEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let probe_root = temp.path().join("probe");
+        let backing_root = temp.path().join("backing");
+        std::fs::create_dir_all(probe_root.join("default-user")).unwrap();
+        std::fs::create_dir_all(backing_root.join("default-user")).unwrap();
+
+        let probe_lib = SqliteLibrary::open(&probe_root).expect("open probe");
+        let backing_lib = SqliteLibrary::open(&backing_root).expect("open backing");
+        let recorded = Arc::new(RecordingEvents(StdMutex::new(Vec::new())));
+
+        let mut reconciler = build_test_reconciler(
+            &backing_root,
+            Arc::clone(&probe_lib),
+            Arc::clone(&backing_lib),
+        );
+        reconciler.sync_host_events = Some(recorded.clone());
+
+        reconciler
+            .reconcile_datasets("tt_sync_pull", &["chat.character.history".to_string()])
+            .await
+            .expect("selective reconcile succeeds");
+        reconciler
+            .reconcile("import")
+            .await
+            .expect("full import reconcile succeeds");
+
+        // Failed reconcile (quarantined DB on `import`) MUST NOT emit a false `sync:applied` event!
+        probe_lib.quarantine_writes("probe-failure");
+        assert!(reconciler.reconcile("import").await.is_err());
+
+        let events = recorded.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].reason, "tt_sync_pull");
+        assert!(!events[0].all_datasets);
+        assert_eq!(events[0].scopes, vec!["chats"]);
+        assert_eq!(events[0].dataset_ids, vec!["chat.character.history"]);
+
+        assert_eq!(events[1].reason, "import");
+        assert!(events[1].all_datasets);
+        assert!(events[1].scopes.contains(&"settings".to_string()));
+        assert!(events[1].scopes.contains(&"chats".to_string()));
+        assert!(events[1].scopes.contains(&"characters".to_string()));
     }
 }

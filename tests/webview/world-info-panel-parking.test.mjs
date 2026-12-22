@@ -108,13 +108,16 @@ test('a same-book entry jump keeps unflushed CodeMirror edits on the next save',
     cm.initializeCodeMirrorEditor({ codemirror_editor_enabled: true });
     const render = createPaginationWaiter(window);
     let saved;
-    stubWindowInvoke(window, createByteCommitHandlers('world_info', ({ text }) => {
-        saved = JSON.parse(text).data;
-    }));
-    window.fetch = async (url) => {
-        if (url === '/api/settings/get') return new window.Response(JSON.stringify({ world_names: ['Book'] }));
-        throw new Error(`Unexpected request: ${url}`);
-    };
+    const restoreInvoke = stubWindowInvoke(window, {
+        ...createByteCommitHandlers('world_info', ({ text }) => {
+            saved = JSON.parse(text).data;
+        }),
+        get_sillytavern_settings: () => encodeJson({ world_names: ['Book'] }),
+    });
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await wi.updateWorldInfoList();
     const entry = uid => ({ ...structuredClone(wi.newWorldInfoEntryTemplate), uid, content: 'Lore' });
     wi.worldInfoCache.set('Book', { entries: { 0: entry(0), 1: entry(1) } });
@@ -193,14 +196,13 @@ test('closing and reopening the WorldInfo drawer restores the selected page and 
     };
 
     const bookName = 'PagedBook';
-    window.fetch = async (url) => {
-        if (url === '/api/settings/get') {
-            return new window.Response(JSON.stringify({ world_names: [bookName] }), {
-                headers: { 'Content-Type': 'application/json' },
-            });
-        }
-        throw new Error(`Unexpected request: ${url}`);
-    };
+    const restoreInvoke = stubWindowInvoke(window, {
+        get_sillytavern_settings: () => encodeJson({ world_names: [bookName] }),
+    });
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await worldInfo.updateWorldInfoList();
     worldInfo.worldInfoCache.set(bookName, makeBook(30));
 
@@ -328,7 +330,6 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     const bookB = 'BookBeta';
     const templateEntered = Promise.withResolvers();
     const templateRelease = Promise.withResolvers();
-    const origFetch = window.fetch.bind(window);
     const origInvoke = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
     let delayTemplateOnce = true;
 
@@ -341,18 +342,17 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
         return origInvoke(cmd, args, options);
     };
 
-    stubWindowInvoke(window, createWorldInfoOpenHandlers(({ dto }) => {
-        if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
-        throw new Error(`Unexpected world info read: ${dto.name}`);
-    }));
-    window.fetch = async (url, init) => {
-        if (url === '/api/settings/get') {
-            return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
-                headers: { 'Content-Type': 'application/json' },
-            });
-        }
-        return origFetch(url, init);
-    };
+    stubWindowInvoke(window, {
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
+            throw new Error(`Unexpected world info read: ${dto.name}`);
+        }),
+        get_sillytavern_settings: () => encodeJson({ world_names: [bookA, bookB] }),
+    });
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) window.__TAURI_INTERNALS__.invoke = origInvoke;
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     await worldInfo.updateWorldInfoList();
     worldInfo.worldInfoCache.set(bookA, makeBook('Alpha', 30));
@@ -451,7 +451,7 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     let bookBMode = 'ok';
     const toastrErrors = [];
 
-    stubWindowInvoke(window, {
+    const restoreInvoke = stubWindowInvoke(window, {
         ...createWorldInfoOpenHandlers(async ({ dto }) => {
             if (dto.name === bookA) return encodeJson(makeBook('Alpha', 4));
             if (dto.name === bookB) {
@@ -476,16 +476,12 @@ test('pending debounced search is cancelled on drawer close and slow book switch
                 entryCount: Object.keys(payload.data?.entries ?? {}).length,
             });
         }),
+        get_sillytavern_settings: () => encodeJson({ world_names: [bookA, bookB] }),
     });
-    const origFetch = window.fetch.bind(window);
-    window.fetch = async (url, init) => {
-        if (url === '/api/settings/get') {
-            return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
-                headers: { 'Content-Type': 'application/json' },
-            });
-        }
-        return origFetch(url, init);
-    };
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 
     const origToastrError = window.toastr.error.bind(window.toastr);
     window.toastr.error = (...args) => {

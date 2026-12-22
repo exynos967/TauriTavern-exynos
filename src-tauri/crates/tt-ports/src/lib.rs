@@ -1,4 +1,5 @@
 pub mod avatar_images;
+pub mod bundled_resources;
 pub mod bundled_template;
 pub mod byte_reader;
 pub mod data_archive;
@@ -19,5 +20,6 @@ pub mod sync_automation;
 pub mod tool_images;
 pub mod user_files;
 pub mod user_media;
+pub mod vertex_ai_auth;
 pub mod workspace_fs;
 pub mod workspace_shell;

@@ -16,6 +16,7 @@ use tt_contracts::tavern_helper::{
 };
 use tt_domain::models::chat::ChatMessage;
 use tt_domain::models::script::{ScriptButton, ScriptKey, ScriptScopeKind};
+use tt_ports::repositories::character_repository::CharacterRepository;
 
 #[tokio::test]
 async fn script_service_auto_seeds_unapproved_card_scripts_binds_data_json_and_sanitizes_exports() {
@@ -748,13 +749,14 @@ async fn character_replace_failure_restores_png_and_scripts_while_valid_replace_
 }
 
 #[tokio::test]
-async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_next_access() {
+async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_migration() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
     let (script_repo, script_svc) = build_test_script_service(&fixture);
 
-    // R8-13 & R8-14 (P1-R7-10): Crash after disk PNG replace & before SQLite commit MUST
-    // quarantine stale approvals immediately AND recover cleanly on next character access.
+    // Pre-v9 legacy quarantine guard: `SqliteScriptRepository` STILL fail-closes any unresolved
+    // `character_replace_in_progress:` marker left in `schema_meta`, and one-time v8->v9
+    // `migrate_legacy_disk_characters()` reconciles it cleanly on startup.
     let alice = "ReplacementSourceR7";
     let crash_char = "CrashQuarantineR7";
     save_test_character(&fixture.character_repository, alice, "", json!({})).await;
@@ -781,6 +783,17 @@ async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_nex
     let crash_png_path = chars_dir.join(format!("{crash_char}.png"));
     let orig_crash_sha = sha256_hex(&std::fs::read(&crash_png_path).unwrap());
 
+    let alice_card_json = fixture
+        .character_repository
+        .read_character_card_json(alice)
+        .await
+        .unwrap();
+    let alice_exported_png = fixture
+        .character_repository
+        .export_character_png_bytes(alice, &alice_card_json)
+        .await
+        .unwrap();
+
     let marker_key = character_replace_quarantine_key(crash_char);
     fixture
         .sqlite_library
@@ -788,6 +801,11 @@ async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_nex
             let k = marker_key.clone();
             let v = orig_crash_sha.clone();
             move |conn| {
+                conn.execute(
+                    "DELETE FROM schema_meta WHERE key = ?1",
+                    [tt_adapter_storage_userdata::META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
+                )
+                .unwrap();
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
                     [&k, &v],
@@ -798,10 +816,9 @@ async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_nex
         })
         .await
         .unwrap();
-    let alice_png = std::fs::read(chars_dir.join(format!("{alice}.png"))).unwrap();
-    std::fs::write(&crash_png_path, &alice_png).unwrap();
+    std::fs::write(&crash_png_path, &alice_exported_png).unwrap();
 
-    // R8-13: Active quarantine strips approval on list AND rejects approve_script with Conflict.
+    // Active legacy quarantine still strips approval on list AND rejects approve_script with Conflict.
     let quarantined_list = script_svc
         .list_scope_scripts(ScriptScopeKind::Character, crash_char)
         .await
@@ -820,12 +837,23 @@ async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_nex
         "quarantined approve MUST explicitly return Conflict, got: {approve_quarantined_err:?}"
     );
 
-    // R8-14: Next character access reconciles disk PNG != prev_sha, wipes old scripts/seed state, clears marker.
-    let recovered_char = fixture
-        .character_repository
+    // Startup v8->v9 migration on a fresh repository instance reconciles the legacy marker,
+    // updates the SQLite character row, wipes old scripts/seed state, and removes the marker.
+    let fresh_repo = SqliteCharacterRepository::new(
+        Arc::clone(&fixture.sqlite_library),
+        chars_dir,
+        temp.path().join("default-user/default.png"),
+        Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
+    );
+    fresh_repo
+        .migrate_legacy_disk_characters()
+        .await
+        .expect("v8->v9 migration reconciles legacy quarantine cleanly");
+
+    let recovered_char = fresh_repo
         .find_by_name(crash_char)
         .await
-        .expect("character access recovers interrupted replacement cleanly");
+        .expect("character access after migration reads recovered row");
     assert_eq!(
         recovered_char.name, alice,
         "recovered character row MUST match replacement PNG content"
@@ -836,7 +864,7 @@ async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_nex
             .await
             .unwrap()
             .is_empty(),
-        "crash recovery on changed disk PNG MUST wipe old scripts & approvals"
+        "migration recovery on changed disk PNG MUST wipe old scripts & approvals"
     );
     let (marker_left, seed_left, db_char_name): (i64, i64, String) = fixture
         .sqlite_library
@@ -874,17 +902,16 @@ async fn character_replace_quarantine_blocks_stale_approvals_and_recovers_on_nex
     assert_eq!(marker_left, 0);
     assert_eq!(seed_left, 0);
     assert_eq!(db_char_name, alice);
-    assert_eq!(std::fs::read(&crash_png_path).unwrap(), alice_png);
 }
 
 #[tokio::test]
-async fn character_double_replace_crash_reconciles_quarantine_before_second_marker() {
+async fn character_double_replace_wipes_approvals_atomically_without_quarantine_markers() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
     let (script_repo, script_svc) = build_test_script_service(&fixture);
 
-    // R9-14 (P1-R8-09 Repro A): Consecutive double replace crashing at different stages MUST
-    // reconcile Crash #1 BEFORE Replacement #2 attempts to write a second quarantine marker.
+    // Under SQLite sole truth, replace commits `characters` + script/approval wipe in ONE
+    // SQLite tx before updating the pure avatar PNG on disk, creating ZERO quarantine markers.
     let dbl_char = "DoubleReplaceR8";
     let card_y_char = "ReplacementYSourceR8";
     let card_z_char = "ReplacementZSourceR8";
@@ -908,86 +935,90 @@ async fn character_double_replace_crash_reconciles_quarantine_before_second_mark
         .await
         .unwrap();
 
-    let chars_dir = temp.path().join("default-user").join("characters");
-    let dbl_png = chars_dir.join(format!("{dbl_char}.png"));
-    let y_png_path = chars_dir.join(format!("{card_y_char}.png"));
-    let z_png_path = chars_dir.join(format!("{card_z_char}.png"));
-    let x_sha = sha256_hex(&std::fs::read(&dbl_png).unwrap());
-    let y_bytes = std::fs::read(&y_png_path).unwrap();
-    let dbl_marker = character_replace_quarantine_key(dbl_char);
-
-    fixture
-        .sqlite_library
-        .write_async({
-            let mk = dbl_marker.clone();
-            let v = x_sha.clone();
-            move |conn| {
-                conn.execute(
-                    "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)",
-                    [&mk, &v],
-                )
-                .unwrap();
-                Ok(())
-            }
-        })
+    let y_json = fixture
+        .character_repository
+        .read_character_card_json(card_y_char)
         .await
         .unwrap();
-    std::fs::write(&dbl_png, &y_bytes).unwrap();
+    let y_export = fixture
+        .character_repository
+        .export_character_png_bytes(card_y_char, &y_json)
+        .await
+        .unwrap();
+    let y_import = temp.path().join("y_import.png");
+    std::fs::write(&y_import, &y_export).unwrap();
 
-    let z_copy = temp.path().join("z_import.png");
-    std::fs::copy(&z_png_path, &z_copy).unwrap();
+    let z_json = fixture
+        .character_repository
+        .read_character_card_json(card_z_char)
+        .await
+        .unwrap();
+    let z_export = fixture
+        .character_repository
+        .export_character_png_bytes(card_z_char, &z_json)
+        .await
+        .unwrap();
+    let z_import = temp.path().join("z_import.png");
+    std::fs::write(&z_import, &z_export).unwrap();
+
+    // First valid replacement: updates character to Y, wipes old approvals, creates 0 markers.
+    let after_y = fixture
+        .character_repository
+        .replace_character(&y_import, dbl_char, "")
+        .await
+        .expect("first replace succeeds atomically");
+    assert_eq!(after_y.name, card_y_char);
+    assert!(
+        script_repo
+            .list_by_scope(ScriptScopeKind::Character, dbl_char)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Second replacement aborted by SQLite trigger leaves Y intact with 0 quarantine markers.
     fixture
         .sqlite_library
-        .write_async({
-            let mk = dbl_marker.clone();
-            move |conn| {
-                conn.execute_batch(&format!(
-                    "CREATE TRIGGER trg_abort_second_marker_r8
-                     BEFORE INSERT ON schema_meta
-                     WHEN NEW.key = '{mk}'
-                     BEGIN
-                         SELECT RAISE(ABORT, 'simulated crash before writing Z');
-                     END;"
-                ))
-                .unwrap();
-                Ok(())
-            }
+        .write_async(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER trg_abort_second_replace_r8
+                 BEFORE INSERT ON characters
+                 WHEN NEW.avatar = 'DoubleReplaceR8.png'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated crash during Z replace');
+                 END;",
+            )
+            .unwrap();
+            Ok(())
         })
         .await
         .unwrap();
     let second_replace_err = fixture
         .character_repository
-        .replace_character(&z_copy, dbl_char, "")
+        .replace_character(&z_import, dbl_char, "")
         .await
-        .expect_err("second replace aborts at second marker stage");
+        .expect_err("second replace aborts cleanly on SQLite error");
     assert!(second_replace_err.to_string().contains("simulated crash"));
     fixture
         .sqlite_library
         .write_async(|conn| {
-            conn.execute_batch("DROP TRIGGER trg_abort_second_marker_r8;")
+            conn.execute_batch("DROP TRIGGER trg_abort_second_replace_r8;")
                 .unwrap();
             Ok(())
         })
         .await
         .unwrap();
 
-    // P2-R9-04: Inspect SQLite & disk DIRECTLY BEFORE calling `find_by_name`.
-    let (pre_read_markers, pre_read_scripts, pre_read_seeds, pre_read_char_name): (
-        i64,
-        i64,
-        i64,
-        String,
-    ) = fixture
+    let (markers_left, scripts_left, seeds_left, db_char_name): (i64, i64, i64, String) = fixture
         .sqlite_library
         .read_async({
-            let mk = dbl_marker.clone();
             let owner = dbl_char.to_string();
             let avatar = format!("{dbl_char}.png");
             move |conn| {
                 let m: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM schema_meta WHERE key = ?1",
-                        [&mk],
+                        "SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'character_replace_in_progress:%'",
+                        [],
                         |r| r.get(0),
                     )
                     .unwrap();
@@ -1017,36 +1048,24 @@ async fn character_double_replace_crash_reconciles_quarantine_before_second_mark
         })
         .await
         .unwrap();
-    assert_eq!(pre_read_markers, 0);
-    assert_eq!(pre_read_scripts, 0);
-    assert_eq!(pre_read_seeds, 0);
-    assert_eq!(pre_read_char_name, card_y_char);
-    assert_eq!(std::fs::read(&dbl_png).unwrap(), y_bytes);
-
-    let recovered_after_dbl = fixture
-        .character_repository
-        .find_by_name(dbl_char)
-        .await
-        .unwrap();
-    assert_eq!(recovered_after_dbl.name, card_y_char);
-    assert!(
-        script_repo
-            .list_by_scope(ScriptScopeKind::Character, dbl_char)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(markers_left, 0);
+    assert_eq!(scripts_left, 0);
+    assert_eq!(seeds_left, 0);
+    assert_eq!(db_char_name, card_y_char);
 }
 
 #[tokio::test]
-async fn character_rename_reconciles_replace_quarantine_and_blocks_direct_script_migration() {
+async fn character_rename_blocks_direct_script_migration_under_legacy_quarantine_and_migrates_cleanly()
+ {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
     let (script_repo, script_svc) = build_test_script_service(&fixture);
     let char_svc =
         build_test_character_service(&fixture, temp.path(), Some(Arc::clone(&script_svc)));
 
-    // R9-15 (P1-R8-09 Repro B): Unrecovered quarantine MUST NOT migrate old approvals on rename.
+    // Legacy quarantine fail-closed guard on `SqliteScriptRepository::rename_scope_owner` MUST
+    // still refuse direct script migration while a legacy quarantine marker is present, and
+    // once v8->v9 migration reconciles it, renaming MUST NOT carry over prior approvals.
     let card_y_char = "QuarantineRenameSourceY";
     let ren_q_char = "RenameQuarantineA_R8";
     let ren_q_target = "RenameQuarantineB_R8";
@@ -1071,7 +1090,16 @@ async fn character_rename_reconciles_replace_quarantine_and_blocks_direct_script
 
     let chars_dir = temp.path().join("default-user").join("characters");
     let ren_q_png = chars_dir.join(format!("{ren_q_char}.png"));
-    let y_bytes = std::fs::read(chars_dir.join(format!("{card_y_char}.png"))).unwrap();
+    let y_card_json = fixture
+        .character_repository
+        .read_character_card_json(card_y_char)
+        .await
+        .unwrap();
+    let y_bytes = fixture
+        .character_repository
+        .export_character_png_bytes(card_y_char, &y_card_json)
+        .await
+        .unwrap();
     let ren_q_old_sha = sha256_hex(&std::fs::read(&ren_q_png).unwrap());
     let ren_q_marker = character_replace_quarantine_key(ren_q_char);
     fixture
@@ -1080,6 +1108,11 @@ async fn character_rename_reconciles_replace_quarantine_and_blocks_direct_script
             let mk = ren_q_marker.clone();
             let v = ren_q_old_sha.clone();
             move |conn| {
+                conn.execute(
+                    "DELETE FROM schema_meta WHERE key = ?1",
+                    [tt_adapter_storage_userdata::META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
+                )
+                .unwrap();
                 conn.execute(
                     "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)",
                     [&mk, &v],
@@ -1106,13 +1139,25 @@ async fn character_rename_reconciles_replace_quarantine_and_blocks_direct_script
         "rejected quarantine script rename MUST NOT move any scripts to target owner"
     );
 
+    // Startup v8->v9 migration reconciles the legacy marker and wipes old approvals cleanly.
+    let fresh_repo = SqliteCharacterRepository::new(
+        Arc::clone(&fixture.sqlite_library),
+        chars_dir,
+        temp.path().join("default-user/default.png"),
+        Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
+    );
+    fresh_repo
+        .migrate_legacy_disk_characters()
+        .await
+        .expect("v8->v9 migration reconciles legacy quarantine");
+
     let renamed_after_q = char_svc
         .rename_character(RenameCharacterDto {
             old_name: ren_q_char.to_string(),
             new_name: ren_q_target.to_string(),
         })
         .await
-        .expect("character rename reconciles quarantine cleanly");
+        .expect("character rename succeeds after legacy quarantine migration");
     assert_eq!(renamed_after_q.avatar, format!("{ren_q_target}.png"));
     assert!(
         script_repo
@@ -1135,7 +1180,18 @@ async fn character_import_rejects_existing_and_orphaned_script_stems() {
     let chars_dir = temp.path().join("default-user").join("characters");
     let source_y = "ImportSourceY";
     save_test_character(&fixture.character_repository, source_y, "", json!({})).await;
-    let y_png_path = chars_dir.join(format!("{source_y}.png"));
+    let source_y_json = fixture
+        .character_repository
+        .read_character_card_json(source_y)
+        .await
+        .unwrap();
+    let y_exported_bytes = fixture
+        .character_repository
+        .export_character_png_bytes(source_y, &source_y_json)
+        .await
+        .unwrap();
+    let y_png_path = temp.path().join("import_source_y.png");
+    std::fs::write(&y_png_path, &y_exported_bytes).unwrap();
 
     // R10-09 (P1-R9-07): Ordinary `import_character` with `preserve_file_name` targeting an
     // existing character MUST fail with `Conflict` without overwriting PNG or script approvals.
@@ -1190,8 +1246,8 @@ async fn character_import_rejects_existing_and_orphaned_script_stems() {
         Some(preserve_script.content_sha256.as_str())
     );
 
-    // R11-09 (P1-R10-08): Orphaned character script approvals / seed state (after missing PNG +
-    // `find_all` pruning the `characters` row) MUST NEVER be inherited by newly imported or created cards.
+    // R11-09 (P1-R10-08): Orphaned character script approvals / seed state (with 0 `characters`
+    // rows and no disk PNG) MUST NEVER be inherited by newly imported or created cards.
     let orphan_char = "AliceOrphanR10";
     save_test_character(&fixture.character_repository, orphan_char, "", json!({})).await;
     let orphan_script = script_svc
@@ -1212,7 +1268,18 @@ async fn character_import_rejects_existing_and_orphaned_script_stems() {
 
     let orphan_png = chars_dir.join(format!("{orphan_char}.png"));
     std::fs::remove_file(&orphan_png).unwrap();
-    let _ = fixture.character_repository.find_all(true).await.unwrap();
+    fixture
+        .sqlite_library
+        .write_async({
+            let avatar = format!("{orphan_char}.png");
+            move |conn| {
+                conn.execute("DELETE FROM characters WHERE avatar = ?1", [&avatar])
+                    .unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
     let (orphan_char_rows, orphan_markers, orphan_scripts_left): (i64, i64, i64) = fixture
         .sqlite_library
         .read_async({

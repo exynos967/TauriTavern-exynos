@@ -5,8 +5,7 @@ use tt_domain::models::preset::PresetType;
 
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::{
-    character_scope_lock_key, lock_host_variable_scope, preset_scope_lock_key,
-    resolve_canonical_openai_preset_name,
+    character_scope_lock_key, preset_scope_lock_key, resolve_canonical_openai_preset_name,
 };
 
 use super::{TavernHelperService, require_character_name};
@@ -73,7 +72,10 @@ impl TavernHelperService {
         .ok_or_else(|| {
             ApplicationError::ValidationError("presetName is required for replacePreset".into())
         })?;
-        let _guard = lock_host_variable_scope(&preset_scope_lock_key(&target)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&preset_scope_lock_key(&target))
+            .await;
         if !preset.is_object() {
             return Err(ApplicationError::ValidationError(
                 "Preset replacement payload must be a JSON object".into(),
@@ -130,7 +132,10 @@ impl TavernHelperService {
             None => require_character_name(ctx)?,
         };
         let resolved = self.resolve_trusted_character_stem(&resolved_raw).await?;
-        let _guard = lock_host_variable_scope(&character_scope_lock_key(&resolved)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&character_scope_lock_key(&resolved))
+            .await;
         if !card.is_object() {
             return Err(ApplicationError::ValidationError(
                 "Character replacement payload must be a JSON object".into(),

@@ -2,18 +2,20 @@ import { installHostIdentity } from './helpers/host-identity.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { readRequestBody, jsonResponse } from '../src/tauri/main/http-utils.js';
-import { registerWorldInfoRoutes } from '../src/tauri/main/routes/worldinfo-routes.js';
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
 import {
     commitWorldInfoText,
     deleteWorldInfoByName,
     deleteWorldInfoEntries,
+    readWorldInfoBytes,
     readWorldInfoDocument,
     readWorldInfoDocumentWithRevision,
     upsertWorldInfoRawEntries,
 } from '../src/tauri/main/services/world-info/world-info-ipc.js';
+import {
+    importWorldInfoFile,
+    normalizeWorldInfoName,
+} from '../src/scripts/tauri/ipc/world-info-import-ipc.js';
 import {
     clearTrackedWorldInfoRevision,
     getTrackedWorldInfoRevision,
@@ -23,39 +25,40 @@ import { commandErrorStatus } from '../src/scripts/util/command-error-utils.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
 
-test('world info routes carry JSON text unchanged in both directions', async () => {
+test('world info direct IPC carries JSON text unchanged in both directions', async () => {
     const document = '{ "z":9007199254740993,"entries":{},"originalData":{"b":"你好 👋","a":1} }';
     const request = `{"name":" Lore ","data":${document}}`;
     const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
     const frames = [];
     const service = createInvokeService({
         policies: {},
         async invoke(command, args, options) {
             switch (command) {
-                case 'get_world_info': return encoder.encode(document);
-                case 'begin_world_info_commit': return { sessionId: 'world', maxFrameBytes: 11 };
-                case 'append_world_info_commit_chunk': {
+                case 'get_world_info':
+                    assert.deepEqual(args, { dto: { name: ' Lore ' } });
+                    return encoder.encode(document);
+                case 'begin_chunked_commit':
+                    assert.equal(args?.request?.domain, 'world_info');
+                    assert.equal(Object.hasOwn(args.request, 'expectedRevision'), false);
+                    return { sessionId: 'world', maxFrameBytes: 11 };
+                case 'append_chunked_commit_chunk': {
+                    assert.equal(options?.headers?.['commit-domain'], 'world_info');
                     frames.push(Buffer.from(args));
                     return Number(options?.headers?.offset) + args.byteLength;
                 }
-                case 'finish_world_info_commit': return undefined;
+                case 'finish_chunked_commit':
+                    assert.equal(args?.request?.domain, 'world_info');
+                    assert.equal(args.request.sessionId, 'world');
+                    return undefined;
                 default: throw new Error(`Unexpected command ${command}`);
             }
         },
     });
-    const router = createRouteRegistry();
-    registerWorldInfoRoutes(router, service, { jsonResponse });
-    const get = await router.handle({
-        method: 'POST', path: '/api/worldinfo/get', body: { name: ' Lore ' },
-    });
-    assert.equal(await get.text(), document);
+    const bytes = await readWorldInfoBytes(service.safeInvoke, ' Lore ');
+    assert.equal(decoder.decode(bytes), document);
 
-    // Only the selected view belongs to the request body.
-    const padded = encoder.encode(`!${request}!`);
-    const mode = router.bodyMode('POST', '/api/worldinfo/edit');
-    const body = await readRequestBody(null, { body: padded.subarray(1, -1) }, mode);
-    const saved = await router.handle({ method: 'POST', path: '/api/worldinfo/edit', body });
-    assert.equal(saved.status, 200);
+    await commitWorldInfoText(service.invokeTransport, request);
     assert.equal(Buffer.concat(frames).toString(), request);
 });
 
@@ -101,12 +104,15 @@ test('A-01: world info atomic snapshot read eliminates TOCTOU and stale commit r
             }
             case 'world_info_engine_handle':
                 throw new Error('Must NOT issue secondary world_info_engine_handle:get_book_meta IPC');
-            case 'begin_world_info_commit':
-                seenExpected.push(args?.expectedRevision);
+            case 'begin_chunked_commit':
+                assert.equal(args?.request?.domain, 'world_info');
+                seenExpected.push(args.request.expectedRevision);
                 return { sessionId: 'wi-occ', maxFrameBytes: 4096 };
-            case 'append_world_info_commit_chunk':
+            case 'append_chunked_commit_chunk':
+                assert.equal(options?.headers?.['commit-domain'], 'world_info');
                 return Number(options?.headers?.offset) + args.byteLength;
-            case 'finish_world_info_commit': {
+            case 'finish_chunked_commit': {
+                assert.equal(args?.request?.domain, 'world_info');
                 const expected = seenExpected.at(-1);
                 if (expected !== currentRevision) {
                     throw { Conflict: `World book revision conflict: expected ${expected}, current ${currentRevision}` };
@@ -114,7 +120,8 @@ test('A-01: world info atomic snapshot read eliminates TOCTOU and stale commit r
                 currentRevision += 1;
                 return { revision: currentRevision };
             }
-            case 'abort_world_info_commit':
+            case 'abort_chunked_commit':
+                assert.equal(args?.request?.domain, 'world_info');
                 return undefined;
             default:
                 throw new Error(`Unexpected command ${command}`);
@@ -198,7 +205,7 @@ test('world info open handles missing books (revision 0) and legacy numeric read
     }
 });
 
-test('worldinfo compat routes forward expectedRevision / force and return new revision', async () => {
+test('world info direct IPC commit and delete forward expectedRevision / force and return new revision', async () => {
     const seenBegins = [];
     const seenDeletes = [];
     const frames = [];
@@ -208,13 +215,16 @@ test('worldinfo compat routes forward expectedRevision / force and return new re
         policies: {},
         async invoke(command, args, options) {
             switch (command) {
-                case 'begin_world_info_commit':
-                    seenBegins.push(args);
-                    return { sessionId: 'wi-route', maxFrameBytes: 4096 };
-                case 'append_world_info_commit_chunk':
+                case 'begin_chunked_commit':
+                    assert.equal(args?.request?.domain, 'world_info');
+                    seenBegins.push(args.request);
+                    return { sessionId: 'wi-direct', maxFrameBytes: 4096 };
+                case 'append_chunked_commit_chunk':
+                    assert.equal(options?.headers?.['commit-domain'], 'world_info');
                     frames.push(Buffer.from(args));
                     return Number(options?.headers?.offset) + args.byteLength;
-                case 'finish_world_info_commit': {
+                case 'finish_chunked_commit': {
+                    assert.equal(args?.request?.domain, 'world_info');
                     const expected = seenBegins.at(-1)?.expectedRevision;
                     if (expected !== undefined && expected !== currentRevision) {
                         throw { Conflict: `revision mismatch: expected ${expected}, current ${currentRevision}` };
@@ -222,7 +232,8 @@ test('worldinfo compat routes forward expectedRevision / force and return new re
                     currentRevision += 1;
                     return { revision: currentRevision };
                 }
-                case 'abort_world_info_commit':
+                case 'abort_chunked_commit':
+                    assert.equal(args?.request?.domain, 'world_info');
                     return undefined;
                 case 'delete_world_info':
                     seenDeletes.push(args?.dto);
@@ -235,69 +246,131 @@ test('worldinfo compat routes forward expectedRevision / force and return new re
             }
         },
     });
-    const router = createRouteRegistry();
-    registerWorldInfoRoutes(router, service, { jsonResponse });
 
-    // 1. Body `expectedRevision` preserves raw JSON text byte-for-byte and returns `{ ok: true, revision }`.
-    const rawBody = '{"name":"Lore","expectedRevision":2,"data":{"z":9007199254740993,"entries":{}}}';
-    const editRes = await router.handle({ method: 'POST', path: '/api/worldinfo/edit', body: rawBody });
-    assert.equal(editRes.status, 200);
-    assert.deepEqual(await editRes.json(), { ok: true, revision: 3 });
+    // 1. `commitWorldInfoText` with `expectedRevision` preserves raw JSON text byte-for-byte and returns `{ revision }`.
+    const rawBody = '{"name":"Lore","data":{"z":9007199254740993,"entries":{}}}';
+    const committed = await commitWorldInfoText(service.invokeTransport, rawBody, { expectedRevision: 2 });
+    assert.deepEqual(committed, { revision: 3 });
     assert.equal(frames.at(-1).toString(), rawBody);
-    assert.deepEqual(seenBegins.at(-1), { expectedRevision: 2 });
+    assert.deepEqual(seenBegins.at(-1), { domain: 'world_info', expectedRevision: 2 });
 
-    // 2. Header `x-expected-revision` forwards to commit; stale value propagates 409 Conflict.
+    // 2. Stale `expectedRevision` propagates 409 Conflict.
     await assert.rejects(
-        () => router.handle({
-            method: 'POST',
-            path: '/api/worldinfo/edit',
-            body: '{"name":"Lore","data":{"entries":{}}}',
-            headers: { 'X-Expected-Revision': '2' },
-        }),
+        () => commitWorldInfoText(service.invokeTransport, '{"name":"Lore","data":{"entries":{}}}', { expectedRevision: 2 }),
         (error) => commandErrorStatus(error) === 409,
     );
 
-    // 3. `force: true` omits expectedRevision and succeeds unconditionally.
-    const forceRes = await router.handle({
-        method: 'POST',
-        path: '/api/worldinfo/edit',
-        body: '{"name":"Lore","expected_revision":1,"force":true,"data":{"entries":{}}}',
-    });
-    assert.equal(forceRes.status, 200);
-    assert.deepEqual(await forceRes.json(), { ok: true, revision: 4 });
+    // 3. Omitting `expectedRevision` (force overwrite) omits expectedRevision and succeeds unconditionally.
+    const forced = await commitWorldInfoText(service.invokeTransport, '{"name":"Lore","data":{"entries":{}}}');
+    assert.deepEqual(forced, { revision: 4 });
     assert.equal(seenBegins.at(-1)?.expectedRevision, undefined);
 
-    // 4. Invalid expectedRevision fails fast with 400.
-    const badEdit = await router.handle({
-        method: 'POST',
-        path: '/api/worldinfo/edit',
-        body: '{"name":"Lore","expectedRevision":-1,"data":{"entries":{}}}',
-    });
-    assert.equal(badEdit.status, 400);
-
-    // 5. `/api/worldinfo/delete` forwards expected_revision / force and rejects stale revision with 409.
+    // 4. `deleteWorldInfoByName` forwards expectedRevision and rejects stale revision with 409.
     await assert.rejects(
-        () => router.handle({
-            method: 'POST',
-            path: '/api/worldinfo/delete',
-            body: { name: 'Lore', expected_revision: 3 },
-        }),
+        () => deleteWorldInfoByName(service.safeInvoke, 'Lore', { expectedRevision: 3 }),
         (error) => commandErrorStatus(error) === 409,
     );
-    const delOk = await router.handle({
-        method: 'POST',
-        path: '/api/worldinfo/delete',
-        body: { name: 'Lore', expectedRevision: 4 },
-    });
-    assert.equal(delOk.status, 200);
+    await deleteWorldInfoByName(service.safeInvoke, 'Lore', { expectedRevision: 4 });
     assert.deepEqual(seenDeletes, [
         { name: 'Lore', expectedRevision: 3 },
         { name: 'Lore', expectedRevision: 4 },
     ]);
+});
 
-    // 6. Helper `deleteWorldInfoByName` forwards expectedRevision directly.
-    await deleteWorldInfoByName(service.safeInvoke, 'Lore', { expectedRevision: 4 });
-    assert.deepEqual(seenDeletes.at(-1), { name: 'Lore', expectedRevision: 4 });
+test('normalizeWorldInfoName and importWorldInfoFile invoke native commands with staging cleanup and settings invalidation', async () => {
+    const calls = [];
+    const invalidated = [];
+
+    // 1. normalizeWorldInfoName validates input and forwards importFilename flag.
+    await assert.rejects(() => normalizeWorldInfoName(''), /World file must have a name/);
+    const sanitized = await normalizeWorldInfoName('Dragon Lore.json', { importFilename: true }, {
+        invoke: async (command, args) => {
+            calls.push({ command, args });
+            return { name: 'Dragon Lore' };
+        },
+    });
+    assert.deepEqual(sanitized, { name: 'Dragon Lore' });
+    assert.deepEqual(calls.at(-1), {
+        command: 'normalize_world_info_name',
+        args: { dto: { name: 'Dragon Lore.json', import_filename: true } },
+    });
+
+    // 2. importWorldInfoFile with convertedData sends JSON directly without staging and invalidates settings cache.
+    const jsonFile = new File(['{"entries":{}}'], 'lore.json', { type: 'application/json' });
+    const importedConverted = await importWorldInfoFile(
+        { file: jsonFile, convertedData: '{"entries":{"0":{"uid":0}}}' },
+        {
+            invoke: async (command, args) => {
+                calls.push({ command, args });
+                return { name: 'lore' };
+            },
+            invalidateAll: command => invalidated.push(command),
+            materializeUploadFile: async () => {
+                throw new Error('Must not stage file when convertedData is provided');
+            },
+        },
+    );
+    assert.deepEqual(importedConverted, { name: 'lore' });
+    assert.deepEqual(calls.at(-1), {
+        command: 'import_world_info',
+        args: {
+            dto: {
+                file_path: '',
+                original_filename: 'lore.json',
+                converted_data: '{"entries":{"0":{"uid":0}}}',
+            },
+        },
+    });
+    assert.deepEqual(invalidated, ['get_sillytavern_settings']);
+
+    // 3. importWorldInfoFile without convertedData stages file, invokes native command, invalidates cache, and cleans up.
+    let cleanups = 0;
+    const rawFile = new File([new Uint8Array([1, 2, 3])], 'card.png', { type: 'image/png' });
+    const importedStaged = await importWorldInfoFile(
+        { file: rawFile },
+        {
+            materializeUploadFile: async (file, options) => {
+                assert.equal(file, rawFile);
+                assert.deepEqual(options, { kind: 'worldinfo-import', preferredName: 'card.png' });
+                return { filePath: '/tmp/card.png', cleanup: async () => { cleanups += 1; } };
+            },
+            invoke: async (command, args) => {
+                calls.push({ command, args });
+                return { name: 'card' };
+            },
+            invalidateAll: command => invalidated.push(command),
+        },
+    );
+    assert.deepEqual(importedStaged, { name: 'card' });
+    assert.equal(cleanups, 1);
+    assert.deepEqual(calls.at(-1), {
+        command: 'import_world_info',
+        args: {
+            dto: {
+                file_path: '/tmp/card.png',
+                original_filename: 'card.png',
+                converted_data: null,
+            },
+        },
+    });
+    assert.deepEqual(invalidated, ['get_sillytavern_settings', 'get_sillytavern_settings']);
+
+    // 4. Staged upload cleanup still runs if import_world_info fails.
+    await assert.rejects(
+        () => importWorldInfoFile(
+            { file: rawFile },
+            {
+                materializeUploadFile: async () => ({
+                    filePath: '/tmp/failing.png',
+                    cleanup: async () => { cleanups += 1; },
+                }),
+                invoke: async () => { throw new Error('import failed'); },
+                invalidateAll: command => invalidated.push(command),
+            },
+        ),
+        /import failed/,
+    );
+    assert.equal(cleanups, 2);
 });
 
 test('readWorldInfoDocumentWithRevision falls back to get_world_info on wrapped Unsupported cause errors and rethrows other errors', async () => {

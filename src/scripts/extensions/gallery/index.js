@@ -2,7 +2,6 @@ import {
     eventSource,
     this_chid,
     characters,
-    getRequestHeaders,
     event_types,
     animation_duration,
     animation_easing,
@@ -21,6 +20,7 @@ import { Popup } from '../../popup.js';
 import { deleteMediaFromServer } from '../../chats.js';
 import { MEDIA_REQUEST_TYPE, VIDEO_EXTENSIONS } from '../../constants.js';
 import { ensureJQueryUiLoaded } from '../../../tauri/main/services/asset-loader/lazy-assets.js';
+import { listUserImageFolders, listUserImages } from '../../tauri/ipc/resource-ipc.js';
 
 const isVideo = (/** @type {string} */ url) => VIDEO_EXTENSIONS.some(ext => new RegExp(`.${ext}$`, 'i').test(url));
 const extensionName = 'gallery';
@@ -113,20 +113,15 @@ function getGalleryFolder(char) {
 async function getGalleryItems(url) {
     const sortValue = getSortOrder();
     const sortObj = Object.values(SORT).find(it => it.value === sortValue) ?? SORT.DATE_ASC;
-    const response = await fetch('/api/images/list', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            folder: url,
-            sortField: sortObj.field,
-            sortOrder: sortObj.order,
-            type: MEDIA_REQUEST_TYPE.IMAGE | MEDIA_REQUEST_TYPE.VIDEO,
-        }),
+    const data = await listUserImages({
+        folder: url,
+        sortField: sortObj.field,
+        sortOrder: sortObj.order,
+        type: MEDIA_REQUEST_TYPE.IMAGE | MEDIA_REQUEST_TYPE.VIDEO,
     });
 
     url = await getSanitizedFilename(url);
 
-    const data = await response.json();
     const items = [];
 
     for (const file of data) {
@@ -158,16 +153,7 @@ async function getGalleryItems(url) {
  */
 async function getGalleryFolders() {
     try {
-        const response = await fetch('/api/images/folders', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-
-        if (!response.ok) {
-            throw new Error(`HTTP error. Status: ${response.status}`);
-        }
-        const data = await response.json();
-        return data;
+        return await listUserImageFolders();
     } catch (error) {
         console.error('Failed to fetch gallery folders:', error);
         return [];

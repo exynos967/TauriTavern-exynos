@@ -10,10 +10,12 @@ use crate::presentation::commands::helpers::{
 use crate::presentation::commands::user_endpoint_access::ensure_user_endpoint_access;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::text_completion_dto::{
+    CompileTextCompletionContextDto, CompileTextCompletionResultDto,
     TextCompletionEncodeRequestDto, TextCompletionGenerateRequestDto,
     TextCompletionOllamaDownloadRequestDto, TextCompletionPropsRequestDto, TextCompletionStatusDto,
     TextCompletionStatusRequestDto, TextCompletionTokensDto,
 };
+use tt_application::services::text_completion_compiler::TextCompletionCompiler;
 
 async fn authorize_endpoint(
     endpoint: Option<&url::Url>,
@@ -150,4 +152,32 @@ pub async fn download_ollama_model(
         .download(prepared)
         .await
         .map_err(map_command_error("Failed to download the Ollama model"))
+}
+
+#[tauri::command]
+pub async fn compile_text_completion_context(
+    dto: CompileTextCompletionContextDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<CompileTextCompletionResultDto, CommandError> {
+    log_command("compile_text_completion_context");
+
+    let compiler = TextCompletionCompiler::from_services(
+        app_state.services.runtime.world_info_engine_service.clone(),
+        app_state.services.runtime.chat_state_service.clone(),
+        app_state.services.runtime.prompt_template_service.clone(),
+        app_state.services.runtime.tokenization_service.clone(),
+        app_state.services.library.character_service.clone(),
+        app_state.services.library.chat_service.clone(),
+        app_state.services.library.group_chat_service.clone(),
+        app_state.services.library.group_service.clone(),
+        app_state.services.library.settings_service.clone(),
+        app_state.services.runtime.tavern_helper_service.clone(),
+    );
+
+    compiler
+        .compile_text_completion_context(dto)
+        .await
+        .map_err(map_command_error(
+            "Failed to compile text completion context",
+        ))
 }

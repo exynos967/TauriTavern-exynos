@@ -9,7 +9,6 @@ use tt_domain::models::chat_state::extract_swipe_message_vars;
 use tt_domain::models::tavern_helper::extract_character_tavern_variables;
 
 use crate::errors::ApplicationError;
-use crate::services::prompt_template_service::current_host_variable_revision;
 
 use super::messages::raw_record_to_tavern_message;
 use super::{TavernHelperService, resolve_message_index, resolve_target_swipe_id};
@@ -25,7 +24,7 @@ impl TavernHelperService {
     ) -> Result<TavernContextSnapshotDto, ApplicationError> {
         // Capture snapshot revision BEFORE reading variables so a mutation committing mid-snapshot
         // strictly has a higher revision and a late snapshot can NEVER stamp stale data with a newer revision (P1-R2-07).
-        let snapshot_revision = current_host_variable_revision();
+        let snapshot_revision = self.host_scope_coordinator.current_variable_revision();
         let (header, raw_messages) = if ctx.chat_ref.is_some() {
             self.load_raw_chat_records(ctx).await?
         } else {

@@ -6,6 +6,135 @@ use ttsync_contract::sync::{OverwritePolicy, SyncMode, SyncPhase};
 use tt_domain::errors::DomainError;
 
 pub const PAIRING_REJECTED_MESSAGE: &str = "Pairing rejected";
+pub const TAURI_SYNC_APPLIED_EVENT: &str = "sync:applied";
+
+pub const ALL_SYNC_APPLIED_SCOPES: [&str; 8] = [
+    "settings",
+    "chats",
+    "characters",
+    "world_info",
+    "presets",
+    "secrets",
+    "extensions",
+    "mcp",
+];
+
+/// Emitted to the frontend after `DataChangeReconciler` finishes refreshing backend state
+/// following a local sync pull or archive import so the frontend immediately invalidates
+/// `InvokeBroker` TTL caches, cancels stale debounced saves, and reloads affected views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAppliedEvent {
+    pub reason: String,
+    pub dataset_ids: Vec<String>,
+    pub all_datasets: bool,
+    pub scopes: Vec<String>,
+    pub applied_at_ms: i64,
+}
+
+impl SyncAppliedEvent {
+    /// Builds a normalized `SyncAppliedEvent` from a reconciliation reason and selected
+    /// `ttsync-core 2.6.0` dataset IDs. Unknown dataset IDs fail safe to `all_datasets = true`
+    /// so future dataset additions never silently skip frontend cache invalidation.
+    pub fn from_reconcile(
+        reason: impl Into<String>,
+        dataset_ids: &[String],
+        all_datasets: bool,
+        applied_at_ms: i64,
+    ) -> Self {
+        let mut effective_all = all_datasets || dataset_ids.is_empty();
+        let mut scope_set = std::collections::BTreeSet::<&'static str>::new();
+
+        if !effective_all {
+            for raw_id in dataset_ids {
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                match id {
+                    "settings.core"
+                    | "settings.appearance"
+                    | "settings.presets"
+                    | "settings.layout"
+                    | "ui.themes"
+                    | "ui.moving"
+                    | "quick.replies"
+                    | "media.backgrounds"
+                    | "media.assets"
+                    | "media.thumbnails"
+                    | "media.user_images"
+                    | "user.files"
+                    | "user.workflows" => {
+                        scope_set.insert("settings");
+                    }
+                    "character.avatars" => {
+                        scope_set.insert("settings");
+                        scope_set.insert("characters");
+                    }
+                    "character.cards" | "chat.group.metadata" => {
+                        scope_set.insert("characters");
+                    }
+                    "chat.character.history" | "chat.group.history" | "backups" => {
+                        scope_set.insert("chats");
+                    }
+                    "world.info" | "vectors" => {
+                        scope_set.insert("world_info");
+                        scope_set.insert("settings");
+                    }
+                    "preset.openai" | "preset.novelai" | "preset.textgen" | "preset.kobold"
+                    | "prompt.instruct" | "prompt.context" | "prompt.sysprompt"
+                    | "prompt.reasoning" => {
+                        scope_set.insert("presets");
+                        scope_set.insert("settings");
+                    }
+                    "secrets.api_keys" => {
+                        scope_set.insert("secrets");
+                    }
+                    "extensions.local"
+                    | "extensions.third_party"
+                    | "extensions.sources"
+                    | "extensions.store"
+                    | "extensions.databases"
+                    | "agent.profiles"
+                    | "agent.llm_connections"
+                    | "agent.skills" => {
+                        scope_set.insert("extensions");
+                        scope_set.insert("mcp");
+                        scope_set.insert("settings");
+                    }
+                    id if id.starts_with("agent.") => {
+                        scope_set.insert("chats");
+                    }
+                    _ => {
+                        effective_all = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let scopes = if effective_all {
+            ALL_SYNC_APPLIED_SCOPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            scope_set.into_iter().map(str::to_owned).collect()
+        };
+
+        Self {
+            reason: reason.into(),
+            dataset_ids: if effective_all {
+                Vec::new()
+            } else {
+                dataset_ids.to_vec()
+            },
+            all_datasets: effective_all,
+            scopes,
+            applied_at_ms,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncOperationOptions {
@@ -396,5 +525,49 @@ mod tests {
         assert_eq!(value["result"]["status"], "failed");
         assert_eq!(value["job"]["id"], "job-1");
         assert!(value["job"].get("policy").is_none());
+    }
+
+    #[test]
+    fn sync_applied_event_maps_selective_datasets_and_unknown_ids_fail_safe() {
+        let chats_only = SyncAppliedEvent::from_reconcile(
+            "tt_sync_pull",
+            &["chat.character.history".to_string()],
+            false,
+            1234,
+        );
+        assert!(!chats_only.all_datasets);
+        assert_eq!(chats_only.scopes, vec!["chats"]);
+        assert_eq!(chats_only.dataset_ids, vec!["chat.character.history"]);
+
+        let settings_and_chars = SyncAppliedEvent::from_reconcile(
+            "lan_sync",
+            &[
+                "settings.appearance".to_string(),
+                "character.cards".to_string(),
+            ],
+            false,
+            2345,
+        );
+        assert!(!settings_and_chars.all_datasets);
+        assert_eq!(settings_and_chars.scopes, vec!["characters", "settings"]);
+
+        let unknown = SyncAppliedEvent::from_reconcile(
+            "tt_sync_pull",
+            &["future.custom.dataset".to_string()],
+            false,
+            3456,
+        );
+        assert!(unknown.all_datasets);
+        assert_eq!(unknown.scopes.len(), ALL_SYNC_APPLIED_SCOPES.len());
+
+        let full_import = SyncAppliedEvent::from_reconcile("import", &[], true, 4567);
+        assert!(full_import.all_datasets);
+        assert_eq!(full_import.scopes.len(), ALL_SYNC_APPLIED_SCOPES.len());
+
+        let json = serde_json::to_value(&chats_only).unwrap();
+        assert_eq!(json["reason"], "tt_sync_pull");
+        assert_eq!(json["allDatasets"], false);
+        assert_eq!(json["datasetIds"][0], "chat.character.history");
+        assert_eq!(json["appliedAtMs"], 1234);
     }
 }

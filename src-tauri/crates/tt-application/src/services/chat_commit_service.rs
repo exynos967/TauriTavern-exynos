@@ -15,11 +15,13 @@ use crate::dto::chat_history_dto::{ChatHistoryLocator, CurrentCommitReason};
 use crate::errors::ApplicationError;
 use crate::services::chat_file_validation::validate_chat_history_locator;
 use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
+use crate::services::prompt_template_service::HostVariableScopeCoordinator;
 
 /// Coordinates target-addressed chat file access and commit scheduling.
 pub struct ChatCommitService {
     repository: Arc<dyn ChatCommitRepository>,
     chat_history_coordinator: Arc<ChatHistoryCoordinator>,
+    host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
 }
 
 impl ChatCommitService {
@@ -30,7 +32,16 @@ impl ChatCommitService {
         Self {
             repository,
             chat_history_coordinator,
+            host_scope_coordinator: Arc::new(HostVariableScopeCoordinator::new()),
         }
+    }
+
+    pub fn with_host_scope_coordinator(
+        mut self,
+        coordinator: Arc<HostVariableScopeCoordinator>,
+    ) -> Self {
+        self.host_scope_coordinator = coordinator;
+        self
     }
 
     pub async fn begin(
@@ -244,7 +255,7 @@ impl ChatCommitService {
     ) -> ChatCommitResult {
         // Advance the host monotonic variable/snapshot clock so structural chat edits, message
         // deletions, and swipe switches invalidate equal-revision sandbox snapshots (P1-R3-07).
-        let _ = crate::services::prompt_template_service::next_host_variable_revision();
+        let _ = self.host_scope_coordinator.next_variable_revision();
         self.chat_history_coordinator
             .note_current_committed(target, commit_reason)
             .await;

@@ -67,7 +67,7 @@ class AzureTtsProvider extends BaseTtsProvider {
             return [];
         }
 
-        const response = await this.postTtsApi('/api/azure/list', { region: this.settings.region }, { toastOnError: false });
+        const response = await this.postTtsApi('azure/list', { region: this.settings.region }, { toastOnError: false });
         const responseJson = await response.json();
         return responseJson
             .sort((a, b) => a.Locale.localeCompare(b.Locale) || a.ShortName.localeCompare(b.ShortName))
@@ -86,7 +86,7 @@ class AzureTtsProvider extends BaseTtsProvider {
             throw new Error('Azure TTS region not set');
         }
 
-        return await this.postTtsApi('/api/azure/generate', {
+        return await this.postTtsApi('azure/generate', {
             text,
             voice: voiceId,
             region: this.settings.region,

@@ -683,12 +683,10 @@ async fn character_service_keeps_an_equal_copy_when_an_earlier_name_is_vacant() 
         .delete_world_info("Lore")
         .await
         .expect("vacate the earlier name");
-    fs::write(
-        root.join("default-user/characters/Gap.png"),
-        character_png(&character_card("Gap", json!({ "world": "Lore (1)" }))),
-    )
-    .await
-    .expect("write character using the copy");
+    service
+        .create_character(create_character("Gap", json!({ "world": "Lore (1)" })))
+        .await
+        .expect("create character using the copy");
 
     let imported = service
         .replace_character(ReplaceCharacterDto {
@@ -714,12 +712,22 @@ async fn character_service_replaces_an_unreadable_existing_card() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
     let service = character_service(root).await;
-    fs::write(
-        root.join("default-user/characters/Broken.png"),
-        write_character_data_to_png(&minimal_png(), "{").expect("write invalid card metadata"),
-    )
+    service
+        .create_character(create_character("Broken", json!({})))
+        .await
+        .expect("create character to corrupt");
+    let db_path = root.join("_tauritavern/library.db");
+    tokio::task::spawn_blocking(move || {
+        let conn = tt_adapter_storage_core::sqlite::rusqlite::Connection::open(&db_path)
+            .expect("open library.db");
+        conn.execute(
+            "UPDATE characters SET full_card_json = '{' WHERE avatar = 'Broken.png'",
+            [],
+        )
+        .expect("corrupt stored card json");
+    })
     .await
-    .expect("write unreadable existing card");
+    .expect("join corrupt update");
     let replacement_path = root.join("replacement.png");
     fs::write(
         &replacement_path,
@@ -859,18 +867,58 @@ fn stored_extensions(png: &[u8]) -> [String; 2] {
     })
 }
 
+fn json_extensions_raw(card_json: &str) -> String {
+    JsonDocument::parse(card_json.as_bytes())
+        .expect("parse card")
+        .object_mut(&["data", "extensions"])
+        .expect("open extensions")
+        .expect("extensions object")
+        .to_string()
+}
+
 #[tokio::test]
 async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
     let service = character_service(root).await;
-    let stored = |name: &'static str| async move {
-        let path = root.join(format!("default-user/characters/{name}.png"));
-        stored_extensions(&fs::read(path).await.expect("read stored character png"))
-    };
     let both = |extensions: &str| [extensions.to_string(), extensions.to_string()];
 
+    let assert_disk_pure_avatar = |name: &str| {
+        let path = root.join(format!("default-user/characters/{name}.png"));
+        let disk_png = std::fs::read(&path).expect("read disk avatar png");
+        assert!(
+            read_character_data_from_png(&disk_png).is_err(),
+            "disk character PNG `{name}.png` must be pure avatar with zero chara/ccv3 chunks"
+        );
+    };
+    let check_sqlite_and_export =
+        |name: &'static str, expected_sqlite: &'static str, expected_export: &'static str| {
+            let svc = &service;
+            async move {
+                assert_disk_pure_avatar(name);
+                let stored_json = svc
+                    .get_character(name)
+                    .await
+                    .expect("get character")
+                    .json_data
+                    .expect("sqlite json_data");
+                assert_eq!(json_extensions_raw(&stored_json), expected_sqlite);
+                let exported_png = svc
+                    .export_character_content(ExportCharacterContentDto {
+                        name: name.to_string(),
+                        format: "png".to_string(),
+                    })
+                    .await
+                    .expect("export png")
+                    .data;
+                assert_eq!(stored_extensions(&exported_png), both(expected_export));
+                exported_png
+            }
+        };
+
     let extensions = r#"{"zeta":1,"alpha":{"b":1,"a":2},"mid":[{"y":1,"x":2}]}"#;
+    let extensions_exported =
+        r#"{"zeta":1,"alpha":{"b":1,"a":2},"mid":[{"y":1,"x":2}],"fav":false}"#;
     let card_json = format!(
         r#"{{"spec":"chara_card_v2","spec_version":"2.0","name":"Alice","description":"","personality":"","scenario":"","first_mes":"","mes_example":"","data":{{"name":"Alice","extensions":{extensions}}}}}"#
     );
@@ -882,7 +930,7 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         })
         .await
         .expect("create character");
-    assert_eq!(stored("Alice").await, both(extensions));
+    let _ = check_sqlite_and_export("Alice", extensions, extensions_exported).await;
 
     let read_card = service
         .get_character("Alice")
@@ -902,7 +950,7 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         )
         .await
         .expect("save edited card");
-    assert_eq!(stored("Alice").await, both(extensions));
+    let _ = check_sqlite_and_export("Alice", extensions, extensions_exported).await;
 
     service
         .merge_character_card_data(
@@ -915,7 +963,9 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         .await
         .expect("merge attributes");
     let merged = r#"{"zeta":1,"alpha":{"b":1,"a":2,"c":3},"mid":[{"y":1,"x":2}],"added":true}"#;
-    assert_eq!(stored("Alice").await, both(merged));
+    let exported_extensions =
+        r#"{"zeta":1,"alpha":{"b":1,"a":2,"c":3},"mid":[{"y":1,"x":2}],"added":true,"fav":false}"#;
+    let _ = check_sqlite_and_export("Alice", merged, exported_extensions).await;
 
     service
         .rename_character(RenameCharacterDto {
@@ -924,19 +974,7 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         })
         .await
         .expect("rename character");
-    assert_eq!(stored("Bob").await, both(merged));
-
-    let exported = service
-        .export_character_content(ExportCharacterContentDto {
-            name: "Bob".to_string(),
-            format: "png".to_string(),
-        })
-        .await
-        .expect("export png")
-        .data;
-    let exported_extensions =
-        r#"{"zeta":1,"alpha":{"b":1,"a":2,"c":3},"mid":[{"y":1,"x":2}],"added":true,"fav":false}"#;
-    assert_eq!(stored_extensions(&exported), both(exported_extensions));
+    let exported = check_sqlite_and_export("Bob", merged, exported_extensions).await;
 
     let import_path = root.join("import.png");
     fs::write(&import_path, exported)
@@ -949,7 +987,7 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         })
         .await
         .expect("import character");
-    assert_eq!(stored("Carol").await, both(exported_extensions));
+    let _ = check_sqlite_and_export("Carol", exported_extensions, exported_extensions).await;
 }
 
 #[tokio::test]
@@ -1044,4 +1082,308 @@ async fn character_service_import_supports_json_png_and_uppercase_extensions_wit
             "expected {stem}.png in get_all_characters"
         );
     }
+}
+
+/// D3-R5-02 (R4-P1-02): If Sync concurrently replaces a character (A -> B, changing BOTH card
+/// metadata AND avatar pixels) AFTER `CharacterService::export_character_content` builds export
+/// card A and BEFORE PNG encoding, export MUST NOT emit mixed `metadata A + avatar B`! Instead
+/// it detects the revision conflict, rebuilds from coherent snapshot B (preserving application
+/// export processing like private-field stripping & lorebook materialization), and encodes
+/// complete Version B (metadata B + avatar B).
+#[tokio::test]
+async fn character_service_png_export_never_mixes_stale_card_json_with_newer_sync_avatar() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tt_adapter_storage_userdata::SqliteSyncProjection;
+    use tt_adapter_storage_userdata::png_card_metadata::{
+        read_character_data_from_png, strip_character_data_from_png, write_character_data_to_png,
+    };
+    use tt_domain::models::character::Character;
+    use tt_ports::repositories::character_repository::{
+        CharacterChat, CharacterCreateResult, CharacterExportSnapshot, CharacterRepository,
+    };
+    use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+    struct ExportRaceCharacterRepo {
+        inner: Arc<SqliteCharacterRepository>,
+        attempts: Arc<AtomicUsize>,
+        on_first_export_encode: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl CharacterRepository for ExportRaceCharacterRepo {
+        async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+            self.inner.find_by_name(name).await
+        }
+        async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
+            self.inner.find_all(shallow).await
+        }
+        async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
+            self.inner.list_avatar_filenames().await
+        }
+        async fn delete(&self, name: &str, delete_chats: bool) -> Result<(), DomainError> {
+            self.inner.delete(name, delete_chats).await
+        }
+        async fn write_character_card_json(
+            &self,
+            name: &str,
+            character_card_json: &str,
+            avatar_path: Option<&Path>,
+            crop: Option<tt_ports::avatar_images::ImageCrop>,
+        ) -> Result<Character, DomainError> {
+            self.inner
+                .write_character_card_json(name, character_card_json, avatar_path, crop)
+                .await
+        }
+        async fn rename(&self, old_name: &str, new_name: &str) -> Result<Character, DomainError> {
+            self.inner.rename(old_name, new_name).await
+        }
+        async fn duplicate(&self, name: &str) -> Result<Character, DomainError> {
+            self.inner.duplicate(name).await
+        }
+        async fn import_character(
+            &self,
+            file_path: &Path,
+            preserve_file_name: Option<String>,
+        ) -> Result<Character, DomainError> {
+            self.inner
+                .import_character(file_path, preserve_file_name)
+                .await
+        }
+        async fn replace_character(
+            &self,
+            file_path: &Path,
+            name: &str,
+            primary_lorebook: &str,
+        ) -> Result<Character, DomainError> {
+            self.inner
+                .replace_character(file_path, name, primary_lorebook)
+                .await
+        }
+        async fn read_character_card_json(&self, name: &str) -> Result<String, DomainError> {
+            self.inner.read_character_card_json(name).await
+        }
+        async fn read_character_export_snapshot(
+            &self,
+            name: &str,
+        ) -> Result<CharacterExportSnapshot, DomainError> {
+            self.inner.read_character_export_snapshot(name).await
+        }
+        async fn verify_character_export_snapshot_revision(
+            &self,
+            name: &str,
+            snapshot: &CharacterExportSnapshot,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .verify_character_export_snapshot_revision(name, snapshot)
+                .await
+        }
+        async fn export_character_png_bytes_from_snapshot(
+            &self,
+            name: &str,
+            snapshot: &CharacterExportSnapshot,
+            character_card_json: &str,
+        ) -> Result<Vec<u8>, DomainError> {
+            let call_idx = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if call_idx == 0 {
+                (self.on_first_export_encode)();
+            }
+            self.inner
+                .export_character_png_bytes_from_snapshot(name, snapshot, character_card_json)
+                .await
+        }
+        async fn export_character_png_bytes(
+            &self,
+            name: &str,
+            character_card_json: &str,
+        ) -> Result<Vec<u8>, DomainError> {
+            self.inner
+                .export_character_png_bytes(name, character_card_json)
+                .await
+        }
+        async fn create_with_avatar(
+            &self,
+            file_name: &str,
+            character_card_json: &str,
+            avatar_path: Option<&Path>,
+            crop: Option<tt_ports::avatar_images::ImageCrop>,
+        ) -> Result<CharacterCreateResult, DomainError> {
+            self.inner
+                .create_with_avatar(file_name, character_card_json, avatar_path, crop)
+                .await
+        }
+        async fn get_character_chats(
+            &self,
+            name: &str,
+            simple: bool,
+        ) -> Result<Vec<CharacterChat>, DomainError> {
+            self.inner.get_character_chats(name, simple).await
+        }
+        async fn clear_cache(&self) -> Result<(), DomainError> {
+            self.inner.clear_cache().await
+        }
+    }
+
+    fn make_rgb_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(4, 4);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([r, g, b, 255]);
+        }
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode solid rgb png");
+        out
+    }
+
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let root = temp.path();
+    let default_user = root.join("default-user");
+    let characters_dir = default_user.join("characters");
+    let default_avatar = default_user.join("default.png");
+    fs::create_dir_all(&characters_dir)
+        .await
+        .expect("create characters dir");
+    fs::write(&default_avatar, minimal_png())
+        .await
+        .expect("write default avatar");
+
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let sqlite_chat_repository = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&library),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let sqlite_character_repository = Arc::new(SqliteCharacterRepository::new(
+        Arc::clone(&library),
+        characters_dir.clone(),
+        default_avatar,
+        Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
+    ));
+    let world_repository = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&library),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let agent_repository = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&library),
+        root.join("_tauritavern/agent-workspaces"),
+    ));
+    let lifecycle_service = Arc::new(AgentWorkspaceLifecycleService::new(
+        agent_repository,
+        Arc::new(NoActiveAgentRuns),
+        Arc::new(Mutex::new(())),
+    ));
+    let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
+        sqlite_chat_repository.clone(),
+        sqlite_chat_repository.clone(),
+    ));
+
+    let avatar_a = make_rgb_png(220, 20, 20);
+    let avatar_b = make_rgb_png(20, 220, 60);
+    assert_ne!(avatar_a, avatar_b);
+
+    let mut card_a = character_card("ExportRace", json!({}));
+    card_a["description"] = json!("Export Version A");
+    card_a["data"]["description"] = json!("Export Version A");
+    card_a["fav"] = json!(true);
+
+    let mut card_b = character_card("ExportRace", json!({}));
+    card_b["description"] = json!("Export Version B");
+    card_b["data"]["description"] = json!("Export Version B");
+    card_b["fav"] = json!(true);
+    card_b["chat"] = json!("private-chat-session");
+
+    let png_a =
+        write_character_data_to_png(&avatar_a, &serde_json::to_string(&card_a).unwrap()).unwrap();
+    let png_b =
+        write_character_data_to_png(&avatar_b, &serde_json::to_string(&card_b).unwrap()).unwrap();
+
+    let proj =
+        SqliteSyncProjection::new(Arc::clone(&library)).with_characters_dir(characters_dir.clone());
+    proj.apply_mutations(
+        &[SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/ExportRace.png".to_string(),
+            bytes: png_a,
+            modified_ms: 5_000,
+        }],
+        true,
+    )
+    .expect("seed Version A via Sync");
+    sqlite_character_repository
+        .migrate_legacy_disk_characters()
+        .await
+        .expect("complete v9 migration");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let proj_hook =
+        SqliteSyncProjection::new(Arc::clone(&library)).with_characters_dir(characters_dir);
+    let png_b_hook = png_b.clone();
+
+    let race_repo = Arc::new(ExportRaceCharacterRepo {
+        inner: sqlite_character_repository,
+        attempts: Arc::clone(&attempts),
+        on_first_export_encode: Arc::new(move || {
+            proj_hook
+                .apply_mutations(
+                    &[SyncProjectedMutation::Upsert {
+                        relative_path: "default-user/characters/ExportRace.png".to_string(),
+                        bytes: png_b_hook.clone(),
+                        modified_ms: 6_000,
+                    }],
+                    true,
+                )
+                .expect("concurrent Sync replaces ExportRace A -> B after build_export_card");
+        }),
+    });
+
+    let service = CharacterService::new(
+        race_repo,
+        sqlite_chat_repository,
+        world_repository,
+        lifecycle_service,
+        chat_history_coordinator,
+    );
+
+    let exported = service
+        .export_character_content(ExportCharacterContentDto {
+            name: "ExportRace".to_string(),
+            format: "png".to_string(),
+        })
+        .await
+        .expect("PNG export retries and succeeds with coherent Version B");
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "export MUST detect version conflict on attempt 1 and retry on attempt 2"
+    );
+
+    let exported_card_json =
+        read_character_data_from_png(&exported.data).expect("decode exported PNG card JSON");
+    let exported_card: Value =
+        serde_json::from_str(&exported_card_json).expect("parse exported card JSON");
+    assert_eq!(
+        exported_card.pointer("/data/description"),
+        Some(&json!("Export Version B")),
+        "exported PNG metadata MUST belong to Version B, NOT stale Version A"
+    );
+    // Application-level export sanitization (`unset_private_fields`: `fav = false`, `chat` removed)
+    // MUST still apply on retry!
+    assert_eq!(
+        exported_card.get("fav"),
+        Some(&json!(false)),
+        "application export processing (fav reset) MUST still run on retry"
+    );
+    assert!(
+        exported_card.get("chat").is_none(),
+        "application export processing (private chat removal) MUST still run on retry"
+    );
+    assert_eq!(
+        strip_character_data_from_png(&exported.data).unwrap(),
+        strip_character_data_from_png(&avatar_b).unwrap(),
+        "exported PNG avatar pixels MUST match Version B, strictly matching exported metadata B"
+    );
 }

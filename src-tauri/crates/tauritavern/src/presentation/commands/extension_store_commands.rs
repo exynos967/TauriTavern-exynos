@@ -2,11 +2,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{Manager, ResourceId, Runtime, State, Webview};
-use tt_contracts::byte_commit::CommitBegin;
-use tt_contracts::extension_store::{EntryKind, WriteOperation};
+use tt_contracts::extension_store::EntryKind;
 
 use super::byte_reader_commands::ByteResource;
-use super::chunked_commit::{abort_commit, append_commit_chunk, finish_commit};
 use super::helpers::{log_command, map_command_error};
 use crate::app::AppState;
 use crate::presentation::errors::CommandError;
@@ -59,62 +57,6 @@ pub async fn open_extension_store_entry<R: Runtime>(
         reader_id,
         mime_type,
     }))
-}
-
-#[tauri::command]
-pub async fn begin_extension_store_commit(
-    namespace: String,
-    key: String,
-    table: Option<String>,
-    operation: WriteOperation,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<CommitBegin, CommandError> {
-    app_state
-        .services
-        .library
-        .extension_store_service
-        .begin_commit(&namespace, table.as_deref(), &key, operation)
-        .await
-        .map_err(Into::into)
-}
-
-#[tauri::command]
-pub async fn append_extension_store_commit_chunk(
-    request: tauri::ipc::Request<'_>,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<u64, CommandError> {
-    append_commit_chunk(
-        &*app_state.services.library.extension_store_service,
-        request,
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn finish_extension_store_commit(
-    session_id: String,
-    expected_size: u64,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    finish_commit(
-        &*app_state.services.library.extension_store_service,
-        &session_id,
-        expected_size,
-        (),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn abort_extension_store_commit(
-    session_id: String,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    abort_commit(
-        &*app_state.services.library.extension_store_service,
-        &session_id,
-    )
-    .await
 }
 
 #[tauri::command]

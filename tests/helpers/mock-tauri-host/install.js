@@ -2,11 +2,16 @@ import { createSettings } from './settings.js';
 import { createReadCommands } from './commands/read.js';
 import { createChatCommands, createChatRevisionState } from './commands/chat.js';
 import { createResources } from './protocols/resources.js';
-import { createSettingsCommits, handleChatStateGlobalVariables } from './protocols/settings-commit.js';
-import { createBackend } from './backend.js';
-import { createChatCommits } from './protocols/chat-commit.js';
+import { createChunkedCommitCommands } from './protocols/chunked-commit.js';
 import {
-    createWorldInfoCommits,
+    createSettingsChunkedCommitDomain,
+    createSettingsCommits,
+    handleChatStateGlobalVariables,
+} from './protocols/settings-commit.js';
+import { createBackend } from './backend.js';
+import { createChatChunkedCommitDomain, createChatCommits } from './protocols/chat-commit.js';
+import {
+    createWorldInfoChunkedCommitDomain,
     createWorldInfoEngineHandler,
     createWorldInfoState,
 } from './protocols/world-info-commit.js';
@@ -37,17 +42,23 @@ export function installMockTauriHost({ identity, backend, store }) {
     const resources = createResources();
     const chatRevisions = createChatRevisionState();
     const worldInfoState = createWorldInfoState(st);
+    const extensionStore = createExtensionStore(part('extensionStore'), resources);
     const commands = {
         ...createReadCommands(st, resources, worldInfoState),
         ...createChatCommands(st, resources, chatRevisions),
         ...resources.commands,
+        ...createChunkedCommitCommands({
+            settings: createSettingsChunkedCommitDomain(st),
+            chat: createChatChunkedCommitDomain(st, chatRevisions),
+            world_info: createWorldInfoChunkedCommitDomain(st, worldInfoState),
+            extension_store: extensionStore.chunkedCommit,
+        }),
         ...createSettingsCommits(st),
         ...createChatCommits(st, chatRevisions),
-        ...createWorldInfoCommits(st, worldInfoState),
         ...createWriteCommands(st),
         ...createGenerationCommands(st, settings),
         ...createExtensionCommands(st, fetchResource, loadDefaults),
-        ...createExtensionStore(part('extensionStore'), resources),
+        ...extensionStore.commands,
         ...createMcpCommands(part('mcpServers')),
         wait_for_backend_ready: () => undefined,
         backend_error_bridge_ready: () => [],
@@ -58,10 +69,6 @@ export function installMockTauriHost({ identity, backend, store }) {
         devlog_handle: ({ request }) => {
             if (request?.action === 'append_frontend_logs') return undefined;
             return unsupported(`devlog_handle:${request?.action}`);
-        },
-        database_handle: ({ request }) => {
-            if (request.type !== 'flushAll') return unsupported(`database_handle:${request.type}`);
-            return null;
         },
         tavern_helper_handle: ({ request }) => {
             switch (request?.action) {

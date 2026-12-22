@@ -3,6 +3,7 @@
 import { getTauriTavernSettings, invoke, listen } from '../../../tauri-bridge.js';
 import { initializeChatVirtualization } from '../services/chat-surface/chat-virtualization-state.js';
 import { installBackendErrorBridge } from './backend-error-bridge.js';
+import { installSyncAppliedBridge } from './sync-applied-bridge.js';
 
 const TAURI_STARTUP_STATUS_EVENT = 'tauritavern-startup-status';
 const FRONTEND_STARTUP_STATUS_EVENT = 'tauritavern:startup-status';
@@ -13,17 +14,12 @@ const STARTUP_BACKEND_STAGE_KEY = '__TAURITAVERN_STARTUP_BACKEND_STAGE__';
  *   __TAURITAVERN_STARTUP_BACKEND_STAGE__?: string;
  * }} StartupStatusWindow
  * @typedef {{
- *   patchFetch: (targetWindow?: Window) => void;
- *   patchJQueryAjax: (targetWindow?: Window) => void;
- * }} TauriIntegrationInterceptors
- * @typedef {{
  *   patchWindow: (targetWindow?: Window) => void;
  * }} TauriIntegrationDownloadBridge
  */
 
 /**
  * @param {import('../context/types.js').TauriMainContext} context
- * @param {TauriIntegrationInterceptors} interceptors
  * @param {TauriIntegrationDownloadBridge} downloadBridge
  * @param {boolean} perfEnabled
  * @param {Promise<unknown> | null | undefined} perfReadyPromise
@@ -31,7 +27,6 @@ const STARTUP_BACKEND_STAGE_KEY = '__TAURITAVERN_STARTUP_BACKEND_STAGE__';
  */
 export async function initializeTauriIntegration(
     context,
-    interceptors,
     downloadBridge,
     perfEnabled,
     perfReadyPromise,
@@ -52,6 +47,11 @@ export async function initializeTauriIntegration(
     await installBackendErrorBridge();
     if (perfEnabled) {
         safePerfMark('tt:tauri:init:error-bridge-ready');
+    }
+
+    await installSyncAppliedBridge(context);
+    if (perfEnabled) {
+        safePerfMark('tt:tauri:init:sync-applied-bridge-ready');
     }
 
     const startupWindow = /** @type {StartupStatusWindow} */ (window);
@@ -78,8 +78,6 @@ export async function initializeTauriIntegration(
 
     initializeChatVirtualization(await getTauriTavernSettings());
 
-    // Re-apply runtime patches in case third-party code recreated fetch/jQuery or download bindings after bootstrap.
-    interceptors.patchFetch();
-    interceptors.patchJQueryAjax();
+    // Re-apply download bindings in case third-party scripts touched window download helpers after bootstrap.
     downloadBridge.patchWindow();
 }

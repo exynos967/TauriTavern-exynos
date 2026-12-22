@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::*;
 use super::support::*;
-use tt_adapter_provider_http::ProviderWirePayloadBuilder;
+use tt_adapter_llm_http::ProviderWirePayloadBuilder;
 use tt_adapter_storage_core::{SqlitePromptCacheRepository, SqliteScriptRepository};
 use tt_application::dto::generation_stream_dto::GenerationStreamEventDto;
 use tt_application::services::chat_commit_service::ChatCommitService;
@@ -89,10 +89,10 @@ async fn tavern_helper_variables_lorebook_messages_regex_slash_and_concurrent_st
         fixture.chat_repository.clone(),
         fixture.chat_repository.clone(),
     ));
-    let chat_commit_service = Arc::new(ChatCommitService::new(
-        fixture.chat_repository.clone(),
-        chat_history_coordinator,
-    ));
+    let chat_commit_service = Arc::new(
+        ChatCommitService::new(fixture.chat_repository.clone(), chat_history_coordinator)
+            .with_host_scope_coordinator(fixture.host_scope_coordinator.clone()),
+    );
 
     let th = TavernHelperService::new(
         fixture.chat_state_service.clone(),
@@ -112,7 +112,9 @@ async fn tavern_helper_variables_lorebook_messages_regex_slash_and_concurrent_st
         chat_completion_service,
         Arc::clone(&generation_runtime),
         fixture.llm_connection_service.clone(),
-    );
+    )
+    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone())
+    .with_compiled_turn_coordinator(fixture.compiled_turn_coordinator.clone());
 
     let ctx = TavernChatContextDto {
         chat_ref: Some(AgentChatRef::Character {

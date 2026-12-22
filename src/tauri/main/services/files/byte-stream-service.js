@@ -2,6 +2,65 @@
 import { readByteResponse } from '../../kernel/byte-protocol.js';
 
 /**
+ * Drains a `ReadableStream<Uint8Array>` into an array of chunks.
+ * @param {ReadableStream<Uint8Array>} stream
+ * @returns {Promise<Uint8Array[]>}
+ */
+async function readStreamChunks(stream) {
+    const reader = stream.getReader();
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+            if (value) {
+                chunks.push(value);
+            }
+        }
+        return chunks;
+    } finally {
+        reader.releaseLock();
+    }
+}
+
+/**
+ * Builds a `Blob` directly from stream chunks rather than `new Response(stream).blob()`,
+ * avoiding Chromium's >5 MB disk-backed blob bug where write failures surface as `Failed to fetch`.
+ *
+ * @param {ReadableStream<Uint8Array>} stream
+ * @param {string} [contentType='']
+ * @returns {Promise<Blob>}
+ */
+export async function readStreamToBlob(stream, contentType = '') {
+    const chunks = await readStreamChunks(stream);
+    return new Blob(/** @type {BlobPart[]} */ (chunks), { type: contentType });
+}
+
+/**
+ * Drains a `ReadableStream<Uint8Array>` into a single contiguous `ArrayBuffer`.
+ *
+ * @param {ReadableStream<Uint8Array>} stream
+ * @returns {Promise<ArrayBuffer>}
+ */
+export async function readStreamToArrayBuffer(stream) {
+    const chunks = await readStreamChunks(stream);
+    let totalBytes = 0;
+    for (const chunk of chunks) {
+        totalBytes += chunk.byteLength;
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return merged.buffer;
+}
+
+/**
  * @param {{ invoke: Function }} deps
  */
 export function createByteStreamService({ invoke }) {

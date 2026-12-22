@@ -1,22 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { textResponse, jsonResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerCharacterRoutes } from '../src/tauri/main/routes/character-routes.js';
-import { createCharacterService } from '../src/tauri/main/services/characters/character-service.js';
 import {
     CHARACTER_CREATE_WARNINGS,
-    createCharacterCreateService,
-} from '../src/tauri/main/services/characters/character-create-service.js';
+    createCharacter,
+    deleteCharacterByAvatar,
+    duplicateCharacterByAvatar,
+    editCharacterAvatar,
+    mergeCharacterAttributes,
+} from '../src/scripts/tauri/ipc/character-ipc.js';
+import { createCharacterCreateService } from '../src/tauri/main/services/characters/character-create-service.js';
 import { buildCharacterCard, payloadToCreateCharacterDto } from '../src/tauri/main/services/characters/character-create-mapper.js';
 import { createCharacterFormService } from '../src/tauri/main/services/characters/character-form-service.js';
 
-test('/api/characters/edit-avatar delegates multipart avatar replacement only', async () => {
-    const router = createRouteRegistry();
+test('editCharacterAvatar delegates multipart avatar replacement only', async () => {
     const calls = [];
     let invalidated = false;
-    const context = {
+    const deps = {
         editCharacterAvatarFromForm: async (formData, url) => {
             calls.push({ formData, url });
         },
@@ -25,23 +25,14 @@ test('/api/characters/edit-avatar delegates multipart avatar replacement only', 
         },
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
     const body = new FormData();
     body.set('avatar_url', 'Alice.png');
     body.set('avatar', new Blob(['avatar-bytes'], { type: 'image/png' }), 'avatar.png');
     const url = new URL('http://localhost/api/characters/edit-avatar?crop=%7B%7D');
 
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/edit-avatar',
-        url,
-        body,
-    });
+    const result = await editCharacterAvatar(body, { ...deps, requestUrl: url });
 
-    assert.ok(response);
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), 'OK');
+    assert.deepEqual(result, { ok: true });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].formData, body);
     assert.equal(calls[0].url, url);
@@ -49,26 +40,17 @@ test('/api/characters/edit-avatar delegates multipart avatar replacement only', 
 });
 
 
-test('/api/characters/edit-avatar rejects non-multipart payloads', async () => {
-    const router = createRouteRegistry();
-    const context = {
+test('editCharacterAvatar rejects non-multipart payloads', async () => {
+    const deps = {
         editCharacterAvatarFromForm: async () => {
             throw new Error('should not be called');
         },
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/edit-avatar',
-        url: new URL('http://localhost/api/characters/edit-avatar'),
-        body: { avatar_url: 'Alice.png' },
-    });
-
-    assert.ok(response);
-    assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: 'Expected multipart form data' });
+    await assert.rejects(
+        () => editCharacterAvatar({ avatar_url: 'Alice.png' }, deps),
+        (error) => error?.status === 400 && error?.message === 'Expected multipart form data',
+    );
 });
 
 test('character form edit preserves the embedded lorebook while updating ordinary fields', async () => {
@@ -165,10 +147,9 @@ test('character form ignores malformed optional card JSON and saves owned fields
     assert.equal(written.spec, 'chara_card_v2');
 });
 
-test('/api/characters/create accepts upstream JSON character payloads', async () => {
-    const router = createRouteRegistry();
+test('createCharacter accepts upstream JSON character payloads', async () => {
     const calls = [];
-    const context = {
+    const deps = {
         createCharacterFromForm: async () => {
             throw new Error('createCharacterFromForm should not be called');
         },
@@ -179,8 +160,6 @@ test('/api/characters/create accepts upstream JSON character payloads', async ()
         invalidateCharacterCache: () => calls.push({ type: 'invalidate' }),
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
     const payload = {
         ch_name: 'Alice',
         description: 'A friendly assistant',
@@ -189,34 +168,31 @@ test('/api/characters/create accepts upstream JSON character payloads', async ()
         extensions: '{}',
     };
 
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/create',
-        url: new URL('http://localhost/api/characters/create'),
-        body: payload,
-    });
+    const result = await createCharacter(payload, deps);
 
-    assert.ok(response);
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), 'Alice.png');
+    assert.deepEqual(result, {
+        avatar: 'Alice.png',
+        character: { avatar: 'Alice.png' },
+        warnings: [],
+    });
     assert.deepEqual(calls, [
         { type: 'payload', payload },
         { type: 'invalidate' },
     ]);
 });
 
-test('/api/characters/create keeps text body and exposes avatar fallback warning header', async () => {
-    const router = createRouteRegistry();
+test('createCharacter returns avatar and exposes avatar fallback warnings', async () => {
     const calls = [];
-    const context = {
+    const warning = {
+        code: CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED,
+        message: 'Failed to stage upload: simulated failure',
+    };
+    const deps = {
         createCharacterFromForm: async (formData, url) => {
             calls.push({ type: 'form', formData, url });
             return {
                 character: { avatar: 'Alice.png' },
-                warnings: [{
-                    code: CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED,
-                    message: 'Failed to stage upload: simulated failure',
-                }],
+                warnings: [warning],
             };
         },
         createCharacterFromPayload: async () => {
@@ -225,33 +201,23 @@ test('/api/characters/create keeps text body and exposes avatar fallback warning
         invalidateCharacterCache: () => calls.push({ type: 'invalidate' }),
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
     const body = new FormData();
     body.set('ch_name', 'Alice');
     body.set('avatar', new Blob(['avatar-bytes'], { type: 'image/png' }), 'avatar.png');
     const url = new URL('http://localhost/api/characters/create');
 
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/create',
-        url,
-        body,
-    });
+    const result = await createCharacter(body, { ...deps, requestUrl: url });
 
-    assert.ok(response);
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), 'Alice.png');
-    assert.equal(response.headers.get('x-tauritavern-warning'), CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED);
+    assert.equal(result.avatar, 'Alice.png');
+    assert.deepEqual(result.warnings, [warning]);
     assert.deepEqual(calls, [
         { type: 'form', formData: body, url },
         { type: 'invalidate' },
     ]);
 });
 
-test('/api/characters/duplicate rejects path-like avatar_url before resolving characters', async () => {
-    const router = createRouteRegistry();
-    const context = {
+test('duplicateCharacterByAvatar rejects path-like avatar_url before resolving characters', async () => {
+    const deps = {
         resolveExistingCharacterId: async () => {
             throw new Error('resolveExistingCharacterId should not be called');
         },
@@ -262,24 +228,15 @@ test('/api/characters/duplicate rejects path-like avatar_url before resolving ch
         getAllCharacters: async () => [],
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/duplicate',
-        url: new URL('http://localhost/api/characters/duplicate'),
-        body: { avatar_url: '../Alice.png' },
-    });
-
-    assert.ok(response);
-    assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: 'invalid avatar_url' });
+    await assert.rejects(
+        () => duplicateCharacterByAvatar({ avatar_url: '../Alice.png' }, deps),
+        (error) => error?.status === 400 && error?.message === 'invalid avatar_url',
+    );
 });
 
 
-test('/api/characters/delete returns 400 for URL-like avatar_url without backend mutation', async () => {
-    const router = createRouteRegistry();
-    const context = {
+test('deleteCharacterByAvatar rejects URL-like avatar_url with 400 without backend mutation', async () => {
+    const deps = {
         resolveCharacterId: async () => {
             throw new Error('Bad request: invalid avatar_url');
         },
@@ -289,47 +246,30 @@ test('/api/characters/delete returns 400 for URL-like avatar_url without backend
         getAllCharacters: async () => [],
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/delete',
-        url: new URL('http://localhost/api/characters/delete'),
-        body: { avatar_url: 'Alice.png#hash', name: 'Alice' },
-    });
-
-    assert.ok(response);
-    assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: 'invalid avatar_url' });
+    await assert.rejects(
+        () => deleteCharacterByAvatar({ avatar_url: 'Alice.png#hash', name: 'Alice' }, deps),
+        (error) => error?.status === 400 && error?.message === 'invalid avatar_url',
+    );
 });
 
 
 
 
-test('/api/characters/merge-attributes rejects invalid bulk avatar filenames before backend work', async () => {
-    const router = createRouteRegistry();
-    const context = {
+test('mergeCharacterAttributes rejects invalid bulk avatar filenames before backend work', async () => {
+    const deps = {
         safeInvoke: async () => {
             throw new Error('safeInvoke should not be called');
         },
         getAllCharacters: async () => [],
     };
 
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse });
-
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/merge-attributes',
-        url: new URL('http://localhost/api/characters/merge-attributes'),
-        body: {
+    await assert.rejects(
+        () => mergeCharacterAttributes({
             avatars: ['Alice.png', 'Alice.png?cache=1'],
             data: { data: { description: 'Updated' } },
-        },
-    });
-
-    assert.ok(response);
-    assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: 'invalid avatars[1]' });
+        }, deps),
+        (error) => error?.status === 400 && error?.message === 'invalid avatars[1]',
+    );
 });
 
 

@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 10;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -207,6 +207,209 @@ CREATE INDEX IF NOT EXISTS idx_world_edges_source
 CREATE INDEX IF NOT EXISTS idx_world_edges_target
     ON world_edges(target_book, target_uid);
 "#;
+
+const MOVING_UI_V9_TABLES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS moving_ui_presets (
+    name TEXT PRIMARY KEY,
+    raw_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_character_avatar_ops (
+    avatar                 TEXT PRIMARY KEY,
+    op_seq                 INTEGER NOT NULL DEFAULT 0,
+    op_kind                TEXT NOT NULL CHECK(op_kind IN ('write', 'delete')),
+    avatar_bytes           BLOB,
+    expected_source_sha256 TEXT,
+    created_at_ms          INTEGER NOT NULL
+);
+"#;
+
+const MOVING_UI_V9_INDEXES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_pending_character_avatar_ops_seq
+    ON pending_character_avatar_ops(op_seq ASC, avatar ASC);
+"#;
+
+const SYNC_PROJECTION_META_CACHE_V10_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_projection_meta_cache (
+    relative_path      TEXT PRIMARY KEY,
+    domain             TEXT NOT NULL,
+    scope_key          TEXT NOT NULL,
+    source_fingerprint TEXT NOT NULL,
+    projected_size     INTEGER NOT NULL,
+    projected_sha256   TEXT NOT NULL,
+    is_omitted         INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_projection_meta_cache_domain_scope
+    ON sync_projection_meta_cache(domain, scope_key);
+"#;
+
+const SYNC_CACHE_TRIGGER_SETS: [(&str, &[&str], [&str; 3], &str); 7] = [
+    (
+        "world_books",
+        &["world_book", "world_l1"],
+        [
+            "trg_sync_cache_world_books_ai",
+            "trg_sync_cache_world_books_au",
+            "trg_sync_cache_world_books_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_world_books_ai AFTER INSERT ON world_books BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain IN ('world_book', 'world_l1') AND scope_key = new.name;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_world_books_au AFTER UPDATE ON world_books BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain IN ('world_book', 'world_l1') AND scope_key IN (old.name, new.name);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_world_books_ad AFTER DELETE ON world_books BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain IN ('world_book', 'world_l1') AND scope_key = old.name;
+END;
+"#,
+    ),
+    (
+        "world_entries",
+        &["world_book", "world_l1"],
+        [
+            "trg_sync_cache_world_entries_ai",
+            "trg_sync_cache_world_entries_au",
+            "trg_sync_cache_world_entries_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_world_entries_ai AFTER INSERT ON world_entries BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain IN ('world_book', 'world_l1') AND scope_key = new.book_name;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_world_entries_au AFTER UPDATE ON world_entries BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain IN ('world_book', 'world_l1') AND scope_key IN (old.book_name, new.book_name);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_world_entries_ad AFTER DELETE ON world_entries BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain IN ('world_book', 'world_l1') AND scope_key = old.book_name;
+END;
+"#,
+    ),
+    (
+        "presets",
+        &["preset"],
+        [
+            "trg_sync_cache_presets_ai",
+            "trg_sync_cache_presets_au",
+            "trg_sync_cache_presets_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_presets_ai AFTER INSERT ON presets BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'preset' AND scope_key = new.name;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_presets_au AFTER UPDATE ON presets BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'preset' AND scope_key IN (old.name, new.name);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_presets_ad AFTER DELETE ON presets BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'preset' AND scope_key = old.name;
+END;
+"#,
+    ),
+    (
+        "scripts",
+        &["script_scope"],
+        [
+            "trg_sync_cache_scripts_ai",
+            "trg_sync_cache_scripts_au",
+            "trg_sync_cache_scripts_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_scripts_ai AFTER INSERT ON scripts BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'script_scope' AND scope_key = new.scope_kind;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_scripts_au AFTER UPDATE ON scripts BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'script_scope' AND scope_key IN (old.scope_kind, new.scope_kind);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_scripts_ad AFTER DELETE ON scripts BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'script_scope' AND scope_key = old.scope_kind;
+END;
+"#,
+    ),
+    (
+        "script_scope_seed_state",
+        &["script_scope"],
+        [
+            "trg_sync_cache_script_seed_ai",
+            "trg_sync_cache_script_seed_au",
+            "trg_sync_cache_script_seed_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_script_seed_ai AFTER INSERT ON script_scope_seed_state BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'script_scope' AND scope_key = new.scope_kind;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_script_seed_au AFTER UPDATE ON script_scope_seed_state BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'script_scope' AND scope_key IN (old.scope_kind, new.scope_kind);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_script_seed_ad AFTER DELETE ON script_scope_seed_state BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'script_scope' AND scope_key = old.scope_kind;
+END;
+"#,
+    ),
+    (
+        "chat_state_versions",
+        &["chat_state"],
+        [
+            "trg_sync_cache_chat_state_ai",
+            "trg_sync_cache_chat_state_au",
+            "trg_sync_cache_chat_state_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chat_state_ai AFTER INSERT ON chat_state_versions BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat_state' AND scope_key = new.workspace_key || '/' || new.state_id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chat_state_au AFTER UPDATE ON chat_state_versions BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat_state'
+      AND scope_key IN (old.workspace_key || '/' || old.state_id, new.workspace_key || '/' || new.state_id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chat_state_ad AFTER DELETE ON chat_state_versions BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat_state' AND scope_key = old.workspace_key || '/' || old.state_id;
+END;
+"#,
+    ),
+    (
+        "characters",
+        &["character"],
+        [
+            "trg_sync_cache_characters_ai",
+            "trg_sync_cache_characters_au",
+            "trg_sync_cache_characters_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_characters_ai AFTER INSERT ON characters BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'character' AND scope_key = new.avatar;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_characters_au AFTER UPDATE ON characters BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'character' AND scope_key IN (old.avatar, new.avatar);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_characters_ad AFTER DELETE ON characters BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'character' AND scope_key = old.avatar;
+END;
+"#,
+    ),
+];
 
 pub const CHAT_MESSAGES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ai AFTER INSERT ON chat_messages BEGIN
@@ -439,7 +642,8 @@ CREATE TABLE IF NOT EXISTS characters (
     png_size INTEGER NOT NULL DEFAULT 0,
     png_mtime_ms INTEGER NOT NULL DEFAULT 0,
     png_ctime_ms INTEGER NOT NULL DEFAULT 0,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS agent_profiles (
@@ -535,6 +739,8 @@ pub(super) fn apply_migrations(
 
     if current_version == SCHEMA_VERSION {
         ensure_v7_scripts_composite_pk(conn)?;
+        ensure_v9_schema(conn)?;
+        ensure_v10_sync_projection_cache(conn)?;
         return Ok(false);
     }
 
@@ -572,6 +778,8 @@ pub(super) fn apply_migrations(
             .map_err(|error| {
                 map_sqlite_error("Failed to apply v8 presets/world_edges schema", error)
             })?;
+        ensure_v9_schema_in_tx(&tx)?;
+        ensure_v10_sync_projection_cache_in_tx(&tx)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -659,6 +867,11 @@ pub(super) fn apply_migrations(
             })?;
     }
 
+    if (1..10).contains(&current_version) {
+        ensure_v9_schema_in_tx(&tx)?;
+        ensure_v10_sync_projection_cache_in_tx(&tx)?;
+    }
+
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],
@@ -681,6 +894,194 @@ pub(super) fn apply_migrations(
     }
 
     Ok(dropped_legacy_tables)
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, DomainError> {
+    let sql = match table {
+        "pending_character_avatar_ops" => {
+            "SELECT 1 FROM pragma_table_info('pending_character_avatar_ops') WHERE name = ?1 LIMIT 1"
+        }
+        "characters" => "SELECT 1 FROM pragma_table_info('characters') WHERE name = ?1 LIMIT 1",
+        _ => {
+            return Err(DomainError::InternalError(format!(
+                "Unsupported table column inspection target: {table}"
+            )));
+        }
+    };
+    let found: bool = conn
+        .query_row(sql, [col], |_| Ok(true))
+        .optional()
+        .map_err(|e| map_sqlite_error(&format!("Inspect {table}.{col} column"), e))?
+        .unwrap_or(false);
+    Ok(found)
+}
+
+fn sqlite_object_exists(
+    conn: &Connection,
+    object_type: &str,
+    name: &str,
+) -> Result<bool, DomainError> {
+    let found: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2 LIMIT 1",
+            params![object_type, name],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error(&format!("Inspect sqlite_master for {name}"), e))?
+        .unwrap_or(false);
+    Ok(found)
+}
+
+fn v9_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    let characters_ok = !sqlite_object_exists(conn, "table", "characters")?
+        || table_has_column(conn, "characters", "revision")?;
+    Ok(sqlite_object_exists(conn, "table", "moving_ui_presets")?
+        && sqlite_object_exists(conn, "table", "pending_character_avatar_ops")?
+        && sqlite_object_exists(conn, "index", "idx_pending_character_avatar_ops_seq")?
+        && table_has_column(conn, "pending_character_avatar_ops", "op_seq")?
+        && table_has_column(
+            conn,
+            "pending_character_avatar_ops",
+            "expected_source_sha256",
+        )?
+        && characters_ok)
+}
+
+/// Applies v9 tables, self-heals any missing columns on early v9 / upgraded tables, and creates
+/// dependent indexes strictly AFTER columns exist (R4-P1-01, R4-P1-03).
+fn ensure_v9_schema_in_tx(conn: &Connection) -> Result<(), DomainError> {
+    conn.execute_batch(MOVING_UI_V9_TABLES_DDL)
+        .map_err(|error| {
+            map_sqlite_error(
+                "Failed to ensure v9 moving_ui_presets and pending_character_avatar_ops tables",
+                error,
+            )
+        })?;
+
+    for (table, col, alter_sql) in [
+        (
+            "pending_character_avatar_ops",
+            "op_seq",
+            "ALTER TABLE pending_character_avatar_ops ADD COLUMN op_seq INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "pending_character_avatar_ops",
+            "expected_source_sha256",
+            "ALTER TABLE pending_character_avatar_ops ADD COLUMN expected_source_sha256 TEXT;",
+        ),
+        (
+            "characters",
+            "revision",
+            "ALTER TABLE characters ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+        ),
+    ] {
+        if sqlite_object_exists(conn, "table", table)? && !table_has_column(conn, table, col)? {
+            conn.execute_batch(alter_sql)
+                .map_err(|e| map_sqlite_error(&format!("Add {col} column to {table}"), e))?;
+        }
+    }
+
+    conn.execute_batch(MOVING_UI_V9_INDEXES_DDL)
+        .map_err(|e| map_sqlite_error("Ensure idx_pending_character_avatar_ops_seq index", e))?;
+    Ok(())
+}
+
+/// Self-heals early development v9 databases created before `pending_character_avatar_ops`
+/// added `op_seq`, `expected_source_sha256`, `idx_pending_character_avatar_ops_seq`, or
+/// `characters.revision`. Takes zero write locks when the schema is already healthy.
+fn ensure_v9_schema(conn: &mut Connection) -> Result<(), DomainError> {
+    if v9_schema_healthy(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v9 schema self-heal tx", e))?;
+    ensure_v9_schema_in_tx(&tx)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v9 schema self-heal tx", e))?;
+    Ok(())
+}
+
+fn v10_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    if !sqlite_object_exists(conn, "table", "sync_projection_meta_cache")?
+        || !sqlite_object_exists(conn, "index", "idx_sync_projection_meta_cache_domain_scope")?
+    {
+        return Ok(false);
+    }
+    for (table, _, trigger_names, _) in SYNC_CACHE_TRIGGER_SETS {
+        if !sqlite_object_exists(conn, "table", table)? {
+            continue;
+        }
+        for trigger_name in trigger_names {
+            if !sqlite_object_exists(conn, "trigger", trigger_name)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Applies v10 `sync_projection_meta_cache` table, index, and per-table auto-invalidation
+/// triggers (guarded on parent table existence for minimal legacy test schemas).
+///
+/// Whenever one or more invalidation triggers for a table are missing and have to be
+/// recreated during self-heal (P2-01), all historical cache rows belonging to the affected
+/// domains are purged inside the same transaction so edits that occurred while the trigger
+/// was absent can never hit stale cached metadata.
+fn ensure_v10_sync_projection_cache_in_tx(conn: &Connection) -> Result<(), DomainError> {
+    conn.execute_batch(SYNC_PROJECTION_META_CACHE_V10_DDL)
+        .map_err(|e| {
+            map_sqlite_error("Failed to ensure v10 sync_projection_meta_cache table", e)
+        })?;
+    let mut domains_to_purge = BTreeSet::<&'static str>::new();
+    for (table, affected_domains, trigger_names, trigger_sql) in SYNC_CACHE_TRIGGER_SETS {
+        if !sqlite_object_exists(conn, "table", table)? {
+            continue;
+        }
+        let mut any_missing = false;
+        for trigger_name in trigger_names {
+            if !sqlite_object_exists(conn, "trigger", trigger_name)? {
+                any_missing = true;
+                break;
+            }
+        }
+        if any_missing {
+            conn.execute_batch(trigger_sql).map_err(|e| {
+                map_sqlite_error(
+                    &format!("Failed to create sync_projection_meta_cache triggers for {table}"),
+                    e,
+                )
+            })?;
+            domains_to_purge.extend(affected_domains.iter().copied());
+        }
+    }
+    for domain in domains_to_purge {
+        conn.execute(
+            "DELETE FROM sync_projection_meta_cache WHERE domain = ?1",
+            [domain],
+        )
+        .map_err(|e| {
+            map_sqlite_error(
+                &format!("Purge stale sync_projection_meta_cache rows for healed domain {domain}"),
+                e,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_v10_sync_projection_cache(conn: &mut Connection) -> Result<(), DomainError> {
+    if v10_schema_healthy(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v10 sync_projection_meta_cache self-heal tx", e))?;
+    ensure_v10_sync_projection_cache_in_tx(&tx)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v10 sync_projection_meta_cache self-heal tx", e))?;
+    Ok(())
 }
 
 /// Self-heals early development v7 databases created before `scripts` was upgraded to
@@ -1507,7 +1908,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 8);
+                assert_eq!(SCHEMA_VERSION, 10);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -1515,6 +1916,9 @@ mod tests {
                     ("table", "world_edges"),
                     ("index", "idx_world_edges_source"),
                     ("index", "idx_world_edges_target"),
+                    ("table", "moving_ui_presets"),
+                    ("table", "sync_projection_meta_cache"),
+                    ("index", "idx_sync_projection_meta_cache_domain_scope"),
                 ] {
                     let exists: Option<i64> = tx
                         .query_row(
@@ -1579,10 +1983,10 @@ mod tests {
             .expect("seed v7 state");
         }
 
-        let library = SqliteLibrary::open(temp.path()).expect("upgrade v7 to v8");
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v7 to current schema");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("8".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -1590,7 +1994,7 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
-                assert_eq!(version, 8);
+                assert_eq!(version, SCHEMA_VERSION);
 
                 // Pre-existing v7 book survived intact.
                 let book_exists: i64 = tx
@@ -1685,10 +2089,10 @@ mod tests {
             .expect("seed full v6 rows");
         }
 
-        let library = SqliteLibrary::open(temp.path()).expect("upgrade v6 to v8");
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v6 to current schema");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("8".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -1696,7 +2100,7 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
-                assert_eq!(version, 8);
+                assert_eq!(version, SCHEMA_VERSION);
 
                 // All preexisting v6 rows survived intact.
                 let chat_mes: String = tx
@@ -1747,8 +2151,15 @@ mod tests {
                     .map_err(|e| map_sqlite_error("verify v6 chat_output_side_effects", e))?;
                 assert_eq!(side_effect_aux.as_deref(), Some(r#"{"queued":true}"#));
 
-                // All newly added v7 + v8 tables exist and accept writes.
-                for table in ["scripts", "script_scope_seed_state", "presets", "world_edges"] {
+                // All newly added v7 + v8 + v9 tables exist and accept writes.
+                for table in [
+                    "scripts",
+                    "script_scope_seed_state",
+                    "presets",
+                    "world_edges",
+                    "moving_ui_presets",
+                    "pending_character_avatar_ops",
+                ] {
                     let exists: Option<i64> = tx
                         .query_row(
                             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1757,7 +2168,7 @@ mod tests {
                         )
                         .optional()
                         .map_err(|e| map_sqlite_error("check migrated table", e))?;
-                    assert!(exists.is_some(), "expected table `{table}` after v6->v8 upgrade");
+                    assert!(exists.is_some(), "expected table `{table}` after v6->v9 upgrade");
                 }
 
                 // Composite PK on `scripts` allows duplicate external IDs across distinct owners.
@@ -1846,10 +2257,11 @@ mod tests {
             .expect("seed early dev v7 state");
         }
 
-        let library = SqliteLibrary::open(temp.path()).expect("heal early dev v7 -> v8");
+        let library =
+            SqliteLibrary::open(temp.path()).expect("heal early dev v7 -> current schema");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("8".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -1857,7 +2269,7 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read healed user_version", e))?;
-                assert_eq!(version, 8);
+                assert_eq!(version, SCHEMA_VERSION);
 
                 // `scripts` must now have composite PK `(scope_kind, owner_id, id)`.
                 let mut pk_cols = Vec::<(i64, String)>::new();
@@ -1940,5 +2352,326 @@ mod tests {
                 Ok(())
             })
             .expect("verify early dev v7 healing on v8 upgrade");
+    }
+
+    #[test]
+    fn upgrades_v8_database_to_v9_preserving_data_and_adding_moving_ui_presets() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v8 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(SCRIPTS_V7_DDL).expect("apply v7");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8');
+                 INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                 VALUES ('OpenAI Settings', 'ExistingV8', '{\"name\":\"ExistingV8\",\"temperature\":0.7}', 'sha-v8', 3, 5000);
+                 INSERT INTO world_books (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES ('BookV8', 'BookV8', '{}', '[]', 0, 1, 5000);
+                 INSERT INTO world_edges (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
+                 VALUES ('BookV8', 1, 'BookV8', 2, 'related', 0.9, 5000);
+                 PRAGMA user_version = 8;",
+            )
+            .expect("seed v8 state");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v8 to current schema");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some(SCHEMA_VERSION.to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
+                assert_eq!(version, SCHEMA_VERSION);
+
+                // Preexisting v8 rows remain intact.
+                let preset_raw: String = tx
+                    .query_row(
+                        "SELECT raw_json FROM presets WHERE preset_type = 'OpenAI Settings' AND name = 'ExistingV8'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v8 preset survived", e))?;
+                assert_eq!(preset_raw, r#"{"name":"ExistingV8","temperature":0.7}"#);
+
+                let edge_count: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM world_edges", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("verify v8 world_edges survived", e))?;
+                assert_eq!(edge_count, 1);
+
+                // Newly added v9 `moving_ui_presets` table exists and accepts writes.
+                tx.execute(
+                    "INSERT INTO moving_ui_presets (name, raw_json, updated_at_ms)
+                     VALUES ('Default', '{\"name\":\"Default\",\"movingUIState\":{}}', 6000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert moving_ui_preset post v8->v9", e))?;
+
+                let stored: String = tx
+                    .query_row(
+                        "SELECT raw_json FROM moving_ui_presets WHERE name = 'Default'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read moving_ui_preset post v8->v9", e))?;
+                assert_eq!(stored, r#"{"name":"Default","movingUIState":{}}"#);
+                Ok(())
+            })
+            .expect("verify upgraded v9 schema");
+    }
+
+    /// D3-R5-01 (R4-P1-01): An early-v9 database whose `pending_character_avatar_ops` lacks
+    /// BOTH `op_seq` and `expected_source_sha256` (and whose `characters` lacks `revision`) MUST
+    /// open cleanly by adding missing columns BEFORE creating `idx_pending_character_avatar_ops_seq`,
+    /// preserving all existing pending rows and character data.
+    #[test]
+    fn heals_early_v9_database_missing_pending_avatar_columns_before_creating_index() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open early v9 seed db");
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9');
+                 CREATE TABLE characters (
+                     avatar TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     chat_stem TEXT,
+                     shallow_json TEXT NOT NULL,
+                     full_card_json TEXT NOT NULL,
+                     png_size INTEGER NOT NULL DEFAULT 0,
+                     png_mtime_ms INTEGER NOT NULL DEFAULT 0,
+                     png_ctime_ms INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO characters (
+                     avatar, name, chat_stem, shallow_json, full_card_json,
+                     png_size, png_mtime_ms, png_ctime_ms, updated_at_ms
+                 ) VALUES (
+                     'EarlyHero.png', 'EarlyHero', NULL, '{}', '{\"name\":\"EarlyHero\"}',
+                     100, 1000, 1000, 1000
+                 );
+                 CREATE TABLE scripts (
+                     scope_kind TEXT NOT NULL,
+                     owner_id TEXT NOT NULL DEFAULT '',
+                     id TEXT NOT NULL,
+                     PRIMARY KEY (scope_kind, owner_id, id)
+                 );
+                 CREATE TABLE script_scope_seed_state (
+                     scope_kind TEXT NOT NULL,
+                     owner_id TEXT NOT NULL DEFAULT '',
+                     seeded_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (scope_kind, owner_id)
+                 );
+                 CREATE TABLE moving_ui_presets (
+                     name TEXT PRIMARY KEY,
+                     raw_json TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE pending_character_avatar_ops (
+                     avatar TEXT PRIMARY KEY,
+                     op_kind TEXT NOT NULL CHECK(op_kind IN ('write', 'delete')),
+                     avatar_bytes BLOB,
+                     created_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO pending_character_avatar_ops (avatar, op_kind, avatar_bytes, created_at_ms)
+                 VALUES ('EarlyHero.png', 'write', X'89504E470D0A1A0A', 12345);
+                 PRAGMA user_version = 9;",
+            )
+            .expect("seed early v9 db lacking op_seq, expected_source_sha256, and characters.revision");
+        }
+
+        let library = SqliteLibrary::open(temp.path())
+            .expect("early v9 db MUST self-heal missing columns before creating index");
+
+        library
+            .with_read(|conn| {
+                // Existing pending row survived with healed columns populated by defaults.
+                let (op_seq, op_kind, bytes, expected_sha, created_at_ms): (
+                    i64,
+                    String,
+                    Option<Vec<u8>>,
+                    Option<String>,
+                    i64,
+                ) = conn
+                    .query_row(
+                        "SELECT op_seq, op_kind, avatar_bytes, expected_source_sha256, created_at_ms
+                         FROM pending_character_avatar_ops
+                         WHERE avatar = 'EarlyHero.png'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read healed pending op", e))?;
+                assert_eq!(op_seq, 0);
+                assert_eq!(op_kind, "write");
+                assert_eq!(bytes.as_deref(), Some(&b"\x89PNG\r\n\x1a\n"[..]));
+                assert_eq!(expected_sha, None);
+                assert_eq!(created_at_ms, 12345);
+
+                // `characters.revision` column was added while preserving the row.
+                let rev: i64 = conn
+                    .query_row(
+                        "SELECT revision FROM characters WHERE avatar = 'EarlyHero.png'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read healed characters.revision", e))?;
+                assert_eq!(rev, 1);
+
+                // Composite index exists and is used by the outbox streaming query plan.
+                let mut stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT avatar, op_seq, op_kind, avatar_bytes, expected_source_sha256
+                         FROM pending_character_avatar_ops
+                         ORDER BY op_seq ASC, avatar ASC
+                         LIMIT 1",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare explain", e))?;
+                let plans: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(3))
+                    .map_err(|e| map_sqlite_error("query explain", e))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("read explain", e))?;
+                assert!(
+                    plans
+                        .iter()
+                        .any(|detail| detail.contains("idx_pending_character_avatar_ops_seq")),
+                    "healed early v9 db MUST use idx_pending_character_avatar_ops_seq, got {plans:?}"
+                );
+                Ok(())
+            })
+            .expect("verify early v9 self-heal");
+    }
+
+    #[test]
+    fn upgrades_v9_database_to_v10_and_triggers_invalidate_sync_projection_cache() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v9 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(SCRIPTS_V7_DDL).expect("apply v7");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9');
+                 INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                 VALUES ('OpenAI Settings', 'P1', '{\"name\":\"P1\"}', 'sha1', 1, 1000);
+                 PRAGMA user_version = 9;",
+            )
+            .expect("seed v9 state");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v9 to v10");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("10".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO sync_projection_meta_cache
+                        (relative_path, domain, scope_key, source_fingerprint, projected_size, projected_sha256, is_omitted, updated_at_ms)
+                     VALUES
+                        ('default-user/OpenAI Settings/P1.json', 'preset', 'P1', 'fp1', 13, 'abc', 0, 1000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed cache row", e))?;
+
+                // Updating `presets` MUST fire trigger and purge the cached projection entry atomically.
+                tx.execute(
+                    "UPDATE presets SET raw_json = '{\"name\":\"P1\",\"t\":1}', revision = 2 WHERE preset_type = 'OpenAI Settings' AND name = 'P1'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("update preset", e))?;
+
+                let remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM sync_projection_meta_cache WHERE domain = 'preset' AND scope_key = 'P1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count cache rows after trigger", e))?;
+                assert_eq!(
+                    remaining, 0,
+                    "presets UPDATE trigger must auto-invalidate cache row"
+                );
+                Ok(())
+            })
+            .expect("verify v10 cache trigger invalidation");
+    }
+
+    #[test]
+    fn heals_missing_v10_trigger_and_purges_only_affected_domain_cache_rows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+
+        // Initialize a healthy v10 database, seed cache entries across domains, then simulate a
+        // dropped `world_entries` UPDATE trigger while stale world cache rows remain.
+        {
+            let library = SqliteLibrary::open(temp.path()).expect("open fresh v10");
+            library
+                .with_tx(|tx| {
+                    tx.execute_batch(
+                        "DROP TRIGGER trg_sync_cache_world_entries_au;
+                         INSERT INTO sync_projection_meta_cache
+                            (relative_path, domain, scope_key, source_fingerprint, projected_size, projected_sha256, is_omitted, updated_at_ms)
+                         VALUES
+                            ('default-user/worlds/B1.json', 'world_book', 'B1', 'fp-wb', 100, 'sha1', 0, 1000),
+                            ('default-user/worlds/.tauritavern/B1.l1.json', 'world_l1', 'B1', 'fp-l1', 50, 'sha2', 0, 1000),
+                            ('default-user/OpenAI Settings/P1.json', 'preset', 'P1', 'fp-p1', 80, 'sha3', 0, 1000);",
+                    )
+                    .map_err(|e| map_sqlite_error("drop trigger and seed cache rows", e))?;
+                    Ok(())
+                })
+                .expect("prepare broken v10 trigger state");
+        }
+        assert!(db_path.is_file());
+
+        // Reopening MUST self-heal the missing trigger AND purge affected `world_book`/`world_l1`
+        // rows while leaving untouched `preset` cache intact.
+        let reopened = SqliteLibrary::open(temp.path()).expect("reopen and self-heal v10");
+        reopened
+            .with_read(|conn| {
+                assert!(sqlite_object_exists(
+                    conn,
+                    "trigger",
+                    "trg_sync_cache_world_entries_au"
+                )?);
+                let mut stmt = conn
+                    .prepare("SELECT domain FROM sync_projection_meta_cache ORDER BY domain ASC")
+                    .map_err(|e| map_sqlite_error("read remaining cache domains", e))?;
+                let domains: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("query remaining cache domains", e))?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| map_sqlite_error("collect remaining cache domains", e))?;
+                assert_eq!(domains, vec!["preset".to_string()]);
+                Ok(())
+            })
+            .expect("verify trigger self-heal and affected-domain cache purge");
     }
 }

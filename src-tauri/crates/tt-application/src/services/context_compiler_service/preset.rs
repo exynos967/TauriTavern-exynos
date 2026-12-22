@@ -10,7 +10,7 @@ use tt_domain::models::preset::{PresetDocument, PresetType};
 
 use super::ContextCompilerService;
 use super::types::{
-    CompileChatContextRequest, ContextLimits, DEFAULT_CONTEXT_LIMIT, DEFAULT_RESPONSE_TOKENS,
+    CompileChatContextInput, ContextLimits, DEFAULT_CONTEXT_LIMIT, DEFAULT_RESPONSE_TOKENS,
     DEFAULT_TOKENIZER_MODEL,
 };
 
@@ -18,7 +18,7 @@ impl ContextCompilerService {
     pub(super) async fn prepare_chat_generation_parameters(
         &self,
         preset_doc: &PresetDocument,
-        request: &CompileChatContextRequest,
+        request: &CompileChatContextInput,
     ) -> Result<Map<String, Value>, ApplicationError> {
         let mut generation_parameters = preset_doc.generation_parameters_map();
         generation_parameters.insert(

@@ -1,6 +1,245 @@
 import { commandErrorForStatus } from '/scripts/util/command-error-utils.js';
+import { characterAvatarFileNameFromStem } from '/tauri/main/services/characters/character-identity.js';
+import { readChatRecords } from '../commands/chat.js';
 
-export function createGenerationCommands({ json, request }, settings) {
+function estimateTokens(text) {
+    const value = String(text ?? '');
+    return value.length === 0 ? 0 : Math.max(1, Math.ceil(value.length / 4));
+}
+
+function resolveCompileHistory(backend, dto) {
+    if (Array.isArray(dto?.inlineMessages)) {
+        return dto.inlineMessages;
+    }
+    let rawRecords = [];
+    try {
+        if (dto?.chatRef?.kind === 'character') {
+            const payload = readChatRecords(backend, {
+                avatar_url: characterAvatarFileNameFromStem(dto.chatRef.characterId),
+                file_name: dto.chatRef.fileName,
+            });
+            if (Array.isArray(payload)) {
+                rawRecords = payload.length > 0 && payload[0] && !Object.hasOwn(payload[0], 'mes')
+                    ? payload.slice(1)
+                    : payload;
+            }
+        } else if (dto?.chatRef?.kind === 'group') {
+            const payload = backend.json('/api/chats/group/get', { id: dto.chatRef.chatId });
+            if (Array.isArray(payload)) {
+                rawRecords = payload.length > 0 && payload[0] && !Object.hasOwn(payload[0], 'mes')
+                    ? payload.slice(1)
+                    : payload;
+            }
+        }
+    } catch {
+        rawRecords = [];
+    }
+    if (Number.isInteger(dto?.upToMessageCount) && dto.upToMessageCount >= 0) {
+        return rawRecords.slice(0, dto.upToMessageCount);
+    }
+    return rawRecords;
+}
+
+function extractInlinePresetToolDefinitions(dto) {
+    const preset = dto?.inlinePreset;
+    if (!preset || !Array.isArray(preset.prompts)) return [];
+    const order = Array.isArray(preset.prompt_order)
+        ? (preset.prompt_order.find(entry => Number(entry?.character_id) === 100001)?.order ?? preset.prompt_order[0]?.order ?? [])
+        : [];
+    const byId = new Map(preset.prompts.filter(Boolean).map(p => [p.identifier, p]));
+    const definitions = [];
+    for (const item of order) {
+        if (!item?.enabled) continue;
+        const entry = byId.get(item.identifier);
+        if (!entry || entry.role !== 'tool_definition' || !entry.fields?.name) continue;
+        const { name, ...rest } = entry.fields;
+        definitions.push({
+            type: 'function',
+            function: {
+                name,
+                ...(entry.content ? { description: entry.content } : {}),
+                ...rest,
+            },
+        });
+    }
+    return definitions;
+}
+
+function compileMockChatContext(backend, dto = {}) {
+    const rawHistory = resolveCompileHistory(backend, dto);
+    const messages = [];
+    const pieces = [];
+    let staticPrefixTokens = 0;
+    let historyTokens = 0;
+    let ephemeralTailTokens = 0;
+
+    const mainContent = typeof dto?.chatMetadataOverrides?.systemPrompt === 'string' && dto.chatMetadataOverrides.systemPrompt.trim()
+        ? dto.chatMetadataOverrides.systemPrompt
+        : 'Write the next reply.';
+    const mainTokens = estimateTokens(mainContent);
+    messages.push({ role: 'system', content: mainContent });
+    staticPrefixTokens += mainTokens;
+    pieces.push({
+        segment: 'static_prefix',
+        sourceKind: 'preset',
+        identifier: 'main',
+        label: 'Main Prompt',
+        tokens: mainTokens,
+        cachePinned: true,
+        messageIndex: 0,
+    });
+    const staticPrefixEndIndex = messages.length;
+
+    rawHistory.forEach((record, index) => {
+        if (!record || record.is_system) return;
+        const role = record.role === 'tool'
+            ? 'tool'
+            : (record.is_user ? 'user' : (record.role || 'assistant'));
+        const content = String(record.mes ?? record.content ?? '');
+        const tokens = estimateTokens(content);
+        messages.push({ role, content });
+        historyTokens += tokens;
+        pieces.push({
+            segment: 'history',
+            sourceKind: 'chat',
+            identifier: `chat:${index}`,
+            label: `Message #${index}`,
+            tokens,
+            cachePinned: true,
+            messageIndex: index,
+        });
+    });
+    const historyEndIndex = messages.length;
+
+    const appendTail = (identifier, label, role, text) => {
+        if (typeof text !== 'string' || !text.length) return;
+        const tokens = estimateTokens(text);
+        const messageIndex = messages.length;
+        messages.push({ role, content: text });
+        ephemeralTailTokens += tokens;
+        pieces.push({
+            segment: 'ephemeral_tail',
+            sourceKind: 'preset',
+            identifier,
+            label,
+            tokens,
+            cachePinned: false,
+            messageIndex,
+        });
+    };
+
+    appendTail('impersonate', 'Impersonate Prompt', 'system', dto?.impersonatePrompt);
+    appendTail('quietPrompt', 'Quiet Prompt', 'system', dto?.quietPrompt);
+    appendTail('quietToolRequest', 'Literal Tail Prompt', 'user', dto?.literalTailPrompt);
+    appendTail('bias', 'Prompt Bias', dto?.promptBiasIsUser ? 'user' : 'assistant', dto?.promptBias);
+
+    const totalTokens = staticPrefixTokens + historyTokens + ephemeralTailTokens;
+    return {
+        messages,
+        cacheScope: `mock:${dto?.stableChatId || 'inline'}`,
+        staticPrefixEndIndex,
+        historyEndIndex,
+        provenance: {
+            staticPrefixEndIndex,
+            historyEndIndex,
+            totalTokens,
+            staticPrefixTokens,
+            historyTokens,
+            ephemeralTailTokens,
+            pieces,
+        },
+        worldInfoActivation: [],
+        effectiveStateId: null,
+        stateChanged: false,
+        nextVariables: {},
+        nextGlobalVariables: null,
+        settingsRevisionTransition: null,
+        nextSceneWorkingSet: {},
+        committedScopes: [],
+        presetToolDefinitions: extractInlinePresetToolDefinitions(dto),
+    };
+}
+
+function compileMockTextCompletionContext(backend, dto = {}) {
+    const rawHistory = resolveCompileHistory(backend, dto);
+    const userName = dto?.userName || 'User';
+    const charName = dto?.activeCharacterName || 'Character';
+    const lines = [];
+    const pieces = [];
+    let historyTokens = 0;
+    let historyMessageCount = 0;
+
+    rawHistory.forEach((record, index) => {
+        if (!record || record.is_system) return;
+        const speaker = record.name || (record.is_user ? userName : charName);
+        const content = String(record.mes ?? record.content ?? '');
+        const line = `${speaker}: ${content}`;
+        const tokens = estimateTokens(line);
+        lines.push(line);
+        historyTokens += tokens;
+        historyMessageCount += 1;
+        pieces.push({
+            segment: 'history',
+            sourceKind: 'chat',
+            identifier: `chat:${index}`,
+            label: `Message #${index}`,
+            tokens,
+            cachePinned: true,
+            messageIndex: index,
+        });
+    });
+
+    if (typeof dto?.quietPrompt === 'string' && dto.quietPrompt.length) {
+        lines.push(dto.quietPrompt);
+    }
+    if (typeof dto?.promptBias === 'string' && dto.promptBias.trim().length) {
+        lines.push(dto.promptBias);
+    }
+
+    const prompt = lines.join('\n');
+    const promptTokens = estimateTokens(prompt);
+    const stopStrings = [];
+    if (dto?.storyStringConfig?.names_as_stop_strings !== false && userName) {
+        stopStrings.push(`\n${userName}:`);
+    }
+    if (Array.isArray(dto?.customStoppingStrings)) {
+        for (const item of dto.customStoppingStrings) {
+            if (typeof item === 'string' && item.length && !stopStrings.includes(item)) {
+                stopStrings.push(item);
+            }
+        }
+    }
+
+    return {
+        prompt,
+        stopStrings,
+        negativePrompt: dto?.cfgConfig?.negative_prompt ?? null,
+        positivePrompt: dto?.cfgConfig?.positive_prompt ?? null,
+        cfgGuidanceScale: dto?.cfgConfig?.guidance_scale ?? null,
+        promptTokens,
+        historyMessageCount,
+        provenance: {
+            staticPrefixEndIndex: 0,
+            historyEndIndex: historyMessageCount,
+            totalTokens: promptTokens,
+            staticPrefixTokens: 0,
+            historyTokens,
+            ephemeralTailTokens: Math.max(0, promptTokens - historyTokens),
+            pieces,
+        },
+        worldInfoActivation: [],
+        effectiveStateId: null,
+        stateChanged: false,
+        nextVariables: {},
+        nextGlobalVariables: null,
+        settingsRevisionTransition: null,
+        nextSceneWorkingSet: {},
+        committedScopes: [],
+    };
+}
+
+export function createGenerationCommands(backend, settings) {
+    const { json, request } = backend;
     const sessions = new Map();
     function get(id) {
         const value = sessions.get(id);
@@ -46,6 +285,32 @@ export function createGenerationCommands({ json, request }, settings) {
             backgroundShowsProgressUi: false,
         }),
         get_notification_permission_state: () => 'denied',
+        compile_chat_context: ({ dto }) => compileMockChatContext(backend, dto),
+        compile_chat_context_preview: ({ dto }) => {
+            const compiled = compileMockChatContext(backend, dto);
+            const model = dto?.modelId ?? 'gpt-4o';
+            return {
+                source: 'openai',
+                model,
+                endpoint: 'https://api.openai.com/v1/chat/completions',
+                requestRaw: JSON.stringify({ model, messages: compiled.messages }),
+                requestReadable: compiled.messages.map(m => `${String(m.role).toUpperCase()}: ${String(m.content ?? '')}`).join('\n'),
+                view: {
+                    request: {
+                        kind: 'chat',
+                        system: [],
+                        messages: compiled.messages.map(m => ({
+                            role: m.role,
+                            parts: [{ type: 'text', text: String(m.content ?? ''), cacheBreakpoint: false }],
+                        })),
+                        tools: [],
+                        parameters: [],
+                    },
+                },
+                provenance: compiled.provenance,
+            };
+        },
+        compile_text_completion_context: ({ dto }) => compileMockTextCompletionContext(backend, dto),
         get_chat_completions_status: ({ dto }) => json('/api/backends/chat-completions/status', dto),
         generate_chat_completion: ({ dto }) => json('/api/backends/chat-completions/generate', dto),
         start_chat_completion_stream: ({ streamId, dto }) => start(streamId, '/api/backends/chat-completions/generate', dto),

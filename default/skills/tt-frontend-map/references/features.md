@@ -17,7 +17,7 @@ Each feature lists the files that implement it, as served from the app, and the 
 - **Chat Completion requests**, in `/scripts/openai.js`:
   - `prepareOpenAIMessages` assembles the messages, using `populateChatCompletion` and `populateChatHistory`.
   - `sendOpenAIRequest` with `createGenerationParameters` sends them, and `getStreamingReply` reads the stream.
-  - The page's `/api/backends/chat-completions/*` requests are answered by `/tauri/main/routes/ai-routes.js`, which calls the Rust backend.
+  - Chat and text completion requests go straight to the Rust backend through `/scripts/tauri/ipc/ai-generation-ipc.js`.
 - **Prompt Manager**: `/scripts/PromptManager.js` (`PromptManager`). The order of prompts is in `SillyTavern.getContext().chatCompletionSettings.prompt_order`.
 - **Presets**: `/scripts/preset-manager.js` (`getPresetManager`, `PresetManager`).
 - **Text Completion formatting** (not used by Chat Completion): instruct mode in `/scripts/instruct-mode.js`, system prompts in `/scripts/sysprompt.js`, and the context template's story string in `/scripts/power-user.js` (`renderStoryString`).
@@ -55,7 +55,7 @@ Each feature lists the files that implement it, as served from the app, and the 
 
 - **Loader**: `/scripts/extensions.js` (`activateStartupSystemExtensions`, `activateOfflineExtensions`, `loadExtensionSettings`, `extension_settings`, `extensionNames`).
 - **Asset loading**: `/scripts/extensions/runtime/asset-loader.js` and `/scripts/extensions/runtime/resource-paths.js`.
-- **Discovery and data-migration routes**: `/tauri/main/routes/extensions-routes.js`.
+- **Discovery and data-migration**: `/scripts/extensions.js` (`get_extensions` IPC) and `/scripts/extensions/data-migration/index.js`.
 
 ## Settings and themes
 
@@ -65,7 +65,7 @@ Each feature lists the files that implement it, as served from the app, and the 
 
 ## Characters, groups and personas
 
-- **Characters**, in `/script.js`: `getCharacters`, `getOneCharacter`, `selectCharacterById` and `importCharacter`. Host routes are in `/tauri/main/routes/character-routes.js`.
+- **Characters**, in `/script.js`: `getCharacters`, `getOneCharacter`, `selectCharacterById` and `importCharacter`. Host IPC helpers live in `/scripts/tauri/ipc/character-ipc.js`.
 - **Group chats**: `/scripts/group-chats.js` (`generateGroupWrapper`, `getGroups`, `openGroupById`).
 - **Personas**: `/scripts/personas.js` (`setUserAvatar`, `createPersona`, `setPersonaDescription`).
 - **Tags**: `/scripts/tags.js`.

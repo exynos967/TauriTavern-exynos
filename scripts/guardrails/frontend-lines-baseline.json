@@ -3,8 +3,7 @@
   "createdAt": "2026-04-01",
   "maxLinesByPath": {
     "src/tauri/main/bootstrap.js": 500,
-    "src/tauri/main/context.js": 5,
-    "src/tauri/main/routes/chat-routes.js": 280
+    "src/tauri/main/context.js": 5
   },
   "notes": [
     "这些文件是宿主层的关键聚合点，不再允许继续增长。",

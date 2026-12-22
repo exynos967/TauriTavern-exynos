@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { textResponse, jsonResponse, ownedJsonResponse } from '../src/tauri/main/http-utils.js';
+import {
+    getCharacterByAvatar,
+    getCharacterChats,
+} from '../src/scripts/tauri/ipc/character-ipc.js';
 import { ensureJsonl, stripJsonl } from '../src/tauri/main/kernel/chat-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerCharacterRoutes } from '../src/tauri/main/routes/character-routes.js';
 import { createCharacterService } from '../src/tauri/main/services/characters/character-service.js';
-
-function registerGetRoute(context) {
-    const router = createRouteRegistry();
-    registerCharacterRoutes(router, context, { textResponse, jsonResponse, ownedJsonResponse });
-    return router;
-}
 
 test('character index invalidation defers refresh until the next lookup', async () => {
     let reads = 0;
@@ -31,7 +26,7 @@ test('character index invalidation defers refresh until the next lookup', async 
 });
 
 
-test('/api/characters/get treats avatar_url as an exact avatar filename identity', async () => {
+test('getCharacterByAvatar treats avatar_url as an exact avatar filename identity', async () => {
     const calls = [];
     const service = createCharacterService({
         safeInvoke: async (command, args) => {
@@ -54,7 +49,7 @@ test('/api/characters/get treats avatar_url as an exact avatar filename identity
     ];
 
     for (const item of cases) {
-        const character = await service.getSingleCharacter({ avatar_url: item.avatar });
+        const character = await getCharacterByAvatar(item.avatar, { context: service });
         assert.equal(character.avatar, `${item.stem}.png`);
     }
 
@@ -64,13 +59,12 @@ test('/api/characters/get treats avatar_url as an exact avatar filename identity
     })));
 });
 
-test('/api/characters/get rejects URL-like and path-like avatar_url values before backend lookup', async () => {
+test('getCharacterByAvatar rejects URL-like and path-like avatar_url values before backend lookup', async () => {
     const service = createCharacterService({
         safeInvoke: async () => {
             throw new Error('safeInvoke should not be called');
         },
     });
-    const router = registerGetRoute(service);
 
     for (const avatarUrl of [
         'characters/Alice.png',
@@ -81,20 +75,15 @@ test('/api/characters/get rejects URL-like and path-like avatar_url values befor
         'Alice',
         'Bad\u007F.png',
     ]) {
-        const response = await router.handle({
-            method: 'POST',
-            path: '/api/characters/get',
-            url: new URL('http://localhost/api/characters/get'),
-            body: { avatar_url: avatarUrl },
-        });
-
-        assert.ok(response);
-        assert.equal(response.status, 400, avatarUrl);
-        assert.deepEqual(await response.json(), { error: 'invalid avatar_url' });
+        await assert.rejects(
+            () => getCharacterByAvatar(avatarUrl, { context: service }),
+            (error) => error?.status === 400 && error?.message === 'invalid avatar_url',
+            avatarUrl,
+        );
     }
 });
 
-test('/api/characters/get returns 404 for exact avatar misses without falling back to character name', async () => {
+test('getCharacterByAvatar rejects with 404 for exact avatar misses without falling back to character name', async () => {
     const calls = [];
     const service = createCharacterService({
         safeInvoke: async (command, args) => {
@@ -105,24 +94,17 @@ test('/api/characters/get returns 404 for exact avatar misses without falling ba
             throw new Error(`Unexpected backend call: ${command}`);
         },
     });
-    const router = registerGetRoute(service);
 
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/get',
-        url: new URL('http://localhost/api/characters/get'),
-        body: { avatar_url: 'Missing.png', name: 'Alice' },
-    });
-
-    assert.ok(response);
-    assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), { error: 'Character not found' });
+    await assert.rejects(
+        () => getCharacterByAvatar({ avatar_url: 'Missing.png', name: 'Alice' }, { context: service }),
+        (error) => error?.status === 404 && error?.message === 'Character not found',
+    );
     assert.deepEqual(calls, [
         { command: 'get_character', args: { name: 'Missing' } },
     ]);
 });
 
-test('/api/characters/get keeps name lookup only when avatar identity is absent', async () => {
+test('getCharacterByAvatar keeps name lookup only when avatar identity is absent', async () => {
     const calls = [];
     const service = createCharacterService({
         safeInvoke: async (command, args) => {
@@ -137,7 +119,7 @@ test('/api/characters/get keeps name lookup only when avatar identity is absent'
         },
     });
 
-    const character = await service.getSingleCharacter({ ch_name: 'Alice' });
+    const character = await getCharacterByAvatar({ ch_name: 'Alice' }, { context: service });
 
     assert.equal(character.avatar, 'Alice.png');
     assert.deepEqual(calls, [
@@ -145,7 +127,7 @@ test('/api/characters/get keeps name lookup only when avatar identity is absent'
     ]);
 });
 
-test('/api/characters/get serves the same card to json(), text() and clones', async () => {
+test('getCharacterByAvatar returns normalized card preserving embedded v2 fields', async () => {
     const service = createCharacterService({
         safeInvoke: async () => ({
             name: 'Alice',
@@ -154,29 +136,14 @@ test('/api/characters/get serves the same card to json(), text() and clones', as
             json_data: JSON.stringify({ spec: 'chara_card_v2', data: { name: 'Alice', description: 'd' } }),
         }),
     });
-    const router = registerGetRoute(service);
-    const request = () => router.handle({
-        method: 'POST',
-        path: '/api/characters/get',
-        url: new URL('http://localhost/api/characters/get'),
-        body: { avatar_url: 'Alice.png' },
-    });
-
-    const read = await request();
-    const card = await read.json();
+    const card = await getCharacterByAvatar('Alice.png', { context: service });
+    assert.equal(card.name, 'Alice');
+    assert.equal(card.avatar, 'Alice.png');
     assert.equal(card.description, 'd');
-    assert.equal(read.bodyUsed, true);
-    await assert.rejects(read.text(), TypeError);
-
-    assert.deepEqual(JSON.parse(await (await request()).text()), card);
-
-    const original = await request();
-    const copy = original.clone();
-    assert.deepEqual(await original.json(), card);
-    assert.deepEqual(await copy.json(), card);
+    assert.deepEqual(JSON.parse(JSON.stringify(card)), card);
 });
 
-test('/api/characters/get restores open card fields without narrowing their JSON types', async () => {
+test('getCharacterByAvatar restores open card fields without narrowing their JSON types', async () => {
     const service = createCharacterService({
         safeInvoke: async () => ({
             name: 'Alice',
@@ -203,7 +170,7 @@ test('/api/characters/get restores open card fields without narrowing their JSON
         }),
     });
 
-    const character = await service.getSingleCharacter({ avatar_url: 'Alice.png' });
+    const character = await getCharacterByAvatar('Alice.png', { context: service });
 
     assert.equal(character.spec, 'chara_card_v2');
     assert.equal(character.create_date, 123);
@@ -215,7 +182,7 @@ test('/api/characters/get restores open card fields without narrowing their JSON
     assert.equal(character.data.extensions.depth_prompt.depth, '');
 });
 
-test('/api/characters/chats maps cached backend summaries to upstream listing shape', async () => {
+test('getCharacterChats maps cached backend summaries to upstream listing shape', async () => {
     const calls = [];
     const safeInvoke = async (command, args) => {
         calls.push({ command, args });
@@ -232,23 +199,16 @@ test('/api/characters/chats maps cached backend summaries to upstream listing sh
     const service = createCharacterService({
         safeInvoke,
     });
-    const router = registerGetRoute({
-        ...service,
-        safeInvoke,
-        ensureJsonl,
-        stripJsonl,
+    const chats = await getCharacterChats('Alice.png', {
+        context: {
+            ...service,
+            safeInvoke,
+            ensureJsonl,
+            stripJsonl,
+        },
     });
 
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/characters/chats',
-        url: new URL('http://localhost/api/characters/chats'),
-        body: { avatar_url: 'Alice.png' },
-    });
-
-    assert.ok(response);
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), [{
+    assert.deepEqual(chats, [{
         file_id: 'chat-a',
         file_name: 'chat-a.jsonl',
         file_size: '20.00kb',

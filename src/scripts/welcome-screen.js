@@ -12,7 +12,6 @@ import {
     getCharacters,
     getCurrentChatId,
     isChatOpen,
-    getRequestHeaders,
     getSystemMessageByType,
     getThumbnailUrl,
     is_send_press,
@@ -33,6 +32,8 @@ import {
     unshallowCharacter,
 } from '../script.js';
 import { getListThumbnailUrl } from './tauri/list-thumbnails.js';
+import { createCharacter } from './tauri/ipc/character-ipc.js';
+import { getRecentChats as fetchRecentChats } from './tauri/ipc/chat-ops-ipc.js';
 import { ensureSystemMessageLoaded } from './system-messages.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { ChatInputFocusIntent, focusChatInput } from './chat-input-focus.js';
@@ -746,20 +747,14 @@ async function openRecentChatsSettingsPopup() {
  */
 async function getRecentChats() {
     const settings = getRecentChatsSettings();
-    const response = await fetch('/api/chats/recent', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ max: settings.maxDisplayed, pinned: PinnedChatsManager.getAll() }),
-        cache: 'no-cache',
-    });
-
-    if (!response.ok) {
-        console.warn('Failed to fetch recent character chats');
+    /** @type {RecentChat[]} */
+    let data;
+    try {
+        data = await fetchRecentChats({ max: settings.maxDisplayed, pinned: PinnedChatsManager.getAll() });
+    } catch (error) {
+        console.warn('Failed to fetch recent character chats', error);
         return [];
     }
-
-    /** @type {RecentChat[]} */
-    const data = await response.json();
 
     if (!Array.isArray(data) || data.length === 0) {
         return [];
@@ -850,15 +845,10 @@ async function createPermanentAssistant() {
         console.warn('Error fetching system avatar. Fallback image will be used.', error);
     }
 
-    const fetchResult = await fetch('/api/characters/create', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-        body: formData,
-        cache: 'no-cache',
-    });
-
-    if (!fetchResult.ok) {
-        throw new Error(t`Creation request did not succeed.`);
+    try {
+        await createCharacter(formData);
+    } catch (error) {
+        throw new Error(t`Creation request did not succeed.`, { cause: error });
     }
 
     await getCharacters();

@@ -229,8 +229,6 @@ async function loadRealBootstrapScenario({
             }),
         },
         './download-bridge.js': { createDownloadBridge: () => ({ patchWindow: noop }) },
-        './interceptors.js': { createInterceptors: () => ({ patchFetch: noop, patchJQueryAjax: noop }) },
-        './router.js': { createRouteRegistry: () => ({ canHandle: () => false, bodyMode: () => 'none', handle: async () => null }) },
         '../../scripts/util/host-identity.js': { hostPlatform: () => 'macos', isDesktopHost: () => false, isMobileHost: () => false },
         './kernel/tracing/trace.js': { createTraceIdFactory: () => () => 'trace-1', DEFAULT_TRACE_HEADER: 'x-trace-id' },
         './api/tavern-helper.js': { installTavernHelperApi: (api) => { api.tavernHelper = mockBridge; } },

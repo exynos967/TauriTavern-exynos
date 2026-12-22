@@ -25,7 +25,7 @@ pub(super) fn install(
 
     // LLM API logs are both a managed command dependency and the runtime sink
     // used by the generation repositories built later in AppState.
-    let llm_api_log_store = Arc::new(llm_api_logs::LlmApiLogStore::new(
+    let llm_api_log_store = Arc::new(llm_api_logs::new_tauri_llm_api_log_store(
         app_handle.clone(),
         runtime_paths.log_root.clone(),
     ));

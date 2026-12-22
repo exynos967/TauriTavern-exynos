@@ -1,6 +1,6 @@
 // @ts-check
 
-import { commitBytes } from '../files/byte-commit.js';
+import { commitChunkedDomain } from '../files/byte-commit.js';
 import { createByteStreamService } from '../files/byte-stream-service.js';
 import { textFragmentsToByteChunks } from '../../kernel/utf8.js';
 import {
@@ -150,16 +150,11 @@ export async function readWorldInfoDocument(invokeFn, name) {
 export function commitWorldInfoText(invokeTransport, text, options = {}) {
     const expectedRevision = options?.expectedRevision;
     const hasExpectedRevision = typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision);
-    return commitBytes({
-        begin: () => hasExpectedRevision
-            ? invokeTransport('begin_world_info_commit', { expectedRevision })
-            : invokeTransport('begin_world_info_commit'),
+    return commitChunkedDomain({
+        invoke: invokeTransport,
+        domain: 'world_info',
+        beginPayload: hasExpectedRevision ? { expectedRevision } : {},
         frames: (/** @type {number} */ maxBytes) => textFragmentsToByteChunks([text], maxBytes),
-        append: (/** @type {unknown} */ data, /** @type {unknown} */ opts) =>
-            invokeTransport('append_world_info_commit_chunk', data, opts),
-        finish: (/** @type {string} */ sessionId, /** @type {number} */ expectedSize) =>
-            invokeTransport('finish_world_info_commit', { sessionId, expectedSize }),
-        abort: (/** @type {string} */ sessionId) => invokeTransport('abort_world_info_commit', { sessionId }),
     });
 }
 

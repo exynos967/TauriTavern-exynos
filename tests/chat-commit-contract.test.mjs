@@ -30,14 +30,13 @@ import {
     loadGroupChatPayload,
     saveCharacterChatMetadata,
     saveCharacterChatPayload,
+    saveGroupChatPayload,
     switchChatSwipeCommit as transportSwitchChatSwipeCommit,
     updateChatMessageCommit as transportUpdateChatMessageCommit,
     updateChatMetadataDirect as transportUpdateChatMetadataDirect,
 } from '../src/scripts/tauri/chat/transport.js';
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
+import { exportChatPayload } from '../src/scripts/tauri/ipc/chat-ops-ipc.js';
 import { stripJsonl } from '../src/tauri/main/kernel/chat-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerChatRoutes } from '../src/tauri/main/routes/chat-routes.js';
 
 const SESSION_ID = '10000000-0000-4000-8000-000000000001';
 const TARGET = Object.freeze({
@@ -77,13 +76,15 @@ function createCommitHost({
         invoke: async (command, args, options) => {
             calls.push({ command, args, options });
 
-            if (command === 'begin_chat_commit') {
-                assert.deepEqual(args.target, expectedTarget);
-                if (expectedColdSourceId !== undefined) assert.equal(args.operation.coldSourceId, expectedColdSourceId);
+            if (command === 'begin_chunked_commit') {
+                assert.equal(args?.request?.domain, 'chat');
+                assert.deepEqual(args.request.target, expectedTarget);
+                if (expectedColdSourceId !== undefined) assert.equal(args.request.operation.coldSourceId, expectedColdSourceId);
                 return { sessionId: SESSION_ID, maxFrameBytes };
             }
 
-            if (command === 'append_chat_commit_chunk') {
+            if (command === 'append_chunked_commit_chunk') {
+                assert.equal(options?.headers?.['commit-domain'], 'chat');
                 assert.equal(options?.headers?.['session-id'], SESSION_ID);
                 const offset = Number(options?.headers?.offset);
                 const bytes = options?.headers?.['chunk-encoding'] === 'base64'
@@ -95,16 +96,18 @@ function createCommitHost({
                     : offset + bytes.byteLength;
             }
 
-            if (command === 'finish_chat_commit') {
-                assert.equal(args.sessionId, SESSION_ID);
+            if (command === 'finish_chunked_commit') {
+                assert.equal(args?.request?.domain, 'chat');
+                assert.equal(args.request.sessionId, SESSION_ID);
                 if (finishError) {
                     throw finishError;
                 }
                 return undefined;
             }
 
-            if (command === 'abort_chat_commit') {
-                assert.equal(args.sessionId, SESSION_ID);
+            if (command === 'abort_chunked_commit') {
+                assert.equal(args?.request?.domain, 'chat');
+                assert.equal(args.request.sessionId, SESSION_ID);
                 if (abortError) {
                     throw abortError;
                 }
@@ -159,7 +162,7 @@ test('chat transport preserves UTF-8 across bounded native and Android frames', 
                 assert.equal(frame.offset, offset);
                 offset += frame.bytes.byteLength;
             }
-            const appends = host.calls.filter(call => call.command === 'append_chat_commit_chunk');
+            const appends = host.calls.filter(call => call.command === 'append_chunked_commit_chunk');
             assert.ok(appends.every(call => identity.platform === 'android'
                 ? typeof call.args.data === 'string'
                 : call.args instanceof Uint8Array));
@@ -218,7 +221,7 @@ test('chat payload commit aborts ACK failures', async () => {
 
     try {
         await assert.rejects(() => commit([{ mes: '012345' }]), /unexpected offset/i);
-        assert.equal(host.calls.filter((call) => call.command === 'abort_chat_commit').length, 1);
+        assert.equal(host.calls.filter((call) => call.command === 'abort_chunked_commit').length, 1);
     } finally {
         restore();
     }
@@ -243,56 +246,58 @@ test('chat payload commit surfaces abort failure with the original error', async
     }
 });
 
-for (const route of [
+for (const saveCase of [
     {
-        path: '/api/chats/save',
-        body: { ch_name: 'Alice', avatar_url: 'Alice.png', file_name: 'Story' },
+        name: 'saveCharacterChatPayload',
         target: TARGET,
-        failure: 'Failed to save chat',
+        save: (payload) => saveCharacterChatPayload({
+            characterName: 'Alice',
+            avatarUrl: 'Alice.png',
+            fileName: 'Story',
+            payload,
+            useActiveSessionRevision: false,
+        }),
     },
     {
-        path: '/api/chats/group/save',
-        body: { id: 'Story' },
+        name: 'saveGroupChatPayload',
         target: { kind: 'group', chatId: 'Story' },
-        failure: 'Failed to save group chat',
+        save: (payload) => saveGroupChatPayload({
+            id: 'Story',
+            payload,
+            useActiveSessionRevision: false,
+        }),
     },
 ]) {
-    test(`${route.path} preserves save responses and distinguishes integrity from other failures`, async () => {
-        const router = createRouteRegistry();
-        registerChatRoutes(router, {
-            stripJsonl,
-            resolveCharacterId: async () => 'Alice',
-        }, { jsonResponse });
+    test(`${saveCase.name} preserves save outcomes and distinguishes integrity and conflict from other failures`, async () => {
+        const chatPayload = [
+            { chat_metadata: { integrity: '10000000-0000-4000-8000-000000000002' } },
+            { mes: 'saved' },
+        ];
 
         for (const scenario of [
-            { status: 200, body: { ok: true } },
+            { expectOk: true },
             {
-                status: 400,
-                body: { error: 'integrity' },
                 finishError: { BadRequest: 'integrity' },
+                assertError: (error) => error?.code === 'integrity' && error?.message === 'integrity',
             },
             {
-                status: 409,
-                body: { error: 'conflict', details: 'Conflict: stale revision' },
                 finishError: { Conflict: 'stale revision' },
+                assertError: (error) => error?.code === 'conflict' && error?.status === 409 && error?.message === 'Conflict: stale revision',
             },
             {
-                status: 500,
-                body: { error: route.failure, details: 'Internal server error: Could not read integrity metadata' },
                 finishError: { InternalServerError: 'Could not read integrity metadata' },
+                assertError: (error) => error?.code === undefined && error?.message === 'Internal server error: Could not read integrity metadata',
             },
         ]) {
-            const host = createCommitHost({ finishError: scenario.finishError, expectedTarget: route.target });
+            const host = createCommitHost({ finishError: scenario.finishError, expectedTarget: saveCase.target });
             const restore = installRuntime(HOSTS.macos, host.invoke);
 
             try {
-                const response = await router.handle({
-                    method: 'POST',
-                    path: route.path,
-                    body: { ...route.body, chat: [{ chat_metadata: { integrity: '10000000-0000-4000-8000-000000000002' } }, { mes: 'saved' }] },
-                });
-                assert.equal(response.status, scenario.status);
-                assert.deepEqual(await response.json(), scenario.body);
+                if (scenario.expectOk) {
+                    await saveCase.save(chatPayload);
+                } else {
+                    await assert.rejects(() => saveCase.save(chatPayload), scenario.assertError);
+                }
             } finally {
                 restore();
             }
@@ -342,14 +347,17 @@ test('chat transport binds revision to accepted snapshot and propagates Conflict
             streams.delete(args.rid);
             return;
         }
-        if (command === 'begin_chat_commit') {
-            seenExpectedRevisions.push(args.expectedRevision);
+        if (command === 'begin_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
+            seenExpectedRevisions.push(args.request.expectedRevision);
             return { sessionId: SESSION_ID, maxFrameBytes: 4096 };
         }
-        if (command === 'append_chat_commit_chunk') {
+        if (command === 'append_chunked_commit_chunk') {
+            assert.equal(options?.headers?.['commit-domain'], 'chat');
             return Number(options?.headers?.offset) + args.byteLength;
         }
-        if (command === 'finish_chat_commit') {
+        if (command === 'finish_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             const expected = seenExpectedRevisions.at(-1);
             if (expected !== currentRevision) {
                 throw { Conflict: `Chat revision conflict: expected ${expected}, current ${currentRevision}` };
@@ -357,7 +365,8 @@ test('chat transport binds revision to accepted snapshot and propagates Conflict
             currentRevision += 1;
             return { revision: currentRevision };
         }
-        if (command === 'abort_chat_commit') {
+        if (command === 'abort_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             return undefined;
         }
         throw new Error(`Unexpected command: ${command}`);
@@ -430,14 +439,17 @@ test('A-02: side-channel export and payload reads never overwrite the active edi
             streams.delete(args.rid);
             return;
         }
-        if (command === 'begin_chat_commit') {
-            seenExpectedRevisions.push(args.expectedRevision);
+        if (command === 'begin_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
+            seenExpectedRevisions.push(args.request.expectedRevision);
             return { sessionId: SESSION_ID, maxFrameBytes: 4096 };
         }
-        if (command === 'append_chat_commit_chunk') {
+        if (command === 'append_chunked_commit_chunk') {
+            assert.equal(options?.headers?.['commit-domain'], 'chat');
             return Number(options?.headers?.offset) + args.byteLength;
         }
-        if (command === 'finish_chat_commit') {
+        if (command === 'finish_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             const expected = seenExpectedRevisions.at(-1);
             if (expected !== diskRevision) {
                 throw { Conflict: `Chat revision conflict: expected ${expected}, current ${diskRevision}` };
@@ -445,18 +457,12 @@ test('A-02: side-channel export and payload reads never overwrite the active edi
             diskRevision += 1;
             return { revision: diskRevision };
         }
-        if (command === 'abort_chat_commit') {
+        if (command === 'abort_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             return undefined;
         }
         throw new Error(`Unexpected command: ${command}`);
     });
-
-    const router = createRouteRegistry();
-    registerChatRoutes(router, {
-        stripJsonl,
-        resolveCharacterId: async () => 'Alice',
-        exportChatAsText: payload => payload.map(record => record.mes || '').join('\n'),
-    }, { jsonResponse });
 
     try {
         // Active editor loads and accepts revision 2.
@@ -467,13 +473,16 @@ test('A-02: side-channel export and payload reads never overwrite the active edi
         // External writer advances the same chat to revision 5 on disk.
         diskRevision = 5;
 
-        // Export route reads the higher revision (5) for the same target.
-        const exportResp = await router.handle({
-            method: 'POST',
-            path: '/api/chats/export',
-            body: { ch_name: 'Alice', avatar_url: 'Alice.png', file: 'ExportStory', format: 'jsonl' },
-        });
-        assert.equal(exportResp.status, 200);
+        // Export IPC reads the higher revision (5) for the same target.
+        const exportResult = await exportChatPayload(
+            { ch_name: 'Alice', avatar_url: 'Alice.png', file: 'ExportStory', format: 'jsonl' },
+            {
+                stripJsonl,
+                resolveCharacterId: async () => 'Alice',
+                exportChatAsText: payload => payload.map(record => record.mes || '').join('\n'),
+            },
+        );
+        assert.match(exportResult.result, /"rev-5"/);
         // Active editor baseline must remain pinned at 2.
         assert.equal(getActiveChatRevision(target), 2);
 
@@ -547,18 +556,22 @@ test('A-03: failed, corrupted, or discarded chat reads and in-flight chat switch
             streams.delete(args.rid);
             return;
         }
-        if (command === 'begin_chat_commit') {
+        if (command === 'begin_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             return { sessionId: SESSION_ID, maxFrameBytes: 4096 };
         }
-        if (command === 'append_chat_commit_chunk') {
+        if (command === 'append_chunked_commit_chunk') {
+            assert.equal(options?.headers?.['commit-domain'], 'chat');
             return Number(options?.headers?.offset) + args.byteLength;
         }
-        if (command === 'finish_chat_commit') {
+        if (command === 'finish_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             commitStarted.resolve();
             await commitGate.promise;
             return { revision: 5 };
         }
-        if (command === 'abort_chat_commit') {
+        if (command === 'abort_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
             return undefined;
         }
         throw new Error(`Unexpected command: ${command}`);
@@ -657,26 +670,30 @@ test('R3-03: queued saves freeze session identity across same-chat reload and ch
             streams.delete(args.rid);
             return;
         }
-        if (command === 'begin_chat_commit') {
+        if (command === 'begin_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
+            const req = args.request;
             const sid = `sess-${nextSession++}`;
             const record = {
-                fileName: args.target.fileName,
-                kind: args.operation.kind,
-                expectedRevision: args.expectedRevision,
+                fileName: req.target.fileName,
+                kind: req.operation.kind,
+                expectedRevision: req.expectedRevision,
                 frames: [],
             };
             commitCalls.push(record);
             activeSessions.set(sid, record);
             return { sessionId: sid, maxFrameBytes: 4096 };
         }
-        if (command === 'append_chat_commit_chunk') {
+        if (command === 'append_chunked_commit_chunk') {
+            assert.equal(options?.headers?.['commit-domain'], 'chat');
             const rec = activeSessions.get(options?.headers?.['session-id']);
             rec.frames.push(new Uint8Array(args));
             return Number(options?.headers?.offset) + args.byteLength;
         }
-        if (command === 'finish_chat_commit') {
-            const rec = activeSessions.get(args.sessionId);
-            activeSessions.delete(args.sessionId);
+        if (command === 'finish_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
+            const rec = activeSessions.get(args.request.sessionId);
+            activeSessions.delete(args.request.sessionId);
             const currentRev = revisionsByFile.get(rec.fileName);
             if (rec.expectedRevision !== undefined && rec.expectedRevision !== currentRev) {
                 throw { Conflict: `Chat revision conflict: expected ${rec.expectedRevision}, current ${currentRev}` };
@@ -690,8 +707,9 @@ test('R3-03: queued saves freeze session identity across same-chat reload and ch
             }
             return { revision: nextRev };
         }
-        if (command === 'abort_chat_commit') {
-            activeSessions.delete(args.sessionId);
+        if (command === 'abort_chunked_commit') {
+            assert.equal(args?.request?.domain, 'chat');
+            activeSessions.delete(args.request.sessionId);
             return undefined;
         }
         throw new Error(`Unexpected command: ${command}`);
@@ -1226,19 +1244,20 @@ test('C2-R1-02 / C2-R1-03 / C2-R1-12: mock-tauri-host enforces required CAS, ato
 test('C2-R1-03, C2-R1-04 & C2-R1-12: script.js metadata fingerprint, scoped failure tracking, and syncSwipeToMes parity', async () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const scriptSrc = fs.readFileSync(path.join(repoRoot, 'src/script.js'), 'utf8');
+    const swipeControllerSrc = fs.readFileSync(path.join(repoRoot, 'src/scripts/core/swipe-controller.js'), 'utf8');
 
-    const extractBetween = (startMarker, endMarker) => {
-        const start = scriptSrc.indexOf(startMarker);
+    const extractBetween = (source, startMarker, endMarker) => {
+        const start = source.indexOf(startMarker);
         assert.ok(start >= 0, `Missing marker: ${startMarker}`);
-        const end = scriptSrc.indexOf(endMarker, start);
+        const end = source.indexOf(endMarker, start);
         assert.ok(end > start, `Missing end marker: ${endMarker}`);
-        return scriptSrc.slice(start, end).replace(/\bexport\s+/g, '');
+        return source.slice(start, end).replace(/\bexport\s+/g, '');
     };
 
-    const queueBlock = extractBetween('export function replaceChatContents(', 'let firstRun = false;');
-    const syncSwipeBlock = extractBetween('export function syncSwipeToMes(', 'function saveImageToMessage(');
-    const flushBlock = extractBetween('export async function flushAllPendingChatSaves()', 'export function freezeChatMessagesSnapshot(');
-    const granularBlock = extractBetween('function canUseGranularChatCommit(', 'function scheduleDebouncedGranularChatSave(');
+    const queueBlock = extractBetween(scriptSrc, 'export function replaceChatContents(', 'let firstRun = false;');
+    const syncSwipeBlock = extractBetween(swipeControllerSrc, 'export function syncSwipeToMes(', 'function syncElementAttr(');
+    const flushBlock = extractBetween(scriptSrc, 'export async function flushAllPendingChatSaves()', 'export function freezeChatMessagesSnapshot(');
+    const granularBlock = extractBetween(scriptSrc, 'function canUseGranularChatCommit(', 'function scheduleDebouncedGranularChatSave(');
 
     const activeTarget = {
         kind: 'character',
@@ -1312,6 +1331,7 @@ test('C2-R1-03, C2-R1-04 & C2-R1-12: script.js metadata fingerprint, scoped fail
         captureItemizedPromptsSaveSnapshot: () => [],
         saveItemizedPrompts: async () => {},
         saveTokenCache: async () => {},
+        getScriptRuntime: () => sandbox,
     };
 
     vm.runInNewContext(`${queueBlock}\n${syncSwipeBlock}\n${flushBlock}\n${granularBlock}`, sandbox);

@@ -24,6 +24,12 @@ use tt_ports::repositories::vector_repository::{
 
 const EMBEDDING_BATCH_SIZE: usize = 10;
 
+pub(crate) const KOBOLDCPP_EMBEDDING_RETIRED_ERROR: &str = "Legacy KoboldCpp embedding backend has been retired; use Ollama, llama.cpp, vLLM, OpenAI-compatible, or local embeddings.";
+
+pub(crate) fn koboldcpp_embedding_retired_error() -> ApplicationError {
+    ApplicationError::ValidationError(KOBOLDCPP_EMBEDDING_RETIRED_ERROR.to_string())
+}
+
 /// Shared multi-source embedding service used by both ST Vector Storage (`VectorService`)
 /// and the Rust WorldInfo Hybrid Engine (`WorldInfoEngineService`).
 ///
@@ -163,6 +169,9 @@ impl EmbeddingSourceContext {
 
     pub fn from_request(request: &VectorRouteRequestDto) -> Result<Self, ApplicationError> {
         let source = VectorSource::parse(&request.source)?;
+        if source == VectorSource::KoboldCpp {
+            return Err(koboldcpp_embedding_retired_error());
+        }
         let local_model = if source == VectorSource::Transformers {
             let requested = request.model.trim();
             Some(if requested.is_empty() {
@@ -183,9 +192,6 @@ impl EmbeddingSourceContext {
         let model = local_model
             .map(|model| model.id().to_string())
             .unwrap_or_else(|| source_model(source, &request.model));
-        if source == VectorSource::KoboldCpp {
-            required_value(&model, "model")?;
-        }
         let endpoint = if source.uses_custom_endpoint() {
             custom_endpoint(source, request)?
                 .trim()
@@ -234,6 +240,9 @@ impl EmbeddingService {
         source: VectorSource,
         request: &VectorRouteRequestDto,
     ) -> Result<Option<Url>, ApplicationError> {
+        if source == VectorSource::KoboldCpp {
+            return Err(koboldcpp_embedding_retired_error());
+        }
         if !source.uses_custom_endpoint() {
             return Ok(None);
         }
@@ -289,13 +298,8 @@ impl EmbeddingService {
                     .await?
             }
             VectorSource::WebLlm => precomputed_embeddings(&request.embeddings, &texts)?,
-            VectorSource::KoboldCpp if !request.embeddings.is_empty() => {
-                precomputed_embeddings(&request.embeddings, &texts)?
-            }
             VectorSource::KoboldCpp => {
-                return Err(ApplicationError::ValidationError(
-                    "KoboldCpp embeddings and reported model are required".to_string(),
-                ));
+                return Err(koboldcpp_embedding_retired_error());
             }
             _ => {
                 self.ensure_remote_source_allowed(context.source)?;
@@ -320,39 +324,14 @@ impl EmbeddingService {
         normalize_embeddings(embeddings, expected_count)
     }
 
-    pub async fn koboldcpp_embed_raw(
-        &self,
-        request: &VectorRouteRequestDto,
-        texts: Vec<String>,
-    ) -> Result<(Vec<Vec<f32>>, String), ApplicationError> {
-        let context = EmbeddingSourceContext {
-            source: VectorSource::KoboldCpp,
-            model: String::new(),
-            profile: String::new(),
-            local_model: None,
-        };
-        self.ensure_remote_source_allowed(context.source)?;
-        let batch = self
-            .remote_embedding_repository
-            .embed(RemoteEmbeddingRequest {
-                protocol: self.remote_protocol(&context, request).await?,
-                texts,
-                is_query: request.is_query,
-            })
-            .await?;
-        let model = batch.reported_model.ok_or_else(|| {
-            ApplicationError::InternalError(
-                "KoboldCpp embedding response omitted its model".to_string(),
-            )
-        })?;
-        Ok((batch.embeddings, model))
-    }
-
     pub async fn list_remote_models(
         &self,
         request: &VectorRouteRequestDto,
     ) -> Result<Vec<Value>, ApplicationError> {
         let source = VectorSource::parse(&request.source)?;
+        if source == VectorSource::KoboldCpp {
+            return Err(koboldcpp_embedding_retired_error());
+        }
         self.ensure_remote_source_allowed(source)?;
         let catalog = match source {
             VectorSource::OpenRouter => RemoteEmbeddingCatalog::OpenRouter,
@@ -510,10 +489,9 @@ impl EmbeddingService {
                 api_key: self.optional_secret(SecretKeys::VLLM).await?,
                 model: required_value(&context.model, "model")?.to_string(),
             },
-            VectorSource::KoboldCpp => RemoteEmbeddingProtocol::KoboldCpp {
-                base_url: custom_endpoint(context.source, request)?.to_string(),
-                api_key: self.optional_secret(SecretKeys::KOBOLDCPP).await?,
-            },
+            VectorSource::KoboldCpp => {
+                return Err(koboldcpp_embedding_retired_error());
+            }
             VectorSource::Transformers | VectorSource::WebLlm => {
                 return Err(ApplicationError::InternalError(
                     "Local embedding source reached remote transport".to_string(),
@@ -706,4 +684,106 @@ fn required_value<'a>(value: &'a str, field: &str) -> Result<&'a str, Applicatio
 fn non_empty(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use tt_domain::errors::DomainError;
+    use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest,
+    };
+
+    use super::{
+        EmbeddingService, EmbeddingSourceContext, KOBOLDCPP_EMBEDDING_RETIRED_ERROR, VectorSource,
+    };
+    use crate::dto::vector_dto::VectorRouteRequestDto;
+    use crate::errors::ApplicationError;
+
+    struct PanicRemoteEmbeddingRepo;
+
+    #[async_trait]
+    impl RemoteEmbeddingRepository for PanicRemoteEmbeddingRepo {
+        async fn embed(
+            &self,
+            _request: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            unreachable!("retired KoboldCpp must fail before remote transport")
+        }
+
+        async fn list_models(
+            &self,
+            _catalog: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<Value>, DomainError> {
+            unreachable!("retired KoboldCpp must fail before remote transport")
+        }
+    }
+
+    struct PanicLocalEmbeddingRepo;
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for PanicLocalEmbeddingRepo {
+        async fn embed(
+            &self,
+            _request: LocalEmbeddingRequest,
+        ) -> Result<Vec<Vec<f32>>, DomainError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn koboldcpp_embedding_backend_is_retired_across_entry_points() {
+        let service = EmbeddingService::new(
+            Arc::new(PanicRemoteEmbeddingRepo),
+            Arc::new(PanicLocalEmbeddingRepo),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+        let request = VectorRouteRequestDto {
+            source: "koboldcpp".to_string(),
+            model: "embed.gguf".to_string(),
+            api_url: "http://localhost:5001".to_string(),
+            ..Default::default()
+        };
+
+        let ctx_err = EmbeddingSourceContext::from_request(&request)
+            .expect_err("KoboldCpp source context must be rejected");
+        assert!(
+            matches!(ctx_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let endpoint_err = service
+            .resolve_user_endpoint(VectorSource::KoboldCpp, &request)
+            .expect_err("KoboldCpp endpoint resolution must be rejected");
+        assert!(
+            matches!(endpoint_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let direct_context = EmbeddingSourceContext {
+            source: VectorSource::KoboldCpp,
+            model: "embed.gguf".to_string(),
+            profile: "model=embed.gguf\nendpoint=http://localhost:5001".to_string(),
+            local_model: None,
+        };
+        let embed_err = service
+            .embed_for_request(&direct_context, &request, vec!["hello".to_string()], false)
+            .await
+            .expect_err("KoboldCpp embedding must be rejected");
+        assert!(
+            matches!(embed_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+
+        let models_err = service
+            .list_remote_models(&request)
+            .await
+            .expect_err("KoboldCpp model listing must be rejected");
+        assert!(
+            matches!(models_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
+        );
+    }
 }

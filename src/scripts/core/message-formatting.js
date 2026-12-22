@@ -1,0 +1,743 @@
+// @ts-check
+
+import { moment } from '../../lib.js';
+import { getScriptRuntime } from './script-runtime.js';
+import { fixMarkdown, MARKDOWN_FIX_PAIRS, power_user } from '../power-user.js';
+import {
+    canUseNegativeLookbehind,
+    copyText,
+    countOccurrences,
+    delay,
+    escapeHtml,
+    escapeRegex,
+    isOdd,
+    timestampToMoment,
+} from '../utils.js';
+import { getRegexedString, getRegexedStringBatchAsync, regex_placement } from '../extensions/regex/engine.js';
+import { t } from '../i18n.js';
+import { decodeStyleTags, encodeStyleTags } from '../chats.js';
+import { ToolManager } from '../tool-calling.js';
+import { prepareReasoningDisplay } from '../reasoning.js';
+import { MessageFormatter } from '../message-formatter.js';
+import { readLegacyToolInvocations } from '../tauritavern/tool-turn-projection.js';
+import {
+    extractTopLevelFencedCodeBlocks,
+    restoreFencedCodePlaceholders,
+    sanitizeMessageHtml,
+    wrapDialogueQuotesLinear,
+} from '../tauri/message/linear-pipeline.js';
+import { createBlockContent } from '../tauri/message/block-content.js';
+import { splitMessageBlocks } from '../tauri/message/message-blocks.js';
+import { writeStreamingMesText } from '../tauri/message/mes-text-write.js';
+import { getCodeHighlightCoordinator } from '../tauri/perf/code-highlight-coordinator.js';
+
+/**
+ * @typedef {object} MessageFormattingContextBase
+ * @property {string} ch_name
+ * @property {boolean} isSystem
+ * @property {boolean} isUser
+ * @property {number} messageId
+ * @property {boolean} isReasoning
+ */
+
+/**
+ * @typedef {object} MessageFormattingInput
+ * @property {string} sourceText
+ * @property {string} text
+ * @property {MessageFormattingContextBase} context
+ * @property {{ placement: number; params: { characterOverride: string; isMarkdown: boolean; depth?: number } } | null} regex
+ * @property {Record<string, any>} sanitizerOverrides
+ */
+
+/**
+ * @typedef {object} FinalFormattedMessageCacheEntry
+ * @property {any} message
+ * @property {number} messageId
+ * @property {number | undefined} depth
+ * @property {string} text
+ * @property {string} name
+ * @property {boolean} isSystem
+ * @property {boolean} isUser
+ * @property {string} html
+ */
+
+/** @type {Int32Array | null} */
+let nonSystemDepthByMesId = null;
+
+// Hiding, reordering and switching chats can change regex depths without changing the length.
+export function invalidateMessageDepths() {
+    nonSystemDepthByMesId = null;
+}
+
+function rebuildNonSystemDepthByMesId() {
+    const { chat } = getScriptRuntime();
+    const depthByMesId = new Int32Array(chat.length);
+    depthByMesId.fill(-1);
+
+    let depth = 0;
+    for (let id = chat.length - 1; id >= 0; id -= 1) {
+        if (!chat[id].is_system) {
+            depthByMesId[id] = depth;
+            depth += 1;
+        }
+    }
+
+    nonSystemDepthByMesId = depthByMesId;
+}
+
+/**
+ * Returns the 0-based reverse depth of a non-system message in the current chat.
+ * @param {number} messageId
+ * @returns {number | undefined}
+ */
+export function getNonSystemDepth(messageId) {
+    if (!Number.isInteger(messageId) || messageId < 0) {
+        return undefined;
+    }
+
+    const { chat } = getScriptRuntime();
+    if (!nonSystemDepthByMesId || nonSystemDepthByMesId.length !== chat.length) {
+        rebuildNonSystemDepthByMesId();
+    }
+
+    const depth = nonSystemDepthByMesId?.[messageId];
+    return depth !== undefined && depth >= 0 ? depth : undefined;
+}
+
+/**
+ * @param {boolean} isUser
+ * @param {number} messageId
+ * @param {boolean} [isReasoning=false]
+ */
+function getMessageFormattingRegexContext(isUser, messageId, isReasoning = false) {
+    const { chat } = getScriptRuntime();
+    const numericMessageId = Number(messageId);
+    const placement = isReasoning
+        ? regex_placement.REASONING
+        : (isUser
+            ? regex_placement.USER_INPUT
+            : (chat[numericMessageId]?.extra?.type === 'narrator'
+                ? regex_placement.SLASH_COMMAND
+                : regex_placement.AI_OUTPUT));
+
+    return {
+        placement,
+        depth: getNonSystemDepth(numericMessageId),
+    };
+}
+
+const MESSAGE_TAG_QUOTES = /<([^>]+)>/g;
+const MESSAGE_QUOTES = /<style>[\s\S]*?<\/style>|```[\s\S]*?```|~~~[\s\S]*?~~~|``[\s\S]*?``|`[\s\S]*?`|(".*?")|(\u201C.*?\u201D)|(\u00AB.*?\u00BB)|(\u300C.*?\u300D)|(\u300E.*?\u300F)|(\uFF02.*?\uFF02)/gim;
+
+// Preparation and completion stay inside the formatter; callers only receive HTML.
+/**
+ * @param {string} mes
+ * @param {string} ch_name
+ * @param {boolean} isSystem
+ * @param {boolean} isUser
+ * @param {number} messageId
+ * @param {Record<string, any>} [sanitizerOverrides={}]
+ * @param {boolean} [isReasoning=false]
+ * @returns {MessageFormattingInput | null}
+ */
+function prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) {
+    if (!mes) return null;
+    const rt = getScriptRuntime();
+    if (Number(messageId) === 0 && !isSystem && !isUser && !isReasoning) {
+        // Display substitution must not rewrite the saved greeting or its swipe.
+        mes = rt.substituteParams(mes, { name2Override: ch_name });
+    }
+    const sourceText = mes;
+    isSystem = isSystem && ch_name === rt.systemUserName;
+    const promptBias = power_user.user_prompt_bias && rt.substituteParams(power_user.user_prompt_bias);
+    if (!power_user.show_user_prompt_bias && ch_name && !isUser && !isSystem && promptBias && mes.startsWith(promptBias)) {
+        mes = mes.slice(promptBias.length);
+    }
+
+    const context = { ch_name, isSystem, isUser, messageId, isReasoning };
+    const { placement, depth } = getMessageFormattingRegexContext(isUser, messageId, isReasoning);
+    /** @type {{ characterOverride: string; isMarkdown: boolean; depth?: number }} */
+    const regexParams = { characterOverride: ch_name, isMarkdown: true };
+    if (depth !== undefined) {
+        regexParams.depth = depth;
+    }
+    const regex = isSystem ? null : {
+        placement,
+        params: regexParams,
+    };
+    if (regex) mes = MessageFormatter.runStage(MessageFormatter.stage.BEFORE_REGEX, mes, context);
+    return { sourceText, text: mes, context, regex, sanitizerOverrides };
+}
+
+/**
+ * Formats the message text into an HTML string using Markdown and other formatting.
+ * @param {string} mes Message text
+ * @param {string} ch_name Character name
+ * @param {boolean} isSystem If the message was sent by the system
+ * @param {boolean} isUser If the message was sent by the user
+ * @param {number} messageId Message index in chat array
+ * @param {Record<string, any>} [sanitizerOverrides] DOMPurify sanitizer option overrides
+ * @param {boolean} [isReasoning] If the message is reasoning output
+ * @returns {string} HTML string
+ */
+export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) {
+    const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
+    const text = input?.regex
+        ? getRegexedString(input.text, input.regex.placement, input.regex.params)
+        : input?.text;
+    return finishMessageFormatting(input, text);
+}
+
+/** @type {RegExp | null} */
+let ENCODE_TAGS_GT_RE = null;
+const CODE_AMP_RE = /<code(.*)>[\s\S]*?<\/code>/g;
+let cachedCharNamePrefixKey = '';
+/** @type {RegExp | null} */
+let cachedCharNamePrefixRe = null;
+/** @type {FinalFormattedMessageCacheEntry | null} */
+let lastFinalFormattedMessage = null;
+let messageFormattingCacheEpoch = 0;
+/**
+ * Bounded per-message formatted HTML cache keyed by `ChatMessage` identity so virtualized
+ * chat scrolling does not re-run Showdown + DOMPurify on unchanged messages during remounts.
+ * Automatically invalidated via WeakMap GC, epoch bumps, and config signature checks.
+ * @type {WeakMap<object, { sig: string; html: string }>}
+ */
+export const formattedMessageHtmlCache = new WeakMap();
+/** @type {Map<string, string>} */
+const formattedTimestampCache = new Map();
+const MAX_FORMATTED_TIMESTAMP_CACHE = 256;
+
+export function invalidateMessageFormattingCache() {
+    messageFormattingCacheEpoch += 1;
+    lastFinalFormattedMessage = null;
+}
+
+/**
+ * Stores the final formatted streaming output so the immediately following message render can reuse it.
+ * @param {FinalFormattedMessageCacheEntry | null} entry
+ */
+export function setLastFinalFormattedMessage(entry) {
+    lastFinalFormattedMessage = entry;
+}
+
+/** @param {string | number | Date | undefined} sendDate */
+export function formatMessageTimestampCached(sendDate) {
+    if (sendDate === undefined || sendDate === null || sendDate === '') {
+        return '';
+    }
+    const key = `${moment.locale()}\0${typeof sendDate === 'string' ? sendDate : String(sendDate)}`;
+    const cached = formattedTimestampCache.get(key);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const momentDate = timestampToMoment(sendDate);
+    const formatted = momentDate.isValid() ? momentDate.format('LL LT') : '';
+    if (formattedTimestampCache.size >= MAX_FORMATTED_TIMESTAMP_CACHE) {
+        formattedTimestampCache.clear();
+    }
+    formattedTimestampCache.set(key, formatted);
+    return formatted;
+}
+
+/**
+ * Builds a compact cache signature capturing all formatting-affecting settings and depth.
+ * @param {number} messageId
+ * @param {number | undefined} depth
+ * @param {string} text
+ * @param {string} name
+ * @param {boolean} isSystem
+ * @param {boolean} isUser
+ */
+function buildMessageFormatCacheSignature(messageId, depth, text, name, isSystem, isUser) {
+    return `${messageFormattingCacheEpoch}|${MessageFormatter.epoch}|${messageId}|${depth ?? -1}|${isSystem ? 1 : 0}|${isUser ? 1 : 0}|${power_user.encode_tags ? 1 : 0}|${power_user.auto_fix_generated_markdown ? 1 : 0}|${power_user.allow_name2_display ? 1 : 0}|${power_user.show_user_prompt_bias ? 1 : 0}|${power_user.user_prompt_bias || ''}|${power_user.reasoning?.prefix || ''}|${power_user.reasoning?.suffix || ''}|${name || ''}\0${text}`;
+}
+
+/** @type {Record<string, any>} */
+const DEFAULT_MESSAGE_SANITIZE_CONFIG = Object.freeze({
+    RETURN_DOM: false,
+    RETURN_DOM_FRAGMENT: false,
+    RETURN_TRUSTED_TYPE: false,
+    MESSAGE_SANITIZE: true,
+    ADD_TAGS: ['custom-style'],
+});
+
+/** @param {unknown} object */
+function hasOwnKeys(object) {
+    if (!object || typeof object !== 'object') {
+        return false;
+    }
+    for (const key in object) {
+        if (Object.prototype.hasOwnProperty.call(object, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @param {string} chName */
+function getCharacterNamePrefixRegex(chName) {
+    if (chName !== cachedCharNamePrefixKey || !cachedCharNamePrefixRe) {
+        cachedCharNamePrefixKey = chName;
+        cachedCharNamePrefixRe = new RegExp(`(^|\n)${escapeRegex(chName)}:`, 'g');
+    }
+    return cachedCharNamePrefixRe;
+}
+
+/**
+ * @param {MessageFormattingInput | null} input
+ * @param {string} [mes]
+ * @returns {string}
+ */
+function finishMessageFormatting(input, mes = input?.text) {
+    if (!input) return '';
+    const rt = getScriptRuntime();
+    let text = mes ?? input.text;
+    const { ch_name, isSystem, isUser } = input.context;
+    const { sanitizerOverrides } = input;
+    const hasOverrides = hasOwnKeys(sanitizerOverrides);
+    rt.mesForShowdownParse = input.sourceText;
+    if (!isSystem) text = MessageFormatter.runStage(MessageFormatter.stage.AFTER_REGEX, text, input.context);
+
+    // Make sure reasoning strings are always shown, even if they include "<" or ">"
+    const reasoningPrefix = power_user.reasoning.prefix;
+    if (reasoningPrefix && reasoningPrefix.trim().length && text.includes(reasoningPrefix)) {
+        text = text.replace(reasoningPrefix, escapeHtml(reasoningPrefix));
+    }
+    const reasoningSuffix = power_user.reasoning.suffix;
+    if (reasoningSuffix && reasoningSuffix.trim().length && text.includes(reasoningSuffix)) {
+        text = text.replace(reasoningSuffix, escapeHtml(reasoningSuffix));
+    }
+
+    /** @type {Array<{ language: string; code: string }>} */
+    let shieldedCodeBlocks = [];
+    if (!isSystem && !power_user.encode_tags && !hasOverrides) {
+        const extracted = extractTopLevelFencedCodeBlocks(text);
+        text = extracted.text;
+        shieldedCodeBlocks = extracted.blocks;
+    }
+
+    if (power_user.auto_fix_generated_markdown) {
+        text = fixMarkdown(text, true);
+    }
+
+    if (!isSystem && power_user.encode_tags) {
+        if (canUseNegativeLookbehind()) {
+            ENCODE_TAGS_GT_RE ??= new RegExp('(?<!^|\\n\\s*)>', 'g');
+            ENCODE_TAGS_GT_RE.lastIndex = 0;
+            text = text.replaceAll('<', '&lt;').replace(ENCODE_TAGS_GT_RE, '&gt;');
+        } else {
+            text = text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        }
+    }
+
+    if (!isSystem) {
+        text = wrapDialogueQuotesLinear(text, { protectHtmlTags: !power_user.encode_tags });
+
+        if (text.includes('\\begin{align*}')) {
+            text = text.replaceAll('\\begin{align*}', '$$');
+        }
+        if (text.includes('\\end{align*}')) {
+            text = text.replaceAll('\\end{align*}', '$$');
+        }
+        text = rt.converter.makeHtml(text);
+        if (text.includes('\u0000')) {
+            text = text.replaceAll('\u0000', '\n');
+        }
+        text = text.trim();
+
+        if (text.includes('<code')) {
+            CODE_AMP_RE.lastIndex = 0;
+            text = text.replace(CODE_AMP_RE, function (match) {
+                return match.replace(/&amp;/g, '&');
+            });
+        }
+
+        if (shieldedCodeBlocks.length > 0 && MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN)) {
+            text = restoreFencedCodePlaceholders(text, shieldedCodeBlocks, { prefixClasses: false });
+            shieldedCodeBlocks = [];
+        }
+
+        text = MessageFormatter.runStage(MessageFormatter.stage.AFTER_MARKDOWN, text, input.context);
+    }
+
+    if (!power_user.allow_name2_display && ch_name && !isUser && !isSystem) {
+        const nameRegex = getCharacterNamePrefixRegex(ch_name);
+        nameRegex.lastIndex = 0;
+        text = text.replace(nameRegex, '$1');
+    }
+
+    const config = hasOverrides
+        ? { ...DEFAULT_MESSAGE_SANITIZE_CONFIG, ...sanitizerOverrides }
+        : DEFAULT_MESSAGE_SANITIZE_CONFIG;
+    text = encodeStyleTags(text);
+    text = sanitizeMessageHtml(text, /** @type {any} */ (config));
+    text = decodeStyleTags(text, { prefix: '.mes_text ' });
+
+    if (shieldedCodeBlocks.length > 0) {
+        text = restoreFencedCodePlaceholders(text, shieldedCodeBlocks, { prefixClasses: true });
+    }
+
+    return text;
+}
+
+/**
+ * The ranges that a whole-text pass of finishMessageFormatting reads across lines, end exclusive.
+ * @param {string} text
+ * @returns {Array<[number, number]>}
+ */
+function getMessageFormattingSpans(text) {
+    /** @type {Array<[number, number]>} */
+    const spans = [];
+    /** @param {RegExp} regex */
+    const add = regex => {
+        for (const match of text.matchAll(regex)) {
+            if (match[0].includes('\n') && match.index !== undefined) {
+                spans.push([match.index, match.index + match[0].length]);
+            }
+        }
+    };
+    if (power_user.auto_fix_generated_markdown) add(MARKDOWN_FIX_PAIRS);
+    if (!power_user.encode_tags) add(MESSAGE_TAG_QUOTES);
+    add(MESSAGE_QUOTES);
+    // Only the first occurrence of a reasoning string is escaped.
+    for (const reasoningString of [power_user.reasoning.prefix, power_user.reasoning.suffix]) {
+        const first = reasoningString?.trim() ? text.indexOf(reasoningString) : -1;
+        if (first !== -1) spans.push([first, text.lastIndexOf(reasoningString) + reasoningString.length]);
+    }
+    return spans;
+}
+
+/**
+ * Formats successive versions of one streaming message as top-level blocks. Joined by line breaks, the blocks are the
+ * message's messageFormatting HTML, except that showdown numbers repeated heading ids per block. An unchanged block
+ * keeps its HTML. Display hooks receive whole messages, so with any registered the message is one block.
+ * @returns {(...args: Parameters<typeof messageFormatting>) => string[]}
+ */
+export function createStreamingMessageFormatter() {
+    /** @type {string | null} */
+    let lastMes = null;
+    /** @type {string[]} */
+    let lastBlocks = [];
+    /** @type {Map<string, string>} */
+    let held = new Map();
+    return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
+        if (mes === lastMes) {
+            return lastBlocks;
+        }
+        const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
+        const text = input?.regex ? getRegexedString(input.text, input.regex.placement, input.regex.params) : input?.text;
+        const resolvedText = text ?? '';
+        const blocks = !input ? []
+            : MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_REGEX) || MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN)
+                ? [resolvedText]
+                : splitMessageBlocks(resolvedText, getMessageFormattingSpans(resolvedText));
+        /** @type {Map<string, string>} */
+        const next = new Map();
+        lastBlocks = blocks.map(block => {
+            const html = held.get(block) ?? finishMessageFormatting(input, block);
+            next.set(block, html);
+            return html;
+        });
+        held = next;
+        lastMes = mes;
+        return lastBlocks;
+    };
+}
+
+/**
+ * Creates the writer of one streaming message's preview. Each write formats a version of the message text with
+ * {@link createStreamingMessageFormatter} and writes the blocks that changed into the message's `.mes_text` as
+ * transient content. A message that is not mounted is not written.
+ * @returns {(messageId: number, text: string) => void}
+ */
+export function createStreamingMesTextWriter() {
+    const format = createStreamingMessageFormatter();
+    const content = createBlockContent();
+    return (messageId, text) => {
+        const rt = getScriptRuntime();
+        const element = rt.chatSurface.getMessageElement(messageId);
+        if (!element) {
+            return;
+        }
+        const { name, is_system, is_user } = rt.chat[messageId];
+        writeStreamingMesText(element, content, format(text, name, is_system, is_user, messageId), {
+            fadeIn: power_user.stream_fade_in,
+        });
+    };
+}
+
+/**
+ * Closes the emphasis, quotes and code fences a streaming text leaves open, so its preview renders them closed.
+ * @param {string} text Display text of an unfinished reply.
+ * @returns {string}
+ */
+export function balanceStreamingMarkup(text) {
+    for (const mark of ['*', '"', '```', '~~~']) {
+        if (isOdd(countOccurrences(text, mark))) {
+            text = text.trimEnd() + (mark.length > 1 ? '\n' : '') + mark;
+        }
+    }
+    return text;
+}
+
+/**
+ * Creates an Image element for the given API/model icon.
+ * The image references the matching SVG file from `/img/` and includes a tooltip with API and model info.
+ * The caller is responsible for appending the image to the DOM and optionally calling `SVGInject` on it.
+ *
+ * @param {string} apiName - API identifier matching an SVG file in /img/ (e.g. 'openai', 'openrouter', 'claude')
+ * @param {string} [modelName=''] - Model name shown in the tooltip
+ * @returns {HTMLImageElement} The image element (not yet in the DOM)
+ */
+export function createModelIcon(apiName, modelName = '') {
+    const image = new Image();
+    image.classList.add('icon-svg');
+    image.src = `/img/${apiName}.svg`;
+    image.title = modelName ? `${apiName} - ${modelName}` : apiName;
+    return image;
+}
+
+/**
+ * Adds copy buttons to highlighted code blocks within a message element.
+ * @param {HTMLElement | any} messageElement
+ */
+export function addCopyToCodeBlocks(messageElement) {
+    const $ = /** @type {any} */ (globalThis).$;
+    const toastr = /** @type {any} */ (globalThis).toastr;
+    const coordinator = getCodeHighlightCoordinator();
+    const codeBlocks = $(messageElement).find('pre code');
+    for (let i = 0; i < codeBlocks.length; i++) {
+        const codeBlock = codeBlocks.get(i);
+        if (!codeBlock || !(codeBlock instanceof HTMLElement)) {
+            continue;
+        }
+        // Skip code blocks already hidden and claimed by interactive HTML preview.
+        if (codeBlock.parentElement?.hidden === true) {
+            continue;
+        }
+
+        if (codeBlock.querySelector('.code-copy')) {
+            continue;
+        }
+
+        const ensureCopyButton = () => {
+            if (codeBlock.querySelector('.code-copy')) {
+                return;
+            }
+
+            const copyButton = document.createElement('i');
+            copyButton.classList.add('fa-solid', 'fa-copy', 'code-copy', 'interactable');
+            copyButton.title = t`Copy code`;
+            copyButton.dataset.i18n = '[title]Copy code';
+            codeBlock.appendChild(copyButton);
+            copyButton.addEventListener('click', async function (e) {
+                e.stopPropagation();
+                const text = codeBlock.textContent ?? '';
+                await copyText(text);
+                toastr.info(t`Copied!`, '', { timeOut: 2000 });
+            });
+        };
+
+        if (codeBlock.classList.contains('hljs') || codeBlock.dataset.ttHljsState === 'done') {
+            ensureCopyButton();
+            continue;
+        }
+
+        coordinator.request(codeBlock, { afterHighlight: ensureCopyButton });
+    }
+}
+
+/**
+ * @param {Record<string, any>} message
+ * @param {number} messageId
+ * @returns {string | null}
+ */
+function getToolMessageHTML(message, messageId) {
+    if (message.role !== 'tool') {
+        return null;
+    }
+
+    const { chat } = getScriptRuntime();
+    for (let index = messageId - 1; index >= 0; index--) {
+        const calls = chat[index]?.tool_calls;
+        const call = Array.isArray(calls) && calls.find((/** @type {any} */ item) => item.id === message.tool_call_id);
+        if (call) {
+            return ToolManager.formatToolInvocationMessage([{
+                ...call,
+                result: message.extra?.display_text ?? message.mes,
+            }]);
+        }
+    }
+    return null;
+}
+
+/**
+ * The message owns its display source and sanitizer policy in both execution modes.
+ * @param {Record<string, any>} message
+ * @param {number} messageId
+ * @returns {[string, string, boolean, boolean, number, Record<string, any>]}
+ */
+function getMessageFormattingArgs(message, messageId) {
+    const { systemUserName } = getScriptRuntime();
+    const isToolFloor = message.is_system === true
+        && message.is_user !== true
+        && Array.isArray(message.extra?.tool_invocations);
+    const text = isToolFloor
+        ? ToolManager.formatToolInvocationMessage(readLegacyToolInvocations(message, messageId).invocations ?? [])
+        : (message.extra?.display_text || message.mes);
+    return [
+        text,
+        isToolFloor ? systemUserName : message.name,
+        isToolFloor || message.is_system,
+        message.is_user,
+        messageId,
+        message.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {},
+    ];
+}
+
+/**
+ * @param {Record<string, any>} message
+ * @param {{ messageId?: number }} [options]
+ * @returns {string}
+ */
+export function getMessageTextHTML(message, { messageId } = {}) {
+    const resolvedMessageId = messageId ?? getScriptRuntime().chat.indexOf(message);
+    const toolHtml = getToolMessageHTML(message, resolvedMessageId);
+    if (toolHtml !== null) {
+        return toolHtml;
+    }
+    const args = getMessageFormattingArgs(message, resolvedMessageId);
+    const depth = getNonSystemDepth(resolvedMessageId);
+    const cached = lastFinalFormattedMessage;
+    if (
+        cached
+        && cached.message === message
+        && cached.messageId === resolvedMessageId
+        && cached.depth === depth
+        && cached.text === args[0]
+        && cached.name === args[1]
+        && Boolean(cached.isSystem) === Boolean(args[2])
+        && Boolean(cached.isUser) === Boolean(args[3])
+    ) {
+        lastFinalFormattedMessage = null;
+        return cached.html;
+    }
+    const text = args[0];
+    const canCache = Boolean(message && typeof message === 'object')
+        && typeof text === 'string'
+        && !text.includes('{{')
+        && !hasOwnKeys(args[5])
+        && !MessageFormatter.hasAnyHooks();
+    let cacheSig = '';
+    if (canCache) {
+        cacheSig = buildMessageFormatCacheSignature(resolvedMessageId, depth, text, args[1], Boolean(args[2]), Boolean(args[3]));
+        const entry = formattedMessageHtmlCache.get(message);
+        if (entry && entry.sig === cacheSig) {
+            return entry.html;
+        }
+    }
+    const html = messageFormatting(...args);
+    if (canCache) {
+        formattedMessageHtmlCache.set(message, { sig: cacheSig, html });
+    }
+    return html;
+}
+
+/**
+ * Batch formatting uses the same preparation and completion as messageFormatting.
+ * Regex execution stays asynchronous only when no `BEFORE_REGEX` hook is registered;
+ * otherwise each message runs synchronously end-to-end so hooks carrying per-turn or
+ * microtask-scoped state across stages never lose it across an `await` or interleave.
+ * @param {{ messages: any[]; messageIds: number[]; detailIds?: number[]; isCurrent: () => boolean }} input
+ * @returns {Promise<Map<number, { messageHtml: string; preparedReasoning?: ReturnType<typeof prepareReasoningDisplay> }>>}
+ */
+export async function prepareMessageContent({ messages, messageIds, detailIds = messageIds, isCurrent }) {
+    const startEpoch = MessageFormatter.epoch;
+    /** @type {Map<number, { messageHtml: string; preparedReasoning?: ReturnType<typeof prepareReasoningDisplay> }>} */
+    const results = new Map();
+    let start = performance.now();
+    const shouldStop = () => !isCurrent() || MessageFormatter.epoch !== startEpoch;
+    /**
+     * @template T
+     * @param {T[]} items
+     * @param {(item: T) => void} prepare
+     */
+    async function prepareEach(items, prepare) {
+        for (const item of items) {
+            if (shouldStop()) return;
+            prepare(item);
+            if (performance.now() - start > 8) {
+                await delay(0);
+                start = performance.now();
+            }
+        }
+    }
+
+    if (MessageFormatter.hasHooks(MessageFormatter.stage.BEFORE_REGEX)) {
+        await prepareEach(messageIds, messageId => {
+            const message = messages[messageId];
+            if (!message) return;
+            const messageHtml = getToolMessageHTML(message, messageId)
+                ?? messageFormatting(...getMessageFormattingArgs(message, messageId));
+            results.set(messageId, { messageHtml });
+        });
+    } else {
+        const entries = messageIds.map(messageId => {
+            const message = messages[messageId];
+            const html = getToolMessageHTML(message, messageId);
+            const input = html === null ? prepareMessageFormatting(...getMessageFormattingArgs(message, messageId)) : null;
+            const capturedDepth = input?.regex ? input.regex.params.depth : getNonSystemDepth(messageId);
+            return { messageId, message, html, input, capturedDepth };
+        });
+        const requests = entries
+            .filter(entry => Boolean(entry.input?.regex))
+            .map(({ input }) => {
+                const resolvedInput = /** @type {MessageFormattingInput} */ (input);
+                const resolvedRegex = /** @type {NonNullable<MessageFormattingInput['regex']>} */ (resolvedInput.regex);
+                return { rawString: resolvedInput.text, ...resolvedRegex };
+            });
+        const texts = await getRegexedStringBatchAsync(requests);
+        let regexIndex = 0;
+
+        await prepareEach(entries, ({ messageId, message, html, input, capturedDepth }) => {
+            const messageHtml = html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text);
+            if (
+                html === null
+                && input
+                && message
+                && messages[messageId] === message
+                && typeof message === 'object'
+                && typeof input.sourceText === 'string'
+                && !input.sourceText.includes('{{')
+                && !hasOwnKeys(input.sanitizerOverrides)
+                && !MessageFormatter.hasAnyHooks()
+            ) {
+                const { ch_name, isSystem, isUser } = input.context;
+                const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser));
+                formattedMessageHtmlCache.set(message, { sig, html: messageHtml });
+            }
+            results.set(messageId, { messageHtml });
+        });
+    }
+    // Keep body hooks ahead of reasoning hooks, but do not parse every long thought in one DOM commit.
+    await prepareEach(detailIds, messageId => {
+        const message = messages[messageId];
+        const entry = results.get(messageId);
+        if (!message || !entry) return;
+        const prepared = prepareReasoningDisplay(message, messageId);
+        if (prepared) entry.preparedReasoning = prepared;
+    });
+    // A late hook registered while this batch awaited the regex worker or a frame yield must
+    // not be skipped for messages that are about to mount with pre-hook output.
+    if (isCurrent() && MessageFormatter.epoch !== startEpoch) {
+        const isLive = (/** @type {number} */ messageId) => messages[messageId] !== undefined;
+        return prepareMessageContent({
+            messages,
+            messageIds: messageIds.filter(isLive),
+            detailIds: detailIds.filter(isLive),
+            isCurrent,
+        });
+    }
+    return results;
+}

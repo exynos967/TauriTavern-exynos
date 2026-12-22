@@ -14,8 +14,7 @@ use tt_domain::models::filename::sanitize_filename;
 
 #[derive(Debug, Clone)]
 pub struct NamedPresetFile {
-    #[cfg(test)]
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     pub name: String,
     pub(crate) raw_content: String,
     is_canonical: bool,
@@ -395,7 +394,6 @@ pub(crate) fn read_named_preset_file_blocking(path: &Path) -> Result<NamedPreset
     let is_canonical = canonical_preset_file_stem(&name).is_ok_and(|stem| stem == file_stem);
 
     Ok(NamedPresetFile {
-        #[cfg(test)]
         path: path.to_path_buf(),
         name,
         raw_content,

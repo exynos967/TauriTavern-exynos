@@ -180,7 +180,7 @@ pub async fn compile_chat_context(
     let preview = dto.read_only_preview;
     let resolved_scopes =
         resolve_compile_identities_and_locks(&mut dto, preview, &app_state).await?;
-    let stable_chat_id = resolved_scopes.stable_chat_id;
+    let stable_chat_id = resolved_scopes.stable_chat_id.clone();
     let compiled = app_state
         .services
         .runtime
@@ -228,5 +228,6 @@ pub async fn compile_chat_context(
         next_scene_working_set: serde_json::to_value(compiled.next_scene_working_set)
             .map_err(|e| tt_application::errors::ApplicationError::InternalError(e.to_string()))?,
         committed_scopes,
+        preset_tool_definitions: compiled.preset_tool_definitions,
     })
 }

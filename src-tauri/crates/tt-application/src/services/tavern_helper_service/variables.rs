@@ -13,9 +13,8 @@ use tt_ports::repositories::chat_state_repository::ChatStateBinding;
 
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::{
-    character_scope_lock_key, chat_scope_lock_key, current_host_variable_revision,
-    delete_path_value, extension_scope_lock_key, global_scope_lock_key, lock_host_variable_scope,
-    lock_host_variable_scopes, preset_scope_lock_key, script_scope_lock_key,
+    character_scope_lock_key, chat_scope_lock_key, delete_path_value, extension_scope_lock_key,
+    global_scope_lock_key, preset_scope_lock_key, script_scope_lock_key,
 };
 
 use super::variable_store::{
@@ -38,7 +37,7 @@ impl TavernHelperService {
     ) -> Result<TavernVariablesResultDto, ApplicationError> {
         // Capture global monotonic clock BEFORE reading so a concurrent write can never cause
         // stale read data to be stamped with a newer revision (P1-R3-04).
-        let clock_before_read = current_host_variable_revision();
+        let clock_before_read = self.host_scope_coordinator.current_variable_revision();
         match option.scope {
             TavernVariableScopeDto::Global => {
                 let scope_key = "global".to_string();
@@ -273,7 +272,10 @@ impl TavernHelperService {
         match option.scope {
             TavernVariableScopeDto::Global => {
                 let scope_key = "global".to_string();
-                let _guard = lock_host_variable_scope(&global_scope_lock_key()).await;
+                let _guard = self
+                    .host_scope_coordinator
+                    .lock_scope(&global_scope_lock_key())
+                    .await;
                 self.verify_expected_revision(&scope_key, option.expected_revision)?;
                 let current = self.chat_state_service.get_global_variables().await?;
                 let (next, delete_occurred) = transform(current)?;
@@ -298,7 +300,10 @@ impl TavernHelperService {
             TavernVariableScopeDto::Preset => {
                 let preset_name = self.resolve_context_preset_name(ctx).await?;
                 let scope_key = format!("preset:{preset_name}");
-                let _guard = lock_host_variable_scope(&preset_scope_lock_key(&preset_name)).await;
+                let _guard = self
+                    .host_scope_coordinator
+                    .lock_scope(&preset_scope_lock_key(&preset_name))
+                    .await;
                 self.verify_expected_revision(&scope_key, option.expected_revision)?;
                 let current = self.load_preset_variables(&preset_name).await?;
                 let (next, delete_occurred) = transform(current)?;
@@ -320,8 +325,10 @@ impl TavernHelperService {
             TavernVariableScopeDto::Character => {
                 let character_stem = self.resolve_context_character_stem(ctx).await?;
                 let scope_key = format!("character:{character_stem}");
-                let _guard =
-                    lock_host_variable_scope(&character_scope_lock_key(&character_stem)).await;
+                let _guard = self
+                    .host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&character_stem))
+                    .await;
                 self.verify_expected_revision(&scope_key, option.expected_revision)?;
                 let current = self.load_character_variables(&character_stem).await?;
                 let (next, delete_occurred) = transform(current)?;
@@ -344,7 +351,10 @@ impl TavernHelperService {
             TavernVariableScopeDto::Chat => {
                 let chat_ref = require_chat_ref(ctx)?;
                 let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
-                let _chat_guard = lock_host_variable_scope(&chat_scope_lock_key(&chat_key)).await;
+                let _chat_guard = self
+                    .host_scope_coordinator
+                    .lock_scope(&chat_scope_lock_key(&chat_key))
+                    .await;
                 let (workspace_key, header_record, messages) =
                     self.load_workspace_header_and_messages(ctx).await?;
                 let header_meta = header_record
@@ -424,7 +434,10 @@ impl TavernHelperService {
             TavernVariableScopeDto::Message => {
                 let chat_ref = require_chat_ref(ctx)?;
                 let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
-                let _chat_guard = lock_host_variable_scope(&chat_scope_lock_key(&chat_key)).await;
+                let _chat_guard = self
+                    .host_scope_coordinator
+                    .lock_scope(&chat_scope_lock_key(&chat_key))
+                    .await;
                 let (_header_record, messages) = self.load_raw_chat_records(ctx).await?;
                 let (idx, same_as_ctx) =
                     resolve_message_target(option.message_id, ctx.message_id, messages.len())?;
@@ -483,7 +496,7 @@ impl TavernHelperService {
                     lock_keys.push(character_scope_lock_key(&key.owner_id));
                 }
                 lock_keys.push(script_scope_lock_key(&instance_key));
-                let _guards = lock_host_variable_scopes(&lock_keys).await;
+                let _guards = self.host_scope_coordinator.lock_scopes(&lock_keys).await;
                 self.verify_expected_revision(&scope_key, option.expected_revision)?;
                 let delete_flag = Arc::new(Mutex::new(None::<bool>));
                 let delete_flag_clone = Arc::clone(&delete_flag);
@@ -526,8 +539,10 @@ impl TavernHelperService {
             TavernVariableScopeDto::Extension => {
                 let extension_id = require_extension_id(ctx, option)?;
                 let scope_key = format!("extension:{extension_id}");
-                let _guard =
-                    lock_host_variable_scope(&extension_scope_lock_key(extension_id)).await;
+                let _guard = self
+                    .host_scope_coordinator
+                    .lock_scope(&extension_scope_lock_key(extension_id))
+                    .await;
                 self.verify_expected_revision(&scope_key, option.expected_revision)?;
                 let current = self.load_extension_variables(extension_id).await?;
                 let (next, delete_occurred) = transform(current)?;

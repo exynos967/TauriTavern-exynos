@@ -57,10 +57,12 @@ use tt_application::services::agent_workspace_lifecycle_service::{
 use tt_application::services::character_service::CharacterService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_state_service::ChatStateService;
+use tt_application::services::compiled_turn_coordinator::CompiledTurnCoordinator;
 use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
+use tt_application::services::prompt_template_service::HostVariableScopeCoordinator;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::tokenization_service::TokenizationService;
 use tt_application::services::world_info_engine_service::WorldInfoEngineService;
@@ -284,6 +286,8 @@ struct AgentRuntimeFixture {
     chat_state_service: Arc<ChatStateService>,
     prompt_template_service:
         Arc<tt_application::services::prompt_template_service::PromptTemplateService>,
+    host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
+    compiled_turn_coordinator: Arc<CompiledTurnCoordinator>,
     regex_service: Arc<tt_application::services::regex_service::RegexService>,
     context_compiler: Arc<ContextCompilerService>,
     profile_service: Arc<AgentProfileService>,
@@ -367,13 +371,12 @@ async fn character_service(root: &Path) -> CharacterService {
 async fn character_service_with_world_repository(
     root: &Path,
 ) -> (CharacterService, Arc<SqliteWorldInfoRepository>) {
-    let (service, world_repository, _) = character_service_with_repositories(root, None).await;
+    let (service, world_repository, _) = character_service_with_repositories(root).await;
     (service, world_repository)
 }
 
 async fn character_service_with_repositories(
     root: &Path,
-    max_cache_bytes: Option<usize>,
 ) -> (
     CharacterService,
     Arc<SqliteWorldInfoRepository>,
@@ -396,16 +399,12 @@ async fn character_service_with_repositories(
         Arc::default(),
         4 * 1024 * 1024,
     ));
-    let mut sqlite_character_repository = SqliteCharacterRepository::new(
+    let sqlite_character_repository = Arc::new(SqliteCharacterRepository::new(
         Arc::clone(&library),
         characters,
         default_avatar,
         Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
-    );
-    if let Some(max_bytes) = max_cache_bytes {
-        sqlite_character_repository = sqlite_character_repository.with_max_cache_bytes(max_bytes);
-    }
-    let sqlite_character_repository = Arc::new(sqlite_character_repository);
+    ));
     let character_repository: Arc<
         dyn tt_ports::repositories::character_repository::CharacterRepository,
     > = sqlite_character_repository.clone();
@@ -563,6 +562,7 @@ fn agent_runtime_fixture_with_shell(
         character_repository.clone(),
         preset_repository.clone(),
     ));
+    let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
     let prompt_template_service = Arc::new(
         tt_application::services::prompt_template_service::PromptTemplateService::new(
             Arc::new(tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator::new()),
@@ -571,7 +571,8 @@ fn agent_runtime_fixture_with_shell(
             character_repository.clone(),
             chat_sqlite_repository.clone(),
             chat_sqlite_repository.clone(),
-        ),
+        )
+        .with_host_scope_coordinator(host_scope_coordinator.clone()),
     );
     let context_compiler = Arc::new(ContextCompilerService::new(
         world_info_engine.clone(),
@@ -585,6 +586,11 @@ fn agent_runtime_fixture_with_shell(
         settings_repository.clone(),
         tokenization_service.clone(),
         llm_connection_service.clone(),
+    ));
+    let compiled_turn_coordinator = Arc::new(CompiledTurnCoordinator::new(
+        context_compiler.clone(),
+        chat_state_service.clone(),
+        host_scope_coordinator.clone(),
     ));
     let model_gateway = Arc::new(MockAgentModelGateway::with_results(responses));
     let mcp_gateway = Arc::new(ContractMcpGateway::default());
@@ -630,6 +636,8 @@ fn agent_runtime_fixture_with_shell(
         world_info_engine,
         chat_state_service,
         prompt_template_service,
+        host_scope_coordinator,
+        compiled_turn_coordinator,
         regex_service,
         context_compiler,
         profile_service,
@@ -905,10 +913,21 @@ fn character_png(card: &Value) -> Vec<u8> {
 }
 
 async fn read_stored_card(root: &Path, name: &str) -> Value {
-    let stored_png = fs::read(root.join(format!("default-user/characters/{name}.png")))
-        .await
-        .expect("read stored character png");
-    read_card_json(&stored_png)
+    let db_path = root.join("_tauritavern/library.db");
+    let avatar = format!("{name}.png");
+    let card_json: String = tokio::task::spawn_blocking(move || {
+        let conn = tt_adapter_storage_core::sqlite::rusqlite::Connection::open(&db_path)
+            .expect("open test library.db");
+        conn.query_row(
+            "SELECT full_card_json FROM characters WHERE avatar = ?1",
+            [&avatar],
+            |row| row.get(0),
+        )
+        .expect("read stored character full_card_json from SQLite")
+    })
+    .await
+    .expect("join read_stored_card");
+    serde_json::from_str(&card_json).expect("parse character card json")
 }
 
 fn read_card_json(png: &[u8]) -> Value {
@@ -1353,54 +1372,4 @@ impl AgentModelGateway for MockAgentModelGateway {
             .push(session_id.to_string());
         self.closed_notify.notify_waiters();
     }
-}
-
-#[tokio::test]
-async fn character_service_serialized_json_cache_evicts_with_repository_byte_budget() {
-    let temp = tempfile::tempdir().expect("create temp dir");
-    // Budget fits ~1 card + serialized JSON (~11 KiB), not all 5 cards.
-    let max_bytes = 16 * 1024;
-    let (service, _, repo) =
-        character_service_with_repositories(temp.path(), Some(max_bytes)).await;
-
-    for idx in 0..5 {
-        let name = format!("BudgetCard{idx}");
-        let card_json = json!({
-            "spec": "chara_card_v2",
-            "spec_version": "2.0",
-            "name": name,
-            "description": "z".repeat(1600),
-            "data": { "name": name, "description": "z".repeat(1600) }
-        })
-        .to_string();
-        service
-            .create_character(CreateCharacterDto {
-                card_json,
-                file_name: Some(format!("BudgetCard{idx}")),
-                primary_lorebook: None,
-            })
-            .await
-            .expect("create character card");
-    }
-
-    let first_json = service
-        .get_character_json("BudgetCard0")
-        .await
-        .expect("serialize BudgetCard0");
-    let weak_first = Arc::downgrade(&first_json);
-    drop(first_json);
-
-    // Subsequent reads through CharacterService must evict BudgetCard0 and release its serialized JSON.
-    for idx in 1..5 {
-        let _ = service
-            .get_character_json(&format!("BudgetCard{idx}"))
-            .await
-            .expect("serialize subsequent card");
-    }
-
-    assert!(repo.cached_memory_bytes().await <= max_bytes);
-    assert!(
-        weak_first.upgrade().is_none(),
-        "CharacterService must not retain evicted serialized JSON beyond repository byte budget"
-    );
 }

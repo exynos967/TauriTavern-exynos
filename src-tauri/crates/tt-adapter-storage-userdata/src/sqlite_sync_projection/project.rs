@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Params, params};
 use tt_adapter_storage_core::sqlite::{map_sqlite_error, query_optional};
@@ -15,6 +16,10 @@ use super::agent::{
     read_agent_persistent_state_manifest_file, read_agent_run_file, read_agent_run_index_file,
     read_chat_state_version_file, scan_agent_persistent_state_manifests_metadata,
     scan_chat_agent_runs_metadata, scan_chat_state_versions_metadata,
+};
+use super::characters::{project_characters, read_character_file, scan_characters_metadata};
+use super::meta_cache::{
+    DOMAIN_PRESET, ProjectionCacheUpdate, ProjectionScanCache, ProjectionScanStats,
 };
 use super::non_negative_ms;
 use super::scripts::{project_script_scopes, read_script_scope_file, scan_script_scopes_metadata};
@@ -109,6 +114,7 @@ pub(super) fn push_if_included(
 
 pub(super) fn project_selected_conn(
     conn: &Connection,
+    characters_dir: Option<&Path>,
     include_path: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<Vec<SyncProjectedFile>, DomainError> {
     let mut files = Vec::<SyncProjectedFile>::new();
@@ -163,7 +169,9 @@ pub(super) fn project_selected_conn(
         &mut files,
     )?;
 
-    // 4. Character & Group Chats + per-chat `.tauritavern` KV
+    // 4. Characters (SQLite metadata projected onto disk avatar PNGs),
+    //    Character & Group Chats + per-chat `.tauritavern` KV
+    project_characters(conn, characters_dir, include_path, &mut files)?;
     project_chats_and_store(conn, include_path, &mut files)?;
 
     // 5. Worlds (losslessly reconstructed from `world_books` + `world_entries` plus
@@ -662,13 +670,23 @@ fn project_extension_kv(
 }
 
 /// Lightweight manifest metadata scan for SQLite-owned sync paths. Uses SQLite-side
-/// `LENGTH(CAST(... AS BLOB))` and single aggregate queries so Sync `Scanning` avoids
-/// loading full chat histories, backups, and JSON documents into RAM.
+/// `LENGTH(CAST(... AS BLOB))`, single aggregate queries, AND the trigger-invalidated /
+/// fingerprint-verified `sync_projection_meta_cache` so steady-state Sync `Scanning` avoids
+/// double full-payload serialization across worlds, presets, scripts, chat states, and characters.
 pub(super) fn scan_selected_metadata_conn(
     conn: &Connection,
+    characters_dir: Option<&Path>,
     include_path: &(dyn Fn(&str) -> bool + Sync),
-) -> Result<Vec<SyncProjectedEntry>, DomainError> {
+) -> Result<
+    (
+        Vec<SyncProjectedEntry>,
+        Vec<ProjectionCacheUpdate>,
+        ProjectionScanStats,
+    ),
+    DomainError,
+> {
     let mut entries = Vec::<SyncProjectedEntry>::new();
+    let mut cache = ProjectionScanCache::load(conn)?;
 
     for (section, rel) in SETTINGS_SECTIONS {
         let path = format!("default-user/{rel}");
@@ -717,17 +735,18 @@ pub(super) fn scan_selected_metadata_conn(
         &mut entries,
     )?;
 
+    scan_characters_metadata(conn, characters_dir, include_path, &mut cache, &mut entries)?;
     scan_chats_and_store_metadata(conn, include_path, &mut entries)?;
-    scan_world_books_metadata(conn, include_path, &mut entries)?;
-    scan_world_info_l1_overlays_metadata(conn, include_path, &mut entries)?;
-    scan_presets_metadata(conn, include_path, &mut entries)?;
+    scan_world_books_metadata(conn, include_path, &mut cache, &mut entries)?;
+    scan_world_info_l1_overlays_metadata(conn, include_path, &mut cache, &mut entries)?;
+    scan_presets_metadata(conn, include_path, &mut cache, &mut entries)?;
     for table in &NAMED_JSON_TABLES {
         scan_named_json_table_metadata(conn, table, include_path, &mut entries)?;
     }
     scan_chat_backups_metadata(conn, include_path, &mut entries)?;
     scan_settings_snapshots_metadata(conn, include_path, &mut entries)?;
     scan_mcp_servers_metadata(conn, include_path, &mut entries)?;
-    scan_script_scopes_metadata(conn, include_path, &mut entries)?;
+    scan_script_scopes_metadata(conn, include_path, &mut cache, &mut entries)?;
     scan_extension_kv_metadata(conn, include_path, &mut entries)?;
 
     if any_agent_runs_included(include_path) {
@@ -737,10 +756,11 @@ pub(super) fn scan_selected_metadata_conn(
         scan_agent_persistent_state_manifests_metadata(conn, include_path, &mut entries)?;
     }
     if include_path("_tauritavern/agent-workspaces/chats/_w/persistent-states/_s/state.json") {
-        scan_chat_state_versions_metadata(conn, include_path, &mut entries)?;
+        scan_chat_state_versions_metadata(conn, include_path, &mut cache, &mut entries)?;
     }
 
-    Ok(entries)
+    let (updates, stats) = cache.into_parts();
+    Ok((entries, updates, stats))
 }
 
 fn scan_single_json_meta(
@@ -814,6 +834,7 @@ fn scan_named_json_table_metadata(
 fn scan_presets_metadata(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
+    cache: &mut ProjectionScanCache,
     entries: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
     let selected_types: Vec<&PresetType> = ALL_PRESET_TYPES
@@ -827,30 +848,35 @@ fn scan_presets_metadata(
         return Ok(());
     }
 
-    let mut stmt = conn
+    let mut meta_stmt = conn
         .prepare(
-            "SELECT name, raw_json, updated_at_ms
+            "SELECT name, revision, sha256, updated_at_ms, LENGTH(CAST(raw_json AS BLOB))
              FROM presets
              WHERE preset_type = ?1
              ORDER BY name ASC",
         )
         .map_err(|e| map_sqlite_error("Prepare scan presets metadata", e))?;
+    let mut raw_stmt = conn
+        .prepare("SELECT raw_json FROM presets WHERE preset_type = ?1 AND name = ?2")
+        .map_err(|e| map_sqlite_error("Prepare scan preset raw fallback", e))?;
 
     for preset_type in selected_types {
         let dir = preset_type.directory_name();
         let mut seen_names = HashSet::<String>::new();
         for type_key in preset_db_keys_for_type(preset_type) {
-            let rows = stmt
+            let rows = meta_stmt
                 .query_map([type_key], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 })
                 .map_err(|e| map_sqlite_error("Query scan presets metadata", e))?;
             for row in rows {
-                let (name, raw_json, updated_at_ms) =
+                let (name, revision, sha256, updated_at_ms, raw_len) =
                     row.map_err(|e| map_sqlite_error("Read scan preset metadata row", e))?;
                 if let Err(error) = validate_preset_name(&name) {
                     tracing::warn!(
@@ -867,7 +893,26 @@ fn scan_presets_metadata(
                 if !include_path(&rel_path) {
                     continue;
                 }
-                let byte_len = normalize_preset_sync_bytes(&name, raw_json).len() as u64;
+                let fingerprint = format!(
+                    "preset:v1:{type_key}:{name}:{revision}:{sha256}:{updated_at_ms}:{raw_len}"
+                );
+                let byte_len = if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
+                    hit.projected_size
+                } else {
+                    let raw_json: String = raw_stmt
+                        .query_row(params![type_key, &name], |r| r.get(0))
+                        .map_err(|e| map_sqlite_error("Read preset raw_json on cache miss", e))?;
+                    let bytes = normalize_preset_sync_bytes(&name, raw_json);
+                    let len = bytes.len() as u64;
+                    cache.record_computed(
+                        rel_path.clone(),
+                        DOMAIN_PRESET,
+                        name,
+                        fingerprint,
+                        &bytes,
+                    );
+                    len
+                };
                 entries.push(SyncProjectedEntry {
                     relative_path: rel_path,
                     size_bytes: byte_len,
@@ -1136,6 +1181,7 @@ fn scan_extension_kv_metadata(
 /// Reads the exact projected payload bytes for a single SQLite-owned sync path on demand.
 pub(super) fn read_projected_file_conn(
     conn: &Connection,
+    characters_dir: Option<&Path>,
     relative_path: &str,
 ) -> Result<Option<SyncProjectedFile>, DomainError> {
     let Some(target) = parse_sync_target(relative_path) else {
@@ -1170,6 +1216,7 @@ pub(super) fn read_projected_file_conn(
             relative_path,
             "Read projected secrets",
         ),
+        SyncTarget::Character { stem } => read_character_file(conn, characters_dir, stem),
         SyncTarget::Chat {
             kind,
             owner_key,

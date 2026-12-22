@@ -9,7 +9,6 @@ import {
     characters,
     reloadMarkdownProcessor,
     reloadCurrentChat,
-    getRequestHeaders,
     substituteParams,
     eventSource,
     event_types,
@@ -78,6 +77,7 @@ import { t } from './i18n.js';
 import { extractDominantColor, generateThemePalette, deriveBackgroundName } from './util/ThemeGenerator.js';
 import { getBackgroundPath, isCustomBackgroundUrl } from './backgrounds.js';
 import { CHAT_LAYOUT_CHANGED_EVENT } from '../tauri/main/services/chat-surface/install.js';
+import { deleteTheme as deleteThemeIpc, saveTheme as saveThemeIpc } from './tauri/ipc/resource-ipc.js';
 import { resolveThemeBinding } from './theme-binding-policy.js';
 
 export { CHAT_LAYOUT_CHANGED_EVENT };
@@ -2522,13 +2522,10 @@ async function deleteTheme() {
         return;
     }
 
-    const response = await fetch('/api/themes/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: themeName }),
-    });
-
-    if (!response.ok) {
+    try {
+        await deleteThemeIpc(themeName);
+    } catch (error) {
+        console.error('Failed to delete theme', error);
         toastr.error('Failed to delete theme. Check the console for more information.');
         return;
     }
@@ -2616,16 +2613,12 @@ async function saveTheme(name = undefined, theme = undefined) {
         theme = getThemeObject(name);
     }
 
-    const response = await fetch('/api/themes/save', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(theme),
-    });
-
-    if (!response.ok) {
+    try {
+        await saveThemeIpc(theme);
+    } catch (error) {
         toastr.error('Check the server connection and reload the page to prevent data loss.', 'Theme could not be saved');
-        console.error('Theme could not be saved', response);
-        throw new Error('Theme could not be saved');
+        console.error('Theme could not be saved', error);
+        throw new Error('Theme could not be saved', { cause: error });
     }
 
     const themeIndex = themes.findIndex(x => x.name == name);
@@ -2714,48 +2707,9 @@ function getNewTheme(parsed) {
 }
 
 async function saveMovingUI() {
-    const popupResult = await callGenericPopup('Enter a name for the MovingUI Preset:', POPUP_TYPE.INPUT);
-
-    if (!popupResult) {
-        return;
-    }
-
-    const name = await getSanitizedFilename(String(popupResult));
-
-    const movingUIPreset = {
-        name,
-        movingUIState: power_user.movingUIState,
-    };
-    console.log(movingUIPreset);
-
-    const response = await fetch('/api/moving-ui/save', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(movingUIPreset),
-    });
-
-    if (response.ok) {
-        const movingUIPresetIndex = movingUIPresets.findIndex(x => x.name == name);
-
-        if (movingUIPresetIndex == -1) {
-            movingUIPresets.push(movingUIPreset);
-            const option = document.createElement('option');
-            option.selected = true;
-            option.value = name;
-            option.innerText = name;
-            $('#movingUIPresets').append(option);
-        }
-        else {
-            movingUIPresets[movingUIPresetIndex] = movingUIPreset;
-            $(`#movingUIPresets option[value="${name}"]`).prop('selected', true);
-        }
-
-        power_user.movingUIPreset = name;
-        saveSettingsDebounced();
-    } else {
-        toastr.error('Failed to save MovingUI state.');
-        console.error('MovingUI could not be saved', response);
-    }
+    console.warn('Saving MovingUI presets is not supported in TauriTavern.');
+    toastr.error(t`Saving MovingUI presets is not supported in TauriTavern.`);
+    return;
 }
 
 /**

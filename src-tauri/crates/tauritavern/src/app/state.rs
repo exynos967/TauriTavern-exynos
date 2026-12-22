@@ -19,11 +19,11 @@ use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_service::ChatService;
 use tt_application::services::chat_state_service::ChatStateService;
+use tt_application::services::compiled_turn_coordinator::CompiledTurnCoordinator;
 use tt_application::services::content_service::ContentService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::data_archive_service::DataArchiveService;
-use tt_application::services::database_service::DatabaseService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ImportSourceAccessService;
 use tt_application::services::generation_runtime::GenerationRuntime;
@@ -34,7 +34,9 @@ use tt_application::services::lan_sync_service::LanSyncService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::preset_service::PresetService;
-use tt_application::services::prompt_template_service::PromptTemplateService;
+use tt_application::services::prompt_template_service::{
+    HostVariableScopeCoordinator, PromptTemplateService,
+};
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::script_service::ScriptService;
@@ -43,6 +45,7 @@ use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::SettingsService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
+use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_application::services::sync_automation_service::SyncAutomationService;
 use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
@@ -56,7 +59,6 @@ use tt_application::services::user_endpoint_access_service::UserEndpointAccessSe
 use tt_application::services::vector_service::VectorService;
 use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_application::services::world_info_service::WorldInfoService;
-use tt_contracts::database::DatabaseRequest;
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::IosPolicyActivationReport;
 
@@ -129,6 +131,9 @@ pub(crate) struct RuntimeServices {
     pub(crate) chat_state_service: Arc<ChatStateService>,
     pub(crate) context_compiler_service: Arc<ContextCompilerService>,
     pub(crate) prompt_template_service: Arc<PromptTemplateService>,
+    #[allow(dead_code)]
+    pub(crate) host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
+    pub(crate) compiled_turn_coordinator: Arc<CompiledTurnCoordinator>,
     pub(crate) tavern_helper_service: Arc<TavernHelperService>,
     pub(crate) world_info_engine_service: Arc<WorldInfoEngineService>,
     pub(crate) generation_runtime: Arc<GenerationRuntime>,
@@ -161,22 +166,14 @@ pub(crate) struct SyncServices {
 pub(crate) struct PlatformServices {
     pub(crate) user_endpoint_access_service: Arc<UserEndpointAccessService>,
     pub(crate) import_source_access_service: Arc<ImportSourceAccessService>,
-    pub(crate) database_service: Arc<DatabaseService>,
+    #[allow(dead_code)]
+    pub(crate) storage_maintenance: Arc<StorageMaintenanceCoordinator>,
     pub(crate) update_service: Arc<UpdateService>,
     pub(crate) sqlite_library: Arc<SqliteLibrary>,
 }
 
 impl AppState {
     pub(crate) async fn shutdown_storage_async(&self) {
-        if let Err(error) = self
-            .services
-            .platform
-            .database_service
-            .execute(DatabaseRequest::FlushAll)
-            .await
-        {
-            tracing::warn!("Failed to flush TriviumDB namespaces on shutdown: {error}");
-        }
         if let Err(error) = self
             .services
             .platform

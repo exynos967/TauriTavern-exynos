@@ -57,7 +57,7 @@ impl DataArchiveService {
         handle: String,
         include_secrets: bool,
     ) -> Result<UserBackupArchiveResult, DomainError> {
-        let guard = self.database.prepare_archive(false).await?;
+        let guard = self.storage_maintenance.prepare_archive(false).await?;
         let executor = self.executor.clone();
         let files = self.files.clone();
         let protected_paths = self.jobs.protected_export_artifact_paths()?;

@@ -1,4 +1,5 @@
-import { getRequestHeaders, substituteParams } from '../../../../script.js';
+import { substituteParams } from '../../../../script.js';
+import { deleteQuickReplySet, saveQuickReplySet } from '../../../tauri/ipc/settings-ipc.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
 import { ChatInputFocusIntent, focusChatInput, getChatInput } from '../../../chat-input-focus.js';
 import { executeSlashCommandsOnChatInput, executeSlashCommandsWithOptions } from '../../../slash-commands.js';
@@ -377,28 +378,18 @@ export class QuickReplySet {
     }
 
     async performSave() {
-        const response = await fetch('/api/quick-replies/save', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(this),
-        });
-
-        if (response.ok) {
+        try {
+            await saveQuickReplySet(this);
             this.rerender();
-        } else {
+        } catch (error) {
             warn(`Failed to save Quick Reply Set: ${this.name}`);
-            console.error('QR could not be saved', response);
+            console.error('QR could not be saved', error);
         }
     }
 
     async delete() {
-        const response = await fetch('/api/quick-replies/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(this),
-        });
-
-        if (response.ok) {
+        try {
+            await deleteQuickReplySet(this);
             this.unrender();
             const idx = QuickReplySet.list.indexOf(this);
             if (idx > -1) {
@@ -407,7 +398,7 @@ export class QuickReplySet {
             } else {
                 warn(`Deleted Quick Reply Set was not found in the list of sets: ${this.name}`);
             }
-        } else {
+        } catch {
             warn(`Failed to delete Quick Reply Set: ${this.name}`);
         }
     }

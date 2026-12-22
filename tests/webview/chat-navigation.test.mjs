@@ -55,12 +55,82 @@ const settingsCommitHandlers = createByteCommitHandlers('settings', () => ({
 }));
 const hostInvoke = window.__TAURI_INTERNALS__.invoke;
 window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
-    if (Object.prototype.hasOwnProperty.call(settingsCommitHandlers, command)) {
-        return settingsCommitHandlers[command](args, options);
-    }
     switch (command) {
+        case 'get_sillytavern_settings':
+            return new window.TextEncoder().encode(JSON.stringify({ result: 'file not find' }));
+        case 'commit_settings_sections':
+            return { tauritavern_settings_revision: { token: 'saved' } };
         case 'get_character_chats_by_id':
-            return [...payloads.keys()].map(file_name => ({ file_name, chat_items: 1 }));
+            listReads += 1;
+            return [...payloads.keys()].map(file_name => ({
+                file_name,
+                chat_items: 1,
+                last_message_date: '2026-01-01T12:00:00Z',
+            }));
+        case 'list_chat_summaries':
+        case 'search_chats':
+        case 'list_group_chat_summaries':
+        case 'search_group_chats':
+            listReads += 1;
+            return [...payloads.keys()].map(file_name => ({
+                file_name,
+                date: Date.parse('2026-01-01T12:00:00Z'),
+            }));
+        case 'list_recent_chat_summaries':
+            return entityKind === 'character' ? [{
+                character_name: 'Review',
+                file_name: 'target-chat.jsonl',
+                file_size: 128,
+                message_count: 1,
+                preview: 'Target chat',
+                date: Date.parse('2026-01-01T12:00:00Z'),
+            }] : [];
+        case 'list_recent_group_chat_summaries':
+            return entityKind === 'group' ? [{
+                file_name: 'target-chat.jsonl',
+                file_size: 128,
+                message_count: 1,
+                preview: 'Target chat',
+                date: Date.parse('2026-01-01T12:00:00Z'),
+            }] : [];
+        case 'merge_character_card_data': {
+            const update = JSON.parse(args.dto.update_json);
+            storedChat = update.chat;
+            writes.push(storedChat);
+            return { ok: true };
+        }
+        case 'group_handle': {
+            const action = args?.request?.action;
+            if (action === 'get_all') {
+                return entityKind === 'group' ? [{
+                    id: 'review-group',
+                    name: 'Review Group',
+                    chat_id: storedChat,
+                    chats: [...payloads.keys()],
+                    members: [],
+                    disabled_members: [],
+                }] : [];
+            }
+            if (action === 'get') {
+                return entityKind === 'group' ? {
+                    id: 'review-group',
+                    name: 'Review Group',
+                    chat_id: storedChat,
+                    chats: [...payloads.keys()],
+                    members: [],
+                    disabled_members: [],
+                } : null;
+            }
+            if (action === 'update') {
+                storedChat = args.request.dto.chat_id;
+                writes.push(storedChat);
+                return { ok: true };
+            }
+            return hostInvoke(command, args, options);
+        }
+        case 'delete_chat':
+        case 'delete_group_chat':
+            throw { InternalServerError: 'Test deletion failure' };
         case 'open_cold_chat': {
             const fileName = args.target.fileName ?? args.target.chatId;
             loads.push({ fileName, allowNotFound: args.allowNotFound });
@@ -98,8 +168,9 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
                 if (args.allowNotFound) return null;
                 throw new Error(`Chat not found: ${fileName}`);
             }
+            const payload = payloads.get(fileName);
             const rid = nextHandle++;
-            handles.set(rid, new window.TextEncoder().encode(payloads.get(fileName)));
+            handles.set(rid, payload instanceof Error ? payload : new window.TextEncoder().encode(payload));
             if (payloadRevisions.has(fileName)) {
                 return { readerId: rid, revision: payloadRevisions.get(fileName) };
             }
@@ -141,27 +212,36 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
                 return;
             }
             return hostInvoke(command, args, options);
-        case 'begin_chat_commit': {
+        case 'begin_chunked_commit': {
+            const req = args?.request ?? {};
+            if (req.domain === 'settings') return settingsCommitHandlers.begin_chunked_commit(args, options);
+            if (req.domain !== 'chat') return hostInvoke(command, args, options);
             const sessionId = String(nextHandle++);
             commitBegins.push({
-                fileName: args.target.fileName ?? args.target.chatId,
-                kind: args.operation.kind,
-                force: Boolean(args.operation.force),
-                expectedRevision: args.expectedRevision,
+                fileName: req.target.fileName ?? req.target.chatId,
+                kind: req.operation.kind,
+                force: Boolean(req.operation.force),
+                expectedRevision: req.expectedRevision,
             });
-            sessions.set(sessionId, { ...args, source: swipeSources.get(args.operation.coldSourceId), frames: [] });
+            sessions.set(sessionId, { ...req, source: swipeSources.get(req.operation.coldSourceId), frames: [] });
             return { sessionId, maxFrameBytes: 1024 * 1024 };
         }
-        case 'append_chat_commit_chunk': {
+        case 'append_chunked_commit_chunk': {
+            const domain = options?.headers?.['commit-domain'];
+            if (domain === 'settings') return settingsCommitHandlers.append_chunked_commit_chunk(args, options);
+            if (domain !== 'chat') return hostInvoke(command, args, options);
             const session = sessions.get(options.headers['session-id']);
             session.frames.push(new Uint8Array(args));
             return session.frames.reduce((sum, frame) => sum + frame.length, 0);
         }
-        case 'finish_chat_commit': {
-            const session = sessions.get(args.sessionId);
+        case 'finish_chunked_commit': {
+            const req = args?.request ?? {};
+            if (req.domain === 'settings') return settingsCommitHandlers.finish_chunked_commit(args, options);
+            if (req.domain !== 'chat') return hostInvoke(command, args, options);
+            const session = sessions.get(req.sessionId);
             const fileName = session.target.fileName ?? session.target.chatId;
             let jsonl = decodeFrames(session.frames);
-            sessions.delete(args.sessionId);
+            sessions.delete(req.sessionId);
             if (session.operation.kind === 'metadata') {
                 if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
                 if (payloadRevisions.has(fileName)) {
@@ -216,7 +296,13 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             }
             return;
         }
-        case 'abort_chat_commit': sessions.delete(args.sessionId); return;
+        case 'abort_chunked_commit': {
+            const req = args?.request ?? {};
+            if (req.domain === 'settings') return settingsCommitHandlers.abort_chunked_commit(args, options);
+            if (req.domain !== 'chat') return hostInvoke(command, args, options);
+            sessions.delete(req.sessionId);
+            return;
+        }
         case 'update_chat_metadata': {
             const fileName = args.target.fileName ?? args.target.chatId;
             granularCalls.push({ command, fileName, expectedRevision: args.expectedRevision, namespace: args.namespace });
@@ -401,38 +487,25 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
 };
 
 await startHost();
-test('legacy chat reads work through fetch and jQuery', async () => {
-    const ajax = options => new Promise((resolve, reject) => {
-        window.jQuery.ajax(options).done(resolve).fail((_, status, error) => reject(error));
-    });
+test('direct chat reads work through IPC and release handles on stream errors', async () => {
+    const { getCharacterChats } = await load('scripts/tauri/ipc/character-ipc.js');
+    const { loadCharacterChatPayload, loadGroupChatPayload } = await load('scripts/tauri/chat/transport.js');
     payloads.set('legacy-chat', chatPayload('legacy-chat'));
-    for (const [url, body, expected] of [
-        ['/getallchatsofcharacter', { avatar_url: 'Review.png' }, 'legacy-chat.jsonl'],
-        ['/getchat', { avatar_url: 'Review.png', file_name: 'legacy-chat' }, 'legacy-chat'],
-        ['/getgroupchat', { id: 'legacy-chat' }, 'legacy-chat'],
-    ]) {
-        const data = JSON.stringify(body);
-        const response = await routedFetch(url, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: data,
-        });
-        expect(response.status, url).toBe(200);
-        const fetched = await response.json();
-        expect(fetched[0].file_name ?? fetched.at(-1).mes).toBe(expected);
-        const viaAjax = await ajax({ url, type: 'POST', contentType: 'application/json', data });
-        expect(JSON.parse(JSON.stringify(viaAjax))).toEqual(JSON.parse(JSON.stringify(fetched)));
-    }
-    const invalid = await routedFetch('/getchat', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-    });
-    expect(invalid.status).toBe(400);
+
+    const chats = await getCharacterChats({ avatar_url: 'Review.png' });
+    expect(chats[0].file_name).toBe('legacy-chat.jsonl');
+
+    const characterChat = await loadCharacterChatPayload({ avatarUrl: 'Review.png', fileName: 'legacy-chat' });
+    expect(characterChat.at(-1).mes).toBe('legacy-chat');
+
+    const groupChat = await loadGroupChatPayload({ id: 'legacy-chat' });
+    expect(groupChat.at(-1).mes).toBe('legacy-chat');
+
+    await expect(loadCharacterChatPayload({})).rejects.toThrow(/Invalid character chat target/);
+
     payloads.set('broken', new Error('Invalid JSONL at line 2'));
-    const data = JSON.stringify({ avatar_url: 'Review.png', file_name: 'broken' });
-    const broken = await routedFetch('/getchat', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: data,
-    });
-    expect(broken.status).toBe(200);
-    await expect(broken.json()).rejects.toThrow(/Invalid JSONL at line 2/);
-    await expect(ajax({ url: '/getchat', type: 'POST', contentType: 'application/json', data })).rejects.toThrow(/Invalid JSONL at line 2/);
+    await expect(loadCharacterChatPayload({ avatarUrl: 'Review.png', fileName: 'broken' }))
+        .rejects.toThrow(/Invalid JSONL at line 2/);
     payloads.delete('broken');
     expect(handles.size).toBe(0);
 });
@@ -442,41 +515,7 @@ const welcome = (await load('scripts/welcome-screen.js'));
 const coldSwipes = (await load('scripts/tauri/chat/cold-swipes.js'));
 main.eventSource.on(main.event_types.CHAT_CHANGED, id => changed.push(id));
 
-// The legacy route test reads through the application's routed fetch; the chat fixtures below replace it.
-const routedFetch = window.fetch;
-window.fetch = async (url, options) => {
-    const body = options?.body ? JSON.parse(options.body) : undefined;
-    switch (url) {
-        case '/api/settings/get': return window.Response.json({ result: 'file not find' });
-        case '/api/settings/save': return window.Response.json({
-            tauritavern_settings_revision: { token: 'saved' },
-        });
-        case '/api/chats/recent': return window.Response.json([{
-            avatar: entityKind === 'character' ? 'Review.png' : '',
-            group: entityKind === 'group' ? 'review-group' : '',
-            file_name: 'target-chat.jsonl', chat_items: 1,
-            last_mes: '2026-01-01T12:00:00Z', mes: 'Target chat',
-        }]);
-        case '/api/characters/chats':
-        case '/api/chats/search':
-            listReads += 1;
-            return window.Response.json([...payloads.keys()].map(fileName => ({
-                file_name: url === '/api/chats/search' ? fileName : `${fileName}.jsonl`, last_mes: '2026-01-01T12:00:00Z',
-            })));
-        case '/api/characters/merge-attributes':
-            storedChat = body.chat;
-            writes.push(storedChat);
-            return window.Response.json({ ok: true });
-        case '/api/groups/edit':
-            storedChat = body.chat_id;
-            writes.push(storedChat);
-            return window.Response.json({ ok: true });
-        case '/api/chats/delete':
-        case '/api/chats/group/delete':
-            return new window.Response('Test deletion failure', { status: 500 });
-        default: throw new Error(`Unexpected request: ${url}`);
-    }
-};
+window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
 await main.getSettings();
 // These chat fixtures skip settings bootstrap; establish its save revision and list thumbnails.
 (await load('scripts/tauri/setting/settings-persistence.js')).captureSettingsSaveState({}, { token: 'loaded' });
@@ -536,13 +575,15 @@ async function clickRecent() {
 test('an out-of-range timestamp cannot hide the rest of the chat history', async () => {
     await reset('character');
     await openExplicit('default-chat');
-    const fetch = window.fetch;
-    window.fetch = async (url, options) => url === '/api/chats/search'
-        ? window.Response.json([
-            { file_name: 'valid', last_mes: '2026-01-01T12:00:00Z' },
-            { file_name: 'out-of-range', last_mes: 8640000000000001 },
-        ])
-        : fetch(url, options);
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => (
+        command === 'list_chat_summaries' || command === 'search_chats'
+            ? [
+                { file_name: 'valid', date: Date.parse('2026-01-01T12:00:00Z') },
+                { file_name: 'out-of-range', date: 8640000000000001 },
+            ]
+            : invoke(command, args, options)
+    );
     try {
         await main.setChatHistoryOpen(true);
         const list = window.document.getElementById('select_chat_div');
@@ -550,35 +591,35 @@ test('an out-of-range timestamp cannot hide the rest of the chat history', async
         expect(errors).toEqual([]);
     } finally {
         await main.setChatHistoryOpen(false);
-        window.fetch = fetch;
+        window.__TAURI_INTERNALS__.invoke = invoke;
     }
 });
 
 test('closing history releases both lists and old searches cannot replace a reopened panel', async () => {
     await reset('character');
     await openExplicit('default-chat');
-    const fetch = window.fetch;
+    const invoke = window.__TAURI_INTERNALS__.invoke;
     const search = window.document.getElementById('select_chat_search');
     const list = window.document.getElementById('select_chat_div');
     const gate = Promise.withResolvers();
     const lateBackup = Promise.withResolvers();
     let queries = 0;
     let catalogs = 0;
-    window.fetch = async (url, options) => {
-        if (url === '/api/chats/search') {
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'list_chat_summaries' || command === 'search_chats') {
             if (++queries === 2) await gate.promise;
-            return window.Response.json([
-                { file_name: 'legacy', last_mes: '2023-7-12@01h31m37s' },
-                { file_name: JSON.parse(options.body).query || 'current', last_mes: 1700000000000 },
-                { file_name: 'iso', last_mes: '2023-10-12T01:31:37.000Z' },
-            ]);
+            return [
+                { file_name: 'legacy', date: Date.parse('2023-07-12T01:31:37.000Z') },
+                { file_name: args?.query || 'current', date: 1700000000000 },
+                { file_name: 'iso', date: Date.parse('2023-10-12T01:31:37.000Z') },
+            ];
         }
-        if (url === '/api/backups/chat/get') {
+        if (command === 'list_chat_backup_catalog') {
             const id = ++catalogs;
             if (id === 2) await lateBackup.promise;
-            return window.Response.json([{ file_name: 'backup-' + id, backup_date: 1700000000000 }]);
+            return [{ file_name: 'backup-' + id, backup_date: 1700000000000 }];
         }
-        return fetch(url, options);
+        return invoke(command, args, options);
     };
     try {
         const opener = window.document.getElementById('send_textarea');
@@ -601,7 +642,7 @@ test('closing history releases both lists and old searches cannot replace a reop
         await waitUntilComplete();
         expect([...list.children].map(row => row.dataset.file)).toEqual(['current', 'iso', 'legacy']);
         expect(backups.childElementCount).toBe(1);
-        expect(backups.querySelector('.chatBackupsListItemName').textContent).toBe('backup-3');
+        expect(backups.querySelector('.chatBackupsListItemName').textContent).toBe('backup-3.jsonl');
         search.value = 'cancelled';
         window.jQuery(search).trigger('input');
         await main.setChatHistoryOpen(false);
@@ -611,16 +652,19 @@ test('closing history releases both lists and old searches cannot replace a reop
         gate.resolve();
         lateBackup.resolve();
         await main.setChatHistoryOpen(false);
-        window.fetch = fetch;
+        window.__TAURI_INTERNALS__.invoke = invoke;
     }
 });
 
 test('debounced group failures report once while immediate saves reject', async () => {
     await reset('group');
-    const fetch = window.fetch;
-    window.fetch = async (url, options) => url === '/api/groups/edit'
-        ? new window.Response('Group store unavailable', { status: 503 })
-        : fetch(url, options);
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'group_handle' && args?.request?.action === 'update') {
+            throw { InternalServerError: '503 Group store unavailable' };
+        }
+        return invoke(command, args, options);
+    };
     try {
         await expect(groupChats.editGroup('review-group', true, false)).rejects.toThrow();
         expect(errors).toEqual([]);
@@ -629,7 +673,7 @@ test('debounced group failures report once while immediate saves reject', async 
         expect(errors.length).toBe(1);
         expect(errors[0][0].includes('503')).toBeTruthy();
     } finally {
-        window.fetch = fetch;
+        window.__TAURI_INTERNALS__.invoke = invoke;
     }
 });
 
@@ -657,24 +701,24 @@ test('saving during current-chat deletion preserves the replacement and original
     const { Popup } = (await load('scripts/popup.js'));
     const originalInput = Popup.show.input;
     Popup.show.input = () => { throw new Error('The replacement save must not conflict'); };
-    const fetch = window.fetch;
+    const invoke = window.__TAURI_INTERNALS__.invoke;
     let savedAvatar;
     let saving;
-    window.fetch = async (url, options) => {
-        if (url === '/api/chats/delete') {
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'delete_chat') {
             payloads.delete('target-chat');
-            return window.Response.json({ ok: true });
+            return;
         }
-        if (url === '/api/characters/chats') {
+        if (command === 'get_character_chats_by_id') {
             main.characters.unshift({ ...main.characters[0], avatar: 'Other.png', chat: 'untouched' });
             main.setCharacterId(1);
         }
-        if (url === '/api/characters/merge-attributes') {
-            savedAvatar = JSON.parse(options.body).avatar;
+        if (command === 'merge_character_card_data') {
+            savedAvatar = JSON.parse(args.dto.update_json).avatar;
             saving = main.saveChatConditional();
             await saving;
         }
-        return fetch(url, options);
+        return invoke(command, args, options);
     };
     try {
         await main.deleteCharacterChat('Review.png', 'target-chat');
@@ -685,7 +729,7 @@ test('saving during current-chat deletion preserves the replacement and original
         const messages = payloads.get('later-chat').split('\n').slice(1).filter(Boolean).map(JSON.parse);
         expect(messages.map(message => message.mes)).toEqual(['later-chat']);
     } finally {
-        window.fetch = fetch;
+        window.__TAURI_INTERNALS__.invoke = invoke;
         Popup.show.input = originalInput;
     }
 });
@@ -696,20 +740,18 @@ test('deleting the open group chat drains pending saves before removing its file
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
     const invoke = window.__TAURI_INTERNALS__.invoke;
-    const fetch = window.fetch;
     window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
-        if (command === 'finish_chat_commit' && sessions.get(args.sessionId)?.target.chatId === 'target-chat') {
+        if (command === 'finish_chunked_commit'
+            && args?.request?.domain === 'chat'
+            && sessions.get(args.request.sessionId)?.target.chatId === 'target-chat') {
             entered.resolve();
             await release.promise;
         }
-        return invoke(command, args, options);
-    };
-    window.fetch = async (url, options) => {
-        if (url === '/api/chats/group/delete') {
+        if (command === 'delete_group_chat') {
             payloads.delete('target-chat');
-            return window.Response.json({ ok: true });
+            return;
         }
-        return fetch(url, options);
+        return invoke(command, args, options);
     };
     const saving = main.saveChatConditional();
     let deletion;
@@ -724,7 +766,6 @@ test('deleting the open group chat drains pending saves before removing its file
         await Promise.all([saving, deletion]);
         await waitUntilComplete();
         window.__TAURI_INTERNALS__.invoke = invoke;
-        window.fetch = fetch;
     }
 });
 
@@ -733,13 +774,13 @@ test('recovering a missing current chat does not reclaim a chat opened meanwhile
     main.characters[0].chat = 'missing-chat';
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
-    const fetch = window.fetch;
-    window.fetch = async (url, options) => {
-        if (url === '/api/characters/chats' && JSON.parse(options.body).simple === false) {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'get_character_chats_by_id' && args?.dto?.simple === false) {
             entered.resolve();
             await release.promise;
         }
-        return fetch(url, options);
+        return invoke(command, args, options);
     };
     let opening;
     try {
@@ -756,7 +797,7 @@ test('recovering a missing current chat does not reclaim a chat opened meanwhile
     } finally {
         release.resolve();
         await opening;
-        window.fetch = fetch;
+        window.__TAURI_INTERNALS__.invoke = invoke;
     }
 });
 

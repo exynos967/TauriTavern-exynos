@@ -1,14 +1,10 @@
 use super::agent_runtime::{model_tool_call, model_tool_response};
 use super::*;
-use crate::presentation::commands::database_commands::{
-    filter_external_database_response, validate_external_database_request,
-};
 use tt_application::services::context_compiler_service::CompileChatContextRequest;
 use tt_application::services::world_info_engine_service::{
     L0_CATALOG_HARD_TOKEN_CAP, WorldInfoActivationRequest,
 };
 use tt_contracts::context_compiler::CompilationMode;
-use tt_contracts::database::{DatabaseOpenOptions, DatabaseRequest, DatabaseResponse};
 use tt_contracts::observability::{WorldInfoInjectedLevel, WorldInfoRecallSource};
 use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::chat_state::{SceneWorkingSet, set_swipe_state_id};
@@ -873,38 +869,6 @@ async fn agent_full_book_worldinfo_tools_run_natively_without_prompt_assembly_ro
             .contains("3: Line 3: Starlight Bridge")
     );
     assert!(results["call_read"].content.contains("start_line=4"));
-}
-
-#[test]
-fn external_database_command_rejects_and_hides_reserved_tt_namespaces() {
-    let open_reserved = DatabaseRequest::Open {
-        namespace: "tt_worldinfo_graph".to_string(),
-        options: DatabaseOpenOptions::default(),
-    };
-    let err = validate_external_database_request(&open_reserved)
-        .expect_err("tt_worldinfo_graph must be rejected at IPC boundary");
-    assert!(err.to_string().contains("database.reserved_namespace"));
-
-    let close_reserved = DatabaseRequest::Close {
-        namespace: "tt_internal".to_string(),
-    };
-    assert!(validate_external_database_request(&close_reserved).is_err());
-
-    let open_user = DatabaseRequest::Open {
-        namespace: "user_notes".to_string(),
-        options: DatabaseOpenOptions::default(),
-    };
-    validate_external_database_request(&open_user).expect("user namespace allowed");
-
-    let filtered = filter_external_database_response(DatabaseResponse::Namespaces(vec![
-        "tt_worldinfo_graph".to_string(),
-        "user_notes".to_string(),
-        "tt_future".to_string(),
-    ]));
-    match filtered {
-        DatabaseResponse::Namespaces(list) => assert_eq!(list, vec!["user_notes".to_string()]),
-        _ => panic!("expected Namespaces response"),
-    }
 }
 
 #[tokio::test]

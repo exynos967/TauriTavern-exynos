@@ -134,6 +134,7 @@ const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_sta
 /// - `groups/<id>.json`
 /// - `themes/<name>.json`
 /// - `QuickReplies/<name>.json`
+/// - `movingUI/<name>.json`
 /// - `<PresetType::directory_name()>/<canonical_stem>.json` (from `presets`)
 /// - `secrets.json` (only when `include_secrets == true`)
 pub fn export_user_structured_files(
@@ -389,6 +390,21 @@ pub fn export_user_structured_files(
                 let (name, raw) =
                     row.map_err(|e| map_sqlite_error("Read export quick_reply", e))?;
                 files.push((format!("QuickReplies/{name}.json"), raw.into_bytes()));
+            }
+        }
+
+        // 6b. MovingUI presets (`movingUI/<name>.json`)
+        {
+            let mut stmt = conn
+                .prepare("SELECT name, raw_json FROM moving_ui_presets ORDER BY name ASC")
+                .map_err(|e| map_sqlite_error("Prepare export moving_ui_presets", e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| map_sqlite_error("Query export moving_ui_presets", e))?;
+            for row in rows {
+                let (name, raw) =
+                    row.map_err(|e| map_sqlite_error("Read export moving_ui_preset", e))?;
+                files.push((format!("movingUI/{name}.json"), raw.into_bytes()));
             }
         }
 

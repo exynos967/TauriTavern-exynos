@@ -1,20 +1,6 @@
 import { expect, onTestFinished, test } from '@rstest/core';
 import { captureBrowserErrors, createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
-
-function jqueryAjax(window, options) {
-    return new Promise(resolve => {
-        window.jQuery.ajax({
-            ...options,
-            success: (data, _status, xhr) => resolve({ status: xhr.status, data }),
-            error: xhr => resolve({
-                status: xhr.status,
-                data: xhr.responseJSON ?? (() => {
-                    try { return JSON.parse(xhr.responseText); } catch { return xhr.responseText; }
-                })(),
-            }),
-        });
-    });
-}
+import { stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
 
 test('real startup initializes globals, ABI v2, real event order, chat switch, and persistence', async () => {
     const { window, fixture, load, startHost, close } = await createFrontend();
@@ -129,181 +115,6 @@ test('real startup initializes globals, ABI v2, real event order, chat switch, a
         marker: 'persisted-via-real-startup',
     });
     expect(errors).toEqual([]);
-});
-
-test('/api/extensions/data-migration/* thin shims preserve fetch and $.ajax method, args, status, and response contracts', async () => {
-    const { window, startHost, close } = await createFrontend();
-    onTestFinished(close);
-    await startHost();
-
-    const invokeCalls = [];
-    let exportJobIdToReturn = 'job-exp-42';
-    const originalInvoke = window.__TAURI_INTERNALS__.invoke;
-    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
-        invokeCalls.push({ command, args });
-        switch (command) {
-            case 'import_data_archive_from_picker':
-                return { job_id: 'job-imp-1', picked: true };
-            case 'start_export_data_archive':
-                return exportJobIdToReturn;
-            case 'save_export_data_archive':
-                return { delivered: true };
-            case 'get_data_archive_job_status':
-                return { job_id: args?.job_id, status: 'running', progress: 55 };
-            case 'cancel_data_archive_job':
-                return null;
-            default:
-                return originalInvoke(command, args, options);
-        }
-    };
-
-    // 1. POST /api/extensions/data-migration/import (fetch + $.ajax)
-    const impFetch = await window.fetch('/api/extensions/data-migration/import', { method: 'POST' });
-    expect(impFetch.status).toBe(200);
-    expect(await impFetch.json()).toEqual({ ok: true, job_id: 'job-imp-1', picked: true });
-
-    const impAjax = await jqueryAjax(window, { url: '/api/extensions/data-migration/import', method: 'POST' });
-    expect(impAjax.status).toBe(200);
-    expect(impAjax.data).toEqual({ ok: true, job_id: 'job-imp-1', picked: true });
-
-    // 2. POST /api/extensions/data-migration/export (200 via fetch & $.ajax, 500 when empty job id)
-    const expFetch = await window.fetch('/api/extensions/data-migration/export', { method: 'POST' });
-    expect(expFetch.status).toBe(200);
-    expect(await expFetch.json()).toEqual({ ok: true, job_id: 'job-exp-42' });
-
-    const expAjax = await jqueryAjax(window, { url: '/api/extensions/data-migration/export', method: 'POST' });
-    expect(expAjax.status).toBe(200);
-    expect(expAjax.data).toEqual({ ok: true, job_id: 'job-exp-42' });
-
-    exportJobIdToReturn = '   ';
-    const expMissing = await window.fetch('/api/extensions/data-migration/export', { method: 'POST' });
-    expect(expMissing.status).toBe(500);
-    expect(await expMissing.json()).toEqual({ error: 'Export job id is missing' });
-    exportJobIdToReturn = 'job-exp-42';
-
-    // 3. POST /api/extensions/data-migration/export/save (200 via fetch & $.ajax, 400 when missing job_id)
-    const saveFetch = await window.fetch('/api/extensions/data-migration/export/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_id: 'job-exp-42' }),
-    });
-    expect(saveFetch.status).toBe(200);
-    expect(await saveFetch.json()).toEqual({ ok: true, delivered: true });
-
-    const saveAjax = await jqueryAjax(window, {
-        url: '/api/extensions/data-migration/export/save',
-        method: 'POST',
-        contentType: 'application/json',
-        data: JSON.stringify({ job_id: 'job-exp-42' }),
-    });
-    expect(saveAjax.status).toBe(200);
-    expect(saveAjax.data).toEqual({ ok: true, delivered: true });
-
-    const saveBad = await window.fetch('/api/extensions/data-migration/export/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-    });
-    expect(saveBad.status).toBe(400);
-    expect(await saveBad.json()).toEqual({ error: 'Missing job id' });
-
-    // 4. GET /api/extensions/data-migration/job?id=... (200 via fetch & $.ajax, 400 when missing id)
-    const jobFetch = await window.fetch('/api/extensions/data-migration/job?id=job-exp-42', { method: 'GET' });
-    expect(jobFetch.status).toBe(200);
-    expect(await jobFetch.json()).toEqual({ job_id: 'job-exp-42', status: 'running', progress: 55 });
-
-    const jobAjax = await jqueryAjax(window, {
-        url: '/api/extensions/data-migration/job?id=job-exp-42',
-        method: 'GET',
-    });
-    expect(jobAjax.status).toBe(200);
-    expect(jobAjax.data).toEqual({ job_id: 'job-exp-42', status: 'running', progress: 55 });
-
-    const jobBad = await window.fetch('/api/extensions/data-migration/job', { method: 'GET' });
-    expect(jobBad.status).toBe(400);
-    expect(await jobBad.json()).toEqual({ error: 'Missing job id' });
-
-    // 5. POST /api/extensions/data-migration/job/cancel (200 via fetch & $.ajax, 400 when missing job_id)
-    const cancelFetch = await window.fetch('/api/extensions/data-migration/job/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_id: 'job-exp-42' }),
-    });
-    expect(cancelFetch.status).toBe(200);
-    expect(await cancelFetch.json()).toEqual({ ok: true });
-
-    const cancelAjax = await jqueryAjax(window, {
-        url: '/api/extensions/data-migration/job/cancel',
-        method: 'POST',
-        contentType: 'application/json',
-        data: JSON.stringify({ job_id: 'job-exp-42' }),
-    });
-    expect(cancelAjax.status).toBe(200);
-    expect(cancelAjax.data).toEqual({ ok: true });
-
-    const cancelBad = await window.fetch('/api/extensions/data-migration/job/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-    });
-    expect(cancelBad.status).toBe(400);
-    expect(await cancelBad.json()).toEqual({ error: 'Missing job id' });
-
-    // Verify exact IPC commands and payload arguments dispatched by the restored thin shims.
-    expect(invokeCalls.filter(c => c.command === 'import_data_archive_from_picker')).toHaveLength(2);
-    expect(invokeCalls.filter(c => c.command === 'start_export_data_archive')).toHaveLength(3);
-    expect(invokeCalls.filter(c => c.command === 'save_export_data_archive')).toEqual([
-        { command: 'save_export_data_archive', args: expect.objectContaining({ job_id: 'job-exp-42', jobId: 'job-exp-42' }) },
-        { command: 'save_export_data_archive', args: expect.objectContaining({ job_id: 'job-exp-42', jobId: 'job-exp-42' }) },
-    ]);
-    expect(invokeCalls.filter(c => c.command === 'get_data_archive_job_status')).toEqual([
-        { command: 'get_data_archive_job_status', args: expect.objectContaining({ job_id: 'job-exp-42', jobId: 'job-exp-42' }) },
-        { command: 'get_data_archive_job_status', args: expect.objectContaining({ job_id: 'job-exp-42', jobId: 'job-exp-42' }) },
-    ]);
-    expect(invokeCalls.filter(c => c.command === 'cancel_data_archive_job')).toEqual([
-        { command: 'cancel_data_archive_job', args: expect.objectContaining({ job_id: 'job-exp-42', jobId: 'job-exp-42' }) },
-        { command: 'cancel_data_archive_job', args: expect.objectContaining({ job_id: 'job-exp-42', jobId: 'job-exp-42' }) },
-    ]);
-});
-
-test('lazy cold /api/* routes preserve 404 and 400 contracts via fetch and $.ajax', async () => {
-    const { window, startHost, close } = await createFrontend();
-    onTestFinished(close);
-    await startHost();
-
-    const unknownResp = await window.fetch('/api/nonexistent-endpoint-check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-    });
-    expect(unknownResp.status).toBe(404);
-    expect(typeof (await unknownResp.json()).error).toBe('string');
-
-    const vectorUnknown = await window.fetch('/api/vector/unsupported-probe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-    });
-    expect(vectorUnknown.status).toBe(404);
-    expect(await vectorUnknown.json()).toMatchObject({ error: expect.stringContaining('Unsupported vector endpoint') });
-
-    const spritesBad = await window.fetch('/api/sprites/get', { method: 'GET' });
-    expect(spritesBad.status).toBe(400);
-
-    const translateMissing = await window.fetch('/api/translate/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-    });
-    expect(translateMissing.status).toBe(404);
-
-    const ajaxResult = await jqueryAjax(window, {
-        url: '/api/vector/unsupported-probe',
-        method: 'POST',
-        contentType: 'application/json',
-        data: '{}',
-    });
-    expect(ajaxResult.status).toBe(404);
 });
 
 test('PersonaManagement hydration preserves #user_avatar_block identity and pre-attached MutationObserver', async () => {
@@ -463,14 +274,15 @@ test('WorldInfo honors deferred $.fn.append capture with jump reveal, ignores pa
     expect($(worldInfoSelect).data('select2')).toBeUndefined();
     expect(window.document.querySelectorAll('#WIMultiSelector .select2-container')).toHaveLength(0);
 
-    const origFetch = window.fetch.bind(window);
-    window.fetch = async (url, options) => {
-        if (String(url) === '/api/settings/get') {
-            return window.Response.json({ world_names: ['CapturedBook', 'VirtualBook'] });
-        }
-        return origFetch(url, options);
-    };
-    onTestFinished(() => { window.fetch = origFetch; });
+    const restoreInvoke = stubWindowInvoke(window, {
+        get_sillytavern_settings: () => new window.TextEncoder().encode(JSON.stringify({
+            world_names: ['CapturedBook', 'VirtualBook'],
+        })),
+    });
+    onTestFinished(() => {
+        if (window.__TAURI_INTERNALS__) restoreInvoke();
+    });
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
     await wi.updateWorldInfoList();
 
     // When the extension later un-hides #world_info, focusing it initializes stock Select2 and quick-select click binding,

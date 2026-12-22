@@ -1,6 +1,7 @@
 import { presentAgentRunFailure } from './agent-error-presenter.js';
 
 const AGENT_RUN_STATE_CHANGED = 'tauritavern-agent-run-state-changed';
+export const AGENT_RUN_STATE_CHANGED_EVENT = AGENT_RUN_STATE_CHANGED;
 const AGENT_RUN_EVENT = 'tauritavern-agent-run-event';
 const TERMINAL_EVENTS = new Set(['run_completed', 'run_partial_success', 'run_cancelled', 'run_failed']);
 

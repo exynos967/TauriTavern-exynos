@@ -26,9 +26,183 @@ use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
 use super::ContextCompilerService;
 use super::messages::message_plain_text;
 use super::types::{
-    CompileChatContextRequest, ContextLimits, DEFAULT_WI_BUDGET_PCT, DEFAULT_WI_HARD_TOKEN_CAP,
-    PromptAssemblyState,
+    CompileChatContextInput, ContextLimits, DEFAULT_WI_BUDGET_PCT, DEFAULT_WI_HARD_TOKEN_CAP,
+    PromptAssemblyState, ResolvedCardFields,
 };
+use tt_domain::json_document::JsonDocument;
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadedWorldInfoSettings {
+    pub scan_depth: Option<usize>,
+    pub recursive: Option<bool>,
+    pub max_recursion_steps: Option<usize>,
+    pub min_activations: Option<usize>,
+    pub min_activations_depth_max: Option<usize>,
+    pub case_sensitive: Option<bool>,
+    pub match_whole_words: Option<bool>,
+    pub use_group_scoring: Option<bool>,
+    pub include_names: Option<bool>,
+    pub insertion_strategy: Option<WorldInfoInsertionStrategy>,
+    pub budget_pct: Option<f64>,
+    pub hard_token_cap: Option<usize>,
+}
+
+impl LoadedWorldInfoSettings {
+    pub fn build_green_light_config(
+        &self,
+        forced_refs: HashSet<(String, String)>,
+        generation_type: String,
+        deterministic_seed: u64,
+    ) -> GreenLightConfig {
+        let defaults = GreenLightConfig::default();
+        GreenLightConfig {
+            scan_depth: self.scan_depth.unwrap_or(defaults.scan_depth),
+            case_sensitive: self.case_sensitive.unwrap_or(defaults.case_sensitive),
+            match_whole_words: self.match_whole_words.unwrap_or(defaults.match_whole_words),
+            recursive: self.recursive.unwrap_or(defaults.recursive),
+            max_recursion_steps: self
+                .max_recursion_steps
+                .unwrap_or(defaults.max_recursion_steps),
+            min_activations: self.min_activations.unwrap_or(defaults.min_activations),
+            min_activations_depth_max: self
+                .min_activations_depth_max
+                .unwrap_or(defaults.min_activations_depth_max),
+            forced_refs,
+            insertion_strategy: self
+                .insertion_strategy
+                .unwrap_or(defaults.insertion_strategy),
+            use_group_scoring: self.use_group_scoring.unwrap_or(defaults.use_group_scoring),
+            generation_type,
+            deterministic_seed,
+        }
+    }
+
+    pub fn effective_budget_pct(&self, override_pct: Option<f64>) -> f64 {
+        override_pct
+            .or(self.budget_pct)
+            .unwrap_or(DEFAULT_WI_BUDGET_PCT)
+    }
+
+    pub fn effective_hard_token_cap(&self, override_cap: Option<usize>) -> usize {
+        override_cap
+            .or(self.hard_token_cap)
+            .unwrap_or(DEFAULT_WI_HARD_TOKEN_CAP)
+    }
+}
+
+fn read_wi_setting_value(doc: &JsonDocument, key: &str) -> Option<Value> {
+    doc.get::<Value>(&["world_info_settings", key])
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            doc.get::<Value>(&[key])
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null())
+        })
+}
+
+fn parse_wi_usize(val: &Value) -> Option<usize> {
+    if let Some(n) = val.as_u64() {
+        usize::try_from(n).ok()
+    } else if let Some(n) = val.as_i64() {
+        (n >= 0).then_some(n as usize)
+    } else if let Some(n) = val.as_f64() {
+        (n.is_finite() && n >= 0.0).then_some(n.floor() as usize)
+    } else if let Some(s) = val.as_str() {
+        s.trim().parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_wi_f64(val: &Value) -> Option<f64> {
+    if let Some(n) = val.as_f64() {
+        n.is_finite().then_some(n)
+    } else if let Some(s) = val.as_str() {
+        s.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+    } else {
+        None
+    }
+}
+
+fn parse_wi_bool(val: &Value) -> Option<bool> {
+    if let Some(b) = val.as_bool() {
+        Some(b)
+    } else if let Some(n) = val.as_i64() {
+        Some(n != 0)
+    } else if let Some(s) = val.as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_wi_strategy(val: &Value) -> Option<WorldInfoInsertionStrategy> {
+    if let Some(code) = parse_wi_usize(val) {
+        return match code {
+            0 => Some(WorldInfoInsertionStrategy::Evenly),
+            1 => Some(WorldInfoInsertionStrategy::CharacterFirst),
+            2 => Some(WorldInfoInsertionStrategy::GlobalFirst),
+            _ => None,
+        };
+    }
+    val.as_str()
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "evenly" | "0" => Some(WorldInfoInsertionStrategy::Evenly),
+            "character_first" | "characterfirst" | "1" => {
+                Some(WorldInfoInsertionStrategy::CharacterFirst)
+            }
+            "global_first" | "globalfirst" | "2" => Some(WorldInfoInsertionStrategy::GlobalFirst),
+            _ => None,
+        })
+}
+
+pub fn load_world_info_settings_from_doc(doc: &JsonDocument) -> LoadedWorldInfoSettings {
+    let budget_pct = read_wi_setting_value(doc, "world_info_budget")
+        .and_then(|v| parse_wi_f64(&v))
+        .map(|pct| {
+            if !(0.0..=100.0).contains(&pct) {
+                DEFAULT_WI_BUDGET_PCT
+            } else {
+                (pct / 100.0).clamp(0.0, 1.0)
+            }
+        });
+    let hard_token_cap = read_wi_setting_value(doc, "world_info_budget_cap")
+        .and_then(|v| parse_wi_usize(&v))
+        .filter(|&cap| cap > 0);
+    LoadedWorldInfoSettings {
+        scan_depth: read_wi_setting_value(doc, "world_info_depth").and_then(|v| parse_wi_usize(&v)),
+        recursive: read_wi_setting_value(doc, "world_info_recursive")
+            .and_then(|v| parse_wi_bool(&v)),
+        max_recursion_steps: read_wi_setting_value(doc, "world_info_max_recursion_steps")
+            .and_then(|v| parse_wi_usize(&v)),
+        min_activations: read_wi_setting_value(doc, "world_info_min_activations")
+            .and_then(|v| parse_wi_usize(&v)),
+        min_activations_depth_max: read_wi_setting_value(
+            doc,
+            "world_info_min_activations_depth_max",
+        )
+        .and_then(|v| parse_wi_usize(&v)),
+        case_sensitive: read_wi_setting_value(doc, "world_info_case_sensitive")
+            .and_then(|v| parse_wi_bool(&v)),
+        match_whole_words: read_wi_setting_value(doc, "world_info_match_whole_words")
+            .and_then(|v| parse_wi_bool(&v)),
+        use_group_scoring: read_wi_setting_value(doc, "world_info_use_group_scoring")
+            .and_then(|v| parse_wi_bool(&v)),
+        include_names: read_wi_setting_value(doc, "world_info_include_names")
+            .and_then(|v| parse_wi_bool(&v)),
+        insertion_strategy: read_wi_setting_value(doc, "world_info_character_strategy")
+            .and_then(|v| parse_wi_strategy(&v)),
+        budget_pct,
+        hard_token_cap,
+    }
+}
 
 impl ContextCompilerService {
     pub(super) async fn collect_all_scoped_world_books(
@@ -65,19 +239,63 @@ impl ContextCompilerService {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn activate_world_info_for_chat(
         &self,
-        request: &CompileChatContextRequest,
-        scoped_books: Vec<(WorldBookScope, String)>,
+        request: &CompileChatContextInput,
+        mut scoped_books: Vec<(WorldBookScope, String)>,
         raw_messages: &[Value],
         character: Option<&Character>,
+        resolved_cards: &ResolvedCardFields,
         effective_state: &ChatStateVersion,
         context_limits: &ContextLimits,
         deterministic_seed: u64,
         template_session: &TemplateSession,
     ) -> Result<WorldInfoActivationResult, ApplicationError> {
-        let world_info = if request.include_world_info && !scoped_books.is_empty() {
+        if !request.include_world_info {
+            return Ok(WorldInfoActivationResult {
+                next_timed_state: effective_state.scene_working_set.timed_world_info.clone(),
+                ..Default::default()
+            });
+        }
+
+        // Ensure every forced WorldInfo entry's book is included in candidate books.
+        let mut forced_refs = HashSet::<(String, String)>::new();
+        for forced in &request.forced_world_info_refs {
+            let world = forced.world.trim();
+            let uid = forced.uid.trim();
+            if world.is_empty() || uid.is_empty() {
+                continue;
+            }
+            if !scoped_books.iter().any(|(_, existing)| existing == world) {
+                scoped_books.push((WorldBookScope::Global, world.to_string()));
+            }
+            forced_refs.insert((world.to_string(), uid.to_string()));
+        }
+
+        let world_info = if !scoped_books.is_empty() {
+            let wi_settings = self
+                .settings_repository
+                .load_user_settings()
+                .await
+                .ok()
+                .map(|stored| load_world_info_settings_from_doc(&stored.settings))
+                .unwrap_or_default();
+
+            let include_names = wi_settings.include_names.unwrap_or(false);
             let mut scan_messages: Vec<String> = raw_messages
                 .iter()
-                .filter_map(|m| m.get("mes").and_then(Value::as_str).map(ToOwned::to_owned))
+                .filter_map(|m| {
+                    let mes = m.get("mes").and_then(Value::as_str)?;
+                    if include_names
+                        && let Some(name) = m
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        Some(format!("{name}: {mes}"))
+                    } else {
+                        Some(mes.to_owned())
+                    }
+                })
                 .collect();
             scan_messages.extend(
                 request
@@ -86,40 +304,53 @@ impl ContextCompilerService {
                     .filter(|p| p.scan)
                     .map(|p| p.value.clone()),
             );
+
             let scan = GreenLightScanContext {
                 messages: scan_messages,
                 total_chat_messages: raw_messages.len(),
                 character_name: character.map(|c| c.name.clone()),
                 character_tags: character.map(|c| c.tags.clone()).unwrap_or_default(),
                 persona_description: request.persona_description.clone(),
-                character_description: character.map(|c| c.description.clone()),
-                character_personality: character.map(|c| c.personality.clone()),
-                character_depth_prompt: character
-                    .and_then(|c| c.data.extensions.get("depth_prompt"))
-                    .and_then(|v| v.get("prompt"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                scenario: character.map(|c| c.scenario.clone()),
+                character_description: resolved_cards
+                    .description
+                    .clone()
+                    .or_else(|| character.map(|c| c.description.clone())),
+                character_personality: resolved_cards
+                    .personality
+                    .clone()
+                    .or_else(|| character.map(|c| c.personality.clone())),
+                character_depth_prompt: resolved_cards.depth_prompt_scan_text.clone().or_else(
+                    || {
+                        character
+                            .and_then(|c| c.data.extensions.get("depth_prompt"))
+                            .and_then(|v| v.get("prompt"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    },
+                ),
+                scenario: resolved_cards
+                    .scenario
+                    .clone()
+                    .or_else(|| character.map(|c| c.scenario.clone())),
                 creator_notes: character.map(|c| c.creator_notes.clone()),
                 timed_state: effective_state.scene_working_set.timed_world_info.clone(),
             };
+
+            let green_light_config = wi_settings.build_green_light_config(
+                forced_refs,
+                request.generation_type.clone(),
+                deterministic_seed,
+            );
+
             let wi_req = WorldInfoActivationRequest {
                 scoped_books,
                 scan,
-                green_light_config: GreenLightConfig {
-                    generation_type: request.generation_type.clone(),
-                    deterministic_seed,
-                    insertion_strategy: WorldInfoInsertionStrategy::Evenly,
-                    ..Default::default()
-                },
+                green_light_config,
                 compilation_mode: request.compilation_mode,
                 context_limit: context_limits.context,
-                budget_pct: request
-                    .world_info_budget_pct
-                    .unwrap_or(DEFAULT_WI_BUDGET_PCT),
-                hard_token_cap: request
-                    .world_info_hard_token_cap
-                    .unwrap_or(DEFAULT_WI_HARD_TOKEN_CAP),
+                budget_pct: wi_settings.effective_budget_pct(request.world_info_budget_pct),
+                hard_token_cap: wi_settings
+                    .effective_hard_token_cap(request.world_info_hard_token_cap),
                 tokenizer_model: context_limits.tokenizer_model.clone(),
                 local_embedding_model: LocalEmbeddingModel::default(),
                 ..Default::default()
@@ -488,4 +719,97 @@ fn collect_scoped_world_books(
     }
     scoped.extend(extra.iter().cloned());
     scoped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn loads_nested_and_flat_persisted_world_info_settings() {
+        let nested_doc = JsonDocument::from_serialize(&json!({
+            "world_info_settings": {
+                "world_info_depth": 7,
+                "world_info_recursive": false,
+                "world_info_max_recursion_steps": 2,
+                "world_info_min_activations": 3,
+                "world_info_min_activations_depth_max": 10,
+                "world_info_case_sensitive": true,
+                "world_info_match_whole_words": false,
+                "world_info_use_group_scoring": true,
+                "world_info_include_names": true,
+                "world_info_character_strategy": 1,
+                "world_info_budget": 40,
+                "world_info_budget_cap": 1500
+            }
+        }))
+        .expect("nested doc");
+
+        let parsed = load_world_info_settings_from_doc(&nested_doc);
+        assert_eq!(parsed.scan_depth, Some(7));
+        assert_eq!(parsed.recursive, Some(false));
+        assert_eq!(parsed.max_recursion_steps, Some(2));
+        assert_eq!(parsed.min_activations, Some(3));
+        assert_eq!(parsed.min_activations_depth_max, Some(10));
+        assert_eq!(parsed.case_sensitive, Some(true));
+        assert_eq!(parsed.match_whole_words, Some(false));
+        assert_eq!(parsed.use_group_scoring, Some(true));
+        assert_eq!(parsed.include_names, Some(true));
+        assert_eq!(
+            parsed.insertion_strategy,
+            Some(WorldInfoInsertionStrategy::CharacterFirst)
+        );
+        assert_eq!(parsed.budget_pct, Some(0.40));
+        assert_eq!(parsed.hard_token_cap, Some(1500));
+
+        // Legacy flat fallback + zero budget cap does not override hard_token_cap.
+        let flat_doc = JsonDocument::from_serialize(&json!({
+            "world_info_depth": 3,
+            "world_info_character_strategy": 2,
+            "world_info_budget": 250,
+            "world_info_budget_cap": 0
+        }))
+        .expect("flat doc");
+        let parsed_flat = load_world_info_settings_from_doc(&flat_doc);
+        assert_eq!(parsed_flat.scan_depth, Some(3));
+        assert_eq!(
+            parsed_flat.insertion_strategy,
+            Some(WorldInfoInsertionStrategy::GlobalFirst)
+        );
+        assert_eq!(parsed_flat.budget_pct, Some(DEFAULT_WI_BUDGET_PCT));
+        assert_eq!(parsed_flat.hard_token_cap, None);
+
+        let mut forced = HashSet::new();
+        forced.insert(("Lore".to_string(), "7".to_string()));
+        let cfg = parsed.build_green_light_config(forced.clone(), "swipe".to_string(), 42);
+        assert_eq!(cfg.scan_depth, 7);
+        assert!(!cfg.recursive);
+        assert_eq!(cfg.max_recursion_steps, 2);
+        assert_eq!(cfg.min_activations, 3);
+        assert_eq!(cfg.min_activations_depth_max, 10);
+        assert!(cfg.case_sensitive);
+        assert!(!cfg.match_whole_words);
+        assert!(cfg.use_group_scoring);
+        assert_eq!(
+            cfg.insertion_strategy,
+            WorldInfoInsertionStrategy::CharacterFirst
+        );
+        assert_eq!(cfg.forced_refs, forced);
+        assert_eq!(cfg.generation_type, "swipe");
+        assert_eq!(cfg.deterministic_seed, 42);
+
+        assert_eq!(parsed.effective_budget_pct(None), 0.40);
+        assert_eq!(parsed.effective_budget_pct(Some(0.60)), 0.60);
+        assert_eq!(parsed.effective_hard_token_cap(None), 1500);
+        assert_eq!(parsed.effective_hard_token_cap(Some(2048)), 2048);
+        assert_eq!(
+            LoadedWorldInfoSettings::default().effective_budget_pct(None),
+            DEFAULT_WI_BUDGET_PCT
+        );
+        assert_eq!(
+            LoadedWorldInfoSettings::default().effective_hard_token_cap(None),
+            DEFAULT_WI_HARD_TOKEN_CAP
+        );
+    }
 }

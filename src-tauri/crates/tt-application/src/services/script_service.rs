@@ -12,8 +12,7 @@ use tt_ports::repositories::script_repository::ScriptRepository;
 
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::{
-    character_scope_lock_key, lock_host_variable_scope, lock_host_variable_scopes,
-    resolve_registered_character_stem,
+    HostVariableScopeCoordinator, character_scope_lock_key, resolve_registered_character_stem,
 };
 
 /// Native service managing SQLite v7 TavernHelper background scripts (`global` / `preset` / `character`),
@@ -23,6 +22,7 @@ pub struct ScriptService {
     script_repository: Arc<dyn ScriptRepository>,
     character_repository: Arc<dyn CharacterRepository>,
     preset_repository: Arc<dyn PresetRepository>,
+    host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
 }
 
 impl ScriptService {
@@ -35,7 +35,16 @@ impl ScriptService {
             script_repository,
             character_repository,
             preset_repository,
+            host_scope_coordinator: Arc::new(HostVariableScopeCoordinator::new()),
         }
+    }
+
+    pub fn with_host_scope_coordinator(
+        mut self,
+        coordinator: Arc<HostVariableScopeCoordinator>,
+    ) -> Self {
+        self.host_scope_coordinator = coordinator;
+        self
     }
 
     /// Resolves the canonical owner key for a script scope.
@@ -67,7 +76,11 @@ impl ScriptService {
         // / `rename_character` / `delete_character` under the shared `2_character:{owner}` lock
         // (P1-R6-09).
         let _char_guard = if scope == ScriptScopeKind::Character && !owner.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&owner)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&owner))
+                    .await,
+            )
         } else {
             None
         };
@@ -135,7 +148,11 @@ impl ScriptService {
         let _char_guard = if canonical.scope_kind == ScriptScopeKind::Character
             && !canonical.owner_id.is_empty()
         {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&canonical.owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&canonical.owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -151,7 +168,11 @@ impl ScriptService {
             .await?;
         let _char_guard =
             if script.scope_kind == ScriptScopeKind::Character && !script.owner_id.is_empty() {
-                Some(lock_host_variable_scope(&character_scope_lock_key(&script.owner_id)).await)
+                Some(
+                    self.host_scope_coordinator
+                        .lock_scope(&character_scope_lock_key(&script.owner_id))
+                        .await,
+                )
             } else {
                 None
             };
@@ -180,7 +201,11 @@ impl ScriptService {
     ) -> Result<Vec<ScriptRecord>, ApplicationError> {
         let owner = self.canonical_owner_id(scope, owner_id).await?;
         let _char_guard = if scope == ScriptScopeKind::Character && !owner.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&owner)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&owner))
+                    .await,
+            )
         } else {
             None
         };
@@ -200,7 +225,11 @@ impl ScriptService {
         let _char_guard = if canonical.scope_kind == ScriptScopeKind::Character
             && !canonical.owner_id.is_empty()
         {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&canonical.owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&canonical.owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -216,7 +245,11 @@ impl ScriptService {
         let _char_guard = if canonical.scope_kind == ScriptScopeKind::Character
             && !canonical.owner_id.is_empty()
         {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&canonical.owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&canonical.owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -242,7 +275,11 @@ impl ScriptService {
         let _char_guard = if canonical.scope_kind == ScriptScopeKind::Character
             && !canonical.owner_id.is_empty()
         {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&canonical.owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&canonical.owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -258,7 +295,11 @@ impl ScriptService {
         let _char_guard = if canonical.scope_kind == ScriptScopeKind::Character
             && !canonical.owner_id.is_empty()
         {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&canonical.owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&canonical.owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -284,7 +325,11 @@ impl ScriptService {
     ) -> Result<(), ApplicationError> {
         let owner = self.canonical_owner_id(scope, owner_id).await?;
         let _char_guard = if scope == ScriptScopeKind::Character && !owner.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&owner)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&owner))
+                    .await,
+            )
         } else {
             None
         };
@@ -300,7 +345,11 @@ impl ScriptService {
         owner_id: &str,
     ) -> Result<bool, ApplicationError> {
         let _char_guard = if scope == ScriptScopeKind::Character && !owner_id.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -326,7 +375,11 @@ impl ScriptService {
     ) -> Result<usize, ApplicationError> {
         let owner = self.canonical_owner_id(scope, owner_id).await?;
         let _char_guard = if scope == ScriptScopeKind::Character && !owner.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(&owner)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(&owner))
+                    .await,
+            )
         } else {
             None
         };
@@ -341,7 +394,11 @@ impl ScriptService {
         canonical_owner_id: &str,
     ) -> Result<usize, ApplicationError> {
         let _char_guard = if scope == ScriptScopeKind::Character && !canonical_owner_id.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(canonical_owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(canonical_owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -369,7 +426,11 @@ impl ScriptService {
     ) -> Result<tt_ports::repositories::script_repository::ScriptScopeSnapshot, ApplicationError>
     {
         let _char_guard = if scope == ScriptScopeKind::Character && !canonical_owner_id.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(canonical_owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(canonical_owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -386,7 +447,11 @@ impl ScriptService {
         snapshot: tt_ports::repositories::script_repository::ScriptScopeSnapshot,
     ) -> Result<(), ApplicationError> {
         let _char_guard = if scope == ScriptScopeKind::Character && !canonical_owner_id.is_empty() {
-            Some(lock_host_variable_scope(&character_scope_lock_key(canonical_owner_id)).await)
+            Some(
+                self.host_scope_coordinator
+                    .lock_scope(&character_scope_lock_key(canonical_owner_id))
+                    .await,
+            )
         } else {
             None
         };
@@ -412,7 +477,7 @@ impl ScriptService {
             if !new_owner.is_empty() {
                 keys.push(character_scope_lock_key(&new_owner));
             }
-            lock_host_variable_scopes(&keys).await
+            self.host_scope_coordinator.lock_scopes(&keys).await
         } else {
             Vec::new()
         };
@@ -436,7 +501,7 @@ impl ScriptService {
             if !new_canonical_owner_id.is_empty() {
                 keys.push(character_scope_lock_key(new_canonical_owner_id));
             }
-            lock_host_variable_scopes(&keys).await
+            self.host_scope_coordinator.lock_scopes(&keys).await
         } else {
             Vec::new()
         };

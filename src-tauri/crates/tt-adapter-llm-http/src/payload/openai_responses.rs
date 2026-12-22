@@ -1,0 +1,1175 @@
+use serde_json::{Map, Number, Value, json};
+
+use tt_contracts::llm_ir::{CanonicalMessage, CanonicalRole};
+use tt_domain::errors::DomainError;
+use tt_ports::repositories::chat_completion_repository::{
+    CHAT_COMPLETION_PROVIDER_STATE_FIELD, NATIVE_OPENAI_RESPONSES,
+};
+
+use super::canonical_input::CanonicalPromptInput;
+#[cfg(test)]
+use super::canonical_input::{LegacyDecodeMode, decode_legacy_openai_messages};
+use super::content_parts::{InputPart, MediaPart, MediaSource, parse_canonical_message_content};
+use super::shared::json_schema_fields;
+
+const REASONING_ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
+
+pub(super) fn build_canonical(
+    payload: Map<String, Value>,
+    messages: CanonicalPromptInput<'_>,
+) -> Result<(String, Value), DomainError> {
+    let request = build_openai_responses_payload(&payload, messages)?;
+
+    let mut upstream_payload = Value::Object(request);
+    copy_internal_provider_state(&payload, &mut upstream_payload)?;
+
+    Ok(("/responses".to_string(), upstream_payload))
+}
+
+#[cfg(test)]
+pub(super) fn build(payload: Map<String, Value>) -> Result<(String, Value), DomainError> {
+    let input = decode_legacy_openai_messages(
+        payload.get("messages"),
+        LegacyDecodeMode::StrictOpenAiResponses,
+    )?;
+    build_canonical(payload, input.as_ref())
+}
+
+fn build_openai_responses_payload(
+    payload: &Map<String, Value>,
+    messages: CanonicalPromptInput<'_>,
+) -> Result<Map<String, Value>, DomainError> {
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            DomainError::InvalidData("OpenAI Responses request is missing model".to_string())
+        })?;
+
+    let previous_response_id = non_empty_string(payload.get("previous_response_id"));
+    let input = build_input_items(messages)?;
+
+    let mut request = Map::new();
+    request.insert("model".to_string(), Value::String(model.to_string()));
+    request.insert("input".to_string(), Value::Array(input));
+    let store = payload.get("store").filter(|value| !value.is_null());
+    if store.is_some_and(|value| !value.is_boolean()) {
+        return Err(DomainError::InvalidData(
+            "OpenAI Responses store must be a boolean".to_string(),
+        ));
+    }
+    request.insert(
+        "store".to_string(),
+        store.cloned().unwrap_or(Value::Bool(false)),
+    );
+
+    for key in [
+        "stream",
+        "temperature",
+        "top_p",
+        "seed",
+        "metadata",
+        "parallel_tool_calls",
+        "include",
+    ] {
+        if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
+            request.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(previous_response_id) = previous_response_id {
+        request.insert(
+            "previous_response_id".to_string(),
+            Value::String(previous_response_id),
+        );
+    }
+
+    if let Some(max_tokens) = payload
+        .get("max_tokens")
+        .or_else(|| payload.get("max_completion_tokens"))
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+    {
+        request.insert(
+            "max_output_tokens".to_string(),
+            Value::Number(Number::from(max_tokens)),
+        );
+    }
+
+    if let Some(reasoning_effort) = payload.get("reasoning_effort") {
+        request.insert(
+            "reasoning".to_string(),
+            json!({ "effort": reasoning_effort }),
+        );
+    }
+
+    let mut text = Map::new();
+    if let Some(mut format) = json_schema_fields(payload) {
+        format.insert("type".to_string(), json!("json_schema"));
+        text.insert("format".to_string(), Value::Object(format));
+    }
+    if let Some(verbosity) = payload
+        .get("verbosity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+    {
+        text.insert("verbosity".to_string(), json!(verbosity));
+    }
+    if !text.is_empty() {
+        request.insert("text".to_string(), Value::Object(text));
+    }
+
+    let mut tools = payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| map_openai_tools_to_responses(tools))
+        .unwrap_or_default();
+    if payload.get("enable_web_search").and_then(Value::as_bool) == Some(true)
+        && !tools
+            .iter()
+            .any(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"))
+    {
+        tools.insert(0, json!({ "type": "web_search" }));
+    }
+    if !tools.is_empty() {
+        request.insert("tools".to_string(), Value::Array(tools));
+
+        if let Some(tool_choice) = payload.get("tool_choice") {
+            request.insert(
+                "tool_choice".to_string(),
+                map_openai_tool_choice_to_responses(tool_choice.clone()),
+            );
+        }
+    }
+
+    ensure_reasoning_encrypted_include(&mut request)?;
+
+    Ok(request)
+}
+
+fn build_input_items(messages: CanonicalPromptInput<'_>) -> Result<Vec<Value>, DomainError> {
+    match messages {
+        CanonicalPromptInput::Empty => Ok(Vec::new()),
+        CanonicalPromptInput::PromptString(prompt) => Ok(vec![json!({
+            "role": "user",
+            "content": prompt,
+        })]),
+        CanonicalPromptInput::Messages(entries) => {
+            ResponsesTranscriptCompiler::default().compile(entries)
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResponsesTranscriptCompiler {
+    input: Vec<Value>,
+}
+
+impl ResponsesTranscriptCompiler {
+    fn compile(mut self, entries: &[CanonicalMessage]) -> Result<Vec<Value>, DomainError> {
+        for message in entries {
+            self.compile_message(message)?;
+        }
+
+        Ok(self.input)
+    }
+
+    fn compile_message(&mut self, message: &CanonicalMessage) -> Result<(), DomainError> {
+        match message.role {
+            CanonicalRole::Assistant => self.compile_assistant_message(message),
+            CanonicalRole::Tool => self.compile_tool_message(message),
+            CanonicalRole::System | CanonicalRole::Developer | CanonicalRole::User => {
+                self.input.push(json!({
+                    "role": message.role.as_str(),
+                    "content": responses_input_message_content(
+                        message,
+                        message.role == CanonicalRole::User,
+                    )?,
+                }));
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_assistant_message(&mut self, message: &CanonicalMessage) -> Result<(), DomainError> {
+        if let Some(native_output) = message_native_openai_responses_output(message)? {
+            self.input.extend(native_output);
+            return Ok(());
+        }
+
+        let text = match responses_input_message_content(message, false)? {
+            Value::String(text) => text,
+            _ => unreachable!("allow_media=false always yields text-only content"),
+        };
+        if !text.trim().is_empty() {
+            self.input.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": text }],
+            }));
+        }
+
+        for call in &message.tool_calls {
+            let call_id = call.id.trim();
+            if call_id.is_empty() {
+                return Err(DomainError::InvalidData(
+                    "Assistant tool_call entry is missing id".to_string(),
+                ));
+            }
+            let name = call.name.trim();
+            if name.is_empty() {
+                return Err(DomainError::InvalidData(
+                    "Assistant tool_call function is missing name".to_string(),
+                ));
+            }
+            self.input.push(json!({
+                "type": "function_call",
+                "call_id": call_id,
+                "name": name,
+                "arguments": call.arguments.encode_for_replay(),
+            }));
+        }
+
+        Ok(())
+    }
+
+    fn compile_tool_message(&mut self, message: &CanonicalMessage) -> Result<(), DomainError> {
+        let call_id = message.trimmed_tool_call_id().ok_or_else(|| {
+            DomainError::InvalidData(
+                "Tool message is missing tool_call_id required for Responses function_call_output"
+                    .to_string(),
+            )
+        })?;
+
+        self.input.push(json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": responses_input_message_content(message, true)?,
+        }));
+
+        Ok(())
+    }
+}
+
+enum ResponsesInputContentPart {
+    Text(String),
+    Block(Value),
+}
+
+fn responses_input_message_content(
+    message: &CanonicalMessage,
+    allow_media: bool,
+) -> Result<Value, DomainError> {
+    let parts = parse_canonical_message_content(message)?;
+
+    let mut text = String::new();
+    let mut blocks = Vec::with_capacity(parts.len());
+    let mut has_blocks = false;
+
+    for part in &parts {
+        match responses_input_content_part(part, allow_media)? {
+            ResponsesInputContentPart::Text(fragment) => {
+                text.push_str(&fragment);
+                if !fragment.is_empty() {
+                    blocks.push(json!({
+                        "type": "input_text",
+                        "text": fragment,
+                    }));
+                }
+            }
+            ResponsesInputContentPart::Block(block) => {
+                has_blocks = true;
+                blocks.push(block);
+            }
+        }
+    }
+
+    if !has_blocks {
+        return Ok(Value::String(text));
+    }
+
+    Ok(Value::Array(blocks))
+}
+
+fn responses_input_content_part(
+    part: &InputPart,
+    allow_media: bool,
+) -> Result<ResponsesInputContentPart, DomainError> {
+    match part {
+        InputPart::Text(fragment) => Ok(ResponsesInputContentPart::Text(fragment.clone())),
+        InputPart::Unknown { ty, value } => responses_unknown_input_content_part(ty, value),
+        InputPart::Video(_) => Err(DomainError::InvalidData(
+            "OpenAI Responses translator does not support video content parts".to_string(),
+        )),
+        InputPart::Image(_) | InputPart::Audio(_) if !allow_media => Err(DomainError::InvalidData(
+            "OpenAI Responses media content is only supported on user and tool messages"
+                .to_string(),
+        )),
+        InputPart::Image(media) => Ok(ResponsesInputContentPart::Block(responses_input_image(
+            media,
+        ))),
+        InputPart::Audio(media) => Ok(ResponsesInputContentPart::Block(responses_input_audio(
+            media,
+        )?)),
+    }
+}
+
+fn responses_input_image(media: &MediaPart) -> Value {
+    let mut block = Map::new();
+    block.insert("type".to_string(), Value::String("input_image".to_string()));
+    match &media.source {
+        MediaSource::DataUrl { mime_type, data } => {
+            block.insert(
+                "image_url".to_string(),
+                Value::String(format!("data:{mime_type};base64,{data}")),
+            );
+        }
+        MediaSource::Url(url) => {
+            block.insert("image_url".to_string(), Value::String(url.clone()));
+        }
+        MediaSource::FileId(file_id) => {
+            block.insert("file_id".to_string(), Value::String(file_id.clone()));
+        }
+    }
+    if let Some(detail) = &media.detail {
+        block.insert("detail".to_string(), Value::String(detail.clone()));
+    }
+
+    Value::Object(block)
+}
+
+fn responses_input_audio(media: &MediaPart) -> Result<Value, DomainError> {
+    let (field, value) = match &media.source {
+        MediaSource::DataUrl { mime_type, data } => {
+            ("audio_url", format!("data:{mime_type};base64,{data}"))
+        }
+        MediaSource::FileId(file_id) => ("file_id", file_id.clone()),
+        MediaSource::Url(_) => {
+            return Err(DomainError::InvalidData(
+                "OpenAI Responses audio must be a data URL or file id, not a remote URL"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let mut block = Map::new();
+    block.insert("type".to_string(), Value::String("input_audio".to_string()));
+    block.insert(field.to_string(), Value::String(value));
+    Ok(Value::Object(block))
+}
+
+fn responses_unknown_input_content_part(
+    ty: &Option<String>,
+    value: &Value,
+) -> Result<ResponsesInputContentPart, DomainError> {
+    if matches!(ty.as_deref(), Some("input_file" | "file")) {
+        return Err(DomainError::InvalidData(
+            "OpenAI Responses translator does not support file content parts yet".to_string(),
+        ));
+    }
+
+    unknown_text(value)
+        .map(|text| ResponsesInputContentPart::Text(text.to_string()))
+        .ok_or_else(|| {
+            DomainError::InvalidData(match ty.as_deref() {
+                Some(ty) => format!("OpenAI Responses content part type is unsupported: {ty}"),
+                None => "OpenAI Responses content part is unsupported".to_string(),
+            })
+        })
+}
+
+fn unknown_text(value: &Value) -> Option<&str> {
+    value.as_object().and_then(|object| {
+        object
+            .get("text")
+            .or_else(|| object.get("content"))
+            .and_then(Value::as_str)
+    })
+}
+
+fn copy_internal_provider_state(
+    source: &Map<String, Value>,
+    upstream_payload: &mut Value,
+) -> Result<(), DomainError> {
+    let Some(provider_state) = source.get(CHAT_COMPLETION_PROVIDER_STATE_FIELD) else {
+        return Ok(());
+    };
+    let object = upstream_payload.as_object_mut().ok_or_else(|| {
+        DomainError::InternalError("OpenAI Responses payload must be an object".to_string())
+    })?;
+    object.insert(
+        CHAT_COMPLETION_PROVIDER_STATE_FIELD.to_string(),
+        provider_state.clone(),
+    );
+    Ok(())
+}
+
+fn message_native_openai_responses_output(
+    message: &CanonicalMessage,
+) -> Result<Option<Vec<Value>>, DomainError> {
+    let Some(openai_responses) = message.native.get(NATIVE_OPENAI_RESPONSES) else {
+        return Ok(None);
+    };
+
+    let output = openai_responses
+        .get("output")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| {
+            DomainError::InvalidData(
+                "OpenAI Responses native metadata is missing output array".to_string(),
+            )
+        })?;
+
+    Ok(Some(output))
+}
+
+fn ensure_reasoning_encrypted_include(object: &mut Map<String, Value>) -> Result<(), DomainError> {
+    if let Some(include) = object.get("include") {
+        validate_include(include)?;
+    }
+    let entry = object
+        .entry("include".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let items = entry.as_array_mut().ok_or_else(|| {
+        DomainError::InvalidData("OpenAI Responses include must be an array".to_string())
+    })?;
+    let encrypted = Value::String(REASONING_ENCRYPTED_CONTENT.to_string());
+    if !items.iter().any(|item| item == &encrypted) {
+        items.push(encrypted);
+    }
+
+    Ok(())
+}
+
+fn validate_include(include: &Value) -> Result<(), DomainError> {
+    let items = include.as_array().ok_or_else(|| {
+        DomainError::InvalidData("OpenAI Responses include must be an array".to_string())
+    })?;
+
+    if items.iter().all(Value::is_string) {
+        Ok(())
+    } else {
+        Err(DomainError::InvalidData(
+            "OpenAI Responses include entries must be strings".to_string(),
+        ))
+    }
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn map_openai_tools_to_responses(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter_map(|tool| tool.as_object())
+        .map(|tool| {
+            let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+
+            if tool_type != "function" {
+                return Value::Object(tool.clone());
+            }
+
+            let strict = tool
+                .get("strict")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    tool.get("function")
+                        .and_then(Value::as_object)
+                        .and_then(|f| f.get("strict"))
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(false);
+
+            if let Some(function) = tool.get("function").and_then(Value::as_object) {
+                let mut mapped = Map::new();
+                mapped.insert("type".to_string(), Value::String("function".to_string()));
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    mapped.insert("name".to_string(), Value::String(name.to_string()));
+                }
+                if let Some(description) = function.get("description").and_then(Value::as_str) {
+                    mapped.insert(
+                        "description".to_string(),
+                        Value::String(description.to_string()),
+                    );
+                }
+                if let Some(parameters) = function.get("parameters") {
+                    mapped.insert("parameters".to_string(), parameters.clone());
+                }
+                mapped.insert("strict".to_string(), Value::Bool(strict));
+                return Value::Object(mapped);
+            }
+
+            let mut mapped = Map::new();
+            mapped.insert("type".to_string(), Value::String("function".to_string()));
+            if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                mapped.insert("name".to_string(), Value::String(name.to_string()));
+            }
+            if let Some(description) = tool.get("description").and_then(Value::as_str) {
+                mapped.insert(
+                    "description".to_string(),
+                    Value::String(description.to_string()),
+                );
+            }
+            if let Some(parameters) = tool.get("parameters") {
+                mapped.insert("parameters".to_string(), parameters.clone());
+            }
+            mapped.insert("strict".to_string(), Value::Bool(strict));
+            Value::Object(mapped)
+        })
+        .collect()
+}
+
+fn map_openai_tool_choice_to_responses(tool_choice: Value) -> Value {
+    let Value::Object(object) = tool_choice else {
+        return tool_choice;
+    };
+
+    let tool_type = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if tool_type == "function" {
+        if let Some(function) = object.get("function").and_then(Value::as_object)
+            && let Some(name) = function.get("name").and_then(Value::as_str)
+        {
+            return json!({
+                "type": "function",
+                "name": name,
+            });
+        }
+
+        if object.get("name").and_then(Value::as_str).is_some() {
+            return Value::Object(object);
+        }
+    }
+
+    if tool_type == "allowed_tools" {
+        let mut mapped = object.clone();
+        if let Some(tools) = mapped.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools.iter_mut() {
+                let Value::Object(tool_object) = tool else {
+                    continue;
+                };
+                if tool_object.get("type").and_then(Value::as_str) != Some("function") {
+                    continue;
+                }
+                if tool_object.get("name").and_then(Value::as_str).is_some() {
+                    continue;
+                }
+                if let Some(function) = tool_object.get("function").and_then(Value::as_object)
+                    && let Some(name) = function.get("name").and_then(Value::as_str)
+                {
+                    tool_object.insert("name".to_string(), Value::String(name.to_string()));
+                }
+                tool_object.remove("function");
+            }
+        }
+        return Value::Object(mapped);
+    }
+
+    Value::Object(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::build;
+
+    #[test]
+    fn openai_responses_payload_preserves_json_schema_and_verbosity() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"],
+            "additionalProperties": false,
+        });
+        let payload = json!({
+            "model": "gpt-6-astra",
+            "messages": [{ "role": "user", "content": "Answer in JSON" }],
+            "verbosity": "low",
+            "json_schema": {
+                "name": "answer",
+                "value": schema,
+                "strict": false,
+                "description": "A short answer",
+            },
+        });
+        let (_, upstream) = build(payload.as_object().unwrap().clone()).unwrap();
+        assert_eq!(
+            upstream["text"],
+            json!({
+                "verbosity": "low",
+                "format": {
+                    "type": "json_schema",
+                    "name": "answer",
+                    "schema": schema,
+                    "strict": false,
+                    "description": "A short answer",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn openai_responses_payload_maps_system_and_tool_turns_to_typed_items() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5",
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "hi" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Paris\"}"
+                        }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_123", "content": "ok" }
+            ],
+            "include": ["file_search_call.results"],
+            "stream": true,
+            "custom_url": "https://example.com/v1"
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (endpoint, upstream) = build(payload).expect("build should succeed");
+        assert_eq!(endpoint, "/responses");
+
+        let request = upstream.as_object().expect("request must be object");
+        assert_eq!(request.get("model").and_then(|v| v.as_str()), Some("gpt-5"));
+
+        let input = request
+            .get("input")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        assert_eq!(input[0]["role"], "system");
+        assert_eq!(input[0]["content"], "sys");
+        assert_eq!(input[1]["content"], "hi");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_123");
+        assert_eq!(input[2]["name"], "get_weather");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "call_123");
+        assert_eq!(input[3]["output"], "ok");
+
+        let include = request
+            .get("include")
+            .and_then(Value::as_array)
+            .expect("include should exist");
+        assert!(
+            include
+                .iter()
+                .any(|value| value == "file_search_call.results")
+        );
+        assert!(
+            include
+                .iter()
+                .any(|value| value == "reasoning.encrypted_content")
+        );
+    }
+
+    #[test]
+    fn openai_responses_payload_converts_openai_image_url_blocks() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5.5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe" },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,AAAA",
+                            "detail": "high"
+                        }
+                    }
+                ]
+            }]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("build should succeed");
+
+        assert_eq!(
+            upstream["input"],
+            json!([{
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "describe" },
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,AAAA",
+                        "detail": "high"
+                    }
+                ]
+            }])
+        );
+    }
+
+    #[test]
+    fn openai_responses_payload_preserves_remote_image_url_and_detail() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5.5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "look" },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "https://example.com/cat.png",
+                            "detail": "original"
+                        }
+                    }
+                ]
+            }]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("build should succeed");
+        let content = upstream
+            .pointer("/input/0/content")
+            .and_then(Value::as_array)
+            .expect("content should be an array");
+
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "https://example.com/cat.png");
+        assert_eq!(content[1]["detail"], "original");
+    }
+
+    #[test]
+    fn openai_responses_payload_sends_audio_as_input_audio_and_rejects_video() {
+        let audio_payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-6.3-astra",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "listen" },
+                    {
+                        "type": "audio_url",
+                        "audio_url": { "url": "data:audio/mpeg;base64,AAAA" }
+                    }
+                ]
+            }]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(audio_payload).expect("audio should build");
+        assert_eq!(
+            upstream.pointer("/input/0/content/1"),
+            Some(&json!({
+                "type": "input_audio",
+                "audio_url": "data:audio/mpeg;base64,AAAA"
+            }))
+        );
+
+        let video_payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-6.3-astra",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "video_url",
+                    "video_url": { "url": "data:video/mp4;base64,AAAA" }
+                }]
+            }]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let video_error = build(video_payload).expect_err("video should fail");
+        assert!(video_error.to_string().contains("video content parts"));
+    }
+
+    #[test]
+    fn openai_responses_payload_supports_input_audio_file_id_and_rejects_remote_audio_url() {
+        let file_id_payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-6.3-astra",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "transcribe" },
+                    { "type": "input_audio", "file_id": "file_audio_123" },
+                    { "type": "input_audio", "input_audio": { "format": "wav", "data": "BBBB" } }
+                ]
+            }]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(file_id_payload).expect("input_audio should build");
+        assert_eq!(
+            upstream.pointer("/input/0/content"),
+            Some(&json!([
+                { "type": "input_text", "text": "transcribe" },
+                { "type": "input_audio", "file_id": "file_audio_123" },
+                { "type": "input_audio", "audio_url": "data:audio/wav;base64,BBBB" }
+            ]))
+        );
+
+        for remote_part in [
+            json!({
+                "type": "audio_url",
+                "audio_url": { "url": "https://example.test/audio.wav" }
+            }),
+            json!({
+                "type": "input_audio",
+                "audio_url": "https://example.test/audio.wav"
+            }),
+        ] {
+            let remote_payload = json!({
+                "chat_completion_source": "custom",
+                "custom_api_format": "openai_responses",
+                "model": "gpt-6.3-astra",
+                "messages": [{
+                    "role": "user",
+                    "content": [remote_part]
+                }]
+            })
+            .as_object()
+            .cloned()
+            .expect("payload must be object");
+
+            let error = build(remote_payload).expect_err("remote audio URL should fail");
+            assert!(
+                error.to_string().contains("not a remote URL"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_responses_payload_preserves_tool_audio_data_url_and_file_id() {
+        let payload = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [
+                { "role": "user", "content": "record" },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_audio",
+                        "type": "function",
+                        "function": { "name": "record_clip", "arguments": "{}" }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_audio",
+                    "content": [
+                        { "type": "text", "text": "clip ready" },
+                        {
+                            "type": "audio_url",
+                            "audio_url": { "url": "data:audio/wav;base64,AAAA" }
+                        },
+                        {
+                            "type": "input_audio",
+                            "file_id": "file_tool_audio"
+                        }
+                    ]
+                }
+            ]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("tool audio should build");
+        let output = upstream["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .expect("function_call_output item");
+
+        assert_eq!(
+            output["output"],
+            json!([
+                { "type": "input_text", "text": "clip ready" },
+                { "type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA" },
+                { "type": "input_audio", "file_id": "file_tool_audio" }
+            ])
+        );
+    }
+
+    #[test]
+    fn openai_responses_payload_rejects_media_content_outside_user_and_tool_messages() {
+        let media_parts = [
+            json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,AAAA" }
+            }),
+            json!({
+                "type": "audio_url",
+                "audio_url": { "url": "data:audio/wav;base64,AAAA" }
+            }),
+            json!({
+                "type": "input_audio",
+                "file_id": "file_audio_1"
+            }),
+        ];
+
+        for role in ["system", "developer", "assistant"] {
+            for part in &media_parts {
+                let payload = json!({
+                    "chat_completion_source": "custom",
+                    "custom_api_format": "openai_responses",
+                    "model": "gpt-6.3-astra",
+                    "messages": [{
+                        "role": role,
+                        "content": [part.clone()]
+                    }]
+                })
+                .as_object()
+                .cloned()
+                .expect("payload must be object");
+
+                let error = build(payload).expect_err("non-user/tool media should fail");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("only supported on user and tool messages"),
+                    "role={role}, part={part}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn openai_responses_payload_lifts_function_tools() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "desc",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("build should succeed");
+        let request = upstream.as_object().expect("request must be object");
+        let tools = request.get("tools").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "get_weather");
+        assert_eq!(tools[0]["strict"], false);
+    }
+
+    #[test]
+    fn openai_responses_web_search_adds_hosted_tool_once() {
+        for tools in [json!([]), json!([{ "type": "web_search" }])] {
+            let payload = json!({
+                "chat_completion_source": "custom",
+                "custom_api_format": "openai_responses",
+                "model": "deepseek-chat",
+                "messages": [{ "role": "user", "content": "latest news" }],
+                "enable_web_search": true,
+                "tools": tools
+            })
+            .as_object()
+            .cloned()
+            .expect("payload must be object");
+
+            let (_, upstream) = build(payload).expect("web search should map");
+            assert_eq!(upstream["tools"], json!([{ "type": "web_search" }]));
+        }
+    }
+
+    #[test]
+    fn openai_responses_payload_replays_native_output_items() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "native": {
+                        "openai_responses": {
+                            "responseId": "resp_1",
+                            "output": [{
+                                "id": "fc_1",
+                                "type": "function_call",
+                                "call_id": "call_1",
+                                "name": "workspace_write_file",
+                                "arguments": "{\"path\":\"output/main.md\",\"content\":\"hi\"}"
+                            }]
+                        }
+                    }
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "ok" }
+            ]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("build should succeed");
+        let input = upstream
+            .get("input")
+            .and_then(Value::as_array)
+            .expect("input should exist");
+
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[1]["call_id"], "call_1");
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn openai_responses_payload_keeps_non_trailing_tool_outputs_typed() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5",
+            "messages": [
+                { "role": "user", "content": "start" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "native": {
+                        "openai_responses": {
+                            "responseId": "resp_1",
+                            "output": [{
+                                "id": "fc_1",
+                                "type": "function_call",
+                                "call_id": "call_1",
+                                "name": "workspace_write_file",
+                                "arguments": "{\"path\":\"output/main.md\",\"content\":\"draft\"}"
+                            }]
+                        }
+                    }
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "wrote draft" },
+                {
+                    "role": "assistant",
+                    "content": "checking",
+                    "native": {
+                        "openai_responses": {
+                            "responseId": "resp_2",
+                            "output": [{
+                                "id": "fc_2",
+                                "type": "function_call",
+                                "call_id": "call_2",
+                                "name": "workspace_read_file",
+                                "arguments": "{\"path\":\"output/main.md\"}"
+                            }]
+                        }
+                    }
+                },
+                { "role": "tool", "tool_call_id": "call_2", "content": "draft" }
+            ]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("build should succeed");
+        let input = upstream
+            .get("input")
+            .and_then(Value::as_array)
+            .expect("input should exist");
+
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[4]["type"], "function_call_output");
+        assert_eq!(input[4]["call_id"], "call_2");
+    }
+
+    #[test]
+    fn openai_responses_payload_allows_incremental_tool_output_after_previous_response() {
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "openai_responses",
+            "model": "gpt-5",
+            "previous_response_id": "resp_123",
+            "messages": [
+                { "role": "tool", "tool_call_id": "call_123", "content": "ok" }
+            ],
+            "custom_url": "https://example.com/v1"
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_, upstream) = build(payload).expect("build should succeed");
+        assert_eq!(upstream["previous_response_id"], json!("resp_123"));
+        assert_eq!(
+            upstream["input"],
+            json!([{
+                "type": "function_call_output",
+                "call_id": "call_123",
+                "output": "ok"
+            }])
+        );
+    }
+
+    #[test]
+    fn tool_result_images_are_preserved() {
+        let payload = json!({"model":"gpt-5",
+            "messages":[
+                {"role":"user","content":"capture"},
+                {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"capture","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"screen"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}
+            ]}).as_object().unwrap().clone();
+        let (_, upstream) = build(payload).unwrap();
+        let output = upstream["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(
+            output["output"],
+            json!([{"type":"input_text","text":"screen"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}])
+        );
+    }
+}

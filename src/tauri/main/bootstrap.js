@@ -4,9 +4,8 @@ import { installDrawerBar } from '../../scripts/drawer-bar.js';
 import { invoke } from '../../tauri-bridge.js';
 import { eventSource, event_types } from '../../scripts/events.js';
 import { createTauriMainContext } from './context.js';
+import { setActiveHostContext } from './context/runtime-context.js';
 import { createDownloadBridge } from './download-bridge.js';
-import { createInterceptors } from './interceptors.js';
-import { createRouteRegistry } from './router.js';
 import { installBackNavigationBridge } from './back-navigation.js';
 import { installNativeShareBridge } from './share-target-bridge.js';
 import { deliverBlob, deliverRemoteFile } from '../../scripts/file-export.js';
@@ -16,9 +15,7 @@ import { installMobileRuntimeCompat } from './compat/mobile/mobile-runtime-compa
 import { installMobileWindowOpenCompat } from './compat/mobile/mobile-window-open-compat.js';
 import { installDialogPolyfillCoverage } from './compat/dialog/dialog-polyfill-coverage.js';
 import { installJQueryDelegationPerf } from './compat/jquery-delegation-perf.js';
-import { createTraceIdFactory, DEFAULT_TRACE_HEADER } from './kernel/tracing/trace.js';
-import { commandErrorResponse } from '../../scripts/util/command-error-utils.js';
-import { isAbortError } from './kernel/abort-error.js';
+import { DEFAULT_TRACE_HEADER } from './kernel/tracing/trace.js';
 import { installMainApiOptionParking } from './adapters/st/host-availability.js';
 import { confirmImageDownload } from './adapters/st/image-download-popup.js';
 import { installDesktopFullscreenShortcut, leaveDesktopFullscreenForShutdown } from './adapters/window/desktop-fullscreen-shortcut.js';
@@ -28,7 +25,6 @@ import { installCharacterCardsApi } from './api/character-cards.js';
 import { installAgentApi } from './api/agent.js';
 import { installDevApi } from './api/dev.js';
 import { installExtensionStoreApi } from './api/extension-store.js';
-import { installDbApi } from './api/db.js';
 import { installLayoutApi } from './api/layout.js';
 import { installLlmConnectionsApi } from './api/llm-connection.js';
 import { installMcpApi } from './api/mcp.js';
@@ -36,8 +32,6 @@ import { installSkillApi } from './api/skill.js';
 import { installTavernHelperApi } from './api/tavern-helper.js';
 import { installWorldInfoApi } from './api/world-info.js';
 import { initializeTauriIntegration } from './bootstrap/initialize-tauri-integration.js';
-import { getMethod, getMethodHint, jsonResponse, ownedJsonResponse, readRequestBody, textResponse, toUrl } from './http-utils.js';
-import { registerRoutes } from './routes/index.js';
 import { installFrontendLogCapture, setFrontendLogBackendForwardingEnabled } from './services/dev-logging/frontend-log-capture.js';
 import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-flush-service.js';
 import { advanceSettingsRevisionAfterNativeGlobalWrite } from '../../scripts/tauri/setting/settings-persistence.js';
@@ -92,19 +86,6 @@ function safePerfMeasure(name, startMark, endMark) {
         globalThis.performance?.measure?.(name, startMark, endMark);
     } catch {
         // Ignore unsupported measure calls.
-    }
-}
-
-function getWindowOrigin(targetWindow) {
-    try {
-        const origin = String(targetWindow?.location?.origin || '');
-        if (!origin || origin === 'null') {
-            return window.location.origin;
-        }
-
-        return origin;
-    } catch {
-        return window.location.origin;
     }
 }
 
@@ -165,11 +146,12 @@ export function bootstrapTauriMain() {
     installNativeShareBridge();
 
     const context = createTauriMainContext({ invoke });
+    setActiveHostContext(context);
     const hostAbi = installHostAbi(context);
     const { api } = hostAbi;
     installLayoutApi(api, context); installChatApi(api, context); installChatSurfaceApi(api); installCharacterCardsApi(api, context);
     installAgentApi(api, context);
-    installLlmConnectionsApi(api, context); installMcpApi(api, context); installSkillApi(api, context); installDevApi(api, context); installExtensionStoreApi(api, context); installDbApi(api, context); installWorldInfoApi(api, context); installTavernHelperApi(api, context);
+    installLlmConnectionsApi(api, context); installMcpApi(api, context); installSkillApi(api, context); installDevApi(api, context); installExtensionStoreApi(api, context); installWorldInfoApi(api, context); installTavernHelperApi(api, context);
     window.__tauritavernTavernHelper = api.tavernHelper;
     installTavernHelperHostRuntime(hostAbi, api);
     installMainApiOptionParking();
@@ -182,69 +164,6 @@ export function bootstrapTauriMain() {
             });
         window.__TAURITAVERN_PERF_READY__ = perfReadyPromise;
     }
-    const router = createRouteRegistry();
-    registerRoutes(router, context, { jsonResponse, ownedJsonResponse, textResponse });
-
-    const nextTraceId = createTraceIdFactory('req');
-
-    const canHandleRequest = (url, input, init, targetWindow = window) => {
-        if (!url || url.origin !== getWindowOrigin(targetWindow)) {
-            return false;
-        }
-
-        const method = getMethodHint(input, init);
-        return router.canHandle(method, url.pathname);
-    };
-
-    const routeRequest = async (url, input, init, _targetWindow) => {
-        const startedAt = globalThis.performance?.now?.() ?? Date.now();
-        const traceId = nextTraceId();
-        let method = 'GET';
-        try {
-            method = await getMethod(input, init);
-            const body = await readRequestBody(input, init, router.bodyMode(method, url.pathname));
-            const response = await router.handle({
-                url,
-                path: url.pathname,
-                method,
-                body,
-                input,
-                init,
-                traceId,
-            });
-
-            const unsupported = `Unsupported endpoint: ${url.pathname}`;
-            const finalResponse = response || jsonResponse({ error: unsupported }, 404, unsupported);
-            finalResponse.headers.set(DEFAULT_TRACE_HEADER, traceId);
-            const durationMs = (globalThis.performance?.now?.() ?? Date.now()) - startedAt;
-            return finalResponse;
-        } catch (error) {
-            if (isAbortError(error)) {
-                throw error;
-            }
-
-            const resolved = commandErrorResponse(error);
-            const finalResponse = textResponse(resolved.body, resolved.status);
-            finalResponse.headers.set(DEFAULT_TRACE_HEADER, traceId);
-            const durationMs = (globalThis.performance?.now?.() ?? Date.now()) - startedAt;
-            console.error('TauriTavern route handler failed', {
-                traceId,
-                method,
-                path: url.pathname,
-                durationMs,
-                message: resolved.body,
-                error,
-            });
-            return finalResponse;
-        }
-    };
-
-    const interceptors = createInterceptors({
-        originalFetch: window.fetch.bind(window),
-        canHandleRequest,
-        toUrl,
-        routeRequest,
-    });
     const downloadBridge = createDownloadBridge({
         deliverBlob,
         deliverRemoteFile,
@@ -254,15 +173,12 @@ export function bootstrapTauriMain() {
         confirmImageDownload: hostPlatform() === 'android' ? confirmImageDownload : null,
     });
 
-    interceptors.patchFetch();
-    interceptors.patchJQueryAjax();
     installJQueryDelegationPerf();
     downloadBridge.patchWindow();
     if (isMobile) installMobileWindowOpenCompat();
     const readyPromise = Promise.all([
         initializeTauriIntegration(
             context,
-            interceptors,
             downloadBridge,
             perfEnabled,
             perfReadyPromise,

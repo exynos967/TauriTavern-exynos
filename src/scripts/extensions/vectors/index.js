@@ -2,7 +2,6 @@ import {
     eventSource,
     event_types,
     getCurrentChatId,
-    getRequestHeaders,
     is_send_press,
     saveSettingsDebounced,
     setExtensionPrompt,
@@ -10,6 +9,7 @@ import {
     generateRaw,
     substituteParamsExtended,
 } from '../../../script.js';
+import { callVectorAction, embedKobold, listElectronHubModels, listEmbeddingModels } from '../../tauri/ipc/vector-ipc.js';
 import { extension_prompt_roles, extension_prompt_types } from '../../extension-prompts.js';
 import {
     ModuleWorkerWrapper,
@@ -143,7 +143,6 @@ const vectorApiRequiresUrl = ['llamacpp', 'vllm', 'ollama', 'koboldcpp'];
 
 /**
  * @typedef {object} RemoteEmbeddingEndpointConfig
- * @property {string} url - The API endpoint URL
  * @property {string} settingsKey - The key in settings for the selected model
  * @property {string} selectId - The ID of the select element (without #)
  * @property {string} [valueProperty='id'] - Property name for the option value
@@ -155,39 +154,33 @@ const vectorApiRequiresUrl = ['llamacpp', 'vllm', 'ollama', 'koboldcpp'];
 /** @type {Record<string, RemoteEmbeddingEndpointConfig>} */
 const remoteEmbeddingEndpoints = {
     chutes: {
-        url: '/api/openai/chutes/models/embedding',
         settingsKey: 'chutes_model',
         selectId: 'vectors_chutes_model',
         valueProperty: 'slug',
         textProperty: 'name',
     },
     nanogpt: {
-        url: '/api/openai/nanogpt/models/embedding',
         settingsKey: 'nanogpt_model',
         selectId: 'vectors_nanogpt_model',
         textProperty: 'name',
     },
     electronhub: {
-        url: '/api/openai/electronhub/models',
         settingsKey: 'electronhub_model',
         selectId: 'vectors_electronhub_model',
         textProperty: 'name',
         filter: models => models.filter(m => Array.isArray(m?.endpoints) && m.endpoints.includes('/v1/embeddings')),
     },
     openrouter: {
-        url: '/api/openrouter/models/embedding',
         settingsKey: 'openrouter_model',
         selectId: 'vectors_openrouter_model',
         textProperty: 'name',
     },
     siliconflow: {
-        url: '/api/openai/siliconflow/models/embedding',
         settingsKey: 'siliconflow_model',
         selectId: 'vectors_siliconflow_model',
         getBody: () => ({ siliconflow_endpoint: oai_settings.siliconflow_endpoint }),
     },
     workers_ai: {
-        url: '/api/openai/workers-ai/models/embedding',
         settingsKey: 'workers_ai_model',
         selectId: 'vectors_workers_ai_model',
         getBody: () => ({ workers_ai_account_id: oai_settings.workers_ai_account_id }),
@@ -1088,35 +1081,29 @@ async function getAdditionalArgs(items, isQuery = false) {
 
 /**
  * Throws a vector request error, marking unavailable native endpoints as fatal.
- * @param {Response} response Fetch response
+ * @param {any} error IPC error
  * @param {string} action Action being performed
  * @param {string} [collectionId] Optional collection ID
  */
-async function throwVectorResponseError(response, action, collectionId = '') {
-    const status = response?.status;
+function rethrowVectorError(error, action, collectionId = '') {
+    const status = typeof error?.status === 'number' ? error.status : undefined;
     const statusText = status ? ` (HTTP ${status})` : '';
     const collectionText = collectionId ? ` for collection ${collectionId}` : '';
-    const payload = await response.clone().json().catch(() => null);
-    const cause = payload?.cause || ([404, 405, 501].includes(status) ? 'vector_endpoint_unavailable' : undefined);
-    const message = payload?.message || `Failed to ${action}${collectionText}${statusText}`;
+    const cause = error?.cause || ([404, 405, 501].includes(status) ? 'vector_endpoint_unavailable' : undefined);
+    const message = error?.message || `Failed to ${action}${collectionText}${statusText}`;
     throw new Error(message, cause ? { cause } : undefined);
 }
 
 async function postVectorApi(endpoint, body, action, { collectionId, parseJson = false, args } = {}) {
-    const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
+    try {
+        const result = await callVectorAction(endpoint, {
             ...getVectorsRequestBody(args),
             ...body,
-        }),
-    });
-
-    if (!response.ok) {
-        await throwVectorResponseError(response, action, collectionId);
+        });
+        return parseJson ? result : undefined;
+    } catch (error) {
+        rethrowVectorError(error, action, collectionId);
     }
-
-    return parseJson ? await response.json() : undefined;
 }
 
 /**
@@ -1126,7 +1113,7 @@ async function postVectorApi(endpoint, body, action, { collectionId, parseJson =
 */
 async function getSavedHashes(collectionId) {
     const args = await getAdditionalArgs([]);
-    return await postVectorApi('/api/vector/list', { collectionId, source: settings.source }, 'get saved hashes', { collectionId, parseJson: true, args });
+    return await postVectorApi('list', { collectionId, source: settings.source }, 'get saved hashes', { collectionId, parseJson: true, args });
 }
 
 /**
@@ -1139,7 +1126,7 @@ async function insertVectorItems(collectionId, items) {
     throwIfSourceInvalid();
 
     const args = await getAdditionalArgs(items.map(x => x.text));
-    await postVectorApi('/api/vector/insert', { collectionId, items, source: settings.source }, 'insert vector items', { collectionId, args });
+    await postVectorApi('insert', { collectionId, items, source: settings.source }, 'insert vector items', { collectionId, args });
 }
 
 /**
@@ -1201,7 +1188,7 @@ function throwIfSourceInvalid() {
  */
 async function deleteVectorItems(collectionId, hashes) {
     const args = await getAdditionalArgs([]);
-    await postVectorApi('/api/vector/delete', { collectionId, hashes, source: settings.source }, 'delete vector items', { collectionId, args });
+    await postVectorApi('delete', { collectionId, hashes, source: settings.source }, 'delete vector items', { collectionId, args });
 }
 
 /**
@@ -1214,7 +1201,7 @@ async function queryCollection(collectionId, searchText, topK) {
     throwIfSourceInvalid();
     const args = await getAdditionalArgs([searchText], true);
     return await postVectorApi(
-        '/api/vector/query',
+        'query',
         { collectionId, searchText, topK, source: settings.source, threshold: settings.score_threshold },
         'query collection',
         { collectionId, parseJson: true, args },
@@ -1233,7 +1220,7 @@ async function queryMultipleCollections(collectionIds, searchText, topK, thresho
     throwIfSourceInvalid();
     const args = await getAdditionalArgs([searchText], true);
     return await postVectorApi(
-        '/api/vector/query-multi',
+        'query-multi',
         { collectionIds, searchText, topK, source: settings.source, threshold: threshold ?? settings.score_threshold },
         'query multiple collections',
         { parseJson: true, args },
@@ -1242,7 +1229,7 @@ async function queryMultipleCollections(collectionIds, searchText, topK, thresho
 
 async function purgeCollection(collectionId, errorLabel) {
     try {
-        await postVectorApi('/api/vector/purge', { collectionId }, 'purge vector index', { collectionId });
+        await postVectorApi('purge', { collectionId }, 'purge vector index', { collectionId });
         console.log(`Vectors: Purged vector index for collection ${collectionId}`);
         return true;
     } catch (error) {
@@ -1297,7 +1284,7 @@ async function purgeVectorIndex(collectionId) {
  */
 async function purgeAllVectorIndexes() {
     try {
-        await postVectorApi('/api/vector/purge-all', {}, 'purge all vector indexes');
+        await postVectorApi('purge-all', {}, 'purge all vector indexes');
         console.log('Vectors: Purged all vector indexes');
         toastr.success('All vector indexes purged', 'Purge successful');
     } catch (error) {
@@ -1351,22 +1338,21 @@ async function loadRemoteEmbeddingModels(source) {
         return;
     }
 
-    const { url, settingsKey, selectId, getBody, filter } = config;
+    const { settingsKey, selectId, getBody, filter } = config;
     const valueProperty = config.valueProperty || 'id';
     const textProperty = config.textProperty;
 
     const body = typeof getBody === 'function' ? getBody() : {};
-    const response = await fetch(url, {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(body || {}),
-    });
-    if (!response.ok) {
-        await throwVectorResponseError(response, 'list embedding models');
+    /** @type {Array<any>} */
+    let data;
+    try {
+        data = source === 'electronhub'
+            ? await listElectronHubModels(body || {})
+            : await listEmbeddingModels(source, body || {});
+    } catch (error) {
+        rethrowVectorError(error, 'list embedding models');
     }
 
-    /** @type {Array<any>} */
-    const data = await response.json();
     if (!Array.isArray(data)) {
         throw new Error(`${source} models response must be an array`);
     }
@@ -1461,22 +1447,18 @@ async function createWebLlmEmbeddings(items) {
  * @returns {Promise<{embeddings: Record<string, number[]>, model: string}>} Calculated embeddings
  */
 async function createKoboldCppEmbeddings(items, isQuery = false) {
-    const response = await fetch('/api/backends/kobold/embed', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
+    let data;
+    try {
+        data = await embedKobold({
             items,
             isQuery,
             server: settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.KOBOLDCPP],
-        }),
-    });
-
-    if (!response.ok) {
-        await throwVectorResponseError(response, 'create KoboldCpp embeddings');
+        });
+    } catch (error) {
+        rethrowVectorError(error, 'create KoboldCpp embeddings');
     }
 
-    const data = await response.json();
-    if (!Array.isArray(data.embeddings) || !data.model || data.embeddings.length !== items.length) {
+    if (!Array.isArray(data?.embeddings) || !data.model || data.embeddings.length !== items.length) {
         throw new Error('Invalid response from KoboldCpp embeddings');
     }
 

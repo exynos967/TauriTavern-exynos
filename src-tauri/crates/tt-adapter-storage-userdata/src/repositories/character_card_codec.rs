@@ -8,7 +8,6 @@ use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::png_card_metadata::read_character_data_from_png;
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -134,10 +133,6 @@ pub(crate) fn normalize_character_file_stem(name: &str) -> Result<String, Domain
     }
 
     Ok(normalized)
-}
-
-pub(crate) fn decode_character_png(image_data: &[u8]) -> Result<Character, DomainError> {
-    decode_character(read_character_data_from_png(image_data)?)
 }
 
 pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainError> {

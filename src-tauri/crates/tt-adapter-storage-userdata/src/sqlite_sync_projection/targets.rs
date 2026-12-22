@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use tt_adapter_storage_core::{ALL_PRESET_TYPES, validate_preset_name};
+use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
@@ -9,6 +10,7 @@ use tt_domain::models::script::ScriptScopeKind;
 use tt_ports::sync::SyncProjectedMutation;
 
 use super::scripts::{SCRIPTS_SYNC_PREFIX, is_valid_owner_hash};
+use crate::repositories::character_avatar_outbox::strip_png_extension_ci;
 
 pub(super) const MCP_ZERO_FORK_SYNC_PREFIX: &str = "_tauritavern/extension-store/.tauritavern/mcp";
 pub(super) const MCP_LEGACY_SYNC_PREFIX: &str = "_tauritavern/mcp";
@@ -34,7 +36,7 @@ pub(super) struct NamedJsonTable {
     pub(super) label: &'static str,
 }
 
-pub(super) const NAMED_JSON_TABLES: [NamedJsonTable; 5] = [
+pub(super) const NAMED_JSON_TABLES: [NamedJsonTable; 6] = [
     NamedJsonTable {
         dir: "default-user/groups",
         table: "groups",
@@ -52,6 +54,12 @@ pub(super) const NAMED_JSON_TABLES: [NamedJsonTable; 5] = [
         table: "quick_replies",
         key_col: "name",
         label: "quick_reply",
+    },
+    NamedJsonTable {
+        dir: "default-user/movingUI",
+        table: "moving_ui_presets",
+        key_col: "name",
+        label: "moving_ui_preset",
     },
     NamedJsonTable {
         dir: "_tauritavern/agent-profiles/profiles",
@@ -72,6 +80,9 @@ pub(super) enum SyncTarget<'a> {
     SettingsSection(&'static str),
     NativeSetting(&'static str),
     Secrets,
+    Character {
+        stem: &'a str,
+    },
     Chat {
         kind: &'static str,
         owner_key: &'a str,
@@ -227,6 +238,15 @@ pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
     }
     if relative_path == "default-user/secrets.json" {
         return Some(SyncTarget::Secrets);
+    }
+
+    if let Some(file) = relative_path.strip_prefix("default-user/characters/")
+        && !file.contains('/')
+        && let Some(stem) = strip_png_extension_ci(file)
+        && !stem.is_empty()
+        && validate_path_segment(stem)
+    {
+        return Some(SyncTarget::Character { stem });
     }
 
     if let Some(rest) = relative_path.strip_prefix("default-user/chats/") {
@@ -413,6 +433,7 @@ pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
 
 fn logical_mutation_key(relative_path: &str) -> String {
     match parse_sync_target(relative_path) {
+        Some(SyncTarget::Character { stem }) => format!("character:{stem}"),
         Some(SyncTarget::ChatBackup { file_name }) => {
             let logical = file_name.strip_suffix(".zst").unwrap_or(file_name);
             format!("chat_backup:{logical}")
@@ -424,7 +445,9 @@ fn logical_mutation_key(relative_path: &str) -> String {
 }
 
 fn is_canonical_variant_path(path: &str) -> bool {
-    path.ends_with(".zst") || path.starts_with(MCP_ZERO_FORK_SYNC_PREFIX)
+    path.ends_with(".zst")
+        || path.starts_with(MCP_ZERO_FORK_SYNC_PREFIX)
+        || (path.starts_with("default-user/characters/") && path.ends_with(".png"))
 }
 
 /// Coalesces mutations targeting the same logical SQLite record (notably `.jsonl`
@@ -444,6 +467,11 @@ pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Ve
     for (idx, mutation) in mutations.iter().enumerate() {
         match mutation {
             SyncProjectedMutation::Upsert {
+                relative_path,
+                modified_ms,
+                ..
+            }
+            | SyncProjectedMutation::UpsertStaged {
                 relative_path,
                 modified_ms,
                 ..
@@ -484,14 +512,18 @@ pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Ve
         }
     }
 
-    // Apply parent rows (`agent_runs/run.json`, `world_books`, `mcp_servers` registrations)
-    // before child/overlay rows, then deletes.
+    // Apply parent rows (`characters`, `agent_runs/run.json`, `world_books`, `mcp_servers`
+    // registrations) before child/overlay rows (notably `ScriptScope` so a same-batch
+    // character upsert wipes prior ownership FIRST and then imports fresh synced scripts
+    // without inheriting old device-local approvals), then deletes.
     selected.sort_by_key(|&idx| {
         let priority = match &mutations[idx] {
-            SyncProjectedMutation::Upsert { relative_path, .. } => {
+            SyncProjectedMutation::Upsert { relative_path, .. }
+            | SyncProjectedMutation::UpsertStaged { relative_path, .. } => {
                 match parse_sync_target(relative_path) {
                     Some(
-                        SyncTarget::AgentRunFile {
+                        SyncTarget::Character { .. }
+                        | SyncTarget::AgentRunFile {
                             kind: AgentRunFileKind::RunJson,
                             ..
                         }

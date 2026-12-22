@@ -1,5 +1,5 @@
-import { getRequestHeaders } from '../../../script.js';
 import { oai_settings } from '../../openai.js';
+import { invokeTtsAction } from '../../tauri/ipc/tts-ipc.js';
 import { isValidUrl } from '../../utils.js';
 import { BaseTtsProvider } from './tts-provider-base.js';
 
@@ -77,11 +77,7 @@ export class GoogleNativeTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsVoiceObjects() {
-        const response = await fetch('/api/google/list-native-voices', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({}),
-        });
+        const response = await invokeTtsAction('google/list-native-voices', {});
         if (!response.ok) {
             throw await this.parseJsonError(response);
         }
@@ -107,20 +103,16 @@ export class GoogleNativeTtsProvider extends BaseTtsProvider {
         console.info(`Generating native Google TTS for voice_id ${voiceId}`);
         const useReverseProxy = oai_settings.reverse_proxy && isValidUrl(oai_settings.reverse_proxy);
 
-        const response = await fetch('/api/google/generate-native-tts', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                text,
-                voice: voiceId,
-                model: this.settings.model,
-                api: this.settings.apiType,
-                reverse_proxy: useReverseProxy ? oai_settings.reverse_proxy : '',
-                proxy_password: useReverseProxy ? oai_settings.proxy_password : '',
-                vertexai_auth_mode: oai_settings.vertexai_auth_mode,
-                vertexai_region: oai_settings.vertexai_region,
-                vertexai_express_project_id: oai_settings.vertexai_express_project_id,
-            }),
+        const response = await invokeTtsAction('google/generate-native-tts', {
+            text,
+            voice: voiceId,
+            model: this.settings.model,
+            api: this.settings.apiType,
+            reverse_proxy: useReverseProxy ? oai_settings.reverse_proxy : '',
+            proxy_password: useReverseProxy ? oai_settings.proxy_password : '',
+            vertexai_auth_mode: oai_settings.vertexai_auth_mode,
+            vertexai_region: oai_settings.vertexai_region,
+            vertexai_express_project_id: oai_settings.vertexai_express_project_id,
         });
         if (!response.ok) {
             throw await this.parseJsonError(response);

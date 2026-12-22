@@ -15,7 +15,6 @@ use crate::services::generation_runtime::{
 use crate::services::hashing::hex_lower;
 use tt_contracts::observability::{FetchRewriteTraceDto, PromptProvenanceDto};
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
-use tt_domain::models::claude_model::supports_one_hour_prompt_cache;
 use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 pub(crate) use tt_ports::repositories::chat_completion_repository::{
@@ -93,7 +92,6 @@ pub(crate) fn parse_optional_provenance_value(
 }
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const FIREWORKS_SESSION_HEADER: &str = "x-session-affinity";
-const VERTEXAI_PROMPT_CACHE_SESSION_HEADER: &str = "X-Vertex-Ai-Session-Id";
 const AGENT_STRUCTURAL_BODY_OVERRIDE_KEYS: &[&str] = &[
     "messages",
     "input",
@@ -731,18 +729,28 @@ impl ChatCompletionService {
         };
 
         if prompt_caching::contains_cache_control(&prepared.upstream_payload) {
-            // User-supplied cache_control wins over automatic prompt caching.
-            if let prompt_caching_plan::PromptCachingPlan::VertexClaude { key, .. } = &plan {
-                apply_vertexai_prompt_cache_session_header(&mut prepared.config, key);
+            // User-supplied cache_control wins over automatic prompt caching,
+            // while provider wire headers (e.g. session affinity) still apply.
+            if let Some(cache_scope_key) = plan.cache_scope_key() {
+                self.wire_codec.decorate_prompt_cache_wire_headers(
+                    prepared.source,
+                    &cache_scope_key,
+                    &mut prepared.config,
+                );
             }
             return Ok(());
         }
+
+        self.wire_codec
+            .validate_prompt_cache_ttl(prepared.source, &prepared.endpoint_path, ttl)
+            .map_err(ApplicationError::from)?;
 
         let anchors = prompt_caching::PromptCacheAnchors {
             static_prefix_end_index: hints.static_prefix_end_index,
             history_end_index: hints.history_end_index,
         };
 
+        let cache_scope_key = plan.cache_scope_key();
         match plan {
             prompt_caching_plan::PromptCachingPlan::Claude {
                 key,
@@ -777,8 +785,7 @@ impl ChatCompletionService {
                     );
                 prepared.prompt_digests = Some((key, snapshot));
             }
-            prompt_caching_plan::PromptCachingPlan::VertexClaude { key, model } => {
-                ensure_vertexai_claude_prompt_cache_ttl(ttl, &model)?;
+            prompt_caching_plan::PromptCachingPlan::ExplicitClaude { key } => {
                 let previous = self
                     .prompt_cache_repository
                     .load_prompt_digests(key.clone())
@@ -790,51 +797,27 @@ impl ChatCompletionService {
                     ttl,
                     anchors,
                 );
-                apply_vertexai_prompt_cache_session_header(&mut prepared.config, &key);
                 prepared.prompt_digests = Some((key, snapshot));
             }
-            prompt_caching_plan::PromptCachingPlan::NanoGptClaude => {
-                apply_nanogpt_claude_cache_control(&mut prepared.upstream_payload, ttl);
+            prompt_caching_plan::PromptCachingPlan::StatelessWire => {
+                self.wire_codec.apply_stateless_prompt_cache(
+                    prepared.source,
+                    ttl,
+                    &mut prepared.upstream_payload,
+                );
             }
+        }
+
+        if let Some(cache_scope_key) = cache_scope_key {
+            self.wire_codec.decorate_prompt_cache_wire_headers(
+                prepared.source,
+                &cache_scope_key,
+                &mut prepared.config,
+            );
         }
 
         Ok(())
     }
-}
-
-fn ensure_vertexai_claude_prompt_cache_ttl(ttl: &str, model: &str) -> Result<(), ApplicationError> {
-    if ttl == "1h" && !supports_one_hour_prompt_cache(model) {
-        return Err(ApplicationError::ValidationError(format!(
-            "Google Vertex AI Claude model {model} does not support 1h prompt cache TTL; use 5m or disable prompt caching."
-        )));
-    }
-
-    Ok(())
-}
-
-fn apply_vertexai_prompt_cache_session_header(
-    config: &mut ChatCompletionApiConfig,
-    key: &PromptCacheKey,
-) {
-    if !is_vertexai_global_location_base_url(&config.base_url)
-        || has_configured_header(config, VERTEXAI_PROMPT_CACHE_SESSION_HEADER)
-    {
-        return;
-    }
-
-    let digest_input = format!("{}|{:?}", config.base_url.trim(), key);
-    let digest = Sha256::digest(digest_input.as_bytes());
-    let session_id = format!("tt-pc-{}", &hex_lower(&digest)[..32]);
-    config
-        .extra_headers
-        .insert(VERTEXAI_PROMPT_CACHE_SESSION_HEADER.to_string(), session_id);
-}
-
-fn is_vertexai_global_location_base_url(base_url: &str) -> bool {
-    base_url
-        .trim()
-        .to_ascii_lowercase()
-        .contains("/locations/global")
 }
 
 fn has_configured_header(config: &ChatCompletionApiConfig, header_name: &str) -> bool {
@@ -904,109 +887,19 @@ fn resolve_status_model_list_source(
         .model_list_source())
 }
 
-fn apply_nanogpt_claude_cache_control(payload: &mut Value, ttl: &str) -> bool {
-    let is_claude = payload
-        .as_object()
-        .and_then(|object| object.get("model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(prompt_caching_plan::is_nanogpt_claude_model_name);
-    if !is_claude {
-        return false;
-    }
-
-    let Some(object) = payload.as_object_mut() else {
-        return false;
-    };
-
-    object.insert(
-        "cache_control".to_string(),
-        json!({
-            "enabled": true,
-            "ttl": ttl,
-        }),
-    );
-
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
     use super::{
         AdditionalParameters, ChatCompletionService, apply_chat_session_header,
-        apply_nanogpt_claude_cache_control, apply_vertexai_prompt_cache_session_header,
-        ensure_vertexai_claude_prompt_cache_ttl, resolve_status_model_list_source,
+        resolve_status_model_list_source,
     };
     use tt_ports::repositories::chat_completion_repository::{
         AnthropicBetaHeaderMode, CHAT_COMPLETION_PROVIDER_STATE_FIELD, ChatCompletionApiConfig,
         ChatCompletionSource,
     };
     use tt_ports::repositories::prompt_cache_repository::PromptCacheKey;
-
-    #[test]
-    fn nanogpt_claude_cache_control_is_inserted_for_claude_models() {
-        let mut payload = json!({
-            "model": "anthropic/claude-3-5-sonnet-latest",
-            "messages": [{"role": "user", "content": "hello"}]
-        });
-
-        assert!(apply_nanogpt_claude_cache_control(&mut payload, "5m"));
-
-        assert_eq!(
-            payload
-                .get("cache_control")
-                .and_then(Value::as_object)
-                .and_then(|cache_control| cache_control.get("enabled"))
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            payload
-                .get("cache_control")
-                .and_then(Value::as_object)
-                .and_then(|cache_control| cache_control.get("ttl"))
-                .and_then(Value::as_str),
-            Some("5m")
-        );
-    }
-
-    #[test]
-    fn vertexai_claude_rejects_one_hour_cache_for_old_models() {
-        let error = ensure_vertexai_claude_prompt_cache_ttl("1h", "claude-3-7-sonnet@20250219")
-            .expect_err("old model should reject 1h ttl");
-
-        assert!(error.to_string().contains("does not support 1h"));
-        ensure_vertexai_claude_prompt_cache_ttl("1h", "claude-sonnet-4-5@20250929")
-            .expect("modern model should allow 1h ttl");
-    }
-
-    #[test]
-    fn vertexai_global_prompt_cache_adds_session_header() {
-        let mut config = ChatCompletionApiConfig {
-            base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global"
-                .to_string(),
-            user_configured_endpoint: false,
-            api_key: String::new(),
-            authorization_header: None,
-            vertexai_service_account_json: None,
-            extra_headers: Default::default(),
-            additional_headers: Default::default(),
-            anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
-            aws_bedrock_custom_response_path: None,
-            aws_bedrock_custom_stream_path: None,
-            provenance: None,
-            fetch_rewrite: None,
-        };
-        let key = PromptCacheKey::VertexAiClaude {
-            scope: "scope".to_string(),
-        };
-
-        apply_vertexai_prompt_cache_session_header(&mut config, &key);
-
-        assert!(config.extra_headers.contains_key("X-Vertex-Ai-Session-Id"));
-    }
 
     #[test]
     fn chat_sessions_derive_their_headers_from_the_stable_chat_id() {
@@ -1615,5 +1508,288 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], Some(ir_messages));
         assert_eq!(recorded[1], None);
+    }
+
+    #[tokio::test]
+    async fn prompt_caching_delegates_ttl_validation_wire_headers_and_stateless_cache_to_wire_codec()
+     {
+        use std::borrow::Cow;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        use async_trait::async_trait;
+        use tt_contracts::observability::{RequestDescriptionDto, RequestTransportDto};
+        use tt_domain::errors::DomainError;
+        use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+        use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
+        use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+        use tt_ports::repositories::chat_completion_repository::{
+            ChatCompletionRepository, ChatCompletionRepositoryGenerateResponse,
+            ChatCompletionStreamDelta, ChatCompletionWireCodec, ChatCompletionWirePayloadRequest,
+            EncodedWirePayload, GenerationCall, WireRequest,
+        };
+        use tt_ports::repositories::prompt_cache_repository::{
+            PromptCacheRepository, PromptDigestSnapshot,
+        };
+
+        use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
+        use crate::services::agent_run_retention_test_support::TestSettingsRepository;
+        use crate::services::generation_runtime::GenerationRuntime;
+
+        struct CaptureDescribeRepo {
+            seen_extra_headers: StdMutex<Vec<std::collections::HashMap<String, String>>>,
+        }
+
+        #[async_trait]
+        impl ChatCompletionRepository for CaptureDescribeRepo {
+            async fn list_models(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+            ) -> Result<Value, DomainError> {
+                unreachable!()
+            }
+
+            async fn generate(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+                _endpoint_path: &str,
+                _payload: &Value,
+            ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+                unreachable!()
+            }
+
+            async fn generate_stream(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+                _endpoint_path: &str,
+                _payload: &Value,
+                _sender: GenerationStreamSender,
+                _cancel: GenerationCancelReceiver,
+            ) -> Result<(), DomainError> {
+                unreachable!()
+            }
+
+            async fn generate_with_deltas(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+                _endpoint_path: &str,
+                _payload: &Value,
+                _on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+            ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+                unreachable!()
+            }
+
+            async fn close_provider_session(&self, _session_id: &str) {}
+
+            fn describe_request<'a>(
+                &self,
+                _source: ChatCompletionSource,
+                config: &ChatCompletionApiConfig,
+                endpoint_path: &str,
+                payload: &'a Value,
+                _call: GenerationCall,
+            ) -> Result<WireRequest<'a>, DomainError> {
+                self.seen_extra_headers
+                    .lock()
+                    .unwrap()
+                    .push(config.extra_headers.clone());
+                Ok(WireRequest {
+                    http: RequestDescriptionDto {
+                        transport: RequestTransportDto::Http,
+                        method: "POST".to_string(),
+                        url: format!("{}{endpoint_path}", config.base_url),
+                        headers: Vec::new(),
+                    },
+                    body: Cow::Borrowed(payload),
+                })
+            }
+        }
+
+        struct NoopPromptCacheRepo;
+
+        #[async_trait]
+        impl PromptCacheRepository for NoopPromptCacheRepo {
+            async fn load_prompt_digests(
+                &self,
+                _key: PromptCacheKey,
+            ) -> Result<Option<PromptDigestSnapshot>, DomainError> {
+                Ok(None)
+            }
+
+            async fn save_prompt_digests(
+                &self,
+                _key: PromptCacheKey,
+                _snapshot: PromptDigestSnapshot,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct HookRecordingCodec {
+            validated: StdMutex<Vec<(ChatCompletionSource, String, String)>>,
+            decorated: StdMutex<Vec<(ChatCompletionSource, String)>>,
+            stateless_applied: StdMutex<Vec<(ChatCompletionSource, String)>>,
+            reject_1h: bool,
+        }
+
+        impl ChatCompletionWireCodec for HookRecordingCodec {
+            fn encode_request(
+                &self,
+                request: ChatCompletionWirePayloadRequest,
+            ) -> Result<EncodedWirePayload, DomainError> {
+                let endpoint_path = match request.source {
+                    ChatCompletionSource::VertexAi => {
+                        "/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict"
+                            .to_string()
+                    }
+                    _ => "/chat/completions".to_string(),
+                };
+                Ok(EncodedWirePayload {
+                    endpoint_path,
+                    body: Value::Object(request.payload),
+                })
+            }
+
+            fn validate_prompt_cache_ttl(
+                &self,
+                source: ChatCompletionSource,
+                endpoint_path: &str,
+                ttl: &str,
+            ) -> Result<(), DomainError> {
+                self.validated.lock().unwrap().push((
+                    source,
+                    endpoint_path.to_string(),
+                    ttl.to_string(),
+                ));
+                if self.reject_1h && ttl == "1h" {
+                    return Err(DomainError::InvalidData(
+                        "codec rejected 1h ttl".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+
+            fn decorate_prompt_cache_wire_headers(
+                &self,
+                source: ChatCompletionSource,
+                cache_scope_key: &str,
+                config: &mut ChatCompletionApiConfig,
+            ) {
+                self.decorated
+                    .lock()
+                    .unwrap()
+                    .push((source, cache_scope_key.to_string()));
+                config
+                    .extra_headers
+                    .insert("X-Codec-Cache-Header".to_string(), "attached".to_string());
+            }
+
+            fn apply_stateless_prompt_cache(
+                &self,
+                source: ChatCompletionSource,
+                ttl: &str,
+                upstream_payload: &mut Value,
+            ) -> bool {
+                self.stateless_applied
+                    .lock()
+                    .unwrap()
+                    .push((source, ttl.to_string()));
+                if let Some(obj) = upstream_payload.as_object_mut() {
+                    obj.insert(
+                        "cache_control".to_string(),
+                        json!({ "enabled": true, "ttl": ttl }),
+                    );
+                    return true;
+                }
+                false
+            }
+        }
+
+        let settings_repo = TestSettingsRepository::new();
+        let mut settings = TauriTavernSettings::default();
+        settings.models.claude.prompt_cache_ttl = PromptCacheTtl::OneHour;
+        settings_repo.store_tauritavern_settings(settings).await;
+
+        let codec = Arc::new(HookRecordingCodec {
+            reject_1h: false,
+            ..Default::default()
+        });
+        let repo = Arc::new(CaptureDescribeRepo {
+            seen_extra_headers: StdMutex::new(Vec::new()),
+        });
+        let service = ChatCompletionService::new(
+            repo.clone(),
+            codec.clone(),
+            Arc::new(crate::test_support::TestSecretRepository::always("secret")),
+            settings_repo.clone(),
+            Arc::new(NoopPromptCacheRepo),
+            Arc::new(GenerationRuntime::new(None, false)),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+
+        let nanogpt_dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
+                "chat_completion_source": "nanogpt",
+                "model": "anthropic/claude-sonnet-4-5",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        );
+        let nanogpt_preview = service.preview_request(nanogpt_dto).await.unwrap();
+        assert_eq!(
+            nanogpt_preview.payload["cache_control"],
+            json!({ "enabled": true, "ttl": "1h" })
+        );
+        assert_eq!(
+            codec.stateless_applied.lock().unwrap().as_slice(),
+            &[(ChatCompletionSource::NanoGpt, "1h".to_string())]
+        );
+
+        let vertex_dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
+                "chat_completion_source": "vertexai",
+                "reverse_proxy": "https://proxy.example.com/projects/p/locations/global",
+                "model": "claude-3-7-sonnet@20250219",
+                "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }]
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        );
+        service.preview_request(vertex_dto.clone()).await.unwrap();
+        assert_eq!(codec.decorated.lock().unwrap().len(), 1);
+        assert_eq!(
+            repo.seen_extra_headers
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|h| h.get("X-Codec-Cache-Header"))
+                .map(String::as_str),
+            Some("attached")
+        );
+
+        let rejecting_service = ChatCompletionService::new(
+            repo,
+            Arc::new(HookRecordingCodec {
+                reject_1h: true,
+                ..Default::default()
+            }),
+            Arc::new(crate::test_support::TestSecretRepository::always("secret")),
+            settings_repo,
+            Arc::new(NoopPromptCacheRepo),
+            Arc::new(GenerationRuntime::new(None, false)),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+        let err = rejecting_service
+            .preview_request(vertex_dto)
+            .await
+            .expect_err("wire codec TTL rejection must surface as validation error");
+        assert!(err.to_string().contains("codec rejected 1h ttl"));
     }
 }

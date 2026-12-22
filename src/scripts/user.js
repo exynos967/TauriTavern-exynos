@@ -1,8 +1,14 @@
-import { getRequestHeaders } from '../script.js';
 import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { renderTemplateAsync } from './templates.js';
 import { humanFileSize } from './utils.js';
-import { flushLifecycleState } from '../tauri/main/services/lifecycle/lifecycle-flush-service.js';
+import { extractErrorText } from './util/command-error-utils.js';
+import { exportUserBackupArchive } from './tauri/ipc/archive-export-ipc.js';
+import {
+    getSettingsSnapshots,
+    loadSettingsSnapshot,
+    makeSettingsSnapshot,
+    restoreSettingsSnapshot,
+} from './tauri/ipc/settings-ipc.js';
 import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 /**
@@ -36,39 +42,17 @@ export function getCurrentUserHandle() {
     return currentUser?.handle || 'default-user';
 }
 
-async function readBackupFailureMessage(response) {
-    const text = await response.text();
-    try {
-        const data = JSON.parse(text);
-        return data?.error || data?.message || 'Unknown error';
-    } catch {
-        return text || 'Unknown error';
-    }
-}
-
 /**
- * Backup user data via the host `/api/users/backup` contract.
+ * Backup user data via host archive-export IPC.
  * @param {string} [handle]
  * @param {function} [callback]
  * @returns {Promise<void>}
  */
 export async function backupUserData(handle = getCurrentUserHandle(), callback = () => {}) {
     try {
-        await flushLifecycleState('user-backup');
         toastr.info('Please wait while the backup is prepared.', 'Backup Requested');
-        const response = await fetch('/api/users/backup', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ handle }),
-        });
+        const payload = await exportUserBackupArchive(handle);
 
-        if (!response.ok) {
-            const errorMessage = await readBackupFailureMessage(response);
-            toastr.error(errorMessage, 'Failed to backup user data');
-            throw new Error('Failed to backup user data');
-        }
-
-        const payload = await response.json();
         if (payload?.includes_secrets === false) {
             toastr.warning('The backup will not include secrets because Allow Keys Exposure is disabled in TauriTavern Settings.', 'Secrets Not Included');
         }
@@ -76,6 +60,8 @@ export async function backupUserData(handle = getCurrentUserHandle(), callback =
             toastr.success('User backup exported.', 'Backup Complete');
         }
     } catch (error) {
+        const errorMessage = extractErrorText(error) || 'Unknown error';
+        toastr.error(errorMessage, 'Failed to backup user data');
         console.error('Error backing up user data:', error);
     } finally {
         callback();
@@ -95,16 +81,11 @@ async function restoreSnapshot(name, callback) {
             throw new Error('Restore snapshot cancelled');
         }
 
-        const response = await fetch('/api/settings/restore-snapshot', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name }),
-        });
-
-        if (!response.ok) {
-            const data = await response.json();
-            toastr.error(data.error || 'Unknown error', 'Failed to restore snapshot');
-            throw new Error('Failed to restore snapshot');
+        try {
+            await restoreSettingsSnapshot(name);
+        } catch (error) {
+            toastr.error(extractErrorText(error) || 'Unknown error', 'Failed to restore snapshot');
+            throw new Error('Failed to restore snapshot', { cause: error });
         }
 
         callback();
@@ -115,39 +96,18 @@ async function restoreSnapshot(name, callback) {
 
 async function loadSnapshotContent(name) {
     try {
-        const response = await fetch('/api/settings/load-snapshot', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name }),
-        });
-
-        if (!response.ok) {
-            const data = await response.json();
-            toastr.error(data.error || 'Unknown error', 'Failed to load snapshot content');
-            throw new Error('Failed to load snapshot content');
-        }
-
-        return response.text();
+        return await loadSettingsSnapshot(name);
     } catch (error) {
+        toastr.error(extractErrorText(error) || 'Unknown error', 'Failed to load snapshot content');
         console.error('Error loading snapshot content:', error);
     }
 }
 
 async function getSnapshots() {
     try {
-        const response = await fetch('/api/settings/get-snapshots', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-
-        if (!response.ok) {
-            const data = await response.json();
-            toastr.error(data.error || 'Unknown error', 'Failed to get settings snapshots');
-            throw new Error('Failed to get settings snapshots');
-        }
-
-        return response.json();
+        return await getSettingsSnapshots();
     } catch (error) {
+        toastr.error(extractErrorText(error) || 'Unknown error', 'Failed to get settings snapshots');
         console.error('Error getting settings snapshots:', error);
         return [];
     }
@@ -155,20 +115,11 @@ async function getSnapshots() {
 
 async function makeSnapshot(callback) {
     try {
-        const response = await fetch('/api/settings/make-snapshot', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-
-        if (!response.ok) {
-            const data = await response.json();
-            toastr.error(data.error || 'Unknown error', 'Failed to make snapshot');
-            throw new Error('Failed to make snapshot');
-        }
-
+        await makeSettingsSnapshot();
         toastr.success('Snapshot created successfully', 'Snapshot Created');
         callback();
     } catch (error) {
+        toastr.error(extractErrorText(error) || 'Unknown error', 'Failed to make snapshot');
         console.error('Error making snapshot:', error);
     }
 }

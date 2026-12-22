@@ -1,6 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -8,24 +10,34 @@ use tokio::fs;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::png_card_metadata::{
-    is_png_bytes, read_character_data_from_png, read_character_data_from_png_file,
+    CharacterPngReadOutcome, is_png_bytes, read_character_data_from_png,
+    read_character_data_from_png_classified, strip_character_data_from_png,
     write_character_data_to_png,
+};
+use crate::repositories::character_avatar_outbox::{
+    StagedAvatarFile, avatar_stem, canonical_character_avatar, enqueue_pending_avatar_delete_in_tx,
+    enqueue_pending_avatar_write_in_tx, enqueue_pending_avatar_write_verified_in_tx,
+    ensure_no_pending_character_avatars_in_conn, has_pending_character_avatar_op_for,
+    has_pending_character_avatar_ops, list_character_png_files_ci_blocking,
+    next_character_revision_in_tx, raise_character_revision_watermark_in_tx,
+    read_consistent_character_snapshot_async, reconcile_pending_character_avatars_async,
+    stage_avatar_temp_file_async, wipe_character_ownership_in_tx,
+    with_consistent_character_avatars_blocking,
 };
 use crate::repositories::character_card_codec::{
     CharacterImportMode, ImportedCharacterCard, PLACEHOLDER_AVATAR_PNG, decode_character,
-    decode_character_png, file_ctime_millis, file_modified_millis, normalize_character_file_stem,
+    file_ctime_millis, file_modified_millis, normalize_character_file_stem,
     normalize_preserved_file_stem, parse_imported_character_json, prepare_imported_card,
     prepare_imported_character_for_storage, resolve_import_base_stem,
 };
 use tt_adapter_storage_core::chat_directory_identity::sanitize_chat_dir_key;
-use tt_adapter_storage_core::file_system::{
-    list_files_with_extension, replace_file, unique_temp_path,
-};
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
-use tt_adapter_storage_core::sqlite::rusqlite::{Connection, TransactionBehavior, params};
+use tt_adapter_storage_core::sqlite::rusqlite::{
+    Connection, Transaction, TransactionBehavior, params,
+};
 use tt_adapter_storage_core::sqlite::{
-    SqliteLibrary, character_replace_quarantine_key, exec, map_sqlite_error, now_epoch_ms,
-    query_optional, query_vec,
+    CHARACTER_REPLACE_QUARANTINE_PREFIX, SqliteLibrary, character_replace_quarantine_key, exec,
+    map_sqlite_error, now_epoch_ms, query_optional, query_vec,
 };
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
@@ -35,171 +47,12 @@ use tt_domain::models::script::{ScriptScopeKind, normalize_script_owner};
 use tt_ports::avatar_images::{AvatarImageProcessor, ImageCrop};
 use tt_ports::repositories::character_repository::{
     CHARACTER_CREATE_WARNING_AVATAR_IMPORT_FAILED, CharacterChat, CharacterCreateResult,
-    CharacterCreateWarning, CharacterRepository,
+    CharacterCreateWarning, CharacterExportSnapshot, CharacterRepository,
 };
 
-const DEFAULT_HOT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_HOT_CACHE_MAX_ENTRIES: usize = 64;
-
-#[derive(Clone)]
-struct HotCacheEntry {
-    png_size: i64,
-    png_mtime_ms: i64,
-    chat_size: u64,
-    date_last_chat: i64,
-    character: Arc<Character>,
-    serialized_json: Option<Arc<String>>,
-    approx_bytes: usize,
-    seq: u64,
-}
-
-struct CharacterHotCache {
-    entries: HashMap<String, HotCacheEntry>,
-    max_entries: usize,
-    max_bytes: usize,
-    total_bytes: usize,
-    next_seq: u64,
-}
-
-impl CharacterHotCache {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            max_entries,
-            max_bytes,
-            total_bytes: 0,
-            next_seq: 0,
-        }
-    }
-
-    fn estimate_character_bytes(character: &Character) -> usize {
-        let json_len = character.json_data.as_ref().map_or(0, String::len);
-        let book_len = character
-            .data
-            .character_book
-            .as_ref()
-            .map_or(0, |b| b.get().len());
-        512 + json_len + book_len + character.description.len() + character.first_mes.len()
-    }
-
-    fn get(
-        &mut self,
-        name: &str,
-        png_size: i64,
-        png_mtime_ms: i64,
-        chat_size: u64,
-        date_last_chat: i64,
-    ) -> Option<(Arc<Character>, Option<Arc<String>>)> {
-        let seq = {
-            self.next_seq = self.next_seq.wrapping_add(1);
-            self.next_seq
-        };
-        let entry = self.entries.get_mut(name)?;
-        if entry.png_size != png_size
-            || entry.png_mtime_ms != png_mtime_ms
-            || entry.chat_size != chat_size
-            || entry.date_last_chat != date_last_chat
-        {
-            return None;
-        }
-        entry.seq = seq;
-        Some((Arc::clone(&entry.character), entry.serialized_json.clone()))
-    }
-
-    fn insert(
-        &mut self,
-        name: String,
-        png_size: i64,
-        png_mtime_ms: i64,
-        chat_size: u64,
-        date_last_chat: i64,
-        character: Arc<Character>,
-    ) {
-        self.remove(&name);
-        let approx_bytes = Self::estimate_character_bytes(&character);
-        if approx_bytes > self.max_bytes {
-            return;
-        }
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let entry = HotCacheEntry {
-            png_size,
-            png_mtime_ms,
-            chat_size,
-            date_last_chat,
-            character,
-            serialized_json: None,
-            approx_bytes,
-            seq: self.next_seq,
-        };
-        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-        self.entries.insert(name, entry);
-        self.evict_if_needed();
-    }
-
-    fn attach_json(
-        &mut self,
-        name: &str,
-        character: &Arc<Character>,
-        serialized_json: Arc<String>,
-    ) -> bool {
-        let json_bytes = serialized_json.len();
-        let Some(entry) = self.entries.get(name) else {
-            return false;
-        };
-        if !Arc::ptr_eq(&entry.character, character) {
-            return false;
-        }
-        let prev_json_bytes = entry.serialized_json.as_ref().map_or(0, |s| s.len());
-        let new_entry_bytes = entry
-            .approx_bytes
-            .saturating_sub(prev_json_bytes)
-            .saturating_add(json_bytes);
-        if new_entry_bytes > self.max_bytes {
-            return false;
-        }
-        let delta_added = json_bytes.saturating_sub(prev_json_bytes);
-        let delta_removed = prev_json_bytes.saturating_sub(json_bytes);
-        if let Some(entry) = self.entries.get_mut(name) {
-            entry.serialized_json = Some(serialized_json);
-            entry.approx_bytes = new_entry_bytes;
-            self.next_seq = self.next_seq.wrapping_add(1);
-            entry.seq = self.next_seq;
-        }
-        self.total_bytes = self
-            .total_bytes
-            .saturating_add(delta_added)
-            .saturating_sub(delta_removed);
-        self.evict_if_needed();
-        self.entries
-            .get(name)
-            .is_some_and(|e| Arc::ptr_eq(&e.character, character) && e.serialized_json.is_some())
-    }
-
-    fn remove(&mut self, name: &str) {
-        if let Some(removed) = self.entries.remove(name) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.total_bytes = 0;
-    }
-
-    fn evict_if_needed(&mut self) {
-        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.remove(&oldest_key);
-        }
-    }
-}
+/// `schema_meta` flag recording that legacy disk PNG character metadata (and any pre-v9
+/// replace quarantine markers) have been reconciled into SQLite sole truth.
+pub const META_CHARACTERS_SQLITE_TRUTH_MIGRATED: &str = "characters_sqlite_truth_migrated_v9";
 
 struct CreateAvatarCarrier {
     image_data: Vec<u8>,
@@ -218,26 +71,18 @@ pub(crate) struct CharacterDbRow {
     pub(crate) png_ctime_ms: i64,
 }
 
-struct DiskPngStat {
-    stem: String,
-    avatar: String,
-    path: PathBuf,
-    png_size: i64,
-    png_mtime_ms: i64,
-    png_ctime_ms: i64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CharacterWriteMode {
     /// Updating card JSON/avatar for an already-existing character.
     UpdateExisting,
     /// Creating a brand-new character (`import_character` New, `create_with_avatar`, `duplicate`):
-    /// atomically verifies inside SQLite Immediate tx that no prior character row, replace
+    /// atomically verifies inside SQLite Immediate tx that no prior character row, legacy replace
     /// quarantine marker, orphaned character script/approval, or script seed state occupies
     /// `stem` (P1-R10-08).
     NewAsset,
-    /// Replacing an existing character: atomically upserts the row AND wipes prior character
-    /// scripts, approvals, seed state, and replace quarantine marker in one Immediate tx.
+    /// Replacing an existing character: atomically verifies target exists, upserts the row, AND
+    /// wipes prior character scripts, approvals, seed state, and any legacy replace quarantine
+    /// marker in one Immediate tx.
     Replace,
 }
 
@@ -248,23 +93,93 @@ fn avatar_import_warning(message: impl Into<String>) -> CharacterCreateWarning {
     }
 }
 
-/// SQLite-indexed character repository.
+/// Projects all authoritative SQLite character rows into SillyTavern-compatible PNG bytes
+/// (`characters/<stem>.png` with `chara` and `ccv3` `tEXt` chunks) for user backup archives.
 ///
-/// Physical PNG avatar files remain in `default-user/characters/*.png` so native
-/// `<img src="/characters/...">` requests stay zero-copy, while all shallow/full
-/// metadata indexes and chat statistics queries are served from `SqliteLibrary`
-/// without any cross-repository coupling to `ChatRepository`.
+/// Reconciles any durable pending avatar publishes first and fails closed if any remain
+/// unpublished so backup archives never combine new metadata with stale disk avatars.
+pub fn export_character_structured_files(
+    library: &SqliteLibrary,
+    characters_dir: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, DomainError> {
+    with_consistent_character_avatars_blocking(library, characters_dir, None, || {
+        let rows: Vec<(String, String)> = library.with_read(|conn| {
+            ensure_no_pending_character_avatars_in_conn(conn, None)?;
+            query_vec(
+                conn,
+                "SELECT avatar, full_card_json FROM characters ORDER BY avatar ASC",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                [
+                    "Prepare export character rows",
+                    "Query export character rows",
+                    "Read export character row",
+                ],
+            )
+        })?;
+
+        let mut seen_paths = BTreeSet::<String>::new();
+        let mut files = Vec::with_capacity(rows.len());
+        for (avatar, full_card_json) in rows {
+            let stem = avatar_stem(&avatar);
+            if stem.is_empty() || !validate_path_segment(stem) {
+                tracing::warn!(
+                    avatar = %avatar,
+                    "Skipping character with invalid avatar stem during user backup export"
+                );
+                continue;
+            }
+            let rel_path = format!("characters/{stem}.png");
+            if !seen_paths.insert(rel_path.clone()) {
+                return Err(DomainError::Conflict(format!(
+                    "Duplicate case-variant character rows map to `{rel_path}` during backup export"
+                )));
+            }
+            let png_bytes =
+                project_character_png_bytes_blocking(characters_dir, stem, &full_card_json)?;
+            files.push((rel_path, png_bytes));
+        }
+        Ok(files)
+    })
+}
+
+pub(crate) fn project_character_png_bytes_blocking(
+    characters_dir: &Path,
+    stem: &str,
+    full_card_json: &str,
+) -> Result<Vec<u8>, DomainError> {
+    let disk_path = characters_dir.join(format!("{stem}.png"));
+    let avatar_bytes = match std::fs::read(&disk_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => PLACEHOLDER_AVATAR_PNG.to_vec(),
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to read character avatar PNG {}: {error}",
+                disk_path.display()
+            )));
+        }
+    };
+    write_character_data_to_png(&avatar_bytes, full_card_json)
+}
+
+/// SQLite-authoritative character repository.
+///
+/// SQLite `characters` is the sole source of truth for character metadata and existence.
+/// Physical PNG files under `default-user/characters/<stem>.png` store ONLY pure avatar images
+/// (zero `chara`/`ccv3` chunks) so native `<img src="/characters/...">` requests stay zero-copy
+/// while metadata edits, reads, lists, and replacements perform zero disk PNG metadata re-encoding.
 pub struct SqliteCharacterRepository {
     library: Arc<SqliteLibrary>,
     #[cfg(test)]
-    pub(super) blocked_rename_source: Option<PathBuf>,
+    pub(super) before_rename_sql_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) after_duplicate_snapshot_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     characters_dir: PathBuf,
     default_avatar_path: PathBuf,
     avatar_images: Arc<dyn AvatarImageProcessor>,
-    hot_cache: Arc<Mutex<CharacterHotCache>>,
-    /// Per-stem async mutex synchronizing replace, quarantine reconciliation, rename, delete,
-    /// and reads so a concurrent reader can NEVER clear an in-flight replace quarantine marker
-    /// before the replacement PNG lands on disk (P1-R8-08, P1-R8-09).
+    migrated_checked: AtomicBool,
+    migration_gate: Mutex<()>,
+    /// Per-stem async mutex serializing mutations and reads on the same canonical character stem.
     stem_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
@@ -278,14 +193,14 @@ impl SqliteCharacterRepository {
         Self {
             library,
             #[cfg(test)]
-            blocked_rename_source: None,
+            before_rename_sql_hook: None,
+            #[cfg(test)]
+            after_duplicate_snapshot_hook: None,
             characters_dir,
             default_avatar_path,
             avatar_images,
-            hot_cache: Arc::new(Mutex::new(CharacterHotCache::new(
-                DEFAULT_HOT_CACHE_MAX_ENTRIES,
-                DEFAULT_HOT_CACHE_MAX_BYTES,
-            ))),
+            migrated_checked: AtomicBool::new(false),
+            migration_gate: Mutex::new(()),
             stem_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -315,20 +230,692 @@ impl SqliteCharacterRepository {
         mutex.lock_owned().await
     }
 
-    fn try_lock_stem(&self, stem: &str) -> Option<OwnedMutexGuard<()>> {
-        let key = Self::canonical_lock_key(stem);
-        let mutex = {
-            let mut map = self
-                .stem_locks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    async fn lock_stems_ordered(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
+        let key_a = Self::canonical_lock_key(a);
+        let key_b = Self::canonical_lock_key(b);
+        if key_a == key_b {
+            return (self.lock_stem(&key_a).await, None);
+        }
+        let (first, second) = if key_a < key_b {
+            (key_a, key_b)
+        } else {
+            (key_b, key_a)
         };
-        mutex.try_lock_owned().ok()
+        let g1 = self.lock_stem(&first).await;
+        let g2 = self.lock_stem(&second).await;
+        (g1, Some(g2))
+    }
+
+    /// One-time idempotent v8 -> v9 migration reconciling any legacy pre-v9 replace quarantine
+    /// markers and importing any legacy disk PNG character metadata into SQLite sole truth.
+    ///
+    /// Once completed, steady-state reads hit the `AtomicBool` fast path with ZERO extra SQLite
+    /// queries and ZERO disk syscalls.
+    pub async fn migrate_legacy_disk_characters(&self) -> Result<usize, DomainError> {
+        if self.migrated_checked.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let _gate = self.migration_gate.lock().await;
+        if self.migrated_checked.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+
+        let already_migrated: bool = self
+            .library
+            .read_async(|conn| {
+                let flag: Option<String> = query_optional(
+                    conn,
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
+                    |r| r.get(0),
+                    "Check character SQLite truth migration flag",
+                )?;
+                Ok(flag.as_deref() == Some("1"))
+            })
+            .await?;
+        if already_migrated {
+            // Even after v9 migration has completed, always replay any durable pending
+            // character avatar operations left behind by a prior crash or disk failure
+            // before marking this repository instance ready.
+            reconcile_pending_character_avatars_async(&self.library, &self.characters_dir, None)
+                .await?;
+            self.migrated_checked.store(true, Ordering::Release);
+            return Ok(0);
+        }
+
+        // 0. Before re-scanning disk on a fresh or retried v9 migration, recover any interrupted
+        //    migration claims and drain any non-conflicted pending ops queued by an earlier run.
+        reconcile_pending_character_avatars_async(&self.library, &self.characters_dir, None)
+            .await?;
+
+        let mut migrated_count = 0usize;
+
+        // 1. Reconcile any legacy pre-v9 `character_replace_in_progress:*` quarantine markers.
+        let legacy_markers: Vec<(String, String)> = self
+            .library
+            .read_async(|conn| {
+                query_vec(
+                    conn,
+                    "SELECT key, value FROM schema_meta
+                     WHERE key LIKE 'character_replace_in_progress:%'
+                     ORDER BY key ASC",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    [
+                        "Prepare legacy character quarantine query",
+                        "Query legacy character quarantine markers",
+                        "Read legacy character quarantine marker",
+                    ],
+                )
+            })
+            .await?;
+
+        for (marker_key, prev_sha) in legacy_markers {
+            let Some(stem) = marker_key.strip_prefix(CHARACTER_REPLACE_QUARANTINE_PREFIX) else {
+                continue;
+            };
+            let _stem_guard = self.lock_stem(stem).await;
+            let canonical_owner = Self::canonical_script_owner(stem);
+            let canonical_marker_key = character_replace_quarantine_key(&canonical_owner);
+
+            let disk_state = match self.get_character_path(stem) {
+                Ok(path) => match fs::read(&path).await {
+                    Ok(bytes) => {
+                        let stat = Self::stat_png(&path).await?;
+                        Some((bytes, stat))
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(DomainError::InternalError(format!(
+                            "Failed to read character PNG during v9 migration for `{stem}`: {error}"
+                        )));
+                    }
+                },
+                Err(_) => None,
+            };
+
+            match disk_state {
+                Some((disk_bytes, (png_size, png_mtime_ms, png_ctime_ms)))
+                    if sha256_hex(&disk_bytes) != prev_sha =>
+                {
+                    let decoded_card = read_character_data_from_png(&disk_bytes)
+                        .and_then(|card_json| {
+                            let decoded = decode_character(card_json.clone())?;
+                            Ok((decoded, card_json))
+                        })
+                        .ok();
+                    let stem_owned = stem.to_owned();
+                    let avatar = format!("{stem}.png");
+                    let owner_key = Self::owner_key(stem);
+                    let marker_del = marker_key.clone();
+                    let canonical_marker_del = canonical_marker_key.clone();
+                    let upserted = self
+                        .library
+                        .write_async(move |conn| {
+                            let tx = conn
+                                .transaction_with_behavior(TransactionBehavior::Immediate)
+                                .map_err(|e| {
+                                    map_sqlite_error("Begin legacy quarantine reconcile tx", e)
+                                })?;
+                            let did_upsert = if let Some((decoded, card_json)) = decoded_card {
+                                let (chat_size, date_last_chat) =
+                                    Self::query_owner_chat_stats(&tx, &owner_key)?;
+                                let character = Self::apply_file_and_chat_facts(
+                                    decoded,
+                                    &stem_owned,
+                                    &avatar,
+                                    png_ctime_ms,
+                                    png_mtime_ms,
+                                    chat_size,
+                                    date_last_chat,
+                                );
+                                let db_row = Self::build_db_row(
+                                    &character,
+                                    &card_json,
+                                    &avatar,
+                                    png_size,
+                                    png_mtime_ms,
+                                    png_ctime_ms,
+                                )?;
+                                Self::upsert_row_in_conn(&tx, &db_row)?;
+                                true
+                            } else {
+                                false
+                            };
+                            tx.execute(
+                                "DELETE FROM scripts
+                                 WHERE scope_kind = 'character'
+                                   AND (owner_id = ?1 OR owner_id = ?2)",
+                                params![&stem_owned, &canonical_owner],
+                            )
+                            .map_err(|e| {
+                                map_sqlite_error(
+                                    "Wipe scripts during legacy quarantine migration",
+                                    e,
+                                )
+                            })?;
+                            tx.execute(
+                                "DELETE FROM script_scope_seed_state
+                                 WHERE scope_kind = 'character'
+                                   AND (owner_id = ?1 OR owner_id = ?2)",
+                                params![&stem_owned, &canonical_owner],
+                            )
+                            .map_err(|e| {
+                                map_sqlite_error(
+                                    "Wipe script seed state during legacy quarantine migration",
+                                    e,
+                                )
+                            })?;
+                            tx.execute(
+                                "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
+                                params![&marker_del, &canonical_marker_del],
+                            )
+                            .map_err(|e| map_sqlite_error("Clear legacy quarantine marker", e))?;
+                            tx.commit().map_err(|e| {
+                                map_sqlite_error("Commit legacy quarantine reconcile tx", e)
+                            })?;
+                            Ok(did_upsert)
+                        })
+                        .await?;
+                    if upserted {
+                        migrated_count += 1;
+                    }
+                }
+                Some((disk_bytes, _)) if sha256_hex(&disk_bytes) == prev_sha => {
+                    // Original pre-replace PNG is provably untouched: safe to clear the legacy
+                    // marker while keeping prior approved scripts intact.
+                    let marker_del = marker_key.clone();
+                    let canonical_marker_del = canonical_marker_key.clone();
+                    self.library
+                        .write_async(move |conn| {
+                            conn.execute(
+                                "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
+                                params![&marker_del, &canonical_marker_del],
+                            )
+                            .map_err(|e| {
+                                map_sqlite_error("Clear unchanged legacy quarantine marker", e)
+                            })?;
+                            Ok(())
+                        })
+                        .await?;
+                }
+                None => {
+                    // Fail-closed: disk PNG is missing while a legacy replace quarantine marker
+                    // is active, so wipe prior character scripts & seed state before clearing.
+                    let stem_owned = stem.to_owned();
+                    let marker_del = marker_key.clone();
+                    let canonical_marker_del = canonical_marker_key.clone();
+                    self.library
+                        .write_async(move |conn| {
+                            let tx = conn
+                                .transaction_with_behavior(TransactionBehavior::Immediate)
+                                .map_err(|e| {
+                                    map_sqlite_error(
+                                        "Begin fail-closed missing-PNG quarantine tx",
+                                        e,
+                                    )
+                                })?;
+                            tx.execute(
+                                "DELETE FROM scripts
+                                 WHERE scope_kind = 'character'
+                                   AND (owner_id = ?1 OR owner_id = ?2)",
+                                params![&stem_owned, &canonical_owner],
+                            )
+                            .map_err(|e| {
+                                map_sqlite_error(
+                                    "Wipe scripts for missing-PNG legacy quarantine",
+                                    e,
+                                )
+                            })?;
+                            tx.execute(
+                                "DELETE FROM script_scope_seed_state
+                                 WHERE scope_kind = 'character'
+                                   AND (owner_id = ?1 OR owner_id = ?2)",
+                                params![&stem_owned, &canonical_owner],
+                            )
+                            .map_err(|e| {
+                                map_sqlite_error(
+                                    "Wipe script seed state for missing-PNG legacy quarantine",
+                                    e,
+                                )
+                            })?;
+                            tx.execute(
+                                "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
+                                params![&marker_del, &canonical_marker_del],
+                            )
+                            .map_err(|e| {
+                                map_sqlite_error("Clear missing-PNG legacy quarantine marker", e)
+                            })?;
+                            tx.commit().map_err(|e| {
+                                map_sqlite_error("Commit fail-closed missing-PNG quarantine tx", e)
+                            })?;
+                            Ok(())
+                        })
+                        .await?;
+                }
+                Some(_) => {
+                    unreachable!("covered by prev_sha equality and inequality guards")
+                }
+            }
+        }
+
+        // 2. Scan `self.characters_dir/*.png` (ASCII case-insensitive, rejecting case collisions)
+        //    ONCE: import unindexed/modified legacy SillyTavern PNG cards into SQLite, strip
+        //    embedded `chara`/`ccv3` chunks to pure avatar PNGs (P2-01), normalize non-lowercase
+        //    extensions to `.png` (P2-02), and NEVER swallow real filesystem I/O errors (P1-05).
+        struct PendingLegacyCharacter {
+            stem: String,
+            canonical_avatar: String,
+            decoded: Character,
+            card_json: String,
+            pure_avatar: Vec<u8>,
+            source_sha256: String,
+            png_mtime_ms: i64,
+            png_ctime_ms: i64,
+            needs_card_upsert: bool,
+        }
+        let mut pending_upserts = Vec::<PendingLegacyCharacter>::new();
+        let mut pending_pure_avatar_renames = Vec::<(String, Vec<u8>, String)>::new();
+        // Explicitly distinguish `NotFound` from permission/IO errors on `characters_dir`
+        // so directory-level I/O failures NEVER silently skip migration and commit the
+        // completion marker (R2-P1-05 Branch A).
+        let characters_dir_exists = match fs::metadata(&self.characters_dir).await {
+            Ok(meta) if meta.is_dir() => true,
+            Ok(_) => {
+                return Err(DomainError::InternalError(format!(
+                    "Characters path '{}' exists but is not a directory",
+                    self.characters_dir.display()
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to inspect characters directory '{}': {error}",
+                    self.characters_dir.display()
+                )));
+            }
+        };
+        if characters_dir_exists {
+            let existing_rows: HashMap<String, (i64, i64, String)> = self
+                .library
+                .read_async(|conn| {
+                    Ok(query_vec(
+                        conn,
+                        "SELECT avatar, png_size, png_mtime_ms, full_card_json FROM characters",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                (
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, String>(3)?,
+                                ),
+                            ))
+                        },
+                        [
+                            "Prepare existing character rows for v9 migration",
+                            "Query existing character rows for v9 migration",
+                            "Read existing character row for v9 migration",
+                        ],
+                    )?
+                    .into_iter()
+                    .collect())
+                })
+                .await?;
+
+            let chars_dir_for_list = self.characters_dir.clone();
+            let png_entries = tokio::task::spawn_blocking(move || {
+                list_character_png_files_ci_blocking(&chars_dir_for_list)
+            })
+            .await
+            .map_err(|error| {
+                DomainError::InternalError(format!("Character migration scan task failed: {error}"))
+            })??;
+
+            for (stem, path) in png_entries {
+                let canonical_avatar = canonical_character_avatar(&stem);
+                let disk_file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&canonical_avatar);
+                let (png_size, png_mtime_ms, png_ctime_ms) = match Self::stat_png(&path).await {
+                    Ok(stat) => stat,
+                    Err(DomainError::NotFound(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+
+                // R3-P1-03: Read the PNG file ONCE into a single in-memory snapshot and derive
+                // classification, card JSON, stripped pure avatar, AND `source_sha256` strictly
+                // from that same byte buffer so a concurrent replacement between two reads can
+                // NEVER strip an unmigrated newer card.
+                let raw_bytes = match fs::read(&path).await {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(DomainError::InternalError(format!(
+                            "Failed to read character PNG {} during v9 migration: {error}",
+                            path.display()
+                        )));
+                    }
+                };
+                let source_sha256 = sha256_hex(&raw_bytes);
+
+                match read_character_data_from_png_classified(&raw_bytes) {
+                    CharacterPngReadOutcome::PureAvatar => {
+                        if disk_file_name != canonical_avatar
+                            && (existing_rows.contains_key(disk_file_name)
+                                || existing_rows.contains_key(&canonical_avatar))
+                        {
+                            pending_pure_avatar_renames.push((
+                                canonical_avatar,
+                                raw_bytes,
+                                source_sha256,
+                            ));
+                        }
+                    }
+                    CharacterPngReadOutcome::CorruptCard(reason) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "Skipped corrupt character PNG during v9 migration (retained untouched on disk): {reason}"
+                        );
+                    }
+                    CharacterPngReadOutcome::CardJson(card_json) => {
+                        let decoded = match decode_character(card_json.clone()) {
+                            Ok(decoded) => decoded,
+                            Err(DomainError::InvalidData(reason)) => {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    "Skipped character PNG with malformed card JSON during v9 migration: {reason}"
+                                );
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        // R2-P1-05 Branch B: Never rely solely on `(png_size, png_mtime_ms)`
+                        // to strip a disk card without proving content equivalence against SQLite.
+                        let existing_row = existing_rows
+                            .get(disk_file_name)
+                            .or_else(|| existing_rows.get(&canonical_avatar));
+                        let needs_card_upsert = match existing_row {
+                            None => true,
+                            Some((_, _, existing_json)) if existing_json == &card_json => false,
+                            Some((existing_size, existing_mtime, _))
+                                if *existing_size != png_size
+                                    || *existing_mtime != png_mtime_ms =>
+                            {
+                                true
+                            }
+                            Some(_) => {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    avatar = %canonical_avatar,
+                                    "Retaining original character PNG untouched during v9 migration: disk card JSON differs from SQLite despite matching file size and mtime"
+                                );
+                                continue;
+                            }
+                        };
+                        let pure_avatar = match strip_character_data_from_png(&raw_bytes) {
+                            Ok(stripped) => stripped,
+                            Err(DomainError::InvalidData(reason)) => {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    "Skipped corrupt character PNG during pure-avatar strip: {reason}"
+                                );
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        pending_upserts.push(PendingLegacyCharacter {
+                            stem,
+                            canonical_avatar,
+                            decoded,
+                            card_json,
+                            pure_avatar,
+                            source_sha256,
+                            png_mtime_ms,
+                            png_ctime_ms,
+                            needs_card_upsert,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Commit normalized canonical `.png` keys, imported legacy rows, durable pure-avatar
+        //    strip outbox entries, and `META_CHARACTERS_SQLITE_TRUTH_MIGRATED = "1"` atomically.
+        let newly_upserted = self
+            .library
+            .write_async(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| {
+                        map_sqlite_error("Begin character SQLite truth migration tx", e)
+                    })?;
+                let flag: Option<String> = query_optional(
+                    &tx,
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
+                    |r| r.get(0),
+                    "Re-check character SQLite truth migration flag",
+                )?;
+                if flag.as_deref() == Some("1") {
+                    tx.commit().map_err(|e| {
+                        map_sqlite_error("Commit already-migrated character truth check", e)
+                    })?;
+                    return Ok(0usize);
+                }
+
+                // Normalize any pre-existing non-lowercase extension rows (e.g. `Alice.PNG` ->
+                // `Alice.png`), rejecting collisions instead of silently overwriting (P2-02).
+                let non_canonical_rows: Vec<(String, String, i64, i64, i64)> = query_vec(
+                    &tx,
+                    "SELECT avatar, full_card_json, png_size, png_mtime_ms, png_ctime_ms
+                     FROM characters
+                     WHERE avatar NOT GLOB '*.png'
+                     ORDER BY avatar ASC",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
+                    },
+                    [
+                        "Prepare non-canonical character avatars query",
+                        "Query non-canonical character avatars",
+                        "Read non-canonical character avatar",
+                    ],
+                )?;
+                let chat_stats = Self::query_all_chat_stats(&tx)?;
+                let now = now_epoch_ms();
+                for (old_avatar, full_card_json, png_size, png_mtime_ms, png_ctime_ms) in
+                    non_canonical_rows
+                {
+                    let stem = avatar_stem(&old_avatar).to_owned();
+                    let canonical = canonical_character_avatar(&stem);
+                    if canonical == old_avatar {
+                        continue;
+                    }
+                    let collision: Option<i64> = query_optional(
+                        &tx,
+                        "SELECT 1 FROM characters WHERE avatar = ?1 LIMIT 1",
+                        [&canonical],
+                        |r| r.get(0),
+                        "Check canonical avatar collision during v9 migration",
+                    )?;
+                    if collision.is_some() {
+                        return Err(DomainError::Conflict(format!(
+                            "Cannot normalize character avatar `{old_avatar}` to `{canonical}`: canonical row already exists"
+                        )));
+                    }
+                    let decoded = decode_character(full_card_json.clone())?;
+                    let owner_key = Self::owner_key(&stem);
+                    let (chat_size, date_last_chat) =
+                        chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
+                    let character = Self::apply_file_and_chat_facts(
+                        decoded,
+                        &stem,
+                        &canonical,
+                        png_ctime_ms,
+                        png_mtime_ms,
+                        chat_size,
+                        date_last_chat,
+                    );
+                    let db_row = Self::build_db_row(
+                        &character,
+                        &full_card_json,
+                        &canonical,
+                        png_size,
+                        png_mtime_ms,
+                        png_ctime_ms,
+                    )?;
+                    tx.execute("DELETE FROM characters WHERE avatar = ?1", [&old_avatar])
+                        .map_err(|e| {
+                            map_sqlite_error("Delete non-canonical character avatar row", e)
+                        })?;
+                    Self::upsert_row_in_conn(&tx, &db_row)?;
+                }
+
+                let mut count = 0usize;
+                for item in pending_upserts {
+                    let pure_size = item.pure_avatar.len() as i64;
+                    if item.needs_card_upsert {
+                        let owner_key = Self::owner_key(&item.stem);
+                        let (chat_size, date_last_chat) =
+                            chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
+                        let character = Self::apply_file_and_chat_facts(
+                            item.decoded,
+                            &item.stem,
+                            &item.canonical_avatar,
+                            item.png_ctime_ms,
+                            item.png_mtime_ms,
+                            chat_size,
+                            date_last_chat,
+                        );
+                        let db_row = Self::build_db_row(
+                            &character,
+                            &item.card_json,
+                            &item.canonical_avatar,
+                            pure_size,
+                            item.png_mtime_ms,
+                            item.png_ctime_ms,
+                        )?;
+                        Self::upsert_row_in_conn(&tx, &db_row)?;
+                        count += 1;
+                    } else {
+                        // Row already matches SQLite metadata; update `png_size` and bump internal
+                        // `revision` to reflect the stripped pure-avatar PNG queued for disk.
+                        let existing_revision: i64 = query_optional(
+                            &tx,
+                            "SELECT revision FROM characters WHERE avatar = ?1",
+                            [&item.canonical_avatar],
+                            |r| r.get(0),
+                            "Read existing character revision during v9 migration",
+                        )?
+                        .unwrap_or(1);
+                        let next_revision = next_character_revision_in_tx(&tx, existing_revision)?;
+                        exec(
+                            &tx,
+                            "UPDATE characters SET png_size = ?1, revision = ?2 WHERE avatar = ?3",
+                            params![pure_size, next_revision, &item.canonical_avatar],
+                            "Update png_size and revision for stripped pure avatar during v9 migration",
+                        )?;
+                    }
+                    let _ = enqueue_pending_avatar_write_verified_in_tx(
+                        &tx,
+                        &item.canonical_avatar,
+                        &item.pure_avatar,
+                        Some(&item.source_sha256),
+                        now,
+                    )?;
+                }
+
+                for (canonical_avatar, pure_bytes, source_sha256) in pending_pure_avatar_renames {
+                    let _ = enqueue_pending_avatar_write_verified_in_tx(
+                        &tx,
+                        &canonical_avatar,
+                        &pure_bytes,
+                        Some(&source_sha256),
+                        now,
+                    )?;
+                }
+
+                // R4-P1-04: Do NOT commit `META_CHARACTERS_SQLITE_TRUTH_MIGRATED = '1'` before
+                // step 4 completes pure-avatar stripping! If an external file replacement causes a
+                // `Conflict`, leaving the migration flag unset guarantees the next startup/retry
+                // re-scans and imports the newer unmigrated card instead of silently skipping it.
+                tx.commit().map_err(|e| {
+                    map_sqlite_error("Commit character SQLite truth migration tx", e)
+                })?;
+                Ok(count)
+            })
+            .await?;
+
+        // 4. Atomically claim, verify, and publish stripped pure-avatar PNGs (and canonical
+        //    lowercase `.png` filenames) to disk without overwriting concurrent newer files.
+        reconcile_pending_character_avatars_async(&self.library, &self.characters_dir, None)
+            .await?;
+
+        // 5. Commit the migration completion flag ONLY after all queued migration strips succeeded
+        //    with zero conflicts and zero pending avatar ops remaining.
+        self.library
+            .tx_async(|tx| {
+                if !has_pending_character_avatar_ops(tx)? {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '1')",
+                        [META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
+                    )
+                    .map_err(|e| {
+                        map_sqlite_error("Record character SQLite truth migration flag", e)
+                    })?;
+                }
+                Ok(())
+            })
+            .await?;
+
+        self.migrated_checked.store(true, Ordering::Release);
+        Ok(migrated_count + newly_upserted)
+    }
+
+    async fn ensure_migrated_if_needed(&self) -> Result<(), DomainError> {
+        if self.migrated_checked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _ = self.migrate_legacy_disk_characters().await?;
+        Ok(())
+    }
+
+    async fn reconcile_pending_avatars_with_staged(
+        &self,
+        staged_file: Option<StagedAvatarFile>,
+    ) -> Result<usize, DomainError> {
+        match reconcile_pending_character_avatars_async(
+            &self.library,
+            &self.characters_dir,
+            staged_file,
+        )
+        .await
+        {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                // Force subsequent operations (even within the same process once disk recovers)
+                // to replay remaining `pending_character_avatar_ops` before serving normal paths.
+                self.migrated_checked.store(false, Ordering::Release);
+                Err(error)
+            }
+        }
     }
 
     /// Checks whether `stem` has ANY existing ownership state in SQLite — including character row,
-    /// unresolved replace quarantine marker, OR orphaned character-scope scripts/approvals/seed
+    /// legacy replace quarantine marker, OR orphaned character-scope scripts/approvals/seed
     /// state — normalizing owner identities identically to `SqliteScriptRepository`
     /// (`normalize_script_owner`) so no filename variant can inherit prior approvals
     /// (P1-R9-07, P1-R10-08).
@@ -387,36 +974,18 @@ impl SqliteCharacterRepository {
             .await
     }
 
-    async fn lock_stems_ordered(
-        &self,
-        a: &str,
-        b: &str,
-    ) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
-        let key_a = Self::canonical_lock_key(a);
-        let key_b = Self::canonical_lock_key(b);
-        if key_a == key_b {
-            return (self.lock_stem(&key_a).await, None);
-        }
-        let (first, second) = if key_a < key_b {
-            (key_a, key_b)
-        } else {
-            (key_b, key_a)
-        };
-        let g1 = self.lock_stem(&first).await;
-        let g2 = self.lock_stem(&second).await;
-        (g1, Some(g2))
-    }
-
-    pub fn with_max_cache_bytes(mut self, max_bytes: usize) -> Self {
-        self.hot_cache = Arc::new(Mutex::new(CharacterHotCache::new(
-            DEFAULT_HOT_CACHE_MAX_ENTRIES,
-            max_bytes,
-        )));
-        self
-    }
-
-    pub async fn cached_memory_bytes(&self) -> usize {
-        self.hot_cache.lock().await.total_bytes
+    async fn character_exists_in_db(&self, stem: &str) -> Result<bool, DomainError> {
+        let avatar = format!("{stem}.png");
+        self.library
+            .read_async(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM characters WHERE avatar = ?1)",
+                    [&avatar],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .map_err(|e| map_sqlite_error("Check character existence", e))
+            })
+            .await
     }
 
     fn get_character_path(&self, stem: &str) -> Result<PathBuf, DomainError> {
@@ -467,21 +1036,10 @@ impl SqliteCharacterRepository {
         Ok(())
     }
 
-    async fn replace_character_png_file(
-        file_path: &Path,
-        image_data: &[u8],
-    ) -> Result<(), DomainError> {
-        let temp_path = unique_temp_path(file_path);
-        fs::write(&temp_path, image_data).await.map_err(|error| {
-            DomainError::InternalError(format!("Failed to write character temp file: {error}"))
-        })?;
-        replace_file(&temp_path, file_path).await
-    }
-
     async fn read_default_avatar(&self) -> Result<Vec<u8>, DomainError> {
         match fs::read(&self.default_avatar_path).await {
             Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(PLACEHOLDER_AVATAR_PNG.to_vec())
             }
             Err(error) => Err(DomainError::InternalError(format!(
@@ -492,7 +1050,7 @@ impl SqliteCharacterRepository {
 
     async fn stat_png(path: &Path) -> Result<(i64, i64, i64), DomainError> {
         let metadata = fs::metadata(path).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if e.kind() == ErrorKind::NotFound {
                 DomainError::NotFound(format!("Character not found: {}", path.display()))
             } else {
                 DomainError::InternalError(format!("Failed to read file metadata: {e}"))
@@ -530,7 +1088,7 @@ impl SqliteCharacterRepository {
         character
     }
 
-    fn build_db_row(
+    pub(crate) fn build_db_row(
         character: &Character,
         card_json: &str,
         avatar: &str,
@@ -555,16 +1113,25 @@ impl SqliteCharacterRepository {
     }
 
     pub(crate) fn upsert_row_in_conn(
-        conn: &Connection,
+        tx: &Transaction<'_>,
         row: &CharacterDbRow,
     ) -> Result<(), DomainError> {
         let now = now_epoch_ms();
+        let existing_revision: i64 = query_optional(
+            tx,
+            "SELECT revision FROM characters WHERE avatar = ?1",
+            [&row.avatar],
+            |r| r.get(0),
+            "Read existing character revision before upsert",
+        )?
+        .unwrap_or(1);
+        let next_revision = next_character_revision_in_tx(tx, existing_revision)?;
         exec(
-            conn,
+            tx,
             "INSERT OR REPLACE INTO characters (
                 avatar, name, chat_stem, shallow_json, full_card_json,
-                png_size, png_mtime_ms, png_ctime_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                png_size, png_mtime_ms, png_ctime_ms, updated_at_ms, revision
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 row.avatar,
                 row.name,
@@ -575,6 +1142,7 @@ impl SqliteCharacterRepository {
                 row.png_mtime_ms,
                 row.png_ctime_ms,
                 now,
+                next_revision,
             ],
             "Upsert character row",
         )?;
@@ -619,202 +1187,168 @@ impl SqliteCharacterRepository {
         .collect())
     }
 
-    async fn upsert_character_after_disk_write(
+    async fn commit_character_row_in_sqlite(
         &self,
         stem: &str,
-        character: Character,
+        decoded: Character,
         card_json: String,
-    ) -> Result<Character, DomainError> {
-        self.upsert_character_after_disk_write_inner(
-            stem,
-            character,
-            card_json,
-            CharacterWriteMode::UpdateExisting,
-        )
-        .await
-    }
-
-    async fn upsert_character_after_disk_write_inner(
-        &self,
-        stem: &str,
-        mut character: Character,
-        card_json: String,
+        png_size_override: Option<i64>,
+        pending_avatar_write: Option<Vec<u8>>,
         write_mode: CharacterWriteMode,
-    ) -> Result<Character, DomainError> {
-        let avatar = format!("{stem}.png");
-        let path = self.get_character_path(stem)?;
-        let (png_size, png_mtime_ms, png_ctime_ms) = Self::stat_png(&path).await?;
+    ) -> Result<(Character, Option<i64>), DomainError> {
+        let stem_owned = stem.to_owned();
+        let avatar = canonical_character_avatar(stem);
         let owner_key = Self::owner_key(stem);
 
-        let (chat_size, date_last_chat) = self
-            .library
-            .read_async(move |conn| Self::query_owner_chat_stats(conn, &owner_key))
-            .await?;
-
-        character = Self::apply_file_and_chat_facts(
-            character,
-            stem,
-            &avatar,
-            png_ctime_ms,
-            png_mtime_ms,
-            chat_size,
-            date_last_chat,
-        );
-        let db_row = Self::build_db_row(
-            &character,
-            &card_json,
-            &avatar,
-            png_size,
-            png_mtime_ms,
-            png_ctime_ms,
-        )?;
-        let stem_for_scripts = stem.to_owned();
-
         self.library
-            .write_async(move |conn| match write_mode {
-                CharacterWriteMode::UpdateExisting => Self::upsert_row_in_conn(conn, &db_row),
-                CharacterWriteMode::NewAsset => {
-                    // Enforce ownership non-inheritance inside the exclusive SQLite write tx
-                    // so a brand-new character row can NEVER land on a stem that already owns
-                    // characters, quarantine markers, or orphaned script approvals/seed state
-                    // (P1-R9-07, P1-R10-08).
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .map_err(|e| map_sqlite_error("Begin atomic character create tx", e))?;
-                    if Self::is_stem_occupied_in_conn(&tx, &stem_for_scripts)? {
-                        return Err(DomainError::Conflict(format!(
-                            "Character stem `{stem_for_scripts}` already has existing character or script ownership state"
-                        )));
+            .write_async(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| map_sqlite_error("Begin character write tx", e))?;
+                let now = now_epoch_ms();
+                let (chat_size, date_last_chat) = Self::query_owner_chat_stats(&tx, &owner_key)?;
+
+                let (png_size, png_ctime_ms) = match write_mode {
+                    CharacterWriteMode::UpdateExisting => {
+                        let existing: Option<(i64, i64)> = query_optional(
+                            &tx,
+                            "SELECT png_size, png_ctime_ms FROM characters WHERE avatar = ?1",
+                            [&avatar],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            "Load existing character timestamps for update",
+                        )?;
+                        let Some((existing_size, existing_ctime)) = existing else {
+                            return Err(DomainError::NotFound(format!(
+                                "Character not found: {stem_owned}"
+                            )));
+                        };
+                        let ctime = if existing_ctime > 0 {
+                            existing_ctime
+                        } else {
+                            now
+                        };
+                        (png_size_override.unwrap_or(existing_size), ctime)
                     }
-                    Self::upsert_row_in_conn(&tx, &db_row)?;
-                    tx.commit()
-                        .map_err(|e| map_sqlite_error("Commit atomic character create tx", e))?;
-                    Ok(())
-                }
-                CharacterWriteMode::Replace => {
-                    // Atomically commit the replaced character row AND wipe prior character scripts,
-                    // approvals, and seed markers in ONE SQLite Immediate transaction (P1-R6-09):
-                    // - on rollback, prior scripts/approvals stay intact;
-                    // - on commit, replaced card can NEVER inherit prior approvals, with zero crash window.
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .map_err(|e| map_sqlite_error("Begin atomic character replace tx", e))?;
-                    Self::upsert_row_in_conn(&tx, &db_row)?;
-                    let canonical_owner = Self::canonical_script_owner(&stem_for_scripts);
-                    tx.execute(
-                        "DELETE FROM scripts
-                         WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                        params![&stem_for_scripts, &canonical_owner],
-                    )
-                    .map_err(|e| map_sqlite_error("Wipe character scripts on replace", e))?;
-                    tx.execute(
-                        "DELETE FROM script_scope_seed_state
-                         WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                        params![&stem_for_scripts, &canonical_owner],
-                    )
-                    .map_err(|e| map_sqlite_error("Wipe character script seed state on replace", e))?;
-                    tx.execute(
-                        "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-                        params![
-                            character_replace_quarantine_key(&stem_for_scripts),
-                            character_replace_quarantine_key(&canonical_owner),
-                        ],
-                    )
-                    .map_err(|e| map_sqlite_error("Clear character replace quarantine marker", e))?;
-                    tx.commit()
-                        .map_err(|e| map_sqlite_error("Commit atomic character replace tx", e))?;
-                    Ok(())
-                }
-            })
-            .await?;
+                    CharacterWriteMode::NewAsset => {
+                        // Enforce ownership non-inheritance inside the exclusive SQLite write tx
+                        // so a brand-new character row can NEVER land on a stem that already owns
+                        // characters, legacy quarantine markers, or orphaned script approvals/seed
+                        // state (P1-R9-07, P1-R10-08).
+                        if Self::is_stem_occupied_in_conn(&tx, &stem_owned)? {
+                            return Err(DomainError::Conflict(format!(
+                                "Character stem `{stem_owned}` already has existing character or script ownership state"
+                            )));
+                        }
+                        (png_size_override.unwrap_or(0), now)
+                    }
+                    CharacterWriteMode::Replace => {
+                        let existing: Option<i64> = query_optional(
+                            &tx,
+                            "SELECT png_ctime_ms FROM characters WHERE avatar = ?1",
+                            [&avatar],
+                            |r| r.get(0),
+                            "Verify target character exists for replace",
+                        )?;
+                        let Some(existing_ctime) = existing else {
+                            return Err(DomainError::NotFound(format!(
+                                "Character not found: {stem_owned}"
+                            )));
+                        };
+                        let ctime = if existing_ctime > 0 {
+                            existing_ctime
+                        } else {
+                            now
+                        };
+                        (png_size_override.unwrap_or(0), ctime)
+                    }
+                };
 
-        self.hot_cache.lock().await.insert(
-            stem.to_owned(),
-            png_size,
-            png_mtime_ms,
-            chat_size,
-            date_last_chat,
-            Arc::new(character.clone()),
-        );
-        Ok(character)
+                let character = Self::apply_file_and_chat_facts(
+                    decoded,
+                    &stem_owned,
+                    &avatar,
+                    png_ctime_ms,
+                    now,
+                    chat_size,
+                    date_last_chat,
+                );
+                let db_row = Self::build_db_row(
+                    &character,
+                    &card_json,
+                    &avatar,
+                    png_size,
+                    now,
+                    png_ctime_ms,
+                )?;
+                Self::upsert_row_in_conn(&tx, &db_row)?;
+
+                if write_mode == CharacterWriteMode::Replace {
+                    // Atomically wipe prior character scripts, approvals, seed state, and any
+                    // legacy quarantine marker inside the SAME SQLite Immediate tx.
+                    wipe_character_ownership_in_tx(&tx, &stem_owned)?;
+                }
+
+                let op_seq = if let Some(pure_avatar) = pending_avatar_write.as_deref() {
+                    // Durably queue pure avatar publication with a monotonic unique `op_seq`
+                    // in the SAME SQLite commit point (P1-02, R2-P1-01).
+                    Some(enqueue_pending_avatar_write_in_tx(
+                        &tx,
+                        &avatar,
+                        pure_avatar,
+                        now,
+                    )?)
+                } else {
+                    None
+                };
+
+                tx.commit()
+                    .map_err(|e| map_sqlite_error("Commit character write tx", e))?;
+                Ok((character, op_seq))
+            })
+            .await
     }
 
-    /// Reconciles any crash-interrupted character replacement quarantine marker (`P1-R7-10`):
-    /// - If the disk PNG still matches the pre-replace SHA-256, clears the marker safely (old card
-    ///   and old approvals stay intact);
-    /// - If the disk PNG already holds the new replaced card, atomically upserts the new character
-    ///   row, wipes old scripts/approvals/seed state, and clears the marker in ONE SQLite tx.
-    async fn reconcile_replace_quarantine_if_present(
+    async fn allocate_unique_stem_locked(
         &self,
-        stem: &str,
-        png_path: &Path,
-    ) -> Result<(), DomainError> {
-        let marker_key = character_replace_quarantine_key(stem);
-        let marker_key_read = marker_key.clone();
-        let prev_sha: Option<String> = self
-            .library
-            .read_async(move |conn| {
-                query_optional(
-                    conn,
-                    "SELECT value FROM schema_meta WHERE key = ?1",
-                    [&marker_key_read],
-                    |r| r.get(0),
-                    "Read character replace quarantine marker",
-                )
-            })
-            .await?;
-        let Some(prev_sha) = prev_sha else {
-            return Ok(());
-        };
-        let disk_bytes = fs::read(png_path).await.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read character PNG during quarantine recovery for `{stem}`: {error}"
-            ))
-        })?;
-        let disk_sha = sha256_hex(&disk_bytes);
-        if disk_sha == prev_sha {
-            let marker_key_clear = marker_key;
-            self.library
-                .write_async(move |conn| {
-                    conn.execute(
-                        "DELETE FROM schema_meta WHERE key = ?1",
-                        params![marker_key_clear],
-                    )
-                    .map_err(|e| {
-                        map_sqlite_error("Clear verified character replace quarantine marker", e)
-                    })?;
-                    Ok(())
-                })
-                .await?;
-            return Ok(());
-        }
-        // Disk PNG changed (process crashed after PNG write and before SQLite commit): complete
-        // the atomic character upsert + prior script/approval wipe + marker removal now!
-        let card_json = read_character_data_from_png(&disk_bytes)?;
-        let decoded = decode_character(card_json.clone())?;
-        self.hot_cache.lock().await.remove(stem);
-        self.upsert_character_after_disk_write_inner(
-            stem,
-            decoded,
-            card_json,
-            CharacterWriteMode::Replace,
-        )
-        .await?;
-        Ok(())
-    }
-
-    fn ensure_unique_file_stem(&self, base: &str) -> Result<String, DomainError> {
-        let mut candidate = base.to_string();
-        let mut suffix = 1usize;
-        while self.get_character_path(&candidate)?.exists() {
-            candidate = format!("{base}{suffix}");
+        base: &str,
+    ) -> Result<(String, PathBuf, OwnedMutexGuard<()>), DomainError> {
+        let mut suffix = 0usize;
+        for _ in 0..64 {
+            loop {
+                let candidate = if suffix == 0 {
+                    base.to_owned()
+                } else {
+                    format!("{base}{suffix}")
+                };
+                let path = self.get_character_path(&candidate)?;
+                if !path.exists() && !self.is_stem_occupied_in_db(&candidate).await? {
+                    break;
+                }
+                suffix = suffix.checked_add(1).ok_or_else(|| {
+                    DomainError::InvalidData(format!(
+                        "Character unique filename suffix overflow for `{base}`"
+                    ))
+                })?;
+            }
+            let candidate = if suffix == 0 {
+                base.to_owned()
+            } else {
+                format!("{base}{suffix}")
+            };
+            let path = self.get_character_path(&candidate)?;
+            let guard = self.lock_stem(&candidate).await;
+            if !path.exists() && !self.is_stem_occupied_in_db(&candidate).await? {
+                return Ok((candidate, path, guard));
+            }
             suffix = suffix.checked_add(1).ok_or_else(|| {
                 DomainError::InvalidData(format!(
                     "Character unique filename suffix overflow for `{base}`"
                 ))
             })?;
         }
-        Ok(candidate)
+        Err(DomainError::Conflict(format!(
+            "Unable to allocate unique character filename stem for `{base}`"
+        )))
     }
 
     fn duplicate_stem_base_and_start(
@@ -840,15 +1374,28 @@ impl SqliteCharacterRepository {
         requested_name: &str,
     ) -> Result<String, DomainError> {
         let base = normalize_character_file_stem(requested_name)?;
-        let occupied_owners: HashSet<String> = self
+        let (occupied_avatars, occupied_owners): (HashSet<String>, HashSet<String>) = self
             .library
             .read_async(|conn| {
-                let mut set = HashSet::new();
+                let avatars: HashSet<String> = query_vec(
+                    conn,
+                    "SELECT avatar FROM characters",
+                    [],
+                    |r| r.get::<_, String>(0),
+                    [
+                        "Prepare occupied avatars query",
+                        "Query occupied avatars",
+                        "Read occupied avatar",
+                    ],
+                )?
+                .into_iter()
+                .collect();
+                let mut owners = HashSet::new();
                 for sql in [
                     "SELECT DISTINCT owner_key FROM chats WHERE kind = 'character'",
                     "SELECT DISTINCT owner_key FROM chat_store_kv WHERE scope_kind = 'character'",
                 ] {
-                    set.extend(query_vec(
+                    owners.extend(query_vec(
                         conn,
                         sql,
                         [],
@@ -860,13 +1407,14 @@ impl SqliteCharacterRepository {
                         ],
                     )?);
                 }
-                Ok(set)
+                Ok((avatars, owners))
             })
             .await?;
 
         let mut candidate = base.clone();
         let mut suffix = 1usize;
-        while self.get_character_path(&candidate)?.exists()
+        while occupied_avatars.contains(&format!("{candidate}.png"))
+            || self.get_character_path(&candidate)?.exists()
             || occupied_owners.contains(&Self::owner_key(&candidate))
         {
             candidate = format!("{base}{suffix}");
@@ -943,23 +1491,22 @@ impl SqliteCharacterRepository {
         }
     }
 
-    async fn write_create_character_png(
+    async fn prepare_create_pure_avatar_png(
         &self,
         mut carrier: CreateAvatarCarrier,
-        json_data: &str,
     ) -> Result<(Vec<u8>, Vec<CharacterCreateWarning>), DomainError> {
-        match write_character_data_to_png(&carrier.image_data, json_data) {
+        match strip_character_data_from_png(&carrier.image_data) {
             Ok(image_data) => Ok((image_data, carrier.warnings)),
             Err(error) if carrier.can_fallback_to_default => {
                 tracing::warn!(
-                    "Failed to write character metadata to uploaded avatar: {}. Using default avatar.",
+                    "Failed to sanitize uploaded avatar PNG: {}. Using default avatar.",
                     error
                 );
                 let default_avatar = self.read_default_avatar().await?;
                 carrier.warnings.push(avatar_import_warning(
-                    "Uploaded avatar could not store character data; default avatar was used.",
+                    "Uploaded avatar could not be processed as PNG; default avatar was used.",
                 ));
-                let image_data = write_character_data_to_png(&default_avatar, json_data)?;
+                let image_data = strip_character_data_from_png(&default_avatar)?;
                 Ok((image_data, carrier.warnings))
             }
             Err(error) => Err(error),
@@ -981,17 +1528,19 @@ impl SqliteCharacterRepository {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        let (base_image_data, card_json) = match ext.as_str() {
+        let (pure_avatar_png, card_json) = match ext.as_str() {
             "png" => {
                 let card_json = read_character_data_from_png(&file_data)?;
-                (file_data, card_json)
+                let pure_avatar = strip_character_data_from_png(&file_data)?;
+                (pure_avatar, card_json)
             }
             "json" => {
                 let card_json = String::from_utf8(file_data).map_err(|e| {
                     DomainError::InvalidData(format!("Failed to decode JSON character file: {e}"))
                 })?;
                 let default_avatar = self.read_default_avatar().await?;
-                (default_avatar, card_json)
+                let pure_avatar = strip_character_data_from_png(&default_avatar)?;
+                (pure_avatar, card_json)
             }
             other => {
                 return Err(DomainError::InvalidData(format!(
@@ -1006,15 +1555,6 @@ impl SqliteCharacterRepository {
         } = parse_imported_character_json(&card_json)?;
 
         let is_replace = matches!(mode, CharacterImportMode::Replace { .. });
-        // Always hold the repository-level per-stem mutex for BOTH `New` and `Replace` imports:
-        // - In `New` mode with explicit `preserve_file_name`, reject any existing disk PNG,
-        //   character row, or quarantine marker under lock with `Conflict` so ordinary imports
-        //   can NEVER silently overwrite an existing character and bypass Replace script-approval
-        //   quarantine/wipe (P1-R9-07).
-        // - In `New` mode with auto-assigned stem, re-verify availability under lock to eliminate
-        //   concurrent import collisions.
-        // - In `Replace` mode, serialize against concurrent reads, renames, deletes, and prior
-        //   quarantine recovery (P1-R8-08, P1-R8-09).
         let (file_stem, target_path, _stem_guard) = match mode {
             CharacterImportMode::New { preserve_file_name } => match preserve_file_name {
                 Some(raw) => {
@@ -1030,25 +1570,7 @@ impl SqliteCharacterRepository {
                 }
                 None => {
                     let base = resolve_import_base_stem(&character, file_path)?;
-                    let mut chosen = None;
-                    for suffix in 0..64usize {
-                        let candidate = if suffix == 0 {
-                            self.ensure_unique_file_stem(&base)?
-                        } else {
-                            format!("{base}{suffix}")
-                        };
-                        let path = self.get_character_path(&candidate)?;
-                        let guard = self.lock_stem(&candidate).await;
-                        if !path.exists() && !self.is_stem_occupied_in_db(&candidate).await? {
-                            chosen = Some((candidate, path, guard));
-                            break;
-                        }
-                    }
-                    chosen.ok_or_else(|| {
-                        DomainError::Conflict(format!(
-                            "Unable to allocate unique character filename stem for `{base}`"
-                        ))
-                    })?
+                    self.allocate_unique_stem_locked(&base).await?
                 }
             },
             CharacterImportMode::Replace { file_stem, .. } => {
@@ -1063,91 +1585,31 @@ impl SqliteCharacterRepository {
         prepare_imported_card(&mut card, &character, mode)?;
 
         let final_card_json = card.to_string();
-        let image_data = write_character_data_to_png(&base_image_data, &final_card_json)?;
-        let decoded = decode_character_png(&image_data)?;
-        let previous_png_bytes = if is_replace {
-            self.reconcile_replace_quarantine_if_present(&file_stem, &target_path)
-                .await?;
-            let prev = fs::read(&target_path).await.map_err(|error| {
-                DomainError::InternalError(format!(
-                    "Failed to snapshot existing character PNG before replace: {error}"
-                ))
-            })?;
-            // Persist durable pre-disk quarantine marker in SQLite BEFORE touching disk PNG
-            // using strict INSERT (NEVER `INSERT OR REPLACE`) so an existing unresolved marker
-            // can NEVER be silently overwritten (P1-R7-10, P1-R8-09).
-            let marker_key = character_replace_quarantine_key(&file_stem);
-            let prev_sha = sha256_hex(&prev);
-            let stem_for_err = file_stem.clone();
-            self.library
-                .write_async(move |conn| {
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .map_err(|e| {
-                            map_sqlite_error("Begin character replace quarantine tx", e)
-                        })?;
-                    let existing: Option<String> = query_optional(
-                        &tx,
-                        "SELECT value FROM schema_meta WHERE key = ?1",
-                        [&marker_key],
-                        |r| r.get(0),
-                        "Check existing character replace quarantine marker",
-                    )?;
-                    if existing.is_some() {
-                        return Err(DomainError::Conflict(format!(
-                            "Character `{stem_for_err}` already has an unresolved replace quarantine marker"
-                        )));
-                    }
-                    tx.execute(
-                        "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)",
-                        params![marker_key, prev_sha],
-                    )
-                    .map_err(|e| {
-                        map_sqlite_error("Persist pre-disk character replace quarantine marker", e)
-                    })?;
-                    tx.commit().map_err(|e| {
-                        map_sqlite_error("Commit character replace quarantine tx", e)
-                    })?;
-                    Ok(())
-                })
-                .await?;
-            Some(prev)
-        } else {
-            None
-        };
-        self.hot_cache.lock().await.remove(&file_stem);
-        if let Err(disk_err) = Self::replace_character_png_file(&target_path, &image_data).await {
-            if is_replace {
-                // Disk write failed before replacing target (or check disk hash on recovery); clear
-                // marker only if disk still matches original bytes.
-                if let Some(prev) = previous_png_bytes.as_ref()
-                    && let Ok(cur) = fs::read(&target_path).await
-                    && sha256_hex(&cur) == sha256_hex(prev)
-                {
-                    let marker_key = character_replace_quarantine_key(&file_stem);
-                    let _ = self
-                        .library
-                        .write_async(move |conn| {
-                            conn.execute(
-                                "DELETE FROM schema_meta WHERE key = ?1",
-                                params![marker_key],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error("Clear quarantine after disk error", e)
-                            })?;
-                            Ok(())
-                        })
-                        .await;
-                }
-            }
-            return Err(disk_err);
-        }
+        let decoded = decode_character(final_card_json.clone())?;
+        let png_size = pure_avatar_png.len() as i64;
+        let canonical_avatar = canonical_character_avatar(&file_stem);
 
-        match self
-            .upsert_character_after_disk_write_inner(
+        // Pre-stage pure avatar bytes into a sibling temp file BEFORE SQLite commits so
+        // read-only directories or ENOSPC fail early with zero DB or script mutation (P1-02).
+        let _ = &target_path;
+        let staged_tmp = stage_avatar_temp_file_async(
+            self.characters_dir.clone(),
+            canonical_avatar.clone(),
+            pure_avatar_png.clone(),
+        )
+        .await?;
+
+        // Single authoritative commit point: atomically updates `characters`, wipes prior
+        // scripts/approvals/seed state on Replace, and persists `pending_character_avatar_ops`
+        // so any subsequent disk publish failure or crash is cleanly recoverable without ever
+        // re-granting old approvals or emitting mixed metadata+avatar projections.
+        let (committed, op_seq) = match self
+            .commit_character_row_in_sqlite(
                 &file_stem,
                 decoded,
                 final_card_json,
+                Some(png_size),
+                Some(pure_avatar_png),
                 if is_replace {
                     CharacterWriteMode::Replace
                 } else {
@@ -1156,96 +1618,22 @@ impl SqliteCharacterRepository {
             )
             .await
         {
-            Ok(character) => Ok(character),
+            Ok(result) => result,
             Err(db_err) => {
-                if let Some(prev_bytes) = previous_png_bytes {
-                    // SQLite transaction rolled back (old row + old scripts intact). Restore the
-                    // original PNG bytes so disk and SQLite stay consistent (P1-R6-09, P1-R7-10).
-                    if let Err(restore_err) =
-                        Self::replace_character_png_file(&target_path, &prev_bytes).await
-                    {
-                        // Fail-closed: disk still has the new PNG, so wipe old approvals AND check
-                        // the wipe result (NEVER ignore failure; keep quarantine marker intact if
-                        // wipe also fails so old approvals remain blocked, P1-R7-10).
-                        let stem_wipe = file_stem.clone();
-                        let canonical_wipe = Self::canonical_script_owner(&file_stem);
-                        let marker_key = character_replace_quarantine_key(&file_stem);
-                        let canonical_marker_key =
-                            character_replace_quarantine_key(&canonical_wipe);
-                        let wipe_res = self
-                            .library
-                            .write_async(move |conn| {
-                                let tx = conn
-                                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                                    .map_err(|e| {
-                                        map_sqlite_error("Begin fail-closed script wipe tx", e)
-                                    })?;
-                                tx.execute(
-                                    "DELETE FROM scripts
-                                     WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                                    params![&stem_wipe, &canonical_wipe],
-                                )
-                                .map_err(|e| map_sqlite_error("Fail-closed wipe scripts", e))?;
-                                tx.execute(
-                                    "DELETE FROM script_scope_seed_state
-                                     WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                                    params![&stem_wipe, &canonical_wipe],
-                                )
-                                .map_err(|e| map_sqlite_error("Fail-closed wipe seed state", e))?;
-                                tx.execute(
-                                    "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-                                    params![&marker_key, &canonical_marker_key],
-                                )
-                                .map_err(|e| {
-                                    map_sqlite_error("Clear quarantine after fail-closed wipe", e)
-                                })?;
-                                tx.commit()
-                                    .map_err(|e| map_sqlite_error("Commit fail-closed wipe tx", e))?;
-                                Ok(())
-                            })
-                            .await;
-                        return match wipe_res {
-                            Ok(()) => Err(DomainError::InternalError(format!(
-                                "Character replace DB commit failed ({db_err}); restoring previous PNG also failed ({restore_err}); prior script approvals were wiped fail-closed"
-                            ))),
-                            Err(wipe_err) => Err(DomainError::InternalError(format!(
-                                "Character replace DB commit failed ({db_err}); restoring previous PNG failed ({restore_err}); fail-closed script wipe also failed ({wipe_err}); character remains quarantined so prior approvals cannot execute"
-                            ))),
-                        };
-                    }
-                    // Original PNG restored byte-for-byte; clear the quarantine marker now.
-                    let marker_key = character_replace_quarantine_key(&file_stem);
-                    let _ = self
-                        .library
-                        .write_async(move |conn| {
-                            conn.execute(
-                                "DELETE FROM schema_meta WHERE key = ?1",
-                                params![marker_key],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error("Clear quarantine after PNG rollback", e)
-                            })?;
-                            Ok(())
-                        })
-                        .await;
-                    self.hot_cache.lock().await.remove(&file_stem);
-                } else {
-                    // New import DB commit failed: remove the newly created PNG so no orphaned
-                    // file remains on disk.
-                    let _ = fs::remove_file(&target_path).await;
-                    self.hot_cache.lock().await.remove(&file_stem);
-                }
-                Err(db_err)
+                let _ = fs::remove_file(&staged_tmp).await;
+                return Err(db_err);
             }
-        }
-    }
+        };
 
-    async fn remove_rename_source(&self, path: &Path) -> std::io::Result<()> {
-        #[cfg(test)]
-        if self.blocked_rename_source.as_deref() == Some(path) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        fs::remove_file(path).await
+        let staged_file = op_seq.map(|seq| StagedAvatarFile {
+            avatar: canonical_avatar,
+            op_seq: seq,
+            path: staged_tmp,
+        });
+        self.reconcile_pending_avatars_with_staged(staged_file)
+            .await?;
+
+        Ok(committed)
     }
 
     async fn rename_inner(
@@ -1255,6 +1643,7 @@ impl SqliteCharacterRepository {
         exact_target_stem: Option<&str>,
     ) -> Result<Character, DomainError> {
         self.ensure_directory_exists().await?;
+        self.ensure_migrated_if_needed().await?;
 
         let old_path = self.get_character_path(old_name)?;
         let new_name = new_name.trim();
@@ -1287,31 +1676,36 @@ impl SqliteCharacterRepository {
                         "Rename target stem for `{new_name}` changed concurrently from `{candidate_stem}` to `{rechecked}`"
                     )));
                 }
-            } else if old_path != candidate_path && candidate_path.exists() {
+            } else if old_path != candidate_path
+                && (candidate_path.exists() || self.is_stem_occupied_in_db(&candidate_stem).await?)
+            {
                 return Err(DomainError::Conflict(format!(
-                    "Cannot rename character `{old_name}` to `{candidate_stem}`: target PNG already exists"
+                    "Cannot rename character `{old_name}` to `{candidate_stem}`: target stem is already occupied"
                 )));
             }
             break (candidate_stem, candidate_path, guards);
         };
 
-        if !old_path.exists() {
+        let old_avatar = canonical_character_avatar(old_name);
+        let new_avatar = canonical_character_avatar(&target_file_stem);
+
+        // R3-P1-01 / R3-P1-02: Acquire a guaranteed same-version `(SQLite row, physical avatar)`
+        // snapshot under the shared directory publish mutex so rename NEVER combines stale
+        // metadata with a newer avatar (or vice versa).
+        let Some(snapshot) =
+            read_consistent_character_snapshot_async(&self.library, &self.characters_dir, old_name)
+                .await?
+        else {
             return Err(DomainError::NotFound(format!(
                 "Character not found: {old_name}"
             )));
-        }
+        };
 
-        // Reconcile any crash-interrupted replacement quarantine on `old_name` BEFORE reading
-        // or migrating the character so stale approvals from a replaced card can NEVER be
-        // carried over under a renamed owner (P1-R8-09).
-        self.reconcile_replace_quarantine_if_present(old_name, &old_path)
-            .await?;
+        let card_json = snapshot.full_card_json;
+        let expected_updated_at_ms = snapshot.updated_at_ms;
+        let expected_revision = snapshot.revision;
+        let png_ctime_ms = snapshot.png_ctime_ms;
 
-        let old_image_data = fs::read(&old_path).await.map_err(|e| {
-            DomainError::InternalError(format!("Failed to read character file: {e}"))
-        })?;
-
-        let card_json = read_character_data_from_png(&old_image_data)?;
         let invalid_card = |error: serde_json::Error| {
             DomainError::InvalidData(format!("Failed to parse character data: {error}"))
         };
@@ -1323,47 +1717,81 @@ impl SqliteCharacterRepository {
             .set("name", &name_val);
 
         let updated_card_json = card.to_string();
-        let new_image_data = write_character_data_to_png(&old_image_data, &updated_card_json)?;
-        let decoded = decode_character_png(&new_image_data)?;
+        let decoded = decode_character(updated_card_json.clone())?;
 
-        // Publish the new PNG while keeping the original `old_path` intact on disk until the
-        // single SQLite transaction succeeds, so any failure restores the original file cleanly.
-        Self::replace_character_png_file(&new_path, &new_image_data).await?;
-        let (png_size, png_mtime_ms, png_ctime_ms) = match Self::stat_png(&new_path).await {
-            Ok(stat) => stat,
-            Err(error) => {
-                if old_path != new_path {
-                    let _ = fs::remove_file(&new_path).await;
-                } else {
-                    let _ = Self::replace_character_png_file(&old_path, &old_image_data).await;
+        // R3-P1-02 & R2-P2-02: Strictly verify/strip the source avatar and pre-stage ONLY into a
+        // private temporary file (NEVER write to the final `new_path` before SQLite commits!), so
+        // if a concurrent Sync creates `new_avatar` first, a SQLite Conflict simply deletes our
+        // private temp file without ever touching or deleting Sync's legitimate avatar!
+        let (pure_avatar_bytes, staged_tmp, png_size) = if old_path != new_path {
+            match snapshot.avatar_bytes {
+                Some(bytes) => {
+                    let pure_bytes = strip_character_data_from_png(&bytes).map_err(|error| {
+                        DomainError::InvalidData(format!(
+                            "Refusing to copy unverified or corrupt character avatar PNG {} during rename: {error}",
+                            old_path.display()
+                        ))
+                    })?;
+                    let tmp = stage_avatar_temp_file_async(
+                        self.characters_dir.clone(),
+                        new_avatar.clone(),
+                        pure_bytes.clone(),
+                    )
+                    .await?;
+                    let size = pure_bytes.len() as i64;
+                    (Some(pure_bytes), Some(tmp), size)
                 }
-                return Err(error);
+                None => (None, None, snapshot.png_size),
             }
+        } else {
+            (None, None, snapshot.png_size)
         };
 
-        let old_avatar = format!("{old_name}.png");
-        let new_avatar = format!("{target_file_stem}.png");
+        #[cfg(test)]
+        if let Some(hook) = self.before_rename_sql_hook.as_ref() {
+            hook();
+        }
+
         let old_owner = Self::owner_key(old_name);
         let new_owner = Self::owner_key(&target_file_stem);
+        let old_script_owner = Self::canonical_script_owner(old_name);
+        let new_script_owner = Self::canonical_script_owner(&target_file_stem);
 
+        let tx_old_name = old_name.to_owned();
         let tx_old_avatar = old_avatar.clone();
         let tx_new_avatar = new_avatar.clone();
         let tx_old_owner = old_owner.clone();
         let tx_new_owner = new_owner.clone();
+        let tx_old_script_owner = old_script_owner.clone();
+        let tx_new_script_owner = new_script_owner.clone();
         let tx_target_stem = target_file_stem.clone();
         let tx_card_json = updated_card_json.clone();
+        let tx_expected_card_json = card_json;
         let tx_old_quarantine = character_replace_quarantine_key(old_name);
+        let tx_old_canon_quarantine = character_replace_quarantine_key(&old_script_owner);
         let tx_new_quarantine = character_replace_quarantine_key(&target_file_stem);
+        let tx_new_canon_quarantine = character_replace_quarantine_key(&new_script_owner);
 
+        // Single authoritative SQLite commit point (R3-P1-02):
+        // - Verifies source character version matches the snapshot read (CAS) so concurrent
+        //   updates can never be clobbered by a stale rename snapshot.
+        // - Verifies target stem/chat scope is unoccupied.
+        // - Migrates character, chats, chat_store_kv, scripts, and seed state atomically.
+        // - Enqueues `new_avatar` write + `old_avatar` delete inside `pending_character_avatar_ops`
+        //   in the exact same transaction.
         let sql_result = self
             .library
             .tx_async(move |tx| {
-                // Defense-in-depth inside the exclusive SQLite write tx: refuse renaming if either
-                // source or target still carries an active replace quarantine marker (P1-R8-09).
                 let quarantined_count: i64 = tx
                     .query_row(
-                        "SELECT COUNT(*) FROM schema_meta WHERE key = ?1 OR key = ?2",
-                        params![tx_old_quarantine, tx_new_quarantine],
+                        "SELECT COUNT(*) FROM schema_meta
+                         WHERE key = ?1 OR key = ?2 OR key = ?3 OR key = ?4",
+                        params![
+                            tx_old_quarantine,
+                            tx_old_canon_quarantine,
+                            tx_new_quarantine,
+                            tx_new_canon_quarantine,
+                        ],
                         |r| r.get(0),
                     )
                     .map_err(|e| map_sqlite_error("Check replace quarantine on rename", e))?;
@@ -1373,21 +1801,43 @@ impl SqliteCharacterRepository {
                         tx_target_stem
                     )));
                 }
-                if tx_old_avatar != tx_new_avatar {
-                    let target_char_exists: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM characters WHERE avatar = ?1",
-                            [&tx_new_avatar],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| map_sqlite_error("Check target character row on rename", e))?;
-                    if target_char_exists > 0 {
-                        return Err(DomainError::Conflict(format!(
-                            "Cannot rename character to '{}': target character already exists",
-                            tx_target_stem
-                        )));
-                    }
+
+                // CAS check against the snapshot version we read before staging (R3-P1-02, R4-P1-03):
+                // checks monotonic internal `revision` in addition to JSON & timestamp so even a
+                // Sync update with identical JSON + identical `modified_ms` + different avatar pixels
+                // is strictly rejected instead of clobbering the newly synced avatar!
+                let current_source: Option<(String, i64, i64)> = query_optional(
+                    tx,
+                    "SELECT full_card_json, updated_at_ms, revision FROM characters WHERE avatar = ?1",
+                    [&tx_old_avatar],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "Verify source character version on rename",
+                )?;
+                let Some((current_card_json, current_updated_at_ms, current_revision)) =
+                    current_source
+                else {
+                    return Err(DomainError::NotFound(format!(
+                        "Character not found: {tx_old_name}"
+                    )));
+                };
+                if current_revision != expected_revision
+                    || current_card_json != tx_expected_card_json
+                    || current_updated_at_ms != expected_updated_at_ms
+                {
+                    return Err(DomainError::Conflict(format!(
+                        "Character `{tx_old_name}` changed concurrently during rename; retry with latest state"
+                    )));
                 }
+
+                if tx_old_avatar != tx_new_avatar
+                    && Self::is_stem_occupied_in_conn(tx, &tx_target_stem)?
+                {
+                    return Err(DomainError::Conflict(format!(
+                        "Cannot rename character to '{}': target stem is already occupied",
+                        tx_target_stem
+                    )));
+                }
+
                 if tx_old_owner != tx_new_owner {
                     let target_count: i64 = tx
                         .query_row(
@@ -1423,6 +1873,30 @@ impl SqliteCharacterRepository {
                     )
                     .map_err(|e| map_sqlite_error("Move character chat_store_kv on rename", e))?;
                 }
+
+                let now = now_epoch_ms();
+                if tx_old_script_owner != tx_new_script_owner {
+                    tx.execute(
+                        "UPDATE scripts SET owner_id = ?1, updated_at_ms = ?2
+                         WHERE scope_kind = 'character' AND (owner_id = ?3 OR owner_id = ?4)",
+                        params![
+                            &tx_new_script_owner,
+                            now,
+                            &tx_old_name,
+                            &tx_old_script_owner
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_error("Move character scripts on rename", e))?;
+                    tx.execute(
+                        "UPDATE script_scope_seed_state SET owner_id = ?1
+                         WHERE scope_kind = 'character' AND (owner_id = ?2 OR owner_id = ?3)",
+                        params![&tx_new_script_owner, &tx_old_name, &tx_old_script_owner],
+                    )
+                    .map_err(|e| {
+                        map_sqlite_error("Move character script_scope_seed_state on rename", e)
+                    })?;
+                }
+
                 if tx_old_avatar != tx_new_avatar {
                     tx.execute(
                         "DELETE FROM characters WHERE avatar = ?1",
@@ -1433,12 +1907,13 @@ impl SqliteCharacterRepository {
 
                 let (chat_size, date_last_chat) =
                     Self::query_owner_chat_stats(tx, &tx_new_owner)?;
+                let effective_ctime = if png_ctime_ms > 0 { png_ctime_ms } else { now };
                 let character = Self::apply_file_and_chat_facts(
                     decoded,
                     &tx_target_stem,
                     &tx_new_avatar,
-                    png_ctime_ms,
-                    png_mtime_ms,
+                    effective_ctime,
+                    now,
                     chat_size,
                     date_last_chat,
                 );
@@ -1447,134 +1922,60 @@ impl SqliteCharacterRepository {
                     &tx_card_json,
                     &tx_new_avatar,
                     png_size,
-                    png_mtime_ms,
-                    png_ctime_ms,
+                    now,
+                    effective_ctime,
                 )?;
                 Self::upsert_row_in_conn(tx, &db_row)?;
-                Ok((character, chat_size, date_last_chat))
+
+                let write_op_seq = if tx_old_avatar != tx_new_avatar {
+                    let seq = if let Some(pure_bytes) = pure_avatar_bytes.as_deref() {
+                        Some(enqueue_pending_avatar_write_in_tx(
+                            tx,
+                            &tx_new_avatar,
+                            pure_bytes,
+                            now,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let _ = enqueue_pending_avatar_delete_in_tx(tx, &tx_old_avatar, now)?;
+                    seq
+                } else {
+                    None
+                };
+
+                Ok((character, write_op_seq))
             })
             .await;
 
-        let (character, chat_size, date_last_chat) = match sql_result {
-            Ok(res) => res,
+        let (character, write_op_seq) = match sql_result {
+            Ok(result) => result,
             Err(error) => {
-                let rollback_err = if old_path != new_path {
-                    match fs::remove_file(&new_path).await {
-                        Ok(()) => None,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(e) => Some(format!(
-                            "removing staged PNG {} failed: {e}",
-                            new_path.display()
-                        )),
-                    }
-                } else {
-                    Self::replace_character_png_file(&old_path, &old_image_data)
-                        .await
-                        .err()
-                        .map(|e| format!("restoring PNG {} failed: {e}", old_path.display()))
-                };
-                if let Some(rb) = rollback_err {
-                    return Err(DomainError::InternalError(format!(
-                        "Character rename SQL failed: {error}; additionally PNG rollback failed: {rb}"
-                    )));
+                if let Some(tmp_path) = staged_tmp {
+                    let _ = fs::remove_file(&tmp_path).await;
                 }
                 return Err(error);
             }
         };
 
-        if old_path != new_path
-            && let Err(remove_err) = self.remove_rename_source(&old_path).await
-        {
-            // Roll back both the newly created PNG and SQL state, propagating any rollback errors.
-            let mut rollback_errors = Vec::<String>::new();
-            if let Err(e) = fs::remove_file(&new_path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                rollback_errors.push(format!(
-                    "removing new character PNG {} failed: {e}",
-                    new_path.display()
-                ));
+        let staged_file = match (write_op_seq, staged_tmp) {
+            (Some(seq), Some(path)) => Some(StagedAvatarFile {
+                avatar: new_avatar,
+                op_seq: seq,
+                path,
+            }),
+            (_, Some(path)) => {
+                let _ = fs::remove_file(&path).await;
+                None
             }
-            let restore_old_stat = match Self::stat_png(&old_path).await {
-                Ok(stat) => Some(stat),
-                Err(e) => {
-                    rollback_errors.push(format!(
-                        "stat old character PNG {} during rollback failed: {e}",
-                        old_path.display()
-                    ));
-                    None
-                }
-            };
-            let restore_decoded = match decode_character_png(&old_image_data) {
-                Ok(dec) => Some(dec),
-                Err(e) => {
-                    rollback_errors.push(format!(
-                        "decode old character PNG during rollback failed: {e}"
-                    ));
-                    None
-                }
-            };
-            let restore_old_name = old_name.to_owned();
-            if let Err(tx_err) = self
-                .library
-                .tx_async(move |tx| {
-                    if old_owner != new_owner {
-                        tx.execute(
-                            "UPDATE chats SET owner_key = ?1 WHERE kind = 'character' AND owner_key = ?2",
-                            params![old_owner, new_owner],
-                        )
-                        .map_err(|e| map_sqlite_error("Rollback character chats on rename", e))?;
-                        tx.execute(
-                            "UPDATE chat_store_kv SET owner_key = ?1 WHERE scope_kind = 'character' AND owner_key = ?2",
-                            params![old_owner, new_owner],
-                        )
-                        .map_err(|e| map_sqlite_error("Rollback character chat_store_kv on rename", e))?;
-                    }
-                    tx.execute("DELETE FROM characters WHERE avatar = ?1", [&new_avatar])
-                        .map_err(|e| map_sqlite_error("Rollback new character row on rename", e))?;
-                    if let (Some((sz, mt, ct)), Some(dec)) = (restore_old_stat, restore_decoded) {
-                        let (cs, dl) = Self::query_owner_chat_stats(tx, &old_owner)?;
-                        let ch = Self::apply_file_and_chat_facts(
-                            dec,
-                            &restore_old_name,
-                            &old_avatar,
-                            ct,
-                            mt,
-                            cs,
-                            dl,
-                        );
-                        let row = Self::build_db_row(&ch, &card_json, &old_avatar, sz, mt, ct)?;
-                        Self::upsert_row_in_conn(tx, &row)?;
-                    }
-                    Ok(())
-                })
-                .await
-            {
-                rollback_errors.push(format!("SQL compensation transaction failed: {tx_err}"));
-            }
-            if !rollback_errors.is_empty() {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to delete old character file {} during rename: {remove_err}; additionally rollback failed ({}); original PNG remains at {}",
-                    old_path.display(),
-                    rollback_errors.join("; "),
-                    old_path.display()
-                )));
-            }
-            return Err(DomainError::InternalError(format!(
-                "Failed to delete old character file during rename: {remove_err}"
-            )));
+            _ => None,
+        };
+
+        if old_path != new_path {
+            self.reconcile_pending_avatars_with_staged(staged_file)
+                .await?;
         }
 
-        let mut cache = self.hot_cache.lock().await;
-        cache.remove(old_name);
-        cache.insert(
-            target_file_stem,
-            png_size,
-            png_mtime_ms,
-            chat_size,
-            date_last_chat,
-            Arc::new(character.clone()),
-        );
         Ok(character)
     }
 }
@@ -1586,52 +1987,20 @@ impl CharacterRepository for SqliteCharacterRepository {
     }
 
     async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
-        self.find_shared_with_cached_json(name)
-            .await
-            .map(|(character, _)| character)
-    }
-
-    async fn find_shared_with_cached_json(
-        &self,
-        name: &str,
-    ) -> Result<(Arc<Character>, Option<Arc<String>>), DomainError> {
-        let path = self.get_character_path(name)?;
-        // Synchronize with in-flight replace/rename/delete on this stem so quarantine
-        // reconciliation NEVER races an active pre-disk replacement marker (P1-R8-08).
+        let _ = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
-        let avatar = format!("{name}.png");
-        let (png_size, png_mtime_ms, png_ctime_ms) = match Self::stat_png(&path).await {
-            Ok(stat) => stat,
-            Err(DomainError::NotFound(_)) => {
-                self.hot_cache.lock().await.remove(name);
-                let _ = self
-                    .library
-                    .delete_row_async(
-                        "DELETE FROM characters WHERE avatar = ?1",
-                        avatar,
-                        "Prune missing character",
-                        None,
-                    )
-                    .await;
-                return Err(DomainError::NotFound(format!(
-                    "Character not found: {name}"
-                )));
-            }
-            Err(error) => return Err(error),
-        };
-        // Reconcile any crash-interrupted replacement quarantine BEFORE serving cached or
-        // disk-resynced character data (P1-R7-10).
-        self.reconcile_replace_quarantine_if_present(name, &path)
-            .await?;
 
+        let avatar = format!("{name}.png");
         let owner_key = Self::owner_key(name);
         let avatar_q = avatar.clone();
-        let (db_hit, (chat_size, date_last_chat)) = self
+        let (db_row, (chat_size, date_last_chat)) = self
             .library
             .read_async(move |conn| {
                 let row: Option<(String, i64, i64)> = query_optional(
                     conn,
-                    "SELECT full_card_json, png_size, png_mtime_ms FROM characters WHERE avatar = ?1",
+                    "SELECT full_card_json, png_ctime_ms, png_mtime_ms
+                     FROM characters WHERE avatar = ?1",
                     [&avatar_q],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     "Load character row",
@@ -1641,30 +2010,15 @@ impl CharacterRepository for SqliteCharacterRepository {
             })
             .await?;
 
-        if let Some(hit) =
-            self.hot_cache
-                .lock()
-                .await
-                .get(name, png_size, png_mtime_ms, chat_size, date_last_chat)
-        {
-            return Ok(hit);
-        }
+        let Some((full_card_json, png_ctime_ms, png_mtime_ms)) = db_row else {
+            return Err(DomainError::NotFound(format!(
+                "Character not found: {name}"
+            )));
+        };
 
-        let (character, needs_db_upsert, card_json_for_upsert) =
-            if let Some((full_card_json, db_size, db_mtime)) = db_hit
-                && db_size == png_size
-                && db_mtime == png_mtime_ms
-                && let Ok(decoded) = decode_character(full_card_json)
-            {
-                (decoded, false, None)
-            } else {
-                let card_json = read_character_data_from_png_file(&path).await?;
-                let decoded = decode_character(card_json.clone())?;
-                (decoded, true, Some(card_json))
-            };
-
+        let decoded = decode_character(full_card_json)?;
         let character = Self::apply_file_and_chat_facts(
-            character,
+            decoded,
             name,
             &avatar,
             png_ctime_ms,
@@ -1672,103 +2026,11 @@ impl CharacterRepository for SqliteCharacterRepository {
             chat_size,
             date_last_chat,
         );
-
-        if needs_db_upsert && let Some(card_json) = card_json_for_upsert {
-            let db_row = Self::build_db_row(
-                &character,
-                &card_json,
-                &avatar,
-                png_size,
-                png_mtime_ms,
-                png_ctime_ms,
-            )?;
-            self.library
-                .write_async(move |conn| Self::upsert_row_in_conn(conn, &db_row))
-                .await?;
-        }
-
-        let shared = Arc::new(character);
-        self.hot_cache.lock().await.insert(
-            name.to_owned(),
-            png_size,
-            png_mtime_ms,
-            chat_size,
-            date_last_chat,
-            Arc::clone(&shared),
-        );
-        Ok((shared, None))
-    }
-
-    async fn cache_serialized_json(
-        &self,
-        name: &str,
-        character: &Arc<Character>,
-        serialized_json: Arc<String>,
-    ) -> bool {
-        self.hot_cache
-            .lock()
-            .await
-            .attach_json(name, character, serialized_json)
+        Ok(Arc::new(character))
     }
 
     async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
-        self.ensure_directory_exists().await?;
-        // If any character has a crash-interrupted replace quarantine marker, reconcile it under
-        // its non-blocking per-stem lock BEFORE listing/syncing rows so `find_all()` neither races
-        // an active replace/rename nor updates `characters` while leaving stale scripts/approvals
-        // intact (P1-R8-08, P2-R9-03).
-        let quarantined_keys: Vec<String> = self
-            .library
-            .read_async(|conn| {
-                query_vec(
-                    conn,
-                    "SELECT key FROM schema_meta WHERE key LIKE 'character_replace_in_progress:%'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                    [
-                        "Prepare list quarantine markers",
-                        "Query quarantine markers",
-                        "Read quarantine marker key",
-                    ],
-                )
-            })
-            .await?;
-        for marker_key in quarantined_keys {
-            if let Some(stem) = marker_key.strip_prefix("character_replace_in_progress:")
-                && let Ok(path) = self.get_character_path(stem)
-                && path.exists()
-                && let Some(_stem_guard) = self.try_lock_stem(stem)
-            {
-                let _ = self
-                    .reconcile_replace_quarantine_if_present(stem, &path)
-                    .await;
-            }
-        }
-
-        let png_paths = list_files_with_extension(&self.characters_dir, "png").await?;
-
-        let mut disk_entries = Vec::with_capacity(png_paths.len());
-        let mut disk_avatars = HashSet::with_capacity(png_paths.len());
-        for path in png_paths {
-            let (Some(stem), Some(avatar)) = (
-                path.file_stem().and_then(|s| s.to_str()),
-                path.file_name().and_then(|s| s.to_str()),
-            ) else {
-                continue;
-            };
-            let Ok((png_size, png_mtime_ms, png_ctime_ms)) = Self::stat_png(&path).await else {
-                continue;
-            };
-            disk_avatars.insert(avatar.to_owned());
-            disk_entries.push(DiskPngStat {
-                stem: stem.to_owned(),
-                avatar: avatar.to_owned(),
-                path,
-                png_size,
-                png_mtime_ms,
-                png_ctime_ms,
-            });
-        }
+        self.ensure_migrated_if_needed().await?;
 
         let (db_rows, chat_stats) = self
             .library
@@ -1777,22 +2039,22 @@ impl CharacterRepository for SqliteCharacterRepository {
                 // `full_card_json` blobs (multi-MB character books / greetings)
                 // are never read from SQLite during startup or list views.
                 let sql = if shallow {
-                    "SELECT avatar, shallow_json, png_size, png_mtime_ms FROM characters"
+                    "SELECT avatar, shallow_json, png_ctime_ms, png_mtime_ms
+                     FROM characters ORDER BY avatar ASC"
                 } else {
-                    "SELECT avatar, full_card_json, png_size, png_mtime_ms FROM characters"
+                    "SELECT avatar, full_card_json, png_ctime_ms, png_mtime_ms
+                     FROM characters ORDER BY avatar ASC"
                 };
-                let map: HashMap<_, _> = query_vec(
+                let rows = query_vec(
                     conn,
                     sql,
                     [],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            (
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3)?,
-                            ),
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
                         ))
                     },
                     [
@@ -1800,245 +2062,123 @@ impl CharacterRepository for SqliteCharacterRepository {
                         "Query list characters",
                         "Read character row",
                     ],
-                )?
-                .into_iter()
-                .collect();
+                )?;
                 let stats = Self::query_all_chat_stats(conn)?;
-                Ok((map, stats))
+                Ok((rows, stats))
             })
             .await?;
 
-        let stale_avatars: Vec<String> = db_rows
-            .keys()
-            .filter(|avatar| !disk_avatars.contains(*avatar))
-            .cloned()
-            .collect();
-
-        let mut characters = Vec::with_capacity(disk_entries.len());
-        let mut upserts = Vec::new();
-
-        for entry in disk_entries {
-            let owner_key = Self::owner_key(&entry.stem);
+        let mut characters = Vec::with_capacity(db_rows.len());
+        for (avatar, payload_json, png_ctime_ms, png_mtime_ms) in db_rows {
+            let stem = avatar_stem(&avatar).to_owned();
+            let owner_key = Self::owner_key(&stem);
             let (chat_size, date_last_chat) = chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
 
-            if let Some((payload_json, db_size, db_mtime)) = db_rows.get(&entry.avatar)
-                && *db_size == entry.png_size
-                && *db_mtime == entry.png_mtime_ms
-            {
-                if shallow
-                    && let Ok(mut cached_shallow) = serde_json::from_str::<Character>(payload_json)
-                {
-                    // `Character::shallow` is `#[serde(skip)]`, so restore the
-                    // shallow projection marker explicitly after deserializing.
-                    cached_shallow.shallow = true;
-                    cached_shallow.chat_size = chat_size;
-                    cached_shallow.date_last_chat = date_last_chat;
-                    cached_shallow.avatar = entry.avatar;
-                    cached_shallow.file_name = Some(entry.stem);
-                    characters.push(cached_shallow);
-                    continue;
+            if shallow {
+                match serde_json::from_str::<Character>(&payload_json) {
+                    Ok(cached_shallow) => {
+                        let mut character = Self::apply_file_and_chat_facts(
+                            cached_shallow,
+                            &stem,
+                            &avatar,
+                            png_ctime_ms,
+                            png_mtime_ms,
+                            chat_size,
+                            date_last_chat,
+                        );
+                        // `Character::shallow` is `#[serde(skip)]`, so restore it explicitly.
+                        character.shallow = true;
+                        characters.push(character);
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            target: tt_contracts::observability::USER_VISIBLE_ERROR,
+                            "Failed to deserialize shallow character {}: {}",
+                            stem,
+                            error
+                        );
+                    }
                 }
-                if !shallow && let Ok(decoded) = decode_character(payload_json.clone()) {
-                    characters.push(Self::apply_file_and_chat_facts(
-                        decoded,
-                        &entry.stem,
-                        &entry.avatar,
-                        entry.png_ctime_ms,
-                        entry.png_mtime_ms,
-                        chat_size,
-                        date_last_chat,
-                    ));
-                    continue;
-                }
-            }
-
-            match read_character_data_from_png_file(&entry.path)
-                .await
-                .and_then(|card_json| {
-                    let decoded = decode_character(card_json.clone())?;
-                    Ok((decoded, card_json))
-                }) {
-                Ok((decoded, card_json)) => {
-                    let full = Self::apply_file_and_chat_facts(
-                        decoded,
-                        &entry.stem,
-                        &entry.avatar,
-                        entry.png_ctime_ms,
-                        entry.png_mtime_ms,
-                        chat_size,
-                        date_last_chat,
-                    );
-                    if let Ok(db_row) = Self::build_db_row(
-                        &full,
-                        &card_json,
-                        &entry.avatar,
-                        entry.png_size,
-                        entry.png_mtime_ms,
-                        entry.png_ctime_ms,
-                    ) {
-                        upserts.push((
-                            entry.stem.clone(),
-                            entry.path.clone(),
-                            entry.png_size,
-                            entry.png_mtime_ms,
-                            db_row,
+            } else {
+                match decode_character(payload_json) {
+                    Ok(decoded) => {
+                        characters.push(Self::apply_file_and_chat_facts(
+                            decoded,
+                            &stem,
+                            &avatar,
+                            png_ctime_ms,
+                            png_mtime_ms,
+                            chat_size,
+                            date_last_chat,
                         ));
                     }
-                    characters.push(if shallow { full.into_shallow() } else { full });
-                }
-                Err(error) => {
-                    tracing::error!(
-                        target: tt_contracts::observability::USER_VISIBLE_ERROR,
-                        "Failed to process character {}: {}",
-                        entry.stem,
-                        error
-                    );
-                }
-            }
-        }
-
-        // Write back stale prunes and scanned upserts strictly under per-stem `try_lock_stem` +
-        // re-verified disk facts so `find_all()` can NEVER race an in-flight rename/replace/delete,
-        // pre-insert a rename target row, or overwrite newer rows with stale scan results (P2-R9-03).
-        for avatar in stale_avatars {
-            let Some(stem) = avatar
-                .strip_suffix(".png")
-                .or_else(|| avatar.strip_suffix(".PNG"))
-            else {
-                continue;
-            };
-            let Some(_stem_guard) = self.try_lock_stem(stem) else {
-                continue;
-            };
-            let Ok(path) = self.get_character_path(stem) else {
-                continue;
-            };
-            if path.exists() {
-                continue;
-            }
-            let marker_key = character_replace_quarantine_key(stem);
-            let avatar_del = avatar.clone();
-            let _ = self
-                .library
-                .tx_async(move |tx| {
-                    let quarantined: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM schema_meta WHERE key = ?1",
-                            [&marker_key],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| map_sqlite_error("Check quarantine before stale prune", e))?;
-                    if quarantined == 0 {
-                        exec(
-                            tx,
-                            "DELETE FROM characters WHERE avatar = ?1",
-                            [&avatar_del],
-                            "Prune deleted character row",
-                        )?;
+                    Err(error) => {
+                        tracing::error!(
+                            target: tt_contracts::observability::USER_VISIBLE_ERROR,
+                            "Failed to decode character {}: {}",
+                            stem,
+                            error
+                        );
                     }
-                    Ok(())
-                })
-                .await;
-        }
-        for (stem, path, scanned_size, scanned_mtime_ms, db_row) in upserts {
-            let Some(_stem_guard) = self.try_lock_stem(&stem) else {
-                continue;
-            };
-            let Ok((cur_size, cur_mtime_ms, _)) = Self::stat_png(&path).await else {
-                continue;
-            };
-            if cur_size != scanned_size || cur_mtime_ms != scanned_mtime_ms {
-                continue;
+                }
             }
-            let marker_key = character_replace_quarantine_key(&stem);
-            let _ = self
-                .library
-                .tx_async(move |tx| {
-                    let quarantined: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM schema_meta WHERE key = ?1",
-                            [&marker_key],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| {
-                            map_sqlite_error("Check quarantine before find_all upsert", e)
-                        })?;
-                    if quarantined == 0 {
-                        Self::upsert_row_in_conn(tx, &db_row)?;
-                    }
-                    Ok(())
-                })
-                .await;
         }
 
         Ok(characters)
     }
 
     async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
-        self.ensure_directory_exists().await?;
-        let character_files = list_files_with_extension(&self.characters_dir, "png").await?;
-        let mut avatars = Vec::with_capacity(character_files.len());
-        for path in character_files {
-            if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
-                avatars.push(file_name.to_owned());
-            }
-        }
-        Ok(avatars)
+        self.ensure_migrated_if_needed().await?;
+        self.library
+            .read_async(|conn| {
+                query_vec(
+                    conn,
+                    "SELECT avatar FROM characters ORDER BY avatar ASC",
+                    [],
+                    |r| r.get::<_, String>(0),
+                    [
+                        "Prepare list avatar filenames",
+                        "Query list avatar filenames",
+                        "Read avatar filename",
+                    ],
+                )
+            })
+            .await
     }
 
     async fn delete(&self, name: &str, delete_chats: bool) -> Result<(), DomainError> {
         let file_path = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
-        if !file_path.exists() {
-            return Err(DomainError::NotFound(format!(
-                "Character not found: {name}"
-            )));
-        }
 
-        // Stage the PNG removal aside so a failed SQL transaction restores the file intact.
-        let staged_path = unique_temp_path(&file_path);
-        fs::rename(&file_path, &staged_path).await.map_err(|e| {
-            DomainError::InternalError(format!("Failed to stage character file deletion: {e}"))
-        })?;
-
-        let avatar = format!("{name}.png");
+        let avatar = canonical_character_avatar(name);
         let owner_key = Self::owner_key(name);
         let stem_for_scripts = name.to_owned();
-        let canonical_owner = Self::canonical_script_owner(name);
-        let marker_key = character_replace_quarantine_key(name);
-        let canonical_marker_key = character_replace_quarantine_key(&canonical_owner);
-        let sql_result = self
-            .library
+
+        self.library
             .tx_async(move |tx| {
-                exec(
+                let existing_revision: i64 = query_optional(
+                    tx,
+                    "SELECT revision FROM characters WHERE avatar = ?1",
+                    [&avatar],
+                    |r| r.get(0),
+                    "Read character revision before delete",
+                )?
+                .unwrap_or(1);
+                let deleted = exec(
                     tx,
                     "DELETE FROM characters WHERE avatar = ?1",
                     [&avatar],
                     "Delete character row",
                 )?;
-                // Atomically delete character scripts, seed state, and any replace quarantine
-                // marker in the SAME SQLite transaction as the character row so a DB failure
-                // rolls back cleanly and preserves original scripts/approvals intact (P1-R7-11).
-                exec(
-                    tx,
-                    "DELETE FROM scripts
-                     WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                    params![&stem_for_scripts, &canonical_owner],
-                    "Delete character scripts",
-                )?;
-                exec(
-                    tx,
-                    "DELETE FROM script_scope_seed_state
-                     WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                    params![&stem_for_scripts, &canonical_owner],
-                    "Delete character script seed state",
-                )?;
-                exec(
-                    tx,
-                    "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-                    params![&marker_key, &canonical_marker_key],
-                    "Delete character replace quarantine marker",
-                )?;
+                if deleted == 0 {
+                    return Err(DomainError::NotFound(format!(
+                        "Character not found: {stem_for_scripts}"
+                    )));
+                }
+                let _ = raise_character_revision_watermark_in_tx(tx, existing_revision)?;
+                wipe_character_ownership_in_tx(tx, &stem_for_scripts)?;
+                let _ = enqueue_pending_avatar_delete_in_tx(tx, &avatar, now_epoch_ms())?;
                 if delete_chats {
                     exec(
                         tx,
@@ -2055,21 +2195,16 @@ impl CharacterRepository for SqliteCharacterRepository {
                 }
                 Ok(())
             })
-            .await;
+            .await?;
 
-        if let Err(error) = sql_result {
-            if let Err(rollback_err) = fs::rename(&staged_path, &file_path).await {
-                return Err(DomainError::InternalError(format!(
-                    "Character delete SQL failed ({error}); additionally restoring staged PNG from {} to {} failed ({rollback_err})",
-                    staged_path.display(),
-                    file_path.display()
-                )));
-            }
-            return Err(error);
+        if let Err(error) = self.reconcile_pending_avatars_with_staged(None).await {
+            tracing::warn!(
+                "Deleted character '{}' from SQLite, but failed to remove avatar PNG {} (queued for restart recovery): {}",
+                name,
+                file_path.display(),
+                error
+            );
         }
-
-        let _ = fs::remove_file(&staged_path).await;
-        self.hot_cache.lock().await.remove(name);
         Ok(())
     }
 
@@ -2080,46 +2215,84 @@ impl CharacterRepository for SqliteCharacterRepository {
         avatar_path: Option<&Path>,
         crop: Option<ImageCrop>,
     ) -> Result<Character, DomainError> {
-        let file_path = self.get_character_path(name)?;
+        let _file_path = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
-        if !file_path.exists() {
+
+        let decoded = decode_character(character_card_json.to_owned())?;
+
+        let Some(avatar_path) = avatar_path else {
+            // Metadata-only update: ZERO disk PNG read/write and ZERO PNG chunk re-encoding!
+            return self
+                .commit_character_row_in_sqlite(
+                    name,
+                    decoded,
+                    character_card_json.to_owned(),
+                    None,
+                    None,
+                    CharacterWriteMode::UpdateExisting,
+                )
+                .await
+                .map(|(character, _)| character);
+        };
+
+        // Avatar + metadata update: verify character exists in SQLite FIRST before processing disk image.
+        if !self.character_exists_in_db(name).await? {
             return Err(DomainError::NotFound(format!(
                 "Character not found: {name}"
             )));
         }
-        self.reconcile_replace_quarantine_if_present(name, &file_path)
-            .await?;
 
-        let replaced_avatar = avatar_path.is_some();
-        let image_data = if let Some(avatar_path) = avatar_path {
-            let file_data = fs::read(avatar_path).await.map_err(|e| {
-                DomainError::InternalError(format!("Failed to read avatar file: {e}"))
-            })?;
-            self.avatar_images.process(file_data, crop).await?
-        } else {
-            fs::read(&file_path).await.map_err(|e| {
-                DomainError::InternalError(format!("Failed to read character file: {e}"))
-            })?
+        let file_data = fs::read(avatar_path)
+            .await
+            .map_err(|e| DomainError::InternalError(format!("Failed to read avatar file: {e}")))?;
+        let processed_png = self.avatar_images.process(file_data, crop).await?;
+        let pure_avatar_png = strip_character_data_from_png(&processed_png)?;
+        let png_size = pure_avatar_png.len() as i64;
+
+        self.ensure_directory_exists().await?;
+        let canonical_avatar = canonical_character_avatar(name);
+        let staged_tmp = stage_avatar_temp_file_async(
+            self.characters_dir.clone(),
+            canonical_avatar.clone(),
+            pure_avatar_png.clone(),
+        )
+        .await?;
+
+        let (character, op_seq) = match self
+            .commit_character_row_in_sqlite(
+                name,
+                decoded,
+                character_card_json.to_owned(),
+                Some(png_size),
+                Some(pure_avatar_png),
+                CharacterWriteMode::UpdateExisting,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(db_err) => {
+                let _ = fs::remove_file(&staged_tmp).await;
+                return Err(db_err);
+            }
         };
 
-        let new_image_data = write_character_data_to_png(&image_data, character_card_json)?;
-        let decoded = decode_character_png(&new_image_data)?;
-        if (replaced_avatar || new_image_data != image_data)
-            && let Err(error) = Self::replace_character_png_file(&file_path, &new_image_data).await
-        {
-            self.hot_cache.lock().await.remove(name);
-            return Err(error);
-        }
+        let staged_file = op_seq.map(|seq| StagedAvatarFile {
+            avatar: canonical_avatar,
+            op_seq: seq,
+            path: staged_tmp,
+        });
+        self.reconcile_pending_avatars_with_staged(staged_file)
+            .await?;
 
-        self.upsert_character_after_disk_write(name, decoded, character_card_json.to_owned())
-            .await
+        Ok(character)
     }
 
     async fn resolve_rename_target_stem(
         &self,
         requested_name: &str,
     ) -> Result<String, DomainError> {
-        self.ensure_directory_exists().await?;
+        self.ensure_migrated_if_needed().await?;
         self.resolve_renamed_file_stem_safe(requested_name.trim())
             .await
     }
@@ -2140,20 +2313,19 @@ impl CharacterRepository for SqliteCharacterRepository {
 
     async fn duplicate(&self, name: &str) -> Result<Character, DomainError> {
         self.ensure_directory_exists().await?;
+        self.ensure_migrated_if_needed().await?;
 
         let source_file_stem = normalize_character_file_stem(name)?;
-        let source_path = self.get_character_path(&source_file_stem)?;
+        let _ = self.get_character_path(&source_file_stem)?;
         let (base, mut suffix) = Self::duplicate_stem_base_and_start(&source_file_stem)?;
 
-        // Advance `suffix` monotonically past BOTH on-disk files AND SQLite-occupied stems
-        // (character rows, quarantine markers, orphaned scripts/seed state) so an orphaned DB
-        // entry on `Alice_1` cleanly skips to `Alice_2` instead of looping on `Alice_1` (P2-R10-03).
         let mut chosen = None;
         for _ in 0..64 {
-            while self
-                .get_character_path(&format!("{base}_{suffix}"))?
-                .exists()
-            {
+            while {
+                let candidate = format!("{base}_{suffix}");
+                self.get_character_path(&candidate)?.exists()
+                    || self.is_stem_occupied_in_db(&candidate).await?
+            } {
                 suffix = suffix.checked_add(1).ok_or_else(|| {
                     DomainError::InvalidData(format!(
                         "Character duplicate suffix overflow for `{source_file_stem}`"
@@ -2165,13 +2337,25 @@ impl CharacterRepository for SqliteCharacterRepository {
             let guards = self
                 .lock_stems_ordered(&source_file_stem, &candidate_stem)
                 .await;
-            if !source_path.exists() {
+
+            // R3-P1-01: Read BOTH SQLite `full_card_json` AND physical avatar bytes together
+            // inside the shared directory publish mutex so even if Sync concurrently replaces
+            // and publishes the source character, the duplicated character ALWAYS receives a
+            // strictly coherent single-version `(card_json, avatar_bytes)` pair (all A or all B)!
+            let Some(snapshot) = read_consistent_character_snapshot_async(
+                &self.library,
+                &self.characters_dir,
+                &source_file_stem,
+            )
+            .await?
+            else {
                 return Err(DomainError::NotFound(format!(
                     "Character not found: {source_file_stem}"
                 )));
-            }
+            };
+
             if !candidate_path.exists() && !self.is_stem_occupied_in_db(&candidate_stem).await? {
-                chosen = Some((candidate_stem, candidate_path, guards));
+                chosen = Some((candidate_stem, snapshot, guards));
                 break;
             }
             suffix = suffix.checked_add(1).ok_or_else(|| {
@@ -2180,36 +2364,61 @@ impl CharacterRepository for SqliteCharacterRepository {
                 ))
             })?;
         }
-        let (target_file_stem, target_path, _stem_guards) = chosen.ok_or_else(|| {
+
+        let (target_file_stem, snapshot, _stem_guards) = chosen.ok_or_else(|| {
             DomainError::Conflict(format!(
                 "Unable to allocate unique duplicate filename for `{source_file_stem}`"
             ))
         })?;
-        self.reconcile_replace_quarantine_if_present(&source_file_stem, &source_path)
-            .await?;
 
-        let card_json = read_character_data_from_png_file(&source_path).await?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_duplicate_snapshot_hook.as_ref() {
+            hook();
+        }
+
+        let card_json = snapshot.full_card_json;
         let decoded = decode_character(card_json.clone())?;
+        let raw_avatar = match snapshot.avatar_bytes {
+            Some(bytes) => bytes,
+            None => self.read_default_avatar().await?,
+        };
+        let pure_avatar_png = strip_character_data_from_png(&raw_avatar)?;
+        let png_size = pure_avatar_png.len() as i64;
+        let canonical_avatar = canonical_character_avatar(&target_file_stem);
+        let staged_tmp = stage_avatar_temp_file_async(
+            self.characters_dir.clone(),
+            canonical_avatar.clone(),
+            pure_avatar_png.clone(),
+        )
+        .await?;
 
-        fs::copy(&source_path, &target_path).await.map_err(|e| {
-            DomainError::InternalError(format!("Failed to duplicate character file: {e}"))
-        })?;
-
-        match self
-            .upsert_character_after_disk_write_inner(
+        let (character, op_seq) = match self
+            .commit_character_row_in_sqlite(
                 &target_file_stem,
                 decoded,
                 card_json,
+                Some(png_size),
+                Some(pure_avatar_png),
                 CharacterWriteMode::NewAsset,
             )
             .await
         {
-            Ok(character) => Ok(character),
-            Err(err) => {
-                let _ = fs::remove_file(&target_path).await;
-                Err(err)
+            Ok(result) => result,
+            Err(db_err) => {
+                let _ = fs::remove_file(&staged_tmp).await;
+                return Err(db_err);
             }
-        }
+        };
+
+        let staged_file = op_seq.map(|seq| StagedAvatarFile {
+            avatar: canonical_avatar,
+            op_seq: seq,
+            path: staged_tmp,
+        });
+        self.reconcile_pending_avatars_with_staged(staged_file)
+            .await?;
+
+        Ok(character)
     }
 
     async fn import_character(
@@ -2218,6 +2427,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         preserve_file_name: Option<String>,
     ) -> Result<Character, DomainError> {
         self.ensure_directory_exists().await?;
+        self.ensure_migrated_if_needed().await?;
         self.import_character_file(
             file_path,
             CharacterImportMode::New {
@@ -2239,7 +2449,9 @@ impl CharacterRepository for SqliteCharacterRepository {
                 "Character storage identity is invalid".to_string(),
             ));
         }
-        if !self.get_character_path(name)?.exists() {
+        let _ = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
+        if !self.character_exists_in_db(name).await? {
             return Err(DomainError::NotFound(format!(
                 "Character not found: {name}"
             )));
@@ -2256,38 +2468,107 @@ impl CharacterRepository for SqliteCharacterRepository {
     }
 
     async fn read_character_card_json(&self, name: &str) -> Result<String, DomainError> {
-        let path = self.get_character_path(name)?;
+        let _ = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
-        let (png_size, png_mtime_ms, _) = match Self::stat_png(&path).await {
-            Ok(stat) => stat,
-            Err(DomainError::NotFound(_)) => {
-                return Err(DomainError::NotFound(format!(
-                    "Character not found: {name}"
-                )));
-            }
-            Err(e) => return Err(e),
-        };
-        self.reconcile_replace_quarantine_if_present(name, &path)
-            .await?;
+
         let avatar = format!("{name}.png");
-        let cached: Option<String> = self
+        let card_json: Option<String> = self
             .library
             .read_async(move |conn| {
                 query_optional(
                     conn,
-                    "SELECT full_card_json FROM characters
-                     WHERE avatar = ?1 AND png_size = ?2 AND png_mtime_ms = ?3",
-                    params![avatar, png_size, png_mtime_ms],
+                    "SELECT full_card_json FROM characters WHERE avatar = ?1",
+                    [&avatar],
                     |r| r.get(0),
-                    "Read cached character card json",
+                    "Read character card json",
                 )
             })
             .await?;
 
-        if let Some(json) = cached {
-            return Ok(json);
-        }
-        read_character_data_from_png_file(&path).await
+        card_json.ok_or_else(|| DomainError::NotFound(format!("Character not found: {name}")))
+    }
+
+    async fn read_character_export_snapshot(
+        &self,
+        name: &str,
+    ) -> Result<CharacterExportSnapshot, DomainError> {
+        let _file_path = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
+        let _stem_guard = self.lock_stem(name).await;
+
+        let Some(snapshot) =
+            read_consistent_character_snapshot_async(&self.library, &self.characters_dir, name)
+                .await?
+        else {
+            return Err(DomainError::NotFound(format!(
+                "Character not found: {name}"
+            )));
+        };
+        let avatar_bytes = match snapshot.avatar_bytes {
+            Some(bytes) => bytes,
+            None => self.read_default_avatar().await?,
+        };
+        Ok(CharacterExportSnapshot {
+            card_json: snapshot.full_card_json,
+            avatar_bytes,
+            revision: Some(snapshot.revision),
+        })
+    }
+
+    async fn verify_character_export_snapshot_revision(
+        &self,
+        name: &str,
+        snapshot: &CharacterExportSnapshot,
+    ) -> Result<(), DomainError> {
+        let _file_path = self.get_character_path(name)?;
+        let Some(expected_revision) = snapshot.revision else {
+            return Ok(());
+        };
+        let canonical = canonical_character_avatar(name);
+        let name_owned = name.to_owned();
+        self.library
+            .read_async(move |conn| {
+                if has_pending_character_avatar_op_for(conn, &canonical)? {
+                    return Err(DomainError::Conflict(format!(
+                        "Character `{name_owned}` has an in-flight avatar update during export"
+                    )));
+                }
+                let current_revision: Option<i64> = query_optional(
+                    conn,
+                    "SELECT revision FROM characters WHERE avatar = ?1",
+                    [&canonical],
+                    |r| r.get(0),
+                    "Verify character export snapshot revision",
+                )?;
+                let Some(current_revision) = current_revision else {
+                    return Err(DomainError::NotFound(format!(
+                        "Character not found: {name_owned}"
+                    )));
+                };
+                if current_revision != expected_revision {
+                    return Err(DomainError::Conflict(format!(
+                        "Character `{name_owned}` changed concurrently during export (revision {expected_revision} -> {current_revision})"
+                    )));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn export_character_png_bytes_from_snapshot(
+        &self,
+        name: &str,
+        snapshot: &CharacterExportSnapshot,
+        character_card_json: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        let _file_path = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
+        let _stem_guard = self.lock_stem(name).await;
+
+        self.verify_character_export_snapshot_revision(name, snapshot)
+            .await?;
+        write_character_data_to_png(&snapshot.avatar_bytes, character_card_json)
     }
 
     async fn export_character_png_bytes(
@@ -2295,16 +2576,23 @@ impl CharacterRepository for SqliteCharacterRepository {
         name: &str,
         character_card_json: &str,
     ) -> Result<Vec<u8>, DomainError> {
-        let file_path = self.get_character_path(name)?;
-        if !file_path.exists() {
+        let _file_path = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
+        let _stem_guard = self.lock_stem(name).await;
+
+        let Some(snapshot) =
+            read_consistent_character_snapshot_async(&self.library, &self.characters_dir, name)
+                .await?
+        else {
             return Err(DomainError::NotFound(format!(
                 "Character not found: {name}"
             )));
-        }
-        let image_data = fs::read(&file_path).await.map_err(|e| {
-            DomainError::InternalError(format!("Failed to read character file: {e}"))
-        })?;
-        write_character_data_to_png(&image_data, character_card_json)
+        };
+        let avatar_bytes = match snapshot.avatar_bytes {
+            Some(bytes) => bytes,
+            None => self.read_default_avatar().await?,
+        };
+        write_character_data_to_png(&avatar_bytes, character_card_json)
     }
 
     async fn create_with_avatar(
@@ -2315,52 +2603,52 @@ impl CharacterRepository for SqliteCharacterRepository {
         crop: Option<ImageCrop>,
     ) -> Result<CharacterCreateResult, DomainError> {
         self.ensure_directory_exists().await?;
+        self.ensure_migrated_if_needed().await?;
 
+        let decoded = decode_character(character_card_json.to_owned())?;
         let avatar_carrier = self
             .resolve_create_avatar_carrier(avatar_path, crop)
             .await?;
-        let (image_data, warnings) = self
-            .write_create_character_png(avatar_carrier, character_card_json)
-            .await?;
-        let decoded = decode_character_png(&image_data)?;
+        let (pure_avatar_png, warnings) =
+            self.prepare_create_pure_avatar_png(avatar_carrier).await?;
 
         let base = normalize_character_file_stem(file_name)?;
-        let mut chosen = None;
-        for suffix in 0..64usize {
-            let candidate = if suffix == 0 {
-                self.ensure_unique_file_stem(&base)?
-            } else {
-                format!("{base}{suffix}")
-            };
-            let path = self.get_character_path(&candidate)?;
-            let guard = self.lock_stem(&candidate).await;
-            if !path.exists() && !self.is_stem_occupied_in_db(&candidate).await? {
-                chosen = Some((candidate, path, guard));
-                break;
-            }
-        }
-        let (file_stem, file_path, _stem_guard) = chosen.ok_or_else(|| {
-            DomainError::Conflict(format!(
-                "Unable to allocate unique character filename stem for `{base}`"
-            ))
-        })?;
-        Self::replace_character_png_file(&file_path, &image_data).await?;
+        let (file_stem, _file_path, _stem_guard) = self.allocate_unique_stem_locked(&base).await?;
+        let png_size = pure_avatar_png.len() as i64;
+        let canonical_avatar = canonical_character_avatar(&file_stem);
+        let staged_tmp = stage_avatar_temp_file_async(
+            self.characters_dir.clone(),
+            canonical_avatar.clone(),
+            pure_avatar_png.clone(),
+        )
+        .await?;
 
-        let character = match self
-            .upsert_character_after_disk_write_inner(
+        let (character, op_seq) = match self
+            .commit_character_row_in_sqlite(
                 &file_stem,
                 decoded,
                 character_card_json.to_owned(),
+                Some(png_size),
+                Some(pure_avatar_png),
                 CharacterWriteMode::NewAsset,
             )
             .await
         {
-            Ok(character) => character,
-            Err(err) => {
-                let _ = fs::remove_file(&file_path).await;
-                return Err(err);
+            Ok(result) => result,
+            Err(db_err) => {
+                let _ = fs::remove_file(&staged_tmp).await;
+                return Err(db_err);
             }
         };
+
+        let staged_file = op_seq.map(|seq| StagedAvatarFile {
+            avatar: canonical_avatar,
+            op_seq: seq,
+            path: staged_tmp,
+        });
+        self.reconcile_pending_avatars_with_staged(staged_file)
+            .await?;
+
         Ok(CharacterCreateResult {
             character,
             warnings,
@@ -2397,7 +2685,6 @@ impl CharacterRepository for SqliteCharacterRepository {
                         "Read character chat row",
                     ],
                 )?;
-
                 let mut result = Vec::with_capacity(rows.len());
                 for (stem, byte_size, message_count, last_message_full, last_message_epoch_ms) in
                     rows
@@ -2435,14 +2722,14 @@ impl CharacterRepository for SqliteCharacterRepository {
     }
 
     async fn clear_cache(&self) -> Result<(), DomainError> {
-        self.hot_cache.lock().await.clear();
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod quarantine_concurrency_tests {
+mod sqlite_truth_tests {
     use super::*;
+    use crate::png_card_metadata::read_text_chunks_from_png;
     use serde_json::json;
     use tt_adapter_storage_core::SqliteScriptRepository;
     use tt_domain::models::script::{ScriptRecord, ScriptScopeKind};
@@ -2461,14 +2748,90 @@ mod quarantine_concurrency_tests {
         }
     }
 
-    /// R9-13 (P1-R8-08): While an in-flight replace holds the per-stem mutex after persisting
-    /// the pre-disk quarantine marker and BEFORE writing the new PNG, a concurrent `find_by_name`
-    /// MUST block on the stem mutex and MUST NOT observe `disk_sha == prev_sha` and clear the
-    /// marker early. Once the replacement PNG lands and crashes before SQLite commit, the waiting
-    /// reader wakes up, detects `disk_sha != prev_sha`, updates the character row, wipes prior
-    /// script approvals + seed state, and clears the marker atomically.
+    fn sample_card(name: &str, description: &str) -> String {
+        json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "name": name,
+            "description": description,
+            "data": { "name": name, "description": description }
+        })
+        .to_string()
+    }
+
     #[tokio::test]
-    async fn concurrent_read_does_not_clear_active_replace_quarantine_marker() {
+    async fn sqlite_sole_truth_stores_pure_avatar_png_and_metadata_update_skips_disk_rewrite() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        // Deliberately embed metadata in default avatar to confirm stripping on create.
+        let dirty_default =
+            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &sample_card("Dirty", "dirty"))
+                .unwrap();
+        std::fs::write(&default_avatar, dirty_default).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+
+        repo.create_with_avatar("PureHero", &sample_card("PureHero", "v1"), None, None)
+            .await
+            .expect("create character");
+
+        let png_path = chars_dir.join("PureHero.png");
+        let initial_disk_bytes = std::fs::read(&png_path).expect("read avatar png");
+        assert!(
+            read_character_data_from_png(&initial_disk_bytes).is_err(),
+            "disk character PNG must be pure avatar with zero chara/ccv3 chunks"
+        );
+        assert!(
+            read_text_chunks_from_png(&initial_disk_bytes)
+                .unwrap()
+                .iter()
+                .all(|c| !c.keyword.eq_ignore_ascii_case("chara")
+                    && !c.keyword.eq_ignore_ascii_case("ccv3"))
+        );
+
+        let initial_mtime = std::fs::metadata(&png_path).unwrap().modified().unwrap();
+        let updated_json = sample_card("PureHero", "v2 metadata only");
+        let updated = repo
+            .write_character_card_json("PureHero", &updated_json, None, None)
+            .await
+            .expect("metadata-only update");
+        assert_eq!(updated.description, "v2 metadata only");
+        assert_eq!(
+            std::fs::read(&png_path).unwrap(),
+            initial_disk_bytes,
+            "metadata-only update must NEVER rewrite disk avatar PNG bytes"
+        );
+        assert_eq!(
+            std::fs::metadata(&png_path).unwrap().modified().unwrap(),
+            initial_mtime,
+            "metadata-only update must NOT touch disk avatar mtime"
+        );
+        assert_eq!(
+            repo.find_by_name("PureHero").await.unwrap().description,
+            "v2 metadata only"
+        );
+
+        // On-the-fly PNG export embeds authoritative card JSON onto pure avatar.
+        let exported_png = repo
+            .export_character_png_bytes("PureHero", &updated_json)
+            .await
+            .expect("export png bytes");
+        let exported_json = read_character_data_from_png(&exported_png).expect("read exported");
+        let exported_val: Value = serde_json::from_str(&exported_json).unwrap();
+        assert_eq!(exported_val["data"]["description"], "v2 metadata only");
+    }
+
+    #[tokio::test]
+    async fn find_all_after_migration_reads_sqlite_only_without_scanning_upserting_or_pruning_disk()
+    {
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
         let chars_dir = temp.path().join("default-user").join("characters");
@@ -2476,40 +2839,85 @@ mod quarantine_concurrency_tests {
         std::fs::create_dir_all(&chars_dir).unwrap();
         std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
 
-        let repo = Arc::new(SqliteCharacterRepository::new(
+        let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
+        );
+
+        repo.create_with_avatar(
+            "KeptInSqlite",
+            &sample_card("KeptInSqlite", "authoritative"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(repo.migrate_legacy_disk_characters().await.unwrap(), 0);
+
+        // Drop an untracked SillyTavern PNG onto disk AND delete KeptInSqlite's disk avatar.
+        let ghost_png = write_character_data_to_png(
+            PLACEHOLDER_AVATAR_PNG,
+            &sample_card("GhostOnDisk", "untracked"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("GhostOnDisk.png"), ghost_png).unwrap();
+        std::fs::remove_file(chars_dir.join("KeptInSqlite.png")).unwrap();
+
+        let listed_shallow = repo.find_all(true).await.unwrap();
+        let listed_full = repo.find_all(false).await.unwrap();
+        let filenames = repo.list_avatar_filenames().await.unwrap();
+
+        assert_eq!(listed_shallow.len(), 1);
+        assert_eq!(listed_shallow[0].avatar, "KeptInSqlite.png");
+        assert!(listed_shallow[0].shallow);
+        assert_eq!(listed_full.len(), 1);
+        assert_eq!(listed_full[0].description, "authoritative");
+        assert_eq!(filenames, vec!["KeptInSqlite.png".to_string()]);
+
+        assert!(matches!(
+            repo.find_by_name("GhostOnDisk").await,
+            Err(DomainError::NotFound(_))
         ));
+        assert_eq!(
+            repo.find_by_name("KeptInSqlite").await.unwrap().description,
+            "authoritative"
+        );
+        // Export falls back cleanly to default avatar when disk avatar PNG is absent.
+        let exported = repo
+            .export_character_png_bytes("KeptInSqlite", &sample_card("KeptInSqlite", "exported"))
+            .await
+            .expect("export falls back to default avatar");
+        assert!(read_character_data_from_png(&exported).is_ok());
+    }
+
+    #[tokio::test]
+    async fn atomic_replace_wipes_scripts_in_one_tx_with_zero_quarantine_marker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
         let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
 
-        let card_old = json!({
-            "spec": "chara_card_v2",
-            "spec_version": "2.0",
-            "name": "HeroOld",
-            "description": "old",
-            "data": { "name": "HeroOld", "description": "old" }
-        })
-        .to_string();
-        let card_new = json!({
-            "spec": "chara_card_v2",
-            "spec_version": "2.0",
-            "name": "HeroNew",
-            "description": "new",
-            "data": { "name": "HeroNew", "description": "new" }
-        })
-        .to_string();
-
-        repo.create_with_avatar("HeroConc", &card_old, None, None)
+        repo.create_with_avatar("HeroAtomic", &sample_card("HeroOld", "old"), None, None)
             .await
-            .expect("create initial character");
+            .unwrap();
         let script = script_repo
             .upsert(
                 serde_json::from_value::<ScriptRecord>(json!({
-                    "id": "conc-s1",
+                    "id": "atomic-s1",
                     "scopeKind": "character",
-                    "ownerId": "HeroConc",
+                    "ownerId": "HeroAtomic",
                     "name": "Trusted",
                     "enabled": true,
                     "content": "console.log('old');",
@@ -2524,21 +2932,149 @@ mod quarantine_concurrency_tests {
             .await
             .unwrap();
 
-        let png_path = chars_dir.join("HeroConc.png");
-        let old_bytes = std::fs::read(&png_path).unwrap();
-        let old_sha = sha256_hex(&old_bytes);
-        let new_bytes = write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &card_new).unwrap();
-        let marker_key = character_replace_quarantine_key("HeroConc");
+        let replacement_png = temp.path().join("incoming_hero.png");
+        std::fs::write(
+            &replacement_png,
+            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &sample_card("HeroNew", "new"))
+                .unwrap(),
+        )
+        .unwrap();
 
-        // Task A: acquires stem lock and persists pre-disk quarantine marker (old PNG still on disk).
-        let replace_guard = repo.lock_stem("HeroConc").await;
+        let replaced = repo
+            .replace_character(&replacement_png, "HeroAtomic", "")
+            .await
+            .expect("replace succeeds atomically");
+        assert_eq!(replaced.name, "HeroNew");
+        assert!(
+            script_repo
+                .list_by_scope(ScriptScopeKind::Character, "HeroAtomic")
+                .await
+                .unwrap()
+                .is_empty(),
+            "replace must atomically wipe prior scripts & approvals"
+        );
+        assert!(
+            !script_repo
+                .is_scope_seeded(ScriptScopeKind::Character, "HeroAtomic")
+                .await
+                .unwrap(),
+            "replace must atomically wipe script seed state"
+        );
+
+        let quarantine_count: i64 = lib
+            .read_async(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'character_replace_in_progress:%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("Check quarantine markers", e))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            quarantine_count, 0,
+            "SQLite sole-truth replace must never create quarantine markers"
+        );
+
+        let disk_bytes = std::fs::read(chars_dir.join("HeroAtomic.png")).unwrap();
+        assert!(
+            read_character_data_from_png(&disk_bytes).is_err(),
+            "replaced disk PNG must be pure avatar with zero chara/ccv3 chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_v8_to_v9_migration_imports_disk_pngs_and_reconciles_quarantine_idempotently() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
+
+        // 1. Legacy SillyTavern PNG on disk with no SQLite row yet.
+        let legacy_bytes = write_character_data_to_png(
+            PLACEHOLDER_AVATAR_PNG,
+            &sample_card("LegacyCard", "from v8 disk"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("LegacyCard.png"), &legacy_bytes).unwrap();
+
+        // 2. Pure avatar PNG on disk without metadata (must be skipped silently).
+        std::fs::write(chars_dir.join("PureOnly.png"), PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        // 3. Pre-v9 interrupted replacement quarantine (disk SHA != prev_sha -> recover + wipe scripts).
+        let crash_old_bytes =
+            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &sample_card("CrashOld", "old"))
+                .unwrap();
+        let crash_new_bytes = write_character_data_to_png(
+            PLACEHOLDER_AVATAR_PNG,
+            &sample_card("CrashNew", "recovered"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("CrashHero.png"), &crash_new_bytes).unwrap();
+        let crash_script = script_repo
+            .upsert(
+                serde_json::from_value::<ScriptRecord>(json!({
+                    "id": "crash-s1",
+                    "scopeKind": "character",
+                    "ownerId": "CrashHero",
+                    "name": "StaleApproved",
+                    "enabled": true,
+                    "content": "console.log('stale');",
+                    "updatedAtMs": 1_000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        script_repo
+            .approve(&crash_script.key().unwrap(), &crash_script.content_sha256)
+            .await
+            .unwrap();
+
+        // 4. Pre-v9 quarantine where disk PNG did NOT change (disk SHA == prev_sha -> keep scripts, clear marker).
+        let unchanged_bytes = write_character_data_to_png(
+            PLACEHOLDER_AVATAR_PNG,
+            &sample_card("UnchangedHero", "intact"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("UnchangedHero.png"), &unchanged_bytes).unwrap();
+        let unchanged_script = script_repo
+            .upsert(
+                serde_json::from_value::<ScriptRecord>(json!({
+                    "id": "keep-s1",
+                    "scopeKind": "character",
+                    "ownerId": "UnchangedHero",
+                    "name": "KeepApproved",
+                    "enabled": true,
+                    "content": "console.log('keep');",
+                    "updatedAtMs": 1_000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        script_repo
+            .approve(
+                &unchanged_script.key().unwrap(),
+                &unchanged_script.content_sha256,
+            )
+            .await
+            .unwrap();
+
         lib.write_async({
-            let k = marker_key.clone();
-            let v = old_sha.clone();
+            let crash_k = character_replace_quarantine_key("CrashHero");
+            let crash_v = sha256_hex(&crash_old_bytes);
+            let keep_k = character_replace_quarantine_key("UnchangedHero");
+            let keep_v = sha256_hex(&unchanged_bytes);
             move |conn| {
                 conn.execute(
-                    "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)",
-                    params![k, v],
+                    "INSERT INTO schema_meta (key, value) VALUES (?1, ?2), (?3, ?4)",
+                    params![crash_k, crash_v, keep_k, keep_v],
                 )
                 .unwrap();
                 Ok(())
@@ -2547,197 +3083,79 @@ mod quarantine_concurrency_tests {
         .await
         .unwrap();
 
-        // Task B: concurrent reader starts BEFORE Task A writes the new PNG.
-        let repo_reader = Arc::clone(&repo);
-        let reader_handle = tokio::spawn(async move { repo_reader.find_by_name("HeroConc").await });
-
-        // Yield across multiple scheduling turns: reader MUST remain blocked on stem lock and
-        // marker MUST remain intact!
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(
-            !reader_handle.is_finished(),
-            "concurrent reader MUST wait for active replace stem lock instead of racing pre-disk marker"
-        );
-        let marker_still_present: Option<String> = lib
-            .read_async({
-                let k = marker_key.clone();
-                move |conn| {
-                    query_optional(
-                        conn,
-                        "SELECT value FROM schema_meta WHERE key = ?1",
-                        [&k],
-                        |r| r.get(0),
-                        "Check marker still present during active replace",
-                    )
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            marker_still_present.as_deref(),
-            Some(old_sha.as_str()),
-            "pre-disk quarantine marker MUST NOT be cleared by concurrent read before new PNG lands"
-        );
-
-        // Task A writes the new PNG to disk, then simulates crash before SQLite commit by dropping guard.
-        std::fs::write(&png_path, &new_bytes).unwrap();
-        drop(replace_guard);
-
-        // Task B wakes up, detects disk_sha != old_sha, recovers to HeroNew, wipes old approvals, clears marker!
-        let recovered = reader_handle
-            .await
-            .expect("reader task join")
-            .expect("reader recovers replaced card");
-        assert_eq!(recovered.name, "HeroNew");
-        let scripts_after = script_repo
-            .list_by_scope(ScriptScopeKind::Character, "HeroConc")
-            .await
-            .unwrap();
-        assert!(
-            scripts_after.is_empty(),
-            "crash recovery after concurrent read wakeup MUST wipe prior scripts and approvals"
-        );
-        let marker_after: Option<String> = lib
-            .read_async({
-                let k = marker_key.clone();
-                move |conn| {
-                    query_optional(
-                        conn,
-                        "SELECT value FROM schema_meta WHERE key = ?1",
-                        [&k],
-                        |r| r.get(0),
-                        "Check marker cleared after recovery",
-                    )
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(marker_after, None);
-    }
-
-    /// R10-10 (P2-R9-03): Concurrent `find_all` MUST NOT pre-insert a character row into SQLite
-    /// for a target PNG that an in-flight `rename` has staged on disk under its per-stem lock
-    /// (which would cause `rename` to hit false Conflict and leave an orphaned DB row after rollback).
-    #[tokio::test]
-    async fn find_all_does_not_upsert_in_flight_rename_target_or_stale_row() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
-        let chars_dir = temp.path().join("default-user").join("characters");
-        let default_avatar = temp.path().join("default_avatar.png");
-        std::fs::create_dir_all(&chars_dir).unwrap();
-        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
-
-        let repo = Arc::new(SqliteCharacterRepository::new(
+        let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
-            chars_dir.clone(),
+            chars_dir,
             default_avatar,
             Arc::new(NoopAvatarProcessor),
+        );
+
+        let migrated = repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect("v8->v9 migration succeeds");
+        assert_eq!(migrated, 3);
+        assert_eq!(
+            repo.migrate_legacy_disk_characters()
+                .await
+                .expect("second migration call is no-op"),
+            0
+        );
+
+        assert_eq!(
+            repo.find_by_name("LegacyCard").await.unwrap().description,
+            "from v8 disk"
+        );
+        assert!(matches!(
+            repo.find_by_name("PureOnly").await,
+            Err(DomainError::NotFound(_))
         ));
-
-        let card_target = json!({
-            "spec": "chara_card_v2",
-            "spec_version": "2.0",
-            "name": "TargetStaged",
-            "description": "staged rename target",
-            "data": { "name": "TargetStaged", "description": "staged rename target" }
-        })
-        .to_string();
-        let target_png = chars_dir.join("TargetStaged.png");
-        let target_bytes =
-            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &card_target).unwrap();
-
-        // Simulate in-flight `rename`: holds `lock_stem("TargetStaged")` and has published the
-        // target PNG to disk BEFORE entering the SQLite rename transaction.
-        let rename_target_guard = repo.lock_stem("TargetStaged").await;
-        std::fs::write(&target_png, &target_bytes).unwrap();
-
-        // Concurrent `find_all` sees the disk file, but MUST skip DB upsert while the stem lock
-        // is held so it never collides with `rename` or leaks a zombie DB row on rollback!
-        let _listed = repo.find_all(false).await.expect("find_all succeeds");
-        let row_count_during_rename: i64 = lib
-            .read_async(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM characters WHERE avatar = 'TargetStaged.png'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| map_sqlite_error("Check characters during in-flight rename", e))
-            })
-            .await
-            .unwrap();
         assert_eq!(
-            row_count_during_rename, 0,
-            "find_all MUST NOT pre-insert DB row for a target stem locked by in-flight rename"
+            repo.find_by_name("CrashHero").await.unwrap().name,
+            "CrashNew"
+        );
+        assert!(
+            script_repo
+                .list_by_scope(ScriptScopeKind::Character, "CrashHero")
+                .await
+                .unwrap()
+                .is_empty(),
+            "changed replacement PNG under pre-v9 quarantine must wipe stale approvals"
         );
 
-        // Simulate rename rollback removing staged PNG and releasing lock -> still 0 zombie rows!
-        std::fs::remove_file(&target_png).unwrap();
-        drop(rename_target_guard);
-        let row_count_after_rollback: i64 = lib
-            .read_async(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM characters WHERE avatar = 'TargetStaged.png'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| map_sqlite_error("Check characters after rename rollback", e))
-            })
+        assert_eq!(
+            repo.find_by_name("UnchangedHero").await.unwrap().name,
+            "UnchangedHero"
+        );
+        let unchanged_scripts = script_repo
+            .list_by_scope(ScriptScopeKind::Character, "UnchangedHero")
             .await
             .unwrap();
-        assert_eq!(row_count_after_rollback, 0);
+        assert_eq!(unchanged_scripts.len(), 1);
+        assert!(unchanged_scripts[0].is_approved());
 
-        // Part 2: Stale DB row (no PNG on disk) MUST NOT be pruned while its stem lock is held
-        // (e.g., during delete staging), and MUST be pruned once unlocked and disk absence holds!
-        let stale_card = json!({
-            "spec": "chara_card_v2",
-            "spec_version": "2.0",
-            "name": "StaleLocked",
-            "description": "stale row test",
-            "data": { "name": "StaleLocked", "description": "stale row test" }
-        })
-        .to_string();
-        repo.create_with_avatar("StaleLocked", &stale_card, None, None)
-            .await
-            .unwrap();
-        let stale_png = chars_dir.join("StaleLocked.png");
-        let stale_guard = repo.lock_stem("StaleLocked").await;
-        std::fs::remove_file(&stale_png).unwrap();
-        let _ = repo.find_all(false).await.unwrap();
-        let stale_count_while_locked: i64 = lib
+        let (flag, markers_left): (Option<String>, i64) = lib
             .read_async(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM characters WHERE avatar = 'StaleLocked.png'",
-                    [],
+                let flag = query_optional(
+                    conn,
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
                     |r| r.get(0),
-                )
-                .map_err(|e| map_sqlite_error("Check stale row while locked", e))
+                    "Read migrated flag",
+                )?;
+                let markers: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'character_replace_in_progress:%'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("Count remaining quarantine markers", e))?;
+                Ok((flag, markers))
             })
             .await
             .unwrap();
-        assert_eq!(
-            stale_count_while_locked, 1,
-            "find_all MUST NOT prune a stale row whose stem is actively locked"
-        );
-        drop(stale_guard);
-        let _ = repo.find_all(false).await.unwrap();
-        let stale_count_after_unlock: i64 = lib
-            .read_async(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM characters WHERE avatar = 'StaleLocked.png'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| map_sqlite_error("Check stale row after unlock", e))
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            stale_count_after_unlock, 0,
-            "find_all MUST prune stale row once unlocked and PNG remains absent"
-        );
+        assert_eq!(flag.as_deref(), Some("1"));
+        assert_eq!(markers_left, 0);
     }
 
     /// R11-10 (P2-R10-03): When `DupHero_1.png` does not exist on disk but SQLite still holds
@@ -2760,14 +3178,7 @@ mod quarantine_concurrency_tests {
         );
         let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
 
-        let card = json!({
-            "spec": "chara_card_v2",
-            "spec_version": "2.0",
-            "name": "DupHero",
-            "description": "original",
-            "data": { "name": "DupHero", "description": "original" }
-        })
-        .to_string();
+        let card = sample_card("DupHero", "original");
         repo.create_with_avatar("DupHero", &card, None, None)
             .await
             .unwrap();
@@ -2823,13 +3234,11 @@ mod quarantine_concurrency_tests {
 
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
-            chars_dir.clone(),
+            chars_dir,
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
 
-        // Insert ONLY a `script_scope_seed_state` row for `SeedOnlyR12` (no PNG, no `characters`,
-        // no `scripts`, no quarantine marker).
         lib.write_async(|conn| {
             conn.execute(
                 "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
@@ -2842,39 +3251,24 @@ mod quarantine_concurrency_tests {
         .await
         .unwrap();
 
-        // Both exact stem and whitespace variant MUST see the stem as occupied via canonical owner!
         assert!(repo.is_stem_occupied_in_db("SeedOnlyR12").await.unwrap());
         assert!(repo.is_stem_occupied_in_db(" SeedOnlyR12 ").await.unwrap());
 
         let import_json = temp.path().join("seed_only_import.json");
-        std::fs::write(
-            &import_json,
-            json!({
-                "spec": "chara_card_v2",
-                "spec_version": "2.0",
-                "name": "SeedOnlyR12",
-                "description": "new card",
-                "data": { "name": "SeedOnlyR12", "description": "new card" }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        std::fs::write(&import_json, sample_card("SeedOnlyR12", "new card")).unwrap();
 
-        // Preserved filename with whitespace -> InvalidData
         let ws_err = repo
             .import_character(&import_json, Some(" SeedOnlyR12.png".to_string()))
             .await
             .expect_err("leading whitespace preserved filename MUST be rejected");
         assert!(matches!(ws_err, DomainError::InvalidData(_)));
 
-        // Preserved filename matching seed-only orphaned owner -> Conflict
         let seed_err = repo
             .import_character(&import_json, Some("SeedOnlyR12.png".to_string()))
             .await
             .expect_err("seed-only orphaned owner MUST reject preserved reuse with Conflict");
         assert!(matches!(seed_err, DomainError::Conflict(_)));
 
-        // Auto-allocated import MUST skip seed-only owner and allocate a fresh stem!
         let auto_imported = repo
             .import_character(&import_json, None)
             .await
@@ -2909,5 +3303,1483 @@ mod quarantine_concurrency_tests {
             .await
             .expect_err("duplicate on usize::MAX suffix MUST return InvalidData without panic");
         assert!(matches!(dup_err, DomainError::InvalidData(_)));
+    }
+
+    fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(2, 2);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([r, g, b, 255]);
+        }
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode solid png");
+        buf
+    }
+
+    /// P1-02: Replace avatar publish failure must NEVER expose mixed `(metadata B + avatar A)`
+    /// or re-grant old approvals; pre-commit staging failures leave A untouched, and post-commit
+    /// publish failures block exports until disk recovery completes on restart.
+    #[tokio::test]
+    async fn replace_character_avatar_write_failure_prevents_mixed_state_and_recovers() {
+        use crate::repositories::character_avatar_outbox::test_hooks::ScopedAvatarPublishFailure;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar.clone(),
+            Arc::new(NoopAvatarProcessor),
+        );
+        let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
+
+        let avatar_a = make_solid_png(200, 10, 10);
+        let avatar_b = make_solid_png(10, 200, 20);
+        assert_ne!(avatar_a, avatar_b);
+
+        let card_a_path = temp.path().join("card_a.png");
+        let card_b_path = temp.path().join("card_b.png");
+        std::fs::write(
+            &card_a_path,
+            write_character_data_to_png(&avatar_a, &sample_card("Hero", "Card A")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &card_b_path,
+            write_character_data_to_png(&avatar_b, &sample_card("Hero", "Card B")).unwrap(),
+        )
+        .unwrap();
+
+        repo.import_character(&card_a_path, Some("Hero.png".to_string()))
+            .await
+            .expect("import Hero A");
+        let script = script_repo
+            .upsert(
+                serde_json::from_value::<ScriptRecord>(json!({
+                    "id": "approved-a",
+                    "scopeKind": "character",
+                    "ownerId": "Hero",
+                    "name": "Approved A",
+                    "enabled": true,
+                    "content": "console.log('A');",
+                    "updatedAtMs": 1_000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        script_repo
+            .approve(&script.key().unwrap(), &script.content_sha256)
+            .await
+            .unwrap();
+
+        // Inject persistent publish failure for `Hero.png` AFTER SQLite commit point.
+        let target_png = chars_dir.join("Hero.png");
+        let _fail_guard = ScopedAvatarPublishFailure::persistent(
+            target_png.clone(),
+            "simulated target file write failure",
+        );
+
+        let replace_err = repo
+            .replace_character(&card_b_path, "Hero", "")
+            .await
+            .expect_err("replace must report avatar publish failure");
+        assert!(
+            replace_err.to_string().contains("publish failure"),
+            "{replace_err}"
+        );
+
+        // Prior scripts & approvals are permanently wiped (never re-granted on recovery).
+        assert!(
+            script_repo
+                .list_by_scope(ScriptScopeKind::Character, "Hero")
+                .await
+                .unwrap()
+                .is_empty(),
+            "old scripts/approvals must stay wiped after commit point"
+        );
+
+        // While publish remains blocked, repository reads, single export, AND archive export ALL
+        // fail closed instead of exposing or exporting mixed `(Card B metadata + Avatar A pixels)`!
+        assert!(
+            repo.read_character_card_json("Hero").await.is_err(),
+            "read_character_card_json MUST attempt recovery and fail closed while pending avatar B is unpublished"
+        );
+        assert!(
+            repo.export_character_png_bytes("Hero", &sample_card("Hero", "Card B"))
+                .await
+                .is_err(),
+            "export_character_png_bytes MUST fail closed while pending avatar B is unpublished"
+        );
+        assert!(
+            export_character_structured_files(&lib, &chars_dir).is_err(),
+            "export_character_structured_files MUST fail closed while pending avatar B is unpublished"
+        );
+
+        // Lift disk failure and simulate restart (fresh repository instance).
+        drop(_fail_guard);
+        let restarted_repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        restarted_repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect("restart reconciles pending avatar B");
+
+        // Disk avatar is now exact pure Avatar B, pending outbox is empty, export is consistent B+B,
+        // and old approvals remain wiped.
+        let card_json_b = restarted_repo
+            .read_character_card_json("Hero")
+            .await
+            .expect("read succeeds after restart recovery");
+        let disk_after = std::fs::read(&target_png).unwrap();
+        assert_eq!(
+            disk_after,
+            strip_character_data_from_png(&avatar_b).unwrap()
+        );
+        let exported = restarted_repo
+            .export_character_png_bytes("Hero", &card_json_b)
+            .await
+            .expect("export succeeds after recovery");
+        assert_eq!(
+            strip_character_data_from_png(&exported).unwrap(),
+            strip_character_data_from_png(&avatar_b).unwrap()
+        );
+        assert!(
+            read_character_data_from_png(&exported)
+                .unwrap()
+                .contains("Card B")
+        );
+        assert!(
+            script_repo
+                .list_by_scope(ScriptScopeKind::Character, "Hero")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// P1-02 / P1-03: Process crash right after SQLite commit (with pending write & delete in
+    /// `pending_character_avatar_ops` and `META_CHARACTERS_SQLITE_TRUTH_MIGRATED = "1"`) recovers
+    /// cleanly to consistent disk state upon restart.
+    #[tokio::test]
+    async fn post_commit_crash_pending_avatar_ops_recover_on_restart() {
+        use crate::repositories::character_avatar_outbox::{
+            enqueue_pending_avatar_delete_in_tx, enqueue_pending_avatar_write_in_tx,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let old_avatar = make_solid_png(10, 10, 10);
+        let new_avatar = make_solid_png(40, 180, 220);
+        let stale_deleted_avatar = make_solid_png(99, 99, 99);
+        std::fs::write(chars_dir.join("CrashHero.png"), &old_avatar).unwrap();
+        std::fs::write(chars_dir.join("DeletedHero.png"), &stale_deleted_avatar).unwrap();
+
+        {
+            let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+            let card_json = sample_card("CrashHero", "Post-crash metadata");
+            let decoded = decode_character(card_json.clone()).unwrap();
+            let row = SqliteCharacterRepository::build_db_row(
+                &decoded,
+                &card_json,
+                "CrashHero.png",
+                new_avatar.len() as i64,
+                2_000,
+                2_000,
+            )
+            .unwrap();
+            lib.with_tx(|tx| {
+                SqliteCharacterRepository::upsert_row_in_conn(tx, &row)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '1')",
+                    [META_CHARACTERS_SQLITE_TRUTH_MIGRATED],
+                )
+                .map_err(|e| map_sqlite_error("set migrated flag", e))?;
+                let _ =
+                    enqueue_pending_avatar_write_in_tx(tx, "CrashHero.png", &new_avatar, 2_000)?;
+                let _ = enqueue_pending_avatar_delete_in_tx(tx, "DeletedHero.png", 2_000)?;
+                Ok(())
+            })
+            .unwrap();
+            // Drop `lib` simulating abrupt process termination before disk publish ran.
+        }
+
+        // Restart: reopen SQLite & repository; startup migration replays all pending avatar ops.
+        let reopened_lib = SqliteLibrary::open(temp.path()).expect("reopen sqlite");
+        let restarted_repo = SqliteCharacterRepository::new(
+            Arc::clone(&reopened_lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        restarted_repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect("restart recovery succeeds");
+
+        assert_eq!(
+            std::fs::read(chars_dir.join("CrashHero.png")).unwrap(),
+            new_avatar,
+            "pending write must be published on restart"
+        );
+        assert!(
+            !chars_dir.join("DeletedHero.png").exists(),
+            "pending delete must remove stale avatar on restart"
+        );
+        let pending_left: i64 = reopened_lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM pending_character_avatar_ops",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("count pending ops", e))
+            })
+            .unwrap();
+        assert_eq!(pending_left, 0);
+    }
+
+    /// P1-05: Transient filesystem I/O errors during first v9 character migration MUST abort
+    /// the global completion marker so the character is migrated once access is restored, while
+    /// provably pure avatars and corrupt cards remain non-blocking.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v9_migration_transient_io_error_aborts_marker_and_retries_after_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let locked_png = chars_dir.join("TransientHero.png");
+        let card_png = write_character_data_to_png(
+            PLACEHOLDER_AVATAR_PNG,
+            &sample_card("TransientHero", "must not disappear"),
+        )
+        .unwrap();
+        std::fs::write(&locked_png, &card_png).unwrap();
+        // Also place a valid pure avatar and a corrupt non-PNG file to verify both are handled cleanly.
+        std::fs::write(chars_dir.join("PureOnly.png"), PLACEHOLDER_AVATAR_PNG).unwrap();
+        std::fs::write(chars_dir.join("Corrupt.png"), b"not-a-valid-png").unwrap();
+
+        std::fs::set_permissions(&locked_png, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Skip only if process is running as root where mode 000 is still readable.
+        let actually_unreadable = std::fs::File::open(&locked_png).is_err();
+        if !actually_unreadable {
+            std::fs::set_permissions(&locked_png, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+
+        let err = repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect_err("transient unreadable character PNG MUST abort v9 migration");
+        assert!(matches!(err, DomainError::InternalError(_)), "{err:?}");
+        assert_eq!(
+            lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED).unwrap(),
+            None,
+            "migration completion marker MUST NOT be written when I/O failed"
+        );
+
+        // Restore readability and retry migration.
+        std::fs::set_permissions(&locked_png, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let migrated = repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect("retry migration succeeds once file is readable");
+        assert_eq!(migrated, 1);
+        assert_eq!(
+            lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        let loaded = repo
+            .find_by_name("TransientHero")
+            .await
+            .expect("migrated character is queryable after retry");
+        assert_eq!(loaded.description, "must not disappear");
+        assert!(
+            read_character_data_from_png(&std::fs::read(&locked_png).unwrap()).is_err(),
+            "migrated disk PNG must be stripped to pure avatar"
+        );
+        assert!(
+            chars_dir.join("Corrupt.png").is_file(),
+            "corrupt file must be preserved untouched on disk"
+        );
+    }
+
+    /// P2-01: Legacy v9 migration AND rename both ensure physical disk avatars contain zero
+    /// `chara`/`ccv3` text chunks while SQLite retains the full character card.
+    #[tokio::test]
+    async fn legacy_v9_migration_and_rename_strip_disk_png_chunks_while_keeping_sqlite_card() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let legacy_png = write_character_data_to_png(
+            &make_solid_png(120, 60, 200),
+            &sample_card("OldHero", "Full legacy card"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("OldHero.png"), &legacy_png).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        assert_eq!(repo.migrate_legacy_disk_characters().await.unwrap(), 1);
+
+        let stripped_disk = std::fs::read(chars_dir.join("OldHero.png")).unwrap();
+        assert!(
+            read_text_chunks_from_png(&stripped_disk)
+                .unwrap()
+                .iter()
+                .all(|c| !c.keyword.eq_ignore_ascii_case("chara")
+                    && !c.keyword.eq_ignore_ascii_case("ccv3")),
+            "v9 migration must strip chara/ccv3 chunks from disk PNG"
+        );
+
+        // Even if an external file somehow left metadata on disk before rename, rename strips it too.
+        std::fs::write(chars_dir.join("OldHero.png"), &legacy_png).unwrap();
+        let renamed = repo.rename("OldHero", "NewHero").await.unwrap();
+        assert_eq!(renamed.avatar, "NewHero.png");
+        let renamed_disk = std::fs::read(chars_dir.join("NewHero.png")).unwrap();
+        assert!(
+            read_character_data_from_png(&renamed_disk).is_err(),
+            "rename must not carry legacy chara/ccv3 chunks into target PNG"
+        );
+        assert!(
+            repo.read_character_card_json("NewHero")
+                .await
+                .unwrap()
+                .contains("Full legacy card")
+        );
+    }
+
+    /// P2-02: Uppercase/mixed-case `.PNG` / `.Png` character files normalize to canonical `.png`
+    /// consistently across repository lookup, backup export, and Sync scan/read, and conflicting
+    /// case-variant keys fail with Conflict instead of silently overwriting.
+    #[tokio::test]
+    async fn uppercase_png_extension_normalizes_consistently_across_repo_backup_and_sync_and_rejects_collisions()
+     {
+        use crate::SqliteSyncProjection;
+        use tt_ports::sync::SyncPrimaryStorageProjection;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let avatar_pixels = make_solid_png(30, 140, 250);
+        let card_png = write_character_data_to_png(
+            &avatar_pixels,
+            &sample_card("UpperHero", "Uppercase extension card"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("UpperHero.PNG"), &card_png).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar.clone(),
+            Arc::new(NoopAvatarProcessor),
+        );
+        assert_eq!(repo.migrate_legacy_disk_characters().await.unwrap(), 1);
+
+        // Exact directory filename must now be canonical lowercase `.png` and pure avatar.
+        let entries: Vec<String> = std::fs::read_dir(&chars_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["UpperHero.png".to_string()]);
+        assert_eq!(
+            std::fs::read(chars_dir.join("UpperHero.png")).unwrap(),
+            strip_character_data_from_png(&avatar_pixels).unwrap()
+        );
+
+        // Repository query, backup export, and Sync scan/read are 100% consistent!
+        let found = repo.find_by_name("UpperHero").await.unwrap();
+        assert_eq!(found.avatar, "UpperHero.png");
+        assert_eq!(found.description, "Uppercase extension card");
+
+        let backup_files = export_character_structured_files(&lib, &chars_dir).unwrap();
+        assert_eq!(backup_files.len(), 1);
+        assert_eq!(backup_files[0].0, "characters/UpperHero.png");
+        assert_eq!(
+            strip_character_data_from_png(&backup_files[0].1).unwrap(),
+            strip_character_data_from_png(&avatar_pixels).unwrap()
+        );
+
+        let proj =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+        let scanned = proj
+            .scan_selected_metadata(&|rel| rel.starts_with("default-user/characters/"), true)
+            .unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(
+            scanned[0].relative_path,
+            "default-user/characters/UpperHero.png"
+        );
+        let read_back = proj
+            .read_projected_file(&scanned[0].relative_path, true)
+            .unwrap()
+            .expect("read_projected_file must find scanned entry");
+        assert_eq!(read_back.bytes.len() as u64, scanned[0].size_bytes);
+
+        // Collision check: conflicting `Dup.png` + `Dup.PNG` rows in SQLite MUST fail with Conflict.
+        let temp_conflict = tempfile::tempdir().expect("tempdir conflict");
+        let conflict_lib = SqliteLibrary::open(temp_conflict.path()).expect("open conflict db");
+        let conflict_chars = temp_conflict.path().join("default-user").join("characters");
+        std::fs::create_dir_all(&conflict_chars).unwrap();
+        conflict_lib
+            .with_tx(|tx| {
+                for avatar in ["Dup.png", "Dup.PNG"] {
+                    let card = sample_card("Dup", avatar);
+                    let decoded = decode_character(card.clone()).unwrap();
+                    let row = SqliteCharacterRepository::build_db_row(
+                        &decoded, &card, avatar, 10, 1000, 1000,
+                    )?;
+                    SqliteCharacterRepository::upsert_row_in_conn(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let conflict_repo = SqliteCharacterRepository::new(
+            Arc::clone(&conflict_lib),
+            conflict_chars,
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        let conflict_err = conflict_repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect_err("case-variant SQLite collision MUST return Conflict, never overwrite");
+        assert!(
+            matches!(conflict_err, DomainError::Conflict(_)),
+            "{conflict_err:?}"
+        );
+    }
+
+    /// R2-P1-04: After startup (`repo.migrated_checked == true`), if Sync commits new metadata B
+    /// to SQLite while avatar B fails to publish, calling `duplicate` or `rename` on the SAME
+    /// repository instance WITHOUT restarting MUST fail closed instead of copying stale avatar A.
+    #[tokio::test]
+    async fn sync_publish_failure_blocks_same_process_duplicate_and_rename_without_restart() {
+        use crate::SqliteSyncProjection;
+        use crate::repositories::character_avatar_outbox::test_hooks::ScopedAvatarPublishFailure;
+        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        let proj =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+
+        let avatar_a = make_solid_png(220, 10, 10);
+        let avatar_b = make_solid_png(10, 220, 20);
+        let card_a_file = temp.path().join("alice_a.png");
+        std::fs::write(
+            &card_a_file,
+            write_character_data_to_png(&avatar_a, &sample_card("Alice", "Version A")).unwrap(),
+        )
+        .unwrap();
+        repo.import_character(&card_a_file, Some("Alice.png".to_string()))
+            .await
+            .expect("initial import sets repo.migrated_checked = true");
+        assert!(repo.migrated_checked.load(Ordering::Acquire));
+
+        // Sync pushes Version B while `Alice.png` publish fails persistently!
+        let card_b_png =
+            write_character_data_to_png(&avatar_b, &sample_card("Alice", "Version B")).unwrap();
+        let _fail_alice = ScopedAvatarPublishFailure::persistent(
+            chars_dir.join("Alice.png"),
+            "sync avatar publish blocked",
+        );
+        assert!(
+            proj.apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/characters/Alice.png".to_string(),
+                    bytes: card_b_png,
+                    modified_ms: 9_999,
+                }],
+                true,
+            )
+            .is_err()
+        );
+
+        // WITHOUT restarting or recreating `repo`, both `duplicate` and `rename` MUST fail closed!
+        assert!(
+            repo.duplicate("Alice").await.is_err(),
+            "same-process duplicate MUST fail closed when Sync avatar publish is pending"
+        );
+        assert!(
+            !chars_dir.join("Alice_1.png").exists(),
+            "failed duplicate must not persist a stale-avatar copy"
+        );
+        assert!(
+            repo.rename("Alice", "AliceRenamed").await.is_err(),
+            "same-process rename MUST fail closed when Sync avatar publish is pending"
+        );
+        assert!(
+            !chars_dir.join("AliceRenamed.png").exists(),
+            "failed rename must not move stale avatar A to new filename"
+        );
+
+        // Once disk recovers, same-process `duplicate` automatically reconciles Avatar B first
+        // and produces a 100% consistent `(Version B metadata + Avatar B pixels)` copy!
+        drop(_fail_alice);
+        let dup = repo
+            .duplicate("Alice")
+            .await
+            .expect("duplicate succeeds and auto-recovers after disk failure clears");
+        assert_eq!(dup.description, "Version B");
+        assert_eq!(
+            std::fs::read(chars_dir.join(&dup.avatar)).unwrap(),
+            strip_character_data_from_png(&avatar_b).unwrap()
+        );
+    }
+
+    /// R2-P1-05 Branch A: Directory-level metadata I/O failure on `characters_dir` MUST abort
+    /// v9 migration without setting `characters_sqlite_truth_migrated_v9 = 1`, allowing full
+    /// recovery once directory access is restored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v9_migration_unreadable_characters_dir_aborts_marker_and_retries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let default_user = temp.path().join("default-user");
+        let chars_dir = default_user.join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let card_png = write_character_data_to_png(
+            PLACEHOLDER_AVATAR_PNG,
+            &sample_card("DirLockedHero", "Must survive directory error"),
+        )
+        .unwrap();
+        std::fs::write(chars_dir.join("DirLockedHero.png"), &card_png).unwrap();
+
+        // Remove execute/search bit on parent `default-user` so `fs::metadata(&chars_dir)`
+        // returns `PermissionDenied` (which `Path::is_dir()` previously swallowed as `false`!).
+        std::fs::set_permissions(&default_user, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let metadata_blocked = std::fs::metadata(&chars_dir).is_err();
+        if !metadata_blocked {
+            std::fs::set_permissions(&default_user, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            return;
+        }
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        let err = repo
+            .migrate_legacy_disk_characters()
+            .await
+            .expect_err("directory metadata I/O failure MUST abort v9 migration");
+        assert!(matches!(err, DomainError::InternalError(_)), "{err:?}");
+        assert_eq!(
+            lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED).unwrap(),
+            None,
+            "migration completion marker MUST NOT be written on directory metadata failure"
+        );
+
+        std::fs::set_permissions(&default_user, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(repo.migrate_legacy_disk_characters().await.unwrap(), 1);
+        assert_eq!(
+            repo.find_by_name("DirLockedHero")
+                .await
+                .unwrap()
+                .description,
+            "Must survive directory error"
+        );
+    }
+
+    /// R2-P1-05 Branch B: When SQLite already holds card A and a legacy disk PNG has the EXACT
+    /// same `(png_size, png_mtime_ms)` as SQLite's cached row BUT contains DIFFERENT card JSON B,
+    /// v9 migration MUST retain the original disk PNG unstripped instead of silently destroying B.
+    #[tokio::test]
+    async fn v9_migration_same_size_same_mtime_different_card_json_is_retained_unstripped() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let card_a = sample_card("SameSizeHero", "DESC_AAAA_1111");
+        let card_b = sample_card("SameSizeHero", "DESC_BBBB_2222");
+        assert_eq!(card_a.len(), card_b.len());
+
+        let png_b = write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &card_b).unwrap();
+        let disk_path = chars_dir.join("SameSizeHero.png");
+        std::fs::write(&disk_path, &png_b).unwrap();
+        let (png_size, png_mtime_ms, png_ctime_ms) =
+            SqliteCharacterRepository::stat_png(&disk_path)
+                .await
+                .unwrap();
+
+        // Pre-seed SQLite with card A claiming the EXACT same `(png_size, png_mtime_ms)`!
+        let decoded_a = decode_character(card_a.clone()).unwrap();
+        let row_a = SqliteCharacterRepository::build_db_row(
+            &decoded_a,
+            &card_a,
+            "SameSizeHero.png",
+            png_size,
+            png_mtime_ms,
+            png_ctime_ms,
+        )
+        .unwrap();
+        lib.with_tx(|tx| SqliteCharacterRepository::upsert_row_in_conn(tx, &row_a))
+            .unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir,
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        repo.migrate_legacy_disk_characters()
+            .await
+            .expect("migration completes while safely retaining conflicting disk PNG");
+
+        // Disk PNG MUST still contain card B untouched (NOT stripped!).
+        let disk_after = std::fs::read(&disk_path).unwrap();
+        let disk_card_after = read_character_data_from_png(&disk_after)
+            .expect("conflicting same-size/same-mtime disk PNG MUST NOT be stripped");
+        assert!(
+            disk_card_after.contains("DESC_BBBB_2222"),
+            "original disk card B must be preserved intact on disk"
+        );
+    }
+
+    /// R2-P2-02: If the source disk avatar PNG is corrupt and `strip_character_data_from_png`
+    /// fails during `rename`, rename MUST fail explicitly instead of silently copying unverified
+    /// raw bytes into the renamed character file.
+    #[tokio::test]
+    async fn rename_rejects_corrupt_source_avatar_png_instead_of_copying_raw_bytes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        repo.create_with_avatar(
+            "CorruptRename",
+            &sample_card("CorruptRename", "ok"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Corrupt the on-disk avatar PNG so `strip_character_data_from_png` fails.
+        std::fs::write(chars_dir.join("CorruptRename.png"), b"NOT_A_PNG_STREAM").unwrap();
+
+        let err = repo
+            .rename("CorruptRename", "CorruptRenamed")
+            .await
+            .expect_err("rename MUST fail explicitly when avatar PNG stripping fails");
+        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+        assert!(
+            !chars_dir.join("CorruptRenamed.png").exists(),
+            "corrupt raw bytes must not be copied to renamed target"
+        );
+        assert!(repo.find_by_name("CorruptRename").await.is_ok());
+    }
+
+    /// D3-R4-01 (R3-P1-01): Even when Sync concurrently replaces AND publishes the source
+    /// character (A -> B, clearing the outbox) right after `duplicate` takes its snapshot,
+    /// the duplicated copy MUST remain a strictly coherent single version (complete A+A or
+    /// complete B+B — NEVER mixed `metadata A + avatar B`)!
+    #[tokio::test]
+    async fn duplicate_concurrent_sync_replace_never_produces_mixed_metadata_and_avatar() {
+        use crate::SqliteSyncProjection;
+        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let avatar_a = make_solid_png(220, 20, 20);
+        let avatar_b = make_solid_png(20, 220, 20);
+        assert_ne!(avatar_a, avatar_b);
+
+        let card_a_file = temp.path().join("src_a.png");
+        std::fs::write(
+            &card_a_file,
+            write_character_data_to_png(&avatar_a, &sample_card("DupRace", "Version A")).unwrap(),
+        )
+        .unwrap();
+
+        let proj =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+        let card_b_png =
+            write_character_data_to_png(&avatar_b, &sample_card("DupRace", "Version B")).unwrap();
+
+        let mut repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        repo.import_character(&card_a_file, Some("DupRace.png".to_string()))
+            .await
+            .expect("import Version A");
+
+        // Right after `duplicate` takes its atomic snapshot (and BEFORE committing the copy),
+        // Sync completely replaces AND publishes `DupRace.png` to Version B (leaving Outbox empty).
+        repo.after_duplicate_snapshot_hook = Some(Arc::new(move || {
+            proj.apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/characters/DupRace.png".to_string(),
+                    bytes: card_b_png.clone(),
+                    modified_ms: 8_888,
+                }],
+                true,
+            )
+            .expect("concurrent sync replace succeeds and clears outbox");
+        }));
+
+        let dup = repo
+            .duplicate("DupRace")
+            .await
+            .expect("duplicate finishes with coherent Version A snapshot");
+
+        // Source is now complete Version B (metadata B + avatar B).
+        assert_eq!(
+            repo.find_by_name("DupRace").await.unwrap().description,
+            "Version B"
+        );
+        assert_eq!(
+            std::fs::read(chars_dir.join("DupRace.png")).unwrap(),
+            strip_character_data_from_png(&avatar_b).unwrap()
+        );
+
+        // Duplicated copy MUST be complete Version A (metadata A + avatar A) — NEVER mixed A+B!
+        assert_eq!(dup.description, "Version A");
+        assert_eq!(
+            std::fs::read(chars_dir.join(&dup.avatar)).unwrap(),
+            strip_character_data_from_png(&avatar_a).unwrap(),
+            "duplicated copy MUST pair Version A metadata strictly with Version A avatar"
+        );
+    }
+
+    /// D3-R4-02 (R3-P1-02): If a concurrent Sync creates target character `Bob` after `rename`
+    /// stages its temp avatar and before Rename's SQLite tx begins, Rename MUST fail with Conflict
+    /// and MUST NEVER delete or overwrite Sync's legitimate `Bob.png` avatar!
+    #[tokio::test]
+    async fn rename_conflict_with_concurrent_sync_target_creation_preserves_sync_avatar() {
+        use crate::SqliteSyncProjection;
+        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let avatar_alice = make_solid_png(220, 40, 40);
+        let avatar_bob_sync = make_solid_png(40, 80, 240);
+        assert_ne!(avatar_alice, avatar_bob_sync);
+
+        let alice_file = temp.path().join("alice.png");
+        std::fs::write(
+            &alice_file,
+            write_character_data_to_png(&avatar_alice, &sample_card("Alice", "Alice card"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let proj =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+        let bob_sync_png =
+            write_character_data_to_png(&avatar_bob_sync, &sample_card("Bob", "Sync-created Bob"))
+                .unwrap();
+
+        let mut repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        repo.import_character(&alice_file, Some("Alice.png".to_string()))
+            .await
+            .unwrap();
+
+        // Inject concurrent Sync creating `Bob` right after Rename pre-stages its private temp
+        // file and BEFORE Rename's SQLite transaction begins.
+        repo.before_rename_sql_hook = Some(Arc::new(move || {
+            proj.apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/characters/Bob.png".to_string(),
+                    bytes: bob_sync_png.clone(),
+                    modified_ms: 9_001,
+                }],
+                true,
+            )
+            .expect("concurrent Sync creates Bob and publishes Bob.png");
+        }));
+
+        let err = repo
+            .rename_to_exact_stem("Alice", "Bob", "Bob")
+            .await
+            .expect_err("rename to target concurrently created by Sync MUST fail with Conflict");
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+        // Both Alice AND Sync's Bob (including Bob's exact physical avatar PNG!) MUST survive untouched!
+        assert_eq!(
+            repo.find_by_name("Alice").await.unwrap().description,
+            "Alice card"
+        );
+        assert_eq!(
+            std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+            strip_character_data_from_png(&avatar_alice).unwrap()
+        );
+        assert_eq!(
+            repo.find_by_name("Bob").await.unwrap().description,
+            "Sync-created Bob"
+        );
+        assert_eq!(
+            std::fs::read(chars_dir.join("Bob.png")).unwrap(),
+            strip_character_data_from_png(&avatar_bob_sync).unwrap(),
+            "failed Rename MUST NOT delete or overwrite Sync's legitimate Bob.png avatar!"
+        );
+    }
+
+    /// D3-R4-03 (R3-P1-03): If the disk PNG is externally replaced with unmigrated card B AFTER
+    /// v9 migration reads & classifies card A (before stripping overwrites disk), the strip
+    /// precondition detects the SHA-256 mismatch, reports `Conflict`, and preserves card B's
+    /// full metadata intact on disk without stripping it!
+    #[tokio::test]
+    async fn v9_migration_external_replacement_before_strip_preserves_new_card_and_reports_conflict()
+     {
+        use crate::repositories::character_avatar_outbox::test_hooks::ScopedBeforePublishHook;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let png_a = write_character_data_to_png(
+            &make_solid_png(100, 100, 100),
+            &sample_card("MigRace", "Original Card A"),
+        )
+        .unwrap();
+        let png_b = write_character_data_to_png(
+            &make_solid_png(20, 200, 240),
+            &sample_card("MigRace", "Externally Replaced Card B"),
+        )
+        .unwrap();
+        let disk_path = chars_dir.join("MigRace.png");
+        std::fs::write(&disk_path, &png_a).unwrap();
+
+        // Simulate external process replacing `MigRace.png` with Card B right after migration
+        // classifies & commits Card A and right before the pure-avatar strip touches disk!
+        let hook_path = disk_path.clone();
+        let hook_png_b = png_b.clone();
+        let _hook = ScopedBeforePublishHook::install(disk_path.clone(), move |_seq| {
+            std::fs::write(&hook_path, &hook_png_b).expect("external replacement writes Card B");
+        });
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir,
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        let err = repo.migrate_legacy_disk_characters().await.expect_err(
+            "migration strip MUST detect external file replacement and report Conflict",
+        );
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+        // Card B MUST still be completely intact on disk with its embedded character metadata!
+        let surviving = std::fs::read(&disk_path).unwrap();
+        assert_eq!(surviving, png_b);
+        let surviving_card = read_character_data_from_png(&surviving)
+            .expect("unmigrated Card B metadata MUST NOT be stripped from disk");
+        assert!(surviving_card.contains("Externally Replaced Card B"));
+
+        // Migration completion flag MUST NOT be prematurely set after conflict, so next retry
+        // re-scans and imports Card B cleanly (R4-P1-04).
+        let migrated_flag = lib
+            .get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+            .expect("check migration flag");
+        assert_ne!(migrated_flag.as_deref(), Some("1"));
+        drop(_hook);
+
+        repo.migrate_legacy_disk_characters()
+            .await
+            .expect("retry after conflict imports Card B and completes migration");
+        assert_eq!(
+            repo.find_by_name("MigRace").await.unwrap().description,
+            "Externally Replaced Card B"
+        );
+        assert_eq!(
+            lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                .expect("check completed migration flag")
+                .as_deref(),
+            Some("1")
+        );
+    }
+
+    /// D3-R5-03 (R4-P1-03): After Rename acquires its source snapshot, if Sync updates the source
+    /// character with IDENTICAL card JSON, IDENTICAL `modified_ms`, and DIFFERENT avatar pixels
+    /// (and finishes publishing, clearing the outbox), Rename's CAS MUST reject the stale snapshot
+    /// via monotonic internal `characters.revision` and preserve the newly synced avatar!
+    #[tokio::test]
+    async fn rename_rejects_stale_snapshot_when_sync_changes_only_avatar_with_same_json_and_mtime()
+    {
+        use crate::SqliteSyncProjection;
+        use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let avatar_a = make_solid_png(220, 30, 30);
+        let avatar_b = make_solid_png(30, 220, 180);
+        assert_ne!(avatar_a, avatar_b);
+
+        let identical_card_json = sample_card("Alice", "Identical Card Metadata");
+        let png_a = write_character_data_to_png(&avatar_a, &identical_card_json).unwrap();
+        let png_b = write_character_data_to_png(&avatar_b, &identical_card_json).unwrap();
+        let identical_mtime_ms = 10_000u64;
+
+        let proj =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+
+        // Seed initial Alice via Sync with `modified_ms = 10_000` and avatar A.
+        proj.apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/characters/Alice.png".to_string(),
+                bytes: png_a,
+                modified_ms: identical_mtime_ms,
+            }],
+            true,
+        )
+        .expect("seed Alice with avatar A");
+
+        let mut repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        // Mark migration complete so rename exercises steady-state snapshot + CAS path.
+        repo.migrate_legacy_disk_characters().await.unwrap();
+
+        let proj_hook =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+        let png_b_hook = png_b.clone();
+        // Right after Rename captures snapshot A (and BEFORE Rename's SQLite tx), Sync updates
+        // Alice with IDENTICAL JSON, IDENTICAL `modified_ms = 10_000`, and DIFFERENT avatar B,
+        // completing avatar B publication and draining the outbox completely!
+        repo.before_rename_sql_hook = Some(Arc::new(move || {
+            proj_hook
+                .apply_mutations(
+                    &[SyncProjectedMutation::Upsert {
+                        relative_path: "default-user/characters/Alice.png".to_string(),
+                        bytes: png_b_hook.clone(),
+                        modified_ms: identical_mtime_ms,
+                    }],
+                    true,
+                )
+                .expect("concurrent Sync avatar-only update succeeds and clears outbox");
+        }));
+
+        let err = repo
+            .rename_to_exact_stem("Alice", "AliceRenamed", "AliceRenamed")
+            .await
+            .expect_err(
+                "rename MUST reject stale snapshot after avatar-only same-mtime Sync update",
+            );
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+        // Alice's latest synced avatar B MUST remain untouched on disk, and target MUST NOT exist!
+        assert_eq!(
+            std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+            strip_character_data_from_png(&avatar_b).unwrap(),
+            "latest synced avatar B MUST be preserved untouched"
+        );
+        assert!(
+            !chars_dir.join("AliceRenamed.png").exists(),
+            "rejected stale rename MUST NOT publish stale avatar A to AliceRenamed.png"
+        );
+        assert!(repo.find_by_name("AliceRenamed").await.is_err());
+    }
+
+    /// D3-R5-04 (R4-P1-04): If an external process creates a brand-new unmigrated Card B at
+    /// `target_path` STRICTLY AFTER migration SHA-256 verification succeeds and BEFORE the final
+    /// publish step, atomic no-overwrite `hard_link` publish MUST refuse to overwrite Card B,
+    /// return `Conflict`, leave `META_CHARACTERS_SQLITE_TRUTH_MIGRATED` unset, and allow the next
+    /// startup/retry to cleanly import and strip Card B!
+    #[tokio::test]
+    async fn v9_migration_external_replacement_after_verify_before_publish_preserves_new_card_and_recovers()
+     {
+        use crate::repositories::character_avatar_outbox::test_hooks::ScopedAfterMigrationVerifyHook;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let default_avatar = temp.path().join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let avatar_a = make_solid_png(110, 90, 80);
+        let avatar_b = make_solid_png(20, 140, 250);
+        let png_a =
+            write_character_data_to_png(&avatar_a, &sample_card("MigWindow", "Legacy Card A"))
+                .unwrap();
+        let png_b = write_character_data_to_png(
+            &avatar_b,
+            &sample_card("MigWindow", "External Window Card B"),
+        )
+        .unwrap();
+        let disk_path = chars_dir.join("MigWindow.png");
+        std::fs::write(&disk_path, &png_a).unwrap();
+
+        // Fire STRICTLY AFTER atomic claim + SHA-256 verification succeeded, right before
+        // `hard_link(staged_pure_path, target_path)` publishes the stripped pure avatar!
+        let hook_path = disk_path.clone();
+        let hook_png_b = png_b.clone();
+        let _hook = ScopedAfterMigrationVerifyHook::install(disk_path.clone(), move || {
+            std::fs::write(&hook_path, &hook_png_b)
+                .expect("external process writes brand-new unmigrated Card B");
+        });
+
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir.clone(),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        let err = repo.migrate_legacy_disk_characters().await.expect_err(
+            "migration publish MUST detect concurrent external file created after verify and fail with Conflict",
+        );
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+        // 1. External unmigrated Card B MUST survive byte-for-byte untouched on disk!
+        let surviving = std::fs::read(&disk_path).unwrap();
+        assert_eq!(surviving, png_b);
+        let surviving_card = read_character_data_from_png(&surviving)
+            .expect("unmigrated Card B metadata MUST survive intact on disk");
+        assert!(surviving_card.contains("External Window Card B"));
+
+        // 2. Migration completion flag MUST remain unset so next startup/retry recovers Card B!
+        assert_ne!(
+            lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                .expect("read migration flag")
+                .as_deref(),
+            Some("1"),
+            "migration flag MUST NOT be committed after a strip conflict"
+        );
+        drop(_hook);
+
+        // 3. Simulated next startup/retry cleanly imports Card B into SQLite, strips it to pure
+        //    avatar B on disk, and only then commits `META_CHARACTERS_SQLITE_TRUTH_MIGRATED = 1`!
+        repo.migrate_legacy_disk_characters()
+            .await
+            .expect("retry migration recovers Card B cleanly");
+        assert_eq!(
+            repo.find_by_name("MigWindow").await.unwrap().description,
+            "External Window Card B"
+        );
+        assert_eq!(
+            std::fs::read(&disk_path).unwrap(),
+            strip_character_data_from_png(&avatar_b).unwrap(),
+            "post-recovery disk avatar MUST be stripped pure avatar B"
+        );
+        assert_eq!(
+            lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                .expect("read migration flag after recovery")
+                .as_deref(),
+            Some("1")
+        );
+    }
+
+    /// D3-R6-01 (R5-P1-01): Simulates an extension-normalization migration (`Alice.PNG` ->
+    /// `Alice.png`) crashing STRICTLY AFTER `hard_link` publishes pure `Alice.png` and BEFORE
+    /// SQLite confirms deletion of `pending_character_avatar_ops` or removes the migration claim
+    /// files. Startup recovery on reopen MUST:
+    /// - preserve SQLite character metadata and pure `Alice.png`;
+    /// - NOT recreate `Alice.PNG` (eliminating dual-file collision on case-sensitive FS);
+    /// - clear the confirmed pending op and claim files;
+    /// - commit `META_CHARACTERS_SQLITE_TRUTH_MIGRATED = "1"`;
+    /// - remain idempotent with zero conflicts on subsequent restarts.
+    ///
+    /// Also verifies the other two crash-recovery truth-table branches:
+    /// - unproven/conflicting canonical file (`Alice.png` replaced by external Card B while
+    ///   `Alice.PNG` claim exists) -> preserves BOTH `Alice.png` AND claim untouched, returns
+    ///   `Conflict`, never recreates `Alice.PNG`;
+    /// - pre-publish crash (neither `Alice.PNG` nor `Alice.png` exists on disk, claim intact) ->
+    ///   restores `Alice.PNG` cleanly and completes migration to pure `Alice.png`.
+    #[tokio::test]
+    async fn v9_migration_extension_normalization_post_publish_crash_recovers_without_dual_file_collision()
+     {
+        use crate::repositories::character_avatar_outbox::test_hooks::ScopedPostPublishCrashHook;
+        use std::collections::BTreeSet;
+
+        fn exact_dir_names(dir: &Path) -> BTreeSet<String> {
+            std::fs::read_dir(dir)
+                .expect("read dir")
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+
+        // --- Branch 1 (D3-R6-01 primary): Crash AFTER publishing `Alice.png`, BEFORE outbox
+        //     confirmation and claim cleanup ---
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let chars_dir = temp.path().join("default-user").join("characters");
+            let default_avatar = temp.path().join("default_avatar.png");
+            std::fs::create_dir_all(&chars_dir).unwrap();
+            std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+            let raw_avatar = make_solid_png(60, 180, 230);
+            let pure_avatar = strip_character_data_from_png(&raw_avatar).unwrap();
+            let card_png = write_character_data_to_png(
+                &raw_avatar,
+                &sample_card("Alice", "Uppercase Extension Crash Recovery"),
+            )
+            .unwrap();
+            std::fs::write(chars_dir.join("Alice.PNG"), &card_png).unwrap();
+            assert!(exact_dir_names(&chars_dir).contains("Alice.PNG"));
+
+            {
+                let lib = SqliteLibrary::open(temp.path()).expect("open sqlite initial");
+                let _crash = ScopedPostPublishCrashHook::install(
+                    chars_dir.join("Alice.png"),
+                    "simulated SIGKILL after hard_link publish",
+                );
+                let repo = SqliteCharacterRepository::new(
+                    Arc::clone(&lib),
+                    chars_dir.clone(),
+                    default_avatar.clone(),
+                    Arc::new(NoopAvatarProcessor),
+                );
+                let err = repo
+                    .migrate_legacy_disk_characters()
+                    .await
+                    .expect_err("simulated post-publish crash must abort before confirmation");
+                assert!(matches!(err, DomainError::InternalError(_)), "{err:?}");
+
+                // Assert exact pre-recovery crash state:
+                // 1. `Alice.png` (exact lowercase) exists as pure avatar; `Alice.PNG` is gone.
+                let names_at_crash = exact_dir_names(&chars_dir);
+                assert!(names_at_crash.contains("Alice.png"), "{names_at_crash:?}");
+                assert!(!names_at_crash.contains("Alice.PNG"), "{names_at_crash:?}");
+                assert_eq!(
+                    std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+                    pure_avatar
+                );
+
+                // 2. Claim + meta files STILL exist in `.tauritavern-migration-claims/`.
+                let claims_dir = chars_dir.join(".tauritavern-migration-claims");
+                let claim_files = exact_dir_names(&claims_dir);
+                assert!(
+                    claim_files.iter().any(|n| n.ends_with(".claim"))
+                        && claim_files.iter().any(|n| n.ends_with(".meta.json")),
+                    "claim & meta must remain on disk at crash point, got {claim_files:?}"
+                );
+                let meta_file = claim_files
+                    .iter()
+                    .find(|n| n.ends_with(".meta.json"))
+                    .unwrap();
+                let meta_raw = std::fs::read_to_string(claims_dir.join(meta_file)).unwrap();
+                assert!(
+                    meta_raw.contains(r#""source_file_name":"Alice.PNG""#),
+                    "claim meta must record original uppercase source filename: {meta_raw}"
+                );
+
+                // 3. Outbox row is STILL unconfirmed AND migration completion flag is NOT set.
+                let pending_count: i64 = lib
+                    .with_read(|conn| {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM pending_character_avatar_ops",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("count pending ops", e))
+                    })
+                    .unwrap();
+                assert_eq!(pending_count, 1);
+                assert_ne!(
+                    lib.get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                        .unwrap()
+                        .as_deref(),
+                    Some("1")
+                );
+            }
+
+            // Reopen database and run startup recovery (simulating fresh process restart).
+            {
+                let lib_reopen = SqliteLibrary::open(temp.path()).expect("reopen sqlite");
+                let repo_reopen = SqliteCharacterRepository::new(
+                    Arc::clone(&lib_reopen),
+                    chars_dir.clone(),
+                    default_avatar.clone(),
+                    Arc::new(NoopAvatarProcessor),
+                );
+                repo_reopen
+                    .migrate_legacy_disk_characters()
+                    .await
+                    .expect("startup recovery after post-publish crash must succeed cleanly");
+
+                // All 6 D3-R6-01 assertions:
+                assert_eq!(
+                    repo_reopen.find_by_name("Alice").await.unwrap().description,
+                    "Uppercase Extension Crash Recovery"
+                );
+                let names_after = exact_dir_names(&chars_dir);
+                assert!(names_after.contains("Alice.png"), "{names_after:?}");
+                assert!(
+                    !names_after.contains("Alice.PNG"),
+                    "recovery MUST NOT recreate Alice.PNG: {names_after:?}"
+                );
+                assert_eq!(
+                    std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+                    pure_avatar
+                );
+                assert!(
+                    !chars_dir.join(".tauritavern-migration-claims").exists(),
+                    "claims dir must be cleaned up after verified recovery"
+                );
+                let pending_after: i64 = lib_reopen
+                    .with_read(|conn| {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM pending_character_avatar_ops",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("count pending ops after recovery", e))
+                    })
+                    .unwrap();
+                assert_eq!(pending_after, 0);
+                assert_eq!(
+                    lib_reopen
+                        .get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                        .unwrap()
+                        .as_deref(),
+                    Some("1")
+                );
+            }
+
+            // Reopen a second time and run migration again to prove idempotency (zero conflicts).
+            let lib_idempotent = SqliteLibrary::open(temp.path()).expect("reopen sqlite #2");
+            let repo_idempotent = SqliteCharacterRepository::new(
+                Arc::clone(&lib_idempotent),
+                chars_dir.clone(),
+                default_avatar,
+                Arc::new(NoopAvatarProcessor),
+            );
+            assert_eq!(
+                repo_idempotent
+                    .migrate_legacy_disk_characters()
+                    .await
+                    .expect("second startup migration must be idempotent with zero conflicts"),
+                0
+            );
+            assert_eq!(
+                repo_idempotent
+                    .find_by_name("Alice")
+                    .await
+                    .unwrap()
+                    .description,
+                "Uppercase Extension Crash Recovery"
+            );
+        }
+
+        // --- Branch 2: Unproven canonical file (`Alice.png` holds external Card B while
+        //     `Alice.PNG` claim exists) -> preserve BOTH untouched, never recreate `Alice.PNG` ---
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let chars_dir = temp.path().join("default-user").join("characters");
+            let default_avatar = temp.path().join("default_avatar.png");
+            std::fs::create_dir_all(&chars_dir).unwrap();
+            std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+            let avatar_a = make_solid_png(120, 40, 40);
+            let avatar_b = make_solid_png(40, 200, 90);
+            let card_a =
+                write_character_data_to_png(&avatar_a, &sample_card("Alice", "Claimed A")).unwrap();
+            let card_b =
+                write_character_data_to_png(&avatar_b, &sample_card("Alice", "External B"))
+                    .unwrap();
+            std::fs::write(chars_dir.join("Alice.PNG"), &card_a).unwrap();
+
+            {
+                let lib = SqliteLibrary::open(temp.path()).expect("open sqlite branch 2");
+                let _crash = ScopedPostPublishCrashHook::install(
+                    chars_dir.join("Alice.png"),
+                    "simulated crash before confirm",
+                );
+                let repo = SqliteCharacterRepository::new(
+                    Arc::clone(&lib),
+                    chars_dir.clone(),
+                    default_avatar.clone(),
+                    Arc::new(NoopAvatarProcessor),
+                );
+                let _ = repo.migrate_legacy_disk_characters().await.unwrap_err();
+            }
+
+            // Simulate external program replacing `Alice.png` with an unproven Card B while down!
+            std::fs::write(chars_dir.join("Alice.png"), &card_b).unwrap();
+
+            let lib_reopen = SqliteLibrary::open(temp.path()).expect("reopen sqlite branch 2");
+            let repo_reopen = SqliteCharacterRepository::new(
+                Arc::clone(&lib_reopen),
+                chars_dir.clone(),
+                default_avatar,
+                Arc::new(NoopAvatarProcessor),
+            );
+            let err = repo_reopen
+                .migrate_legacy_disk_characters()
+                .await
+                .expect_err("unproven canonical file during claim recovery MUST return Conflict");
+            assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+            // External Card B stays untouched, `Alice.PNG` is NOT recreated, and claim stays preserved!
+            assert_eq!(std::fs::read(chars_dir.join("Alice.png")).unwrap(), card_b);
+            assert!(!exact_dir_names(&chars_dir).contains("Alice.PNG"));
+            let remaining_claims =
+                exact_dir_names(&chars_dir.join(".tauritavern-migration-claims"));
+            assert!(
+                remaining_claims.iter().any(|n| n.ends_with(".claim")),
+                "unproven claim MUST be preserved rather than silently deleted: {remaining_claims:?}"
+            );
+        }
+
+        // --- Branch 3: Pre-publish crash (neither `Alice.PNG` nor `Alice.png` exists on disk,
+        //     claim intact) -> restores `Alice.PNG` and finishes migration to pure `Alice.png` ---
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let chars_dir = temp.path().join("default-user").join("characters");
+            let default_avatar = temp.path().join("default_avatar.png");
+            std::fs::create_dir_all(&chars_dir).unwrap();
+            std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+            let avatar_a = make_solid_png(90, 90, 210);
+            let pure_a = strip_character_data_from_png(&avatar_a).unwrap();
+            let card_a =
+                write_character_data_to_png(&avatar_a, &sample_card("Alice", "Pre-Publish Crash"))
+                    .unwrap();
+            std::fs::write(chars_dir.join("Alice.PNG"), &card_a).unwrap();
+
+            {
+                let lib = SqliteLibrary::open(temp.path()).expect("open sqlite branch 3");
+                let _crash = ScopedPostPublishCrashHook::install(
+                    chars_dir.join("Alice.png"),
+                    "capture claim then remove published file to simulate pre-publish crash",
+                );
+                let repo = SqliteCharacterRepository::new(
+                    Arc::clone(&lib),
+                    chars_dir.clone(),
+                    default_avatar.clone(),
+                    Arc::new(NoopAvatarProcessor),
+                );
+                let _ = repo.migrate_legacy_disk_characters().await.unwrap_err();
+            }
+
+            // Remove `Alice.png` so neither `Alice.PNG` nor `Alice.png` exists on disk while
+            // `.tauritavern-migration-claims/<id>.claim` + pending op remain (exact pre-publish
+            // crash state).
+            std::fs::remove_file(chars_dir.join("Alice.png")).unwrap();
+            assert!(!exact_dir_names(&chars_dir).contains("Alice.png"));
+            assert!(!exact_dir_names(&chars_dir).contains("Alice.PNG"));
+
+            let lib_reopen = SqliteLibrary::open(temp.path()).expect("reopen sqlite branch 3");
+            let repo_reopen = SqliteCharacterRepository::new(
+                Arc::clone(&lib_reopen),
+                chars_dir.clone(),
+                default_avatar,
+                Arc::new(NoopAvatarProcessor),
+            );
+            repo_reopen
+                .migrate_legacy_disk_characters()
+                .await
+                .expect("pre-publish crash recovery restores claim and completes migration");
+
+            let names_final = exact_dir_names(&chars_dir);
+            assert!(names_final.contains("Alice.png"), "{names_final:?}");
+            assert!(!names_final.contains("Alice.PNG"), "{names_final:?}");
+            assert_eq!(std::fs::read(chars_dir.join("Alice.png")).unwrap(), pure_a);
+            assert_eq!(
+                repo_reopen.find_by_name("Alice").await.unwrap().description,
+                "Pre-Publish Crash"
+            );
+            assert_eq!(
+                lib_reopen
+                    .get_meta(META_CHARACTERS_SQLITE_TRUTH_MIGRATED)
+                    .unwrap()
+                    .as_deref(),
+                Some("1")
+            );
+        }
     }
 }

@@ -10,6 +10,14 @@ import { getOpenAIConversationTokenCount } from './util/openai-token-count.js';
 import { createSingleFlight } from './util/single-flight.js';
 import { normalizeChatFileName } from './chat-payload-transport.js';
 import { registerLifecycleFlushHandler } from '../tauri/main/services/lifecycle/lifecycle-flush-service.js';
+import {
+    countOpenAiTokenBatch,
+    countOpenAiTokenPrefixBatch,
+    countTextTokens,
+    decodeTokens,
+    encodeRemoteTextgenTokens,
+    encodeTokens,
+} from './tauri/ipc/tokenizer-ipc.js';
 
 export const BYTES_PER_TOKEN = 3.35;
 export { BYTES_PER_TOKEN as CHARACTERS_PER_TOKEN_RATIO };
@@ -67,92 +75,47 @@ export const ENCODE_TOKENIZERS = [
  */
 export const TEXTGEN_TOKENIZERS = [];
 
-const TOKENIZER_URLS = {
-    [tokenizers.GPT2]: {
-        encode: '/api/tokenizers/gpt2/encode',
-        decode: '/api/tokenizers/gpt2/decode',
-        count: '/api/tokenizers/gpt2/count-text',
-    },
-    [tokenizers.OPENAI]: {
-        encode: '/api/tokenizers/openai/encode',
-        decode: '/api/tokenizers/openai/decode',
-        count: '/api/tokenizers/openai/count-text',
-    },
-    [tokenizers.LLAMA]: {
-        encode: '/api/tokenizers/llama/encode',
-        decode: '/api/tokenizers/llama/decode',
-        count: '/api/tokenizers/llama/count-text',
-    },
-    [tokenizers.NERD]: {
-        encode: '/api/tokenizers/nerdstash/encode',
-        decode: '/api/tokenizers/nerdstash/decode',
-        count: '/api/tokenizers/nerdstash/count-text',
-    },
-    [tokenizers.NERD2]: {
-        encode: '/api/tokenizers/nerdstash_v2/encode',
-        decode: '/api/tokenizers/nerdstash_v2/decode',
-        count: '/api/tokenizers/nerdstash_v2/count-text',
-    },
-    [tokenizers.MISTRAL]: {
-        encode: '/api/tokenizers/mistral/encode',
-        decode: '/api/tokenizers/mistral/decode',
-        count: '/api/tokenizers/mistral/count-text',
-    },
-    [tokenizers.YI]: {
-        encode: '/api/tokenizers/yi/encode',
-        decode: '/api/tokenizers/yi/decode',
-        count: '/api/tokenizers/yi/count-text',
-    },
-    [tokenizers.CLAUDE]: {
-        encode: '/api/tokenizers/claude/encode',
-        decode: '/api/tokenizers/claude/decode',
-        count: '/api/tokenizers/claude/count-text',
-    },
-    [tokenizers.LLAMA3]: {
-        encode: '/api/tokenizers/llama3/encode',
-        decode: '/api/tokenizers/llama3/decode',
-        count: '/api/tokenizers/llama3/count-text',
-    },
-    [tokenizers.GEMMA]: {
-        encode: '/api/tokenizers/gemma/encode',
-        decode: '/api/tokenizers/gemma/decode',
-        count: '/api/tokenizers/gemma/count-text',
-    },
-    [tokenizers.JAMBA]: {
-        encode: '/api/tokenizers/jamba/encode',
-        decode: '/api/tokenizers/jamba/decode',
-        count: '/api/tokenizers/jamba/count-text',
-    },
-    [tokenizers.QWEN2]: {
-        encode: '/api/tokenizers/qwen2/encode',
-        decode: '/api/tokenizers/qwen2/decode',
-        count: '/api/tokenizers/qwen2/count-text',
-    },
-    [tokenizers.COMMAND_R]: {
-        encode: '/api/tokenizers/command-r/encode',
-        decode: '/api/tokenizers/command-r/decode',
-        count: '/api/tokenizers/command-r/count-text',
-    },
-    [tokenizers.COMMAND_A]: {
-        encode: '/api/tokenizers/command-a/encode',
-        decode: '/api/tokenizers/command-a/decode',
-        count: '/api/tokenizers/command-a/count-text',
-    },
-    [tokenizers.NEMO]: {
-        encode: '/api/tokenizers/nemo/encode',
-        decode: '/api/tokenizers/nemo/decode',
-        count: '/api/tokenizers/nemo/count-text',
-    },
-    [tokenizers.DEEPSEEK]: {
-        encode: '/api/tokenizers/deepseek/encode',
-        decode: '/api/tokenizers/deepseek/decode',
-        count: '/api/tokenizers/deepseek/count-text',
-    },
-    [tokenizers.API_TEXTGENERATIONWEBUI]: {
-        encode: '/api/tokenizers/remote/textgenerationwebui/encode',
-        count: '/api/tokenizers/remote/textgenerationwebui/encode',
-    },
-};
+const TOKENIZER_MODELS = Object.freeze({
+    [tokenizers.GPT2]: 'gpt2',
+    [tokenizers.LLAMA]: 'llama',
+    [tokenizers.NERD]: 'nerdstash',
+    [tokenizers.NERD2]: 'nerdstash_v2',
+    [tokenizers.MISTRAL]: 'mistral',
+    [tokenizers.YI]: 'yi',
+    [tokenizers.CLAUDE]: 'claude',
+    [tokenizers.LLAMA3]: 'llama3',
+    [tokenizers.GEMMA]: 'gemma',
+    [tokenizers.JAMBA]: 'jamba',
+    [tokenizers.QWEN2]: 'qwen2',
+    [tokenizers.COMMAND_R]: 'command-r',
+    [tokenizers.COMMAND_A]: 'command-a',
+    [tokenizers.NEMO]: 'nemo',
+    [tokenizers.DEEPSEEK]: 'deepseek',
+});
+
+/**
+ * Resolves the backend tokenizer model name for plain-text token counting.
+ * @param {number} tokenizerType
+ * @returns {string | null}
+ */
+function resolveCountTokenizerModel(tokenizerType) {
+    if (tokenizerType === tokenizers.OPENAI) {
+        return '';
+    }
+    return TOKENIZER_MODELS[tokenizerType] ?? null;
+}
+
+/**
+ * Resolves the backend tokenizer model name for encode/decode operations.
+ * @param {number} tokenizerType
+ * @returns {string | null}
+ */
+function resolveCodecTokenizerModel(tokenizerType) {
+    if (tokenizerType === tokenizers.OPENAI) {
+        return String(getTokenizerModel() || '');
+    }
+    return TOKENIZER_MODELS[tokenizerType] ?? null;
+}
 
 const textEncoder = new TextEncoder();
 const objectStore = localforage.createInstance({ name: 'SillyTavern_ChatCompletions' });
@@ -582,12 +545,12 @@ function callTokenizer(type, str) {
         case tokenizers.API_TEXTGENERATIONWEBUI:
             return countTokensFromTextgenAPI(str);
         default: {
-            const endpointUrl = TOKENIZER_URLS[type]?.count;
-            if (!endpointUrl) {
+            const model = resolveCountTokenizerModel(type);
+            if (model === null) {
                 console.warn('Unknown tokenizer type', type);
                 return { count: apiFailureTokenCount(str), fallback: true };
             }
-            return countTokensFromServer(endpointUrl, str);
+            return countTokensFromServer(model, str);
         }
     }
 }
@@ -608,12 +571,12 @@ function callTokenizerAsync(type, str) {
             case tokenizers.API_TEXTGENERATIONWEBUI:
                 return countTokensFromTextgenAPI(str, resolve);
             default: {
-                const endpointUrl = TOKENIZER_URLS[type]?.count;
-                if (!endpointUrl) {
+                const model = resolveCountTokenizerModel(type);
+                if (model === null) {
                     console.warn('Unknown tokenizer type', type);
                     return resolve({ count: apiFailureTokenCount(str), fallback: true });
                 }
-                return countTokensFromServer(endpointUrl, str, resolve);
+                return countTokensFromServer(model, str, resolve);
             }
         }
     });
@@ -780,16 +743,12 @@ export async function getTokenPrefixCountsAsync(base, suffixes, padding = undefi
         const model = getTokenizerModel();
 
         try {
-            const requestBody = JSON.stringify({ base, suffixes, stop_at: stopAt });
-            const requestKey = `${model}\n${requestBody}`;
-            const data = await countTokenPrefixesSingleFlight(requestKey, () => jQuery.ajax({
-                async: true,
-                type: 'POST',
-                url: `/api/tokenizers/openai/count-prefix-batch?model=${model}`,
-                data: requestBody,
-                dataType: 'json',
-                contentType: 'application/json',
-            }));
+            const requestPayload = { base, suffixes, stop_at: stopAt };
+            const requestKey = `${model}\n${JSON.stringify(requestPayload)}`;
+            const data = await countTokenPrefixesSingleFlight(
+                requestKey,
+                () => countOpenAiTokenPrefixBatch(model, requestPayload),
+            );
 
             if (Array.isArray(data?.token_counts) && data.token_counts.length === suffixes.length) {
                 return data.token_counts;
@@ -828,14 +787,7 @@ export async function warmTokenizerCache() {
 
     try {
         // An empty batch counts nothing; it prepares the model's tokenizer before the first count.
-        await jQuery.ajax({
-            async: true,
-            type: 'POST',
-            url: `/api/tokenizers/openai/count-batch?model=${getTokenizerModel()}`,
-            data: '[]',
-            dataType: 'json',
-            contentType: 'application/json',
-        });
+        await countOpenAiTokenBatch(getTokenizerModel(), []);
     } catch (error) {
         console.warn('TauriTavern tokenizer warm-up failed:', error);
     }
@@ -904,7 +856,6 @@ function settleMessageTokenCounts(cacheState, misses, missKeys, data) {
  */
 export function countTokensOpenAI(messages, full = false) {
     const model = getTokenizerModel();
-    const tokenizerEndpoint = `/api/tokenizers/openai/count-batch?model=${model}`;
     const cacheState = getTokenCacheState(resolveTokenCacheChatId());
 
     if (!Array.isArray(messages)) {
@@ -932,24 +883,17 @@ export function countTokensOpenAI(messages, full = false) {
     }
 
     if (cacheMisses.length) {
-        let batchResult = null;
-
-        jQuery.ajax({
-            async: false,
-            type: 'POST',
-            url: tokenizerEndpoint,
-            data: JSON.stringify(cacheMisses),
-            dataType: 'json',
-            contentType: 'application/json',
-            success: function (data) {
-                batchResult = data;
+        // Tauri IPC is asynchronous; return guesstimate fallback immediately while warming the cache.
+        void countOpenAiTokenBatch(model, cacheMisses).then(
+            data => {
+                settleMessageTokenCounts(cacheState, cacheMisses, cacheMissKeys, data);
             },
-            error: function (_xhr, _status, errorThrown) {
-                console.warn('OpenAI token count batch request failed, using guesstimate fallback:', errorThrown);
+            error => {
+                console.warn('OpenAI token count batch request failed, using guesstimate fallback:', error);
             },
-        });
+        );
 
-        counts.push(...settleMessageTokenCounts(cacheState, cacheMisses, cacheMissKeys, batchResult));
+        counts.push(...settleMessageTokenCounts(cacheState, cacheMisses, cacheMissKeys, null));
     }
 
     return getOpenAIConversationTokenCount(counts, full);
@@ -979,7 +923,6 @@ export async function countTokensOpenAIAsync(messages, full = false, settings = 
  */
 export async function countOpenAIMessageTokensBatchAsync(messages, settings = null) {
     const model = getTokenizerModel(settings);
-    const tokenizerEndpoint = `/api/tokenizers/openai/count-batch?model=${model}`;
     const cacheState = getTokenCacheState(resolveTokenCacheChatId());
     await cacheState.loaded;
     const counts = new Array(messages.length);
@@ -1009,14 +952,7 @@ export async function countOpenAIMessageTokensBatchAsync(messages, settings = nu
         let data = null;
 
         try {
-            data = await jQuery.ajax({
-                async: true,
-                type: 'POST',
-                url: tokenizerEndpoint,
-                data: JSON.stringify(cacheMisses),
-                dataType: 'json',
-                contentType: 'application/json',
-            });
+            data = await countOpenAiTokenBatch(model, cacheMisses);
         } catch (error) {
             console.warn('OpenAI token count batch request failed, using guesstimate fallback:', error);
         }
@@ -1057,32 +993,22 @@ function settleTokenCount(data, str, resolve) {
 }
 
 /**
- * Count tokens using the server API.
- * @param {string} endpoint API endpoint.
+ * Count tokens using the host tokenizer IPC.
+ * @param {string} model Backend tokenizer model name.
  * @param {string} str String to tokenize.
  * @param {function} [resolve] Promise resolve function.
  * @returns {TextTokenCount | null} The count, when counting synchronously.
  */
-function countTokensFromServer(endpoint, str, resolve) {
-    const isAsync = typeof resolve === 'function';
-    let tokenCount = null;
+function countTokensFromServer(model, str, resolve) {
+    if (typeof resolve !== 'function') {
+        return { count: guesstimate(str), fallback: true };
+    }
 
-    jQuery.ajax({
-        async: isAsync,
-        type: 'POST',
-        url: endpoint,
-        data: JSON.stringify({ text: str }),
-        dataType: 'json',
-        contentType: 'application/json',
-        success: function (data) {
-            tokenCount = settleTokenCount(data, str, resolve);
-        },
-        error: function () {
-            tokenCount = settleTokenCount(null, str, resolve);
-        },
-    });
-
-    return tokenCount;
+    void countTextTokens(model, str).then(
+        data => settleTokenCount(data, str, resolve),
+        () => settleTokenCount(null, str, resolve),
+    );
+    return null;
 }
 
 function getTextgenAPITokenizationParams(str) {
@@ -1103,25 +1029,15 @@ function getTextgenAPITokenizationParams(str) {
  * @returns {TextTokenCount | null} The count, when counting synchronously.
  */
 function countTokensFromTextgenAPI(str, resolve) {
-    const isAsync = typeof resolve === 'function';
-    let tokenCount = null;
+    if (typeof resolve !== 'function') {
+        return { count: guesstimate(str), fallback: true };
+    }
 
-    jQuery.ajax({
-        async: isAsync,
-        type: 'POST',
-        url: TOKENIZER_URLS[tokenizers.API_TEXTGENERATIONWEBUI].count,
-        data: JSON.stringify(getTextgenAPITokenizationParams(str)),
-        dataType: 'json',
-        contentType: 'application/json',
-        success: function (data) {
-            tokenCount = settleTokenCount(data, str, resolve);
-        },
-        error: function () {
-            tokenCount = settleTokenCount(null, str, resolve);
-        },
-    });
-
-    return tokenCount;
+    void encodeRemoteTextgenTokens(getTextgenAPITokenizationParams(str)).then(
+        data => settleTokenCount(data, str, resolve),
+        () => settleTokenCount(null, str, resolve),
+    );
+    return null;
 }
 
 function recordTokenizerFailure() {
@@ -1156,47 +1072,7 @@ async function apiFailureTokenCountAsync(str) {
     return guesstimate(str);
 }
 
-/**
- * Calls the underlying tokenizer model to encode a string to tokens.
- * @param {string} endpoint API endpoint.
- * @param {string} str String to tokenize.
- * @param {function} [resolve] Promise resolve function.
- * @returns {number[]} Array of token ids.
- */
-function getTextTokensFromServer(endpoint, str, resolve) {
-    const isAsync = typeof resolve === 'function';
-    let ids = [];
-    jQuery.ajax({
-        async: isAsync,
-        type: 'POST',
-        url: endpoint,
-        data: JSON.stringify({ text: str }),
-        dataType: 'json',
-        contentType: 'application/json',
-        success: function (data) {
-            ids = data.ids;
-
-            // Don't want to break reverse compatibility, so sprinkle in some of the JS magic
-            if (Array.isArray(data.chunks)) {
-                Object.defineProperty(ids, 'chunks', { value: data.chunks });
-            }
-
-            isAsync && resolve(ids);
-        },
-    });
-    return ids;
-}
-
-async function encodeTextTokensAsync(endpoint, payload) {
-    const data = await jQuery.ajax({
-        async: true,
-        type: 'POST',
-        url: endpoint,
-        data: JSON.stringify(payload),
-        dataType: 'json',
-        contentType: 'application/json',
-    });
-
+function unwrapEncodedTokenIds(data) {
     if (data?.error) {
         throw new Error(String(data.error));
     }
@@ -1211,86 +1087,35 @@ async function encodeTextTokensAsync(endpoint, payload) {
     return ids;
 }
 
-/**
- * Calls the AI provider's tokenize API to encode a string to tokens.
- * @param {string} str String to tokenize.
- * @param {function} [resolve] Promise resolve function.
- * @returns {number[]} Array of token ids.
- */
-function getTextTokensFromTextgenAPI(str, resolve) {
-    const isAsync = typeof resolve === 'function';
-    let ids = [];
-    jQuery.ajax({
-        async: isAsync,
-        type: 'POST',
-        url: TOKENIZER_URLS[tokenizers.API_TEXTGENERATIONWEBUI].encode,
-        data: JSON.stringify(getTextgenAPITokenizationParams(str)),
-        dataType: 'json',
-        contentType: 'application/json',
-        success: function (data) {
-            ids = data.ids;
-            isAsync && resolve(ids);
-        },
-    });
-    return ids;
+async function encodeTextTokensAsync(model, str) {
+    return unwrapEncodedTokenIds(await encodeTokens(model, str));
+}
+
+async function encodeRemoteTextgenTokensAsync(params) {
+    return unwrapEncodedTokenIds(await encodeRemoteTextgenTokens(params));
 }
 
 /**
- * Calls the underlying tokenizer model to decode token ids to text.
- * @param {string} endpoint API endpoint.
- * @param {number[]} ids Array of token ids
- * @param {function} [resolve] Promise resolve function.
- * @returns {({ text: string, chunks?: string[] })} Decoded token text as a single string and individual chunks (if available).
- */
-function decodeTextTokensFromServer(endpoint, ids, resolve) {
-    const isAsync = typeof resolve === 'function';
-    let text = '';
-    let chunks = [];
-    jQuery.ajax({
-        async: isAsync,
-        type: 'POST',
-        url: endpoint,
-        data: JSON.stringify({ ids: ids }),
-        dataType: 'json',
-        contentType: 'application/json',
-        success: function (data) {
-            text = data.text;
-            chunks = data.chunks;
-            isAsync && resolve({ text, chunks });
-        },
-    });
-    return { text, chunks };
-}
-
-/**
- * Encodes a string to tokens using the server API.
+ * Encodes a string to tokens using the host tokenizer IPC.
  * @param {number} tokenizerType Tokenizer type.
  * @param {string} str String to tokenize.
  * @returns {number[]} Array of token ids.
+ * @deprecated Synchronous tokenization is unsupported over Tauri IPC; use getTextTokensAsync instead.
  */
 export function getTextTokens(tokenizerType, str) {
     switch (tokenizerType) {
         case tokenizers.API_CURRENT:
             return getTextTokens(currentRemoteTokenizerAPI(), str);
         case tokenizers.API_TEXTGENERATIONWEBUI:
-            return getTextTokensFromTextgenAPI(str);
+            return [];
         default: {
-            const tokenizerEndpoints = TOKENIZER_URLS[tokenizerType];
-            if (!tokenizerEndpoints) {
+            const model = resolveCodecTokenizerModel(tokenizerType);
+            if (model === null) {
                 apiFailureTokenCount(str);
                 console.warn('Unknown tokenizer type', tokenizerType);
                 return [];
             }
-            let endpointUrl = tokenizerEndpoints.encode;
-            if (!endpointUrl) {
-                apiFailureTokenCount(str);
-                console.warn('This tokenizer type does not support encoding', tokenizerType);
-                return [];
-            }
-            if (tokenizerType === tokenizers.OPENAI) {
-                endpointUrl += `?model=${getTokenizerModel()}`;
-            }
-            return getTextTokensFromServer(endpointUrl, str);
+            return [];
         }
     }
 }
@@ -1308,50 +1133,74 @@ export async function getTextTokensAsync(tokenizerType, str) {
         case tokenizers.API_CURRENT:
             return getTextTokensAsync(currentRemoteTokenizerAPI(), str);
         case tokenizers.API_TEXTGENERATIONWEBUI:
-            return encodeTextTokensAsync(
-                TOKENIZER_URLS[tokenizers.API_TEXTGENERATIONWEBUI].encode,
-                getTextgenAPITokenizationParams(str),
-            );
+            return encodeRemoteTextgenTokensAsync(getTextgenAPITokenizationParams(str));
         default: {
-            const tokenizerEndpoints = TOKENIZER_URLS[tokenizerType];
-            if (!tokenizerEndpoints?.encode) {
+            const model = resolveCodecTokenizerModel(tokenizerType);
+            if (model === null) {
                 throw new Error(`Tokenizer type ${tokenizerType} does not support encoding`);
             }
-
-            let endpointUrl = tokenizerEndpoints.encode;
-            if (tokenizerType === tokenizers.OPENAI) {
-                endpointUrl += `?model=${getTokenizerModel()}`;
-            }
-            return encodeTextTokensAsync(endpointUrl, { text: str });
+            return encodeTextTokensAsync(model, str);
         }
     }
 }
 
 /**
- * Decodes token ids to text using the server API.
+ * Decodes token ids to text using the host tokenizer IPC.
  * @param {number} tokenizerType Tokenizer type.
  * @param {number[]} ids Array of token ids
  * @returns {({ text: string, chunks?: string[] })} Decoded token text as a single string and individual chunks (if available).
+ * @deprecated Synchronous decoding is unsupported over Tauri IPC; use decodeTextTokensAsync instead.
  */
 export function decodeTextTokens(tokenizerType, ids) {
     // Currently, neither remote API can decode, but this may change in the future. Put this guard here to be safe
     if (tokenizerType === tokenizers.API_CURRENT) {
         return decodeTextTokens(tokenizers.NONE, ids);
     }
-    const tokenizerEndpoints = TOKENIZER_URLS[tokenizerType];
-    if (!tokenizerEndpoints) {
-        console.warn('Unknown tokenizer type', tokenizerType);
-        return { text: '', chunks: [] };
-    }
-    let endpointUrl = tokenizerEndpoints.decode;
-    if (!endpointUrl) {
+    if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
         console.warn('This tokenizer type does not support decoding', tokenizerType);
         return { text: '', chunks: [] };
     }
-    if (tokenizerType === tokenizers.OPENAI) {
-        endpointUrl += `?model=${getTokenizerModel()}`;
+    const model = resolveCodecTokenizerModel(tokenizerType);
+    if (model === null) {
+        console.warn('Unknown tokenizer type', tokenizerType);
+        return { text: '', chunks: [] };
     }
-    return decodeTextTokensFromServer(endpointUrl, ids);
+    return { text: '', chunks: [] };
+}
+
+/**
+ * Decodes token ids to text using the host tokenizer IPC asynchronously.
+ * @param {number} tokenizerType Tokenizer type.
+ * @param {number[]} ids Array of token ids
+ * @returns {Promise<{ text: string, chunks: string[] }>} Decoded token text as a single string and individual chunks (if available).
+ */
+export async function decodeTextTokensAsync(tokenizerType, ids) {
+    if (tokenizerType === tokenizers.NONE) {
+        return { text: '', chunks: [] };
+    }
+    // Currently, neither remote API can decode, but this may change in the future. Put this guard here to be safe
+    if (tokenizerType === tokenizers.API_CURRENT) {
+        return decodeTextTokensAsync(tokenizers.NONE, ids);
+    }
+    if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
+        console.warn('This tokenizer type does not support decoding', tokenizerType);
+        return { text: '', chunks: [] };
+    }
+    const model = resolveCodecTokenizerModel(tokenizerType);
+    if (model === null) {
+        console.warn('Unknown tokenizer type', tokenizerType);
+        return { text: '', chunks: [] };
+    }
+    try {
+        const data = await decodeTokens(model, ids);
+        return {
+            text: data?.text ?? '',
+            chunks: Array.isArray(data?.chunks) ? data.chunks : [],
+        };
+    } catch (error) {
+        console.warn('Failed to decode text tokens:', error);
+        return { text: '', chunks: [] };
+    }
 }
 
 export async function initTokenizers() {

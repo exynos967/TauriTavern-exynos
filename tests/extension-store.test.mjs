@@ -19,13 +19,20 @@ test('writes preserve call-time values and normalize Blob inputs', async () => {
     let received = [];
     const store = installStore(async (command, args, options) => {
         switch (command) {
-            case 'begin_extension_store_commit':
+            case 'begin_chunked_commit':
+                assert.equal(args?.request?.domain, 'extension_store');
+                assert.equal(args.request.namespace, target.namespace);
+                assert.equal(args.request.key, target.key);
+                assert.equal(Object.hasOwn(args.request, 'table'), false);
                 await gate.promise;
                 return { sessionId: 'write', maxFrameBytes: 16 };
-            case 'append_extension_store_commit_chunk':
+            case 'append_chunked_commit_chunk':
+                assert.equal(options?.headers?.['commit-domain'], 'extension_store');
                 received.push(Buffer.from(args));
                 return Number(options.headers.offset) + args.length;
-            case 'finish_extension_store_commit':
+            case 'finish_chunked_commit':
+                assert.equal(args?.request?.domain, 'extension_store');
+                assert.equal(args.request.sessionId, 'write');
                 return;
             default:
                 throw new Error(`Unexpected command: ${command}`);
@@ -56,6 +63,62 @@ test('writes preserve call-time values and normalize Blob inputs', async () => {
     received = [];
     await store.setBlob({ ...target, data: new Blob() });
     assert.equal(Buffer.concat(received).length, 0);
+});
+
+test('extension store chunked commits forward optional table and abort with domain on append error', async () => {
+    const calls = [];
+    let failAppend = false;
+    const store = installStore(async (command, args, options) => {
+        calls.push({ command, args, options });
+        switch (command) {
+            case 'begin_chunked_commit':
+                return { sessionId: 'ext-sess', maxFrameBytes: 64 };
+            case 'append_chunked_commit_chunk':
+                if (failAppend) throw new Error('append boom');
+                return Number(options.headers.offset) + args.byteLength;
+            case 'finish_chunked_commit':
+            case 'abort_chunked_commit':
+                return;
+            default:
+                throw new Error(`Unexpected command: ${command}`);
+        }
+    });
+
+    await store.updateJson({ namespace: 'ext', table: 'custom', key: 'k1', value: { ok: 1 } });
+    assert.deepEqual(calls[0], {
+        command: 'begin_chunked_commit',
+        args: {
+            request: {
+                domain: 'extension_store',
+                namespace: 'ext',
+                key: 'k1',
+                table: 'custom',
+                operation: 'updateJson',
+            },
+        },
+        options: undefined,
+    });
+    assert.equal(calls[1].options.headers['commit-domain'], 'extension_store');
+    assert.deepEqual(calls[2].args, {
+        request: {
+            domain: 'extension_store',
+            sessionId: 'ext-sess',
+            expectedSize: Buffer.byteLength('{"ok":1}'),
+        },
+    });
+
+    calls.length = 0;
+    failAppend = true;
+    await assert.rejects(
+        () => store.setJson({ namespace: 'ext', table: '   ', key: 'k2', value: { fail: true } }),
+        /append boom/,
+    );
+    assert.equal(Object.hasOwn(calls[0].args.request, 'table'), false);
+    assert.deepEqual(calls.at(-1), {
+        command: 'abort_chunked_commit',
+        args: { request: { domain: 'extension_store', sessionId: 'ext-sess' } },
+        options: undefined,
+    });
 });
 
 test('JSON lookup distinguishes missing from null and rejects malformed UTF-8', async () => {

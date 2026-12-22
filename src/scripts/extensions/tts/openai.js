@@ -162,6 +162,6 @@ class OpenAITtsProvider extends BaseTtsProvider {
                 requestBody.instructions = substituteParams(instructions);
             }
         }
-        return await this.postTtsApi('/api/openai/generate-voice', requestBody);
+        return await this.postTtsApi('openai/generate-voice', requestBody);
     }
 }

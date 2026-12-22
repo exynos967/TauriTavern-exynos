@@ -9,6 +9,7 @@ use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
 use crate::sqlite_migration::{insert_agent_run_events_jsonl_in_tx, parse_agent_run_header_meta};
 
+use super::meta_cache::{DOMAIN_CHAT_STATE, ProjectionScanCache};
 use super::project::push_if_included;
 use super::targets::AgentRunFileKind;
 use super::{non_negative_ms, validate_utf8_json};
@@ -709,16 +710,26 @@ pub(super) fn read_agent_persistent_state_manifest_file(
 pub(super) fn scan_chat_state_versions_metadata(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
+    cache: &mut ProjectionScanCache,
     entries_out: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
     let mut stmt = conn
         .prepare(
             "SELECT workspace_key, state_id, parent_state_id, run_id,
-                    variables_json, scene_working_set_json, persist_manifest_json IS NOT NULL, created_at_ms
+                    content_digest, persist_manifest_json IS NOT NULL, created_at_ms,
+                    LENGTH(CAST(variables_json AS BLOB)),
+                    LENGTH(CAST(scene_working_set_json AS BLOB))
              FROM chat_state_versions
              ORDER BY workspace_key ASC, state_id ASC",
         )
         .map_err(|e| map_sqlite_error("Prepare scan chat_state_versions state metadata", e))?;
+    let mut payload_stmt = conn
+        .prepare(
+            "SELECT variables_json, scene_working_set_json
+             FROM chat_state_versions
+             WHERE workspace_key = ?1 AND state_id = ?2",
+        )
+        .map_err(|e| map_sqlite_error("Prepare scan chat_state_versions payload fallback", e))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -727,9 +738,10 @@ pub(super) fn scan_chat_state_versions_metadata(
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, bool>(6)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })
         .map_err(|e| map_sqlite_error("Query scan chat_state_versions state metadata", e))?;
@@ -739,10 +751,11 @@ pub(super) fn scan_chat_state_versions_metadata(
             state_id,
             parent_state_id,
             run_id,
-            variables_json,
-            scene_working_set_json,
+            content_digest,
             has_persist_manifest,
             created_at_ms,
+            vars_len,
+            scene_len,
         ) = row.map_err(|e| map_sqlite_error("Read scan chat_state_version state metadata", e))?;
         let rel_path = format!(
             "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/state.json"
@@ -750,6 +763,28 @@ pub(super) fn scan_chat_state_versions_metadata(
         if !include_path(&rel_path) {
             continue;
         }
+        let fingerprint = format!(
+            "cs:v1:{}:{}:{content_digest}:{}:{created_at_ms}:{vars_len}:{scene_len}",
+            parent_state_id.as_deref().unwrap_or(""),
+            run_id.as_deref().unwrap_or(""),
+            u8::from(has_persist_manifest),
+        );
+        if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
+            if !hit.is_omitted {
+                entries_out.push(SyncProjectedEntry {
+                    relative_path: rel_path,
+                    size_bytes: hit.projected_size,
+                    modified_ms: non_negative_ms(created_at_ms),
+                });
+            }
+            continue;
+        }
+        let (variables_json, scene_working_set_json): (String, String) = payload_stmt
+            .query_row(params![&workspace_key, &state_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| map_sqlite_error("Read chat_state_version payload on cache miss", e))?;
+        let scope_key = format!("{workspace_key}/{state_id}");
         if let Some(bytes) = build_chat_state_version_bytes(
             &workspace_key,
             &state_id,
@@ -760,11 +795,21 @@ pub(super) fn scan_chat_state_versions_metadata(
             has_persist_manifest,
             created_at_ms,
         )? {
+            let size_bytes = bytes.len() as u64;
+            cache.record_computed(
+                rel_path.clone(),
+                DOMAIN_CHAT_STATE,
+                scope_key,
+                fingerprint,
+                &bytes,
+            );
             entries_out.push(SyncProjectedEntry {
                 relative_path: rel_path,
-                size_bytes: bytes.len() as u64,
+                size_bytes,
                 modified_ms: non_negative_ms(created_at_ms),
             });
+        } else {
+            cache.record_omitted(rel_path, DOMAIN_CHAT_STATE, scope_key, fingerprint);
         }
     }
     Ok(())

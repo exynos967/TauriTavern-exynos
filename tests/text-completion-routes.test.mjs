@@ -1,19 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-
-async function createTextCompletionRouter(safeInvoke) {
+async function createTextCompletionClient(safeInvoke) {
     globalThis.window ??= {};
     globalThis.document ??= { visibilityState: 'visible' };
 
-    const { registerTextCompletionRoutes } = await import('../src/tauri/main/routes/text-completion-routes.js');
-    const { createGenerationSessions } = await import('../src/tauri/main/services/ai/generation-sessions.js');
-    const router = createRouteRegistry();
-    const context = { safeInvoke };
-    registerTextCompletionRoutes(router, context, { jsonResponse }, createGenerationSessions(context));
-    return router;
+    const { createAiGenerationIpc } = await import('../src/scripts/tauri/ipc/ai-generation-ipc.js');
+    return createAiGenerationIpc({ safeInvoke });
 }
 
 async function withoutConsoleErrors(run) {
@@ -26,10 +19,14 @@ async function withoutConsoleErrors(run) {
     }
 }
 
-test('status projects supports_tokenization into the response header', async () => {
+test('status projects supports_tokenization into the response header and returns non-JSON on failure', async () => {
     let supportsTokenization = true;
-    const router = await createTextCompletionRouter(async (command) => {
+    let shouldFail = false;
+    const client = await createTextCompletionClient(async (command) => {
         if (command === 'get_text_completions_status') {
+            if (shouldFail) {
+                throw { Unauthorized: 'Invalid API key' };
+            }
             return {
                 result: 'ooba-model',
                 data: [{ id: 'ooba-model' }],
@@ -39,10 +36,9 @@ test('status projects supports_tokenization into the response header', async () 
         throw new Error(`Unexpected command: ${command}`);
     });
 
-    const withHeader = await router.handle({
-        method: 'POST',
-        path: '/api/backends/text-completions/status',
-        body: { api_type: 'ooba', api_server: 'http://127.0.0.1:5000' },
+    const withHeader = await client.checkTextCompletionStatus({
+        api_type: 'ooba',
+        api_server: 'http://127.0.0.1:5000',
     });
     assert.equal(withHeader.status, 200);
     assert.equal(withHeader.headers.get('x-supports-tokenization'), 'true');
@@ -52,17 +48,87 @@ test('status projects supports_tokenization into the response header', async () 
     });
 
     supportsTokenization = false;
-    const withoutHeader = await router.handle({
-        method: 'POST',
-        path: '/api/backends/text-completions/status',
-        body: { api_type: 'llamacpp', api_server: 'http://127.0.0.1:8080' },
+    const withoutHeader = await client.checkTextCompletionStatus({
+        api_type: 'llamacpp',
+        api_server: 'http://127.0.0.1:8080',
     });
     assert.equal(withoutHeader.status, 200);
     assert.equal(withoutHeader.headers.get('x-supports-tokenization'), null);
+
+    shouldFail = true;
+    const failed = await withoutConsoleErrors(() => client.checkTextCompletionStatus({
+        api_type: 'llamacpp',
+        api_server: 'http://127.0.0.1:8080',
+    }));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.status, 401);
+    assert.match(await failed.text(), /Invalid API key/);
+});
+
+test('props and ollama/download map invoke results and command errors into standard Responses', async () => {
+    const calls = [];
+    let failProps = false;
+    let failDownload = false;
+    const client = await createTextCompletionClient(async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'get_text_completions_props') {
+            if (failProps) {
+                throw { NotFound: 'Server does not expose /props' };
+            }
+            return {
+                chat_template: '{{ messages }}',
+                chat_template_hash: 'hash-1',
+                default_generation_settings: { n_ctx: 8192 },
+            };
+        }
+        if (command === 'download_ollama_model') {
+            if (failDownload) {
+                throw { BadRequest: 'Invalid model tag' };
+            }
+            return null;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+    });
+
+    const propsOk = await client.getTextCompletionProps({
+        api_type: 'llamacpp',
+        api_server: 'http://127.0.0.1:8080',
+        model: 'llama3',
+    });
+    assert.equal(propsOk.status, 200);
+    assert.deepEqual(await propsOk.json(), {
+        chat_template: '{{ messages }}',
+        chat_template_hash: 'hash-1',
+        default_generation_settings: { n_ctx: 8192 },
+    });
+
+    failProps = true;
+    const propsFail = await withoutConsoleErrors(() => client.getTextCompletionProps({
+        api_type: 'llamacpp',
+        api_server: 'http://127.0.0.1:8080',
+    }));
+    assert.equal(propsFail.ok, false);
+    assert.equal(propsFail.status, 404);
+
+    const downloadOk = await client.downloadOllamaModel({
+        name: 'llama3:latest',
+        api_server: 'http://127.0.0.1:11434',
+    });
+    assert.equal(downloadOk.status, 200);
+    assert.deepEqual(await downloadOk.json(), { ok: true });
+
+    failDownload = true;
+    const downloadFail = await withoutConsoleErrors(() => client.downloadOllamaModel({
+        name: '',
+        api_server: 'http://127.0.0.1:11434',
+    }));
+    assert.equal(downloadFail.ok, false);
+    assert.equal(downloadFail.status, 400);
+    assert.match(downloadFail.statusText, /Invalid model tag/);
 });
 
 test('a failed generation is an assistant reply, and a quiet one keeps the upstream error shape', async () => {
-    const router = await createTextCompletionRouter(async (command) => {
+    const client = await createTextCompletionClient(async (command) => {
         if (command === 'get_generation_notification_state') {
             return { enabled: false, backgroundShowsProgressUi: false };
         }
@@ -74,10 +140,10 @@ test('a failed generation is an assistant reply, and a quiet one keeps the upstr
         }
         throw new Error(`Unexpected command: ${command}`);
     });
-    const generate = (body) => withoutConsoleErrors(() => router.handle({
-        method: 'POST',
-        path: '/api/backends/text-completions/generate',
-        body: { api_type: 'koboldcpp', api_server: 'http://127.0.0.1:5001', ...body },
+    const generate = (body) => withoutConsoleErrors(() => client.generateTextCompletion({
+        api_type: 'koboldcpp',
+        api_server: 'http://127.0.0.1:5001',
+        ...body,
     }));
 
     const reply = await generate({ type: 'normal' });
@@ -107,7 +173,7 @@ test('a failed generation is an assistant reply, and a quiet one keeps the upstr
 
 test('streaming generation forwards chunks and ends mid-stream errors with an error chunk and DONE', async () => {
     let closed = false;
-    const router = await createTextCompletionRouter(async (command) => {
+    const client = await createTextCompletionClient(async (command) => {
         if (command === 'get_generation_notification_state') {
             return { enabled: false, backgroundShowsProgressUi: false };
         }
@@ -130,10 +196,11 @@ test('streaming generation forwards chunks and ends mid-stream errors with an er
         throw new Error(`Unexpected command: ${command}`);
     });
 
-    const response = await router.handle({
-        method: 'POST',
-        path: '/api/backends/text-completions/generate',
-        body: { api_type: 'ollama', api_server: 'http://127.0.0.1:11434', stream: true, type: 'normal' },
+    const response = await client.generateTextCompletion({
+        api_type: 'ollama',
+        api_server: 'http://127.0.0.1:11434',
+        stream: true,
+        type: 'normal',
     });
     assert.equal(response.status, 200);
     const body = await response.text();

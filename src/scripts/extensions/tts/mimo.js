@@ -102,7 +102,7 @@ class MimoTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsGeneration(inputText, voiceId) {
-        return await this.postTtsApi('/api/tts/mimo/generate', {
+        return await this.postTtsApi('mimo/generate', {
             text: inputText,
             voiceId: voiceId || 'mimo_default',
             model: this.settings.model,

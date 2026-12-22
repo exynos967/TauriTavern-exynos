@@ -12,13 +12,12 @@ use crate::app::{
     StartupProfile, SyncServices,
 };
 use tt_adapter_external_import::{HttpExternalImportDownloader, SiteImportContentResolver};
+use tt_adapter_llm_http::ProviderWirePayloadBuilder;
 use tt_adapter_mcp::RmcpMcpGateway;
 use tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator;
-use tt_adapter_provider_http::ProviderWirePayloadBuilder;
 use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
-use tt_adapter_triviumdb::TriviumDatabaseBackend;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
 use tt_application::services::asset_service::AssetService;
 use tt_application::services::avatar_service::AvatarService;
@@ -29,10 +28,10 @@ use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_service::ChatService;
 use tt_application::services::chat_state_service::ChatStateService;
+use tt_application::services::compiled_turn_coordinator::CompiledTurnCoordinator;
 use tt_application::services::content_service::ContentService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
-use tt_application::services::database_service::DatabaseService;
 use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ExternalImportDownloader;
@@ -44,7 +43,9 @@ use tt_application::services::image_metadata_service::ImageMetadataService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::preset_service::PresetService;
-use tt_application::services::prompt_template_service::PromptTemplateService;
+use tt_application::services::prompt_template_service::{
+    HostVariableScopeCoordinator, PromptTemplateService,
+};
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::regex_service::RegexService;
@@ -54,6 +55,7 @@ use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::{HttpClientPoolRuntime, SettingsService};
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
+use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
 use tt_application::services::theme_service::ThemeService;
@@ -108,6 +110,7 @@ pub(super) async fn build(
         external_import_downloader.clone(),
     ));
     let local_mutation_gate = Arc::new(Semaphore::new(1));
+    let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
     let extension_store_service = Arc::new(ExtensionStoreService::new(
         repositories.extension_store_repository.clone(),
     ));
@@ -120,11 +123,14 @@ pub(super) async fn build(
         repositories.image_metadata_repository.clone(),
     ));
     let theme_service = Arc::new(ThemeService::new(repositories.theme_repository.clone()));
-    let script_service = Arc::new(ScriptService::new(
-        repositories.script_repository.clone(),
-        repositories.character_repository.clone(),
-        repositories.preset_repository.clone(),
-    ));
+    let script_service = Arc::new(
+        ScriptService::new(
+            repositories.script_repository.clone(),
+            repositories.character_repository.clone(),
+            repositories.preset_repository.clone(),
+        )
+        .with_host_scope_coordinator(host_scope_coordinator.clone()),
+    );
     let preset_service = Arc::new(
         PresetService::new(repositories.preset_repository.clone())
             .with_script_service(script_service.clone()),
@@ -232,15 +238,12 @@ pub(super) async fn build(
             self.library.try_acquire_maintenance_lock()
         }
     }
-    let database_service = Arc::new(
-        DatabaseService::with_primary_storage(
-            Arc::new(TriviumDatabaseBackend::new(
-                data_directory.root().join("_tauritavern").join("databases"),
-            )),
-            Arc::new(SqlitePrimaryStorageMaintenance {
+    let storage_maintenance = Arc::new(
+        StorageMaintenanceCoordinator::with_primary_storage(Arc::new(
+            SqlitePrimaryStorageMaintenance {
                 library: Arc::clone(&repositories.sqlite_library),
-            }),
-        )
+            },
+        ))
         .with_maintenance_hook(repositories.vector_store.clone()),
     );
     let chat_state_service = Arc::new(ChatStateService::new(
@@ -270,7 +273,8 @@ pub(super) async fn build(
         .with_context_repositories(
             repositories.preset_repository.clone(),
             repositories.settings_repository.clone(),
-        ),
+        )
+        .with_host_scope_coordinator(host_scope_coordinator.clone()),
     );
     let context_compiler_service = Arc::new(ContextCompilerService::new(
         world_info_engine_service.clone(),
@@ -284,6 +288,11 @@ pub(super) async fn build(
         repositories.settings_repository.clone(),
         tokenization_service.clone(),
         llm_connection_service.clone(),
+    ));
+    let compiled_turn_coordinator = Arc::new(CompiledTurnCoordinator::new(
+        context_compiler_service.clone(),
+        chat_state_service.clone(),
+        host_scope_coordinator.clone(),
     ));
     let agent_services = agent::build(
         &repositories,
@@ -323,27 +332,34 @@ pub(super) async fn build(
         repositories.chat_repository.clone(),
         repositories.group_chat_repository.clone(),
     ));
-    let chat_commit_service = Arc::new(ChatCommitService::new(
-        repositories.chat_commit_repository.clone(),
-        chat_history_coordinator.clone(),
-    ));
-    let tavern_helper_service = Arc::new(TavernHelperService::new(
-        chat_state_service.clone(),
-        world_info_engine_service.clone(),
-        repositories.world_info_repository.clone(),
-        repositories.chat_repository.clone(),
-        repositories.group_chat_repository.clone(),
-        chat_commit_service.clone(),
-        repositories.character_repository.clone(),
-        repositories.preset_repository.clone(),
-        repositories.script_repository.clone(),
-        repositories.settings_repository.clone(),
-        regex_service,
-        context_compiler_service.clone(),
-        chat_completion_service.clone(),
-        generation_runtime.clone(),
-        llm_connection_service.clone(),
-    ));
+    let chat_commit_service = Arc::new(
+        ChatCommitService::new(
+            repositories.chat_commit_repository.clone(),
+            chat_history_coordinator.clone(),
+        )
+        .with_host_scope_coordinator(host_scope_coordinator.clone()),
+    );
+    let tavern_helper_service = Arc::new(
+        TavernHelperService::new(
+            chat_state_service.clone(),
+            world_info_engine_service.clone(),
+            repositories.world_info_repository.clone(),
+            repositories.chat_repository.clone(),
+            repositories.group_chat_repository.clone(),
+            chat_commit_service.clone(),
+            repositories.character_repository.clone(),
+            repositories.preset_repository.clone(),
+            repositories.script_repository.clone(),
+            repositories.settings_repository.clone(),
+            regex_service,
+            context_compiler_service.clone(),
+            chat_completion_service.clone(),
+            generation_runtime.clone(),
+            llm_connection_service.clone(),
+        )
+        .with_host_scope_coordinator(host_scope_coordinator.clone())
+        .with_compiled_turn_coordinator(compiled_turn_coordinator.clone()),
+    );
 
     let group_service = Arc::new(GroupService::new(
         repositories.group_repository.clone(),
@@ -358,7 +374,8 @@ pub(super) async fn build(
             agent_services.agent_workspace_lifecycle_service.clone(),
             chat_history_coordinator.clone(),
         )
-        .with_script_service(script_service.clone()),
+        .with_script_service(script_service.clone())
+        .with_host_scope_coordinator(host_scope_coordinator.clone()),
     );
     let chat_service = Arc::new(ChatService::new(
         repositories.chat_repository.clone(),
@@ -387,12 +404,13 @@ pub(super) async fn build(
         settings_service: settings_service.clone(),
         mcp_service: mcp_service.clone(),
         chat_history_coordinator: chat_history_coordinator.clone(),
+        sync_host_events: Some(environment.sync_host_events.clone()),
     });
     let data_archive_service = archive::build(
         environment,
         Arc::clone(&repositories.sqlite_library),
         data_change_reconciler.clone(),
-        database_service.clone(),
+        storage_maintenance.clone(),
     );
     let sync_services = sync::build(
         environment,
@@ -401,7 +419,7 @@ pub(super) async fn build(
         data_change_reconciler,
         &ios_policy,
         local_mutation_gate,
-        database_service.clone(),
+        storage_maintenance.clone(),
     );
 
     Ok(AppServices {
@@ -439,6 +457,8 @@ pub(super) async fn build(
             chat_state_service,
             context_compiler_service,
             prompt_template_service,
+            host_scope_coordinator,
+            compiled_turn_coordinator,
             tavern_helper_service,
             world_info_engine_service,
             generation_runtime,
@@ -465,7 +485,7 @@ pub(super) async fn build(
         platform: PlatformServices {
             user_endpoint_access_service,
             import_source_access_service,
-            database_service,
+            storage_maintenance,
             update_service,
             sqlite_library: repositories.sqlite_library,
         },

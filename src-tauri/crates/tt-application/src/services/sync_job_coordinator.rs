@@ -220,7 +220,9 @@ async fn finalize_success(
     reconciler: &dyn DataChangeReconciler,
 ) -> SyncJobReportResultWithError {
     if report.local_applied.changed()
-        && let Err(error) = reconciler.reconcile(reconcile_reason(job)).await
+        && let Err(error) = reconciler
+            .reconcile_datasets(reconcile_reason(job), job_dataset_ids(job))
+            .await
     {
         tracing::warn!(
             job_id = job.id,
@@ -262,19 +264,18 @@ async fn finalize_failure(
     let message = error.to_string();
 
     let report = if local_applied.changed() {
-        let reconcile_error =
-            reconciler
-                .reconcile(reconcile_reason(job))
-                .await
-                .err()
-                .map(|error| {
-                    tracing::warn!(
-                        job_id = job.id,
-                        error = %error,
-                        "Sync failed after local data changed and reconciliation also failed"
-                    );
-                    error.to_string()
-                });
+        let reconcile_error = reconciler
+            .reconcile_datasets(reconcile_reason(job), job_dataset_ids(job))
+            .await
+            .err()
+            .map(|error| {
+                tracing::warn!(
+                    job_id = job.id,
+                    error = %error,
+                    "Sync failed after local data changed and reconciliation also failed"
+                );
+                error.to_string()
+            });
 
         SyncJobReport::failed_after_partial_local_mutation(
             job.clone(),
@@ -296,6 +297,15 @@ fn reconcile_reason(job: &SyncJob) -> &'static str {
     match &job.endpoint {
         SyncEndpointRef::LanPeer { .. } => "lan_sync",
         SyncEndpointRef::RemoteServer { .. } => "tt_sync_pull",
+    }
+}
+
+fn job_dataset_ids(job: &SyncJob) -> &[String] {
+    match &job.policy {
+        tt_contracts::sync::ResolvedSyncPolicy::Transfer { options, .. }
+        | tt_contracts::sync::ResolvedSyncPolicy::RemotePullRequest { options } => {
+            &options.selection.dataset_ids
+        }
     }
 }
 

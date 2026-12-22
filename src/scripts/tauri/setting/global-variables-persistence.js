@@ -20,6 +20,8 @@ const DEFAULT_GLOBAL_VARS_DEBOUNCE_MS = 250;
 
 /** @type {Set<() => Promise<void>>} */
 const registeredFlushers = new Set();
+/** @type {Set<() => void>} */
+const registeredCancellers = new Set();
 
 function invalidateHostSettingsCache() {
     if (typeof window !== 'undefined') {
@@ -123,6 +125,27 @@ export function registerGlobalVariablesFlusher(flusher) {
 }
 
 /**
+ * Registers a global-variable canceller so post-sync reloads can discard stale unsaved timers/deltas.
+ * @param {() => void} canceller
+ * @returns {() => void}
+ */
+export function registerGlobalVariablesCanceller(canceller) {
+    registeredCancellers.add(canceller);
+    return () => {
+        registeredCancellers.delete(canceller);
+    };
+}
+
+/**
+ * Cancels and resets every registered debounced global-variable persister.
+ */
+export function cancelPendingGlobalVariablesSaves() {
+    for (const canceller of Array.from(registeredCancellers)) {
+        canceller();
+    }
+}
+
+/**
  * Drains every registered global-variable persister, rejecting if any flush fails.
  * @param {string} [_reason]
  */
@@ -206,6 +229,7 @@ export function createDebouncedGlobalVariablesPersister(config) {
     /** @type {Map<string, number>} */
     const keySeq = new Map();
     let nextSeq = 0;
+    let resetEpoch = 0;
     /** @type {Record<string, any> | null} */
     let knownSnapshot = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -299,12 +323,16 @@ export function createDebouncedGlobalVariablesPersister(config) {
 
             const liveBefore = config.getVariables();
             const preFlightLive = cloneGlobalVariablesMap(liveBefore);
+            const flushResetEpoch = resetEpoch;
 
             try {
                 const { variables: authoritativeVars } = await patchGlobalVariablesDelta(
                     { set: batchSet, delete: batchDelete },
                     config.invokeTransport ?? invoke,
                 );
+                if (resetEpoch !== flushResetEpoch) {
+                    return;
+                }
                 lastError = null;
                 if (authoritativeVars) {
                     const liveNow = config.getVariables();
@@ -317,6 +345,9 @@ export function createDebouncedGlobalVariablesPersister(config) {
                     config.onReconciled?.(cloneGlobalVariablesMap(authoritativeVars));
                 }
             } catch (err) {
+                if (resetEpoch !== flushResetEpoch) {
+                    return;
+                }
                 for (const [k, v] of batchEntries) {
                     if (!pendingSet.has(k) && !pendingDelete.has(k) && (keySeq.get(k) ?? 0) === (batchSeq.get(k) ?? 0)) {
                         pendingSet.set(k, v);
@@ -390,6 +421,16 @@ export function createDebouncedGlobalVariablesPersister(config) {
             clearTimeout(timer);
             timer = null;
         }
+    };
+
+    schedule.reset = () => {
+        resetEpoch += 1;
+        schedule.cancel();
+        pendingSet.clear();
+        pendingDelete.clear();
+        keySeq.clear();
+        knownSnapshot = null;
+        lastError = null;
     };
 
     schedule.hasDirty = () => pendingSet.size > 0 || pendingDelete.size > 0;

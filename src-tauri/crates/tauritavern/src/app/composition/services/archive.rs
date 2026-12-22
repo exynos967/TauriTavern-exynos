@@ -12,9 +12,10 @@ use tt_adapter_storage_core::sqlite::migration::{
 use tt_adapter_storage_core::sqlite::{
     SqliteLibrary, merge_legacy_unverified_cleanup_paths_on_file, verify_sqlite_file_integrity,
 };
+use tt_adapter_storage_userdata::export_character_structured_files;
 use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
 use tt_application::services::data_archive_service::{DataArchiveJobRegistry, DataArchiveService};
-use tt_application::services::database_service::DatabaseService;
+use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_domain::errors::DomainError;
 use tt_ports::sync::DataChangeReconciler;
 
@@ -101,12 +102,17 @@ pub(in crate::app) fn build_file_archive_executor(
         prepare_user_data: prepare_imported_user_data,
         read_personas: tt_adapter_media::persona_cards::read_personas,
         export_user_structured_files: Some(Arc::new(move |user_root, include_secrets| {
-            export_user_structured_files(
+            let mut files = export_user_structured_files(
                 &export_lib,
                 user_root,
                 include_secrets,
                 tt_adapter_media::persona_cards::read_personas,
-            )
+            )?;
+            files.extend(export_character_structured_files(
+                &export_lib,
+                &user_root.join("characters"),
+            )?);
+            Ok(files)
         })),
         validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
         finalize_imported_storage: Some(build_archive_storage_finalizer(sqlite_library)),
@@ -117,10 +123,10 @@ pub(super) fn build(
     environment: &HostEnvironment,
     sqlite_library: Arc<SqliteLibrary>,
     data_change_reconciler: Arc<dyn DataChangeReconciler>,
-    database_service: Arc<DatabaseService>,
+    storage_maintenance: Arc<StorageMaintenanceCoordinator>,
 ) -> Arc<DataArchiveService> {
     Arc::new(DataArchiveService::new(
-        database_service,
+        storage_maintenance,
         Arc::new(DataArchiveJobRegistry::new()),
         tokio::runtime::Handle::current(),
         Arc::new(build_file_archive_executor(sqlite_library)),

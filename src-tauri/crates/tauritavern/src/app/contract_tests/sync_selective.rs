@@ -903,6 +903,7 @@ pub(super) fn build_real_reconciler(
             false,
         )),
         chat_history_coordinator: coordinator,
+        sync_host_events: None,
     }
 }
 
@@ -930,6 +931,15 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
         async fn reconcile(&self, reason: &str) -> Result<(), DomainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.inner.reconcile(reason).await
+        }
+
+        async fn reconcile_datasets(
+            &self,
+            reason: &str,
+            dataset_ids: &[String],
+        ) -> Result<(), DomainError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.reconcile_datasets(reason, dataset_ids).await
         }
     }
 
@@ -1286,6 +1296,256 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
             Ok(())
         })
         .unwrap();
+
+    drop(paired_server.handle);
+}
+
+#[tokio::test]
+async fn e1_end_to_end_selective_tt_sync_pull_uses_disk_staging_populates_projection_cache_and_emits_scoped_sync_applied()
+ {
+    use std::sync::Mutex;
+    use tt_application::services::sync_job_coordinator::SyncJobCoordinator;
+    use tt_contracts::sync::{SyncAppliedEvent, SyncJobReportResult, SyncJobRequest};
+    use tt_ports::sync::DataChangeReconciler;
+
+    struct RecordingSyncHostEvents {
+        applied: Mutex<Vec<SyncAppliedEvent>>,
+    }
+
+    #[async_trait]
+    impl SyncHostEvents for RecordingSyncHostEvents {
+        fn publish_sync_job(&self, _event: SyncJobEvent) {}
+        fn publish_sync_applied(&self, event: SyncAppliedEvent) {
+            self.applied.lock().expect("applied lock").push(event);
+        }
+        fn publish_automation_status(&self, _status: SyncAutomationStatus) {}
+        fn publish_automation_toast(&self, _event: SyncAutomationToastEvent) {}
+        fn report_lan_server_error(&self, _message: String) {}
+        fn pairing_completed(&self) {}
+        async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+            Ok(())
+        }
+        fn publish_lan_devices_changed(&self, _devices: Vec<LanDiscoveredDevice>) {}
+    }
+
+    struct ScopedTestReconciler {
+        events: Arc<dyn SyncHostEvents>,
+    }
+
+    #[async_trait]
+    impl DataChangeReconciler for ScopedTestReconciler {
+        async fn reconcile(&self, reason: &str) -> Result<(), DomainError> {
+            self.events
+                .publish_sync_applied(SyncAppliedEvent::from_reconcile(reason, &[], true, 1));
+            Ok(())
+        }
+
+        async fn reconcile_datasets(
+            &self,
+            reason: &str,
+            dataset_ids: &[String],
+        ) -> Result<(), DomainError> {
+            self.events
+                .publish_sync_applied(SyncAppliedEvent::from_reconcile(
+                    reason,
+                    dataset_ids,
+                    dataset_ids.is_empty(),
+                    1,
+                ));
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server_root = temp.path().join("tt-server");
+    let device_a_root = temp.path().join("device-a");
+    let device_b_root = temp.path().join("device-b");
+    std::fs::create_dir_all(server_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_a_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_b_root.join("default-user")).unwrap();
+
+    let recording_events = Arc::new(RecordingSyncHostEvents {
+        applied: Mutex::new(Vec::new()),
+    });
+    let events_trait: Arc<dyn SyncHostEvents> = recording_events.clone();
+    let noop_events: Arc<dyn SyncHostEvents> = Arc::new(NoopSyncHostEvents);
+
+    let lib_a = SqliteLibrary::open(&device_a_root).expect("open A");
+    let lib_b = SqliteLibrary::open(&device_b_root).expect("open B");
+
+    seed_sqlite_node(
+        &lib_a,
+        r#"{"marker":"A-core"}"#,
+        r#"{"theme":"A-dark"}"#,
+        r#"{"api_key_openai":[{"id":"a","value":"sk-SECRET-A"}]}"#,
+        Some((
+            "Alice",
+            "e1-story",
+            "integ-e1",
+            "E1 disk-staged selective chat payload",
+            r#"{"from":"E1-A"}"#,
+        )),
+    );
+    // Also seed a world book so Device A exercises `sync_projection_meta_cache` during push scan!
+    let world_json = br#"{"entries":{"0":{"uid":0,"key":["e1"],"comment":"E1 Lore","content":"Cached lorebook content"}}}"#;
+    let proj_a = SqliteSyncProjection::new(Arc::clone(&lib_a));
+    proj_a
+        .apply_mutations(
+            &[tt_ports::sync::SyncProjectedMutation::Upsert {
+                relative_path: "default-user/worlds/E1World.json".to_string(),
+                bytes: world_json.to_vec(),
+                modified_ms: 15_000,
+            }],
+            true,
+        )
+        .expect("seed world book on A");
+
+    seed_sqlite_node(
+        &lib_b,
+        r#"{"marker":"B-core-untouched"}"#,
+        r#"{"theme":"B-light-untouched"}"#,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-SECRET-B"}]}"#,
+        None,
+    );
+
+    let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), noop_events.clone());
+    let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events_trait.clone());
+
+    let paired_server = spawn_paired_tt_sync_server(
+        &server_root,
+        "E1 TT-Sync Server",
+        noop_events,
+        &[(&tt_a, "Device A"), (&tt_b, "Device B")],
+    )
+    .await;
+
+    let selection = DatasetSelection::new(
+        DATASET_POLICY_VERSION,
+        vec![
+            "chat.character.history".to_string(),
+            "world.info".to_string(),
+        ],
+    );
+
+    // 1. Device A pushes `chat.character.history` + `world.info`; verify E1-A cache populated!
+    exec_a
+        .execute(SyncJob {
+            id: "e1-push".to_string(),
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: paired_server.server_device_id.clone(),
+            },
+            intent: SyncIntent::ReplicateLocalToRemote,
+            execution: SyncExecutionKind::DirectPush,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: selection.clone(),
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("E1 push succeeds");
+
+    let cached_world_rows: i64 = lib_a
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sync_projection_meta_cache WHERE domain = 'world_book' AND scope_key = 'E1World'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("check E1-A world cache row", e))
+        })
+        .unwrap();
+    assert_eq!(
+        cached_world_rows, 1,
+        "push scan must backfill sync_projection_meta_cache for E1World"
+    );
+
+    // 2. Device B pulls through the real `SyncJobCoordinator` so E1-B (disk staging) AND
+    // E1-C (`reconcile_datasets` -> `publish_sync_applied`) run end-to-end!
+    let coordinator = SyncJobCoordinator::new(
+        Arc::new(exec_b),
+        Arc::new(ScopedTestReconciler {
+            events: events_trait.clone(),
+        }),
+        events_trait,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+    );
+
+    let report = coordinator
+        .run(SyncJobRequest {
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: paired_server.server_device_id,
+            },
+            intent: SyncIntent::PullToLocal,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection,
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await;
+    assert!(
+        matches!(report.result, SyncJobReportResult::Completed { .. }),
+        "{report:?}"
+    );
+
+    // Verify E1-B left zero residual `sync-pull-*` staging directories on Device B.
+    let staging_root = device_b_root.join("_tauritavern").join(".staging");
+    assert!(
+        !staging_root.exists()
+            || std::fs::read_dir(&staging_root)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false),
+        "E1-B disk staging directory must be cleaned up after pull commit"
+    );
+
+    // Verify E1-C emitted exactly one `sync:applied` event with exact scoped datasets!
+    let applied_events = recording_events.applied.lock().unwrap().clone();
+    assert_eq!(applied_events.len(), 1, "{applied_events:?}");
+    let ev = &applied_events[0];
+    assert_eq!(ev.reason, "tt_sync_pull");
+    assert!(!ev.all_datasets);
+    assert_eq!(
+        ev.dataset_ids,
+        vec![
+            "chat.character.history".to_string(),
+            "world.info".to_string(),
+        ]
+    );
+    assert_eq!(
+        ev.scopes,
+        vec![
+            "chats".to_string(),
+            "settings".to_string(),
+            "world_info".to_string(),
+        ]
+    );
+
+    // Verify Device B received chat + world book while preserving local settings & secrets.
+    let snap_b = read_node_state(&lib_b);
+    assert!(snap_b.core.contains("B-core-untouched"));
+    assert!(snap_b.secrets.contains("sk-SECRET-B"));
+    assert_eq!(snap_b.chats.len(), 1);
+    assert_eq!(snap_b.chats[0].2, "E1 disk-staged selective chat payload");
+    let world_count_b: i64 = lib_b
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM world_books WHERE name = 'E1World'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("count E1World on B", e))
+        })
+        .unwrap();
+    assert_eq!(world_count_b, 1);
 
     drop(paired_server.handle);
 }

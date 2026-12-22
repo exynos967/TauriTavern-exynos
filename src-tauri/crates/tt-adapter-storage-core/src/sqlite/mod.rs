@@ -577,6 +577,7 @@ pub struct SqliteLibrary {
     readers: Mutex<Vec<Connection>>,
     maintenance: Arc<RwLock<()>>,
     reopen_epoch: AtomicU64,
+    mutation_epoch: AtomicU64,
     write_quarantine: Mutex<Option<String>>,
 }
 
@@ -735,6 +736,7 @@ impl SqliteLibrary {
             readers: Mutex::new(Vec::with_capacity(MAX_READ_POOL)),
             maintenance: Arc::new(RwLock::new(())),
             reopen_epoch: AtomicU64::new(1),
+            mutation_epoch: AtomicU64::new(1),
             write_quarantine: Mutex::new(None),
         }))
     }
@@ -749,6 +751,15 @@ impl SqliteLibrary {
 
     pub fn reopen_epoch(&self) -> u64 {
         self.reopen_epoch.load(Ordering::Acquire)
+    }
+
+    /// Monotonically advances after every successful write or connection reopen on this
+    /// `SqliteLibrary` handle. Used by best-effort read-side cache backfillers (e.g.
+    /// `sync_projection_meta_cache`) to detect concurrent writes between a read snapshot
+    /// and a deferred write transaction so stale entries are never written back over
+    /// trigger-invalidated rows.
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::Acquire)
     }
 
     /// Permanently blocks subsequent writes and reopens on this `SqliteLibrary`
@@ -824,6 +835,7 @@ impl SqliteLibrary {
             let conn = open_writer_connection(&self.db_path)?;
             *guard = Some(conn);
             self.reopen_epoch.fetch_add(1, Ordering::Release);
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -909,9 +921,14 @@ impl SqliteLibrary {
             let conn = open_writer_connection(&self.db_path)?;
             *guard = Some(conn);
             self.reopen_epoch.fetch_add(1, Ordering::Release);
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
         }
         let conn = guard.as_mut().expect("writer connection initialized");
-        f(conn)
+        let result = f(conn);
+        if result.is_ok() {
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
+        }
+        result
     }
 
     /// Executes a closure inside an `IMMEDIATE` write transaction with a larger
@@ -1292,6 +1309,7 @@ impl SqliteLibrary {
         }
         remove_sidecar_files(&self.db_path)?;
         self.reopen_epoch.fetch_add(1, Ordering::Release);
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1312,6 +1330,7 @@ impl SqliteLibrary {
             drop(writer.take());
         }
         self.reopen_epoch.fetch_add(1, Ordering::Release);
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1346,6 +1365,7 @@ impl SqliteLibrary {
             }
             *guard = Some(conn);
             self.reopen_epoch.fetch_add(1, Ordering::Release);
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
             return Ok(());
         }
         let conn = guard.as_ref().expect("writer connection initialized");

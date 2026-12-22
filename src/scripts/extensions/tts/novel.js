@@ -95,7 +95,7 @@ class NovelTtsProvider extends BaseTtsProvider {
     async* fetchTtsGeneration(inputText, voiceId) {
         console.info(`Generating new TTS for voice_id ${voiceId}`);
         for (const chunk of splitRecursive(inputText, 1000)) {
-            yield await this.postTtsApi('/api/novelai/generate-voice', { text: chunk, voice: voiceId });
+            yield await this.postTtsApi('novelai/generate-voice', { text: chunk, voice: voiceId });
         }
     }
 }

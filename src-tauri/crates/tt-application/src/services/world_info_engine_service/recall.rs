@@ -123,6 +123,11 @@ impl WorldInfoEngineService {
                     seed_indices.push(idx);
                     WorldInfoRecallSource::Decorator
                 }
+                GreenLightHitReason::ForcedActivate => {
+                    tier_a_dynamic.push((idx, WorldInfoRecallSource::GreenLight, 100.0));
+                    seed_indices.push(idx);
+                    WorldInfoRecallSource::GreenLight
+                }
                 GreenLightHitReason::KeywordDirect | GreenLightHitReason::KeywordRecursive => {
                     let s = hit.match_score as f32;
                     tier_b_green.push((idx, s));

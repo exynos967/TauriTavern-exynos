@@ -5,6 +5,7 @@ import { getActiveIosPolicyActivationReport } from '../../tauritavern/ios-policy
 import { extractErrorText } from '../../util/command-error-utils.js';
 import { invoke } from '../../../tauri-bridge.js';
 import { flushLifecycleState } from '../../../tauri/main/services/lifecycle/lifecycle-flush-service.js';
+import { startExportDataArchive } from '../../tauri/ipc/archive-export-ipc.js';
 
 const MODULE_NAME = 'data-migration';
 const JOB_POLL_INTERVAL_MS = 1200;
@@ -101,7 +102,7 @@ async function onImportButtonClick() {
 }
 
 async function startExportJob() {
-    const jobId = await invoke('start_export_data_archive');
+    const jobId = await startExportDataArchive();
     return requireJobId(jobId, t`Export job id is missing`);
 }
 
@@ -186,8 +187,8 @@ async function runMigrationJob(kind, startJob) {
 
     try {
         markJobStarting();
-        await flushLifecycleState(`data-archive:${kind}`);
         if (kind === 'import') {
+            await flushLifecycleState(`data-archive:${kind}`);
             setStatusText(t`Preparing import...`);
         }
         const jobId = await startJob();

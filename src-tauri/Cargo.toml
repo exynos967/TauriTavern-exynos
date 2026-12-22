@@ -11,7 +11,9 @@ members = [
     "crates/tt-adapter-tokenization",
     "crates/tt-adapter-sync",
     "crates/tt-adapter-archive",
-    "crates/tt-adapter-provider-http",
+    "crates/tt-adapter-llm-http",
+    "crates/tt-adapter-llm-observability",
+    "crates/tt-adapter-media-http",
     "crates/tt-adapter-vector",
     "crates/tt-adapter-storage-core",
     "crates/tt-adapter-storage-userdata",
@@ -19,7 +21,6 @@ members = [
     "crates/tt-adapter-quickjs",
     "crates/tt-adapter-prompt-template",
     "crates/tt-adapter-workspace-shell",
-    "crates/tt-adapter-triviumdb",
 ]
 default-members = ["crates/tauritavern"]
 resolver = "3"
@@ -49,7 +50,6 @@ uuid = { version = "1.4", default-features = false, features = ["serde", "std", 
 url = "2.5.8"
 # Keep bundled libzstd target SIMD/assembly auto-detection; `no_asm` and `thin` disable fast paths.
 zstd = { version = "0.14", default-features = false }
-triviumdb = "0.8.8"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [profile.dev]

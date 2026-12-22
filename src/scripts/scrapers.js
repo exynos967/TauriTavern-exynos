@@ -1,6 +1,5 @@
-import { getRequestHeaders } from '../script.js';
 import { renderExtensionTemplateAsync } from './extensions.js';
-import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
+import { POPUP_TYPE, callGenericPopup } from './popup.js';
 
 /**
  * @typedef {Object} Scraper
@@ -177,78 +176,11 @@ class MediaWikiScraper {
     }
 
     async isAvailable() {
-        try {
-            const result = await fetch('/api/plugins/fandom/probe-mediawiki', {
-                method: 'POST',
-                headers: getRequestHeaders({ omitContentType: true }),
-            });
-
-            return result.ok;
-        } catch (error) {
-            console.debug('Could not probe Fandom/MediaWiki plugin', error);
-            return false;
-        }
+        return false;
     }
 
     async scrape() {
-        let url = '';
-        let filter = '';
-        let output = 'single';
-
-        const template = $(await renderExtensionTemplateAsync('attachments', 'mediawiki-scrape', {}));
-        template.find('input[name="scrapeInput"]').on('input', function () {
-            url = String($(this).val()).trim();
-        });
-        template.find('input[name="scrapeFilter"]').on('input', function () {
-            filter = String($(this).val());
-        });
-        template.find('input[name="scrapeOutput"]').on('input', function () {
-            output = String($(this).val());
-        });
-
-        const confirm = await callGenericPopup(template, POPUP_TYPE.CONFIRM, '', { wide: false, large: false, okButton: 'Scrape', cancelButton: 'Cancel' });
-
-        if (confirm !== POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        if (!url) {
-            toastr.error('URL name is required');
-            return;
-        }
-
-        const toast = toastr.info('Working, please wait...');
-
-        const result = await fetch('/api/plugins/fandom/scrape-mediawiki', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ url, filter }),
-        });
-
-        if (!result.ok) {
-            const error = await result.text();
-            throw new Error(error);
-        }
-
-        const data = await result.json();
-        toastr.clear(toast);
-
-        if (output === 'multi') {
-            const files = [];
-            for (const attachment of data) {
-                const file = new File([String(attachment.content).trim()], `${String(attachment.title).trim()}.txt`, { type: 'text/plain' });
-                files.push(file);
-            }
-            return files;
-        }
-
-        if (output === 'single') {
-            const combinedContent = data.map((a) => String(a.title).trim() + '\n\n' + String(a.content).trim()).join('\n\n\n\n');
-            const file = new File([combinedContent], `${url}.txt`, { type: 'text/plain' });
-            return [file];
-        }
-
-        return [];
+        throw new Error('MediaWiki server plugin is not available in TauriTavern.');
     }
 }
 
@@ -270,17 +202,7 @@ class FandomScraper {
      * @returns {Promise<boolean>}
      */
     async isAvailable() {
-        try {
-            const result = await fetch('/api/plugins/fandom/probe', {
-                method: 'POST',
-                headers: getRequestHeaders({ omitContentType: true }),
-            });
-
-            return result.ok;
-        } catch (error) {
-            console.debug('Could not probe Fandom plugin', error);
-            return false;
-        }
+        return false;
     }
 
     /**
@@ -298,64 +220,7 @@ class FandomScraper {
     }
 
     async scrape() {
-        let fandom = '';
-        let filter = '';
-        let output = 'single';
-
-        const template = $(await renderExtensionTemplateAsync('attachments', 'fandom-scrape', {}));
-        template.find('input[name="fandomScrapeInput"]').on('input', function () {
-            fandom = String($(this).val()).trim();
-        });
-        template.find('input[name="fandomScrapeFilter"]').on('input', function () {
-            filter = String($(this).val());
-        });
-        template.find('input[name="fandomScrapeOutput"]').on('input', function () {
-            output = String($(this).val());
-        });
-
-        const confirm = await callGenericPopup(template, POPUP_TYPE.CONFIRM, '', { wide: false, large: false, okButton: 'Scrape', cancelButton: 'Cancel' });
-
-        if (confirm !== POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        if (!fandom) {
-            toastr.error('Fandom name is required');
-            return;
-        }
-
-        const toast = toastr.info('Working, please wait...');
-
-        const result = await fetch('/api/plugins/fandom/scrape', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ fandom, filter }),
-        });
-
-        if (!result.ok) {
-            const error = await result.text();
-            throw new Error(error);
-        }
-
-        const data = await result.json();
-        toastr.clear(toast);
-
-        if (output === 'multi') {
-            const files = [];
-            for (const attachment of data) {
-                const file = new File([String(attachment.content).trim()], `${String(attachment.title).trim()}.txt`, { type: 'text/plain' });
-                files.push(file);
-            }
-            return files;
-        }
-
-        if (output === 'single') {
-            const combinedContent = data.map((a) => String(a.title).trim() + '\n\n' + String(a.content).trim()).join('\n\n\n\n');
-            const file = new File([combinedContent], `${fandom}.txt`, { type: 'text/plain' });
-            return [file];
-        }
-
-        return [];
+        throw new Error('Fandom server plugin is not available in TauriTavern.');
     }
 }
 

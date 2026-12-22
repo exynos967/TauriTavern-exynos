@@ -21,10 +21,7 @@ import {
     diffDirtySections,
     partitionSettingsIntoSections,
 } from '../src/scripts/tauri/setting/settings-sections.js';
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerExtensionRoutes } from '../src/tauri/main/routes/extensions-routes.js';
-import { registerSystemRoutes } from '../src/tauri/main/routes/system-routes.js';
+import { exportUserBackupArchive, startExportDataArchive } from '../src/scripts/tauri/ipc/archive-export-ipc.js';
 import { createLifecycleFlushService, TAURI_GRACEFUL_EXIT_EVENT } from '../src/tauri/main/services/lifecycle/lifecycle-flush-service.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
@@ -1089,57 +1086,30 @@ test('C2-R1-09 (Frontend): failed global variable saves retain dirty keys for re
         await exitHandler();
         assert.equal(windowDestroyed, false, 'failing global-variable flush must keep app open on exit');
 
-        // 3. `/api/users/backup` and `/api/extensions/data-migration/export` MUST block while flush fails!
+        // 3. `exportUserBackupArchive` and `startExportDataArchive` MUST block while flush fails!
         const invokedArchiveCommands = [];
-        const router = createRouteRegistry();
-        const mockRouteCtx = {
-            safeInvoke: async (command) => {
-                invokedArchiveCommands.push(command);
-                return command === 'start_export_data_archive' ? 'job-1' : { delivered: true, includes_secrets: false };
-            },
+        const mockArchiveInvoke = async (command) => {
+            invokedArchiveCommands.push(command);
+            return command === 'start_export_data_archive' ? 'job-1' : { delivered: true, includes_secrets: false };
         };
-        registerSystemRoutes(router, mockRouteCtx, { jsonResponse });
-        registerExtensionRoutes(router, mockRouteCtx, { jsonResponse });
 
-        const backupBlocked = await router.handle({
-            method: 'POST',
-            path: '/api/users/backup',
-            url: new URL('http://localhost/api/users/backup'),
-            body: { handle: 'default-user' },
-        });
-        assert.equal(backupBlocked.status, 500);
-        const exportBlocked = await router.handle({
-            method: 'POST',
-            path: '/api/extensions/data-migration/export',
-            url: new URL('http://localhost/api/extensions/data-migration/export'),
-            body: {},
-        });
-        assert.equal(exportBlocked.status, 500);
+        await assert.rejects(() => exportUserBackupArchive('default-user', mockArchiveInvoke), /SQLite busy/);
+        await assert.rejects(() => startExportDataArchive(mockArchiveInvoke), /SQLite busy/);
         assert.deepEqual(invokedArchiveCommands, [], 'backup/export IPC must NOT run when flush fails');
 
         // 4. Once persistence recovers, backup/export/exit drain retained dirty keys (`a: 2`, delete `old`) cleanly!
         shouldFail = false;
-        const backupOk = await router.handle({
-            method: 'POST',
-            path: '/api/users/backup',
-            url: new URL('http://localhost/api/users/backup'),
-            body: { handle: 'default-user' },
-        });
-        assert.equal(backupOk.status, 200);
+        const backupOk = await exportUserBackupArchive('default-user', mockArchiveInvoke);
+        assert.deepEqual(backupOk, { ok: true, delivered: true, includes_secrets: false });
         assert.deepEqual(serverGlobals, { a: 2 });
         assert.equal(persister.hasDirty(), false);
         assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive']);
 
-        // Export route also drains newly added dirty global variables before invoking `start_export_data_archive`!
+        // Direct archive export also drains newly added dirty global variables before invoking `start_export_data_archive`!
         liveGlobals.exportedKey = 'ready';
         persister.recordSet('exportedKey', 'ready');
-        const exportOk = await router.handle({
-            method: 'POST',
-            path: '/api/extensions/data-migration/export',
-            url: new URL('http://localhost/api/extensions/data-migration/export'),
-            body: {},
-        });
-        assert.equal(exportOk.status, 200);
+        const exportJobId = await startExportDataArchive(mockArchiveInvoke);
+        assert.equal(exportJobId, 'job-1');
         assert.deepEqual(serverGlobals, { a: 2, exportedKey: 'ready' });
         assert.equal(persister.hasDirty(), false);
         assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive', 'start_export_data_archive']);
@@ -1269,10 +1239,12 @@ test('C2-R2-01 (P1-01/P1-02): missing uncommitted section hash cannot advance co
         true,
         'Window B layout edit MUST NOT be overwritten by stale Window A full fallback',
     );
-    const fullBegin = recordedInvokes.find(item => item.command === 'begin_settings_commit');
+    const fullBegin = recordedInvokes.find(
+        item => item.command === 'begin_chunked_commit' && item.args?.request?.domain === 'settings',
+    );
     assert.ok(fullBegin, 'missing-hash dirty section must fall back to full commit');
     assert.equal(
-        fullBegin.args.expectedRevision.settings_hash,
+        fullBegin.args.request.expectedRevision.settings_hash,
         'rev-R0',
         'composite settingsRevision must NOT advance when any uncommitted section hash was unknown',
     );
@@ -1304,22 +1276,16 @@ test('C2-R2-03 (P1-06): Tauri invoke unavailable retains dirty keys, blocks flus
         assert.equal(persister.hasDirty(), true, 'dirty keys must stay retained when invoke is unavailable');
         assert.match(String(persister.getLastError()), /Tauri invoke is unavailable/i);
 
-        // 2. Backup route barrier MUST be blocked while invoke is unavailable.
+        // 2. Backup IPC barrier MUST be blocked while invoke is unavailable.
         const invokedArchiveCommands = [];
-        const router = createRouteRegistry();
-        registerSystemRoutes(router, {
-            safeInvoke: async (command) => {
-                invokedArchiveCommands.push(command);
-                return { delivered: true, includes_secrets: false };
-            },
-        }, { jsonResponse });
-        const blocked = await router.handle({
-            method: 'POST',
-            path: '/api/users/backup',
-            url: new URL('http://localhost/api/users/backup'),
-            body: { handle: 'default-user' },
-        });
-        assert.equal(blocked.status, 500);
+        const mockBackupInvoke = async (command) => {
+            invokedArchiveCommands.push(command);
+            return { delivered: true, includes_secrets: false };
+        };
+        await assert.rejects(
+            () => exportUserBackupArchive('default-user', mockBackupInvoke),
+            /Tauri invoke is unavailable/i,
+        );
         assert.deepEqual(invokedArchiveCommands, []);
 
         // 3. Once __TAURI_INTERNALS__.invoke recovers, retry flushes every retained dirty key!
@@ -1342,13 +1308,8 @@ test('C2-R2-03 (P1-06): Tauri invoke unavailable retains dirty keys, blocks flus
             },
         };
 
-        const recovered = await router.handle({
-            method: 'POST',
-            path: '/api/users/backup',
-            url: new URL('http://localhost/api/users/backup'),
-            body: { handle: 'default-user' },
-        });
-        assert.equal(recovered.status, 200);
+        const recovered = await exportUserBackupArchive('default-user', mockBackupInvoke);
+        assert.deepEqual(recovered, { ok: true, delivered: true, includes_secrets: false });
         assert.equal(persister.hasDirty(), false);
         assert.deepEqual(serverGlobals, { a: 1 });
         assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive']);

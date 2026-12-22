@@ -47,6 +47,17 @@ async function loadExtensionsHarness({
         './extensions/runtime/resource-paths.js': {
             getExtensionResourceUrl: resourceUrl,
         },
+        './tauri/host-invoke.js': {
+            hostInvoke: async (command) => {
+                if (command === 'get_extensions') {
+                    return discoveredExtensions.map((ext) => ({
+                        name: ext.name,
+                        extension_type: ext.type ?? 'system',
+                    }));
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+        },
         ...moduleExports,
     };
 

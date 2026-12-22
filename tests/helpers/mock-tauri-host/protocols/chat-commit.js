@@ -49,32 +49,18 @@ function applyOptionalMetadata(header, metadata) {
     header.chat_metadata = metadata;
 }
 
-export function createChatCommits(backend, chatRevisions = createChatRevisionState()) {
+export function createChatChunkedCommitDomain(backend, chatRevisions = createChatRevisionState()) {
     const { request } = backend;
     const commits = createByteCommits();
-
-    function loadExistingChatForMutation(target, expectedRevision, commandName) {
-        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
-            throw { BadRequest: `${commandName} requires expectedRevision (>= 1)` };
-        }
-        const address = requireCharacterAddress(target);
-        const current = readChatRecords(backend, address);
-        if (current === null || current.length === 0) {
-            throw { NotFound: `Chat not found: ${target.fileName}` };
-        }
-        const currentRevision = chatRevisions.assertRequiredExpectedRevision(target, expectedRevision, true, commandName);
-        return { address, current, currentRevision };
-    }
-
     return {
-        begin_chat_commit: ({ target, operation, expectedRevision }) => {
+        begin: ({ target, operation, expectedRevision }) => {
             if (target.kind !== 'character' || operation.coldSourceId != null) {
                 throw { Unsupported: 'Mock Tauri host supports character chat commits without cold swipe resources' };
             }
             return commits.begin({ target, operation, expectedRevision });
         },
-        append_chat_commit_chunk: commits.append,
-        finish_chat_commit: args => {
+        append: commits.append,
+        finish: args => {
             const { metadata: { target, operation, expectedRevision }, text } = commits.finish(args);
             const address = requireCharacterAddress(target);
             const current = readChatRecords(backend, address);
@@ -113,7 +99,27 @@ export function createChatCommits(backend, chatRevisions = createChatRevisionSta
             request('/api/chats/save', JSON.stringify({ ...address, chat, force }));
             return { revision: chatRevisions.bumpRevision(target, currentRevision) };
         },
-        abort_chat_commit: commits.abort,
+        abort: commits.abort,
+    };
+}
+
+export function createChatCommits(backend, chatRevisions = createChatRevisionState()) {
+    const { request } = backend;
+
+    function loadExistingChatForMutation(target, expectedRevision, commandName) {
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+            throw { BadRequest: `${commandName} requires expectedRevision (>= 1)` };
+        }
+        const address = requireCharacterAddress(target);
+        const current = readChatRecords(backend, address);
+        if (current === null || current.length === 0) {
+            throw { NotFound: `Chat not found: ${target.fileName}` };
+        }
+        const currentRevision = chatRevisions.assertRequiredExpectedRevision(target, expectedRevision, true, commandName);
+        return { address, current, currentRevision };
+    }
+
+    return {
         append_chat_message: ({ target, messageJson, metadataJson, expectedRevision }) => {
             const { address, current, currentRevision } = loadExistingChatForMutation(target, expectedRevision, 'append_chat_message');
             if (typeof messageJson === 'string' && messageJson.includes('"tt_swipe_cold"')) {

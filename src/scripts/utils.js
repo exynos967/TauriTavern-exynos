@@ -7,7 +7,7 @@ import {
 
 import { getContext } from './extensions.js';
 import { setInlineDrawerOpen } from './drawers.js';
-import { animation_duration, characters, getRequestHeaders, processDroppedFiles, this_chid, user_avatar } from '../script.js';
+import { animation_duration, characters, processDroppedFiles, this_chid, user_avatar } from '../script.js';
 import { isMobile } from './RossAscends-mods.js';
 import { collapseNewlines, power_user } from './power-user.js';
 import { debounce_timeout } from './constants.js';
@@ -19,6 +19,7 @@ import { getCurrentLocale, t } from './i18n.js';
 import { importWorldInfo } from './world-info.js';
 import { deliverBlob } from './file-export.js';
 import { showExportFailureToast, showExportSuccessToast } from './download-feedback.js';
+import { sanitizeFileName, uploadUserImage } from './tauri/ipc/resource-ipc.js';
 
 export const shiftUpByOne = (e, i, a) => a[i] = e + 1;
 export const shiftDownByOne = (e, i, a) => a[i] = e - 1;
@@ -1609,21 +1610,7 @@ export function extractDataFromPng(data, identifier = 'chara') {
  */
 export async function getSanitizedFilename(fileName) {
     try {
-        const result = await fetch('/api/files/sanitize-filename', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                fileName: fileName,
-            }),
-        });
-
-        if (!result.ok) {
-            const error = await result.text();
-            throw new Error(error);
-        }
-
-        const responseData = await result.json();
-        return responseData.fileName;
+        return await sanitizeFileName(fileName);
     } catch (error) {
         toastr.error(String(error), 'Could not sanitize fileName');
         console.error('Could not sanitize fileName', error);
@@ -1643,29 +1630,13 @@ export async function getSanitizedFilename(fileName) {
  *                              Rejects with an error if the upload fails.
  */
 export async function saveBase64AsFile(base64Data, subFolder, fileName, extension) {
-    // Prepare the request body
-    const requestBody = {
+    const responseData = await uploadUserImage({
         image: base64Data,
         format: extension,
         ch_name: subFolder,
         filename: String(fileName).replace(/\./g, '_'),
-    };
-
-    // Send the data URL to your backend using fetch
-    const response = await fetch('/api/images/upload', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(requestBody),
     });
-
-    // If the response is successful, get the saved image path from the server's response
-    if (response.ok) {
-        const responseData = await response.json();
-        return responseData.path;
-    } else {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to upload the image to the server');
-    }
+    return responseData.path;
 }
 
 /**
@@ -2085,39 +2056,8 @@ export async function extractTextFromEpub(blob) {
  * @returns {Promise<string>} A promise that resolves to the extracted text.
  */
 export async function extractTextFromOffice(blob) {
-    async function checkPluginAvailability() {
-        try {
-            const result = await fetch('/api/plugins/office/probe', {
-                method: 'POST',
-                headers: getRequestHeaders({ omitContentType: true }),
-            });
-
-            return result.ok;
-        } catch (error) {
-            return false;
-        }
-    }
-
-    const isPluginAvailable = await checkPluginAvailability();
-
-    if (!isPluginAvailable) {
-        throw new Error('Importing Office documents requires a server plugin. Please refer to the documentation for more information.');
-    }
-
-    const base64 = await getBase64Async(blob);
-
-    const response = await fetch('/api/plugins/office/parse', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ data: base64 }),
-    });
-
-    if (!response.ok) {
-        throw new Error('Failed to parse the Office document');
-    }
-
-    const data = await response.text();
-    return postProcessText(data, false);
+    void blob;
+    throw new Error('Importing Office documents requires a server plugin, which is not available in TauriTavern.');
 }
 
 /**

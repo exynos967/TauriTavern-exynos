@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,6 +10,7 @@ use tt_domain::models::preset::PresetType;
 use tt_ports::repositories::content_repository::{ContentRepository, ContentType};
 use tt_ports::repositories::preset_repository::PresetRepository;
 
+use super::cleanup_verified_legacy_json_files;
 use crate::preset_file_naming::load_named_preset_files_strict_io;
 use crate::sillytavern_sorting::sort_strings_sillytavern_name;
 use crate::sqlite::migration::sha256_hex;
@@ -162,11 +163,14 @@ impl SqlitePresetRepository {
             })
             .await?;
         if already_migrated {
+            super::recover_interrupted_legacy_json_claims(user_dir.to_path_buf()).await;
             return Ok(0);
         }
 
-        let mut staged: Vec<(&'static str, String, String, String)> = Vec::new();
+        let mut staged: Vec<(&'static str, String, String, String, PathBuf, u64, bool)> =
+            Vec::new();
         let mut skipped_diagnostics: Vec<String> = Vec::new();
+        let canon_user_dir = std::fs::canonicalize(user_dir).ok();
 
         for preset_type in &ALL_PRESET_TYPES {
             let dir = user_dir.join(preset_type.directory_name());
@@ -204,8 +208,20 @@ impl SqlitePresetRepository {
                     ));
                     continue;
                 }
+                let byte_len = file.raw_content.len() as u64;
                 let digest = sha256_hex(file.raw_content.as_bytes());
-                staged.push((type_key, file.name, file.raw_content, digest));
+                let eligible_for_cleanup = canon_user_dir.as_deref().is_some_and(|cr| {
+                    super::is_verified_contained_regular_file(user_dir, cr, &file.path)
+                });
+                staged.push((
+                    type_key,
+                    file.name,
+                    file.raw_content,
+                    digest,
+                    file.path,
+                    byte_len,
+                    eligible_for_cleanup,
+                ));
             }
         }
 
@@ -222,18 +238,36 @@ impl SqlitePresetRepository {
         };
 
         let now = now_epoch_ms();
-        self.library
+        let (imported, cleanup_candidates) = self
+            .library
             .tx_async(move |tx| {
+                let marker: Option<String> = query_optional(
+                    tx,
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [META_LEGACY_PRESETS_MIGRATED],
+                    |row| row.get(0),
+                    "Check legacy preset migration marker inside transaction",
+                )?;
+                if marker.as_deref() == Some("1") {
+                    return Ok((0usize, Vec::new()));
+                }
+
                 let mut imported = 0usize;
-                for (type_key, name, raw_json, digest) in staged {
-                    let existing: Option<i64> = query_optional(
+                let mut cleanup_candidates: Vec<(PathBuf, u64, String)> = Vec::new();
+                for (type_key, name, raw_json, digest, path, byte_len, eligible_for_cleanup) in
+                    staged
+                {
+                    let existing_raw: Option<String> = query_optional(
                         tx,
-                        "SELECT 1 FROM presets WHERE preset_type = ?1 AND name = ?2 LIMIT 1",
+                        "SELECT raw_json FROM presets WHERE preset_type = ?1 AND name = ?2 LIMIT 1",
                         params![type_key, &name],
                         |row| row.get(0),
                         "Check existing preset before legacy migration",
                     )?;
-                    if existing.is_some() {
+                    if let Some(existing_raw) = existing_raw {
+                        if eligible_for_cleanup && existing_raw == raw_json {
+                            cleanup_candidates.push((path, byte_len, digest));
+                        }
                         continue;
                     }
                     let next_revision =
@@ -243,10 +277,13 @@ impl SqlitePresetRepository {
                         "INSERT INTO presets
                             (preset_type, name, raw_json, sha256, revision, updated_at_ms)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![type_key, name, raw_json, digest, next_revision, now],
+                        params![type_key, name, raw_json, &digest, next_revision, now],
                         "Import legacy preset into SQLite",
                     )?;
                     imported += affected;
+                    if eligible_for_cleanup && affected > 0 {
+                        cleanup_candidates.push((path, byte_len, digest));
+                    }
                 }
                 if let Some(skipped_json) = skipped_json {
                     exec(
@@ -262,9 +299,12 @@ impl SqlitePresetRepository {
                     [META_LEGACY_PRESETS_MIGRATED],
                     "Record legacy preset migration marker",
                 )?;
-                Ok(imported)
+                Ok((imported, cleanup_candidates))
             })
-            .await
+            .await?;
+
+        cleanup_verified_legacy_json_files(user_dir.to_path_buf(), cleanup_candidates).await;
+        Ok(imported)
     }
 
     /// Inserts a bundled default preset row into SQLite `presets` if no row with
@@ -784,6 +824,9 @@ mod tests {
         tokio::fs::write(openai_dir.join("Broken.json"), "{not-valid-json")
             .await
             .unwrap();
+        tokio::fs::write(openai_dir.join("notes.txt"), "keep non-json file")
+            .await
+            .unwrap();
         tokio::fs::write(
             context_dir.join("StoryContext.json"),
             r#"{"story_string":"{{description}}"}"#,
@@ -810,6 +853,24 @@ mod tests {
         assert_eq!(
             first_imported, 1,
             "only new OpenAI preset should be inserted"
+        );
+        // Post-commit cleanup removes verified-migrated file while keeping corrupt, non-JSON,
+        // and divergent (SQLite-edited) legacy files untouched.
+        assert!(
+            !openai_dir.join("【明月青秋】.json").exists(),
+            "verified migrated legacy preset file should be removed post-commit"
+        );
+        assert!(
+            openai_dir.join("Broken.json").exists(),
+            "corrupt legacy preset file must remain untouched"
+        );
+        assert!(
+            openai_dir.join("notes.txt").exists(),
+            "non-JSON file must remain untouched"
+        );
+        assert!(
+            context_dir.join("StoryContext.json").exists(),
+            "legacy file with content divergent from SQLite edit must remain untouched"
         );
 
         // Second migration is a strict no-op.
@@ -842,10 +903,16 @@ mod tests {
             Some("SQLITE_WINS")
         );
 
-        // Deleting a migrated preset must NOT resurrect from the leftover flat file on restart.
+        // Deleting a migrated preset must NOT resurrect even if a legacy flat file reappears on disk.
         repo.delete_preset("【明月青秋】", &PresetType::OpenAI)
             .await
             .unwrap();
+        tokio::fs::write(
+            openai_dir.join("【明月青秋】.json"),
+            r#"{"name":"【明月青秋】","temperature":0.6}"#,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             repo.migrate_legacy_preset_files(&user_dir)
                 .await
@@ -958,6 +1025,10 @@ mod tests {
                 .is_none(),
             "aborted migration must not partially commit presets"
         );
+        assert!(
+            kobold_dir.join("Classic.json").exists(),
+            "aborted migration must not remove legacy files"
+        );
 
         // Remove the blocker and create a valid OpenAI Settings directory containing both
         // valid presets and permanently corrupt JSON / invalid UTF-8 files.
@@ -981,6 +1052,22 @@ mod tests {
             .await
             .expect("retry migration after fixing blocker");
         assert_eq!(imported, 2);
+        assert!(
+            !kobold_dir.join("Classic.json").exists(),
+            "verified migrated Classic.json should be cleaned up post-commit"
+        );
+        assert!(
+            !openai_path.join("Recovered.json").exists(),
+            "verified migrated Recovered.json should be cleaned up post-commit"
+        );
+        assert!(
+            openai_path.join("Corrupt.json").exists(),
+            "corrupt JSON file must remain untouched"
+        );
+        assert!(
+            openai_path.join("BadUtf8.json").exists(),
+            "invalid UTF-8 file must remain untouched"
+        );
 
         assert!(
             repo.get_preset("Classic", &PresetType::Kobold)

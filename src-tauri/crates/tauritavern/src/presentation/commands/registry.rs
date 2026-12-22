@@ -4,8 +4,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::window_layout_commands::set_drawer_bar_items,
         super::window_layout_commands::capture_content_viewport,
         super::window_layout_commands::set_window_backdrop,
-        // TriviumDB commands
-        super::database_commands::database_handle,
         // Character commands
         super::character_commands::get_all_characters,
         super::character_commands::get_character,
@@ -58,12 +56,13 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chat_api_commands::chat_api_handle,
         // Unified branch/swipe ChatState commands
         super::chat_state_commands::chat_state_handle,
+        // Unified chunked byte commit commands (chat, settings, world_info, extension_store)
+        super::chunked_commit::begin_chunked_commit,
+        super::chunked_commit::append_chunked_commit_chunk,
+        super::chunked_commit::finish_chunked_commit,
+        super::chunked_commit::abort_chunked_commit,
         // Extension store commands (global extension persistence)
         super::extension_store_commands::open_extension_store_entry,
-        super::extension_store_commands::begin_extension_store_commit,
-        super::extension_store_commands::append_extension_store_commit_chunk,
-        super::extension_store_commands::finish_extension_store_commit,
-        super::extension_store_commands::abort_extension_store_commit,
         super::extension_store_commands::rename_extension_store_key,
         super::extension_store_commands::delete_extension_store_entry,
         super::extension_store_commands::list_extension_store_keys,
@@ -87,10 +86,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::runtime_paths_commands::get_runtime_paths,
         #[cfg(desktop)]
         super::runtime_paths_commands::pick_data_root,
-        super::settings_commands::begin_settings_commit,
-        super::settings_commands::append_settings_commit_chunk,
-        super::settings_commands::finish_settings_commit,
-        super::settings_commands::abort_settings_commit,
         super::settings_commands::commit_settings_sections,
         super::settings_commands::get_sillytavern_settings,
         super::settings_commands::create_settings_snapshot,
@@ -104,10 +99,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::world_info_commands::get_world_info,
         super::world_info_commands::open_world_info_json,
         super::world_info_commands::normalize_world_info_name,
-        super::world_info_commands::begin_world_info_commit,
-        super::world_info_commands::append_world_info_commit_chunk,
-        super::world_info_commands::finish_world_info_commit,
-        super::world_info_commands::abort_world_info_commit,
         super::world_info_commands::delete_world_info,
         super::world_info_commands::import_world_info,
         super::world_info_commands::world_info_engine_handle,
@@ -163,10 +154,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::file_staging_commands::open_staged_file,
         super::file_staging_commands::stage_file_discard,
         // Chat payload commit commands
-        super::chat_commit_commands::begin_chat_commit,
-        super::chat_commit_commands::append_chat_commit_chunk,
-        super::chat_commit_commands::finish_chat_commit,
-        super::chat_commit_commands::abort_chat_commit,
         super::chat_commit_commands::append_chat_message,
         super::chat_commit_commands::update_chat_message,
         super::chat_commit_commands::delete_chat_messages,
@@ -247,6 +234,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::text_completion_commands::start_text_completion_stream,
         super::text_completion_commands::encode_text_completion_tokens,
         super::text_completion_commands::download_ollama_model,
+        super::text_completion_commands::compile_text_completion_context,
         // Generation commands shared by every API family
         super::generation_commands::get_generation_notification_state,
         super::generation_commands::read_generation_stream,

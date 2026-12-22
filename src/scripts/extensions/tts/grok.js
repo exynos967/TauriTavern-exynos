@@ -64,7 +64,7 @@ class GrokTtsProvider extends BaseTtsProvider {
             return GrokTtsProvider.voices;
         }
 
-        const response = await this.postTtsApi('/api/tts/grok/voices', undefined, { toastOnError: false });
+        const response = await this.postTtsApi('grok/voices', undefined, { toastOnError: false });
         const payload = await response.json();
         const voices = Array.isArray(payload?.voices) ? payload.voices : [];
         const mappedVoices = voices.map(voice => ({
@@ -88,7 +88,7 @@ class GrokTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsGeneration(inputText, voiceId) {
-        return await this.postTtsApi('/api/tts/grok/generate', {
+        return await this.postTtsApi('grok/generate', {
             text: inputText,
             voiceId: String(voiceId || 'eve').toLowerCase(),
             language: this.settings.language || 'auto',

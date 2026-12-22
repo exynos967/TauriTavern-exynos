@@ -1,4 +1,3 @@
-use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -12,31 +11,15 @@ use tauri_plugin_fs::FsExt;
 use tokio::fs;
 
 use tt_domain::errors::DomainError;
-use tt_domain::json_document::JsonDocument;
+pub use tt_ports::bundled_resources::{
+    BundledResources, read_resource_document, read_resource_text,
+};
 
 static DEFAULT_FILES_MANIFEST: OnceLock<BTreeMap<String, Vec<String>>> = OnceLock::new();
 
 #[cfg(any(embedded_resources, feature = "portable"))]
 mod embedded_resources {
     include!(concat!(env!("OUT_DIR"), "/embedded_resources.rs"));
-}
-
-pub trait BundledResources: Send + Sync {
-    fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>, DomainError>;
-}
-
-pub fn read_resource_text(
-    resources: &dyn BundledResources,
-    relative_path: &str,
-) -> Result<String, DomainError> {
-    let bytes = resources.read_bytes(relative_path)?;
-    String::from_utf8(bytes).map_err(|e| {
-        tracing::error!("Failed to decode resource text {:?}: {}", relative_path, e);
-        DomainError::InvalidData(format!(
-            "Resource '{}' is not valid UTF-8: {}",
-            relative_path, e
-        ))
-    })
 }
 
 pub fn read_resource_bytes(
@@ -89,28 +72,6 @@ pub fn read_resource_bytes(
             }
         }
     }
-}
-
-pub fn read_resource_json<T: DeserializeOwned>(
-    resources: &dyn BundledResources,
-    relative_path: &str,
-) -> Result<T, DomainError> {
-    let text = read_resource_text(resources, relative_path)?;
-    serde_json::from_str(&text).map_err(|e| {
-        tracing::error!("Failed to parse JSON resource {:?}: {}", relative_path, e);
-        DomainError::InvalidData(format!("Invalid JSON resource '{}': {}", relative_path, e))
-    })
-}
-
-pub fn read_resource_document(
-    resources: &dyn BundledResources,
-    relative_path: &str,
-) -> Result<JsonDocument, DomainError> {
-    let bytes = resources.read_bytes(relative_path)?;
-    JsonDocument::parse(&bytes).map_err(|e| {
-        tracing::error!("Failed to parse JSON resource {:?}: {}", relative_path, e);
-        DomainError::InvalidData(format!("Invalid JSON resource '{}': {}", relative_path, e))
-    })
 }
 
 pub async fn copy_resource_to_file(

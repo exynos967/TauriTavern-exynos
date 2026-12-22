@@ -63,6 +63,7 @@ import { humanizedDateTime } from './RossAscends-mods.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, SCROLL_BEHAVIOR, SWIPE_DIRECTION } from './constants.js';
 import { showCodeMirrorEditorFullscreen } from './tauri/codemirror-editor.js';
+import { deleteUserFile, deleteUserImage, uploadUserFile, verifyUserFile } from './tauri/ipc/resource-ipc.js';
 
 /**
  * @typedef {Object} FileAttachment
@@ -281,21 +282,7 @@ export async function populateFileAttachment(message, inputId = 'file_form_input
  */
 export async function uploadFileAttachment(fileName, base64Data) {
     try {
-        const result = await fetch('/api/files/upload', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                name: fileName,
-                data: base64Data,
-            }),
-        });
-
-        if (!result.ok) {
-            const error = await result.text();
-            throw new Error(error);
-        }
-
-        const responseData = await result.json();
+        const responseData = await uploadUserFile({ name: fileName, data: base64Data });
         return responseData.path;
     } catch (error) {
         toastr.error(String(error), t`Could not upload file`);
@@ -1129,16 +1116,11 @@ async function switchMessageMediaDisplay(messageId, messageBlock, targetDisplay)
  */
 export async function deleteMediaFromServer(url, silent = false) {
     try {
-        const result = await fetch('/api/images/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ path: url }),
-        });
-
-        if (!result.ok) {
+        try {
+            await deleteUserImage(url);
+        } catch (error) {
             if (!silent) {
-                const error = await result.text();
-                throw new Error(error);
+                throw error;
             }
             return false;
         }
@@ -1160,16 +1142,11 @@ export async function deleteMediaFromServer(url, silent = false) {
  */
 export async function deleteFileFromServer(url, silent = false) {
     try {
-        const result = await fetch('/api/files/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ path: url }),
-        });
-
-        if (!result.ok) {
+        try {
+            await deleteUserFile(url);
+        } catch (error) {
             if (!silent) {
-                const error = await result.text();
-                throw new Error(error);
+                throw error;
             }
             return false;
         }
@@ -1863,18 +1840,7 @@ async function verifyAttachmentsForSource(source) {
     try {
         const attachments = getDataBankAttachmentsForSource(source);
         const urls = attachments.map(a => a.url);
-        const response = await fetch('/api/files/verify', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ urls }),
-        });
-
-        if (!response.ok) {
-            const error = await response.text();
-            throw new Error(error);
-        }
-
-        const verifiedUrls = await response.json();
+        const verifiedUrls = await verifyUserFile(urls);
         for (const attachment of attachments) {
             if (verifiedUrls[attachment.url] === false) {
                 console.log('Deleting orphaned attachment', attachment);

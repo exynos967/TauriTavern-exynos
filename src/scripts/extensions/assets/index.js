@@ -4,7 +4,8 @@ TODO:
 //const DEBUG_TONY_SAMA_FORK_MODE = true
 
 import { DOMPurify } from '../../../lib.js';
-import { getRequestHeaders, processDroppedFiles, eventSource, event_types } from '../../../script.js';
+import { processDroppedFiles, eventSource, event_types } from '../../../script.js';
+import { deleteAsset as deleteAssetIpc, downloadAsset, getAssetsLibrary } from '../../tauri/ipc/assets-ipc.js';
 import { getContext, renderExtensionTemplateAsync } from '../../extensions.js';
 import { POPUP_TYPE, Popup, callGenericPopup } from '../../popup.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
@@ -300,18 +301,9 @@ async function installAsset(url, assetType, filename) {
             return true;
         }
 
-        const body = { url, category, filename };
-        const result = await fetch('/api/assets/download', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(body),
-            cache: 'no-cache',
-        });
-        if (result.ok) {
-            console.debug(DEBUG_PREFIX, 'Download success.');
-            return true;
-        }
-        return false;
+        await downloadAsset({ url, category, filename });
+        console.debug(DEBUG_PREFIX, 'Download success.');
+        return true;
     }
     catch (err) {
         console.log(err);
@@ -323,18 +315,9 @@ async function deleteAsset(assetType, filename) {
     console.debug(DEBUG_PREFIX, 'Deleting ', assetType, filename);
     const category = assetType;
     try {
-        const body = { category, filename };
-        const result = await fetch('/api/assets/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(body),
-            cache: 'no-cache',
-        });
-        if (result.ok) {
-            console.debug(DEBUG_PREFIX, 'Deletion success.');
-            return true;
-        }
-        return false;
+        await deleteAssetIpc({ category, filename });
+        console.debug(DEBUG_PREFIX, 'Deletion success.');
+        return true;
     }
     catch (err) {
         console.log(err);
@@ -406,14 +389,11 @@ async function openCharacterBrowser(forceDefault) {
 async function updateCurrentAssets() {
     console.debug(DEBUG_PREFIX, 'Checking installed assets...');
     try {
-        const result = await fetch('/api/assets/get', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-        });
-        currentAssets = result.ok ? (await result.json()) : {};
+        currentAssets = await getAssetsLibrary();
     }
     catch (err) {
         console.log(err);
+        currentAssets = {};
     }
     console.debug(DEBUG_PREFIX, 'Current assets found:', currentAssets);
 }

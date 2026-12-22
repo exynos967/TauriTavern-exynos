@@ -4,12 +4,17 @@ import test from 'node:test';
 import { createInvokeBroker } from '../src/tauri/main/brokers/invoke-broker.js';
 import { createHostInvokePolicies, getInvalidatedCacheCommands } from '../src/tauri/main/kernel/invokes/invoke-policies.js';
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
-import { jsonResponse, textResponse } from '../src/tauri/main/http-utils.js';
-import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { registerExtensionRoutes } from '../src/tauri/main/routes/extensions-routes.js';
-import { registerResourceRoutes } from '../src/tauri/main/routes/resource-routes.js';
-import { registerSettingsRoutes } from '../src/tauri/main/routes/settings-routes.js';
-import { registerWorldInfoRoutes } from '../src/tauri/main/routes/worldinfo-routes.js';
+import { commitSettingsSnapshot } from '../src/tauri/main/services/settings/settings-commit.js';
+import { commitWorldInfoText, deleteWorldInfoByName } from '../src/tauri/main/services/world-info/world-info-ipc.js';
+import {
+    deleteSecret,
+    getSillyTavernSettingsSnapshot,
+    readSecretsState,
+    renameSecret,
+    rotateSecret,
+    writeSecret,
+} from '../src/scripts/tauri/ipc/settings-ipc.js';
+import { deleteAvatar, saveTheme } from '../src/scripts/tauri/ipc/resource-ipc.js';
 import { invoke as bridgeInvoke } from '../src/tauri-bridge.js';
 import {
     advanceSettingsRevisionAfterNativeGlobalWrite,
@@ -75,14 +80,16 @@ test('settings cache is invalidated after transport write commands', async () =>
         },
     });
     assert.equal((await service.safeInvoke('get_sillytavern_settings')).revision, 1);
-    for (const [index, writer] of ['finish_settings_commit', 'finish_world_info_commit'].entries()) {
-        await service.invokeTransport(writer, {});
+    for (const [index, domain] of ['settings', 'world_info'].entries()) {
+        await service.invokeTransport('finish_chunked_commit', {
+            request: { domain, sessionId: `s-${index}`, expectedSize: 2 },
+        });
         assert.equal((await service.safeInvoke('get_sillytavern_settings')).revision, index + 2);
     }
     assert.equal(calls.filter(command => command === 'get_sillytavern_settings').length, 3);
 });
 
-test('write routes immediately invalidate settings, secrets, extensions, and worldinfo caches', async () => {
+test('direct typed IPC writes immediately invalidate settings, secrets, extensions, and worldinfo caches', async () => {
     let settingsRev = 0;
     let secretRev = 0;
     let extRev = 0;
@@ -93,15 +100,14 @@ test('write routes immediately invalidate settings, secrets, extensions, and wor
             switch (command) {
                 case 'get_sillytavern_settings':
                     return encoder.encode(JSON.stringify({ revision: ++settingsRev }));
-                case 'begin_settings_commit':
-                case 'begin_world_info_commit':
+                case 'begin_chunked_commit':
                     return { sessionId: 'sess-1', maxFrameBytes: 4096 };
-                case 'append_settings_commit_chunk':
-                case 'append_world_info_commit_chunk':
+                case 'append_chunked_commit_chunk':
                     return args?.byteLength ?? 0;
-                case 'finish_settings_commit':
-                    return { result: 'ok', tauritavern_settings_revision: { hash_algorithm: 'sha256', settings_hash: `h${settingsRev + 1}` } };
-                case 'finish_world_info_commit':
+                case 'finish_chunked_commit':
+                    if (args?.request?.domain === 'settings') {
+                        return { result: 'ok', tauritavern_settings_revision: { hash_algorithm: 'sha256', settings_hash: `h${settingsRev + 1}` } };
+                    }
                     return { ok: true };
                 case 'secret_handle':
                     if (args?.request?.action === 'read_state') return { version: ++secretRev };
@@ -116,61 +122,49 @@ test('write routes immediately invalidate settings, secrets, extensions, and wor
         },
     });
 
-    const router = createRouteRegistry();
-    const responses = { jsonResponse, textResponse };
-    registerSettingsRoutes(router, service, responses);
-    registerExtensionRoutes(router, service, responses);
-    registerWorldInfoRoutes(router, service, responses);
-    registerResourceRoutes(router, service, responses);
+    const ipcDeps = {
+        invoke: service.safeInvoke,
+        invalidate: service.invalidateInvoke,
+        invalidateAll: service.invalidateInvokeAll,
+    };
 
-    // 1. Settings: cached read, then /api/settings/save, /api/worldinfo/edit, /api/themes/save bust cache immediately.
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 1);
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 1);
-    await router.handle({ method: 'POST', path: '/api/settings/save', body: '{}' });
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 2);
-    await router.handle({ method: 'POST', path: '/api/worldinfo/edit', body: '{"name":"Book","data":{}}' });
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 3);
-    await router.handle({ method: 'POST', path: '/api/themes/save', body: { name: 'Dark' } });
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 4);
-    await router.handle({ method: 'POST', path: '/api/worldinfo/delete', body: { name: 'Book' } });
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 5);
-    await router.handle({ method: 'POST', path: '/api/avatars/delete', body: { avatar: 'alice.png' } });
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/settings/get' })).json()).revision, 6);
+    // 1. Settings: cached read, then settings commit, worldinfo IPC, theme save, and avatar delete bust cache immediately.
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 1);
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 1);
+    await commitSettingsSnapshot(service.invokeTransport, '{}');
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 2);
+    await commitWorldInfoText(service.invokeTransport, '{"name":"Book","data":{}}');
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 3);
+    await saveTheme({ name: 'Dark' }, ipcDeps);
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 4);
+    await deleteWorldInfoByName(service.invokeTransport, 'Book');
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 5);
+    await deleteAvatar('alice.png', ipcDeps);
+    assert.equal((await getSillyTavernSettingsSnapshot(ipcDeps)).revision, 6);
 
     // 2. Secrets: cached read_state + credits, then write/delete/rotate/rename all bust secret cache.
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/secrets/read' })).json()).version, 1);
-    assert.equal((await (await router.handle({ method: 'POST', path: '/api/secrets/read' })).json()).version, 1);
+    assert.equal((await readSecretsState(ipcDeps)).version, 1);
+    assert.equal((await readSecretsState(ipcDeps)).version, 1);
     assert.equal((await service.safeInvoke('get_openrouter_credits')).remaining, 1);
 
     let expectedSecretRev = 1;
-    for (const req of [
-        { path: '/api/secrets/write', body: { key: 'api_key_openrouter', value: 'sk-1' } },
-        { path: '/api/secrets/delete', body: { key: 'api_key_openrouter', id: 's1' } },
-        { path: '/api/secrets/rotate', body: { key: 'api_key_openrouter', id: 's1' } },
-        { path: '/api/secrets/rename', body: { key: 'api_key_openrouter', id: 's1', label: 'Primary' } },
+    for (const op of [
+        () => writeSecret({ key: 'api_key_openrouter', value: 'sk-1' }, ipcDeps),
+        () => deleteSecret({ key: 'api_key_openrouter', id: 's1' }, ipcDeps),
+        () => rotateSecret({ key: 'api_key_openrouter', id: 's1' }, ipcDeps),
+        () => renameSecret({ key: 'api_key_openrouter', id: 's1', label: 'Primary' }, ipcDeps),
     ]) {
-        await router.handle({ method: 'POST', ...req });
+        await op();
         expectedSecretRev += 1;
-        assert.equal((await (await router.handle({ method: 'POST', path: '/api/secrets/read' })).json()).version, expectedSecretRev);
+        assert.equal((await readSecretsState(ipcDeps)).version, expectedSecretRev);
     }
     assert.equal((await service.safeInvoke('get_openrouter_credits')).remaining, 2);
 
-    // 3. Extensions: cached discover, data-migration import busts get_extensions cache, and retired third-party routes are absent.
-    assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, 'ext-1');
-    assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, 'ext-1');
-    await router.handle({ method: 'POST', path: '/api/extensions/data-migration/import', body: {} });
-    assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, 'ext-2');
-    for (const retiredPath of [
-        '/api/extensions/install',
-        '/api/extensions/update',
-        '/api/extensions/delete',
-        '/api/extensions/version',
-        '/api/extensions/move',
-        '/api/extensions/branches',
-        '/api/extensions/switch',
-    ]) {
-        assert.equal(router.canHandle('POST', retiredPath), false, `${retiredPath} must be retired`);
-    }
+    // 3. Extensions: cached get_extensions, data-migration import busts get_extensions cache.
+    assert.equal((await service.safeInvoke('get_extensions'))[0].name, 'ext-1');
+    assert.equal((await service.safeInvoke('get_extensions'))[0].name, 'ext-1');
+    await service.safeInvoke('import_data_archive_from_picker');
+    assert.equal((await service.safeInvoke('get_extensions'))[0].name, 'ext-2');
 });
 
 test('tauritavern settings and direct tauri-bridge writes invalidate host InvokeBroker caches', async () => {
@@ -238,7 +232,9 @@ test('tauritavern settings and direct tauri-bridge writes invalidate host Invoke
     });
     try {
         assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 2);
-        await bridgeInvoke('finish_settings_commit', { sessionId: 's', expectedSize: 2 });
+        await bridgeInvoke('finish_chunked_commit', {
+            request: { domain: 'settings', sessionId: 's', expectedSize: 2 },
+        });
         assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 3);
 
         // Native Rust global-variable settings revision transition also invalidates settings cache.
@@ -254,14 +250,27 @@ test('tauritavern settings and direct tauri-bridge writes invalidate host Invoke
 });
 
 test('C2 incremental settings, global-variable, and chat mutation commands invalidate host caches', async () => {
-    // 1. commit_settings_sections matches finish_settings_commit invalidations (settings + personas).
+    // 1. commit_settings_sections matches finish_chunked_commit (domain: 'settings') invalidations (settings + personas).
     assert.deepEqual(
         getInvalidatedCacheCommands('commit_settings_sections'),
-        getInvalidatedCacheCommands('finish_settings_commit'),
+        getInvalidatedCacheCommands('finish_chunked_commit', { request: { domain: 'settings' } }),
     );
     assert.deepEqual(
         getInvalidatedCacheCommands('commit_settings_sections'),
         ['get_sillytavern_settings', 'get_personas'],
+    );
+    assert.deepEqual(
+        getInvalidatedCacheCommands('finish_chunked_commit', { request: { domain: 'world_info' } }),
+        ['get_sillytavern_settings'],
+    );
+    assert.deepEqual(
+        getInvalidatedCacheCommands('finish_chunked_commit', { request: { domain: 'extension_store' } }),
+        [],
+    );
+    assert.deepEqual(getInvalidatedCacheCommands('finish_chunked_commit'), []);
+    assert.deepEqual(
+        getInvalidatedCacheCommands('finish_chunked_commit', { request: { domain: 'unknown' } }),
+        [],
     );
 
     // 2. chat_state_handle:set_global_variables invalidates get_sillytavern_settings; reads do not.
@@ -274,9 +283,11 @@ test('C2 incremental settings, global-variable, and chat mutation commands inval
         [],
     );
 
-    // 3. All 5 incremental chat mutation commands match finish_chat_commit invalidation rules.
-    const expectedChatTargets = getInvalidatedCacheCommands('finish_chat_commit');
-    assert.ok(expectedChatTargets.length > 0, 'finish_chat_commit must declare chat summary invalidations');
+    // 3. All 5 incremental chat mutation commands match finish_chunked_commit (domain: 'chat') invalidation rules.
+    const expectedChatTargets = getInvalidatedCacheCommands('finish_chunked_commit', {
+        request: { domain: 'chat' },
+    });
+    assert.ok(expectedChatTargets.length > 0, 'finish_chunked_commit (chat) must declare chat summary invalidations');
     for (const cmd of [
         'append_chat_message',
         'update_chat_message',
@@ -284,7 +295,7 @@ test('C2 incremental settings, global-variable, and chat mutation commands inval
         'switch_chat_swipe',
         'update_chat_metadata',
     ]) {
-        assert.deepEqual(getInvalidatedCacheCommands(cmd), expectedChatTargets, `${cmd} must match finish_chat_commit`);
+        assert.deepEqual(getInvalidatedCacheCommands(cmd), expectedChatTargets, `${cmd} must match finish_chunked_commit (chat)`);
     }
 
     // 4. End-to-end broker cache invalidation via invokeService and direct tauri-bridge invoke.

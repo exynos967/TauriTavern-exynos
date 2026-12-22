@@ -1,5 +1,6 @@
-import { chat, chat_metadata, consumeStartupQuickReplyPresets, eventSource, event_types, getCurrentChatId, getRequestHeaders, this_chid, characters } from '../../../script.js';
+import { chat, chat_metadata, consumeStartupQuickReplyPresets, eventSource, event_types, getCurrentChatId, this_chid, characters } from '../../../script.js';
 import { extension_settings } from '../../extensions.js';
+import { getSillyTavernSettingsSnapshot } from '../../tauri/ipc/settings-ipc.js';
 import { QuickReplyApi } from './api/QuickReplyApi.js';
 import { AutoExecuteHandler } from './src/AutoExecuteHandler.js';
 import { QuickReply } from './src/QuickReply.js';
@@ -60,15 +61,12 @@ const loadSets = async () => {
     const startupPresets = consumeStartupQuickReplyPresets();
     let setList = startupPresets;
     if (!Array.isArray(setList)) {
-        const response = await fetch('/api/settings/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({}),
-        });
-        if (!response.ok) {
+        try {
+            const snapshot = await getSillyTavernSettingsSnapshot();
+            setList = snapshot?.quickReplyPresets ?? [];
+        } catch {
             return;
         }
-        setList = (await response.json()).quickReplyPresets ?? [];
     }
 
     {

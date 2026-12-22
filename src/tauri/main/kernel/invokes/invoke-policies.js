@@ -6,7 +6,6 @@ const PROVIDER_METADATA_TIMEOUT_MS = 35_000;
 
 /** @type {ReadonlySet<string>} */
 const SETTINGS_WRITE_COMMANDS = new Set([
-    'finish_settings_commit',
     'commit_settings_sections',
     'restore_settings_snapshot',
     'save_preset',
@@ -16,7 +15,6 @@ const SETTINGS_WRITE_COMMANDS = new Set([
     'delete_theme',
     'save_quick_reply_set',
     'delete_quick_reply_set',
-    'finish_world_info_commit',
     'delete_world_info',
     'import_world_info',
     'adopt_character_lorebook',
@@ -29,13 +27,11 @@ const SETTINGS_WRITE_COMMANDS = new Set([
 
 /** @type {ReadonlySet<string>} */
 const PERSONAS_WRITE_COMMANDS = new Set([
-    'finish_settings_commit',
     'commit_settings_sections',
 ]);
 
 /** @type {ReadonlySet<string>} */
 const CHAT_WRITE_COMMANDS = new Set([
-    'finish_chat_commit',
     'append_chat_message',
     'update_chat_message',
     'delete_chat_messages',
@@ -79,14 +75,92 @@ const SYNC_READ_ONLY_ACTIONS = new Set([
 const SYNC_DATA_IMPORT_ACTIONS = new Set(['lan_sync_from_device', 'tt_pull']);
 
 /** @type {readonly TauriInvokeCommand[]} */
-const FULL_DATA_IMPORT_INVALIDATIONS = Object.freeze([
+export const FULL_DATA_IMPORT_INVALIDATIONS = Object.freeze([
     'get_sillytavern_settings',
+    'get_personas',
     'secret_handle',
     'get_extensions',
     'get_tauritavern_settings',
     'get_openrouter_credits',
     'get_nanogpt_credits',
+    ...CHAT_SUMMARY_COMMANDS,
 ]);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const SETTINGS_SYNC_COMMANDS = Object.freeze([
+    'get_sillytavern_settings',
+    'get_personas',
+    'get_tauritavern_settings',
+]);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const CHARACTERS_SYNC_COMMANDS = Object.freeze([
+    'get_sillytavern_settings',
+    'get_character_chats_by_id',
+]);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const SECRETS_SYNC_COMMANDS = Object.freeze([
+    'secret_handle',
+    'get_openrouter_credits',
+    'get_nanogpt_credits',
+]);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const EXTENSIONS_SYNC_COMMANDS = Object.freeze([
+    'get_extensions',
+    'get_sillytavern_settings',
+]);
+
+/** @type {Readonly<Record<string, readonly TauriInvokeCommand[]>>} */
+const SYNC_APPLIED_SCOPE_INVALIDATIONS = Object.freeze({
+    settings: SETTINGS_SYNC_COMMANDS,
+    presets: SETTINGS_SYNC_COMMANDS,
+    world_info: SETTINGS_SYNC_COMMANDS,
+    chats: CHAT_SUMMARY_COMMANDS,
+    characters: CHARACTERS_SYNC_COMMANDS,
+    secrets: SECRETS_SYNC_COMMANDS,
+    extensions: EXTENSIONS_SYNC_COMMANDS,
+    mcp: EXTENSIONS_SYNC_COMMANDS,
+});
+
+/** @type {ReadonlySet<string>} */
+export const SYNC_APPLIED_KNOWN_SCOPES = new Set(Object.keys(SYNC_APPLIED_SCOPE_INVALIDATIONS));
+
+/**
+ * Resolve all cached read commands that must be invalidated when the Rust host emits `sync:applied`.
+ * Fails safe to `FULL_DATA_IMPORT_INVALIDATIONS` when scope metadata is missing, empty, or unknown.
+ *
+ * @param {{ allDatasets?: boolean | undefined; scopes?: readonly unknown[] | undefined } | null | undefined} payload
+ * @returns {readonly TauriInvokeCommand[]}
+ */
+export function resolveSyncAppliedInvalidatedCommands(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return FULL_DATA_IMPORT_INVALIDATIONS;
+    }
+
+    if (payload.allDatasets || !Array.isArray(payload.scopes) || payload.scopes.length === 0) {
+        return FULL_DATA_IMPORT_INVALIDATIONS;
+    }
+
+    /** @type {Set<TauriInvokeCommand>} */
+    const targets = new Set();
+
+    for (const rawScope of payload.scopes) {
+        const scope = typeof rawScope === 'string' ? rawScope.trim() : '';
+        const scopeCommands = scope && Object.prototype.hasOwnProperty.call(SYNC_APPLIED_SCOPE_INVALIDATIONS, scope)
+            ? SYNC_APPLIED_SCOPE_INVALIDATIONS[scope]
+            : undefined;
+        if (!scopeCommands) {
+            return FULL_DATA_IMPORT_INVALIDATIONS;
+        }
+        for (const command of scopeCommands) {
+            targets.add(command);
+        }
+    }
+
+    return Array.from(targets);
+}
 
 /** @type {readonly TauriInvokeCommand[]} */
 const PROVIDER_CREDITS_COMMANDS = Object.freeze([
@@ -125,6 +199,17 @@ export function getInvalidatedCacheCommands(command, args) {
 
     /** @type {TauriInvokeCommand[]} */
     const targets = [];
+
+    if (normalized === 'finish_chunked_commit') {
+        const domain = typeof args?.request?.domain === 'string' ? args.request.domain.trim() : '';
+        if (domain === 'settings') {
+            targets.push('get_sillytavern_settings', 'get_personas');
+        } else if (domain === 'world_info') {
+            targets.push('get_sillytavern_settings');
+        } else if (domain === 'chat') {
+            targets.push(...CHAT_SUMMARY_COMMANDS);
+        }
+    }
 
     if (SETTINGS_WRITE_COMMANDS.has(normalized)) {
         targets.push('get_sillytavern_settings');

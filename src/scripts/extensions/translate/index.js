@@ -3,12 +3,12 @@ export { translate };
 import {
     eventSource,
     event_types,
-    getRequestHeaders,
     reloadCurrentChat,
     saveSettingsDebounced,
     substituteParams,
     updateMessageBlock,
 } from '../../../script.js';
+import { translateText } from '../../tauri/ipc/translate-ipc.js';
 import { extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
 import { POPUP_TYPE, callGenericPopup } from '../../popup.js';
 import { updateReasoningUI } from '../../reasoning.js';
@@ -251,18 +251,7 @@ async function translateProviderOneRing(text, lang) {
         ? extension_settings.translate.target_language
         : extension_settings.translate.internal_language;
 
-    const response = await fetch('/api/translate/onering', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, from_lang: from_lang, to_lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('onering', { text: text, from_lang: from_lang, to_lang: lang });
 }
 
 /**
@@ -272,18 +261,7 @@ async function translateProviderOneRing(text, lang) {
  * @returns {Promise<string>} Translated text
  */
 async function translateProviderLibre(text, lang) {
-    const response = await fetch('/api/translate/libre', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('libre', { text: text, lang: lang });
 }
 
 /**
@@ -293,18 +271,7 @@ async function translateProviderLibre(text, lang) {
  * @returns {Promise<string>} Translated text
  */
 async function translateProviderGoogle(text, lang) {
-    const response = await fetch('/api/translate/google', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('google', { text: text, lang: lang });
 }
 
 /**
@@ -314,18 +281,7 @@ async function translateProviderGoogle(text, lang) {
  * @returns {Promise<string>} Translated text
  */
 async function translateProviderLingva(text, lang) {
-    const response = await fetch('/api/translate/lingva', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('lingva', { text: text, lang: lang });
 }
 
 /**
@@ -340,18 +296,7 @@ async function translateProviderDeepl(text, lang) {
     }
 
     const endpoint = extension_settings.translate.deepl_endpoint || 'free';
-    const response = await fetch('/api/translate/deepl', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, lang: lang, endpoint: endpoint }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('deepl', { text: text, lang: lang, endpoint: endpoint });
 }
 
 /**
@@ -361,18 +306,7 @@ async function translateProviderDeepl(text, lang) {
  * @returns {Promise<string>} Translated text
  */
 async function translateProviderDeepLX(text, lang) {
-    const response = await fetch('/api/translate/deeplx', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('deeplx', { text: text, lang: lang });
 }
 
 /**
@@ -382,18 +316,7 @@ async function translateProviderDeepLX(text, lang) {
  * @returns {Promise<string>} Translated text
  */
 async function translateProviderBing(text, lang) {
-    const response = await fetch('/api/translate/bing', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ text: text, lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('bing', { text: text, lang: lang });
 }
 
 /**
@@ -410,18 +333,7 @@ async function translateProviderYandex(text, lang) {
     } else {
         chunks = splitRecursive(text, chunkSize);
     }
-    const response = await fetch('/api/translate/yandex', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ chunks: chunks, lang: lang }),
-    });
-
-    if (response.ok) {
-        const result = await response.text();
-        return result;
-    }
-
-    throw new Error(response.statusText);
+    return await translateText('yandex', { chunks: chunks, lang: lang });
 }
 
 /**

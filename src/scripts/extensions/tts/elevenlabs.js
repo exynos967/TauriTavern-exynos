@@ -1,6 +1,6 @@
-import { getRequestHeaders } from '/script.js';
 import { SECRET_KEYS, secret_state, writeSecret } from '/scripts/secrets.js';
 import { getBase64Async } from '/scripts/utils.js';
+import { invokeTtsAction } from '../../tauri/ipc/tts-ipc.js';
 import { BaseTtsProvider } from './tts-provider-base.js';
 
 export { ElevenLabsTtsProvider };
@@ -187,13 +187,8 @@ class ElevenLabsTtsProvider extends BaseTtsProvider {
         return '';
     }
 
-    async postElevenLabs(url, body, { toastOnError = false } = {}) {
-        const hasBody = body !== undefined;
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: getRequestHeaders(hasBody ? undefined : { omitContentType: true }),
-            ...(hasBody ? { body: JSON.stringify(body) } : {}),
-        });
+    async postElevenLabs(action, body, { toastOnError = false } = {}) {
+        const response = await invokeTtsAction(action, body);
         if (!response.ok) {
             if (toastOnError) toastr.error(response.statusText, 'TTS Generation Failed');
             throw new Error(`HTTP ${response.status}. See server console for details.`);
@@ -202,12 +197,12 @@ class ElevenLabsTtsProvider extends BaseTtsProvider {
     }
 
     async fetchTtsVoiceObjects() {
-        const response = await this.postElevenLabs('/api/speech/elevenlabs/voices');
+        const response = await this.postElevenLabs('speech/elevenlabs/voices');
         return (await response.json()).voices;
     }
 
     async fetchTtsVoiceSettings() {
-        const response = await this.postElevenLabs('/api/speech/elevenlabs/voice-settings');
+        const response = await this.postElevenLabs('speech/elevenlabs/voice-settings');
         return response.json();
     }
 
@@ -227,15 +222,15 @@ class ElevenLabsTtsProvider extends BaseTtsProvider {
             request.voice_settings.style = Number(this.settings.style_exaggeration);
             request.voice_settings.use_speaker_boost = Boolean(this.settings.speaker_boost);
         }
-        return await this.postElevenLabs('/api/speech/elevenlabs/synthesize', { voiceId, request }, { toastOnError: true });
+        return await this.postElevenLabs('speech/elevenlabs/synthesize', { voiceId, request }, { toastOnError: true });
     }
 
     async fetchTtsFromHistory(historyItemId) {
-        return await this.postElevenLabs('/api/speech/elevenlabs/history-audio', { historyItemId });
+        return await this.postElevenLabs('speech/elevenlabs/history-audio', { historyItemId });
     }
 
     async fetchTtsHistory() {
-        const response = await this.postElevenLabs('/api/speech/elevenlabs/history');
+        const response = await this.postElevenLabs('speech/elevenlabs/history');
         return (await response.json()).history;
     }
 
@@ -248,7 +243,7 @@ class ElevenLabsTtsProvider extends BaseTtsProvider {
         for (const file of audioFilesInput.files) {
             files.push(await getBase64Async(file));
         }
-        const response = await this.postElevenLabs('/api/speech/elevenlabs/voices/add', { name, description, labels, files });
+        const response = await this.postElevenLabs('speech/elevenlabs/voices/add', { name, description, labels, files });
         return await response.json();
     }
 }

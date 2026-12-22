@@ -10,6 +10,16 @@ pub use tt_contracts::character::{
 use tt_domain::errors::DomainError;
 use tt_domain::models::character::Character;
 
+/// Coherent single-version character snapshot captured under the repository's avatar
+/// consistency barrier so export transformation and PNG encoding always operate on the
+/// exact same committed `(card_json, avatar_bytes, revision)` version (R4-P1-02).
+#[derive(Debug, Clone)]
+pub struct CharacterExportSnapshot {
+    pub card_json: String,
+    pub avatar_bytes: Vec<u8>,
+    pub revision: Option<i64>,
+}
+
 /// Repository interface for character management
 /// A write rejects a card that cannot be read back before it changes any file.
 #[async_trait]
@@ -17,32 +27,9 @@ pub trait CharacterRepository: Send + Sync {
     /// Find a character by its file name (without extension)
     async fn find_by_name(&self, name: &str) -> Result<Character, DomainError>;
 
-    /// Find a shared reference to a character by its file name, avoiding full clones on cache hit.
+    /// Find a shared reference to a character by its file name.
     async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
         self.find_by_name(name).await.map(Arc::new)
-    }
-
-    /// Find a shared reference to a character along with any repository-managed cached
-    /// serialized JSON payload tied to the exact same `Arc<Character>` lifecycle and byte budget.
-    async fn find_shared_with_cached_json(
-        &self,
-        name: &str,
-    ) -> Result<(Arc<Character>, Option<Arc<String>>), DomainError> {
-        self.find_shared_by_name(name)
-            .await
-            .map(|character| (character, None))
-    }
-
-    /// Attach a serialized JSON payload to an existing cached `Arc<Character>` entry so its
-    /// bytes are accounted under the repository's unified memory budget and evicted together.
-    /// Returns `true` if cached, or `false` if the character is no longer resident or exceeds budget.
-    async fn cache_serialized_json(
-        &self,
-        _name: &str,
-        _character: &Arc<Character>,
-        _serialized_json: Arc<String>,
-    ) -> bool {
-        false
     }
 
     /// Find all characters in the repository
@@ -112,6 +99,45 @@ pub trait CharacterRepository: Send + Sync {
 
     /// Read the raw character card JSON payload as stored (PNG metadata, preferring V3 when available).
     async fn read_character_card_json(&self, name: &str) -> Result<String, DomainError>;
+
+    /// Read a guaranteed same-version `(card_json, avatar_bytes, revision)` snapshot for export
+    /// under the repository's avatar consistency barrier (R4-P1-02).
+    async fn read_character_export_snapshot(
+        &self,
+        name: &str,
+    ) -> Result<CharacterExportSnapshot, DomainError> {
+        let card_json = self.read_character_card_json(name).await?;
+        Ok(CharacterExportSnapshot {
+            card_json,
+            avatar_bytes: Vec::new(),
+            revision: None,
+        })
+    }
+
+    /// Verify that a previously captured export `snapshot` still reflects the current stored
+    /// character revision (returning `DomainError::Conflict` on concurrent mutation).
+    async fn verify_character_export_snapshot_revision(
+        &self,
+        name: &str,
+        snapshot: &CharacterExportSnapshot,
+    ) -> Result<(), DomainError> {
+        let _ = (name, snapshot);
+        Ok(())
+    }
+
+    /// Export character PNG bytes from a previously captured consistent `snapshot` and the
+    /// derived export `character_card_json`, verifying `snapshot.revision` still matches the
+    /// repository's current version before encoding `snapshot.avatar_bytes` (R4-P1-02).
+    async fn export_character_png_bytes_from_snapshot(
+        &self,
+        name: &str,
+        snapshot: &CharacterExportSnapshot,
+        character_card_json: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        let _ = snapshot;
+        self.export_character_png_bytes(name, character_card_json)
+            .await
+    }
 
     /// Export a character card as PNG bytes by writing supplied card JSON metadata.
     async fn export_character_png_bytes(

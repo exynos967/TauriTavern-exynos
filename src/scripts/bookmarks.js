@@ -7,7 +7,6 @@ import {
     this_chid,
     openCharacterChat,
     chat_metadata,
-    getRequestHeaders,
     getThumbnailUrl,
     getCharacters,
     chat,
@@ -38,6 +37,8 @@ import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { createTagMapFromList } from './tags.js';
 import { renderTemplateAsync } from './templates.js';
 import { saveGroupChatPayload } from './chat-payload-transport.js';
+import { getCharacterChats } from './tauri/ipc/character-ipc.js';
+import { createGroup } from './tauri/ipc/resource-ipc.js';
 import { t } from './i18n.js';
 
 import {
@@ -107,19 +108,14 @@ async function getExistingChatNames() {
         return [];
     }
 
-    const response = await fetch('/api/characters/chats', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: character.avatar, simple: true }),
-    });
-
-    if (response.ok) {
-        const data = await response.json();
+    try {
+        const data = await getCharacterChats({ avatar_url: character.avatar, simple: true });
         const chats = Object.values(data).map(x => x.file_name.replace('.jsonl', ''));
         return [...chats];
+    } catch (error) {
+        console.error('Failed to list existing character chats:', error);
+        return [];
     }
-
-    return [];
 }
 
 async function getBookmarkName({ isReplace = false, forceName = null } = {}) {
@@ -420,19 +416,14 @@ export async function convertSoloToGroupChat() {
         auto_mode_delay: DEFAULT_AUTO_MODE_DELAY,
     };
 
-    const createGroupResponse = await fetch('/api/groups/create', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(groupCreateModel),
-    });
-
-    if (!createGroupResponse.ok) {
-        console.error('Group creation unsuccessful');
+    /** @type {Group} */
+    let group;
+    try {
+        group = /** @type {Group} */ (await createGroup(groupCreateModel));
+    } catch (error) {
+        console.error('Group creation unsuccessful', error);
         return;
     }
-
-    /** @type {Group} */
-    const group = await createGroupResponse.json();
 
     // Convert tags list and assign to group
     createTagMapFromList('#tagList', group.id);

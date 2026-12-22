@@ -1,5 +1,6 @@
-import { event_types, eventSource, getRequestHeaders } from '../../../script.js';
+import { event_types, eventSource } from '../../../script.js';
 import { secret_state } from '../../secrets.js';
+import { invokeTtsAction } from '../../tauri/ipc/tts-ipc.js';
 import { getPreviewString, saveTtsProviderSettings } from './index.js';
 
 const SECRET_EVENTS = [
@@ -421,21 +422,14 @@ export class BaseTtsProvider {
     }
 
     /**
-     * Shared JSON POST helper for backend TTS endpoints.
-     * @param {string} url
-     * @param {any} body
-     * @param {{ toastOnError?: boolean, omitContentType?: boolean }} [options]
+     * Shared IPC helper for native backend TTS actions.
+     * @param {string} action
+     * @param {any} [body]
+     * @param {{ toastOnError?: boolean }} [options]
      * @returns {Promise<Response>}
      */
-    async postTtsApi(url, body, { toastOnError = true, omitContentType = false } = {}) {
-        const init = {
-            method: 'POST',
-            headers: getRequestHeaders(omitContentType ? { omitContentType: true } : undefined),
-        };
-        if (body !== undefined) {
-            init.body = JSON.stringify(body);
-        }
-        const response = await fetch(url, init);
+    async postTtsApi(action, body, { toastOnError = true } = {}) {
+        const response = await invokeTtsAction(action, body);
         return await this.assertTtsResponse(response, { toastOnError });
     }
 }

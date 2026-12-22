@@ -11,7 +11,7 @@ use tt_ports::repositories::world_info_repository::WorldBookReplaceMode;
 
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::{
-    character_scope_lock_key, chat_scope_lock_key, global_scope_lock_key, lock_host_variable_scope,
+    character_scope_lock_key, chat_scope_lock_key, global_scope_lock_key,
     read_global_worldbooks_from_settings,
 };
 
@@ -196,7 +196,10 @@ impl TavernHelperService {
         &self,
         names: Vec<String>,
     ) -> Result<TavernGlobalWorldbooksRebindResultDto, ApplicationError> {
-        let _guard = lock_host_variable_scope(&global_scope_lock_key()).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&global_scope_lock_key())
+            .await;
         let mut deduped = Vec::with_capacity(names.len());
         for raw in names {
             let trimmed = raw.trim();
@@ -240,7 +243,10 @@ impl TavernHelperService {
         additional: Vec<String>,
     ) -> Result<TavernCharLorebooksDto, ApplicationError> {
         let name = self.resolve_trusted_character_stem(character_name).await?;
-        let _guard = lock_host_variable_scope(&character_scope_lock_key(&name)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&character_scope_lock_key(&name))
+            .await;
         let raw_card = self
             .character_repository
             .read_character_card_json(&name)
@@ -309,7 +315,10 @@ impl TavernHelperService {
     ) -> Result<Option<String>, ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
         let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
-        let _guard = lock_host_variable_scope(&chat_scope_lock_key(&chat_key)).await;
+        let _guard = self
+            .host_scope_coordinator
+            .lock_scope(&chat_scope_lock_key(&chat_key))
+            .await;
         let (header, _messages) = self.load_raw_chat_records(ctx).await?;
         let normalized = worldbook_name
             .as_deref()

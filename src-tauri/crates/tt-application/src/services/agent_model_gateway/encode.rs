@@ -237,6 +237,7 @@ fn encode_canonical_message(
         &message.provider_metadata,
         fields::message_structure_keys(message.role),
     )?;
+    canonical.promote_extra_fields();
 
     Ok((canonical, tool_images))
 }
@@ -270,13 +271,15 @@ fn encode_canonical_tool_call(
         &call.provider_metadata,
         fields::TOOL_CALL_STRUCTURE_KEYS,
     )?;
-    Ok(CanonicalToolCall {
+    let mut tool_call = CanonicalToolCall {
         id: call.call_id.clone(),
         name: model_alias.to_string(),
         arguments: call.arguments.clone(),
         signature: None,
         extra,
-    })
+    };
+    tool_call.promote_signature_from_extra();
+    Ok(tool_call)
 }
 
 fn model_tool_for_id<'a>(
@@ -384,5 +387,84 @@ mod tests {
             .map(CanonicalMessage::into_openai_value)
             .collect();
         assert_eq!(dto.payload["messages"], Value::Array(projected));
+    }
+
+    #[test]
+    fn encode_chat_completion_request_promotes_signature_tool_result_and_name_out_of_extra() {
+        let prompt_messages =
+            crate::services::agent_model_gateway::canonical_request_messages(vec![
+                json!({
+                    "role": "user",
+                    "name": "Alice",
+                    "content": "Check status"
+                }),
+                json!({
+                    "role": "assistant",
+                    "name": "Planner",
+                    "content": "Calling tool",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "signature": "sig-gemini-1",
+                        "function": { "name": "check_status", "arguments": "{}" }
+                    }]
+                }),
+                json!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "failed",
+                    "is_error": true,
+                    "error_code": "TIMEOUT",
+                    "structured": { "retry": true },
+                    "resource_refs": ["resource:1"]
+                }),
+            ])
+            .expect("canonical_request_messages succeeds");
+
+        let request = AgentModelRequest {
+            payload: json!({
+                "chat_completion_source": "claude",
+                "model": "claude-sonnet-4-5"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            messages: prompt_messages,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            provider_state: Value::Null,
+        };
+
+        let dto = encode_chat_completion_request(&request, false).expect("encode succeeds");
+        let canonical = dto.canonical_messages.expect("canonical_messages present");
+        assert_eq!(canonical.len(), 3);
+
+        // Non-tool `name` promoted out of `extra`.
+        assert_eq!(canonical[0].trimmed_name(), Some("Alice"));
+        assert!(!canonical[0].extra.contains_key("name"));
+        assert_eq!(canonical[1].trimmed_name(), Some("Planner"));
+        assert!(!canonical[1].extra.contains_key("name"));
+
+        // Tool-call `signature` promoted out of `extra`.
+        assert_eq!(canonical[1].tool_calls.len(), 1);
+        assert_eq!(
+            canonical[1].tool_calls[0].trimmed_signature(),
+            Some("sig-gemini-1")
+        );
+        assert!(!canonical[1].tool_calls[0].extra.contains_key("signature"));
+
+        // Tool-result metadata promoted out of `extra`.
+        let meta = canonical[2]
+            .tool_result
+            .as_ref()
+            .expect("tool_result metadata must be promoted");
+        assert!(meta.is_error);
+        assert_eq!(meta.error_code.as_deref(), Some("TIMEOUT"));
+        assert_eq!(meta.structured, Some(json!({ "retry": true })));
+        assert_eq!(meta.resource_refs, vec!["resource:1".to_string()]);
+        assert!(!canonical[2].extra.contains_key("is_error"));
+        assert!(!canonical[2].extra.contains_key("error_code"));
+        assert!(!canonical[2].extra.contains_key("structured"));
+        assert!(!canonical[2].extra.contains_key("resource_refs"));
     }
 }

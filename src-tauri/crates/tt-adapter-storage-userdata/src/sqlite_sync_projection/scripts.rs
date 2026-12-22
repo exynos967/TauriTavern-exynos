@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{
     Connection, OptionalExtension, Transaction, params,
@@ -15,6 +16,7 @@ use tt_domain::models::script::{
 use tt_domain::models::settings::revision::validate_variable_payload_size;
 use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
+use super::meta_cache::{DOMAIN_SCRIPT_SCOPE, ProjectionScanCache, encode_lower_hex};
 use super::non_negative_ms;
 
 /// Reserved namespace under `extensions.store` (`_tauritavern/extension-store`) that is
@@ -322,9 +324,144 @@ pub(super) fn project_script_scopes(
     Ok(())
 }
 
+/// Computes a cryptographic metadata fingerprint for a script scope WITHOUT selecting large
+/// script `content` bodies and WITHOUT parsing `buttons_json` / `data_json` / `export_with_json`,
+/// returning `(fingerprint, latest_ms, has_any_content)`.
+fn script_scope_source_fingerprint(
+    conn: &Connection,
+    scope_kind: ScriptScopeKind,
+    normalized_owner: &str,
+    raw_owners: &[String],
+) -> Result<(String, i64, bool), DomainError> {
+    let mut seeded_at_ms: Option<i64> = None;
+    for raw_owner in raw_owners {
+        if let Some(ts) = conn
+            .query_row(
+                "SELECT seeded_at_ms
+                 FROM script_scope_seed_state
+                 WHERE scope_kind = ?1 AND owner_id = ?2",
+                params![scope_kind.as_db_str(), raw_owner],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Read script_scope_seed_state fingerprint", e))?
+        {
+            seeded_at_ms = Some(seeded_at_ms.map_or(ts, |curr| curr.max(ts)));
+        }
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, parent_id, is_folder, name, enabled, content_sha256, info,
+                    button_enabled, buttons_json, data_json, export_with_json,
+                    display_order, updated_at_ms, LENGTH(CAST(content AS BLOB))
+             FROM scripts
+             WHERE scope_kind = ?1 AND owner_id = ?2
+             ORDER BY display_order ASC, id ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare script scope fingerprint query", e))?;
+
+    let mut seen_ids = HashSet::<String>::new();
+    let mut meta_rows = Vec::new();
+    let mut latest_ms = seeded_at_ms.unwrap_or(0);
+    for raw_owner in raw_owners {
+        let rows = stmt
+            .query_map(params![scope_kind.as_db_str(), raw_owner], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, i64>(13)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_error("Query script scope fingerprint rows", e))?;
+        for row in rows {
+            let row = row.map_err(|e| map_sqlite_error("Read script scope fingerprint row", e))?;
+            if !seen_ids.insert(row.0.clone()) {
+                continue;
+            }
+            latest_ms = latest_ms.max(row.12);
+            meta_rows.push(row);
+        }
+    }
+
+    if raw_owners.len() > 1 {
+        meta_rows.sort_by(|a, b| a.11.cmp(&b.11).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    let has_any = !meta_rows.is_empty() || seeded_at_ms.is_some();
+    let mut hasher = Sha256::new();
+    hasher.update(scope_kind.as_db_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalized_owner.as_bytes());
+    hasher.update(b"\0");
+    if let Some(ts) = seeded_at_ms {
+        hasher.update(b"S");
+        hasher.update(ts.to_le_bytes());
+    } else {
+        hasher.update(b"N");
+    }
+    for (
+        id,
+        parent_id,
+        is_folder,
+        name,
+        enabled,
+        content_sha256,
+        info,
+        button_enabled,
+        buttons_json,
+        data_json,
+        export_with_json,
+        display_order,
+        updated_at_ms,
+        content_len,
+    ) in meta_rows
+    {
+        hasher.update(id.as_bytes());
+        hasher.update(b"\0");
+        if let Some(pid) = parent_id {
+            hasher.update(b"P");
+            hasher.update(pid.as_bytes());
+        }
+        hasher.update(b"\0");
+        hasher.update(is_folder.to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(enabled.to_le_bytes());
+        hasher.update(content_sha256.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(content_len.to_le_bytes());
+        hasher.update(info.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(button_enabled.to_le_bytes());
+        hasher.update(buttons_json.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(data_json.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(export_with_json.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(display_order.to_le_bytes());
+        hasher.update(updated_at_ms.to_le_bytes());
+    }
+    let digest = encode_lower_hex(&hasher.finalize());
+    Ok((format!("scripts:v1:{digest}"), latest_ms, has_any))
+}
+
 pub(super) fn scan_script_scopes_metadata(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
+    cache: &mut ProjectionScanCache,
     entries_out: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
     if !include_path(&format!("{SCRIPTS_SYNC_PREFIX}/global.json")) {
@@ -335,17 +472,51 @@ pub(super) fn scan_script_scopes_metadata(
         if !include_path(&rel_path) {
             continue;
         }
+        let (fingerprint, latest_ms, has_any) = script_scope_source_fingerprint(
+            conn,
+            scope.scope_kind,
+            &scope.normalized_owner,
+            &scope.raw_owners,
+        )?;
+        if !has_any {
+            continue;
+        }
+        if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
+            if !hit.is_omitted {
+                entries_out.push(SyncProjectedEntry {
+                    relative_path: rel_path,
+                    size_bytes: hit.projected_size,
+                    modified_ms: non_negative_ms(latest_ms),
+                });
+            }
+            continue;
+        }
         if let Some(file) = serialize_script_scope(
             conn,
             scope.scope_kind,
             &scope.normalized_owner,
             &scope.raw_owners,
         )? {
+            let size_bytes = file.bytes.len() as u64;
+            cache.record_computed(
+                file.relative_path.clone(),
+                DOMAIN_SCRIPT_SCOPE,
+                scope.scope_kind.as_db_str().to_owned(),
+                fingerprint,
+                &file.bytes,
+            );
             entries_out.push(SyncProjectedEntry {
                 relative_path: file.relative_path,
-                size_bytes: file.bytes.len() as u64,
+                size_bytes,
                 modified_ms: file.modified_ms,
             });
+        } else {
+            cache.record_omitted(
+                rel_path,
+                DOMAIN_SCRIPT_SCOPE,
+                scope.scope_kind.as_db_str().to_owned(),
+                fingerprint,
+            );
         }
     }
     Ok(())

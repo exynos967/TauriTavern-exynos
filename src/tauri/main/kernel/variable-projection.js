@@ -286,7 +286,7 @@ function realignmentOutcome(realignmentInfo) {
 }
 
 /**
- * Reconciles a Rust `ChatVariableProjection` returned by `finish_chat_commit` back onto
+ * Reconciles a Rust `ChatVariableProjection` returned by `finish_chunked_commit` (domain `chat`) back onto
  * in-memory chat state without ever dropping newly bound `stateId` pointers or clobbering
  * concurrent user edits to message text or variables.
  *

@@ -34,9 +34,26 @@ pub fn supports_one_hour_prompt_cache(model_id: &str) -> bool {
         && !model.starts_with("claude-3-opus")
 }
 
+/// Extracts the Anthropic model identifier from a Vertex AI Claude `rawPredict` or
+/// `streamRawPredict` endpoint path (`publishers/anthropic/models/{model}:{method}`).
+pub fn parse_vertex_ai_claude_endpoint_model(endpoint_path: &str) -> Option<&str> {
+    let endpoint = endpoint_path.trim().trim_matches('/');
+    let rest = endpoint.strip_prefix("publishers/anthropic/models/")?;
+    let (model, method) = rest.rsplit_once(':')?;
+    let method = method.to_ascii_lowercase();
+    if model.is_empty() || (method != "rawpredict" && method != "streamrawpredict") {
+        return None;
+    }
+
+    Some(model)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalize_vertex_ai_claude_model_id, supports_one_hour_prompt_cache};
+    use super::{
+        normalize_vertex_ai_claude_model_id, parse_vertex_ai_claude_endpoint_model,
+        supports_one_hour_prompt_cache,
+    };
 
     #[test]
     fn normalizes_vertex_revision_suffix_for_contract_matching() {
@@ -60,5 +77,25 @@ mod tests {
         ));
         assert!(!supports_one_hour_prompt_cache("claude-3-opus@20240229"));
         assert!(supports_one_hour_prompt_cache("claude-sonnet-4-5@20250929"));
+    }
+
+    #[test]
+    fn parses_vertex_claude_predict_endpoint_models() {
+        assert_eq!(
+            parse_vertex_ai_claude_endpoint_model(
+                "/publishers/anthropic/models/claude-sonnet-4-5@20250929:rawPredict"
+            ),
+            Some("claude-sonnet-4-5@20250929")
+        );
+        assert_eq!(
+            parse_vertex_ai_claude_endpoint_model(
+                "publishers/anthropic/models/claude-opus-4-6:streamRawPredict"
+            ),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            parse_vertex_ai_claude_endpoint_model("/generateContent"),
+            None
+        );
     }
 }

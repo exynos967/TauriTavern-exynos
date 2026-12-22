@@ -11,7 +11,6 @@ import {
     eventSource,
     event_types,
     getCurrentChatId,
-    getRequestHeaders,
     getThumbnailUrl,
     groupToEntity,
     menu_type,
@@ -47,6 +46,7 @@ import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
 import { keepFocus, setAriaRelation } from './dom-handlers.js';
+import { deleteAvatar, uploadAvatar } from './tauri/ipc/resource-ipc.js';
 
 export { persona_description_positions };
 
@@ -375,19 +375,15 @@ async function uploadUserAvatar(url, name) {
         formData.append('overwrite_name', name);
     }
 
-    const response = await fetch('/api/avatars/upload', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-        cache: 'no-cache',
-        body: formData,
-    });
-
-    if (!response.ok) {
-        throw new Error(`Failed to upload avatar: ${response.statusText}`);
+    let data;
+    try {
+        data = await uploadAvatar(formData);
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Failed to upload avatar: ${message}`, { cause: error });
     }
 
     // Get the actual path from the response
-    const data = await response.json();
     await getUserAvatars(true, data?.path || name);
 }
 
@@ -408,7 +404,7 @@ async function changeUserAvatar(e) {
 
     const formData = new FormData(form);
     const dataUrl = await getBase64Async(file);
-    let url = '/api/avatars/upload';
+    let cropData;
 
     if (!power_user.never_resize_avatars) {
         const dlg = new Popup(t`Set the crop position of the avatar image`, POPUP_TYPE.CROP, '', { label: t`Set the crop position of the avatar image`, cropImage: dataUrl });
@@ -419,7 +415,7 @@ async function changeUserAvatar(e) {
         }
 
         if (dlg.cropData !== undefined) {
-            url += `?crop=${encodeURIComponent(JSON.stringify(dlg.cropData))}`;
+            cropData = dlg.cropData;
         }
     }
 
@@ -429,38 +425,36 @@ async function changeUserAvatar(e) {
         formData.set('avatar', convertedFile);
     }
 
-    const response = await fetch(url, {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-        cache: 'no-cache',
-        body: formData,
-    });
-
-    if (response.ok) {
-        const data = await response.json();
-
-        const overwriteName = formData.get('overwrite_name');
-        const dataPath = data?.path;
-
-        if (overwriteName && dataPath) {
-            try {
-                await refreshPersonaAvatarImages(String(dataPath));
-            } catch (error) {
-                console.warn('Persona avatar was updated but visible images could not be refreshed:', error);
-                toastr.warning(t`Avatar updated, but visible images could not be refreshed.`, t`Persona Management`);
-            }
-        }
-
-        if (!overwriteName && dataPath) {
-            await getUserAvatars();
-            await delay(1);
-            if (!Object.hasOwn(power_user.personas, dataPath) && !Object.hasOwn(power_user.persona_descriptions, dataPath)) {
-                await createPersona(dataPath);
-            }
-        }
-
-        await getUserAvatars(true, dataPath || overwriteName);
+    let data;
+    try {
+        data = await uploadAvatar(formData, cropData !== undefined ? { crop: cropData } : undefined);
+    } catch (error) {
+        console.error('Failed to upload user avatar:', error);
+        form.reset();
+        return;
     }
+
+    const overwriteName = formData.get('overwrite_name');
+    const dataPath = data?.path;
+
+    if (overwriteName && dataPath) {
+        try {
+            await refreshPersonaAvatarImages(String(dataPath));
+        } catch (error) {
+            console.warn('Persona avatar was updated but visible images could not be refreshed:', error);
+            toastr.warning(t`Avatar updated, but visible images could not be refreshed.`, t`Persona Management`);
+        }
+    }
+
+    if (!overwriteName && dataPath) {
+        await getUserAvatars();
+        await delay(1);
+        if (!Object.hasOwn(power_user.personas, dataPath) && !Object.hasOwn(power_user.persona_descriptions, dataPath)) {
+            await createPersona(dataPath);
+        }
+    }
+
+    await getUserAvatars(true, dataPath || overwriteName);
 
     // Will allow to select the same file twice in a row
     form.reset();
@@ -1155,16 +1149,11 @@ async function deletePersona(avatarId, { silent = false } = {}) {
 
     // Finish edits already in flight before removing the card they update.
     await saveSettings();
-    const request = await fetch('/api/avatars/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            'avatar': avatarId,
-        }),
-    });
-
-    if (!request.ok) {
-        throw new Error(`Failed to delete persona: ${request.statusText}`);
+    try {
+        await deleteAvatar(avatarId);
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Failed to delete persona: ${message}`, { cause: error });
     }
 
     console.log(`Deleted avatar ${avatarId}`);
@@ -1992,16 +1981,7 @@ async function uploadPersonaAvatar(avatarId, base64Data, { resizePrompt = false 
         formData.append('avatar', file);
         formData.append('overwrite_name', avatarId);
 
-        const uploadResponse = await fetch('/api/avatars/upload', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-            cache: 'no-cache',
-            body: formData,
-        });
-
-        if (!uploadResponse.ok) {
-            throw new Error(`Upload failed: ${uploadResponse.statusText}`);
-        }
+        await uploadAvatar(formData);
 
     } catch (error) {
         console.error('Error uploading persona avatar:', error);

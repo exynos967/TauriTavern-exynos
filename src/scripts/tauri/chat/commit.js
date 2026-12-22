@@ -1,7 +1,7 @@
 import { invoke } from '../../../tauri-bridge.js';
 import { extractErrorText } from '../../util/command-error-utils.js';
 import { stripJsonl } from '../../../tauri/main/kernel/chat-utils.js';
-import { commitBytes } from '../../../tauri/main/services/files/byte-commit.js';
+import { commitChunkedDomain } from '../../../tauri/main/services/files/byte-commit.js';
 import { jsonlRecordsToByteChunks, serializeChatPayload } from './jsonl.js';
 import { coldSourceForPayload } from './cold-swipes.js';
 
@@ -632,19 +632,15 @@ async function commitChatRecords({
         revisionSession,
     });
 
-    const beginArgs = binding.expectedRevision === undefined
+    const beginPayload = binding.expectedRevision === undefined
         ? { target, operation }
         : { target, operation, expectedRevision: binding.expectedRevision };
-    const result = await commitBytes({
-        begin: () => invokeChatCommit('begin_chat_commit', beginArgs),
+    const result = await commitChunkedDomain({
+        invoke: invokeChatCommit,
+        domain: 'chat',
+        beginPayload,
         frames: maxChunkBytes => jsonlRecordsToByteChunks(records, { maxChunkBytes }),
-        append: (body, options) => invokeChatCommit('append_chat_commit_chunk', body, options),
-        finish: (sessionId, expectedSize) => invokeChatCommit('finish_chat_commit', {
-            sessionId,
-            expectedSize,
-            commitReason,
-        }),
-        abort: sessionId => invokeChatCommit('abort_chat_commit', { sessionId }),
+        finishPayload: { commitReason },
     });
 
     advanceRevisionBinding(binding, result);

@@ -97,7 +97,7 @@ class SpeechT5TtsProvider extends BaseTtsProvider {
             toastr.error(`Speaker not found: ${voiceId}`, 'TTS Generation Failed');
             throw new Error(`Speaker not found: ${voiceId}`);
         }
-        return await this.postTtsApi('/api/speech/synthesize', {
+        return await this.postTtsApi('speech/synthesize', {
             text: inputText,
             speaker: speaker.data,
             model: 'Xenova/speecht5_tts',

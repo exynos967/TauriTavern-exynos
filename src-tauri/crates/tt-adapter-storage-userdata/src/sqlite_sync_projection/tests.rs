@@ -905,6 +905,7 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         );
     }
     assert!(projection.owns_sync_path("default-user/OpenAI Settings/【明月青秋】.json"));
+    assert!(projection.owns_sync_path("default-user/movingUI/Layout.json"));
     for invalid in [
         "default-user/OpenAI Settings/nested/Sample.json",
         "default-user/OpenAI Settings/..json",
@@ -912,7 +913,8 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         "default-user/OpenAI Settings/foo..bar.json",
         "default-user/OpenAI Settings/   .json",
         "default-user/OpenAI Settings/Sample.txt",
-        "default-user/movingUI/Layout.json",
+        "default-user/movingUI/nested/Layout.json",
+        "default-user/movingUI/Layout.txt",
     ] {
         assert!(
             !projection.owns_sync_path(invalid),
@@ -1043,6 +1045,91 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         .unwrap();
     assert_eq!(remaining_openai.len(), 1);
     assert_eq!(remaining_openai[0].relative_path, unicode_openai_path);
+}
+
+#[test]
+fn moving_ui_presets_sync_round_trip_project_scan_and_delete() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let layout_path = "default-user/movingUI/Layout.json";
+    assert!(projection.owns_sync_path(layout_path));
+    assert!(!projection.owns_sync_path("default-user/movingUI/nested/Layout.json"));
+    assert!(!projection.owns_sync_path("default-user/movingUI/Layout.txt"));
+
+    let v1 = br#"{"name":"Layout","movingUIState":{"panel":{"left":12}}}"#;
+    let v2 = br#"{"name":"Layout","movingUIState":{"panel":{"left":99}}}"#;
+
+    // 1. Upsert into SQLite `moving_ui_presets`.
+    apply_single_upsert(&projection, layout_path, v1, 15_000).unwrap();
+
+    let stored_v1: Option<(String, i64)> = lib
+        .with_read(|conn| {
+            tt_adapter_storage_core::sqlite::query_optional(
+                conn,
+                "SELECT raw_json, updated_at_ms FROM moving_ui_presets WHERE name = 'Layout'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+                "read synced moving_ui_preset v1",
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        stored_v1,
+        Some((String::from_utf8_lossy(v1).into_owned(), 15_000))
+    );
+
+    // 2. Project & scan metadata + on-demand read match byte-for-byte.
+    let projected = projection
+        .project_selected(&|rel| rel.starts_with("default-user/movingUI/"), true)
+        .unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].relative_path, layout_path);
+    assert_eq!(projected[0].bytes, v1);
+    assert_eq!(projected[0].modified_ms, 15_000);
+
+    let scanned = projection
+        .scan_selected_metadata(&|rel| rel.starts_with("default-user/movingUI/"), true)
+        .unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].relative_path, layout_path);
+    assert_eq!(scanned[0].size_bytes, v1.len() as u64);
+    assert_eq!(scanned[0].modified_ms, 15_000);
+    let read_back = projection
+        .read_projected_file(layout_path, true)
+        .unwrap()
+        .expect("on-demand read returns movingUI preset");
+    assert_eq!(read_back.bytes, v1);
+
+    // 3. Update & reject corrupt JSON without mutating SQLite.
+    apply_single_upsert(&projection, layout_path, v2, 16_000).unwrap();
+    assert!(matches!(
+        apply_single_upsert(&projection, layout_path, b"{corrupt", 16_500),
+        Err(DomainError::InvalidData(_))
+    ));
+    let projected_v2 = projection
+        .project_selected(&|rel| rel.starts_with("default-user/movingUI/"), true)
+        .unwrap();
+    assert_eq!(projected_v2.len(), 1);
+    assert_eq!(projected_v2[0].bytes, v2);
+    assert_eq!(projected_v2[0].modified_ms, 16_000);
+
+    // 4. Delete removes row from SQLite and projection.
+    apply_single_delete(&projection, layout_path).unwrap();
+    assert!(
+        projection
+            .project_selected(&|rel| rel.starts_with("default-user/movingUI/"), true)
+            .unwrap()
+            .is_empty()
+    );
+    let count: i64 = lib
+        .with_read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM moving_ui_presets", [], |r| r.get(0))
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count movingUI", e))
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[test]
@@ -2677,5 +2764,1014 @@ fn c2_r1_11_sync_projects_legacy_template_globals_and_applies_all_three_core_ove
     assert!(
         !legacy3,
         "omitted variables.global must retire legacy template_global_vars"
+    );
+}
+
+#[tokio::test]
+async fn character_sync_projection_handles_push_pull_sprite_boundary_and_delete() {
+    use crate::png_card_metadata::{
+        read_character_data_from_png, read_text_chunks_from_png, write_character_data_to_png,
+    };
+    use crate::repositories::SqliteCharacterRepository;
+    use crate::repositories::character_card_codec::PLACEHOLDER_AVATAR_PNG;
+    use async_trait::async_trait;
+    use tt_ports::avatar_images::{AvatarImageProcessor, ImageCrop};
+    use tt_ports::repositories::character_repository::CharacterRepository;
+
+    struct NoopAvatarProcessor;
+
+    #[async_trait]
+    impl AvatarImageProcessor for NoopAvatarProcessor {
+        async fn process(
+            &self,
+            bytes: Vec<u8>,
+            _crop: Option<ImageCrop>,
+        ) -> Result<Vec<u8>, DomainError> {
+            Ok(bytes)
+        }
+    }
+
+    let src_dir = tempfile::tempdir().expect("src tempdir");
+    let src_lib = SqliteLibrary::open(src_dir.path()).expect("open src sqlite");
+    let src_chars_dir = src_dir.path().join("default-user").join("characters");
+    let src_default_avatar = src_dir.path().join("default-user").join("default.png");
+    fs::create_dir_all(&src_chars_dir).unwrap();
+    fs::write(&src_default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+    // Without characters_dir configured, top-level character PNGs are not owned (preserves legacy tests).
+    let no_chars_proj = SqliteSyncProjection::new(Arc::clone(&src_lib));
+    assert!(!no_chars_proj.owns_sync_path("default-user/characters/Alice.png"));
+
+    let src_proj =
+        SqliteSyncProjection::new(Arc::clone(&src_lib)).with_characters_dir(src_chars_dir.clone());
+    assert!(src_proj.owns_sync_path("default-user/characters/Alice.png"));
+    assert!(
+        !src_proj.owns_sync_path("default-user/characters/Alice/happy.png"),
+        "sprite subpaths under characters/<name>/ MUST NOT be owned by SQLite projection"
+    );
+    assert!(!src_proj.owns_sync_path("default-user/characters/notes.txt"));
+
+    let src_repo = SqliteCharacterRepository::new(
+        Arc::clone(&src_lib),
+        src_chars_dir.clone(),
+        src_default_avatar,
+        Arc::new(NoopAvatarProcessor),
+    );
+    let card_v1 = serde_json::json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alice",
+        "description": "v1 description",
+        "data": { "name": "Alice", "description": "v1 description" }
+    })
+    .to_string();
+    src_repo
+        .create_with_avatar("Alice", &card_v1, None, None)
+        .await
+        .expect("create Alice");
+    let card_v2 = serde_json::json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alice",
+        "description": "v2 sqlite-edited description",
+        "data": { "name": "Alice", "description": "v2 sqlite-edited description" }
+    })
+    .to_string();
+    src_repo
+        .write_character_card_json("Alice", &card_v2, None, None)
+        .await
+        .expect("edit Alice metadata in SQLite only");
+
+    // Disk avatar PNG on source remains pure avatar with zero chara/ccv3 chunks.
+    assert!(
+        read_character_data_from_png(&fs::read(src_chars_dir.join("Alice.png")).unwrap()).is_err()
+    );
+
+    // Push projection encodes authoritative SQLite card into chara + ccv3 PNG chunks.
+    let projected = src_proj
+        .project_selected(&|rel| rel == "default-user/characters/Alice.png", true)
+        .expect("project character");
+    assert_eq!(projected.len(), 1);
+    assert_eq!(
+        projected[0].relative_path,
+        "default-user/characters/Alice.png"
+    );
+    let scanned = src_proj
+        .scan_selected_metadata(&|rel| rel == "default-user/characters/Alice.png", true)
+        .expect("scan character metadata");
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].size_bytes, projected[0].bytes.len() as u64);
+    assert_eq!(scanned[0].modified_ms, projected[0].modified_ms);
+    let on_demand = src_proj
+        .read_projected_file("default-user/characters/Alice.png", true)
+        .expect("read projected character")
+        .expect("Alice projected file");
+    assert_eq!(on_demand.bytes, projected[0].bytes);
+    assert_eq!(on_demand.modified_ms, projected[0].modified_ms);
+
+    let wire_chunks =
+        read_text_chunks_from_png(&projected[0].bytes).expect("read projected chunks");
+    assert!(wire_chunks.iter().any(|c| c.keyword == "chara"));
+    assert!(wire_chunks.iter().any(|c| c.keyword == "ccv3"));
+    let wire_card: serde_json::Value =
+        serde_json::from_str(&read_character_data_from_png(&projected[0].bytes).unwrap()).unwrap();
+    assert_eq!(
+        wire_card["data"]["description"],
+        "v2 sqlite-edited description"
+    );
+
+    // Pull: incoming SillyTavern PNG updates destination SQLite and writes pure avatar PNG on disk.
+    let dst_dir = tempfile::tempdir().expect("dst tempdir");
+    let dst_lib = SqliteLibrary::open(dst_dir.path()).expect("open dst sqlite");
+    let dst_chars_dir = dst_dir.path().join("default-user").join("characters");
+    let dst_proj =
+        SqliteSyncProjection::new(Arc::clone(&dst_lib)).with_characters_dir(dst_chars_dir.clone());
+
+    let incoming_png = write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &card_v2).unwrap();
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/characters/Alice.png".to_string(),
+                bytes: incoming_png,
+                modified_ms: 9_876,
+            }],
+            true,
+        )
+        .expect("apply character upsert");
+
+    let dst_disk_png = fs::read(dst_chars_dir.join("Alice.png")).expect("read dst disk avatar");
+    assert!(
+        read_character_data_from_png(&dst_disk_png).is_err(),
+        "pulled disk avatar PNG must be stripped of chara/ccv3 chunks"
+    );
+    let (dst_name, dst_card_json, dst_updated): (String, String, i64) = dst_lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT name, full_card_json, updated_at_ms FROM characters WHERE avatar = 'Alice.png'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read dst char", e))
+        })
+        .unwrap();
+    assert_eq!(dst_name, "Alice");
+    assert_eq!(dst_updated, 9_876);
+    let dst_parsed: serde_json::Value = serde_json::from_str(&dst_card_json).unwrap();
+    assert_eq!(
+        dst_parsed["data"]["description"],
+        "v2 sqlite-edited description"
+    );
+
+    // Delete: removes both SQLite row and disk avatar PNG cleanly.
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Delete {
+                relative_path: "default-user/characters/Alice.png".to_string(),
+            }],
+            true,
+        )
+        .expect("apply character delete");
+    assert!(!dst_chars_dir.join("Alice.png").exists());
+    let remaining: i64 = dst_lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM characters WHERE avatar = 'Alice.png'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count dst chars", e))
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+fn make_colored_avatar_png(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(width, height);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgba([
+            r.wrapping_add((x % 17) as u8),
+            g.wrapping_add((y % 23) as u8),
+            b,
+            255,
+        ]);
+    }
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .expect("encode colored png");
+    out
+}
+
+fn make_character_card_png(avatar_png: &[u8], name: &str, desc: &str) -> Vec<u8> {
+    let card_json = serde_json::json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": name,
+        "data": {
+            "name": name,
+            "description": desc,
+            "first_mes": format!("Hello from {name} ({desc})"),
+        }
+    })
+    .to_string();
+    crate::png_card_metadata::write_character_data_to_png(avatar_png, &card_json)
+        .expect("embed card json in png")
+}
+
+fn seed_approved_character_script(
+    lib: &SqliteLibrary,
+    owner: &str,
+    script_id: &str,
+    content: &str,
+) {
+    let content_sha = tt_domain::models::script::compute_script_sha256(content);
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO scripts (
+                scope_kind, owner_id, id, name, enabled, content, content_sha256,
+                approved_sha256, updated_at_ms
+             ) VALUES ('character', ?1, ?2, 'Local Approved', 1, ?3, ?4, ?4, 1000)",
+            params![owner, script_id, content, &content_sha],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed script", e))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
+             VALUES ('character', ?1, 1000)",
+            [owner],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed script state", e))?;
+        Ok(())
+    })
+    .expect("seed approved character script");
+}
+
+#[test]
+fn character_sync_replace_wipes_old_scripts_approvals_and_seed_state() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
+
+    let card_a = make_character_card_png(&make_colored_avatar_png(2, 2, 10, 20, 30), "Alice", "v1");
+    proj.apply_mutations(
+        &[SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+            bytes: card_a,
+            modified_ms: 1_000,
+        }],
+        true,
+    )
+    .expect("initial upsert");
+    seed_approved_character_script(&lib, "Alice", "s1", "console.log('trusted-v1');");
+
+    // Remote overwrites `Alice.png` with another character card without syncing scripts.
+    let card_b = make_character_card_png(
+        &make_colored_avatar_png(2, 2, 200, 10, 10),
+        "Alice",
+        "impostor-v2",
+    );
+    proj.apply_mutations(
+        &[SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+            bytes: card_b,
+            modified_ms: 2_000,
+        }],
+        true,
+    )
+    .expect("overwrite upsert");
+
+    let (scripts_count, seed_count): (i64, i64) = lib
+        .with_read(|conn| {
+            let s = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'Alice'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count scripts", e))?;
+            let st = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = 'Alice'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count seed", e))?;
+            Ok((s, st))
+        })
+        .unwrap();
+    assert_eq!(
+        scripts_count, 0,
+        "Sync overwrite MUST wipe prior character scripts & approvals"
+    );
+    assert_eq!(
+        seed_count, 0,
+        "Sync overwrite MUST wipe prior character seed state"
+    );
+}
+
+#[test]
+fn character_sync_delete_and_recreate_wipes_orphan_scripts_and_seed_state() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
+
+    let card_v1 =
+        make_character_card_png(&make_colored_avatar_png(2, 2, 10, 20, 30), "Alice", "v1");
+    proj.apply_mutations(
+        &[SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+            bytes: card_v1,
+            modified_ms: 1_000,
+        }],
+        true,
+    )
+    .unwrap();
+    seed_approved_character_script(&lib, "Alice", "s1", "console.log('old');");
+
+    // Delete via Sync: must immediately clear scripts and seed state too.
+    proj.apply_mutations(
+        &[SyncProjectedMutation::Delete {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+        }],
+        true,
+    )
+    .unwrap();
+
+    let (after_del_scripts, after_del_seed): (i64, i64) = lib
+        .with_read(|conn| {
+            let s = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'Alice'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count scripts", e))?;
+            let st = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = 'Alice'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count seed", e))?;
+            Ok((s, st))
+        })
+        .unwrap();
+    assert_eq!(
+        after_del_scripts, 0,
+        "Sync delete must not leave orphan scripts"
+    );
+    assert_eq!(
+        after_del_seed, 0,
+        "Sync delete must not leave orphan seed state"
+    );
+
+    // Recreate same-name character via Sync: stays completely clean with zero inherited scripts/seed state.
+    let card_v2 = make_character_card_png(
+        &make_colored_avatar_png(2, 2, 50, 200, 50),
+        "Alice",
+        "v2-fresh",
+    );
+    proj.apply_mutations(
+        &[SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+            bytes: card_v2,
+            modified_ms: 2_000,
+        }],
+        true,
+    )
+    .unwrap();
+    let count: i64 = lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'Alice'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count scripts", e))
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn character_and_script_same_batch_preserves_remote_scripts_without_inheriting_approval_in_either_order()
+ {
+    use tt_adapter_storage_core::sqlite::migration::sha256_hex;
+
+    let script_owner_hash = sha256_hex(b"Alice");
+    let script_rel_path = format!(
+        "_tauritavern/extension-store/.tauritavern/scripts/character/{script_owner_hash}.json"
+    );
+    let script_content = "console.log('same-content-as-old-approved');";
+    let script_doc = serde_json::json!({
+        "version": 1,
+        "scopeKind": "character",
+        "ownerId": "Alice",
+        "seededAtMs": 5555,
+        "scripts": [
+            {
+                "id": "s1",
+                "isFolder": false,
+                "name": "Synced Script",
+                "enabled": true,
+                "content": script_content,
+                "updatedAtMs": 5555
+            }
+        ]
+    });
+    let script_bytes = serde_json::to_vec(&script_doc).unwrap();
+    let new_card = make_character_card_png(
+        &make_colored_avatar_png(2, 2, 10, 150, 240),
+        "Alice",
+        "replacement-card",
+    );
+
+    // Run both input mutation orders: [Script, Character] AND [Character, Script].
+    for script_first in [true, false] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
+
+        let old_card = make_character_card_png(
+            &make_colored_avatar_png(2, 2, 200, 20, 20),
+            "Alice",
+            "old-card",
+        );
+        proj.apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/characters/Alice.png".to_string(),
+                bytes: old_card,
+                modified_ms: 1_000,
+            }],
+            true,
+        )
+        .unwrap();
+        // Locally approve exact same `(id="s1", content)` under the OLD character.
+        seed_approved_character_script(&lib, "Alice", "s1", script_content);
+
+        let char_mut = SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+            bytes: new_card.clone(),
+            modified_ms: 5_555,
+        };
+        let script_mut = SyncProjectedMutation::Upsert {
+            relative_path: script_rel_path.clone(),
+            bytes: script_bytes.clone(),
+            modified_ms: 5_555,
+        };
+        let batch = if script_first {
+            vec![script_mut, char_mut]
+        } else {
+            vec![char_mut, script_mut]
+        };
+
+        proj.apply_mutations(&batch, true)
+            .expect("same-batch character + script sync succeeds");
+
+        let row: (String, Option<String>) = lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT content, approved_sha256
+                     FROM scripts
+                     WHERE scope_kind = 'character' AND owner_id = 'Alice' AND id = 's1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| {
+                    tt_adapter_storage_core::sqlite::map_sqlite_error("read synced script", e)
+                })
+            })
+            .expect("remote script from the same batch MUST be preserved");
+        assert_eq!(row.0, script_content);
+        assert_eq!(
+            row.1, None,
+            "same-batch character overwrite MUST NOT let new character inherit old approved_sha256 (script_first={script_first})"
+        );
+    }
+}
+
+#[test]
+fn character_sync_mid_batch_avatar_failure_blocks_projection_and_recovers_full_batch() {
+    use crate::png_card_metadata::strip_character_data_from_png;
+    use crate::repositories::character_avatar_outbox::test_hooks::ScopedAvatarPublishFailure;
+    use crate::repositories::export_character_structured_files;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+
+    let avatar_alice = make_colored_avatar_png(2, 2, 240, 20, 20);
+    let avatar_bob = make_colored_avatar_png(2, 2, 20, 240, 20);
+    let avatar_carol = make_colored_avatar_png(2, 2, 20, 20, 240);
+
+    let batch = vec![
+        SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Alice.png".to_string(),
+            bytes: make_character_card_png(&avatar_alice, "Alice", "desc-a"),
+            modified_ms: 1_000,
+        },
+        SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Bob.png".to_string(),
+            bytes: make_character_card_png(&avatar_bob, "Bob", "desc-b"),
+            modified_ms: 1_000,
+        },
+        SyncProjectedMutation::Upsert {
+            relative_path: "default-user/characters/Carol.png".to_string(),
+            bytes: make_character_card_png(&avatar_carol, "Carol", "desc-c"),
+            modified_ms: 1_000,
+        },
+    ];
+
+    // Fail the 2nd avatar (`Bob.png`) persistently!
+    let _fail_bob = ScopedAvatarPublishFailure::persistent(
+        chars_dir.join("Bob.png"),
+        "simulated mid-batch disk error",
+    );
+
+    let err = proj
+        .apply_mutations(&batch, true)
+        .expect_err("mid-batch avatar failure must return error");
+    assert!(err.to_string().contains("Bob.png"), "{err}");
+
+    // `Alice.png` was published & cleared; `Bob.png` and `Carol.png` remain durably pending.
+    assert!(chars_dir.join("Alice.png").is_file());
+    assert!(!chars_dir.join("Bob.png").exists());
+    assert!(!chars_dir.join("Carol.png").exists());
+
+    // While `Bob`/`Carol` remain unpublished, ALL projection/scan/read/backup paths MUST fail
+    // closed instead of emitting PLACEHOLDER_AVATAR_PNG or pushing corrupted combos to peers!
+    assert!(
+        proj.scan_selected_metadata(&|p| p.starts_with("default-user/characters/"), true)
+            .is_err(),
+        "scan_selected_metadata MUST block projection while avatars are pending"
+    );
+    assert!(
+        proj.project_selected(&|p| p.starts_with("default-user/characters/"), true)
+            .is_err(),
+        "project_selected MUST block projection while avatars are pending"
+    );
+    assert!(
+        proj.read_projected_file("default-user/characters/Bob.png", true)
+            .is_err(),
+        "read_projected_file MUST block projection while Bob.png is pending"
+    );
+    assert!(
+        export_character_structured_files(&lib, &chars_dir).is_err(),
+        "user backup export MUST block while avatars are pending"
+    );
+
+    // Lift failure and simulate restart with a fresh `SqliteSyncProjection`.
+    drop(_fail_bob);
+    let restarted_proj =
+        SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+    let scanned = restarted_proj
+        .scan_selected_metadata(&|p| p.starts_with("default-user/characters/"), true)
+        .expect("restarted projection automatically recovers all remaining avatars");
+    assert_eq!(scanned.len(), 3);
+
+    // All three avatars on disk now match their exact pure avatar bytes (never placeholder!).
+    assert_eq!(
+        fs::read(chars_dir.join("Alice.png")).unwrap(),
+        strip_character_data_from_png(&avatar_alice).unwrap()
+    );
+    assert_eq!(
+        fs::read(chars_dir.join("Bob.png")).unwrap(),
+        strip_character_data_from_png(&avatar_bob).unwrap()
+    );
+    assert_eq!(
+        fs::read(chars_dir.join("Carol.png")).unwrap(),
+        strip_character_data_from_png(&avatar_carol).unwrap()
+    );
+}
+
+#[test]
+fn character_sync_scan_metadata_streams_without_retaining_all_png_bytes_and_matches_read() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
+
+    // Create 12 distinct high-entropy character PNGs to verify streaming scan matches on-demand read
+    // byte-for-byte in size and modified_ms without retaining Vec<SyncProjectedFile>.
+    let mut mutations = Vec::new();
+    for i in 0..12u8 {
+        let avatar = make_colored_avatar_png(64, 64, i * 19, i * 11, i * 7);
+        let name = format!("StreamHero_{i:02}");
+        let card = make_character_card_png(&avatar, &name, &"lore ".repeat(200));
+        mutations.push(SyncProjectedMutation::Upsert {
+            relative_path: format!("default-user/characters/{name}.png"),
+            bytes: card,
+            modified_ms: 10_000 + u64::from(i),
+        });
+    }
+    proj.apply_mutations(&mutations, true)
+        .expect("apply 12 characters");
+
+    let scanned = proj
+        .scan_selected_metadata(&|p| p.starts_with("default-user/characters/"), true)
+        .expect("stream scan metadata");
+    assert_eq!(scanned.len(), 12);
+
+    for entry in &scanned {
+        let on_demand = proj
+            .read_projected_file(&entry.relative_path, true)
+            .expect("read projected file")
+            .expect("entry exists");
+        assert_eq!(
+            entry.size_bytes,
+            on_demand.bytes.len() as u64,
+            "streamed scan size must match on-demand read byte-for-byte for {}",
+            entry.relative_path
+        );
+        assert_eq!(entry.modified_ms, on_demand.modified_ms);
+    }
+}
+
+#[test]
+fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_disk_mutation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let chars_dir = temp.path().join("default-user").join("characters");
+
+    let avatar_v1 = make_colored_avatar_png(32, 32, 200, 30, 30);
+    let avatar_v2 = make_colored_avatar_png(48, 48, 20, 210, 80);
+    let char_png_v1 = make_character_card_png(&avatar_v1, "CacheHero", "Initial lore");
+
+    let world_entry_content = "Ancient stone castle on the cliff.";
+    let world_entry_sha =
+        tt_adapter_storage_core::sqlite::migration::sha256_hex(world_entry_content.as_bytes());
+    let world_json_v1 = serde_json::to_vec(&serde_json::json!({
+        "entries": {
+            "0": {
+                "uid": 0,
+                "key": ["castle"],
+                "content": world_entry_content,
+                "comment": "Castle",
+                "disable": false
+            }
+        }
+    }))
+    .unwrap();
+    let world_l1_v1 = serde_json::to_vec(&serde_json::json!({
+        "entries": {
+            "0": {
+                "l1Card": "Ancient cliffside castle summary",
+                "l1Source": "manual",
+                "l1ContentSha256": world_entry_sha
+            }
+        }
+    }))
+    .unwrap();
+    let preset_json_v1 = serde_json::to_vec(&serde_json::json!({
+        "name": "MyPreset",
+        "temperature": 0.8
+    }))
+    .unwrap();
+    let scripts_json_v1 = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "scopeKind": "global",
+        "ownerId": "",
+        "scripts": [{
+            "id": "sc-1",
+            "name": "Helper",
+            "enabled": true,
+            "content": "console.log('v1');",
+            "displayOrder": 0,
+            "updatedAtMs": 5000
+        }]
+    }))
+    .unwrap();
+    let chat_state_v1 = serde_json::to_vec(&serde_json::json!({
+        "variables": { "hp": 100 },
+        "sceneWorkingSet": {},
+        "createdAtMs": 6000
+    }))
+    .unwrap();
+    let empty_manifest_only = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "stateId": "state-empty"
+    }))
+    .unwrap();
+
+    {
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let proj =
+            SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+        proj.apply_mutations(
+            &[
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/characters/CacheHero.png".to_string(),
+                    bytes: char_png_v1,
+                    modified_ms: 4_000,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/worlds/LoreBook.json".to_string(),
+                    bytes: world_json_v1,
+                    modified_ms: 4_100,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/worlds/.tauritavern/LoreBook.l1.json".to_string(),
+                    bytes: world_l1_v1,
+                    modified_ms: 4_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/OpenAI Settings/MyPreset.json".to_string(),
+                    bytes: preset_json_v1,
+                    modified_ms: 4_300,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/extension-store/.tauritavern/scripts/global.json"
+                        .to_string(),
+                    bytes: scripts_json_v1,
+                    modified_ms: 4_400,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path:
+                        "_tauritavern/agent-workspaces/chats/ws1/persistent-states/st1/state.json"
+                            .to_string(),
+                    bytes: chat_state_v1,
+                    modified_ms: 4_500,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/agent-workspaces/chats/ws1/persistent-states/state-empty/manifest.json".to_string(),
+                    bytes: empty_manifest_only,
+                    modified_ms: 4_600,
+                },
+            ],
+            true,
+        )
+        .expect("seed all 6 cached domains");
+
+        // Scan #1: Cold cache — computes all 6 domains (+ omitted manifest-only chat state) and
+        // persists `projected_size` + `projected_sha256` to `sync_projection_meta_cache`.
+        let scan1 = proj
+            .scan_selected_metadata(&|_| true, true)
+            .expect("scan 1");
+        let (hits1, misses1) = proj.last_scan_cache_stats();
+        assert_eq!(hits1, 0, "cold scan should have 0 cache hits");
+        assert!(
+            misses1 >= 7,
+            "cold scan must miss all 6 domains + omitted row, got {misses1}"
+        );
+
+        for entry in &scan1 {
+            let file = proj
+                .read_projected_file(&entry.relative_path, true)
+                .unwrap()
+                .expect("projected file exists");
+            assert_eq!(
+                entry.size_bytes,
+                file.bytes.len() as u64,
+                "cold scan size mismatch for {}",
+                entry.relative_path
+            );
+        }
+
+        let cached_sha_count: i64 = lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sync_projection_meta_cache WHERE is_omitted = 0 AND LENGTH(projected_sha256) = 64",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count cached sha256 rows", e))
+            })
+            .unwrap();
+        assert_eq!(cached_sha_count, 6);
+    }
+
+    // Reopen SQLite from scratch (simulating app restart): Scan #2 MUST hit 100% cache!
+    let lib = SqliteLibrary::open(temp.path()).expect("reopen sqlite");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+    let scan2 = proj
+        .scan_selected_metadata(&|_| true, true)
+        .expect("scan 2");
+    let (hits2, misses2) = proj.last_scan_cache_stats();
+    assert_eq!(
+        misses2, 0,
+        "warm scan after reopen MUST achieve 0 cache misses (zero double serialization)"
+    );
+    assert!(hits2 >= 7, "expected >= 7 cache hits, got {hits2}");
+    for entry in &scan2 {
+        let file = proj
+            .read_projected_file(&entry.relative_path, true)
+            .unwrap()
+            .expect("projected file exists");
+        assert_eq!(
+            entry.size_bytes,
+            file.bytes.len() as u64,
+            "warm scan size mismatch for {}",
+            entry.relative_path
+        );
+    }
+
+    // Mutate preset via raw SQL (trigger must auto-purge ONLY the preset cache row!) AND replace
+    // the character's physical avatar PNG on disk (disk stat fingerprint must invalidate ONLY the
+    // character cache entry!).
+    lib.with_tx(|tx| {
+        tx.execute(
+            "UPDATE presets SET raw_json = '{\"name\":\"MyPreset\",\"temperature\":0.99,\"extra\":\"longer\"}', revision = 2 WHERE name = 'MyPreset'",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("update preset raw", e))?;
+        Ok(())
+    })
+    .unwrap();
+    let stripped_v2 = crate::png_card_metadata::strip_character_data_from_png(&avatar_v2).unwrap();
+    std::fs::write(chars_dir.join("CacheHero.png"), &stripped_v2).unwrap();
+
+    let scan3 = proj
+        .scan_selected_metadata(&|_| true, true)
+        .expect("scan 3");
+    let (hits3, misses3) = proj.last_scan_cache_stats();
+    assert_eq!(
+        misses3, 2,
+        "ONLY the mutated preset + disk-updated character should miss cache, got hits={hits3} misses={misses3}"
+    );
+    assert!(hits3 >= 5, "untouched domains must remain cache hits");
+    for entry in &scan3 {
+        let file = proj
+            .read_projected_file(&entry.relative_path, true)
+            .unwrap()
+            .expect("projected file exists");
+        assert_eq!(
+            entry.size_bytes,
+            file.bytes.len() as u64,
+            "post-mutation scan size mismatch for {}",
+            entry.relative_path
+        );
+    }
+}
+
+#[test]
+fn e1_apply_mutations_streams_staged_files_coalesces_and_rejects_symlink_staged_paths() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
+
+    let staging_dir = temp.path().join("staged");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+
+    let avatar = make_colored_avatar_png(16, 16, 10, 90, 200);
+    let char_png = make_character_card_png(&avatar, "StagedHero", "Staged card description");
+    let staged_char = staging_dir.join("0001.bin");
+    let staged_preset_old = staging_dir.join("0002.bin");
+    let staged_preset_new = staging_dir.join("0003.bin");
+    let staged_deleted = staging_dir.join("0004.bin");
+
+    std::fs::write(&staged_char, &char_png).unwrap();
+    std::fs::write(
+        &staged_preset_old,
+        b"not valid json (must be skipped by coalescing)",
+    )
+    .unwrap();
+    std::fs::write(&staged_preset_new, br#"{"name":"CleanPreset","temp":0.5}"#).unwrap();
+    std::fs::write(&staged_deleted, b"deleted before apply (must be skipped)").unwrap();
+
+    proj.apply_mutations(
+        &[
+            SyncProjectedMutation::UpsertStaged {
+                relative_path: "default-user/characters/StagedHero.png".to_string(),
+                staged_path: staged_char,
+                staged_reader: None,
+                modified_ms: 1_000,
+            },
+            SyncProjectedMutation::UpsertStaged {
+                relative_path: "default-user/OpenAI Settings/CleanPreset.json".to_string(),
+                staged_path: staged_preset_old,
+                staged_reader: None,
+                modified_ms: 1_000,
+            },
+            SyncProjectedMutation::UpsertStaged {
+                relative_path: "default-user/OpenAI Settings/CleanPreset.json".to_string(),
+                staged_path: staged_preset_new,
+                staged_reader: None,
+                modified_ms: 2_000,
+            },
+            SyncProjectedMutation::UpsertStaged {
+                relative_path: "default-user/OpenAI Settings/DropMe.json".to_string(),
+                staged_path: staged_deleted,
+                staged_reader: None,
+                modified_ms: 1_000,
+            },
+            SyncProjectedMutation::Delete {
+                relative_path: "default-user/OpenAI Settings/DropMe.json".to_string(),
+            },
+        ],
+        true,
+    )
+    .expect("apply staged mutations with coalescing");
+
+    let hero = proj
+        .read_projected_file("default-user/characters/StagedHero.png", true)
+        .unwrap()
+        .expect("staged character applied");
+    assert!(
+        crate::png_card_metadata::read_character_data_from_png(&hero.bytes)
+            .unwrap()
+            .contains("Staged card description")
+    );
+    let preset = proj
+        .read_projected_file("default-user/OpenAI Settings/CleanPreset.json", true)
+        .unwrap()
+        .expect("coalesced staged preset applied");
+    assert!(String::from_utf8_lossy(&preset.bytes).contains("0.5"));
+    assert!(
+        proj.read_projected_file("default-user/OpenAI Settings/DropMe.json", true)
+            .unwrap()
+            .is_none()
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = temp.path().join("outside.json");
+        std::fs::write(&outside, br#"{"name":"SymlinkTrap"}"#).unwrap();
+        let link = staging_dir.join("evil-link.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = proj
+            .apply_mutations(
+                &[SyncProjectedMutation::UpsertStaged {
+                    relative_path: "default-user/OpenAI Settings/SymlinkTrap.json".to_string(),
+                    staged_path: link,
+                    staged_reader: None,
+                    modified_ms: 3_000,
+                }],
+                true,
+            )
+            .expect_err("symlink staged_path MUST be refused");
+        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+
+        // P1-04: FIFO staged_path MUST be refused non-blockingly without hanging SQLite tx.
+        let fifo_path = staging_dir.join("evil-fifo.bin");
+        let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated and points to a fresh path inside tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_err = proj
+            .apply_mutations(
+                &[SyncProjectedMutation::UpsertStaged {
+                    relative_path: "default-user/OpenAI Settings/FifoTrap.json".to_string(),
+                    staged_path: fifo_path,
+                    staged_reader: None,
+                    modified_ms: 3_001,
+                }],
+                true,
+            )
+            .expect_err("FIFO staged_path MUST be refused immediately");
+        assert!(
+            matches!(fifo_err, DomainError::InvalidData(_)),
+            "{fifo_err:?}"
+        );
+    }
+}
+
+#[test]
+fn e1_projection_meta_cache_skips_stale_backfill_when_mutation_epoch_advances() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+    // Capture epoch before a concurrent write mutates the database.
+    let stale_epoch = lib.mutation_epoch();
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+             VALUES ('openai', 'EpochPreset', '{\"name\":\"EpochPreset\",\"temp\":0.8}', 'sha-v2', 2, 2000)",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed epoch preset", e))?;
+        Ok(())
+    })
+    .expect("concurrent write advances mutation_epoch");
+    assert!(lib.mutation_epoch() > stale_epoch);
+
+    // Attempt to backfill a stale cache entry computed at `stale_epoch` -> MUST be silently skipped.
+    super::meta_cache::persist_projection_cache_updates(
+        &lib,
+        stale_epoch,
+        &[super::meta_cache::ProjectionCacheUpdate {
+            relative_path: "default-user/OpenAI Settings/EpochPreset.json".to_string(),
+            domain: super::meta_cache::DOMAIN_PRESET,
+            scope_key: "EpochPreset".to_string(),
+            source_fingerprint: "stale-fp".to_string(),
+            projected_size: 999_999,
+            projected_sha256: "0".repeat(64),
+            is_omitted: false,
+        }],
+    );
+
+    let cached_rows: i64 = lib
+        .with_read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM sync_projection_meta_cache", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count cache", e))
+        })
+        .unwrap();
+    assert_eq!(
+        cached_rows, 0,
+        "stale cache backfill after mutation_epoch advance MUST NOT write rows"
     );
 }

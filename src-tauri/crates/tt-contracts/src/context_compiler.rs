@@ -38,6 +38,39 @@ pub struct ExtensionPromptDto {
     pub scan: bool,
 }
 
+fn deserialize_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::String(text) => Ok(text),
+        Value::Number(num) => Ok(num.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected string or number uid, got {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcedWorldInfoEntryDto {
+    pub world: String,
+    #[serde(deserialize_with = "deserialize_string_or_number")]
+    pub uid: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMetadataOverridesDto {
+    #[serde(default, alias = "system_prompt")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub scenario: Option<String>,
+    #[serde(default, alias = "mes_example")]
+    pub mes_example: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompileChatContextResultDto {
@@ -56,4 +89,6 @@ pub struct CompileChatContextResultDto {
     pub next_scene_working_set: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub committed_scopes: Vec<CommittedScopeUpdateDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_tool_definitions: Vec<Value>,
 }

@@ -11,7 +11,6 @@ import {
     substituteParamsExtended,
 } from '../script.js';
 import { debounce, delay, getStringHash } from './utils.js';
-import { decodeTextTokens, getTokenizerBestMatch } from './tokenizers.js';
 import { power_user } from './power-user.js';
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
@@ -515,21 +514,27 @@ export function saveLogprobsForActiveMessage(logprobs, continueFrom) {
         return;
     }
 
-    // NovelAI only returns token IDs in logprobs data; convert to text tokens in-place
-    if (getGeneratingApi() === 'novel') {
-        convertTokenIdLogprobsToText(logprobs);
+    const api = getGeneratingApi();
+    if (api === 'novel') {
+        console.warn('NovelAI logprobs token-ID decoding is not supported because NovelAI text generation was removed from TauriTavern.');
+        return;
     }
 
     const msgId = chat.length - 1;
+    const message = chat[msgId];
+    if (!message) {
+        return;
+    }
+
     /** @type {MessageLogprobData} */
     const data = {
         created: new Date().getTime(),
-        api: getGeneratingApi(),
+        api,
         messageId: msgId,
-        swipeId: chat[msgId].swipe_id,
+        swipeId: message.swipe_id,
         messageLogprobs: logprobs,
         continueFrom,
-        hash: getMessageHash(chat[msgId]),
+        hash: getMessageHash(message),
     };
 
     state.messageLogprobs.set(data.hash, data);
@@ -566,41 +571,6 @@ function getActiveMessageLogprobData() {
 
     const hash = getMessageHash(chat[chat.length - 1]);
     return state.messageLogprobs.get(hash) || null;
-}
-
-
-/**
- * convertLogprobTokenIdsToText replaces token IDs in logprobs data with text tokens,
- * for APIs that return token IDs instead of text tokens, to wit: NovelAI.
- *
- * @param {TokenLogprobs[]} input - logprobs data with numeric token IDs
- */
-function convertTokenIdLogprobsToText(input) {
-    const api = getGeneratingApi();
-    if (api !== 'novel') {
-        // should have been checked by the caller
-        throw new Error('convertTokenIdLogprobsToText should only be called for NovelAI');
-    }
-
-    const tokenizerId = getTokenizerBestMatch(api);
-
-    /** @type {any[]} Flatten unique token IDs across all logprobs */
-    const tokenIds = Array.from(new Set(input.flatMap(logprobs =>
-        logprobs.topLogprobs.map(([token]) => token).concat(logprobs.token),
-    )));
-
-    // Submit token IDs to tokenizer to get token text, then build ID->text map
-    // noinspection JSCheckFunctionSignatures - mutates input in-place
-    const { chunks } = decodeTextTokens(tokenizerId, tokenIds);
-    const tokenIdText = new Map(tokenIds.map((id, i) => [id, chunks[i]]));
-
-    // Fixup logprobs data with token text
-    input.forEach(logprobs => {
-        logprobs.token = tokenIdText.get(logprobs.token);
-        logprobs.topLogprobs = logprobs.topLogprobs.map(([token, logprob]) =>
-            [tokenIdText.get(token), logprob],
-        );
-    });
 }
 
 export function initLogprobs() {

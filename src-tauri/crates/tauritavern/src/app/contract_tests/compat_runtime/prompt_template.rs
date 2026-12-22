@@ -542,10 +542,10 @@ async fn agent_output_side_effect_failure_halts_in_partial_success_with_exact_sw
         fixture.chat_repository.clone(),
         fixture.chat_repository.clone(),
     ));
-    let chat_commit_service = Arc::new(ChatCommitService::new(
-        fixture.chat_repository.clone(),
-        chat_history_coordinator,
-    ));
+    let chat_commit_service = Arc::new(
+        ChatCommitService::new(fixture.chat_repository.clone(), chat_history_coordinator)
+            .with_host_scope_coordinator(fixture.host_scope_coordinator.clone()),
+    );
     let group_id = "grp_exact_swipe_test";
     let group_jsonl = [
         json!({ "chat_metadata": { "integrity": "g-int-1" } }).to_string(),

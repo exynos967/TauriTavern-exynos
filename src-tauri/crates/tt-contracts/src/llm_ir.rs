@@ -2,7 +2,7 @@
 //! and readable request/response inspection logs.
 //!
 //! Having one canonical representation eliminates ad-hoc OpenAI-shape JSON assembly
-//! across `agent_model_gateway`, `chat_completion_service`, `tt-adapter-provider-http`,
+//! across `agent_model_gateway`, `chat_completion_service`, `tt-adapter-llm-http`,
 //! and `llm_api_logs::readable`.
 
 use std::collections::BTreeSet;
@@ -129,6 +129,36 @@ pub struct CanonicalToolCall {
 }
 
 impl CanonicalToolCall {
+    /// Return a trimmed non-empty signature slice if present.
+    pub fn trimmed_signature(&self) -> Option<&str> {
+        self.signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Promote a valid non-empty string `signature` out of `extra` into the strongly-typed
+    /// `signature` field so callers never retain duplicate/shadow signature keys in `extra`.
+    pub fn promote_signature_from_extra(&mut self) {
+        let Some(raw_sig) = self.extra.get("signature") else {
+            return;
+        };
+        match raw_sig {
+            Value::String(text) if !text.trim().is_empty() => {
+                let Some(Value::String(owned)) = self.extra.remove("signature") else {
+                    return;
+                };
+                if self.signature.is_none() {
+                    self.signature = Some(owned);
+                }
+            }
+            Value::Null if self.signature.is_some() => {
+                self.extra.remove("signature");
+            }
+            _ => {}
+        }
+    }
+
     /// Encode into an OpenAI-format `tool_calls` entry, preserving extra metadata fields.
     pub fn into_openai_value(self) -> Value {
         let mut object = Map::new();
@@ -179,15 +209,15 @@ impl CanonicalToolCall {
                 "a tool call function holds only name and arguments, not `{key}`"
             ));
         }
-        let signature = non_empty_str(object.get("signature")).map(str::to_string);
-
-        Ok(Self {
+        let mut call = Self {
             id,
             name,
             arguments,
-            signature,
+            signature: None,
             extra: object,
-        })
+        };
+        call.promote_signature_from_extra();
+        Ok(call)
     }
 }
 
@@ -338,8 +368,12 @@ pub struct CanonicalMessage {
     pub role: CanonicalRole,
     pub name: Option<String>,
     pub parts: Vec<CanonicalContentPart>,
-    /// Explicit wire `content` override (e.g., empty string on tool results or explicit text+media array).
+    /// Explicit wire `content` override (e.g., empty string on tool results, explicit `null`,
+    /// empty `[]`, single plain-text array `[{"type":"text","text":"..."}]`, or text+media array).
     pub explicit_content: Option<Value>,
+    /// True when decoded from an OpenAI JSON object that omitted the `"content"` key entirely
+    /// (distinguishing absent `"content"` from explicit `"content": null` for lossless round-trip).
+    pub content_omitted: bool,
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<CanonicalToolCall>,
     pub tool_call_id: Option<String>,
@@ -355,6 +389,7 @@ impl CanonicalMessage {
             name: None,
             parts: Vec::new(),
             explicit_content: None,
+            content_omitted: false,
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -362,6 +397,284 @@ impl CanonicalMessage {
             native: Map::new(),
             extra: Map::new(),
         }
+    }
+
+    /// Promote canonical semantic fields (`name`, tool-result metadata on `Tool` messages,
+    /// and tool-call `signature`s) out of passthrough `extra` maps into their strongly-typed
+    /// IR fields, leaving malformed-type values in `extra` for downstream validation/passthrough.
+    pub fn promote_extra_fields(&mut self) {
+        match self.extra.get("name") {
+            Some(Value::String(_)) => {
+                if let Some(Value::String(name)) = self.extra.remove("name")
+                    && self.name.is_none()
+                {
+                    self.name = Some(name);
+                }
+            }
+            Some(Value::Null) => {
+                self.extra.remove("name");
+            }
+            _ => {}
+        }
+
+        if self.role == CanonicalRole::Tool {
+            let is_error = match self.extra.remove("is_error") {
+                Some(Value::Bool(flag)) => flag,
+                None | Some(Value::Null) => false,
+                Some(other) => {
+                    self.extra.insert("is_error".to_string(), other);
+                    false
+                }
+            };
+            let error_code = match self.extra.remove("error_code") {
+                Some(Value::String(code)) => Some(code),
+                None | Some(Value::Null) => None,
+                Some(other) => {
+                    self.extra.insert("error_code".to_string(), other);
+                    None
+                }
+            };
+            let structured = match self.extra.remove("structured") {
+                None | Some(Value::Null) => None,
+                Some(other) => Some(other),
+            };
+            let mut has_resource_refs = false;
+            let resource_refs = match self.extra.remove("resource_refs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
+                    has_resource_refs = !items.is_empty();
+                    items
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            Value::String(text) => Some(text),
+                            _ => None,
+                        })
+                        .collect()
+                }
+                Some(other) => {
+                    self.extra.insert("resource_refs".to_string(), other);
+                    Vec::new()
+                }
+            };
+
+            if is_error || error_code.is_some() || structured.is_some() || has_resource_refs {
+                match self.tool_result.as_mut() {
+                    Some(existing) => {
+                        existing.is_error |= is_error;
+                        if existing.error_code.is_none() {
+                            existing.error_code = error_code;
+                        }
+                        if existing.structured.is_none() {
+                            existing.structured = structured;
+                        }
+                        if existing.resource_refs.is_empty() && has_resource_refs {
+                            existing.resource_refs = resource_refs;
+                        }
+                    }
+                    None => {
+                        self.tool_result = Some(CanonicalToolResultMeta {
+                            is_error,
+                            error_code,
+                            structured,
+                            resource_refs,
+                        });
+                    }
+                }
+            }
+        }
+
+        for call in &mut self.tool_calls {
+            call.promote_signature_from_extra();
+        }
+    }
+
+    /// Losslessly decode one OpenAI-shape JSON message object into a [`CanonicalMessage`].
+    ///
+    /// Tolerates legacy/passthrough OpenAI shapes (defaulting missing/unrecognized roles
+    /// to [`CanonicalRole::User`] and preserving any unrecognized or non-standard fields
+    /// in `extra` / `explicit_content` so no metadata is silently lost).
+    pub fn from_openai_value(value: Value) -> Result<Self, String> {
+        let Value::Object(mut object) = value else {
+            return Err("message must be an object".to_string());
+        };
+
+        let role = object
+            .remove("role")
+            .and_then(|raw| match raw {
+                Value::String(role) => CanonicalRole::parse_str(&role),
+                _ => None,
+            })
+            .unwrap_or(CanonicalRole::User);
+
+        let tool_call_id = match object.remove("tool_call_id") {
+            Some(Value::String(value)) => Some(value),
+            None | Some(Value::Null) => None,
+            Some(other) => {
+                object.insert("tool_call_id".to_string(), other);
+                None
+            }
+        };
+
+        let reasoning_content = match object.remove("reasoning_content") {
+            Some(Value::String(value)) => Some(value),
+            None => None,
+            Some(other) => {
+                object.insert("reasoning_content".to_string(), other);
+                None
+            }
+        };
+
+        let (parts, explicit_content, content_omitted) = match object.remove("content") {
+            None => (Vec::new(), None, true),
+            Some(Value::Null) => (Vec::new(), Some(Value::Null), false),
+            Some(Value::String(text)) => (vec![CanonicalContentPart::Text(text)], None, false),
+            Some(Value::Array(items)) => {
+                let decoded: Vec<CanonicalContentPart> = items
+                    .iter()
+                    .cloned()
+                    .map(CanonicalContentPart::from_openai_value)
+                    .collect();
+                // Preserve explicit array wire shape whenever `encode_openai_content(decoded)`
+                // would collapse it (`[]` -> `null`, or `[{"type":"text","text":"..."}]` -> `"..."`).
+                let would_collapse = decoded.is_empty()
+                    || matches!(decoded.as_slice(), [CanonicalContentPart::Text(_)]);
+                let explicit = would_collapse.then_some(Value::Array(items));
+                (decoded, explicit, false)
+            }
+            Some(other) => (Vec::new(), Some(other), false),
+        };
+
+        let tool_calls = match object.remove("tool_calls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(raw_calls) => {
+                let calls = decode_openai_tool_calls_preserving_extra(&raw_calls);
+                if calls.is_empty()
+                    && !matches!(&raw_calls, Value::Array(items) if items.is_empty())
+                {
+                    object.insert("tool_calls".to_string(), raw_calls);
+                }
+                calls
+            }
+        };
+
+        let native = match object.remove("native") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map,
+            Some(other) => {
+                object.insert("native".to_string(), other);
+                Map::new()
+            }
+        };
+
+        let mut message = Self {
+            role,
+            name: None,
+            parts,
+            explicit_content,
+            content_omitted,
+            reasoning_content,
+            tool_calls,
+            tool_call_id,
+            tool_result: None,
+            native,
+            extra: object,
+        };
+        message.promote_extra_fields();
+        Ok(message)
+    }
+
+    pub fn trimmed_name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn trimmed_tool_call_id(&self) -> Option<&str> {
+        self.tool_call_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn signature(&self) -> Option<&str> {
+        non_empty_str(self.extra.get("signature"))
+    }
+
+    pub fn has_content(&self) -> bool {
+        self.explicit_content.is_some() || !self.parts.is_empty() || !self.content_omitted
+    }
+
+    pub fn has_array_content(&self) -> bool {
+        match &self.explicit_content {
+            Some(Value::Array(_)) => true,
+            Some(_) => false,
+            None => {
+                self.parts.len() > 1
+                    || matches!(self.parts.first(), Some(CanonicalContentPart::Raw(_)))
+            }
+        }
+    }
+
+    pub fn is_empty_text_or_absent(&self) -> bool {
+        match &self.explicit_content {
+            Some(Value::Null) => true,
+            Some(Value::String(text)) => text.is_empty(),
+            Some(_) => false,
+            None => match self.parts.as_slice() {
+                [] => true,
+                [CanonicalContentPart::Text(text)] => text.is_empty(),
+                _ => false,
+            },
+        }
+    }
+
+    pub fn effective_content_value(&self) -> Value {
+        self.explicit_content
+            .clone()
+            .unwrap_or_else(|| CanonicalContentPart::encode_openai_content(self.parts.clone()))
+    }
+
+    pub fn text_content(&self) -> String {
+        if let Some(explicit) = &self.explicit_content {
+            return match explicit {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Value::String(text) => Some(text.as_str()),
+                        Value::Object(obj) => obj
+                            .get("text")
+                            .or_else(|| obj.get("content"))
+                            .and_then(Value::as_str),
+                        _ => None,
+                    })
+                    .collect(),
+                other => other.to_string(),
+            };
+        }
+
+        let mut text = String::new();
+        for part in &self.parts {
+            match part {
+                CanonicalContentPart::Text(fragment) => text.push_str(fragment),
+                CanonicalContentPart::Raw(value) => match value {
+                    Value::String(fragment) => text.push_str(fragment),
+                    Value::Object(obj) => {
+                        if let Some(fragment) = obj
+                            .get("text")
+                            .or_else(|| obj.get("content"))
+                            .and_then(Value::as_str)
+                        {
+                            text.push_str(fragment);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        text
     }
 
     pub fn into_openai_value(self) -> Value {
@@ -376,10 +689,14 @@ impl CanonicalMessage {
         if let Some(name) = self.name {
             object.insert("name".to_string(), Value::String(name));
         }
-        let content = self
-            .explicit_content
-            .unwrap_or_else(|| CanonicalContentPart::encode_openai_content(self.parts));
-        object.insert("content".to_string(), content);
+        if let Some(content) = self.explicit_content {
+            object.insert("content".to_string(), content);
+        } else if !self.parts.is_empty() || !self.content_omitted {
+            object.insert(
+                "content".to_string(),
+                CanonicalContentPart::encode_openai_content(self.parts),
+            );
+        }
 
         if let Some(meta) = self.tool_result {
             if meta.is_error {
@@ -472,6 +789,84 @@ impl CanonicalToolChoice {
             Self::Raw(value) => value,
         }
     }
+}
+
+fn decode_openai_tool_calls_preserving_extra(value: &Value) -> Vec<CanonicalToolCall> {
+    let entries: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![value],
+        _ => Vec::new(),
+    };
+
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let object = entry.as_object()?;
+            let function = object.get("function").and_then(Value::as_object)?;
+            let name = non_empty_str(function.get("name"))?.to_string();
+            let id = non_empty_str(object.get("id"))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("tool_call_{index}"));
+            let arguments =
+                ToolArguments::decode(function.get("arguments").or_else(|| function.get("args")));
+            let signature = non_empty_str(object.get("signature")).map(str::to_string);
+            let mut extra = Map::new();
+            for (key, val) in object {
+                if !matches!(key.as_str(), "id" | "type" | "function" | "signature") {
+                    extra.insert(key.clone(), val.clone());
+                }
+            }
+
+            Some(CanonicalToolCall {
+                id,
+                name,
+                arguments,
+                signature,
+                extra,
+            })
+        })
+        .collect()
+}
+
+/// Isolate TT extension fields (`native` and `signature`) on strongly-typed
+/// [`CanonicalMessage`] slices so provider formats never receive another format's
+/// native state or unsupported signatures.
+pub fn filter_canonical_messages_extensions(
+    messages: &mut [CanonicalMessage],
+    native_key: Option<&str>,
+    keep_signatures: bool,
+) -> Result<(), String> {
+    for message in messages.iter_mut() {
+        if let Some(extra_native) = message.extra.remove("native") {
+            match extra_native {
+                Value::Null => {}
+                Value::Object(extra_map) => {
+                    for (key, value) in extra_map {
+                        message.native.entry(key).or_insert(value);
+                    }
+                }
+                _ => {
+                    return Err(
+                        "chat_completion.invalid_native: message `native` must be an object keyed by API format"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        message
+            .native
+            .retain(|key, _| Some(key.as_str()) == native_key);
+
+        if !keep_signatures {
+            message.extra.remove("signature");
+            for call in &mut message.tool_calls {
+                call.signature = None;
+                call.extra.remove("signature");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Isolate TT extension fields (`native` and `signature`) on an OpenAI-shape `messages`
@@ -822,8 +1217,9 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        CanonicalChatResponse, CanonicalChatUsage, CanonicalContentPart, CanonicalToolCallOutput,
-        filter_openai_messages_extensions,
+        CanonicalChatResponse, CanonicalChatUsage, CanonicalContentPart, CanonicalMessage,
+        CanonicalRole, CanonicalToolCallOutput, CanonicalToolResultMeta,
+        filter_canonical_messages_extensions, filter_openai_messages_extensions,
     };
 
     #[test]
@@ -878,6 +1274,275 @@ mod tests {
 
         let mut invalid = vec![json!({ "role": "assistant", "native": "bad" })];
         let error = filter_openai_messages_extensions(&mut invalid, Some("claude"), false)
+            .expect_err("non-object native must fail");
+        assert!(error.contains("chat_completion.invalid_native"));
+    }
+
+    #[test]
+    fn canonical_message_from_openai_value_roundtrips_all_fields() {
+        let assistant_json = json!({
+            "role": "assistant",
+            "name": "narrator",
+            "content": [
+                { "type": "text", "text": "Checking weather" },
+                { "type": "text", "text": "Cached", "cache_control": { "type": "ephemeral" } },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+            ],
+            "reasoning_content": "Thinking step",
+            "signature": "msg-sig",
+            "custom_flag": true,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "weather", "arguments": "{\"city\":\"Paris\"}" },
+                "signature": "call-sig",
+                "extra_content": { "google": { "thought_signature": "ts" } }
+            }],
+            "native": {
+                "claude": { "content": [{ "type": "text", "text": "native" }] }
+            }
+        });
+
+        let decoded = CanonicalMessage::from_openai_value(assistant_json.clone()).unwrap();
+        assert_eq!(decoded.role, CanonicalRole::Assistant);
+        assert_eq!(decoded.trimmed_name(), Some("narrator"));
+        assert_eq!(decoded.reasoning_content.as_deref(), Some("Thinking step"));
+        assert_eq!(decoded.signature(), Some("msg-sig"));
+        assert_eq!(decoded.extra.get("custom_flag"), Some(&json!(true)));
+        assert_eq!(decoded.tool_calls.len(), 1);
+        assert_eq!(decoded.tool_calls[0].id, "call_1");
+        assert_eq!(decoded.tool_calls[0].name, "weather");
+        assert_eq!(decoded.tool_calls[0].signature.as_deref(), Some("call-sig"));
+        assert_eq!(
+            decoded.tool_calls[0].extra.get("extra_content"),
+            Some(&json!({ "google": { "thought_signature": "ts" } }))
+        );
+        assert!(decoded.native.contains_key("claude"));
+        assert!(decoded.has_array_content());
+        assert_eq!(decoded.text_content(), "Checking weatherCached");
+        assert_eq!(decoded.into_openai_value(), assistant_json);
+
+        let tool_json = json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "weather",
+            "content": "Timed out",
+            "is_error": true,
+            "error_code": "tool.timeout",
+            "structured": { "retryable": true },
+            "resource_refs": ["doc:1", "log:2"]
+        });
+        let tool_decoded = CanonicalMessage::from_openai_value(tool_json.clone()).unwrap();
+        assert_eq!(tool_decoded.role, CanonicalRole::Tool);
+        assert_eq!(tool_decoded.trimmed_tool_call_id(), Some("call_1"));
+        assert_eq!(
+            tool_decoded.tool_result,
+            Some(CanonicalToolResultMeta {
+                is_error: true,
+                error_code: Some("tool.timeout".to_string()),
+                structured: Some(json!({ "retryable": true })),
+                resource_refs: vec!["doc:1".to_string(), "log:2".to_string()],
+            })
+        );
+        assert_eq!(tool_decoded.into_openai_value(), tool_json);
+
+        let explicit_obj = json!({
+            "role": "user",
+            "content": { "type": "audio_url", "audio_url": { "url": "data:audio/wav;base64,AA==" } }
+        });
+        let explicit_decoded = CanonicalMessage::from_openai_value(explicit_obj.clone()).unwrap();
+        assert_eq!(
+            explicit_decoded.explicit_content,
+            Some(explicit_obj["content"].clone())
+        );
+        assert_eq!(explicit_decoded.into_openai_value(), explicit_obj);
+
+        assert!(CanonicalMessage::from_openai_value(json!("not-an-object")).is_err());
+    }
+
+    #[test]
+    fn canonical_message_from_openai_value_preserves_explicit_content_shapes_losslessly() {
+        let empty_array = json!({
+            "role": "tool",
+            "tool_call_id": "call_empty_arr",
+            "content": []
+        });
+        let decoded_empty_array = CanonicalMessage::from_openai_value(empty_array.clone()).unwrap();
+        assert!(decoded_empty_array.has_content());
+        assert!(decoded_empty_array.has_array_content());
+        assert!(!decoded_empty_array.is_empty_text_or_absent());
+        assert_eq!(decoded_empty_array.into_openai_value(), empty_array);
+
+        let single_text_array = json!({
+            "role": "tool",
+            "tool_call_id": "call_single_text",
+            "content": [{ "type": "text", "text": "abc" }]
+        });
+        let decoded_single_text =
+            CanonicalMessage::from_openai_value(single_text_array.clone()).unwrap();
+        assert!(decoded_single_text.has_content());
+        assert!(decoded_single_text.has_array_content());
+        assert!(!decoded_single_text.is_empty_text_or_absent());
+        assert_eq!(decoded_single_text.text_content(), "abc");
+        assert_eq!(decoded_single_text.into_openai_value(), single_text_array);
+
+        let explicit_null = json!({
+            "role": "assistant",
+            "content": null
+        });
+        let decoded_null = CanonicalMessage::from_openai_value(explicit_null.clone()).unwrap();
+        assert!(decoded_null.has_content());
+        assert!(!decoded_null.has_array_content());
+        assert!(decoded_null.is_empty_text_or_absent());
+        assert!(!decoded_null.content_omitted);
+        assert_eq!(decoded_null.into_openai_value(), explicit_null);
+
+        let omitted_content = json!({
+            "role": "assistant"
+        });
+        let decoded_omitted = CanonicalMessage::from_openai_value(omitted_content.clone()).unwrap();
+        assert!(!decoded_omitted.has_content());
+        assert!(!decoded_omitted.has_array_content());
+        assert!(decoded_omitted.is_empty_text_or_absent());
+        assert!(decoded_omitted.content_omitted);
+        assert_eq!(decoded_omitted.into_openai_value(), omitted_content);
+
+        // Default-constructed empty IR emits `"content": null` on JSON materialization,
+        // so its `has_content()` and `is_empty_text_or_absent()` match the re-decoded value.
+        let default_empty = CanonicalMessage::new(CanonicalRole::Assistant);
+        assert!(default_empty.has_content());
+        assert!(!default_empty.has_array_content());
+        assert!(default_empty.is_empty_text_or_absent());
+        let materialized = default_empty.clone().into_openai_value();
+        assert_eq!(materialized, explicit_null);
+        let redecoded = CanonicalMessage::from_openai_value(materialized).unwrap();
+        assert_eq!(default_empty.has_content(), redecoded.has_content());
+        assert_eq!(
+            default_empty.is_empty_text_or_absent(),
+            redecoded.is_empty_text_or_absent()
+        );
+    }
+
+    #[test]
+    fn canonical_message_promote_extra_fields_unifies_name_tool_result_and_tool_call_signature() {
+        let mut assistant = CanonicalMessage::new(CanonicalRole::Assistant);
+        assistant
+            .extra
+            .insert("name".to_string(), json!("Narrator"));
+        assistant.extra.insert("custom".to_string(), json!(42));
+        let mut call_extra = Map::new();
+        call_extra.insert("signature".to_string(), json!("sig-from-extra"));
+        call_extra.insert("extra_content".to_string(), json!({ "google": {} }));
+        assistant.tool_calls.push(crate::llm_ir::CanonicalToolCall {
+            id: "call_1".to_string(),
+            name: "weather".to_string(),
+            arguments: tt_domain::models::tool::ToolArguments::empty(),
+            signature: None,
+            extra: call_extra,
+        });
+        assistant.promote_extra_fields();
+        assert_eq!(assistant.trimmed_name(), Some("Narrator"));
+        assert!(!assistant.extra.contains_key("name"));
+        assert_eq!(assistant.extra.get("custom"), Some(&json!(42)));
+        assert_eq!(
+            assistant.tool_calls[0].trimmed_signature(),
+            Some("sig-from-extra")
+        );
+        assert!(!assistant.tool_calls[0].extra.contains_key("signature"));
+        assert!(assistant.tool_calls[0].extra.contains_key("extra_content"));
+
+        let mut tool = CanonicalMessage::new(CanonicalRole::Tool);
+        tool.tool_call_id = Some("call_1".to_string());
+        tool.extra.insert("is_error".to_string(), json!(true));
+        tool.extra
+            .insert("error_code".to_string(), json!("TIMEOUT"));
+        tool.extra
+            .insert("structured".to_string(), json!({ "retry": true }));
+        tool.extra
+            .insert("resource_refs".to_string(), json!(["resource:1"]));
+        tool.promote_extra_fields();
+        assert_eq!(
+            tool.tool_result,
+            Some(CanonicalToolResultMeta {
+                is_error: true,
+                error_code: Some("TIMEOUT".to_string()),
+                structured: Some(json!({ "retry": true })),
+                resource_refs: vec!["resource:1".to_string()],
+            })
+        );
+        assert!(tool.extra.is_empty());
+
+        // Malformed types remain in `extra` so downstream validators reject them cleanly.
+        let mut invalid_tool = CanonicalMessage::new(CanonicalRole::Tool);
+        invalid_tool
+            .extra
+            .insert("error_code".to_string(), json!(123));
+        invalid_tool
+            .extra
+            .insert("resource_refs".to_string(), json!(["ok", 456]));
+        invalid_tool.promote_extra_fields();
+        assert!(invalid_tool.tool_result.is_none());
+        assert_eq!(invalid_tool.extra.get("error_code"), Some(&json!(123)));
+        assert_eq!(
+            invalid_tool.extra.get("resource_refs"),
+            Some(&json!(["ok", 456]))
+        );
+    }
+
+    #[test]
+    fn filter_canonical_messages_extensions_matches_openai_filter_parity() {
+        let base_json = vec![json!({
+            "role": "assistant",
+            "content": "Checking",
+            "signature": "msg-sig",
+            "custom_field": "kept",
+            "native": {
+                "claude": { "content": [{ "type": "text", "text": "c" }] },
+                "gemini": { "content": { "role": "model", "parts": [] } }
+            },
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "signature": "call-sig",
+                "function": { "name": "weather", "arguments": "{}" }
+            }]
+        })];
+
+        for (native_key, keep_signatures) in [
+            (Some("claude"), false),
+            (Some("gemini"), true),
+            (None, false),
+            (None, true),
+        ] {
+            let mut openai_msgs = base_json.clone();
+            filter_openai_messages_extensions(&mut openai_msgs, native_key, keep_signatures)
+                .unwrap();
+
+            let mut canonical_msgs: Vec<CanonicalMessage> = base_json
+                .iter()
+                .cloned()
+                .map(CanonicalMessage::from_openai_value)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            filter_canonical_messages_extensions(&mut canonical_msgs, native_key, keep_signatures)
+                .unwrap();
+
+            let reencoded: Vec<Value> = canonical_msgs
+                .into_iter()
+                .map(CanonicalMessage::into_openai_value)
+                .collect();
+            assert_eq!(
+                reencoded, openai_msgs,
+                "native_key={native_key:?} keep_signatures={keep_signatures}"
+            );
+        }
+
+        // Non-object `native` preserved in `extra` fails with the exact same error code.
+        let mut invalid = vec![
+            CanonicalMessage::from_openai_value(json!({ "role": "assistant", "native": "bad" }))
+                .unwrap(),
+        ];
+        let error = filter_canonical_messages_extensions(&mut invalid, Some("claude"), false)
             .expect_err("non-object native must fail");
         assert!(error.contains("chat_completion.invalid_native"));
     }

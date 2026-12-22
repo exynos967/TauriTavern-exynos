@@ -71,6 +71,7 @@ pub struct CoreMigrationCounts {
     pub groups: usize,
     pub themes: usize,
     pub quick_replies: usize,
+    pub moving_ui_presets: usize,
     pub secrets: usize,
     pub prompt_cache: usize,
     pub llm_connections: usize,
@@ -470,6 +471,7 @@ pub fn has_legacy_flat_data(data_root: &Path) -> Result<bool, DomainError> {
         default_user.join("groups"),
         default_user.join("themes"),
         default_user.join("QuickReplies"),
+        default_user.join("movingUI"),
         default_user.join("worlds"),
         default_user.join("characters"),
         default_user.join("backups"),
@@ -575,6 +577,7 @@ pub fn create_legacy_flat_backup(data_root: &Path) -> Result<PathBuf, DomainErro
         "default-user/groups",
         "default-user/themes",
         "default-user/QuickReplies",
+        "default-user/movingUI",
         "default-user/worlds",
         "default-user/backups",
         "default-user/snapshots",
@@ -1279,6 +1282,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
         "INSERT OR REPLACE INTO quick_replies (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
         &mut migrated_files,
     )?;
+    counts.moving_ui_presets = import_named_json_dir_in_tx(
+        tx,
+        &default_user.join("movingUI"),
+        source_root,
+        "INSERT OR REPLACE INTO moving_ui_presets (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
+    )?;
 
     if mode == MigrationMode::ArchiveOverlayImport {
         use crate::preset_file_naming::read_named_preset_file_blocking;
@@ -1524,6 +1534,11 @@ fn verify_core_migration_in_tx(
             "quick_replies",
             "SELECT COUNT(*) FROM quick_replies",
             expected.quick_replies,
+        ),
+        (
+            "moving_ui_presets",
+            "SELECT COUNT(*) FROM moving_ui_presets",
+            expected.moving_ui_presets,
         ),
         ("secrets", "SELECT COUNT(*) FROM secrets", expected.secrets),
         (
@@ -2493,6 +2508,7 @@ mod tests {
         fs::create_dir_all(user.join("groups")).unwrap();
         fs::create_dir_all(user.join("themes")).unwrap();
         fs::create_dir_all(user.join("QuickReplies")).unwrap();
+        fs::create_dir_all(user.join("movingUI")).unwrap();
         fs::create_dir_all(user.join("backups")).unwrap();
         fs::create_dir_all(root.join("_tauritavern/mcp/registrations")).unwrap();
         fs::create_dir_all(root.join("_tauritavern/extension-store/ext1/kv/tbl")).unwrap();
@@ -2534,6 +2550,11 @@ mod tests {
         fs::write(user.join("groups/g1.json"), r#"{"id":"g1","name":"Team"}"#).unwrap();
         fs::write(user.join("themes/Night.json"), r#"{"name":"Night"}"#).unwrap();
         fs::write(user.join("QuickReplies/QR1.json"), r#"{"name":"QR1"}"#).unwrap();
+        fs::write(
+            user.join("movingUI/Layout1.json"),
+            r#"{"name":"Layout1","movingUIState":{}}"#,
+        )
+        .unwrap();
         fs::write(user.join("secrets.json"), r#"{"api_key_openai":[]}"#).unwrap();
         fs::write(
             user.join("backups/settings_default-user_20260101.json"),
@@ -2568,6 +2589,11 @@ mod tests {
                 .is_file()
         );
         assert!(backup_dir.join("default-user/settings.json").is_file());
+        assert!(
+            backup_dir
+                .join("default-user/movingUI/Layout1.json")
+                .is_file()
+        );
         assert_eq!(summary.counts.character_chats, 1);
         assert_eq!(summary.counts.group_chats, 1);
         assert_eq!(summary.counts.chat_messages, 3);
@@ -2579,6 +2605,7 @@ mod tests {
         assert_eq!(summary.counts.groups, 1);
         assert_eq!(summary.counts.themes, 1);
         assert_eq!(summary.counts.quick_replies, 1);
+        assert_eq!(summary.counts.moving_ui_presets, 1);
         assert_eq!(summary.counts.secrets, 1);
         assert_eq!(summary.counts.mcp_servers, 1);
         assert_eq!(summary.counts.extension_kv, 1);

@@ -20,7 +20,7 @@ import { extension_prompt_roles, extension_prompt_types } from '../../extension-
 import { is_group_generating, selected_group } from '../../group-chats.js';
 import { loadMovingUIState, power_user } from '../../power-user.js';
 import { dragElement } from '../../RossAscends-mods.js';
-import { getTextTokens, getTokenCountAsync, tokenizers } from '../../tokenizers.js';
+import { getTextTokensAsync, getTokenCountAsync, tokenizers } from '../../tokenizers.js';
 import { debounce_timeout } from '../../constants.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
@@ -43,14 +43,14 @@ let inApiCall = false;
  * @param {number} padding Number of additional tokens to add to the count
  * @returns {Promise<number>} Number of tokens in the text
  */
-async function countSourceTokens(text, padding = 0) {
+export async function countSourceTokens(text, padding = 0) {
     if (extension_settings.memory.source === summary_sources.webllm) {
         const count = await countWebLlmTokens(text);
         return count + padding;
     }
 
     if (extension_settings.memory.source === summary_sources.extras) {
-        const count = getTextTokens(tokenizers.GPT2, text).length;
+        const count = (await getTextTokensAsync(tokenizers.GPT2, text)).length;
         return count + padding;
     }
 

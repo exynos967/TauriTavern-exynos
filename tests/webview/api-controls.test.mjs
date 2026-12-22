@@ -72,13 +72,27 @@ test('Select2 keeps the field name and accepts native, generic and jQuery activa
 test('a saved key rejects on refresh failure and clears the input to avoid a duplicate write', async () => {
     const secrets = (await load('scripts/secrets.js'));
     $('#api_key_openai').val('TEST-ONLY');
-    window.fetch = async url => {
-        if (url === '/api/secrets/write') return window.Response.json({ id: 'saved' });
-        expect(url).toBe('/api/secrets/read');
-        return new window.Response('Test refresh failure', { status: 500 });
+    const previousInvoke = window.__TAURI_INTERNALS__.invoke;
+    const seenActions = [];
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'secret_handle') {
+            const action = args?.request?.action;
+            seenActions.push(action);
+            if (action === 'write') return 'saved';
+            expect(action).toBe('read_state');
+            throw { InternalServerError: 'Test refresh failure' };
+        }
+        return previousInvoke(command, args, options);
     };
-    await expect(secrets.writeSecret('api_key_openai', 'TEST-ONLY', 'Test key')).rejects.toThrow(/refresh API key state/);
-    expect($('#api_key_openai').val()).toBe('');
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('secret_handle');
+    try {
+        await expect(secrets.writeSecret('api_key_openai', 'TEST-ONLY', 'Test key')).rejects.toThrow(/refresh API key state/);
+        expect(seenActions).toEqual(['write', 'read_state']);
+        expect($('#api_key_openai').val()).toBe('');
+    } finally {
+        window.__TAURI_INTERNALS__.invoke = previousInvoke;
+        window.__TAURITAVERN__?.invoke?.invalidateAll?.('secret_handle');
+    }
 });
 
 test('Connection Manager text completion uses quiet errors, profile api_type and host main-api availability', async () => {
@@ -89,7 +103,7 @@ test('Connection Manager text completion uses quiet errors, profile api_type and
     const { ConnectionManagerRequestService } = (await load('scripts/extensions/shared.js'));
     const { TextCompletionService } = (await load('scripts/custom-request.js'));
     const { extension_settings } = (await load('scripts/extensions.js'));
-    const previousFetch = window.fetch;
+    const previousInvoke = window.__TAURI_INTERNALS__.invoke;
     const previousProfiles = extension_settings.connectionManager.profiles;
     const previousType = textgen.textgenerationwebui_settings.type;
     const previousOllamaModel = textgen.textgenerationwebui_settings.ollama_model;
@@ -101,10 +115,12 @@ test('Connection Manager text completion uses quiet errors, profile api_type and
             { id: 'cm-tc', name: 'CM TC', mode: 'tc', api: 'koboldcpp', 'api-url': 'http://127.0.0.1:5001' },
             { id: 'cm-cc', name: 'CM CC', mode: 'cc', api: 'openai' },
         ];
-        window.fetch = async (url, options) => {
-            expect(url).toBe('/api/backends/text-completions/generate');
-            seenBody = JSON.parse(options.body);
-            return window.Response.json({ error: true, status: 401, response: 'Invalid API key' });
+        window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+            if (command === 'generate_text_completion') {
+                seenBody = args?.dto;
+                throw { Unauthorized: 'Invalid API key' };
+            }
+            return previousInvoke(command, args, options);
         };
 
         let thrown;
@@ -133,7 +149,7 @@ test('Connection Manager text completion uses quiet errors, profile api_type and
         };
         expect(ConnectionManagerRequestService.getSupportedProfiles().map(profile => profile.id)).toEqual(['cm-cc']);
     } finally {
-        window.fetch = previousFetch;
+        window.__TAURI_INTERNALS__.invoke = previousInvoke;
         extension_settings.connectionManager.profiles = previousProfiles;
         textgen.textgenerationwebui_settings.type = previousType;
         textgen.textgenerationwebui_settings.ollama_model = previousOllamaModel;
