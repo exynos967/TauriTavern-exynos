@@ -163,9 +163,15 @@ test('filters Global/Preset/Character scopes, displays all 4 statuses, approves/
             scope: 'preset', ownerId: 'DefaultPreset', id: 'p1', expectedSha256: 'sha-p1',
         });
     });
+    await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Disable' }).hasAttribute('disabled')).toBe(false);
+    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
-    await waitFor(() => { expect(screen.getByRole('button', { name: 'Enable' })).toBeTruthy(); });
+    await waitFor(() => {
+        const enableButton = screen.getByRole('button', { name: 'Enable' });
+        expect(enableButton.hasAttribute('disabled')).toBe(false);
+    });
 
     fireEvent.click(within(scopeTabs).getByRole('button', { name: /Character/ }));
     await screen.findByRole('heading', { level: 3, name: 'Char Scope Off' });
@@ -228,8 +234,18 @@ test('creates, edits (preserving metadata), validates empty ownerId, and deletes
         expect(lastSaved?.data).toEqual({ persisted: 42 });
     });
 
+    // Wait for reloadScripts() to settle and busy to clear before triggering Delete.
+    await waitFor(() => {
+        const deleteButton = screen.getByRole('button', { name: 'Delete' });
+        expect(deleteButton.hasAttribute('disabled')).toBe(false);
+    });
+
     // Delete with 2-step confirmation.
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+        const confirmDeleteButton = screen.getByRole('button', { name: 'Confirm Delete' });
+        expect(confirmDeleteButton.hasAttribute('disabled')).toBe(false);
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete' }));
     await waitFor(() => {
         expect(harness.deletedKeys).toContainEqual({ scope: 'global', ownerId: '', id: 'g-edit' });
@@ -254,7 +270,8 @@ test('displays and clears runtime sandbox violation diagnostics and works when r
     render(<ScriptManagerApp {...harness.options} runtime={null} />);
     await screen.findByText('Runtime Inactive');
     expect(screen.getByText(/Background Scoped Script Runtime is inactive/i)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Ping' }).hasAttribute('disabled')).toBe(true);
+    const pingButton = await screen.findByRole('button', { name: 'Ping' });
+    expect(pingButton.hasAttribute('disabled')).toBe(true);
 });
 
 test('ScriptActionBar and mountScriptActionBar expose Script Manager entry, buttons, Revoke, and Violations Dismiss', () => {

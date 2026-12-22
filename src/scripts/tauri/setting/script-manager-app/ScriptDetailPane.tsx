@@ -188,7 +188,7 @@ export function ScriptDetailPane({
             <section className="tt-sm-card" aria-label={tr('Source Code')}>
                 <div className="tt-sm-card-header">
                     <h3 className="tt-sm-card-title">{tr('Source Code')}</h3>
-                    <span className="tt-sm-pill">{tr('Sandboxed Iframe')}</span>
+                    <span className="tt-sm-pill">{tr('Same-Origin Trusted')}</span>
                 </div>
                 <pre className="tt-sm-code-block">{script.content || '// Empty script body'}</pre>
             </section>

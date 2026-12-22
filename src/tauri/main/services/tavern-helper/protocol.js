@@ -9,11 +9,13 @@ import {
 
 export { buildScopeContext, deriveCharacterKey, deriveChatKey, validateMirrorIdentityAndEpoch };
 
-/** Physical sandbox attribute for all floor iframes (`allow-same-origin` strictly omitted). */
+/** Physical sandbox attribute for isolated floor iframes (`allow-same-origin` strictly omitted). */
 export const TAVERN_HELPER_SANDBOX_ATTR = 'allow-scripts allow-forms allow-modals';
 
 /** Physical sandbox attribute for headless background script iframes (minimal capability). */
 export const TAVERN_SCRIPT_SANDBOX_ATTR = 'allow-scripts';
+
+export const TAVERN_TRUSTED_SANDBOX_ATTR = 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads';
 
 /** Legacy TauriTavern internal event constants kept for backward compatibility. */
 export const TAVERN_HELPER_EVENTS = Object.freeze({
@@ -64,6 +66,7 @@ export const TAVERN_EVENTS = Object.freeze({
     MOVABLE_PANELS_RESET: 'movable_panels_reset',
     CHATCOMPLETION_SOURCE_CHANGED: 'chatcompletion_source_changed',
     CHATCOMPLETION_MODEL_CHANGED: 'chatcompletion_model_changed',
+    PRESET_CHANGED: 'preset_changed',
     OAI_PRESET_CHANGED_BEFORE: 'oai_preset_changed_before',
     OAI_PRESET_CHANGED_AFTER: 'oai_preset_changed_after',
     OAI_PRESET_EXPORT_READY: 'oai_preset_export_ready',

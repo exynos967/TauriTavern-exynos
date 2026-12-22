@@ -5,7 +5,7 @@ export const OFFLINE_DOM_BODY = `
   const jqListeners = new WeakMap();
   function wrapJq(elements) {
     const arr = Array.from(new Set(elements.filter(Boolean)));
-    const api = {
+    const api = Object.assign(Object.create($.fn), {
       length: arr.length,
       jquery: '3.7.1-tt-sandbox',
       [Symbol.iterator]() { return arr[Symbol.iterator](); },
@@ -130,6 +130,28 @@ export const OFFLINE_DOM_BODY = `
         }
         return api;
       },
+      appendTo(target) {
+        const targets = $(target).toArray();
+        for (let i = 0; i < targets.length; i += 1) {
+          const dst = targets[i];
+          if (!dst || !dst.appendChild) continue;
+          for (const el of arr) dst.appendChild(i === 0 ? el : el.cloneNode(true));
+        }
+        return api;
+      },
+      prependTo(target) {
+        const targets = $(target).toArray();
+        for (let i = 0; i < targets.length; i += 1) {
+          const dst = targets[i];
+          if (!dst || !dst.prepend) continue;
+          for (const el of arr) dst.prepend(i === 0 ? el : el.cloneNode(true));
+        }
+        return api;
+      },
+      ready(fn) {
+        if (typeof fn === 'function') $(fn);
+        return api;
+      },
       empty() { arr.forEach((el) => { el.innerHTML = ''; }); return api; },
       remove() { arr.forEach((el) => el.remove && el.remove()); return api; },
       on(events, selOrFn, maybeFn) {
@@ -180,15 +202,29 @@ export const OFFLINE_DOM_BODY = `
         arr.forEach((el) => el.dispatchEvent && el.dispatchEvent(new CustomEvent(type, { bubbles: true, cancelable: true, detail })));
         return api;
       },
-    };
+    });
     for (let i = 0; i < arr.length; i += 1) api[i] = arr[i];
     return api;
+  }
+  const VOID_HTML_TAGS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+  ]);
+  const JQ_PROP_METHODS = new Set(['text', 'html', 'val', 'css', 'data', 'click', 'change', 'input', 'on']);
+  function parseHtmlNodes(html) {
+    if (typeof document === 'undefined') return [];
+    const normalized = String(html).replace(
+      /<([a-zA-Z][a-zA-Z0-9:-]*)(\\s(?:"[^"]*"|'[^']*'|[^>"'\\/]|\\/(?!>))*)?\\/>/g,
+      (match, tag, attrs = '') => (VOID_HTML_TAGS.has(tag.toLowerCase()) ? match : '<' + tag + attrs + '></' + tag + '>'),
+    );
+    const tpl = document.createElement('template');
+    tpl.innerHTML = normalized;
+    return Array.from(tpl.content.childNodes);
   }
   function $(input, context) {
     if (typeof input === 'function') {
       if (typeof document !== 'undefined') {
-        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => input($), { once: true });
-        else input($);
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => input.call(document, $), { once: true });
+        else queueMicrotask(() => input.call(document, $));
       }
       return wrapJq(typeof document !== 'undefined' ? [document] : []);
     }
@@ -197,9 +233,26 @@ export const OFFLINE_DOM_BODY = `
     if (typeof input === 'string') {
       const trimmed = input.trim();
       if (trimmed.startsWith('<') && typeof document !== 'undefined') {
-        const tpl = document.createElement('template');
-        tpl.innerHTML = trimmed;
-        return wrapJq(Array.from(tpl.content.children));
+        const nodes = parseHtmlNodes(trimmed).filter((node) => node.nodeType === 1);
+        const wrapped = wrapJq(nodes);
+        if (isPlainObject(context)) {
+          for (const [k, v] of Object.entries(context)) {
+            if (k === 'class') {
+              wrapped.addClass(v);
+            } else if (JQ_PROP_METHODS.has(k)) {
+              if (k === 'on' && isPlainObject(v)) {
+                for (const [evt, fn] of Object.entries(v)) wrapped.on(evt, fn);
+              } else if (k === 'data' && isPlainObject(v)) {
+                for (const [dk, dv] of Object.entries(v)) wrapped.data(dk, dv);
+              } else {
+                wrapped[k](v);
+              }
+            } else {
+              wrapped.attr(k, v);
+            }
+          }
+        }
+        return wrapped;
       }
       const root = (context && context.jquery ? context[0] : context) || (typeof document !== 'undefined' ? document : null);
       if (!root || !root.querySelectorAll) return wrapJq([]);
@@ -218,6 +271,21 @@ export const OFFLINE_DOM_BODY = `
   };
   $.each = lodash.forEach;
   $.isPlainObject = isPlainObject;
+  $.parseHTML = (data, _context, keepScripts) => {
+    if (typeof data !== 'string' || !data) return [];
+    const allowScripts = typeof _context === 'boolean' ? _context : Boolean(keepScripts);
+    const nodes = parseHtmlNodes(data);
+    if (!allowScripts) {
+      return nodes.filter((node) => {
+        if (node.nodeType === 1 && node.tagName && node.tagName.toLowerCase() === 'script') return false;
+        if (node.nodeType === 1 && node.querySelectorAll) {
+          for (const s of Array.from(node.querySelectorAll('script'))) s.remove();
+        }
+        return true;
+      });
+    }
+    return nodes;
+  };
 
   // ---------------- Offline DOMPurify ----------------
   const FORBIDDEN_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'applet', 'base', 'meta', 'link']);

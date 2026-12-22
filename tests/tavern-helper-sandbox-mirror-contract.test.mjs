@@ -6,6 +6,7 @@ import {
     TAVERN_EVENTS,
     TAVERN_HELPER_SANDBOX_ATTR,
     TAVERN_SCRIPT_SANDBOX_ATTR,
+    TAVERN_TRUSTED_SANDBOX_ATTR,
     dispatchHostToast,
     encodeScriptInstanceKey,
     resolveCanonicalScopeKey,
@@ -2486,6 +2487,31 @@ test('R3-06 (P2-R2-01): async onToast rejection across plain toast message and t
         console.warn = prevWarn;
         process.off('unhandledRejection', onUnhandledRejection);
     }
+});
+
+test('only explicit trusted mounts use same-origin srcdoc in Tauri and clean up via host registry before removal', async () => {
+    await withMockDomHost(async ({ container }) => {
+        window.isTauri = true;
+        window.location = { origin: 'https://tauri.localhost' };
+        const options = { container, html: '<div>card</div>', sandboxAttr: TAVERN_TRUSTED_SANDBOX_ATTR };
+        assert.throws(() => mountTavernHelperSandbox(options), /allow-same-origin/);
+        const handle = mountTavernHelperSandbox({ ...options, trustTier: 'trusted' });
+        const frame = handle.iframe;
+        assert.ok(frame.srcdoc.includes('<base href="https://tauri.localhost/">'));
+        const cfgMatch = /const CFG = (\{[\s\S]*?\});\n/.exec(frame.srcdoc);
+        assert.ok(cfgMatch);
+        const cfg = JSON.parse(cfgMatch[1]);
+        const registrar = window.__ttClaimTrustedFrameCleanup(cfg.nonce);
+        assert.ok(registrar, 'host cleanup registrar must be claimable once by session nonce');
+        assert.equal(window.__ttClaimTrustedFrameCleanup(cfg.nonce), null, 'nonce claim must be single-use');
+        const calls = [];
+        registrar.setUnloadNotifier(() => calls.push('pagehide'));
+        registrar.register(() => calls.push('cleanup'));
+        frame.remove = () => calls.push(frame.src);
+        handle.dispose();
+        handle.dispose();
+        assert.deepEqual(calls, ['pagehide', 'cleanup', 'about:blank']);
+    });
 });
 
 test('Phase B2: tt-sandbox protocol mounts via convertFileSrc, revokes on early dispose race, revokes on normal dispose, and falls back to srcdoc when unavailable', async () => {

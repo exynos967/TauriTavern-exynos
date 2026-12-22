@@ -64,7 +64,7 @@ function offer(dialog) {
             title: t`Start in safe mode?`,
             description: [
                 t`TauriTavern doesn't seem to be starting properly.`,
-                t`Safe mode restores default settings. Your previous settings are backed up, and characters and chats are not affected.`,
+                t`Safe mode turns off third-party extensions and restores default settings. Your previous settings are backed up, and characters and chats are not affected.`,
             ].join('\n\n'),
             actions: [
                 {
@@ -99,7 +99,7 @@ function offer(dialog) {
  */
 function report(dialog, { autoUploadPaused }) {
     const paragraphs = [
-        t`Settings are back to their defaults. Characters and chats are not affected.`,
+        t`Third-party extensions are off and settings are back to their defaults. Characters and chats are not affected.`,
         t`Your previous settings were backed up. You can restore them in User Settings → Miscellaneous → Settings Snapshots.`,
         autoUploadPaused && t`Automatic sync upload is paused. Turn it back on in the sync settings when you're ready.`,
     ];

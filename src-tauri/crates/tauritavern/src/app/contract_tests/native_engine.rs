@@ -823,6 +823,7 @@ async fn agent_full_book_worldinfo_tools_run_natively_without_prompt_assembly_ro
                 stream: Some(false),
                 ..Default::default()
             },
+            evaluate_ejs: None,
         })
         .await
         .expect("start native Agent run without prompt_snapshot");

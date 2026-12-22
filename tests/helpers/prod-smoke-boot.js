@@ -81,9 +81,34 @@
         });
     }
 
+    function runSameOriginSrcdocInlineScriptSmoke() {
+        return new Promise((resolve, reject) => {
+            const iframe = document.createElement('iframe');
+            const token = `tt-srcdoc-${Math.random().toString(36).slice(2)}`;
+            const timeout = setTimeout(() => {
+                window.removeEventListener('message', onMessage);
+                iframe.remove();
+                reject(new Error('Same-origin iframe[srcdoc] inline script did not execute under production CSP'));
+            }, 5000);
+            const onMessage = (event) => {
+                if (event.origin !== window.location.origin || event.data?.type !== 'tt:srcdoc-inline-smoke' || event.data?.token !== token) {
+                    return;
+                }
+                clearTimeout(timeout);
+                window.removeEventListener('message', onMessage);
+                iframe.remove();
+                resolve(event.data.result);
+            };
+            window.addEventListener('message', onMessage);
+            iframe.srcdoc = `<!doctype html><html><body><script>window.parent.postMessage({ type: 'tt:srcdoc-inline-smoke', token: ${JSON.stringify(token)}, result: 'inline-ok' }, window.parent.location.origin);</script></body></html>`;
+            document.body.append(iframe);
+        });
+    }
+
     async function waitForStartupAndReport() {
         const deadline = Date.now() + 20_000;
         let workerOutput = null;
+        let srcdocInlineScriptResult = null;
         try {
             await window.__TAURITAVERN_DEV_SW_READY__;
             while (Date.now() < deadline) {
@@ -99,6 +124,7 @@
                 await window.__TAURITAVERN_MAIN_READY__;
             }
             workerOutput = await runWorkerSmoke();
+            srcdocInlineScriptResult = await runSameOriginSrcdocInlineScriptSmoke();
             // Allow any deferred/microtask CSP violation events to flush.
             await new Promise((resolve) => setTimeout(resolve, 100));
         } catch (error) {
@@ -124,6 +150,7 @@
             hasImportMap: Boolean(document.querySelector('script[type="importmap"]')),
             loadedResources,
             workerOutput,
+            srcdocInlineScriptResult,
         }, '*');
     }
 

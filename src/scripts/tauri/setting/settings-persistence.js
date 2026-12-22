@@ -499,6 +499,97 @@ export function reconcileNativeSettingsWrite(transition, reconciledGlobals = nul
     return advanceSettingsRevisionAfterNativeGlobalWrite(transition, reconciledGlobals);
 }
 
+/** @returns {boolean} */
+export function hasCapturedSettingsRevision() {
+    return settingsRevision != null;
+}
+
+/**
+ * Syncs local dirty-checking and passthrough baselines after an external/compat-route write.
+ * When the persisted full settings object is unavailable, invalidates `sectionBaselineSerialized`
+ * so subsequent incremental saves never silently 0-IPC skip edits.
+ * @param {unknown} persistedSettings
+ * @param {Record<string, any> | null | undefined} reconciledGlobals
+ * @param {boolean} updateGlobals
+ */
+function syncExternalWriteBaselines(persistedSettings, reconciledGlobals, updateGlobals) {
+    if (isPlainObject(persistedSettings)) {
+        sectionBaselineSerialized = serializeSettingsSections(
+            canonicalizePartitionedSections(partitionSettingsIntoSections(persistedSettings)),
+        );
+        personaBaseline = structuredClone(personaRecords(persistedSettings));
+        legacyRetiredBaseline = extractLegacyRetiredBaseline(persistedSettings);
+        if (updateGlobals) {
+            lastCommittedGlobalVariables = isPlainObject(reconciledGlobals)
+                ? cloneGlobalVariablesMap(reconciledGlobals)
+                : cloneGlobalVariablesMap(persistedSettings.extension_settings?.variables?.global);
+        }
+    } else {
+        sectionBaselineSerialized = null;
+        if (updateGlobals && isPlainObject(reconciledGlobals)) {
+            lastCommittedGlobalVariables = cloneGlobalVariablesMap(reconciledGlobals);
+        }
+    }
+}
+
+/**
+ * Reconciles cached frontend `settingsRevision`, `sectionHashes`, and local baselines after an
+ * in-process compatibility-route settings commit (`/api/settings/save`) or snapshot restore
+ * (`/api/settings/restore-snapshot`), so subsequent first-party saves do not hit 409 Conflict
+ * or silently drop edits against stale baselines.
+ *
+ * @param {unknown} revisionOrTransition
+ * @param {Record<string, any> | null | undefined} [reconciledGlobals]
+ * @param {Record<string, any> | null | undefined} [persistedSettings]
+ * @returns {boolean}
+ */
+export function reconcileExternalSettingsWrite(
+    revisionOrTransition,
+    reconciledGlobals = null,
+    persistedSettings = null,
+) {
+    if (settingsRevision == null || !revisionOrTransition || typeof revisionOrTransition !== 'object') {
+        return false;
+    }
+    const input = /** @type {Record<string, any>} */ (revisionOrTransition);
+    const hasTransition = isSettingsRevision(input.previous) && isSettingsRevision(input.current);
+    const effectiveGlobals = isPlainObject(reconciledGlobals)
+        ? reconciledGlobals
+        : (isPlainObject(persistedSettings)
+            ? cloneGlobalVariablesMap(persistedSettings.extension_settings?.variables?.global)
+            : null);
+    if (hasTransition) {
+        const outcome = advanceSettingsRevisionAfterNativeGlobalWrite(input, effectiveGlobals);
+        if (outcome.applied) {
+            const nextHashes = extractSectionHashes(input.current);
+            if (nextHashes) {
+                sectionHashes = { ...nextHashes };
+                if (isPlainObject(settingsRevision)) {
+                    settingsRevision = { ...settingsRevision, section_hashes: { ...sectionHashes } };
+                }
+            }
+            syncExternalWriteBaselines(persistedSettings, reconciledGlobals, outcome.authoritativeGlobals === null);
+            return true;
+        }
+    }
+    const nextRevision = hasTransition ? input.current : revisionOrTransition;
+    if (!isPlainObject(nextRevision)) {
+        return false;
+    }
+    lastUnresolvedConflictExpectedRevision = null;
+    const nextHashes = extractSectionHashes(nextRevision);
+    if (nextHashes) {
+        sectionHashes = { ...nextHashes };
+    }
+    settingsRevision = sectionHashes
+        ? { ...nextRevision, section_hashes: { ...sectionHashes } }
+        : nextRevision;
+    syncExternalWriteBaselines(persistedSettings, reconciledGlobals, true);
+    invalidateHostSettingsCache();
+    drainPendingNativeTransitions();
+    return true;
+}
+
 /** @param {any} powerUser @param {Record<string, any>} snapshot */
 export function applyPersonaSnapshot(powerUser, snapshot) {
     if (settingsRevision == null) throw new Error('Cannot refresh personas before settings have loaded');
@@ -596,6 +687,8 @@ function finalizeSettingsCommit(
                 const val = nextSerialized[key];
                 if (typeof val === 'string') sectionBaselineSerialized[key] = val;
             }
+        } else if (SETTINGS_SECTION_KEYS.every(key => typeof nextSerialized[key] === 'string')) {
+            sectionBaselineSerialized = { ...nextSerialized };
         }
     } else {
         settingsRevision = returnedRevision;
@@ -717,6 +810,7 @@ if (typeof globalThis === 'object' && globalThis !== null) {
         ...existing,
         advanceSettingsRevisionAfterNativeGlobalWrite,
         reconcileNativeSettingsWrite: existing.reconcileNativeSettingsWrite ?? reconcileNativeSettingsWrite,
+        reconcileExternalSettingsWrite,
         flushGlobalVariables,
     };
 }

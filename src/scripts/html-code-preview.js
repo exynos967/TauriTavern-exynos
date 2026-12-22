@@ -1,5 +1,8 @@
 import { getChatSurfaceParticipantRegistry } from '../tauri/main/services/chat-surface/runtime.js';
 import { mountTavernHelperSandbox } from '../tauri/main/services/tavern-helper/sandbox-host-controller.js';
+import {
+    hashFloorScripts, isFloorScriptTrusted, revokeFloorScript, subscribeFloorScriptTrust, trustFloorScript,
+} from '../tauri/main/services/tavern-helper/floor-script-trust.js';
 
 const PREVIEW_CONTAINER_CLASS = 'mes-code-preview';
 const PREVIEW_FRAME_WRAP_CLASS = 'mes-code-preview-frame-wrap';
@@ -63,6 +66,7 @@ export function isInteractiveHtmlSnippet(sourceCode) {
     return HTML_ROOT_PATTERN.test(sourceCode)
         || DOCTYPE_PATTERN.test(sourceCode)
         || SCRIPT_PATTERN.test(sourceCode)
+        || /<[a-z][^>]*\son[a-z]+\s*=/i.test(sourceCode)
         || hasStyledHtmlCardSnippet(sourceCode);
 }
 
@@ -368,7 +372,7 @@ function resolveFloorChatContext(mesid) {
 function resolveFloorInitialMirror(mesid) {
     const stCtx = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.();
     const chat = Array.isArray(stCtx?.chat) ? stCtx.chat : [];
-    const lastMessageId = chat.length - 1;
+    const lastMessageId = Array.isArray(stCtx?.chat) ? chat.length - 1 : undefined;
     const msg = chat[mesid];
     const swipeId = typeof msg?.swipe_id === 'number' ? msg.swipe_id : 0;
     const msgVars = msg?.swipe_info?.[swipeId]?.extra?.tauritavern?.messageVars
@@ -392,7 +396,7 @@ function resolveFloorInitialMirror(mesid) {
                 : {},
             message: cleanMsgVars,
             latestMessage: cleanMsgVars,
-            messageById: { [String(mesid)]: cleanMsgVars },
+            messageById: msg ? { [String(mesid)]: cleanMsgVars } : {},
             script: {},
             extension: {},
         },
@@ -432,7 +436,7 @@ function buildMirrorFromContextSnapshot(snapshot, fallbackMirror, mesid) {
         : messageVars;
     const messageById = {
         ...(baseVars.messageById && typeof baseVars.messageById === 'object' ? baseVars.messageById : {}),
-        [String(messageId)]: messageVars,
+        ...(messageId >= 0 && messageId <= lastMessageId ? { [String(messageId)]: messageVars } : {}),
         ...(lastMessageId >= 0 ? { [String(lastMessageId)]: latestMessageVars } : {}),
         latest: latestMessageVars,
     };
@@ -605,7 +609,7 @@ function createPreviewOverlayHost(container, panelEl, frameWrap) {
  *
  * @param {string} sourceCode
  * @param {number} mesid
- * @returns {{ container: HTMLDivElement; dispose: () => void }}
+ * @returns {{ container: HTMLDivElement; start: () => void; dispose: () => void }}
  */
 function createPreviewContainer(sourceCode, mesid) {
     const container = document.createElement('div');
@@ -628,22 +632,56 @@ function createPreviewContainer(sourceCode, mesid) {
     let sandbox = null;
     let disposed = false;
 
-    const context = resolveFloorChatContext(mesid);
-    const fallbackMirror = resolveFloorInitialMirror(mesid);
+    let scriptHash = null;
+    let trusted = false;
+    let unsubscribe = () => {};
+    let generation = 0;
+    const trustButton = document.createElement('button');
+    trustButton.type = 'button';
+    trustButton.className = 'mes-code-preview-trust';
+
+    function toggleTrust() {
+        if (disposed || !scriptHash) return;
+        try {
+            if (trusted) {
+                revokeFloorScript(scriptHash);
+            } else if (window.confirm(`信任脚本 SHA-256 ${scriptHash.slice(0, 12)}…？\n同源运行可读写宿主页面、聊天和设置，并以你的身份发起请求。授权适用于本设备上使用相同脚本的所有楼层（包括外部脚本地址）。仅信任来源可靠的脚本。`)) {
+                trustFloorScript(scriptHash);
+            }
+        } catch (error) {
+            console.error('[HtmlCodePreview] Failed to update script trust:', error);
+            window.alert('无法更新脚本信任，请检查本地存储权限。');
+        }
+    }
+    trustButton.addEventListener('click', toggleTrust);
+
+    function offerTrust() {
+        if (!scriptHash || trusted || disposed) return;
+        const banner = frameWrap.querySelector('.tt-th-violation-banner');
+        if (!banner) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'menu_button';
+        button.textContent = '信任并重载';
+        button.addEventListener('click', toggleTrust);
+        banner.append(button);
+    }
     const bridge = globalThis.window?.__tauritavernTavernHelper
         ?? globalThis.window?.__TAURITAVERN__?.api?.tavernHelper
         ?? null;
 
     /** @param {Record<string, any> | null} snapshot */
-    const mountWithSnapshot = (snapshot) => {
-        if (disposed || !container.isConnected) {
+    const mountWithSnapshot = (snapshot, context, ticket) => {
+        if (disposed || ticket !== generation || !container.isConnected) {
             return;
         }
-        const initialMirror = buildMirrorFromContextSnapshot(snapshot, fallbackMirror, mesid);
+        const initialMirror = buildMirrorFromContextSnapshot(snapshot, resolveFloorInitialMirror(mesid), mesid);
         const initialContext = snapshot && typeof snapshot === 'object' ? snapshot : undefined;
         sandbox = mountTavernHelperSandbox(/** @type {any} */ ({
             container: frameWrap,
             html: sourceCode,
+            trustTier: trusted ? 'trusted' : 'isolated',
+            onViolation: offerTrust,
             context,
             getContext: () => resolveFloorChatContext(mesid),
             bridge,
@@ -668,26 +706,48 @@ function createPreviewContainer(sourceCode, mesid) {
     };
 
     const hydrateAndMount = () => {
+        if (disposed || !container.isConnected) return;
+        const ticket = ++generation;
+        trusted = scriptHash !== null && isFloorScriptTrusted(scriptHash);
+        trustButton.textContent = trusted ? '已信任 · 撤销' : '信任脚本';
+        trustButton.setAttribute('aria-pressed', String(trusted));
+        overlayHost.close();
+        sandbox?.dispose();
+        sandbox = null;
+        const context = resolveFloorChatContext(mesid);
         if (typeof bridge?.getContextSnapshot === 'function') {
             void bridge.getContextSnapshot(context)
                 .then(
-                    (snapshot) => mountWithSnapshot(snapshot),
+                    (snapshot) => mountWithSnapshot(snapshot, context, ticket),
                     (error) => {
                         console.warn('[HtmlCodePreview] Failed to pre-hydrate context snapshot; falling back to host mirror:', error);
-                        mountWithSnapshot(null);
+                        mountWithSnapshot(null, context, ticket);
                     },
                 );
         } else {
-            mountWithSnapshot(null);
+            mountWithSnapshot(null, context, ticket);
         }
     };
 
     return {
         container,
-        start: hydrateAndMount,
+        async start() {
+            try {
+                scriptHash = await hashFloorScripts(sourceCode);
+            } catch (error) {
+                console.warn('[HtmlCodePreview] Cannot verify scripts; using isolation:', error);
+            }
+            if (disposed || !container.isConnected) return;
+            if (scriptHash) {
+                toggleButton.before(trustButton);
+                unsubscribe = subscribeFloorScriptTrust(scriptHash, hydrateAndMount);
+            }
+            hydrateAndMount();
+        },
         dispose() {
             if (disposed) return;
             disposed = true;
+            unsubscribe();
             overlayHost.close();
             sandbox?.dispose();
             sandbox = null;
@@ -753,6 +813,7 @@ function releaseRelocatedPreviewForMessage(messageElement) {
  *   decorateCodeBlocks: (element: HTMLElement) => void;
  *   releaseCodeBlocks: (element: HTMLElement) => void;
  *   isEnabled: () => boolean;
+ *   isSuppressed: () => boolean;
  *   shouldReplaceLastMessageByDefault: () => boolean;
  * }} deps
  */
@@ -760,9 +821,10 @@ export function createHtmlCodePreviewParticipant({
     decorateCodeBlocks,
     releaseCodeBlocks,
     isEnabled,
+    isSuppressed,
     shouldReplaceLastMessageByDefault,
 }) {
-    if ([decorateCodeBlocks, releaseCodeBlocks, isEnabled, shouldReplaceLastMessageByDefault]
+    if ([decorateCodeBlocks, releaseCodeBlocks, isEnabled, isSuppressed, shouldReplaceLastMessageByDefault]
         .some(callback => typeof callback !== 'function')) {
         throw new TypeError('HTML code preview participant requires code decoration callbacks');
     }
@@ -779,7 +841,7 @@ export function createHtmlCodePreviewParticipant({
         id: 'tauritavern/html-code-preview',
         protocolVersion: 1,
         prepareContent({ mesid, content }, claims) {
-            if (!isEnabled()) {
+            if (!isEnabled() || isSuppressed()) {
                 return;
             }
             for (const codeBlock of content.querySelectorAll('pre code')) {
@@ -799,14 +861,17 @@ export function createHtmlCodePreviewParticipant({
                 pending.textContent = 'Interactive preview paused';
                 preBlock.before(pending);
                 preBlock.hidden = true;
-                claims.claim(preBlock, ({ source, element }) => {
+                claims.claim(preBlock, ({ source, element, mesid: activeMesid }) => {
                     pending.remove();
                     releaseCodeBlocks(/** @type {HTMLElement} */ (source));
+                    const effectiveMesid = typeof activeMesid === 'number' && Number.isInteger(activeMesid)
+                        ? activeMesid
+                        : mesid;
                     let disposePreview;
                     try {
                         disposePreview = activatePreview(
                             /** @type {HTMLElement} */ (source),
-                            mesid,
+                            effectiveMesid,
                             shouldReplaceLastMessageByDefault,
                         );
                     } catch (error) {

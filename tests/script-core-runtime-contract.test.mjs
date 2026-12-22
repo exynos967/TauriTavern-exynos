@@ -534,13 +534,8 @@ test('src/script.js preserves backward-compatible re-exports for extracted core 
     assert.deepEqual(missing, [], `src/script.js missing required backward-compatible exports: ${missing.join(', ')}`);
 });
 
-test('fake-HTTP /api/* bus modules stay retired from src/tauri/main', () => {
+test('generation stays independent of the retired fetch rewrite observer', () => {
     const retiredPaths = [
-        'src/tauri/main/routes',
-        'src/tauri/main/interceptors.js',
-        'src/tauri/main/router.js',
-        'src/tauri/main/http-utils.js',
-        'src/tauri/main/abortable-response.js',
         'src/tauri/main/services/ai/fetch-rewrite-observer.js',
     ];
     for (const rel of retiredPaths) {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { TAVERN_SCRIPT_SANDBOX_ATTR, buildScopeContext } from '../src/tauri/main/services/tavern-helper/protocol.js';
+import { TAVERN_SCRIPT_SANDBOX_ATTR, TAVERN_TRUSTED_SANDBOX_ATTR, buildScopeContext } from '../src/tauri/main/services/tavern-helper/protocol.js';
 import { mountTavernHelperSandbox } from '../src/tauri/main/services/tavern-helper/sandbox-host-controller.js';
 import {
     buildHeadlessScriptHtml,
@@ -151,10 +151,13 @@ test('ScopedScriptRuntime enforces composite keys, SHA-256 gate, single targeted
         },
     });
 
+    const mountAttempts = [];
     const mountSandbox = (opts) => {
-        assert.equal(opts.sandboxAttr, TAVERN_SCRIPT_SANDBOX_ATTR);
+        mountAttempts.push(opts.context.scriptScopeKind);
+        assert.equal(opts.sandboxAttr, TAVERN_TRUSTED_SANDBOX_ATTR);
         assert.equal(opts.headless, true);
-        assert.ok(!/allow-same-origin/i.test(opts.sandboxAttr));
+        assert.equal(opts.trustTier, 'trusted');
+        assert.ok(/allow-same-origin/i.test(opts.sandboxAttr));
 
         const key = makeScriptKey(opts.context.scriptScopeKind, opts.context.scriptOwnerId, opts.context.scriptId);
         const events = [];
@@ -201,6 +204,7 @@ test('ScopedScriptRuntime enforces composite keys, SHA-256 gate, single targeted
     // 1. Global + PresetA mount; unapproved Alice script with identical external id `shared-id` stays pending!
     const snap1 = await runtime.syncContext({ presetName: 'PresetA', characterId: 'Alice', characterName: 'Alice', stableChatId: 'chat-1' });
     assert.deepEqual(Array.from(mounted.keys()).sort(), [kGlobalShared, kPresetA].sort());
+    assert.deepEqual(mountAttempts.sort(), ['global', 'preset']);
     assert.equal(snap1.pendingApprovals.length, 1);
     assert.equal(snap1.pendingApprovals[0].id, 'shared-id');
     assert.equal(isScriptApproved(snap1.pendingApprovals[0]), false);
@@ -1703,7 +1707,9 @@ test('Phase B R1 (P1-02): ScopedScriptRuntime evicts failed sandboxes on handsha
             }),
             subscribeScopeChanges: false,
             mountSandbox(opts) {
-                const h = mountTavernHelperSandbox({ ...opts, reportError: () => {} });
+                const h = mountTavernHelperSandbox({
+                    ...opts, trustTier: 'isolated', sandboxAttr: TAVERN_SCRIPT_SANDBOX_ATTR, reportError: () => {},
+                });
                 handles.push(h);
                 return /** @type {any} */ (h);
             },

@@ -112,7 +112,7 @@ export function ScriptActionBar({
             {hasPending && (
                 <div className="tt-script-approval-banner" role="region" aria-label="Pending script approvals">
                     <div className="tt-script-approval-title">
-                        {snapshot.pendingApprovals.length} script(s) awaiting SHA-256 approval before running:
+                        {snapshot.pendingApprovals.length} script(s) awaiting SHA-256 approval (approved scripts run in same-origin trusted mode with full host access):
                     </div>
                     <ul className="tt-script-approval-list">
                         {snapshot.pendingApprovals.map((script) => {

@@ -51,6 +51,10 @@ pub struct ThumbnailAssetRequest {
 #[derive(Debug, Clone, Copy)]
 pub enum HostResourceSourceRequest<'a> {
     UserCss,
+    ThirdParty {
+        extension_folder: &'a str,
+        relative_path: &'a Path,
+    },
     UserData {
         kind: UserDataAssetKind,
         relative_path: &'a Path,

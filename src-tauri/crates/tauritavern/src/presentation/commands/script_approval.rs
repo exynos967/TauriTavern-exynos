@@ -106,7 +106,7 @@ fn format_approval_subject(record: &ScriptRecord) -> String {
 static ZH_HANS: ConsentCopy = ConsentCopy {
     title: "允许运行此脚本？",
     subject_label: "脚本：",
-    warning: "授权后，该脚本将在当前内容哈希（SHA-256）不变时自动运行，并可访问聊天变量、世界书与 TavernHelper 宿主接口。第三方角色卡、预设或前端脚本都可能发起此请求；仅在信任该脚本来源时继续。",
+    warning: "授权后，该脚本将在当前内容哈希（SHA-256）不变时以同源受信任模式自动运行，可读写宿主页面、聊天内容、应用设置、变量与世界书，并代表你发送请求。第三方角色卡、预设或前端脚本都可能发起此请求；仅在完全信任该脚本来源时继续。",
     http_warning: None,
     confirm: "授权运行",
     cancel: "取消",
@@ -115,7 +115,7 @@ static ZH_HANS: ConsentCopy = ConsentCopy {
 static ZH_HANT: ConsentCopy = ConsentCopy {
     title: "允許執行此腳本？",
     subject_label: "腳本：",
-    warning: "授權後，該腳本將在目前內容雜湊（SHA-256）不變時自動執行，並可存取聊天變數、世界書與 TavernHelper 宿主介面。第三方角色卡、預設或前端腳本都可能發起此請求；僅在信任該腳本來源時繼續。",
+    warning: "授權後，該腳本將在目前內容雜湊（SHA-256）不變時以同源受信任模式自動執行，可讀寫宿主頁面、聊天內容、應用程式設定、變數與世界書，並代表你發送請求。第三方角色卡、預設或前端腳本都可能發起此請求；僅在完全信任該腳本來源時繼續。",
     http_warning: None,
     confirm: "授權執行",
     cancel: "取消",
@@ -124,7 +124,7 @@ static ZH_HANT: ConsentCopy = ConsentCopy {
 static EN: ConsentCopy = ConsentCopy {
     title: "Approve this script to run?",
     subject_label: "Script:",
-    warning: "Once approved, this script will execute automatically while its SHA-256 digest matches and can access chat variables, lorebooks, and TavernHelper host APIs. Third-party character cards, presets, or frontend code can trigger this request; continue only if you trust this script.",
+    warning: "Once approved, this script will execute automatically in same-origin trusted mode while its SHA-256 digest matches. It can read and modify the host page, chats, settings, variables, and lorebooks, and send requests on your behalf. Third-party character cards, presets, or frontend code can trigger this request; continue only if you fully trust this script.",
     http_warning: None,
     confirm: "Approve & Run",
     cancel: "Cancel",
@@ -137,7 +137,7 @@ mod tests {
         ScriptExportPolicy, ScriptKey, ScriptRecord, ScriptScopeKind, compute_script_sha256,
     };
 
-    use super::{format_approval_subject, verify_script_approval_target};
+    use super::{EN, ZH_HANS, ZH_HANT, format_approval_subject, verify_script_approval_target};
     use crate::presentation::errors::CommandError;
 
     fn sample_record(name: &str, owner: &str, content: &str, is_folder: bool) -> ScriptRecord {
@@ -209,5 +209,15 @@ mod tests {
         assert!(subject.contains("Scope: character / Alice Spoof"));
         assert!(subject.contains(&format!("SHA-256: {}", rec.content_sha256)));
         assert_eq!(subject.lines().count(), 3);
+    }
+
+    #[test]
+    fn consent_warnings_disclose_same_origin_trusted_host_access() {
+        assert!(ZH_HANS.warning.contains("同源受信任模式"));
+        assert!(ZH_HANS.warning.contains("宿主页面"));
+        assert!(ZH_HANT.warning.contains("同源受信任模式"));
+        assert!(ZH_HANT.warning.contains("宿主頁面"));
+        assert!(EN.warning.contains("same-origin trusted mode"));
+        assert!(EN.warning.contains("host page"));
     }
 }

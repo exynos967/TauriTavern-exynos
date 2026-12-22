@@ -444,6 +444,7 @@ async fn preset_rename_updates_shared_session_profile_without_listing_it_as_chat
             generation_intent: serde_json::Map::new(),
             stream: Some(false),
             accepts_images: None,
+            evaluate_ejs: None,
         })
         .await
         .unwrap();
@@ -948,6 +949,7 @@ pub(super) async fn prepare_input(
         generation_intent: serde_json::Map::new(),
         stream: Some(false),
         accepts_images: None,
+        evaluate_ejs: None,
     }
 }
 

@@ -294,6 +294,7 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
 这些路径必须能被浏览器**原生子资源加载**（`<img src>` / `<link href>` / `<script src>` / `CSS url()`），且 dev/prod 语义一致：
 
 - `/css/user.css`
+- `/scripts/extensions/third-party/<folder>/<path>`（同名文件优先读取用户目录，旧 WebView 的样式可请求 `?ttCompat=layer`）
 - `/scripts/tauritavern/layout-kit.js`（ESM；`api.layout` 的辅助入口，见 [API/Layout.md](API/Layout.md)）
 - `/thumbnail?type={bg|avatar|persona}&file=...`
 - `/characters/*`、`/User Avatars/*`

@@ -96,6 +96,7 @@ fn resolve_run_skill_scope_refs_rejects_mismatched_character() {
             character_id: Some("Other".to_string()),
         },
         options: AgentStartRunOptionsDto::default(),
+        evaluate_ejs: None,
     };
 
     let error = resolve_run_skill_scope_refs(&dto, &profile, &json!({})).unwrap_err();

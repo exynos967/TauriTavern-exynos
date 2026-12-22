@@ -7,7 +7,8 @@ import ts from 'typescript';
 
 import {
     attachForwardedTavernEvents,
-    getForwardedTavernEvents,
+    getForwardedTavernEvents, createTavernHelperHostRuntimeController,
+    awaitScopedScriptRuntimeReconcile, resolveScopedScriptRuntimeGateState,
 } from '../src/tauri/main/services/tavern-helper/host-runtime-gate.js';
 import { mountTavernHelperSandbox } from '../src/tauri/main/services/tavern-helper/sandbox-host-controller.js';
 import { createScopedScriptRuntime } from '../src/tauri/main/services/tavern-helper/scoped-script-runtime.js';
@@ -18,6 +19,9 @@ const SAMPLE_EVENT_TYPES = {
     EXTENSION_SETTINGS_LOADED: 'extension_settings_loaded',
     SETTINGS_LOADED_AFTER: 'settings_loaded_after',
     SETTINGS_UPDATED: 'settings_updated',
+    CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
+    USER_MESSAGE_RENDERED: 'user_message_rendered',
+    PRESET_CHANGED: 'preset_changed',
     MESSAGE_RECEIVED: 'message_received',
     MESSAGE_SENT: 'message_sent',
     MESSAGE_EDITED: 'message_edited',
@@ -66,9 +70,9 @@ function createMockEventSource() {
     };
 }
 
-test('attachForwardedTavernEvents registers all 16 ST events, sanitizes payloads, and isolates failing detaches across retries', () => {
+test('attachForwardedTavernEvents registers all ST events, sanitizes payloads, and isolates failing detaches across retries', () => {
     const events = getForwardedTavernEvents(SAMPLE_EVENT_TYPES);
-    assert.equal(events.length, 16);
+    assert.equal(events.length, 20);
 
     const eventSource = createMockEventSource();
     const emitted = [];
@@ -78,7 +82,7 @@ test('attachForwardedTavernEvents registers all 16 ST events, sanitizes payloads
         emitEvent: (evt, ...args) => emitted.push({ evt, args }),
     });
 
-    assert.equal(eventSource.listeners.size, 16);
+    assert.equal(eventSource.listeners.size, 20);
     for (const evt of events) {
         assert.equal(eventSource.listenerCount(evt), 1);
     }
@@ -88,7 +92,7 @@ test('attachForwardedTavernEvents registers all 16 ST events, sanitizes payloads
         { evt: SAMPLE_EVENT_TYPES.MESSAGE_RECEIVED, args: [3, { ok: true }] },
     ]);
 
-    // Simulate a flaky removeListener for one event: remaining 15 MUST still detach, and retry detaches only the remaining 1.
+    // Simulate a flaky removeListener for one event: other events MUST still detach, and retry detaches only the remaining 1.
     let failChatChanged = true;
     const removeCalls = new Map();
     const origRemove = eventSource.removeListener.bind(eventSource);
@@ -122,6 +126,7 @@ test('attachForwardedTavernEvents registers all 16 ST events, sanitizes payloads
 });
 
 async function loadRealBootstrapScenario({
+    delegated = false,
     failUnsub = false,
     failRuntimeDispose = false,
     autoEmitAppReady = true,
@@ -236,7 +241,20 @@ async function loadRealBootstrapScenario({
         './services/dom-observer/document-observer-hub.js': { subscribeDocumentObserver: () => noop },
         './services/tavern-helper/scoped-script-runtime.js': { createScopedScriptRuntime: () => mockRuntime },
         './services/tavern-helper/scoped-script-utils.js': { buildScopedRuntimeContextAndFallback: () => ({ ctx: {}, fallback: {} }) },
-        './services/tavern-helper/host-runtime-gate.js': { attachForwardedTavernEvents },
+        './services/tavern-helper/host-runtime-gate.js': {
+            attachForwardedTavernEvents,
+            createTavernHelperHostRuntimeController: options => createTavernHelperHostRuntimeController({
+                ...options,
+                resolveGateState: () => resolveScopedScriptRuntimeGateState({
+                    loadExtensions: async () => ({
+                        extensionNames: ['third-party/JS-Slash-Runner'],
+                        extension_settings: { disabledExtensions: [] },
+                        isOfflineExtensionsDiscoveryReady: () => true,
+                        isScopedScriptRuntimeDelegatedToThirdParty: () => delegated,
+                    }),
+                }),
+            }),
+        },
         './services/tavern-helper/mirror-validation.js': {
             refreshScopedRuntimeWithSnapshot: async () => {},
             syncScopedRuntimeWithSnapshot: async () => {},
@@ -302,6 +320,7 @@ async function loadRealBootstrapScenario({
         cleanupOrder,
         unsubError,
         runtimeError,
+        setDelegated: value => { delegated = value; },
         setFailFlags: ({ unsub, runtime }) => {
             if (typeof unsub === 'boolean') shouldFailUnsub = unsub;
             if (typeof runtime === 'boolean') shouldFailRuntime = runtime;
@@ -309,6 +328,39 @@ async function loadRealBootstrapScenario({
         getCounts: () => ({ unsubAttempts, runtimeDisposeAttempts, actionBarUnmountAttempts }),
     };
 }
+
+test('JS-Slash-Runner owns startup and activation waits for native runtime and action bar teardown', async () => {
+    const scenario = await loadRealBootstrapScenario({ delegated: true, useInstallDirectly: true });
+    try {
+        assert.equal(scenario.createdElements.size, 0);
+        scenario.setDelegated(false);
+        await awaitScopedScriptRuntimeReconcile();
+        assert.equal(scenario.handle.isMounted(), true);
+        assert.equal(scenario.hostAbi.services.scopedScriptRuntime, scenario.mockRuntime);
+        scenario.setDelegated(true);
+        await awaitScopedScriptRuntimeReconcile();
+        assert.equal(scenario.handle.isMounted(), false);
+        assert.equal(scenario.getCounts().actionBarUnmountAttempts, 1);
+        assert.equal(scenario.createdElements.get('tt-script-action-bar-root').removed, true);
+        assert.equal(scenario.hostAbi.services.scopedScriptRuntime, null);
+        scenario.setDelegated(false);
+        await awaitScopedScriptRuntimeReconcile();
+        assert.equal(scenario.handle.isMounted(), true);
+    } finally { scenario.handle.dispose(); }
+});
+
+test('a failed handover blocks extension activation and retries teardown before native recovery', async () => {
+    const scenario = await loadRealBootstrapScenario({ useInstallDirectly: true, failRuntimeDispose: true });
+    try {
+        scenario.setDelegated(true);
+        await assert.rejects(awaitScopedScriptRuntimeReconcile(), err => err === scenario.runtimeError);
+        scenario.setFailFlags({ runtime: false });
+        scenario.setDelegated(false);
+        await awaitScopedScriptRuntimeReconcile();
+        assert.equal(scenario.getCounts().runtimeDisposeAttempts, 2);
+        assert.equal(scenario.hostAbi.services.scopedScriptRuntime, scenario.mockRuntime);
+    } finally { scenario.handle.dispose(); }
+});
 
 test('bootstrap.js mounts native TavernHelper runtime directly on APP_READY and disposes cleanly on beforeunload', async () => {
     // Part 1: Normal startup mounts on APP_READY (not before) and tears down on beforeunload

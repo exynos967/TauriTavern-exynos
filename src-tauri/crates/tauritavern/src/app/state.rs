@@ -24,6 +24,7 @@ use tt_application::services::content_service::ContentService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::data_archive_service::DataArchiveService;
+use tt_application::services::extension_service::ExtensionService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ImportSourceAccessService;
 use tt_application::services::generation_runtime::GenerationRuntime;
@@ -107,6 +108,7 @@ pub(crate) struct LibraryServices {
     pub(crate) sprite_service: Arc<SpriteService>,
     pub(crate) content_service: Arc<ContentService>,
     pub(crate) asset_service: Arc<AssetService>,
+    pub(crate) extension_service: Arc<ExtensionService>,
     pub(crate) extension_store_service: Arc<ExtensionStoreService>,
     pub(crate) avatar_service: Arc<AvatarService>,
     pub(crate) group_service: Arc<GroupService>,

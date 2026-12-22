@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{Read, Seek};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::persistence::thumbnail_cache::{
@@ -9,7 +9,7 @@ use crate::persistence::thumbnail_cache::{
 };
 use crate::thumbnails::{avatar_thumbnail_config, background_thumbnail_config};
 use tt_adapter_storage_core::file_system::{KeptOriginal, replace_keeping_original_blocking};
-use tt_contracts::client_asset_paths::UserDataAssetKind;
+use tt_contracts::client_asset_paths::{UserDataAssetKind, is_forbidden_third_party_segment};
 use tt_contracts::range::ByteRange;
 use tt_domain::errors::DomainError;
 use tt_domain::models::user_directory::UserDirectory;
@@ -22,6 +22,8 @@ use tt_ports::host_resource::{
 #[derive(Debug, Clone)]
 struct HostResourceRoots {
     user_css_file: PathBuf,
+    local_extensions_dir: PathBuf,
+    global_extensions_dir: PathBuf,
     characters_dir: PathBuf,
     avatars_dir: PathBuf,
     backgrounds_dir: PathBuf,
@@ -40,6 +42,8 @@ impl HostResourceRoots {
 
         Self {
             user_css_file: data_root.join("_css").join("user.css"),
+            local_extensions_dir: user_dirs.extensions,
+            global_extensions_dir: data_root.join("extensions").join("third-party"),
             characters_dir: user_dirs.characters,
             avatars_dir: user_dirs.avatars,
             backgrounds_dir: user_dirs.backgrounds,
@@ -212,6 +216,87 @@ impl FilesystemHostResourceStore {
         }
     }
 
+    fn open_third_party_asset(
+        &self,
+        extension_folder: &str,
+        relative_path: &Path,
+    ) -> Result<OpenedHostResource, HostResourceStoreError> {
+        for (root, revision_scope) in [
+            (
+                &self.roots.local_extensions_dir,
+                b"third-party-local".as_slice(),
+            ),
+            (
+                &self.roots.global_extensions_dir,
+                b"third-party-global".as_slice(),
+            ),
+        ] {
+            let canonical_root = match fs::canonicalize(root) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(root, error, "canonicalize extensions root")),
+            };
+            let ext_dir = root.join(extension_folder);
+            let canonical_ext_dir = match fs::canonicalize(&ext_dir) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&ext_dir, error, "canonicalize extension root")),
+            };
+            if canonical_ext_dir == canonical_root
+                || !canonical_ext_dir.starts_with(&canonical_root)
+            {
+                return Err(HostResourceStoreError::forbidden(format!(
+                    "Third-party extension root escapes extensions directory: {extension_folder}"
+                )));
+            }
+            let path = ext_dir.join(relative_path);
+            let canonical_path = match fs::canonicalize(&path) {
+                Ok(resolved) => resolved,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&path, error, "canonicalize")),
+            };
+            if !canonical_path.starts_with(&canonical_ext_dir) {
+                return Err(HostResourceStoreError::forbidden(format!(
+                    "Third-party extension asset escapes extension root: {}/{}",
+                    extension_folder,
+                    relative_path.display()
+                )));
+            }
+            let canonical_relative =
+                canonical_path.strip_prefix(&canonical_root).map_err(|_| {
+                    HostResourceStoreError::forbidden(format!(
+                        "Third-party extension asset escapes extensions directory: {}/{}",
+                        extension_folder,
+                        relative_path.display()
+                    ))
+                })?;
+            if canonical_relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::Normal(segment)
+                        if is_forbidden_third_party_segment(&segment.to_string_lossy())
+                )
+            }) {
+                return Err(HostResourceStoreError::forbidden(format!(
+                    "Third-party extension asset resolves to a forbidden dot-prefixed path: {}/{}",
+                    extension_folder,
+                    relative_path.display()
+                )));
+            }
+            match open_file(&canonical_path) {
+                Ok(opened) => return Ok(opened.into_resource(revision_scope)),
+                Err(HostResourceStoreError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(HostResourceStoreError::not_found(format!(
+            "Third-party extension asset not found: {}/{}",
+            extension_folder,
+            relative_path.display()
+        )))
+    }
+
     fn open_thumbnail_asset(
         &self,
         request: &ThumbnailAssetRequest,
@@ -286,6 +371,10 @@ impl HostResourceAssetStore for FilesystemHostResourceStore {
             HostResourceSourceRequest::UserCss => {
                 Ok(open_file(&self.roots.user_css_file)?.into_resource(b"user-css"))
             }
+            HostResourceSourceRequest::ThirdParty {
+                extension_folder,
+                relative_path,
+            } => self.open_third_party_asset(extension_folder, relative_path),
             HostResourceSourceRequest::UserData {
                 kind,
                 relative_path,
@@ -421,6 +510,8 @@ mod tests {
     fn roots(root: &Path) -> HostResourceRoots {
         HostResourceRoots {
             user_css_file: root.join("_css").join("user.css"),
+            local_extensions_dir: root.join("default-user").join("extensions"),
+            global_extensions_dir: root.join("extensions").join("third-party"),
             characters_dir: root.join("characters"),
             avatars_dir: root.join("User Avatars"),
             backgrounds_dir: root.join("backgrounds"),
@@ -431,6 +522,64 @@ mod tests {
             thumbnails_avatar_dir: root.join("thumbnails").join("avatar"),
             thumbnails_persona_dir: root.join("thumbnails").join("persona"),
         }
+    }
+
+    #[test]
+    fn third_party_assets_prefer_local_over_global() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = FilesystemHostResourceStore::new(roots(temp.path()));
+        let local_file = temp
+            .path()
+            .join("default-user/extensions/mobile/manifest.json");
+        let global_file = temp
+            .path()
+            .join("extensions/third-party/mobile/manifest.json");
+        fs::create_dir_all(local_file.parent().expect("local parent")).expect("local dir");
+        fs::create_dir_all(global_file.parent().expect("global parent")).expect("global dir");
+        fs::write(&local_file, br#"{"source":"local"}"#).expect("local file");
+        fs::write(&global_file, br#"{"source":"global"}"#).expect("global file");
+
+        let opened = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("manifest.json"),
+            })
+            .expect("open asset");
+        assert_eq!(opened.metadata.content_type, "application/json");
+        let bytes = opened.read(None).expect("read asset");
+
+        assert_eq!(bytes, br#"{"source":"local"}"#);
+    }
+
+    #[test]
+    fn third_party_selection_and_revision_change_when_local_asset_is_removed() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = FilesystemHostResourceStore::new(roots(temp.path()));
+        let local_file = temp.path().join("default-user/extensions/mobile/app.js");
+        let global_file = temp.path().join("extensions/third-party/mobile/app.js");
+        fs::create_dir_all(local_file.parent().expect("local parent")).expect("local dir");
+        fs::create_dir_all(global_file.parent().expect("global parent")).expect("global dir");
+        fs::write(&local_file, b"large").expect("local file");
+        fs::write(&global_file, b"ok").expect("global file");
+
+        let local = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("app.js"),
+            })
+            .expect("local");
+        let local_revision = local.metadata.revision.clone();
+        assert_eq!(local.metadata.content_length, 5);
+        fs::remove_file(&local_file).expect("remove local");
+        let global = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("app.js"),
+            })
+            .expect("global");
+
+        assert_eq!(global.metadata.content_length, 2);
+        assert_ne!(local_revision, global.metadata.revision);
     }
 
     #[test]
@@ -452,6 +601,164 @@ mod tests {
             .expect("read range");
 
         assert_eq!(bytes, b"bc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn third_party_symlink_escaping_extension_root_is_forbidden() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let data_root = temp.path().join("data");
+        let store = FilesystemHostResourceStore::new(roots(&data_root));
+        let outside_file = temp.path().join("secret.txt");
+        fs::write(&outside_file, b"secret").expect("write outside file");
+
+        let ext_dir = data_root
+            .join("default-user")
+            .join("extensions")
+            .join("mobile");
+        fs::create_dir_all(&ext_dir).expect("create extension dir");
+        std::os::unix::fs::symlink(&outside_file, ext_dir.join("escape.js")).expect("symlink");
+
+        let error = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("escape.js"),
+            })
+            .err()
+            .expect("symlink outside extension root must be forbidden");
+        assert!(matches!(error, HostResourceStoreError::Forbidden(_)));
+
+        let outside_dir = temp.path().join("outside-ext");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(outside_dir.join("index.js"), b"secret").expect("write outside index");
+        std::os::unix::fs::symlink(
+            &outside_dir,
+            data_root.join("default-user/extensions/escaped-ext"),
+        )
+        .expect("symlink ext root");
+
+        let dir_error = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "escaped-ext",
+                relative_path: Path::new("index.js"),
+            })
+            .err()
+            .expect("symlinked extension root escaping extensions dir must be forbidden");
+        assert!(matches!(dir_error, HostResourceStoreError::Forbidden(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn third_party_junction_escaping_extension_root_is_forbidden() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let data_root = temp.path().join("data");
+        let store = FilesystemHostResourceStore::new(roots(&data_root));
+        let outside_dir = temp.path().join("outside-secret");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(outside_dir.join("leak.js"), b"secret").expect("write outside file");
+
+        let ext_dir = data_root
+            .join("default-user")
+            .join("extensions")
+            .join("mobile");
+        fs::create_dir_all(&ext_dir).expect("create extension dir");
+        let junction_path = ext_dir.join("escape");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_path)
+            .arg(&outside_dir)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        let error = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("escape/leak.js"),
+            })
+            .err()
+            .expect("junction escaping extension root must be forbidden");
+        assert!(matches!(error, HostResourceStoreError::Forbidden(_)));
+    }
+
+    #[test]
+    fn third_party_extension_folder_resolving_to_extensions_root_is_forbidden() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let data_root = temp.path().join("data");
+        let store = FilesystemHostResourceStore::new(roots(&data_root));
+        let ext_dir = data_root
+            .join("default-user")
+            .join("extensions")
+            .join("mobile");
+        fs::create_dir_all(&ext_dir).expect("create extension dir");
+        fs::write(ext_dir.join("index.js"), b"ok").expect("write index");
+
+        let error = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: ".",
+                relative_path: Path::new("mobile/index.js"),
+            })
+            .err()
+            .expect("canonical extension root equal to extensions root must be forbidden");
+        assert!(matches!(error, HostResourceStoreError::Forbidden(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn third_party_symlink_to_dot_git_inside_extension_is_forbidden() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let data_root = temp.path().join("data");
+        let store = FilesystemHostResourceStore::new(roots(&data_root));
+        let ext_dir = data_root
+            .join("default-user")
+            .join("extensions")
+            .join("mobile");
+        fs::create_dir_all(ext_dir.join(".git")).expect("create .git dir");
+        fs::write(ext_dir.join(".git/config"), b"[core]\n").expect("write .git/config");
+        std::os::unix::fs::symlink(ext_dir.join(".git/config"), ext_dir.join("leak.txt"))
+            .expect("symlink to .git/config");
+
+        let error = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("leak.txt"),
+            })
+            .err()
+            .expect("symlink resolving into .git must be forbidden");
+        assert!(matches!(error, HostResourceStoreError::Forbidden(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn third_party_junction_to_dot_git_inside_extension_is_forbidden() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let data_root = temp.path().join("data");
+        let store = FilesystemHostResourceStore::new(roots(&data_root));
+        let ext_dir = data_root
+            .join("default-user")
+            .join("extensions")
+            .join("mobile");
+        let dot_git = ext_dir.join(".git");
+        fs::create_dir_all(&dot_git).expect("create .git dir");
+        fs::write(dot_git.join("config"), b"[core]\n").expect("write .git/config");
+
+        let junction_path = ext_dir.join("git-link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_path)
+            .arg(&dot_git)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        let error = store
+            .open(HostResourceSourceRequest::ThirdParty {
+                extension_folder: "mobile",
+                relative_path: Path::new("git-link/config"),
+            })
+            .err()
+            .expect("junction resolving into .git must be forbidden");
+        assert!(matches!(error, HostResourceStoreError::Forbidden(_)));
     }
 
     #[cfg(unix)]

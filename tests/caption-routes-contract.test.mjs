@@ -457,6 +457,9 @@ function createCaptionExtensionHarness(settingsHtml) {
                         shortCircuit: true,
                         source: `
                             export const extension_settings = globalThis.__ttCaptionContractState.extensionSettings;
+                            export async function openThirdPartyExtensionMenu() {
+                                throw new Error('Unexpected extension installation during captioning');
+                            }
                             export function getContext() {
                                 return {
                                     chat: globalThis.__ttCaptionContractState.chat,

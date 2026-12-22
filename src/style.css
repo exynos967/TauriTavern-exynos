@@ -5816,6 +5816,25 @@ body:not(.caption) .mes_img_caption {
     background: white;
 }
 
+.mes-code-preview-trust {
+    position: absolute;
+    top: 8px;
+    right: 40px;
+    z-index: 3;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid currentColor;
+    border-radius: 13px;
+    background: var(--black70a, #222);
+    color: #fff;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.mes-code-preview-trust[aria-pressed="true"] {
+    background: #136346;
+}
+
 .mes-code-preview-toggle {
     position: absolute;
     top: 8px;

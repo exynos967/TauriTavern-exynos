@@ -246,3 +246,19 @@ export function ensureDrawerHydrated(panelId) {
     inflightHydrations.set(panelId, promise);
     return promise;
 }
+
+/**
+ * Hydrates every remaining lazy drawer container in the document.
+ * @returns {Promise<void>}
+ */
+export async function ensureAllDrawersHydrated() {
+    const panelIds = new Set(
+        Array.from(document.querySelectorAll('[data-tt-lazy-drawer]'))
+            .filter((el) => el instanceof HTMLElement && Boolean(el.id))
+            .map((el) => el.id),
+    );
+    for (const failedId of failedHydrations.keys()) {
+        panelIds.add(failedId);
+    }
+    await Promise.all(Array.from(panelIds, (panelId) => ensureDrawerHydrated(panelId)));
+}

@@ -34,9 +34,10 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' data: blob: https:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; font-src 'self' data: https:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost blob: data: http: https:; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self' blob: tt-sandbox: http://tt-sandbox.localhost https://tt-sandbox.localhost",
+      "csp": "default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; style-src 'self' 'unsafe-inline' data: blob: https:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; font-src 'self' data: blob: https:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost blob: data: http: https: ws: wss:; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self' blob: data: https: http: tt-sandbox: http://tt-sandbox.localhost https://tt-sandbox.localhost",
       "dangerousDisableAssetCspModification": [
-        "style-src"
+        "style-src",
+        "script-src"
       ]
     }
   },

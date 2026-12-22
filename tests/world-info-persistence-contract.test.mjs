@@ -1107,3 +1107,50 @@ test('C2-R2-02 unloaded fallback (P1-04): book without prior loadWorldInfo basel
         persistence.discardWorldInfoDocument(bookName);
     }
 });
+
+test('reconcileExternalWorldInfoWrite invalidates cache, clears conflict, and advances or clears tracked revision', async () => {
+    const { notifyExternalWorldInfoWrite, getTrackedWorldInfoRevision, recordWorldInfoRevision } =
+        await import('../src/scripts/tauri/world-info/revision.js');
+    const bookName = 'ExternalReconcileBook';
+    const remote = new Map([[bookName, { revision: 2, data: { entries: { 0: { uid: 0, content: 'disk-v2' } } } }]]);
+    installInvokeMock({
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const state = remote.get(dto.name);
+            return { bytes: encodeJson(state.data), revision: state.revision };
+        }),
+        ...createByteCommitHandlers('world_info', ({ metadata }) => {
+            const state = remote.get(bookName);
+            if (metadata.expectedRevision !== undefined && metadata.expectedRevision !== state.revision) {
+                throw { Conflict: `expected ${metadata.expectedRevision}, current ${state.revision}` };
+            }
+            state.revision += 1;
+            return { ok: true, revision: state.revision };
+        }),
+    });
+    try {
+        await persistence.loadWorldInfo(bookName);
+        assert.equal(persistence.worldInfoCache.has(bookName), true);
+        assert.equal(getTrackedWorldInfoRevision(bookName), 2);
+
+        // Trigger a 409 conflict on this book.
+        remote.get(bookName).revision = 5;
+        await assert.rejects(
+            () => persistence.saveWorldInfo(bookName, { entries: { 0: { uid: 0, content: 'local' } } }, true),
+            (err) => persistence.isWorldInfoConflictError(err),
+        );
+        assert.equal(persistence.hasWorldInfoConflict(bookName), true);
+
+        // External write via notifyExternalWorldInfoWrite (used by /api/worldinfo/edit) reconciles all state.
+        notifyExternalWorldInfoWrite(bookName, 6);
+        assert.equal(persistence.worldInfoCache.has(bookName), false);
+        assert.equal(persistence.hasWorldInfoConflict(bookName), false);
+        assert.equal(getTrackedWorldInfoRevision(bookName), 6);
+
+        // External delete clears tracked revision.
+        recordWorldInfoRevision(bookName, 6);
+        notifyExternalWorldInfoWrite(bookName);
+        assert.equal(getTrackedWorldInfoRevision(bookName), undefined);
+    } finally {
+        persistence.discardWorldInfoDocument(bookName);
+    }
+});

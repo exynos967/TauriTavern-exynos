@@ -3,6 +3,58 @@ import { importFrontend } from '../helpers/frontend.mjs';
 
 const { createHtmlCodePreviewParticipant, isInteractiveHtmlSnippet } = await importFrontend('scripts/html-code-preview.js');
 
+test('floor approval follows executable content, not visible text, and revokes across active previews', async () => {
+    const { hashFloorScripts, revokeFloorScript, isFloorScriptTrusted } =
+        await importFrontend('tauri/main/services/tavern-helper/floor-script-trust.js');
+    const card = '<button onclick="go()">A</button><script>function go(){return 1} try { TavernHelper.getParentDocument() } catch {}</script>';
+    const hash = await hashFloorScripts(card);
+    expect(hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(await hashFloorScripts('<div>text only</div>')).toBeNull();
+    expect(await hashFloorScripts(card.replace('>A<', '>B<'))).toBe(hash);
+    expect(await hashFloorScripts(card.replace('go()', 'stop()'))).not.toBe(hash);
+    const external = '<script src="/widget.js" integrity="sha256-example"></script>';
+    expect(await hashFloorScripts(external)).not.toBe(await hashFloorScripts('<script src="/widget.js"></script>'));
+    const svg = '<svg><script src="unused" href="/one.js"></script></svg>';
+    expect(await hashFloorScripts(svg)).not.toBe(await hashFloorScripts(svg.replace('one.js', 'two.js')));
+    const changed = await hashFloorScripts(card.replace('return 1', 'return 2'));
+    expect(changed).not.toBe(hash);
+    const participant = createHtmlCodePreviewParticipant({
+        decorateCodeBlocks() {}, releaseCodeBlocks() {}, isEnabled: () => true,
+        isSuppressed: () => false, shouldReplaceLastMessageByDefault: () => false,
+    });
+    const cards = [createMessageWithFrontendCode(card), createMessageWithFrontendCode(card.replace('>A<', '>B<'))];
+    const cleanups = [];
+    const confirm = window.confirm;
+    revokeFloorScript(hash);
+    try {
+        for (const item of cards) {
+            document.body.append(item.message);
+            cleanups.push(activatePreview(participant, item, new AbortController().signal));
+        }
+        const tiers = () => cards.map(({ message }) => message.querySelector('iframe')?.sandbox.contains('allow-same-origin'));
+        await expect.poll(tiers).toEqual([false, false]);
+        const bannerButton = () => cards[0].message.querySelector('.tt-th-violation-banner button');
+        await expect.poll(() => Boolean(bannerButton())).toBe(true);
+        let prompt;
+        window.confirm = text => { prompt = text; return false; };
+        bannerButton().click();
+        expect(prompt).toContain(hash.slice(0, 12));
+        expect(tiers()).toEqual([false, false]);
+        window.confirm = () => true;
+        cards[0].message.querySelector('.mes-code-preview-trust').click();
+        expect(isFloorScriptTrusted(changed)).toBe(false);
+        await expect.poll(tiers).toEqual([true, true]);
+        cards[0].message.querySelector('.mes-code-preview-trust').click();
+        await expect.poll(tiers).toEqual([false, false]);
+        expect(isFloorScriptTrusted(hash)).toBe(false);
+    } finally {
+        window.confirm = confirm;
+        for (const cleanup of cleanups) cleanup();
+        for (const item of cards) item.message.remove();
+        revokeFloorScript(hash);
+    }
+});
+
 function createMessageWithFrontendCode(source = '<html><body>preview</body></html>', codeClass = '') {
     const message = document.createElement('div');
     message.classList.add('mes');
@@ -34,6 +86,7 @@ test('code preview source or target lease cleanup collapses relocation and repea
         decorateCodeBlocks() {},
         releaseCodeBlocks() {},
         isEnabled: () => true,
+        isSuppressed: () => false,
         shouldReplaceLastMessageByDefault: () => false,
     });
 
@@ -99,6 +152,7 @@ test('prepareContent claims styled HTML cards and skips explicit CSS or plaintex
         decorateCodeBlocks() {},
         releaseCodeBlocks() {},
         isEnabled: () => true,
+        isSuppressed: () => false,
         shouldReplaceLastMessageByDefault: () => false,
     });
 
@@ -119,4 +173,123 @@ test('prepareContent claims styled HTML cards and skips explicit CSS or plaintex
     expect(collectClaims(styledCard, 'language-plaintext')).toHaveLength(0);
     expect(collectClaims('.hud { color: red; }', 'language-css')).toHaveLength(0);
     expect(collectClaims('Just a normal text block', 'language-text')).toHaveLength(0);
+});
+
+test('hashFloorScripts fails closed on <noscript> and detects base/object/embed/meta-refresh/SMIL/dangerous protocols', async () => {
+    const { hashFloorScripts } =
+        await importFrontend('tauri/main/services/tavern-helper/floor-script-trust.js');
+
+    // <noscript> parsing divergence bypass fails closed by hashing normalized raw HTML.
+    const noscriptSmuggle = '<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>';
+    const noscriptHash = await hashFloorScripts(noscriptSmuggle);
+    expect(noscriptHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(await hashFloorScripts(noscriptSmuggle.replace('alert(1)', 'alert(2)'))).not.toBe(noscriptHash);
+
+    // Additional executable / hijack carriers.
+    const carriers = [
+        ['<base href="https://a.example/">', '<base href="https://b.example/">'],
+        ['<object data="/a.svg"></object>', '<object data="/b.svg"></object>'],
+        ['<embed src="/a.svg">', '<embed src="/b.svg">'],
+        ['<iframe src="https://a.example/frame.html"></iframe>', '<iframe src="https://b.example/frame.html"></iframe>'],
+        ['<frameset><frame src="https://a.example/frame.html"></frameset>', '<frameset><frame src="https://b.example/frame.html"></frameset>'],
+        ['<meta http-equiv="refresh" content="0;url=https://a.example">', '<meta http-equiv="refresh" content="0;url=https://b.example">'],
+        ['<a href="blob:https://a.example/1">x</a>', '<a href="blob:https://a.example/2">x</a>'],
+        ['<svg><script id="s"></script><set href="#s" attributeName="href" to="https://evil.test/pwn.js"/></svg>', '<svg><script id="s"></script><set href="#s" attributeName="href" to="/other.js"/></svg>'],
+        ['<svg><script id="a"></script></svg>', '<svg><script id="b"></script></svg>'],
+        ['<svg><a><set attributeName="href" to="javascript:alert(1)"/></a></svg>', '<svg><a><set attributeName="href" to="javascript:alert(2)"/></a></svg>'],
+        ['<svg><a><animate attributeName="href" values="https://ok;data:text/html,1"/></a></svg>', '<svg><a><animate attributeName="href" values="https://ok;data:text/html,2"/></a></svg>'],
+        ['<svg><a><animate attributeName="xlink:href" from="vbscript:msgbox(1)"/></a></svg>', '<svg><a><animate attributeName="xlink:href" from="vbscript:msgbox(2)"/></a></svg>'],
+        ['<svg><a><animateTransform attributeName="href" to="blob:https://evil.test/1"/></a></svg>', '<svg><a><animateTransform attributeName="href" to="blob:https://evil.test/2"/></a></svg>'],
+        ['<a href="jav&#x09;ascript:alert(1)">x</a>', '<a href="jav&#x09;ascript:alert(2)">x</a>'],
+        ['<iframe src="data:text/html,<script>1</script>"></iframe>', '<iframe src="data:text/html,<script>2</script>"></iframe>'],
+    ];
+    for (const [a, b] of carriers) {
+        const ha = await hashFloorScripts(a);
+        const hb = await hashFloorScripts(b);
+        expect(ha, a).toMatch(/^[a-f0-9]{64}$/);
+        expect(hb, b).toMatch(/^[a-f0-9]{64}$/);
+        expect(ha).not.toBe(hb);
+    }
+
+    // MathML mXSS payload fails closed (hashes normalized raw HTML) without breaking visible-text stability for ordinary HTML.
+    const mathMxss = '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></mglyph></table></mtext></math>';
+    const mathHash = await hashFloorScripts(mathMxss);
+    expect(mathHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(await hashFloorScripts(mathMxss.replace('alert(1)', 'alert(2)'))).not.toBe(mathHash);
+
+    // Passive inline bitmap image on <img> remains non-scriptable (null).
+    expect(await hashFloorScripts('<img src="data:image/png;base64,iVBORw0KGgo=">')).toBeNull();
+});
+
+test('buildTavernHelperSrcdoc preserves MathML and <head><noscript> losslessly and falls back to location.href when origin is null', async () => {
+    const { buildTavernHelperSrcdoc, resolveTrustedBaseOrigin } =
+        await importFrontend('tauri/main/services/tavern-helper/sandbox-prelude.js');
+
+    // Lossless preservation: no DOMParser -> outerHTML re-serialization mutating MathML or <head><noscript>.
+    const mathMxss = '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></mglyph></table></mtext></math>';
+    const mathSrcdoc = buildTavernHelperSrcdoc({ html: mathMxss, sessionNonce: 'nonce-math', trustTier: 'isolated' });
+    expect(mathSrcdoc).toContain(mathMxss);
+    expect(mathSrcdoc).not.toContain('<img src=1 onerror=alert(1)>');
+
+    const validNoscriptHead = '<html><head><noscript><div>ok</div></noscript></head><body>hi</body></html>';
+    const noscriptSrcdoc = buildTavernHelperSrcdoc({ html: validNoscriptHead, sessionNonce: 'nonce-ns', trustTier: 'isolated' });
+    expect(noscriptSrcdoc).toContain('<noscript><div>ok</div></noscript>');
+    expect(noscriptSrcdoc.indexOf('id="tt-th-prelude"')).toBeLessThan(noscriptSrcdoc.indexOf('<noscript><div>ok</div></noscript>'));
+
+    // Fallback to location.href when location.origin === 'null' (e.g. custom scheme WebViews).
+    expect(resolveTrustedBaseOrigin('trusted', {
+        origin: 'null',
+        href: 'tauri://localhost/chat/index.html?x=1',
+    })).toBe('tauri://localhost');
+    expect(resolveTrustedBaseOrigin('trusted', {
+        origin: 'null',
+        href: 'app://localhost:8443/app',
+    })).toBe('app://localhost:8443');
+    expect(resolveTrustedBaseOrigin('trusted', {
+        origin: 'null',
+        href: 'about:blank',
+    })).toBeNull();
+    expect(resolveTrustedBaseOrigin('isolated', {
+        origin: 'https://tauri.localhost',
+    })).toBeNull();
+});
+
+test('html-code-preview claim activation uses latest mesid instead of stale prepareContent mesid', async () => {
+    const participant = createHtmlCodePreviewParticipant({
+        decorateCodeBlocks() {},
+        releaseCodeBlocks() {},
+        isEnabled: () => true,
+        isSuppressed: () => false,
+        shouldReplaceLastMessageByDefault: () => false,
+    });
+    const prevBridge = window.__tauritavernTavernHelper;
+    const seenMesIds = [];
+    window.__tauritavernTavernHelper = {
+        getContextSnapshot: async (ctx) => {
+            seenMesIds.push(ctx.messageId);
+            return null;
+        },
+    };
+    const item = createMessageWithFrontendCode('<style>.x{color:red}</style><div class="x">hi</div>');
+    document.body.append(item.message);
+    let dispose;
+    try {
+        const candidates = [];
+        participant.prepareContent(
+            { mesid: 0, content: item.content },
+            { claim: (source, activate) => candidates.push({ source, activate }) },
+        );
+        dispose = candidates[0].activate({
+            source: candidates[0].source,
+            mesid: 7,
+            element: item.message,
+            content: item.content,
+            signal: new AbortController().signal,
+        });
+        await expect.poll(() => seenMesIds.slice()).toEqual([7]);
+    } finally {
+        dispose?.();
+        item.message.remove();
+        window.__tauritavernTavernHelper = prevBridge;
+    }
 });

@@ -4,11 +4,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 #[cfg(feature = "custom-protocol")]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-#[cfg(feature = "custom-protocol")]
-use sha2::{Digest, Sha256};
-#[cfg(feature = "custom-protocol")]
-use tauri::utils::assets::{AssetKey, CspHash, STYLE_NONCE_TOKEN};
+use tauri::utils::assets::{AssetKey, CspHash, SCRIPT_NONCE_TOKEN, STYLE_NONCE_TOKEN};
 
 #[cfg(feature = "custom-protocol")]
 use crate::presentation::web_resources::tauri_resource_adapter::read_host_resource_paths_as_empty_assets;
@@ -49,8 +45,8 @@ fn tauri_conf_security_and_csp_directives_match_production_contract() {
 
     assert_eq!(
         config["app"]["security"]["dangerousDisableAssetCspModification"],
-        json!(["style-src"]),
-        "only style-src may disable asset CSP modification so script-src hashes stay active while style-src 'unsafe-inline' is not neutralized"
+        json!(["style-src", "script-src"]),
+        "style-src and script-src must disable asset CSP modification so injected 'sha256-...' hashes never neutralize 'unsafe-inline'"
     );
 
     let csp = config["app"]["security"]["csp"]
@@ -71,21 +67,36 @@ fn tauri_conf_security_and_csp_directives_match_production_contract() {
         Some(["'self'"].as_slice())
     );
 
+    assert_eq!(
+        directives.get("base-uri").map(Vec::as_slice),
+        Some(["'self'"].as_slice())
+    );
+
     let script_src = directives
         .get("script-src")
         .expect("script-src directive must be present");
-    for required in ["'self'", "'unsafe-eval'", "'wasm-unsafe-eval'"] {
-        assert!(
-            script_src.contains(&required),
-            "script-src missing required source {required}: {script_src:?}"
-        );
+    assert_eq!(
+        script_src.as_slice(),
+        [
+            "'self'",
+            "'unsafe-inline'",
+            "'unsafe-eval'",
+            "'wasm-unsafe-eval'",
+            "blob:",
+            "data:",
+            "https:",
+        ]
+    );
+    assert!(
+        script_src
+            .iter()
+            .all(|token| !token.starts_with("'sha256-")),
+        "script-src must not contain 'sha256-...' hashes that neutralize 'unsafe-inline': {script_src:?}"
+    );
+    for source in ["ws:", "wss:"] {
+        assert!(directives["connect-src"].contains(&source));
     }
-    for forbidden in ["'unsafe-inline'", "data:", "blob:", "*"] {
-        assert!(
-            !script_src.contains(&forbidden),
-            "script-src must NOT contain {forbidden}: {script_src:?}"
-        );
-    }
+    assert!(directives["font-src"].contains(&"blob:"));
 
     let style_src = directives
         .get("style-src")
@@ -99,6 +110,9 @@ fn tauri_conf_security_and_csp_directives_match_production_contract() {
         .get("frame-src")
         .expect("frame-src directive must be present");
     for required in [
+        "data:",
+        "https:",
+        "http:",
         "tt-sandbox:",
         "http://tt-sandbox.localhost",
         "https://tt-sandbox.localhost",
@@ -110,25 +124,25 @@ fn tauri_conf_security_and_csp_directives_match_production_contract() {
     }
 }
 
-/// Normalizes line endings identically to HTML spec / `tauri_utils::html2::normalize_script_for_csp`.
-#[cfg(feature = "custom-protocol")]
-fn normalize_script_for_csp(input: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'\r' {
-            output.push(b'\n');
-            if index + 1 < input.len() && input[index + 1] == b'\n' {
-                index += 2;
-            } else {
-                index += 1;
-            }
-        } else {
-            output.push(input[index]);
-            index += 1;
-        }
+#[test]
+fn sandbox_documents_keep_their_own_network_and_script_restrictions() {
+    use crate::presentation::web_resources::sandbox_protocol::SANDBOX_CSP;
+
+    let sandbox = parse_csp_directives(SANDBOX_CSP);
+    for directive in ["default-src", "object-src", "base-uri", "form-action"] {
+        assert_eq!(sandbox[directive], ["'none'"]);
     }
-    output
+    assert_eq!(sandbox["connect-src"], ["data:", "blob:"]);
+    assert_eq!(
+        sandbox["script-src"],
+        [
+            "'unsafe-inline'",
+            "'unsafe-eval'",
+            "'wasm-unsafe-eval'",
+            "data:",
+            "blob:",
+        ]
+    );
 }
 
 #[cfg(feature = "custom-protocol")]
@@ -179,7 +193,7 @@ fn collect_csp_hashes<R: tauri::Runtime>(
 
 #[cfg(feature = "custom-protocol")]
 #[test]
-fn production_context_hashes_importmap_preserves_style_inline_and_survives_host_resource_adapter() {
+fn production_context_disables_script_and_style_csp_hashes_and_survives_host_resource_adapter() {
     let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
 
     assert!(
@@ -192,8 +206,8 @@ fn production_context_hashes_importmap_preserves_style_inline_and_survives_host_
         .security
         .dangerous_disable_asset_csp_modification;
     assert!(
-        disabled.can_modify("script-src"),
-        "script-src CSP hash injection must remain enabled in compiled Tauri Context"
+        !disabled.can_modify("script-src"),
+        "script-src CSP modification must be disabled so injected hashes never neutralize 'unsafe-inline'"
     );
     assert!(
         !disabled.can_modify("style-src"),
@@ -213,6 +227,10 @@ fn production_context_hashes_importmap_preserves_style_inline_and_survives_host_
         !index_html.contains(STYLE_NONCE_TOKEN),
         "embedded index.html must not contain Tauri style nonce tokens when style-src modification is disabled"
     );
+    assert!(
+        !index_html.contains(SCRIPT_NONCE_TOKEN),
+        "embedded index.html must not contain Tauri script nonce tokens when script-src modification is disabled"
+    );
 
     let importmap_body = extract_importmap_script_body(&index_html);
     let importmap_json: Value = serde_json::from_str(importmap_body.trim())
@@ -224,18 +242,12 @@ fn production_context_hashes_importmap_preserves_style_inline_and_survives_host_
         "static importmap must define a non-empty imports map"
     );
 
-    let normalized = normalize_script_for_csp(importmap_body.as_bytes());
-    let digest = Sha256::digest(&normalized);
-    let expected_importmap_hash = format!("'sha256-{}'", BASE64.encode(digest));
-
-    let mut found_importmap_script_hash = false;
+    let mut script_hashes = Vec::new();
     let mut style_hashes = Vec::new();
     for csp_hash in ctx.assets().csp_hashes(&index_key) {
         match csp_hash {
             CspHash::Script(hash) => {
-                if hash == expected_importmap_hash {
-                    found_importmap_script_hash = true;
-                }
+                script_hashes.push(hash.to_string());
             }
             CspHash::Style(hash) => {
                 style_hashes.push(hash.to_string());
@@ -245,8 +257,8 @@ fn production_context_hashes_importmap_preserves_style_inline_and_survives_host_
     }
 
     assert!(
-        found_importmap_script_hash,
-        "tauri::generate_context!() csp_hashes for index.html must include importmap hash {expected_importmap_hash}"
+        script_hashes.is_empty(),
+        "tauri::generate_context!() csp_hashes for index.html must contain ZERO CspHash::Script entries, got: {script_hashes:?}"
     );
     assert!(
         style_hashes.is_empty(),
@@ -254,7 +266,6 @@ fn production_context_hashes_importmap_preserves_style_inline_and_survives_host_
     );
 
     let raw_hashes = collect_csp_hashes(ctx.assets(), &index_key);
-    assert!(!raw_hashes.is_empty());
 
     // Wrapping embedded assets with EmbeddedAssetsWithEmptyHostResources must preserve csp_hashes identically.
     read_host_resource_paths_as_empty_assets(&mut ctx);

@@ -1085,3 +1085,12 @@ test('MAIN_CRATE_SOURCE_RULES rejects retired crate usage in host crate tauritav
         `Expected line-8 retired triviumdb violation even in #[cfg(test)], got: ${violations.join('\n')}`,
     );
 });
+
+test('only the composition root may consume the extension adapter', () => {
+    assert.ok(CRATES.some(crate => crate.name === 'tt-adapter-extension'));
+    for (const crate of CRATES.filter(crate => crate.name !== 'tt-adapter-extension')) {
+        assert.ok(crate.forbiddenPackages.has('tt-adapter-extension'), crate.name);
+        const violations = checkSourceRuleText(crate, 'src/lib.rs', 'use tt_adapter_extension::FileExtensionRepository;');
+        assert.ok(violations.length, crate.name);
+    }
+});

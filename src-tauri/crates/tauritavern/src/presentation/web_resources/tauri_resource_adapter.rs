@@ -2,7 +2,7 @@ use crate::platform::identity::HOST_IDENTITY;
 use std::borrow::Cow;
 #[cfg(any(dev, debug_assertions, test))]
 use std::sync::Arc;
-use tt_contracts::host::HostPlatform;
+use tt_contracts::host::{HostKind, HostPlatform};
 
 #[cfg(any(dev, debug_assertions))]
 use tauri::Manager;
@@ -37,10 +37,16 @@ const fn resource_delivery(over_ipc: bool) -> HostResourceDeliveryCapabilities {
         | HostPlatform::Ios
         | HostPlatform::Ohos => HostResourceDeliveryCapabilities::new(true),
     };
-    if delivery.streams_bodies() {
+    let delivery = if delivery.streams_bodies() {
         delivery
     } else {
         delivery.with_max_buffered_open_media_range_bytes(BUFFERED_OPEN_MEDIA_RANGE_BYTES)
+    };
+    match HOST_IDENTITY.kind {
+        HostKind::Mobile if !delivery.streams_bodies() => {
+            delivery.with_max_third_party_asset_bytes(32 * 1024 * 1024)
+        }
+        HostKind::Mobile | HostKind::Desktop => delivery,
     }
 }
 

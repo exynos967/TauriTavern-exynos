@@ -26,12 +26,14 @@ test('extension script loading waits for top-level await evaluation', async () =
         const loader = createExtensionAssetLoader({
             sanitizeSelector: value => value.replaceAll('/', '_'),
             getExtensionResourceUrl: () => scriptUrl,
+            isThirdPartyExtension: () => false,
+            resolveThirdPartyStylesheetUrl: async url => url,
         });
 
-        await loader.addExtensionScript('top-level-await', { js: 'index.js' });
+        await loader.addExtensionScript('third-party/top-level-await', { js: 'index.js' });
 
         assert.equal(globalThis[marker], true);
-        assert.equal(elements.get('top-level-await-js').dataset.tauritavernLoaded, 'true');
+        assert.equal(elements.get('third-party_top-level-await-js').dataset.tauritavernLoaded, 'true');
     } finally {
         delete globalThis[marker];
         if (originalDocument === undefined) {

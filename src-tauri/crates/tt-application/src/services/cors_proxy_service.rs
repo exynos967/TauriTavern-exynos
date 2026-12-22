@@ -4,6 +4,7 @@ use url::Url;
 
 use crate::dto::cors_proxy_dto::CorsProxyRequestDto;
 use crate::errors::ApplicationError;
+use crate::services::request_cancellation::{CancellationRegistry, RegisteredRequest};
 use tt_ports::repositories::cors_proxy_repository::{
     CorsProxyRepository, CorsProxyRequest, CorsProxyResponse,
 };
@@ -13,11 +14,26 @@ const HOST_CSRF_HEADER: &str = "x-csrf-token";
 
 pub struct CorsProxyService {
     repository: Arc<dyn CorsProxyRepository>,
+    requests: CancellationRegistry,
 }
 
 impl CorsProxyService {
     pub fn new(repository: Arc<dyn CorsProxyRepository>) -> Self {
-        Self { repository }
+        Self {
+            repository,
+            requests: CancellationRegistry::default(),
+        }
+    }
+
+    pub fn register_request(
+        &self,
+        request_id: &str,
+    ) -> Result<RegisteredRequest<'_>, ApplicationError> {
+        self.requests.register(request_id)
+    }
+
+    pub fn cancel_request(&self, request_id: &str) -> bool {
+        self.requests.cancel(request_id)
     }
 
     pub fn prepare_request(
@@ -103,5 +119,48 @@ mod tests {
         ] {
             assert!(prepare_request(dto(rejected)).is_err(), "{rejected}");
         }
+    }
+
+    struct StubCorsProxyRepository;
+
+    #[async_trait::async_trait]
+    impl CorsProxyRepository for StubCorsProxyRepository {
+        async fn send(
+            &self,
+            _request: CorsProxyRequest,
+        ) -> Result<CorsProxyResponse, tt_domain::errors::DomainError> {
+            Ok(CorsProxyResponse {
+                status: 204,
+                headers: Vec::new(),
+                body: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn register_and_cancel_request_tracks_lifecycle_and_notifies_receiver() {
+        let service = CorsProxyService::new(Arc::new(StubCorsProxyRepository));
+        assert!(!service.cancel_request("missing"));
+
+        let registered = service.register_request("req-1").unwrap();
+        assert!(!registered.is_cancelled());
+        assert!(matches!(
+            service.register_request("req-1"),
+            Err(ApplicationError::Conflict(_))
+        ));
+
+        let mut rx = registered.receiver();
+        assert!(service.cancel_request("req-1"));
+        assert!(registered.is_cancelled());
+        assert!(*rx.wait_for(|cancelled| *cancelled).await.unwrap());
+        // Cancelling a second time returns false because the entry was already removed.
+        assert!(!service.cancel_request("req-1"));
+
+        drop(registered);
+        // After drop, the same request ID can be registered again cleanly.
+        let reregistered = service.register_request("req-1").unwrap();
+        assert!(!reregistered.is_cancelled());
+        drop(reregistered);
+        assert!(!service.cancel_request("req-1"));
     }
 }

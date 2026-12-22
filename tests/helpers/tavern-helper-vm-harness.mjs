@@ -3,6 +3,7 @@ import vm from 'node:vm';
 
 import { buildOfflineLibsSource } from '../../src/tauri/main/services/tavern-helper/offline-libs.js';
 import { buildTavernHelperPreludeSource } from '../../src/tauri/main/services/tavern-helper/sandbox-prelude.js';
+import { TAVERN_SCRIPT_SANDBOX_ATTR } from '../../src/tauri/main/services/tavern-helper/protocol.js';
 import { mountTavernHelperSandbox } from '../../src/tauri/main/services/tavern-helper/sandbox-host-controller.js';
 import {
     createScopedScriptRuntime,
@@ -116,6 +117,7 @@ export function bootPreludeVmFromSrcdoc(srcdoc, { onParentPostMessage } = {}) {
     vm.runInContext(
         buildTavernHelperPreludeSource({
             sessionNonce: cfg.nonce,
+            trustTier: cfg.trustTier,
             initialContext: cfg.initialContext,
             initialMirror: cfg.initialMirror,
             scopeContext: cfg.scopeContext,
@@ -404,6 +406,8 @@ export async function withLiveScopedRuntimeHarness(store, fn, extraBridge = {}) 
                     activeScriptKey = key;
                     const h = mountTavernHelperSandbox({
                         ...opts,
+                        // These tests exercise the isolated thin Context and its saveChat RPC.
+                        trustTier: 'isolated', sandboxAttr: TAVERN_SCRIPT_SANDBOX_ATTR,
                         onSaveChat: async (ctx) => { savedChats.push(ctx.stableChatId); },
                     });
                     const origDispose = h.dispose;

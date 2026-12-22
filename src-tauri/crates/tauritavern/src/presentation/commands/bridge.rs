@@ -67,37 +67,41 @@ pub struct DevWebResourceResponse {
 
 #[cfg(any(dev, debug_assertions))]
 #[tauri::command]
-pub fn read_dev_web_resource(
+pub async fn read_dev_web_resource(
     app: tauri::AppHandle,
     request: DevWebResourceRequest,
 ) -> Result<DevWebResourceResponse, CommandError> {
     let request = build_dev_web_resource_request(request)?;
-    let response = serve_dev_ipc_resource_from_app(&app, &request);
-    let (parts, body) = response.into_parts();
-    let body = body
-        .into_bytes()
-        .expect("only the Android Wry delivery streams bodies");
-    let headers = parts
-        .headers
-        .iter()
-        .map(|(name, value)| {
-            value
-                .to_str()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-                .map_err(|error| CommandError::InternalServerError(error.to_string()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    tokio::task::spawn_blocking(move || {
+        let response = serve_dev_ipc_resource_from_app(&app, &request);
+        let (parts, body) = response.into_parts();
+        let body = body
+            .into_bytes()
+            .expect("only the Android Wry delivery streams bodies");
+        let headers = parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                value
+                    .to_str()
+                    .map(|value| (name.as_str().to_string(), value.to_string()))
+                    .map_err(|error| CommandError::InternalServerError(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(DevWebResourceResponse {
-        status: parts.status.as_u16(),
-        status_text: parts
-            .status
-            .canonical_reason()
-            .unwrap_or_default()
-            .to_string(),
-        headers,
-        body,
+        Ok(DevWebResourceResponse {
+            status: parts.status.as_u16(),
+            status_text: parts
+                .status
+                .canonical_reason()
+                .unwrap_or_default()
+                .to_string(),
+            headers,
+            body,
+        })
     })
+    .await
+    .map_err(|error| CommandError::InternalServerError(error.to_string()))?
 }
 
 #[cfg(any(dev, debug_assertions))]

@@ -3,6 +3,7 @@
 import { convertFileSrc, hasRealTauriSandboxProtocol, invoke, isTauriHostRuntime } from '../../../../tauri-bridge.js';
 import { HANDSHAKE_PORT_TYPE, HANDSHAKE_READY_TYPE } from './protocol.js';
 import { safeInvokeHostCallback, throwTeardownErrors } from './sandbox-host-helpers.js';
+import { createTrustedFrameCleanupController } from './trusted-frame-prelude.js';
 
 /** Default maximum time to wait for a sandbox iframe to complete its MessagePort handshake. */
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15000;
@@ -15,19 +16,20 @@ export const SANDBOX_MOUNT_FAILED_CODE = 'TAVERN_HELPER_SANDBOX_MOUNT_FAILED';
  */
 
 /**
- * Mounts sandbox HTML over the native `tt-sandbox` URI protocol when running in a real Tauri
+ * Mounts isolated sandbox HTML over the native `tt-sandbox` URI protocol when running in a real Tauri
  * WebView (failing closed without ever falling back to `iframe.srcdoc`), or assigns `iframe.srcdoc`
  * directly outside Tauri. Tracks registered tokens for retryable async revocation.
  *
  * @param {HTMLIFrameElement} iframe
  * @param {string} srcdocHtml
  * @param {{
+ *   trustTier?: 'isolated' | 'trusted';
  *   isDisposed: () => boolean;
  *   reportError: (context: string, error: unknown) => void;
  *   onMountFailure?: (error: Error, operation: string) => void;
  * }} opts
  */
-export function mountSandboxDocument(iframe, srcdocHtml, { isDisposed, reportError, onMountFailure }) {
+export function mountSandboxDocument(iframe, srcdocHtml, { trustTier, isDisposed, reportError, onMountFailure }) {
     /** @type {string | null} */
     let registeredToken = null;
     /** @type {Set<string>} */
@@ -101,7 +103,7 @@ export function mountSandboxDocument(iframe, srcdocHtml, { isDisposed, reportErr
         onMountFailure?.(err, operation);
     }
 
-    if (!isTauriHostRuntime()) {
+    if (trustTier === 'trusted' || !isTauriHostRuntime()) {
         if (!isStopped()) {
             iframe.srcdoc = srcdocHtml;
             assignedSrcdoc = true;
@@ -195,7 +197,11 @@ export function mountSandboxDocument(iframe, srcdocHtml, { isDisposed, reportErr
                 assignedProtocolSrc = false;
             }
             if (assignedSrcdoc) {
-                iframe.srcdoc = '';
+                if (trustTier === 'trusted') {
+                    iframe.src = 'about:blank';
+                } else {
+                    iframe.srcdoc = '';
+                }
                 assignedSrcdoc = false;
             }
             iframe.removeAttribute('srcdoc');
@@ -221,6 +227,7 @@ export function mountSandboxDocument(iframe, srcdocHtml, { isDisposed, reportErr
  *   iframe: HTMLIFrameElement;
  *   sessionNonce: string;
  *   handshakeTimeoutMs?: number;
+ *   trustTier?: 'isolated' | 'trusted';
  *   isDisposed: () => boolean;
  *   reportError: (context: string, error: unknown) => void;
  *   surfaceViolation: (violation: { code: string; message: string; operation: string }) => void;
@@ -234,6 +241,7 @@ export function createSandboxMountLifecycle({
     container,
     iframe,
     sessionNonce,
+    trustTier = 'isolated',
     handshakeTimeoutMs,
     isDisposed,
     reportError,
@@ -255,6 +263,14 @@ export function createSandboxMountLifecycle({
     let handshakeTimer = null;
     /** @type {ReturnType<typeof mountSandboxDocument> | null} */
     let sandboxDoc = null;
+    /** @type {ReturnType<typeof createTrustedFrameCleanupController> | null} */
+    const trustedCleanup = trustTier === 'trusted'
+        ? createTrustedFrameCleanupController(sessionNonce, reportError)
+        : null;
+
+    function cleanupTrustedFrame() {
+        trustedCleanup?.runCleanup();
+    }
 
     const effectiveTimeoutMs = handshakeTimeoutMs === undefined
         ? DEFAULT_HANDSHAKE_TIMEOUT_MS
@@ -377,7 +393,7 @@ export function createSandboxMountLifecycle({
             window.addEventListener('message', onWindowMessage);
             windowListenerAttached = true;
             sandboxDoc = mountSandboxDocument(iframe, srcdocHtml, {
-                isDisposed,
+                trustTier, isDisposed,
                 reportError,
                 onMountFailure: (err, op) => fail(err, op),
             });
@@ -389,7 +405,9 @@ export function createSandboxMountLifecycle({
             }
         },
         removeWindowListener,
+        cleanupTrustedFrame,
         clearDocument() {
+            cleanupTrustedFrame();
             sandboxDoc?.clearDocument();
         },
         hasPendingRevoke: () => Boolean(sandboxDoc?.hasPendingRevoke()),

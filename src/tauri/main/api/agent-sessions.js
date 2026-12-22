@@ -33,10 +33,12 @@ export function createAgentSessionsApi({ safeInvoke }) {
             if (!profile) throw new Error('agent.session_profile_missing: configure the Session Profile before sending');
             await ensureModelTargetLlmConnectionForProfile(profile);
             // Rust `ContextCompilerService` compiles Session context & compaction rebuilds in-process.
+            const delegatedToThirdParty = Boolean(globalThis.SillyTavern?.getContext?.()?.isPromptTemplateDelegatedToThirdParty?.());
             return await sessionHandle('start_run', {
                 sessionId,
                 input,
                 profile,
+                ...(delegatedToThirdParty ? { evaluateEjs: false } : {}),
                 generationIntent: { source: 'session' },
             });
         } finally {

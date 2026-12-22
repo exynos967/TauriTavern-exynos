@@ -854,6 +854,12 @@ pub struct TavernGenerateConfigDto {
         skip_serializing_if = "Option::is_none"
     )]
     pub inline_preset: Option<Value>,
+    #[serde(
+        default,
+        alias = "evaluate_ejs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evaluate_ejs: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

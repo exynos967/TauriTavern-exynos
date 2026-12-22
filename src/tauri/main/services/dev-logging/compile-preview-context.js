@@ -18,9 +18,10 @@ export async function buildCompilePreviewDto(overrides = {}) {
         stableChatId: overrides.stableChatId,
     });
 
+    const stContext = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.();
     const evaluateEjs = typeof overrides.evaluateEjs === 'boolean'
         ? overrides.evaluateEjs
-        : true;
+        : !stContext?.isPromptTemplateDelegatedToThirdParty?.();
 
     /** @type {Record<string, unknown>} */
     const dto = {
@@ -52,7 +53,6 @@ export async function buildCompilePreviewDto(overrides = {}) {
 
     // Best-effort read of active preset/user name from live page context when caller omitted them.
     if (dto.presetName === undefined || dto.userName === undefined) {
-        const stContext = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.();
         if (dto.userName === undefined && typeof stContext?.name1 === 'string' && stContext.name1.trim()) {
             dto.userName = stContext.name1;
         }

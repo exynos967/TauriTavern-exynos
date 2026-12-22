@@ -6,21 +6,26 @@ async function getDistFrontendInfo() {
     return response.json();
 }
 
-test('staged dist-frontend/index.html embeds static CSP-hashable importmap with no inline JS or CSS', async () => {
-    const { origin, csp, importMapHash } = await getDistFrontendInfo();
+test('staged dist-frontend/index.html embeds static importmap and production CSP preserves unsafe-inline without sha256 script hashes', async () => {
+    const { origin, csp } = await getDistFrontendInfo();
     const response = await fetch(`${origin}/index.html`);
     expect(response.ok).toBe(true);
 
     const headerCsp = response.headers.get('content-security-policy') || '';
     expect(headerCsp).toBe(csp);
-    expect(headerCsp).toContain(`'sha256-${importMapHash}'`);
 
     const scriptSrcDirective = headerCsp
         .split(';')
         .map((part) => part.trim())
         .find((part) => part.startsWith('script-src '));
     expect(scriptSrcDirective).toBeTruthy();
-    expect(scriptSrcDirective).not.toContain("'unsafe-inline'");
+    expect(scriptSrcDirective).not.toMatch(/'sha256-[^']+'/);
+    expect(scriptSrcDirective.split(/\s+/)).toEqual(expect.arrayContaining([
+        "'self'", "'unsafe-inline'", "'unsafe-eval'", "'wasm-unsafe-eval'", "blob:", "data:", "https:",
+    ]));
+    expect(headerCsp).toContain("object-src 'none'");
+    expect(headerCsp).toContain("base-uri 'self'");
+    expect(headerCsp).toMatch(/frame-src [^;]*tt-sandbox: [^;]*https?:\/\/tt-sandbox\.localhost/);
 
     const html = await response.text();
     expect(html).toContain('<script type="importmap">');
@@ -61,7 +66,7 @@ test('staged dist-frontend strips raw bundled sources and dev-only files while s
     }
 });
 
-test('staged dist-frontend boots cleanly through init -> lib -> tauri-main -> script under strict production CSP', async () => {
+test('staged dist-frontend boots cleanly through init -> lib -> tauri-main -> script under production CSP', async () => {
     const { origin } = await getDistFrontendInfo();
     const frame = document.createElement('iframe');
     const resultPromise = new Promise((resolve, reject) => {
@@ -94,6 +99,7 @@ test('staged dist-frontend boots cleanly through init -> lib -> tauri-main -> sc
     expect(result.hasSillyTavernContext).toBe(true);
     expect(result.hasImportMap).toBe(true);
     expect(result.workerOutput).toEqual([{ text: 'hello-csp' }]);
+    expect(result.srcdocInlineScriptResult).toBe('inline-ok');
 
     const loaded = new Set(result.loadedResources);
     expect(loaded.has('/dist/app/script.js')).toBe(true);

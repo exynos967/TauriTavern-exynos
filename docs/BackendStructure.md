@@ -54,6 +54,7 @@ src-tauri/
     ├── tt-ports
     ├── tt-application
     ├── tt-adapter-http
+    ├── tt-adapter-extension
     ├── tt-adapter-external-import
     ├── tt-adapter-mcp
     ├── tt-adapter-provider-http
@@ -80,6 +81,7 @@ src-tauri/
 | `tt-ports` | repository / gateway / runtime trait、Host Resource opened-source port |
 | `tt-application` | 用例服务、业务编排、任务协调、policy 执行 |
 | `tt-adapter-http` | 共享 HTTP client pool/profile/helper |
+| `tt-adapter-extension` | 内置和第三方扩展发现、Git 安装与更新、分支切换、移动和删除 |
 | `tt-adapter-external-import` | 导入下载（逐跳检查来源、大小上限）与内容站点的地址和响应格式 |
 | `tt-adapter-mcp` | RMCP client、协议版本策略与 Streamable HTTP lifecycle、tools/list pagination 与 tool validation |
 | `tt-adapter-provider-http` | LLM、SearXNG、SD、Translate、TTS、embedding、provider metadata、CORS 代理的 HTTP repository |
@@ -125,6 +127,7 @@ flowchart TB
 ```text
 tt-adapter-provider-http    -> tt-adapter-http
 tt-adapter-external-import  -> tt-adapter-http
+tt-adapter-extension        -> tt-adapter-http, tt-adapter-storage-core
 tt-adapter-mcp              -> tt-adapter-http
 tt-adapter-tokenization     -> tt-adapter-http
 tt-adapter-vector           -> tt-adapter-http
@@ -361,7 +364,7 @@ TauriTavern 用户数据中的私有状态放在 `_tauritavern` 下，例如 age
 | 前端集成结构 | `docs/FrontendGuide.md` |
 | 扩展作者 API | `docs/API/README.md` |
 | Chat payload（完整历史、原子提交、只读分页） | `docs/CurrentState/ChatPayload.md` |
-| 内置扩展加载、第三方 JS 扩展退场与宿主资源桥 | `docs/CurrentState/ThirdPartyExtensions.md` |
+| 内置与第三方扩展加载、宿主资源桥 | `docs/CurrentState/ThirdPartyExtensions.md` |
 | 媒体 Range / browser resource contract | `docs/CurrentState/MediaAssetContract.md` |
 | Logging / Dev observability | `docs/CurrentState/LoggingObservability.md` |
 | Native provider API formats | `docs/CurrentState/NativeApiFormats.md` |

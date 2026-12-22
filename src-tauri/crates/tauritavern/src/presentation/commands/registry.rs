@@ -137,6 +137,13 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         // iOS file bridge commands
         // Extension commands
         super::extension_commands::get_extensions,
+        super::extension_commands::install_extension,
+        super::extension_commands::update_extension,
+        super::extension_commands::delete_extension,
+        super::extension_commands::get_extension_version,
+        super::extension_commands::get_extension_branches,
+        super::extension_commands::switch_extension_branch,
+        super::extension_commands::move_extension,
         // Sync commands (LAN sync, TT-Sync, automation, dataset catalog)
         super::sync_commands::sync_handle,
         super::sync_commands::sync_pairing_handle,
@@ -236,6 +243,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::searxng_search_commands::search_searxng,
         // CORS proxy compatibility
         super::cors_proxy_commands::send_cors_proxy_request,
+        super::cors_proxy_commands::cancel_cors_proxy_request,
         super::vector_commands::vector_handle,
         // Translate commands
         super::translate_commands::translate_text,

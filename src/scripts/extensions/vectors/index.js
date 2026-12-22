@@ -18,6 +18,7 @@ import {
     modules,
     renderExtensionTemplateAsync,
     doExtrasFetch, getApiUrl,
+    openThirdPartyExtensionMenu,
 } from '../../extensions.js';
 import { collapseNewlines, registerDebugFunction } from '../../power-user.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
@@ -2030,7 +2031,7 @@ export async function init() {
             return;
         }
 
-        toastr.warning('WebLLM is not available.');
+        openThirdPartyExtensionMenu('https://github.com/SillyTavern/Extension-WebLLM');
     });
 
     $('#vectors_webllm_load').on('click', async () => {

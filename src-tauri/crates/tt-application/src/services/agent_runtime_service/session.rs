@@ -232,6 +232,7 @@ impl AgentRuntimeService {
                     preset_name,
                     &prompt_snapshot,
                     manual_compaction,
+                    dto.evaluate_ejs,
                 )?;
                 (prompt_snapshot, request, session_invocation)
             }
@@ -262,6 +263,7 @@ impl AgentRuntimeService {
                         visible_tools: prepared_tools.model_tools,
                         session_groups: groups,
                         accepts_images: dto.accepts_images.unwrap_or(false),
+                        evaluate_ejs: dto.evaluate_ejs,
                     })
                     .await?;
                 let prompt_snapshot = compiled.to_agent_prompt_snapshot(&profile.context)?;
@@ -271,6 +273,7 @@ impl AgentRuntimeService {
                     compiled.preset_name,
                     &compiled.context_limits,
                     manual_compaction,
+                    dto.evaluate_ejs,
                 )?;
                 (prompt_snapshot, request, session_invocation)
             }

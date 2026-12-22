@@ -46,6 +46,7 @@ import { restoreHostPresentation } from './agent-chat-presentation-checkpoint.js
  *   frozenRunInputSnapshot?: unknown;
  *   generationIntent?: unknown;
  *   presentation?: TauriTavernAgentRunPresentation | undefined;
+ *   evaluateEjs?: boolean | undefined;
  *   options?: AgentRunOptionsInput | undefined;
  * }} StartPromptSnapshotRunInput
  * @typedef {{
@@ -307,10 +308,15 @@ async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelT
         resolvedRunProfile = await ensureRunProfileModelTargetConnection(input.profileId ?? input.profile_id, safeInvoke);
     }
 
+    const evaluateEjs = input.evaluateEjs !== undefined
+        ? Boolean(input.evaluateEjs)
+        : (globalThis.SillyTavern?.getContext?.()?.isPromptTemplateDelegatedToThirdParty?.() ? false : undefined);
+
     return {
         ...input,
         chatRef,
         stableChatId,
+        ...(evaluateEjs !== undefined ? { evaluateEjs } : {}),
         persistBaseStateId: normalizeOptionalString(input.persistBaseStateId),
         options: { ...normalizeAgentRunOptions(
             options,

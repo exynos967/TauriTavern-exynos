@@ -1,6 +1,6 @@
 import { chatCompletionSources, isMainApiAvailable } from '../../tauri/main/adapters/st/host-availability.js';
 import { CONNECT_API_MAP, createModelIcon } from '../../script.js';
-import { extension_settings } from '../extensions.js';
+import { extension_settings, openThirdPartyExtensionMenu } from '../extensions.js';
 import { t } from '../i18n.js';
 import { applyAdditionalParametersToRequest, oai_settings, POLLINATIONS_ENDPOINT, proxies, ZAI_ENDPOINT } from '../openai.js';
 import { CAPTION_SOURCES, CAPTION_UNAVAILABLE_MESSAGE, captionImage } from '../tauri/ipc/caption-ipc.js';
@@ -204,10 +204,11 @@ export function isWebLlmSupported() {
     if (!('llm' in SillyTavern)) {
         const warningKey = 'webllm_extension_warning_shown';
         if (!sessionStorage.getItem(warningKey)) {
-            toastr.error('WebLLM is not available.', 'WebLLM', {
+            toastr.error('WebLLM extension is not installed. Click here to install it.', 'WebLLM', {
                 timeOut: 0,
                 extendedTimeOut: 0,
                 preventDuplicates: true,
+                onclick: () => openThirdPartyExtensionMenu('https://github.com/SillyTavern/Extension-WebLLM'),
             });
             sessionStorage.setItem(warningKey, '1');
         }

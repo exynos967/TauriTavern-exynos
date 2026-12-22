@@ -1,5 +1,37 @@
 import { resolveExtensionAssetPath } from './manifest-assets.js';
 
+async function withTimeout(taskFactory, timeoutMs, timeoutErrorFactory) {
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        const timeoutId = setTimeout(() => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            reject(timeoutErrorFactory());
+        }, timeoutMs);
+
+        Promise.resolve()
+            .then(taskFactory)
+            .then(result => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                clearTimeout(timeoutId);
+                resolve(result);
+            })
+            .catch(error => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                clearTimeout(timeoutId);
+                reject(error);
+            });
+    });
+}
+
 function toStyleLoadError(name, url, error) {
     if (error instanceof Error) {
         return error;
@@ -13,6 +45,10 @@ function toStyleTimeoutError(name, url, timeoutMs) {
     return new Error(`Extension "${name}" stylesheet load timed out after ${timeoutMs}ms: ${url}`);
 }
 
+function toStylePrepareTimeoutError(name, url, timeoutMs) {
+    return new Error(`Extension "${name}" stylesheet preprocessing timed out after ${timeoutMs}ms: ${url}`);
+}
+
 function toScriptLoadError(name, url, error) {
     if (error instanceof Error) {
         return error;
@@ -20,6 +56,10 @@ function toScriptLoadError(name, url, error) {
 
     const errorType = error?.type || 'error';
     return new Error(`Extension "${name}" script load failed (${errorType}): ${url}`);
+}
+
+function toScriptTimeoutError(name, url, timeoutMs) {
+    return new Error(`Extension "${name}" script load timed out after ${timeoutMs}ms: ${url}`);
 }
 
 function toInvalidAssetFieldError(name, fieldName) {
@@ -31,7 +71,10 @@ function toInvalidAssetFieldError(name, fieldName) {
 export function createExtensionAssetLoader({
     sanitizeSelector,
     getExtensionResourceUrl,
+    isThirdPartyExtension,
+    resolveThirdPartyStylesheetUrl,
     styleLoadTimeoutMs = 15000,
+    scriptLoadTimeoutMs = 15000,
 }) {
     async function addExtensionStyle(name, manifest) {
         if (!manifest.css) {
@@ -53,7 +96,14 @@ export function createExtensionAssetLoader({
             throw toInvalidAssetFieldError(name, 'css');
         }
 
-        const styleUrl = getExtensionResourceUrl(name, stylePath);
+        let styleUrl = getExtensionResourceUrl(name, stylePath);
+        if (isThirdPartyExtension(name)) {
+            styleUrl = await withTimeout(
+                () => resolveThirdPartyStylesheetUrl(styleUrl),
+                styleLoadTimeoutMs,
+                () => toStylePrepareTimeoutError(name, styleUrl, styleLoadTimeoutMs),
+            );
+        }
 
         await new Promise((resolve, reject) => {
             let settled = false;
@@ -133,8 +183,17 @@ export function createExtensionAssetLoader({
 
         document.body.appendChild(script);
         // A load event alone does not reliably cover top-level await across WebViews.
-        await Promise.all([loaded, import(scriptUrl)]);
-        script.dataset.tauritavernLoaded = 'true';
+        try {
+            await withTimeout(
+                () => Promise.all([loaded, import(scriptUrl)]),
+                scriptLoadTimeoutMs,
+                () => toScriptTimeoutError(name, scriptUrl, scriptLoadTimeoutMs),
+            );
+            script.dataset.tauritavernLoaded = 'true';
+        } catch (error) {
+            script.dataset.tauritavernLoaded = 'false';
+            throw error;
+        }
     }
 
     return {

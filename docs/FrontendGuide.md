@@ -83,7 +83,6 @@ src/
 │       └── routes/
 │           ├── system-routes.js
 │           ├── settings-routes.js
-│           ├── extensions-routes.js
 │           ├── resource-routes.js
 │           ├── character-routes.js
 │           ├── chat-routes.js
@@ -156,7 +155,6 @@ src/
 |------|----------|
 | `system-routes.js` | ping/version/csrf 等系统基础接口 |
 | `settings-routes.js` | 设置、快照、密钥、预设 |
-| `extensions-routes.js` | 扩展发现、安装、更新、删除等 |
 | `resource-routes.js` | 头像、背景、主题、群组等资源接口 |
 | `character-routes.js` | 角色列表、创建、编辑、导入导出、重命名 |
 | `chat-routes.js` | 聊天读写、搜索、最近记录、导出 |
@@ -259,27 +257,27 @@ src/
 
 - 保持上游 `scripts/extensions.js` 的调用语义不变（manifest 结构、启用逻辑、依赖检查）。
 - 将 Tauri 专属逻辑限制在独立 runtime 子模块，减少与上游同步冲突。
-- 仅加载内置 `system` 扩展；非沙箱第三方 SillyTavern JS 扩展已退场，社区角色卡脚本与交互卡片由原生 QuickJS / 沙箱三件套承接。
+- 支持内置和用户安装的第三方扩展；原生脚本和交互卡片继续使用独立沙箱。
 
 ### 7.2 模块分层
 
-- `src/scripts/extensions.js`：内置插件激活编排层（发现、排序、依赖/版本检查、触发加载）。
+- `src/scripts/extensions.js`：扩展发现、排序、依赖与版本检查、激活编排和能力委派判断。
 - `src/scripts/browser-fixes.js`：上游浏览器补丁（保持与 SillyTavern 同步）。
 - `src/tauri/main/compat/mobile/mobile-runtime-compat.js`：Tauri mobile 运行时 polyfills（补齐旧 WebView 缺失 JS API）。
 - `src/scripts/util/window-layout.js`：移动端原生窗口快照；`src/scripts/window-backdrop.js`：第一方背景唯一写入与条带发布入口。
 - `src/scripts/drawer-bar.js`：iOS 宿主在系统 bar 区域绘制抽屉按钮时，发布顶层抽屉并转发原生点按。
-- `src/scripts/extensions/runtime/resource-paths.js`：内置扩展资源路径规范化（`/scripts/extensions/<name>/<path>`）。
+- `src/scripts/extensions/runtime/resource-paths.js`：扩展资源路径规范化（`/scripts/extensions/<name>/<path>`）。
 - `src/scripts/extensions/runtime/asset-loader.js`：脚本与样式注入、超时保护、重复注入幂等控制。
 
 ### 7.3 端到端加载链路
 
 1. 启动 core 阶段确认宿主就绪后，才开始扩展发现。
-2. 前端通过 `/api/extensions/discover` 获取内置 `system` 扩展列表，读取 manifest 并进入 `activateStartupSystemExtensions()`。
+2. 前端通过 `hostInvoke('get_extensions')` 获取扩展列表，读取 manifest 并进入 `activateStartupSystemExtensions()`。
 3. 对每个扩展执行 `addExtensionLocale()` + `addExtensionScript()` + `addExtensionStyle()`。
 
 ### 7.3.1 当前实现结论
 
-- 扩展加载链路仅面向内置 `system` 扩展；原第三方 JS 扩展 Git 管理、`/scripts/extensions/third-party/*` 静态端点与 `@layer` 展平兼容层已退役。
+- 聊天虚拟化开启时，首次投影前激活必需的 ChatSurface 扩展并核验 participant。剩余第三方扩展延迟激活，待初始聊天加载后刷新消息内容。
 - 扩展加载边界与浏览器资源桥说明见 `docs/CurrentState/ThirdPartyExtensions.md`。
 
 ### 7.3.2 First-party React extension
@@ -309,7 +307,7 @@ TauriTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂�
 ### 7.6 后续开发规则
 
 - 新增插件加载能力时，优先扩展 `src/scripts/extensions/runtime/*`，不要把 Tauri 细节回灌到 `extensions.js`。
-- 新增插件 API 时，优先在 `src/tauri/main/routes/extensions-routes.js` 封装，再通过 `context.safeInvoke()` 调 Rust 命令。
+- 第一方扩展管理通过 `src/scripts/tauri/ipc/extensions-ipc.js` 调用宿主，缓存失效策略集中在 `invoke-policies.js`。
 
 ### 7.7 移动端运行兼容
 

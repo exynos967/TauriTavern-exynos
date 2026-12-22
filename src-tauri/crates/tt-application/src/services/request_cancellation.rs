@@ -61,11 +61,11 @@ impl RegisteredRequest<'_> {
         &self.request_id
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         *self.cancel.borrow()
     }
 
-    pub(crate) fn receiver(&self) -> watch::Receiver<bool> {
+    pub fn receiver(&self) -> watch::Receiver<bool> {
         self.cancel.clone()
     }
 }

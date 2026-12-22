@@ -95,7 +95,7 @@ impl TavernHelperService {
                 up_to_message_count: config.max_chat_history,
                 world_info_budget_pct: None,
                 world_info_hard_token_cap: None,
-                evaluate_ejs: true,
+                evaluate_ejs: config.evaluate_ejs.unwrap_or(true),
                 extension_prompts: Vec::new(),
                 include_world_info: true,
                 active_character_name: None,

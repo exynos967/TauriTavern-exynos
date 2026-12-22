@@ -304,6 +304,7 @@ pub struct CompileAgentInvocationRequest {
     pub agent_task_prompt: Option<String>,
     pub root_prompt_snapshot: Option<Value>,
     pub up_to_message_count: Option<usize>,
+    pub evaluate_ejs: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +315,7 @@ pub struct CompileSessionContextRequest {
     pub visible_tools: Vec<AgentModelTool>,
     pub session_groups: Vec<Vec<AgentModelMessage>>,
     pub accepts_images: bool,
+    pub evaluate_ejs: Option<bool>,
 }
 
 #[derive(Debug, Clone)]

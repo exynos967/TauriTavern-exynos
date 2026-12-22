@@ -439,9 +439,10 @@ function extractFileImportReferences(rel) {
 
 function collectExternalEntrySet(bundledSet) {
   const externalEntries = new Set();
-  for (const rootEntry of ['lib.js', 'tauri-main.js', 'script.js']) {
-    if (bundledSet.has(rootEntry)) {
-      externalEntries.add(rootEntry);
+  // Installed extensions cannot participate in the build-time reference scan.
+  for (const rel of bundledSet) {
+    if (!rel.startsWith('tauri/') && !rel.startsWith('scripts/tauri/') && !rel.startsWith('scripts/tauritavern/')) {
+      externalEntries.add(rel);
     }
   }
 

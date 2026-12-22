@@ -347,7 +347,7 @@ export async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null
         }
     }
 
-    if (!rt.hostSupportsNativeChatCompiler || !rt.tryGetActiveChatRef()) {
+    if (!rt.hostSupportsNativeChatCompiler || rt.isPromptTemplateDelegatedToThirdParty() || !rt.tryGetActiveChatRef()) {
         return;
     }
     const chatApi = window.__TAURITAVERN__?.api?.chat;
@@ -548,7 +548,7 @@ export async function syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride } =
  */
 export async function applyNativeOutputSideEffects(messageId, type, options = {}) {
     const rt = getScriptRuntime();
-    if (!rt.hostSupportsNativeChatCompiler || rt.main_api !== 'openai'
+    if (!rt.hostSupportsNativeChatCompiler || rt.isPromptTemplateDelegatedToThirdParty() || rt.main_api !== 'openai'
         || !['normal', 'regenerate', 'swipe', 'continue', 'appendFinal', undefined].includes(type)) return false;
     const api = window.__TAURITAVERN__?.api;
     if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return false;

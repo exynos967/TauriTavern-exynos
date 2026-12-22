@@ -1,3 +1,4 @@
+const THIRD_PARTY_EXTENSION_PREFIX = '/scripts/extensions/third-party/';
 const USER_CSS_ROUTE = '/css/user.css';
 const THUMBNAIL_ROUTE = '/thumbnail';
 const CHARACTERS_ROUTE_PREFIX = '/characters/';
@@ -31,6 +32,7 @@ function requiresIpcBridge(headers) {
 function shouldProxyRequestPath(pathname) {
     return pathname === USER_CSS_ROUTE
         || pathname === THUMBNAIL_ROUTE
+        || pathname.startsWith(THIRD_PARTY_EXTENSION_PREFIX)
         || pathname.startsWith(CHARACTERS_ROUTE_PREFIX)
         || pathname.startsWith(BACKGROUNDS_ROUTE_PREFIX)
         || pathname.startsWith(ASSETS_ROUTE_PREFIX)
@@ -82,12 +84,16 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('fetch', (event) => {
     const requestUrl = new URL(event.request.url);
-    if (!shouldProxyRequestPath(requestUrl.pathname)) {
+    if (requestUrl.origin !== self.location.origin || !shouldProxyRequestPath(requestUrl.pathname)) {
         return;
     }
 
     event.respondWith(proxyWebAssetRequest(event, requestUrl));
 });
+
+function isNullBodyStatus(status) {
+    return status === 204 || status === 205 || status === 304;
+}
 
 async function proxyWebAssetRequest(event, requestUrl) {
     const request = event.request;
@@ -118,7 +124,7 @@ async function proxyWebAssetRequest(event, requestUrl) {
     try {
         const upstream = await fetch(targetUrl.href, init);
 
-        return new Response(upstream.body, {
+        return new Response(isNullBodyStatus(upstream.status) ? null : upstream.body, {
             status: upstream.status,
             statusText: upstream.statusText,
             headers: new Headers(upstream.headers),
@@ -157,7 +163,7 @@ async function proxyViaClientBridge(event, requestUrl, init, originalError) {
 
 function responseFromProxyPayload(payload) {
     const status = Number(payload.status);
-    const body = status === 204 || status === 205 || status === 304
+    const body = isNullBodyStatus(status)
         ? null
         : payload.body;
     return new Response(body, {
@@ -241,6 +247,15 @@ function sendProxyRequestToClient(client, requestUrl, init, originalError) {
     });
 }
 
+function isThirdPartyExtensionClient(client) {
+    try {
+        const url = new URL(client.url);
+        return url.pathname.startsWith(THIRD_PARTY_EXTENSION_PREFIX);
+    } catch {
+        return false;
+    }
+}
+
 function scoreProxyClient(client) {
     let score = 0;
     if (!client) {
@@ -257,6 +272,9 @@ function scoreProxyClient(client) {
     }
     if (client.frameType === 'top-level') {
         score += 10;
+    }
+    if (isThirdPartyExtensionClient(client)) {
+        score -= 100;
     }
     return score;
 }

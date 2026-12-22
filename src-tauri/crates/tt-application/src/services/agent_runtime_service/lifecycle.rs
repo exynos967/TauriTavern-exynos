@@ -6,7 +6,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::prompt_snapshot::{
-    admit_prompt_snapshot, attach_frozen_run_input_snapshot, request_from_compiled,
+    AgentPromptRequest, admit_prompt_snapshot, attach_frozen_run_input_snapshot,
+    request_from_compiled,
 };
 use super::skill_scope::{
     resolve_run_skill_scope_refs, skill_event_summary, skill_scope_order_for_profile,
@@ -25,6 +26,7 @@ use crate::services::agent_profile_service::{
 };
 use crate::services::agent_workspace_lifecycle_service::AgentRunActivity;
 use crate::services::context_compiler_service::CompileAgentInvocationRequest;
+use tt_domain::models::agent::profile::AgentContextPolicy;
 use tt_domain::models::agent::{
     AgentChatRunTarget, AgentInvocationExitPolicy, AgentRun, AgentRunEventLevel, AgentRunStatus,
     AgentRunTarget, WorkspacePath,
@@ -102,14 +104,12 @@ impl AgentRuntimeService {
         }
 
         let (prompt_snapshot, request) = match dto.prompt_snapshot.take() {
-            Some(prompt_snapshot) => {
-                let request = admit_prompt_snapshot(&prompt_snapshot, &resolved_profile.context)?;
-                let prompt_snapshot = attach_frozen_run_input_snapshot(
-                    prompt_snapshot,
-                    dto.frozen_run_input_snapshot.take(),
-                )?;
-                (prompt_snapshot, request)
-            }
+            Some(prompt_snapshot) => admit_run_prompt_snapshot(
+                prompt_snapshot,
+                &resolved_profile.context,
+                dto.frozen_run_input_snapshot.take(),
+                dto.evaluate_ejs,
+            )?,
             None => {
                 let visible_tools = self.visible_model_tools(&resolved_profile).await?;
                 let compiled = self
@@ -125,11 +125,13 @@ impl AgentRuntimeService {
                         agent_task_prompt: None,
                         root_prompt_snapshot: None,
                         up_to_message_count: Some(input_context.input_message_count),
+                        evaluate_ejs: dto.evaluate_ejs,
                     })
                     .await?;
-                let snapshot = attach_frozen_run_input_snapshot(
+                let snapshot = finalize_run_prompt_snapshot(
                     compiled.to_agent_prompt_snapshot(&resolved_profile.context)?,
                     dto.frozen_run_input_snapshot.take(),
+                    dto.evaluate_ejs,
                 )?;
                 let request = request_from_compiled(&compiled)?;
                 (snapshot, request)
@@ -465,6 +467,31 @@ impl AgentRunActivity for AgentRuntimeService {
     }
 }
 
+fn admit_run_prompt_snapshot(
+    prompt_snapshot: Value,
+    context_policy: &AgentContextPolicy,
+    frozen_run_input_snapshot: Option<Value>,
+    evaluate_ejs: Option<bool>,
+) -> Result<(Value, AgentPromptRequest), ApplicationError> {
+    let request = admit_prompt_snapshot(&prompt_snapshot, context_policy)?;
+    let prompt_snapshot =
+        finalize_run_prompt_snapshot(prompt_snapshot, frozen_run_input_snapshot, evaluate_ejs)?;
+    Ok((prompt_snapshot, request))
+}
+
+fn finalize_run_prompt_snapshot(
+    prompt_snapshot: Value,
+    frozen_run_input_snapshot: Option<Value>,
+    evaluate_ejs: Option<bool>,
+) -> Result<Value, ApplicationError> {
+    let mut prompt_snapshot =
+        attach_frozen_run_input_snapshot(prompt_snapshot, frozen_run_input_snapshot)?;
+    if let (Some(evaluate_ejs), Some(obj)) = (evaluate_ejs, prompt_snapshot.as_object_mut()) {
+        obj.insert("evaluateEjs".to_string(), Value::Bool(evaluate_ejs));
+    }
+    Ok(prompt_snapshot)
+}
+
 fn cancel_run_handle(run: AgentRun) -> AgentCancelRunResultDto {
     match run.target {
         AgentRunTarget::Chat(chat) => AgentCancelRunResultDto::Chat(AgentRunHandleDto {
@@ -483,5 +510,51 @@ fn cancel_run_handle(run: AgentRun) -> AgentCancelRunResultDto {
                 created_at: run.created_at,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admit_run_prompt_snapshot_propagates_evaluate_ejs_into_stored_snapshot() {
+        let context_policy = AgentContextPolicy::default();
+        let prompt_snapshot = json!({
+            "contextPolicy": context_policy,
+            "chatCompletionPayload": {
+                "messages": [{ "role": "user", "content": "hello" }]
+            }
+        });
+
+        let (stored_snapshot, _request) =
+            admit_run_prompt_snapshot(prompt_snapshot, &context_policy, None, Some(false))
+                .expect("admit snapshot with evaluate_ejs=Some(false)");
+
+        assert_eq!(
+            stored_snapshot.get("evaluateEjs").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn admit_run_prompt_snapshot_preserves_existing_evaluate_ejs_when_override_is_none() {
+        let context_policy = AgentContextPolicy::default();
+        let prompt_snapshot = json!({
+            "contextPolicy": context_policy,
+            "evaluateEjs": false,
+            "chatCompletionPayload": {
+                "messages": [{ "role": "user", "content": "hello" }]
+            }
+        });
+
+        let (stored_snapshot, _request) =
+            admit_run_prompt_snapshot(prompt_snapshot, &context_policy, None, None)
+                .expect("admit snapshot without evaluate_ejs override");
+
+        assert_eq!(
+            stored_snapshot.get("evaluateEjs").and_then(Value::as_bool),
+            Some(false)
+        );
     }
 }

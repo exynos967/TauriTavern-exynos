@@ -75,7 +75,12 @@ function buildStrictProdCsp(indexHtml) {
     if (typeof baseCsp !== 'string' || !baseCsp.includes('script-src ')) {
         throw new Error(`Invalid CSP configuration in ${tauriConfigPath}`);
     }
-    const csp = baseCsp.replace('script-src ', `script-src 'sha256-${importMapHash}' `);
+    const disabledModification = tauriConfig?.app?.security?.dangerousDisableAssetCspModification;
+    const scriptSrcDisabled = disabledModification === true
+        || (Array.isArray(disabledModification) && disabledModification.includes('script-src'));
+    const csp = scriptSrcDisabled
+        ? baseCsp
+        : baseCsp.replace('script-src ', `script-src 'sha256-${importMapHash}' `);
     return { csp, importMapHash };
 }
 

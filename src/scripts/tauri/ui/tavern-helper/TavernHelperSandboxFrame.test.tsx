@@ -1,7 +1,7 @@
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, expect, test } from '@rstest/core';
 
-import type { TavernHelperOverlaySlotRequest } from '../../../../tauri/main/services/tavern-helper/sandbox-host-controller.js';
+import { type TavernHelperOverlaySlotRequest } from '../../../../tauri/main/services/tavern-helper/sandbox-host-controller.js';
 import { TavernHelperSandboxFrame, type TavernHelperViolation } from './TavernHelperSandboxFrame';
 
 type EmittedEvent = { type: string; args: unknown[] };

@@ -194,6 +194,42 @@ export function clearActiveChatRevision(target = undefined) {
 }
 
 /**
+ * Advances `activeChatSession.revision` when an external or compatibility-route write
+ * updates the currently active chat target, preventing a stale-revision 409 on the next
+ * first-party save. Leaves `activeChatSession` untouched when `target` is not active.
+ * @param {object | null | undefined} target
+ * @param {unknown} nextRevision
+ * @returns {boolean}
+ */
+export function reconcileActiveChatRevision(target, nextRevision) {
+    if (!activeChatSession) return false;
+    const key = revisionKeyForTarget(target);
+    if (!key || activeChatSession.targetKey !== key) return false;
+    activeChatSession.revision = isValidRevision(nextRevision) ? nextRevision : undefined;
+    return true;
+}
+
+/**
+ * Rebinds `activeChatSession` to a new target key when an external or compatibility-route
+ * rename moves the currently active chat, preserving its tracked revision.
+ * @param {object | null | undefined} fromTarget
+ * @param {object | null | undefined} toTarget
+ * @returns {boolean}
+ */
+export function rebindActiveChatRevisionTarget(fromTarget, toTarget) {
+    if (!activeChatSession) return false;
+    const fromKey = revisionKeyForTarget(fromTarget);
+    const toKey = revisionKeyForTarget(toTarget);
+    if (!fromKey || !toKey || activeChatSession.targetKey !== fromKey) return false;
+    activeChatSession = {
+        targetKey: toKey,
+        revision: activeChatSession.revision,
+        sessionToken: nextActiveChatSessionToken++,
+    };
+    return true;
+}
+
+/**
  * Host commands reject with serde-tagged `CommandError` values: `{ Variant: payload }` plain objects
  * without `message` or `stack`. Every rejection leaves this module as an Error carrying the original
  * value as `cause`; integrity and optimistic-lock conflict failures expose explicit `code` values.

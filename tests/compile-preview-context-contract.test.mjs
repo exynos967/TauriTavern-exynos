@@ -69,5 +69,9 @@ test('buildCompilePreviewDto resolves canonical stableChatId and defaults evalua
 
         const explicitOff = await buildCompilePreviewDto({ userName: 'Traveler', evaluateEjs: false });
         assert.equal(explicitOff.evaluateEjs, false);
+
+        window.SillyTavern = { getContext: () => ({ isPromptTemplateDelegatedToThirdParty: () => true }) };
+        const delegated = await buildCompilePreviewDto({ userName: 'Traveler' });
+        assert.equal(delegated.evaluateEjs, false);
     });
 });

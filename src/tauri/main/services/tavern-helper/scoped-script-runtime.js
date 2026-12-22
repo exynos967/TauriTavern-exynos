@@ -1,6 +1,6 @@
 // @ts-check
 
-import { TAVERN_SCRIPT_SANDBOX_ATTR, buildScopeContext, validateMirrorIdentityAndEpoch } from './protocol.js';
+import { TAVERN_TRUSTED_SANDBOX_ATTR, buildScopeContext, validateMirrorIdentityAndEpoch } from './protocol.js';
 import {
     buildSameRevPendingPushMirror, createEmptyResetMirror, getPendingScopeMatches, hasMirrorChatData,
     isRawSnapshotDtoPayload, isRealChatSwitch, isScriptMetaOnlyPayload, isStaleMirrorSnapshot,
@@ -204,7 +204,7 @@ export function createScopedScriptRuntime(options) {
                 container, html: buildHeadlessScriptHtml(rec), context: buildScriptContext(rec), bridge,
                 getContext: () => buildScriptContext(findAuthoritativeRecord(targetScope, targetOwnerId, targetId) ?? rec),
                 initialContext: extractInitialContext(scriptMirror), initialMirror: scriptMirror, contextEpoch: lastAppliedEpoch,
-                sandboxAttr: TAVERN_SCRIPT_SANDBOX_ATTR, iframeName: `tt-script-${compositeKey}`, headless: true,
+                trustTier: 'trusted', sandboxAttr: TAVERN_TRUSTED_SANDBOX_ATTR, iframeName: `tt-script-${compositeKey}`, headless: true,
                 ...(onToast ? { onToast } : {}),
                 onMountFailed: () => { if (!disposed && mountedHandle) evictFailedHandle(scope, compositeKey, mountedHandle); },
                 onViolation: (v) => {

@@ -817,6 +817,50 @@ const ADAPTER_WORKSPACE_SHELL_FORBIDDEN_SOURCE_PATTERNS = [
     ['zip', /\bzip::/],
 ];
 
+const ADAPTER_EXTENSION_FORBIDDEN_PACKAGES = new Set([
+    'axum',
+    'image',
+    'miktik',
+    'qrcode',
+    'tar',
+    'tauri',
+    'tauritavern',
+    'tt-adapter-archive',
+    'tt-adapter-media',
+    'triviumdb',
+    'tt-adapter-triviumdb',
+    'tt-adapter-llm-observability',
+    'tt-adapter-llm-http',
+    'tt-adapter-media-http',
+    'tt-adapter-provider-http',
+    'tt-adapter-storage-userdata',
+    'tt-adapter-sync',
+    'tt-adapter-tokenization',
+    'tt-application',
+    'ttsync-core',
+]);
+
+const ADAPTER_EXTENSION_FORBIDDEN_SOURCE_PATTERNS = [
+    ...ADAPTER_FORBIDDEN_SOURCE_PATTERNS,
+    ['axum', /\baxum::/],
+    ['image', /\bimage::/],
+    ['miktik', /\bmiktik::/],
+    ['qrcode', /\bqrcode::/],
+    ['tar', /\btar::/],
+    ['tt-adapter-archive', /\btt_adapter_archive::/],
+    ['tt-adapter-media', /\btt_adapter_media::/],
+    ['triviumdb', /\btriviumdb::/],
+    ['tt-adapter-triviumdb', /\btt_adapter_triviumdb::/],
+    ['tt-adapter-llm-observability', /\btt_adapter_llm_observability::/],
+    ['tt-adapter-llm-http', /\btt_adapter_llm_http::/],
+    ['tt-adapter-media-http', /\btt_adapter_media_http::/],
+    ['tt-adapter-provider-http', /\btt_adapter_provider_http::/],
+    ['tt-adapter-storage-userdata', /\btt_adapter_storage_userdata::/],
+    ['tt-adapter-sync', /\btt_adapter_sync::/],
+    ['tt-adapter-tokenization', /\btt_adapter_tokenization::/],
+    ['ttsync-core', /\bttsync_core::/],
+];
+
 const ADAPTER_QUICKJS_FORBIDDEN_PACKAGES = new Set([
     'axum',
     'bashkit',
@@ -1016,6 +1060,7 @@ export const CRATES = [
         { forbiddenDirectPackages: ADAPTER_MEDIA_HTTP_FORBIDDEN_DIRECT_PACKAGES },
     ),
     crateConfig('tt-adapter-vector', ADAPTER_VECTOR_FORBIDDEN_PACKAGES, ADAPTER_VECTOR_FORBIDDEN_SOURCE_PATTERNS),
+    crateConfig('tt-adapter-extension', ADAPTER_EXTENSION_FORBIDDEN_PACKAGES, ADAPTER_EXTENSION_FORBIDDEN_SOURCE_PATTERNS),
     crateConfig('tt-adapter-storage-core', ADAPTER_STORAGE_CORE_FORBIDDEN_PACKAGES, ADAPTER_STORAGE_CORE_FORBIDDEN_SOURCE_PATTERNS),
     crateConfig('tt-adapter-storage-userdata', ADAPTER_STORAGE_USERDATA_FORBIDDEN_PACKAGES, ADAPTER_STORAGE_USERDATA_FORBIDDEN_SOURCE_PATTERNS),
     crateConfig('tt-adapter-media', ADAPTER_MEDIA_FORBIDDEN_PACKAGES, ADAPTER_MEDIA_FORBIDDEN_SOURCE_PATTERNS),
@@ -1077,9 +1122,12 @@ function crateConfig(name, forbiddenPackages, forbiddenSourcePatterns, options =
         root,
         src: path.join(root, 'src'),
         manifest: path.join(root, 'Cargo.toml'),
-        forbiddenPackages,
+        forbiddenPackages: name === 'tt-adapter-extension' ? forbiddenPackages : new Set([...forbiddenPackages, 'tt-adapter-extension']),
         forbiddenDirectPackages: options.forbiddenDirectPackages ?? new Set(),
-        forbiddenSourcePatterns,
+        forbiddenSourcePatterns: name === 'tt-adapter-extension' ? forbiddenSourcePatterns : [
+            ...forbiddenSourcePatterns,
+            ['tt-adapter-extension', /\btt_adapter_extension::/],
+        ],
     };
 }
 

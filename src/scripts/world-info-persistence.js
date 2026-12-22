@@ -18,6 +18,7 @@ import {
     clearTrackedWorldInfoRevision,
     getTrackedWorldInfoRevision,
     recordWorldInfoRevision,
+    registerWorldInfoExternalWriteReconciler,
 } from './tauri/world-info/revision.js';
 
 export const WORLD_INFO_CONFLICT_CODE = 'world_info_conflict';
@@ -1052,6 +1053,29 @@ export function discardWorldInfoDocument(name) {
     conflictedBooks.delete(name);
     clearTrackedWorldInfoRevision(name);
 }
+
+/**
+ * Reconciles first-party World Info caches, conflict state, and tracked revision after an
+ * external or compatibility-route write (`/api/worldinfo/{edit,delete,import}`).
+ * Pass a non-negative safe integer `nextRevision` to advance the tracked revision, or omit it
+ * (e.g. after delete or revision-less import) to clear the tracked revision.
+ */
+export function reconcileExternalWorldInfoWrite(bookName, nextRevision = undefined) {
+    const name = String(bookName ?? '');
+    if (name === '') return;
+    pendingQueues.delete(name);
+    reads.delete(name);
+    worldInfoCache.delete(name);
+    committedDocs.delete(name);
+    conflictedBooks.delete(name);
+    if (typeof nextRevision === 'number' && Number.isSafeInteger(nextRevision) && nextRevision >= 0) {
+        recordWorldInfoRevision(name, nextRevision);
+    } else {
+        clearTrackedWorldInfoRevision(name);
+    }
+}
+
+registerWorldInfoExternalWriteReconciler(reconcileExternalWorldInfoWrite);
 
 /**
  * Recovery path 1: discard conflicted local cache & stale revision, then reload

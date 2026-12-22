@@ -15,6 +15,7 @@ members = [
     "crates/tt-adapter-llm-observability",
     "crates/tt-adapter-media-http",
     "crates/tt-adapter-vector",
+    "crates/tt-adapter-extension",
     "crates/tt-adapter-storage-core",
     "crates/tt-adapter-storage-userdata",
     "crates/tt-adapter-media",

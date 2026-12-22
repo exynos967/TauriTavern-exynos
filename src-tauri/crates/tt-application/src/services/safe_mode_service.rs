@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use tt_contracts::safe_mode::SafeModeReport;
 use tt_domain::errors::DomainError;
+use tt_domain::models::extension::ExtensionType;
 use tt_domain::models::settings::ChatBackupSettings;
 use tt_ports::host_resource::UserCssStore;
 use tt_ports::repositories::avatar_repository::AvatarRepository;
+use tt_ports::repositories::extension_repository::ExtensionRepository;
 use tt_ports::repositories::settings_repository::SettingsRepository;
 use tt_ports::sync_automation::SyncAutomationRuleRepository;
 
@@ -14,6 +16,7 @@ use crate::services::settings_service::snapshot_user_settings;
 pub struct SafeModeService {
     settings: Arc<dyn SettingsRepository>,
     avatars: Arc<dyn AvatarRepository>,
+    extensions: Arc<dyn ExtensionRepository>,
     user_css: Arc<dyn UserCssStore>,
     sync_rules: Arc<dyn SyncAutomationRuleRepository>,
     factory_user_css: Vec<u8>,
@@ -23,6 +26,7 @@ impl SafeModeService {
     pub fn new(
         settings: Arc<dyn SettingsRepository>,
         avatars: Arc<dyn AvatarRepository>,
+        extensions: Arc<dyn ExtensionRepository>,
         user_css: Arc<dyn UserCssStore>,
         sync_rules: Arc<dyn SyncAutomationRuleRepository>,
         factory_user_css: Vec<u8>,
@@ -30,6 +34,7 @@ impl SafeModeService {
         Self {
             settings,
             avatars,
+            extensions,
             user_css,
             sync_rules,
             factory_user_css,
@@ -43,15 +48,29 @@ impl SafeModeService {
             snapshot_user_settings(self.settings.as_ref(), self.avatars.as_ref()).await?;
         let auto_upload_paused = self.pause_auto_upload().await?;
 
+        let third_party: Vec<String> = self
+            .extensions
+            .discover_extensions()
+            .await?
+            .into_iter()
+            .filter(|extension| {
+                matches!(
+                    extension.extension_type,
+                    ExtensionType::Local | ExtensionType::Global
+                )
+            })
+            .map(|extension| extension.name)
+            .collect();
         let chat_backups = self.kept_chat_backups().await?;
 
-        self.settings.reset_user_settings(&[]).await?;
+        self.settings.reset_user_settings(&third_party).await?;
         self.settings
             .reset_tauritavern_settings(chat_backups)
             .await?;
         self.user_css.reset_user_css(&self.factory_user_css).await?;
 
         tracing::info!(
+            disabled_extensions = third_party.len(),
             auto_upload_paused,
             "Safe mode reset the settings; the previous ones are in {snapshot}"
         );

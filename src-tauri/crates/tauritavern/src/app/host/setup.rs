@@ -105,11 +105,14 @@ pub(crate) fn apply_startup_profile(app_handle: &AppHandle, startup_profile: &St
     app_handle
         .state::<Arc<LlmApiLogStore>>()
         .apply_settings(tauritavern_settings.dev.effective_llm_api_keep());
-    app_handle
-        .state::<Arc<HostResourceService>>()
-        .set_avatar_persona_original_images_enabled(
-            tauritavern_settings.avatar_persona_original_images_enabled,
-        );
+    let host_resources = app_handle.state::<Arc<HostResourceService>>();
+    host_resources.set_avatar_persona_original_images_enabled(
+        tauritavern_settings.avatar_persona_original_images_enabled,
+    );
+    host_resources.set_third_party_assets_enabled(
+        ios_policy.scope != IosPolicyScope::Ios
+            || ios_policy.capabilities.extensions.third_party_execution,
+    );
     #[cfg(target_os = "windows")]
     app_handle
         .state::<Arc<crate::presentation::windows_tray::WindowsTrayState>>()

@@ -199,6 +199,7 @@ export const PRELUDE_APIS_BODY = `
   });
 
   function callGenericPopup(content, type, inputValue, options) {
+    if (CFG.trustTier === 'trusted') return window.parent.SillyTavern.getContext().callGenericPopup(...arguments);
     if (typeof content !== 'string') {
       failHostDomEscape('callGenericPopup(DOMNode)');
     }
@@ -347,7 +348,7 @@ export const PRELUDE_APIS_BODY = `
     stopAudio,
     // Explicit DOM Escape Traps
     injectDom: () => failHostDomEscape('TavernHelper.injectDom'),
-    getParentDocument: () => failHostDomEscape('TavernHelper.getParentDocument'),
+    getParentDocument: () => CFG.trustTier === 'trusted' ? window.parent.document : failHostDomEscape('TavernHelper.getParentDocument'),
   });
 
   const eventSource = Object.freeze({

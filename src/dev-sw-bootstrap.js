@@ -5,7 +5,7 @@
 
     const serviceWorker = navigator.serviceWorker;
     if (!serviceWorker) {
-        console.warn('Tauri dev resource bridge is unavailable: Service Workers are not supported in this context. User CSS and user resources will not be available through the dev server.');
+        console.warn('Tauri dev resource bridge is unavailable: Service Workers are not supported in this context. User CSS, third-party extensions and user resources will not be available through the dev server.');
         return;
     }
 
@@ -67,8 +67,14 @@
         if (!serviceWorker.controller) {
             // A force reload stays uncontrolled without a new activation.
             await new Promise(resolve => {
-                serviceWorker.addEventListener('controllerchange', resolve, { once: true });
-                registration.active.postMessage({ type: 'tt-ext-claim' });
+                const finish = () => {
+                    clearTimeout(timer);
+                    serviceWorker.removeEventListener('controllerchange', finish);
+                    resolve();
+                };
+                const timer = setTimeout(finish, 5000);
+                serviceWorker.addEventListener('controllerchange', finish, { once: true });
+                registration.active?.postMessage({ type: 'tt-ext-claim' });
             });
         }
         const announce = () => serviceWorker.controller?.postMessage({ type: 'tt-ext-proxy-ready' });

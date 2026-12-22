@@ -54,6 +54,7 @@ pub(super) struct SessionInvocation {
     /// Replaced after every model response, so a request rebuilt by compaction is never counted against a stale anchor.
     pub usage_anchor: Option<UsageAnchor>,
     pub manual_compaction: bool,
+    pub evaluate_ejs: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -76,6 +77,7 @@ impl SessionInvocation {
         preset_name: String,
         limits: &ContextLimits,
         manual_compaction: bool,
+        evaluate_ejs: Option<bool>,
     ) -> Result<Self, ApplicationError> {
         if limits.context == 0 || limits.response == 0 || limits.tokenizer_model.is_empty() {
             return Err(ApplicationError::ValidationError(
@@ -94,6 +96,7 @@ impl SessionInvocation {
             tokenizer_model: limits.tokenizer_model.clone(),
             usage_anchor: None,
             manual_compaction,
+            evaluate_ejs,
         })
     }
 
@@ -102,6 +105,7 @@ impl SessionInvocation {
         preset_name: String,
         snapshot: &Value,
         manual_compaction: bool,
+        evaluate_ejs: Option<bool>,
     ) -> Result<Self, ApplicationError> {
         let limits = &snapshot["contextLimits"];
         let missing = || {
@@ -131,6 +135,7 @@ impl SessionInvocation {
                 tokenizer_model,
             },
             manual_compaction,
+            evaluate_ejs.or_else(|| snapshot.get("evaluateEjs").and_then(Value::as_bool)),
         )
     }
 
@@ -404,6 +409,7 @@ impl AgentRuntimeService {
                 visible_tools: prepared.request.tools.clone(),
                 session_groups: groups,
                 accepts_images: prepared.accepts_images,
+                evaluate_ejs: session.evaluate_ejs,
             })
             .await?;
         let mut request = request_from_compiled(&compiled)?;

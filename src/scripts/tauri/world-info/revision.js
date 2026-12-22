@@ -34,6 +34,9 @@ export function getTrackedWorldInfoRevision(name) {
     return key ? trackedWorldInfoRevisions.get(key) : undefined;
 }
 
+/** @type {((bookName: string, nextRevision?: number | null) => void) | null} */
+let externalWriteReconciler = null;
+
 /**
  * Clears the tracked revision for a world book (e.g., on discard or deletion).
  * @param {string} name
@@ -41,4 +44,32 @@ export function getTrackedWorldInfoRevision(name) {
 export function clearTrackedWorldInfoRevision(name) {
     const key = normalizeKey(name);
     if (key) trackedWorldInfoRevisions.delete(key);
+}
+
+/**
+ * Registers the first-party persistence reconciler (`world-info-persistence.js`)
+ * so compatibility routes can invalidate in-memory caches and conflict state
+ * without pulling browser-only modules into Node route harnesses.
+ * @param {((bookName: string, nextRevision?: number | null) => void) | null} handler
+ */
+export function registerWorldInfoExternalWriteReconciler(handler) {
+    externalWriteReconciler = typeof handler === 'function' ? handler : null;
+}
+
+/**
+ * Reconciles tracked revision (and first-party caches/conflict state when mounted)
+ * after an external or compatibility-route World Info write.
+ * @param {string} bookName
+ * @param {number | null | undefined} [nextRevision]
+ */
+export function notifyExternalWorldInfoWrite(bookName, nextRevision = undefined) {
+    if (externalWriteReconciler) {
+        externalWriteReconciler(bookName, nextRevision);
+        return;
+    }
+    if (typeof nextRevision === 'number' && Number.isSafeInteger(nextRevision) && nextRevision >= 0) {
+        recordWorldInfoRevision(bookName, nextRevision);
+    } else {
+        clearTrackedWorldInfoRevision(bookName);
+    }
 }

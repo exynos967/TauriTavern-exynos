@@ -1,7 +1,9 @@
 mod range;
 
+mod css_compat;
 mod response;
 mod route_classifier;
+mod third_party;
 mod thumbnail;
 mod user_css;
 mod user_data;
@@ -52,6 +54,7 @@ impl HostResourceResponseBody {
 pub struct HostResourceDeliveryCapabilities {
     supports_not_modified: bool,
     streams_bodies: bool,
+    max_third_party_asset_bytes: Option<u64>,
     max_buffered_open_media_range_bytes: Option<u64>,
 }
 
@@ -60,12 +63,18 @@ impl HostResourceDeliveryCapabilities {
         Self {
             supports_not_modified,
             streams_bodies: false,
+            max_third_party_asset_bytes: None,
             max_buffered_open_media_range_bytes: None,
         }
     }
 
     pub const fn with_streamed_bodies(mut self) -> Self {
         self.streams_bodies = true;
+        self
+    }
+
+    pub const fn with_max_third_party_asset_bytes(mut self, bytes: u64) -> Self {
+        self.max_third_party_asset_bytes = Some(bytes);
         self
     }
 
@@ -94,6 +103,7 @@ pub fn is_host_resource_path(path: &str) -> bool {
 
 pub struct HostResourceService {
     avatar_persona_original_images_enabled: AtomicBool,
+    third_party_assets_enabled: AtomicBool,
     store: Arc<dyn HostResourceAssetStore>,
 }
 
@@ -106,6 +116,7 @@ impl HostResourceService {
             avatar_persona_original_images_enabled: AtomicBool::new(
                 avatar_persona_original_images_enabled,
             ),
+            third_party_assets_enabled: AtomicBool::new(true),
             store,
         }
     }
@@ -121,6 +132,20 @@ impl HostResourceService {
                 request,
                 delivery,
             )),
+            HostResourceRoute::ThirdPartyAsset => {
+                if !self.third_party_assets_enabled.load(Ordering::Relaxed) {
+                    Some(response::error(
+                        StatusCode::FORBIDDEN,
+                        "Third-party extensions are disabled by host policy.",
+                    ))
+                } else {
+                    Some(third_party::serve_third_party_asset(
+                        self.store.as_ref(),
+                        request,
+                        delivery,
+                    ))
+                }
+            }
             HostResourceRoute::Thumbnail => Some(thumbnail::serve_thumbnail(
                 self.store.as_ref(),
                 self.avatar_persona_original_images_enabled
@@ -140,6 +165,11 @@ impl HostResourceService {
 
     pub fn set_avatar_persona_original_images_enabled(&self, enabled: bool) {
         self.avatar_persona_original_images_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_third_party_assets_enabled(&self, enabled: bool) {
+        self.third_party_assets_enabled
             .store(enabled, Ordering::Relaxed);
     }
 
@@ -199,6 +229,9 @@ mod tests {
         ) -> Result<OpenedHostResource, HostResourceStoreError> {
             let (bytes, content_type) = match request {
                 HostResourceSourceRequest::UserCss => (b"css".as_slice(), "text/css"),
+                HostResourceSourceRequest::ThirdParty { .. } => {
+                    (b"third".as_slice(), "application/javascript")
+                }
                 HostResourceSourceRequest::UserData { .. } => (b"data".as_slice(), "image/png"),
                 HostResourceSourceRequest::Thumbnail(request) => {
                     self.thumbnail_requests
@@ -221,13 +254,17 @@ mod tests {
         let service = HostResourceService::new(false, Arc::new(Store::default()));
         let delivery = HostResourceDeliveryCapabilities::new(true);
         let user_css = test_support::request(Method::GET, "/css/user.css");
+        let third_party =
+            test_support::request(Method::GET, "/scripts/extensions/third-party/mobile/app.js");
         let user_data = test_support::request(Method::GET, "/backgrounds/a.png");
         let frontend = test_support::request(Method::GET, "/index.html");
 
         let user_css_response = service.try_serve(&user_css, delivery).expect("served");
+        let third_party_response = service.try_serve(&third_party, delivery).expect("served");
         let user_data_response = service.try_serve(&user_data, delivery).expect("served");
 
         assert_eq!(test_support::body_bytes(&user_css_response), b"css");
+        assert_eq!(test_support::body_bytes(&third_party_response), b"third");
         assert_eq!(test_support::body_bytes(&user_data_response), b"data");
         assert!(
             user_css_response.headers()[&TAURITAVERN_TRACE_ID]
@@ -237,7 +274,7 @@ mod tests {
         );
         assert_ne!(
             user_css_response.headers()[&TAURITAVERN_TRACE_ID],
-            user_data_response.headers()[&TAURITAVERN_TRACE_ID]
+            third_party_response.headers()[&TAURITAVERN_TRACE_ID]
         );
         assert!(service.try_serve(&frontend, delivery).is_none());
 
@@ -299,5 +336,30 @@ mod tests {
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
         assert!(unknown.body().is_empty());
         assert_eq!(unknown.headers()[http::header::CONTENT_LENGTH], "9");
+    }
+
+    #[test]
+    fn third_party_policy_gate_forbids_static_third_party_assets_when_disabled() {
+        let service = HostResourceService::new(false, Arc::new(Store::default()));
+        let delivery = HostResourceDeliveryCapabilities::new(true);
+        let request =
+            test_support::request(Method::GET, "/scripts/extensions/third-party/mobile/app.js");
+
+        assert_eq!(
+            service
+                .try_serve(&request, delivery)
+                .expect("served")
+                .status(),
+            StatusCode::OK
+        );
+
+        service.set_third_party_assets_enabled(false);
+        assert_eq!(
+            service
+                .try_serve(&request, delivery)
+                .expect("gated")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

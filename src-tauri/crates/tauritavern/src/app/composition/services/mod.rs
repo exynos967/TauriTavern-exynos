@@ -33,6 +33,7 @@ use tt_application::services::content_service::ContentService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::embedding_service::EmbeddingService;
+use tt_application::services::extension_service::ExtensionService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ExternalImportDownloader;
 use tt_application::services::external_import_service::ImportSourceAccessService;
@@ -110,6 +111,10 @@ pub(super) async fn build(
     ));
     let local_mutation_gate = Arc::new(Semaphore::new(1));
     let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
+    let extension_service = Arc::new(ExtensionService::new(
+        repositories.extension_repository.clone(),
+        local_mutation_gate.clone(),
+    ));
     let extension_store_service = Arc::new(ExtensionStoreService::new(
         repositories.extension_store_repository.clone(),
     ));
@@ -428,6 +433,7 @@ pub(super) async fn build(
             sprite_service,
             content_service,
             asset_service,
+            extension_service,
             extension_store_service,
             avatar_service,
             group_service,

@@ -2,7 +2,7 @@
 
 import {
     IFRAME_EVENTS, TAVERN_HELPER_EVENTS,
-    TAVERN_HELPER_SANDBOX_ATTR, TavernHelperSandboxViolationError, buildScopeContext,
+    TAVERN_HELPER_SANDBOX_ATTR, TAVERN_TRUSTED_SANDBOX_ATTR, TavernHelperSandboxViolationError, buildScopeContext,
     collectSmartThemeCssVars, createSessionNonce, dispatchHostToast, sanitizeToastRequest,
     validateMirrorIdentityAndEpoch,
 } from './protocol.js';
@@ -58,6 +58,7 @@ export { sanitizeToastRequest };
  * @property {Record<string, unknown>} [initialContext]
  * @property {Record<string, unknown> | null} [initialMirror]
  * @property {number} [contextEpoch]
+ * @property {'isolated' | 'trusted'} [trustTier]
  * @property {string} [sandboxAttr]
  * @property {string} [iframeName]
  * @property {boolean} [headless]
@@ -93,17 +94,16 @@ export function mountTavernHelperSandbox(options) {
         container, html, context = {}, getContext,
         bridge = globalThis.window?.__TAURITAVERN__?.api?.tavernHelper ?? null,
         initialContext = {}, initialMirror = null,
-        sandboxAttr = TAVERN_HELPER_SANDBOX_ATTR, iframeName = '', headless = false,
+        trustTier = 'isolated', sandboxAttr = trustTier === 'trusted' ? TAVERN_TRUSTED_SANDBOX_ATTR : TAVERN_HELPER_SANDBOX_ATTR, iframeName = '', headless = false,
         minHeight = DEFAULT_MIN_HEIGHT_PX, iframeClassName = 'tt-th-sandbox-frame',
         onHeightChange, onViolation, onPopup, onToast, onOverlayRequest, onOverlayClose,
         onOverlaySlotChange, onAudio, onReplaceScriptButtons, onGetScriptTrees, onReplaceScriptTrees,
         allowScriptManagementScopes, onSaveChat, onSaveMetadata, handshakeTimeoutMs, onMountFailed,
     } = options;
 
-    // Enforce invariant: `allow-same-origin` is NEVER permitted on any TavernHelper sandbox iframe.
-    if (/\ballow-same-origin\b/i.test(sandboxAttr)) {
+    if (trustTier === 'trusted' ? sandboxAttr !== TAVERN_TRUSTED_SANDBOX_ATTR : /\ballow-same-origin\b/i.test(sandboxAttr)) {
         throw new TavernHelperSandboxViolationError(
-            'Refusing to mount TavernHelper sandbox iframe with `allow-same-origin`.',
+            'Incompatible TavernHelper sandbox permissions for this trust tier (`allow-same-origin`).',
             { operation: 'mountTavernHelperSandbox' },
         );
     }
@@ -298,7 +298,7 @@ export function mountTavernHelperSandbox(options) {
     }
 
     const lifecycle = createSandboxMountLifecycle({
-        container, iframe, sessionNonce, isDisposed: () => disposed, reportError, surfaceViolation,
+        container, iframe, sessionNonce, trustTier, isDisposed: () => disposed, reportError, surfaceViolation,
         onPortMessage, onHandshakeReady: flushHandshakeState,
         onCleanupFailedMount: () => { try { runRuntimeResourceTeardown(); } catch (err) { reportError('failedMountCleanup', err); } finally { void lifecycle.retryPendingRevokes(); } },
         ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}),
@@ -348,6 +348,7 @@ export function mountTavernHelperSandbox(options) {
                 try { void Promise.resolve(bridge?.stopGenerationById(genId)).catch((err) => reportError('stopGenerationById', err)); activeFloorGenerations.delete(genId); }
                 catch (err) { reportError('stopGenerationById', err); errors.push(err); }
             }
+            step('trustedCleanup', () => lifecycle.cleanupTrustedFrame(), 'trustedFrameCleanup');
             if (lifecycle.hasOpenPort()) { try { lifecycle.closePort(); } catch (err) { reportError('closePort', err); errors.push(err); } }
             step('iframeClearSrcdoc', () => lifecycle.clearDocument(), 'clearIframeSrcdoc');
             step('iframeRemove', () => iframe.remove(), 'removeIframe');
@@ -355,7 +356,7 @@ export function mountTavernHelperSandbox(options) {
     }
 
     const themeVars = headless ? {} : collectSmartThemeCssVars();
-    const srcdocHtml = buildTavernHelperSrcdoc({ html, sessionNonce, themeVars, initialContext, initialMirror, scopeContext: buildScopeContext(resolveLiveContext()), iframeName, contextEpoch: controllerContextEpoch });
+    const srcdocHtml = buildTavernHelperSrcdoc({ html, trustTier, sessionNonce, themeVars, initialContext, initialMirror, scopeContext: buildScopeContext(resolveLiveContext()), iframeName, contextEpoch: controllerContextEpoch });
     lifecycle.mountDocument(srcdocHtml);
 
     return {

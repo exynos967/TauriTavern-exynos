@@ -71,6 +71,7 @@ tt-adapter-mcp = { path = "../tt-adapter-mcp" }
 tt-adapter-tokenization = { path = "../tt-adapter-tokenization" }
 tt-adapter-sync = { path = "../tt-adapter-sync" }
 tt-adapter-archive = { path = "../tt-adapter-archive" }
+tt-adapter-extension = { path = "../tt-adapter-extension" }
 tt-adapter-llm-http = { path = "../tt-adapter-llm-http" }
 tt-adapter-llm-observability = { path = "../tt-adapter-llm-observability" }
 tt-adapter-media-http = { path = "../tt-adapter-media-http" }

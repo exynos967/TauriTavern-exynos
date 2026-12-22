@@ -5,6 +5,7 @@ import { invoke } from '../../tauri-bridge.js';
 import { eventSource, event_types } from '../../scripts/events.js';
 import { createTauriMainContext } from './context.js';
 import { setActiveHostContext } from './context/runtime-context.js';
+import { installCompatHttp } from './routes/install-compat-http.js';
 import { createDownloadBridge } from './download-bridge.js';
 import { installBackNavigationBridge } from './back-navigation.js';
 import { installNativeShareBridge } from './share-target-bridge.js';
@@ -36,7 +37,7 @@ import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-fl
 import { advanceSettingsRevisionAfterNativeGlobalWrite } from '../../scripts/tauri/setting/settings-persistence.js';
 import { createScopedScriptRuntime } from './services/tavern-helper/scoped-script-runtime.js';
 import { buildScopedRuntimeContextAndFallback } from './services/tavern-helper/scoped-script-utils.js';
-import { attachForwardedTavernEvents } from './services/tavern-helper/host-runtime-gate.js';
+import { attachForwardedTavernEvents, createTavernHelperHostRuntimeController } from './services/tavern-helper/host-runtime-gate.js';
 import { refreshScopedRuntimeWithSnapshot, syncScopedRuntimeWithSnapshot } from './services/tavern-helper/mirror-validation.js';
 import { runScheduledWebStorageCleanup } from './services/web-storage/web-storage.js';
 let bootstrapped = false;
@@ -171,6 +172,7 @@ export function bootstrapTauriMain() {
         confirmImageDownload: hostPlatform() === 'android' ? confirmImageDownload : null,
     });
 
+    const patchCompatHttp = installCompatHttp(context);
     installJQueryDelegationPerf();
     downloadBridge.patchWindow();
     if (isMobile) installMobileWindowOpenCompat();
@@ -181,6 +183,7 @@ export function bootstrapTauriMain() {
             perfEnabled,
             perfReadyPromise,
             safePerfMark,
+            patchCompatHttp,
         ),
         // Extensions load after readiness, so none of them can reopen a database scheduled for deletion.
         webStorageCleanup.catch(() => null),
@@ -299,10 +302,8 @@ export function installTavernHelperHostRuntime(hostAbi, api) {
             },
         };
     };
-    let activeMount = null, disposed = false;
-    const onAppReady = () => { if (!disposed && !activeMount) try { activeMount = mountNativeRuntime(); } catch (e) { console.warn('TauriTavern: Failed to mount TavernHelper host runtime:', e); } };
-    const dispose = () => { disposed = true; eventSource.removeListener?.(event_types.APP_READY, onAppReady); if (activeMount) { activeMount.dispose(); activeMount = null; } };
-    eventSource.once(event_types.APP_READY, onAppReady);
-    window.addEventListener('beforeunload', () => { try { dispose(); } catch (e) { console.warn('TauriTavern: TavernHelper host runtime teardown failed:', e); } }, { once: true });
-    return { dispose, isMounted: () => activeMount !== null };
+    const controller = createTavernHelperHostRuntimeController({ eventSource, eventTypes: event_types, mountNativeRuntime });
+    controller.install();
+    window.addEventListener('beforeunload', () => { try { controller.dispose(); } catch (e) { console.warn('TauriTavern: TavernHelper host runtime teardown failed:', e); } }, { once: true });
+    return controller;
 }

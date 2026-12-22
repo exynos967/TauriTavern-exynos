@@ -756,6 +756,7 @@ async fn start_contract_agent_run_with_options(
             generation_intent: None,
             skill_scope_refs: AgentSkillScopeRefsDto::default(),
             options,
+            evaluate_ejs: None,
         })
         .await
         .expect("start contract Agent run")

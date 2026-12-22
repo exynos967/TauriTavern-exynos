@@ -26,6 +26,15 @@ const SETTINGS_WRITE_COMMANDS = new Set([
 ]);
 
 /** @type {ReadonlySet<string>} */
+const EXTENSION_WRITE_COMMANDS = new Set([
+    'install_extension',
+    'delete_extension',
+    'move_extension',
+    'update_extension',
+    'switch_extension_branch',
+]);
+
+/** @type {ReadonlySet<string>} */
 const PERSONAS_WRITE_COMMANDS = new Set([
     'commit_settings_sections',
 ]);
@@ -213,6 +222,10 @@ export function getInvalidatedCacheCommands(command, args) {
 
     if (SETTINGS_WRITE_COMMANDS.has(normalized)) {
         targets.push('get_sillytavern_settings');
+    }
+
+    if (EXTENSION_WRITE_COMMANDS.has(normalized)) {
+        targets.push('get_extensions');
     }
 
     if (PERSONAS_WRITE_COMMANDS.has(normalized)) {

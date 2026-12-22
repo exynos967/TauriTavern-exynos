@@ -265,6 +265,7 @@ impl AgentRuntimeService {
                 agent_task_prompt: Some(task_prompt),
                 root_prompt_snapshot: Some(prompt_snapshot.clone()),
                 up_to_message_count: chat_target.input_message_count,
+                evaluate_ejs: prompt_snapshot.get("evaluateEjs").and_then(Value::as_bool),
             })
             .await?;
 

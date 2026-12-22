@@ -21,6 +21,7 @@ const STARTUP_BACKEND_STAGE_KEY = '__TAURITAVERN_STARTUP_BACKEND_STAGE__';
 /**
  * @param {import('../context/types.js').TauriMainContext} context
  * @param {TauriIntegrationDownloadBridge} downloadBridge
+ * @param {() => void} patchCompatHttp
  * @param {boolean} perfEnabled
  * @param {Promise<unknown> | null | undefined} perfReadyPromise
  * @param {(name: string, detail?: unknown) => void} safePerfMark
@@ -31,6 +32,7 @@ export async function initializeTauriIntegration(
     perfEnabled,
     perfReadyPromise,
     safePerfMark,
+    patchCompatHttp,
 ) {
     if (perfEnabled && perfReadyPromise) {
         try {
@@ -76,6 +78,7 @@ export async function initializeTauriIntegration(
         safePerfMark('tt:tauri:init:backend-ready');
     }
 
+    patchCompatHttp();
     initializeChatVirtualization(await getTauriTavernSettings());
 
     // Re-apply download bindings in case third-party scripts touched window download helpers after bootstrap.

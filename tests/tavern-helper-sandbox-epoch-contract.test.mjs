@@ -17,6 +17,21 @@ import {
     withWiredControllerAndPrelude,
 } from './helpers/tavern-helper-vm-harness.mjs';
 
+test('trusted frames retain local mirror epoch checks across the MessagePort handshake', async () => {
+    await withWiredControllerAndPrelude({
+        trustTier: 'trusted', context: { stableChatId: 'B' }, contextEpoch: 2,
+        initialMirror: { revision: 1, chatKey: 'B', variables: { chat: { v: 1 } } },
+    }, async ({ handle, sandbox, completeHandshake }) => {
+        sandbox.parent.document = {};
+        assert.equal(sandbox.TavernHelper.getParentDocument(), sandbox.parent.document);
+        completeHandshake();
+        handle.syncMirror({ chatKey: 'B', revision: 2, variables: { chat: { v: 2 } } }, { contextEpoch: 3 });
+        handle.syncMirror({ chatKey: 'B', revision: 3, variables: { chat: { v: 9 } } }, { contextEpoch: 2 });
+        await new Promise(resolve => queueMicrotask(resolve));
+        assert.deepEqual(plain(sandbox.getVariables({ type: 'chat' })), { v: 2 });
+    });
+});
+
 test('P1-R2-14: context_identity_sync replaces identity completely and mirror_sync reset clears stale chat scopes', async () => {
     const rpcHits = [];
     const { sandbox, hostPort } = createSandboxVm({

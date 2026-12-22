@@ -55,12 +55,17 @@ test('pnpm Tauri wrapper builds clean frontend assets and stages frontendDist wi
 
     const importMap = JSON.parse(await readFile(path.join(distDir, 'app-importmap.json'), 'utf8'));
     const manifest = JSON.parse(await readFile(path.join(distDir, 'app-bundled-manifest.json'), 'utf8'));
-    const importMapCount = Object.keys(importMap.imports).length;
-    assert.ok(importMapCount > 0 && importMapCount < 150, `expected converged importmap (<150 entries), got ${importMapCount}`);
-    assert.ok(
-        importMapCount < manifest.bundledJs.length / 2,
-        `expected importmap (${importMapCount}) to be drastically smaller than bundledJs (${manifest.bundledJs.length})`,
-    );
+    const publicEntries = manifest.bundledJs.filter(rel =>
+        !rel.startsWith('tauri/') && !rel.startsWith('scripts/tauri/') && !rel.startsWith('scripts/tauritavern/'));
+    for (const rel of new Set([...publicEntries, 'script.js', 'scripts/variables.js', 'scripts/st-context.js',
+        'scripts/PromptManager.js', 'scripts/RossAscends-mods.js'])) {
+        assert.equal(importMap.imports['/' + rel], '/dist/app/' + rel, rel);
+        await access(path.join(stageDir, 'dist/app', rel));
+    }
+    // Private modules still needed by unbundled consumers are selected by the reference scan.
+    for (const rel of ['tauri/main/bootstrap.js', 'tauri/main/interceptors.js', 'tauri/main/kernel/invokes/tauri-commands.js']) {
+        assert.equal(importMap.imports['/' + rel], undefined, rel);
+    }
 
     const workerBundle = await readFile(path.join(distDir, 'workers/v8-regex-worker.bundle.js'), 'utf8');
     assert.equal(/\bimport\s+/.test(workerBundle), false, 'v8-regex-worker.bundle.js must be self-contained');
@@ -139,7 +144,12 @@ test('stageFrontendDist rejects unsafe staging destinations', async () => {
     const unrelatedTmp = await mkdtemp(path.join(os.tmpdir(), 'tt-unrelated-stage-'));
     try {
         await writeFile(path.join(unrelatedTmp, 'keep.txt'), 'important');
-        assert.throws(() => stageFrontendDist({ stageDir: unrelatedTmp }), /without staging marker/i);
+        // A workspace-local TMP is rejected by the repository guard before marker validation.
+        const relative = path.relative(REPO_ROOT, unrelatedTmp);
+        const inRepo = !path.isAbsolute(relative) && !relative.startsWith('..' + path.sep);
+        assert.throws(() => stageFrontendDist({ stageDir: unrelatedTmp }),
+            inRepo ? /outside dist-frontend or nested OS temp dir/i : /without staging marker/i);
+        assert.equal(await readFile(path.join(unrelatedTmp, 'keep.txt'), 'utf8'), 'important');
     } finally {
         await rm(unrelatedTmp, { recursive: true, force: true });
     }

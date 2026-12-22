@@ -269,8 +269,16 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
      */
     async function runGeneration(action, chatContext, config = {}, onStreamToken) {
         const locale = globalThis.navigator?.language || 'en-US';
+        const effectiveConfig = action === 'generate'
+            && config?.evaluateEjs === undefined
+            && config?.evaluate_ejs === undefined
+            ? {
+                ...config,
+                evaluateEjs: !Boolean(globalThis.SillyTavern?.getContext?.()?.isPromptTemplateDelegatedToThirdParty?.()),
+            }
+            : config;
         const started = await safeInvoke('tavern_helper_handle', {
-            request: { action, context: chatContext ?? {}, config, locale },
+            request: { action, context: chatContext ?? {}, config: effectiveConfig, locale },
         });
         emitCommittedScopes(started?.committedScopes);
         syncSettingsRevision(started, extractNextGlobalsFromResponse(started));

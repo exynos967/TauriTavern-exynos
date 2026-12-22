@@ -6,11 +6,11 @@ TODO:
 import { DOMPurify } from '../../../lib.js';
 import { processDroppedFiles, eventSource, event_types } from '../../../script.js';
 import { deleteAsset as deleteAssetIpc, downloadAsset, getAssetsLibrary } from '../../tauri/ipc/assets-ipc.js';
-import { getContext, renderExtensionTemplateAsync } from '../../extensions.js';
+import { deleteExtension, EMPTY_AUTHOR, extensionNames, getAuthorFromUrl, getContext, installExtension, isOfficialExtension, renderExtensionTemplateAsync } from '../../extensions.js';
 import { POPUP_TYPE, Popup, callGenericPopup } from '../../popup.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { accountStorage } from '../../util/AccountStorage.js';
-import { escapeHtml, getStringHash, isValidUrl } from '../../utils.js';
+import { escapeHtml, flashHighlight, getStringHash, isValidUrl } from '../../utils.js';
 import { t, translate } from '../../i18n.js';
 export { MODULE_NAME };
 
@@ -54,6 +54,7 @@ function filterAssets() {
 }
 
 const KNOWN_TYPES = {
+    'extension': t`Extensions`,
     'character': t`Characters`,
     'ambient': t`Ambient sounds`,
     'bgm': t`Background music`,
@@ -139,21 +140,46 @@ function createAssetBlock(asset, assetType, element) {
     const displayName = DOMPurify.sanitize(asset.name || asset.id);
     const description = DOMPurify.sanitize(asset.description || '');
     const url = isValidUrl(asset.url) ? asset.url : '';
-    const title = t`Preview in browser`;
-    const previewIcon = assetType === 'character' ? 'fa-arrow-up-right-from-square' : 'fa-headphones-simple';
+    const title = assetType === 'extension' ? t`Extension repo/guide:` + ` ${url}` : t`Preview in browser`;
+    const previewIcon = (assetType === 'extension' || assetType === 'character') ? 'fa-arrow-up-right-from-square' : 'fa-headphones-simple';
+    const toolTag = assetType === 'extension' && asset.tool;
+    const author = url && assetType === 'extension' ? getAuthorFromUrl(url) : EMPTY_AUTHOR;
 
     const nameSpan = $('<span>', { class: 'asset-name flex-container alignitemscenter' })
         .append($('<b>').text(displayName))
         .append($('<a>', { class: 'asset_preview', href: url, target: '_blank', title })
             .append($('<i>', { class: `fa-solid fa-sm ${previewIcon}` })));
 
+    if (toolTag) {
+        nameSpan.append(
+            $('<span>', { class: 'tag', title: t`Adds a function tool` })
+                .append($('<i>', { class: 'fa-solid fa-sm fa-wrench' }))
+                .append(document.createTextNode(` ${t`Tool`}`)),
+        );
+    }
+
     nameSpan.append($('<span>', { class: 'expander' }));
+
+    if (author.name) {
+        nameSpan.append(
+            $('<a>', { href: author.url, target: '_blank', class: 'asset-author-info' })
+                .append($('<i>', { class: 'fa-solid fa-at fa-xs' }))
+                .append($('<span>').text(author.name)),
+        );
+    }
 
     const infoDiv = $('<div>', { class: 'flex-container flexFlowColumn flexNoGap wide100p overflowHidden' })
         .append(nameSpan)
         .append($('<small>', { class: 'asset-description' }).text(description));
 
     const assetBlock = $('<i></i>').append(element).append(infoDiv);
+
+    assetBlock.find('.tag').on('click', function () {
+        const a = document.createElement('a');
+        a.href = 'https://docs.sillytavern.app/for-contributors/function-calling/';
+        a.target = '_blank';
+        a.click();
+    });
 
     if (assetType === 'character') {
         if (asset.highlight) {
@@ -171,11 +197,32 @@ async function buildAssetTypeSection(assetType) {
     assetTypeMenu.attr('data-type', assetType);
     assetTypeMenu.append($('<h3>').text(translate(KNOWN_TYPES[assetType] || assetType))).hide();
 
+    /** @type {{ official: JQuery<HTMLElement>, community: JQuery<HTMLElement> } | null} */
+    let extensionLists = null;
+    if (assetType === 'extension') {
+        assetTypeMenu.append(await renderExtensionTemplateAsync('assets', 'installation'));
+        extensionLists = {
+            official: assetTypeMenu.find('.assets-list-extensions-official .assets-list-extensions'),
+            community: assetTypeMenu.find('.assets-list-extensions-community .assets-list-extensions'),
+        };
+        if (extensionLists.official.length !== 1 || extensionLists.community.length !== 1) {
+            throw new Error('Assets installation template missing extension group container');
+        }
+    }
+
     for (const asset of availableAssets[assetType].sort((a, b) => a?.name && b?.name && a.name.localeCompare(b.name))) {
         const i = availableAssets[assetType].indexOf(asset);
         const element = createAssetButton(asset, assetType, i);
         const assetBlock = createAssetBlock(asset, assetType, element);
-        assetTypeMenu.append(assetBlock);
+
+        if (assetType === 'extension') {
+            const extensionBlockList = isOfficialExtension(asset.url)
+                ? extensionLists.official
+                : extensionLists.community;
+            extensionBlockList.append(assetBlock);
+        } else {
+            assetTypeMenu.append(assetBlock);
+        }
     }
 
     assetTypeMenu.appendTo('#assets_menu');
@@ -193,7 +240,7 @@ async function populateAssetsMenu(json) {
     console.debug(DEBUG_PREFIX, 'Received assets dictionary', json);
 
     for (const item of json) {
-        if (!item || item.type === 'extension') {
+        if (!item) {
             continue;
         }
         if (availableAssets[item.type] === undefined) {
@@ -204,7 +251,7 @@ async function populateAssetsMenu(json) {
 
     console.debug(DEBUG_PREFIX, 'Updated available assets to', availableAssets);
 
-    const assetTypes = Object.keys(availableAssets);
+    const assetTypes = Object.keys(availableAssets).sort((a, b) => (a === 'extension') ? -1 : (b === 'extension') ? 1 : 0);
 
     $('#assets_type_select').empty();
     $('#assets_search').val('');
@@ -214,6 +261,10 @@ async function populateAssetsMenu(json) {
         const text = translate(KNOWN_TYPES[type] || type);
         const option = $('<option />', { value: type, text });
         $('#assets_type_select').append(option);
+    }
+
+    if (assetTypes.includes('extension')) {
+        $('#assets_type_select').val('extension');
     }
 
     $('#assets_type_select').off('change').on('change', filterAssets);
@@ -240,6 +291,10 @@ async function downloadAssetsList(url) {
         const json = await response.json();
         await populateAssetsMenu(json);
     } catch (error) {
+        const installButton = $('#third_party_extension_button');
+        flashHighlight(installButton, 10_000);
+        toastr.info('Click the flashing button at the top right corner of the menu.', 'Trying to install a custom extension?', { timeOut: 10_000 });
+
         console.error(error);
         toastr.error('Problem with assets URL', DEBUG_PREFIX + 'Cannot get assets list');
         $('#assets-connect-button').addClass('fa-plug-circle-exclamation');
@@ -272,6 +327,10 @@ function previewAsset(e) {
 function isAssetInstalled(assetType, filename) {
     let assetList = currentAssets[assetType];
 
+    if (assetType === 'extension') {
+        return extensionNames.includes(`third-party/${filename}`);
+    }
+
     if (assetType == 'character') {
         assetList = getContext().characters.map(x => x.avatar);
     }
@@ -293,6 +352,13 @@ async function installAsset(url, assetType, filename) {
     console.debug(DEBUG_PREFIX, 'Downloading ', url);
     const category = assetType;
     try {
+        if (category === 'extension') {
+            console.debug(DEBUG_PREFIX, 'Installing extension ', url);
+            const result = await installExtension(url, false);
+            console.debug(DEBUG_PREFIX, 'Extension installed.');
+            return result === true;
+        }
+
         if (category === 'character') {
             console.debug(DEBUG_PREFIX, 'Importing character ', filename);
             const file = await window.__TAURITAVERN__.api.characterCards.stageFromUrl(url);
@@ -315,6 +381,10 @@ async function deleteAsset(assetType, filename) {
     console.debug(DEBUG_PREFIX, 'Deleting ', assetType, filename);
     const category = assetType;
     try {
+        if (category === 'extension') {
+            return await deleteExtension(filename);
+        }
+
         await deleteAssetIpc({ category, filename });
         console.debug(DEBUG_PREFIX, 'Deletion success.');
         return true;
@@ -414,6 +484,13 @@ export async function init() {
     const charactersButton = windowHtml.find('#assets-characters-button');
     charactersButton.on('click', async function () {
         openCharacterBrowser(false);
+    });
+
+    const installHintButton = windowHtml.find('.assets-install-hint-link');
+    installHintButton.on('click', async function () {
+        const installButton = $('#third_party_extension_button');
+        flashHighlight(installButton, 5000);
+        toastr.info(t`Click the flashing button to install extensions.`, t`How to install extensions?`);
     });
 
     const connectButton = windowHtml.find('#assets-connect-button');

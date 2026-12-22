@@ -160,6 +160,7 @@ async fn agent_workspace_commit_ejs_side_effects_survive_workspace_finish_with_a
                     generation_intent: None,
                     skill_scope_refs: AgentSkillScopeRefsDto::default(),
                     options: Default::default(),
+                    evaluate_ejs: None,
                 })
                 .await
                 .unwrap_or_else(|e| panic!("start {run_label}: {e}"));

@@ -41,6 +41,8 @@ pub(super) fn install_runtime_resources(
         TauriTavernSettings::default().avatar_persona_original_images_enabled,
         host_resource_store.clone(),
     ));
+    #[cfg(target_os = "ios")]
+    host_resource_service.set_third_party_assets_enabled(false);
     app.manage(host_resource_service.clone());
     #[cfg(mobile)]
     app.manage(Arc::new(

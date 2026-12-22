@@ -39,6 +39,8 @@ pub struct AgentStartSessionRunDto {
     pub stream: Option<bool>,
     #[serde(default)]
     pub accepts_images: Option<bool>,
+    #[serde(default, alias = "evaluate_ejs")]
+    pub evaluate_ejs: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +131,8 @@ pub struct AgentStartRunDto {
     pub skill_scope_refs: AgentSkillScopeRefsDto,
     #[serde(default)]
     pub options: AgentStartRunOptionsDto,
+    #[serde(default, alias = "evaluate_ejs")]
+    pub evaluate_ejs: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
