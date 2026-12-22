@@ -18,6 +18,7 @@ import seedrandom from 'seedrandom';
 import * as Popper from '@popperjs/core';
 import droll from 'droll';
 import morphdom from 'morphdom';
+import yaml from 'yaml';
 import { createToken, Lexer, CstParser } from 'chevrotain';
 import jsSha256Module from 'js-sha256';
 import {
@@ -46,6 +47,7 @@ const libBundle = {
     Popper,
     droll,
     morphdom,
+    yaml,
     chevrotain,
     sha256: jsSha256,
     Virtualizer,
@@ -71,6 +73,7 @@ export {
     Popper,
     droll,
     morphdom,
+    yaml,
     chevrotain,
     jsSha256 as sha256,
     Virtualizer,

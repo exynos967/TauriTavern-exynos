@@ -623,3 +623,151 @@ test('eventSource.emit yields after slow bursts, preserves once/autoFire semanti
     emitter.emitAndWait('lifecycle_sync', 'ok');
     expect(syncLifecycleOrder).toEqual(['sync_init_1', 'sync_init_2', 'shared:ok', 'shared:ok', 'sync_late:ok']);
 });
+
+test('openai.js restores public Chat Completion prompt-building API alongside syncPromptManagerFromProvenance', async () => {
+    const { load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+
+    const script = await load('script.js');
+    const openai = await load('scripts/openai.js');
+    const { Prompt } = await load('scripts/PromptManager.js');
+
+    openai.initOpenAI();
+    script.changeMainAPI?.('openai');
+    openai.loadOpenAISettings(
+        { openai_setting_names: ['Default'], openai_settings: [JSON.stringify({})] },
+        { ...openai.oai_settings, preset_settings_openai: 'Default', openai_max_context: 4096, openai_max_tokens: 512 },
+    );
+
+    const pm = openai.promptManager;
+    pm.activeCharacter = { id: 100001, name: 'Alice' };
+
+    // 1. setOpenAIMessages & setOpenAIMessageExamples
+    const userName = script.name1 || 'User';
+    const charName = script.name2 || 'Review';
+    const rawChat = [
+        { name: userName, is_user: true, mes: 'Hello Alice\r\n' },
+        { name: charName, is_user: false, mes: 'Hello User' },
+    ];
+    const formattedMessages = openai.setOpenAIMessages(rawChat);
+    expect(formattedMessages).toHaveLength(2);
+    expect(formattedMessages[0]).toMatchObject({ role: 'assistant', content: 'Hello User', name: charName });
+    expect(formattedMessages[1]).toMatchObject({ role: 'user', content: 'Hello Alice\n', name: userName });
+
+    const examples = openai.setOpenAIMessageExamples([
+        `<START>\n${userName}: Hi there\n${charName}: Welcome!`,
+    ]);
+    expect(examples).toHaveLength(1);
+    expect(examples[0]).toEqual([
+        { role: 'system', content: 'Hi there', name: 'example_user' },
+        { role: 'system', content: 'Welcome!', name: 'example_assistant' },
+    ]);
+
+    // 2. Message.createAsync, Message.fromPromptAsync, MessageCollection.flatten, ChatCompletion
+    const tokenCounter = new openai.TokenHandler(async (msgs) => msgs.map((m) => Math.max(1, String(m.content ?? '').length)));
+    const created = await openai.Message.createAsync('system', 'System instruction', 'sys1', tokenCounter);
+    expect(created.getTokens()).toBeGreaterThan(0);
+
+    const fromPrompt = await openai.Message.fromPromptAsync(
+        new Prompt({ identifier: 'sys2', role: 'system', content: 'Extra instruction' }),
+        tokenCounter,
+    );
+    expect(fromPrompt.getTokens()).toBeGreaterThan(0);
+
+    const nested = new openai.MessageCollection('outer', new openai.MessageCollection('inner', created, fromPrompt));
+    expect(nested.flatten()).toEqual([created, fromPrompt]);
+
+    const completion = new openai.ChatCompletion();
+    completion.setTokenBudget(1000, 100);
+    completion.add(new openai.MessageCollection('sys', created, fromPrompt));
+    const userMsg = await openai.Message.createAsync('user', 'Hi', 'u1', tokenCounter);
+    completion.add(new openai.MessageCollection('chat', userMsg));
+    await completion.squashSystemMessages(tokenCounter);
+    expect(completion.getChat()).toEqual([
+        { role: 'system', content: 'System instruction\nExtra instruction' },
+        { role: 'user', content: 'Hi' },
+    ]);
+
+    // 3. prepareOpenAIMessages builds messages and updates PromptManager cleanly
+    const [preparedChat, tokenCounts] = await openai.prepareOpenAIMessages({
+        name2: 'Alice',
+        charDescription: 'A helpful assistant.',
+        charPersonality: 'Kind',
+        scenario: 'Testing',
+        worldInfoBefore: 'Lore before',
+        worldInfoAfter: 'Lore after',
+        bias: '',
+        type: 'normal',
+        quietPrompt: '',
+        quietImage: null,
+        extensionPrompts: {},
+        cyclePrompt: '',
+        systemPromptOverride: '',
+        jailbreakPromptOverride: '',
+        messages: openai.setOpenAIMessages(rawChat),
+        messageExamples: examples,
+    }, true);
+    expect(Array.isArray(preparedChat)).toBe(true);
+    expect(preparedChat.some((msg) => msg.role === 'user' && String(msg.content).includes('Hello Alice'))).toBe(true);
+    expect(typeof tokenCounts).toBe('object');
+
+    // 4. syncPromptManagerFromProvenance still projects Rust compiler provenance cleanly
+    openai.syncPromptManagerFromProvenance({
+        messages: [
+            { role: 'system', content: 'System prompt' },
+            { role: 'user', content: 'User turn' },
+        ],
+        provenance: {
+            totalTokens: 25,
+            pieces: [
+                { sourceKind: 'char', identifier: 'char_system_prompt', label: 'Main Prompt', messageIndex: 0, tokens: 15 },
+                { sourceKind: 'chat', identifier: 'chat_0', label: 'User turn', messageIndex: 1, tokens: 10 },
+            ],
+        },
+    }, { render: false });
+    expect(pm.tokenUsage).toBe(25);
+    expect(pm.tokenHandler.getTokensForIdentifier('main')).toBe(15);
+    expect(pm.tokenHandler.getTokensForIdentifier('chatHistory')).toBe(10);
+    expect(pm.messages.getItemByIdentifier('main')?.getTokens()).toBe(15);
+});
+
+test('retired Text Completion stubs fail fast and lib.js exports yaml', async () => {
+    const { load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+
+    const script = await load('script.js');
+    const nai = await load('scripts/nai-settings.js');
+    const horde = await load('scripts/horde.js');
+    const textgen = await load('scripts/textgen-settings.js');
+    const lib = await load('lib.js');
+
+    // Retired placeholders on script.js
+    expect(script.novelai_settings).toEqual([]);
+    expect(Object.isFrozen(script.novelai_settings)).toBe(true);
+    expect(script.novelai_setting_names).toEqual({});
+    expect(Object.isFrozen(script.novelai_setting_names)).toBe(true);
+    expect(script.nai_settings).toEqual({});
+    expect(Object.isFrozen(script.nai_settings)).toBe(true);
+
+    // Retired Text Completion stubs
+    expect(nai.nai_settings).toEqual({});
+    expect(Object.isFrozen(nai.nai_settings)).toBe(true);
+    expect(() => nai.getNovelGenerationData()).toThrow(/NovelAI Text Completion backend has been retired/);
+    expect(() => nai.generateNovelWithStreaming()).toThrow(/NovelAI Text Completion backend has been retired/);
+
+    expect(horde.MIN_LENGTH).toBe(1);
+    expect(() => horde.generateHorde()).toThrow(/AI Horde Text Completion backend has been retired/);
+
+    expect(textgen.textgenerationwebui_settings).toEqual({});
+    expect(Object.isFrozen(textgen.textgenerationwebui_settings)).toBe(true);
+    expect(() => textgen.getTextGenGenerationData()).toThrow(/Text Completion WebUI backend has been retired/);
+    expect(() => textgen.generateTextGenWithStreaming()).toThrow(/Text Completion WebUI backend has been retired/);
+
+    // lib.js yaml export
+    expect(typeof lib.yaml?.parse).toBe('function');
+    expect(typeof lib.yaml?.stringify).toBe('function');
+    const serialized = lib.yaml.stringify({ prompt: 'hello', tags: ['a', 'b'] });
+    expect(lib.yaml.parse(serialized)).toEqual({ prompt: 'hello', tags: ['a', 'b'] });
+});

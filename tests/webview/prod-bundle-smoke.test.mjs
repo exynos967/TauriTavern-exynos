@@ -60,6 +60,9 @@ test('staged dist-frontend strips raw bundled sources and dev-only files while s
         '/dist/app/tauri-main.js',
         '/dist/workers/v8-regex-worker.bundle.js',
         '/css/fontawesome.min.css',
+        '/scripts/nai-settings.js',
+        '/scripts/horde.js',
+        '/scripts/textgen-settings.js',
     ]) {
         const res = await fetch(`${origin}${runtimePath}`);
         expect(res.status, runtimePath).toBe(200);

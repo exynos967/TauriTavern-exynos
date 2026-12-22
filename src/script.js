@@ -1655,6 +1655,10 @@ export let recentSwipes = 0;
 export let extension_prompts = {};
 
 export let main_api = 'openai';
+// Retired NovelAI Text Completion placeholders for third-party extension static imports.
+export const novelai_settings = Object.freeze([]);
+export const novelai_setting_names = Object.freeze({});
+export const nai_settings = Object.freeze({});
 let abortController = new AbortController();
 
 //css
