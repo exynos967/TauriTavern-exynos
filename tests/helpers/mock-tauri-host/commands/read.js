@@ -51,7 +51,6 @@ export function createReadCommands(backend, resources, worldInfoState = null) {
             characters: json('/api/characters/all').map(characterDto), groups: json('/api/groups/all'),
             avatars: json('/api/avatars/get'), secret_state: json('/api/secrets/read'),
             available_chat_completion_sources: 'all',
-            available_text_completion_types: 'all',
             supports_native_chat_compiler: false,
         }),
         get_sillytavern_settings: () => {

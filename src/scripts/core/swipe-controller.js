@@ -1278,10 +1278,6 @@ export async function swipe(
             rt.streamingProcessor.onStopStreaming();
         }
 
-        if (rt.isHordeGenerationNotAllowed()) {
-            return rt.unblockGeneration();
-        }
-
         //If the swipe is not being deleted.
         if (source != SWIPE_SOURCE.DELETE && source != SWIPE_SOURCE.BACK) {
             // Make sure ad-hoc changes to extras are saved before swiping away

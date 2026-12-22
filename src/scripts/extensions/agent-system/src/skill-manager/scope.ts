@@ -19,7 +19,7 @@ const SCOPE_META = {
 
 function normalizePresetApiId(value: string | null | undefined): string {
     const apiId = String(value || '').trim();
-    return apiId === 'koboldhorde' ? 'kobold' : apiId;
+    return apiId === 'openai' ? 'openai' : '';
 }
 
 function presetSection(context: SkillHostContext, tr: SkillManagerTr): Omit<SkillScopeSection, 'id' | 'icon' | 'labelKey'> {

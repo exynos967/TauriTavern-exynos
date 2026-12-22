@@ -1292,14 +1292,14 @@ pub fn migrate_core_flat_data_in_tx_with_options(
 
     if mode == MigrationMode::ArchiveOverlayImport {
         use crate::preset_file_naming::read_named_preset_file_blocking;
-        use crate::{ALL_PRESET_TYPES, preset_type_db_key, validate_preset_name};
+        use crate::{ALL_SYNC_PRESET_BUCKETS, validate_preset_name};
 
-        for preset_type in &ALL_PRESET_TYPES {
-            let preset_dir = default_user.join(preset_type.directory_name());
+        for bucket in ALL_SYNC_PRESET_BUCKETS {
+            let preset_dir = default_user.join(bucket.dir_name);
             if !existing_dir(&preset_dir)? {
                 continue;
             }
-            let type_key = preset_type_db_key(preset_type);
+            let type_key = bucket.db_type;
             for file_path in sorted_json_files(&preset_dir)? {
                 let parsed = read_named_preset_file_blocking(&file_path)?;
                 let name = validate_preset_name(&parsed.name)?;

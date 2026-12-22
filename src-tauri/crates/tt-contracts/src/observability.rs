@@ -108,7 +108,6 @@ pub struct ChatCompletionRequestPreviewDto {
 #[serde(rename_all = "snake_case")]
 pub enum RequestKindDto {
     Chat,
-    Text,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,8 +134,6 @@ pub struct RequestViewDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
     pub parameters: Vec<ParameterViewDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
 }
 
 /// Credentials in the URL and headers are already replaced with [`REDACTED`].

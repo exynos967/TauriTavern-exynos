@@ -69,14 +69,14 @@
 
 /**
  * @typedef {Pick<typeof import('../../power-user.js').power_user,
- * 'instruct' | 'sysprompt' | 'context' | 'reasoning' | 'prefer_character_prompt' |
- * 'collapse_newlines' | 'pin_examples' | 'custom_stopping_strings' | 'custom_stopping_strings_macro'> &
+ * 'reasoning' | 'prefer_character_prompt' |
+ * 'collapse_newlines' | 'custom_stopping_strings' | 'custom_stopping_strings_macro'> &
  * { isGroup: boolean, groupNames: string[], groupNamesNotMuted: string[] }} MacroSettings
  */
 
 /**
- * Plain captured inputs. Callers own this data; evaluation writes only its variable maps
- * and bannedWords. Clone once when starting an independent assembly.
+ * Plain captured inputs. Callers own this data; evaluation writes only its variable maps.
+ * Clone once when starting an independent assembly.
  * @typedef {Object} MacroContext
  * @property {'new'} engine
  * @property {MacroEnvNames} names
@@ -92,7 +92,6 @@
  * @property {number} now Captured Unix time in milliseconds.
  * @property {{local: Record<string, any>, global: Record<string, any>}} variables Raw stored values.
  * @property {Record<string, {value: string}>} extensionPrompts
- * @property {string[]} bannedWords
  * @property {Record<string, any>} extra Module-owned, structured-cloneable data.
  */
 

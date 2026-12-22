@@ -2,16 +2,9 @@
 
 import { getRegexedString, regex_placement } from '../extensions/regex/engine.js';
 import { selected_group } from '../group-chats.js';
-import { saveLogprobsForActiveMessage } from '../logprobs.js';
 import { chat_completion_sources, isVertexAiClaudeModelId, oai_settings } from '../openai.js';
 import { collapseNewlines, fixMarkdown, power_user } from '../power-user.js';
 import { PromptReasoning, removeReasoningFromString } from '../reasoning.js';
-import {
-    parseTabbyLogprobs,
-    parseTextgenLogprobs,
-    textgen_types,
-    textgenerationwebui_settings as textgen_settings,
-} from '../textgen-settings.js';
 import { escapeRegex, isDataURL, onlyUnique, saveBase64AsFile, trimToEndSentence } from '../utils.js';
 import { cleanGroupMessage, getStoppingStrings, substituteParams } from './prompt-helpers.js';
 import { getScriptRuntime } from './script-runtime.js';
@@ -62,40 +55,12 @@ export function extractImagesFromData(data, { mainApi = null, chatCompletionSour
  * parseAndSaveLogprobs receives the full data response for a non-streaming
  * generation, parses logprobs for all tokens in the message, and saves them
  * to the currently active message.
- * @param {any} data - response data containing all tokens/logprobs
- * @param {string} continueFrom - for 'continue' generations, the prompt
+ * Chat Completion APIs handle logprobs directly in `sendOpenAIRequest`.
+ * @param {any} _data - response data containing all tokens/logprobs
+ * @param {string} _continueFrom - for 'continue' generations, the prompt
  */
-export function parseAndSaveLogprobs(data, continueFrom) {
-    /** @type {import('../logprobs.js').TokenLogprobs[] | null} */
-    let logprobs = null;
-
-    switch (getScriptRuntime().main_api) {
-        case 'openai':
-            // OAI and other chat completion APIs must handle this earlier in
-            // `sendOpenAIRequest`. `data` for these APIs is just a string with
-            // the text of the generated message, logprobs are not included.
-            return;
-        case 'textgenerationwebui':
-            switch (textgen_settings.type) {
-                case textgen_types.LLAMACPP: {
-                    logprobs = data?.completion_probabilities?.map((/** @type {any} */ x) => parseTextgenLogprobs(x.content, [x])) || null;
-                } break;
-                case textgen_types.KOBOLDCPP:
-                case textgen_types.VLLM:
-                case textgen_types.INFERMATICAI:
-                case textgen_types.APHRODITE:
-                case textgen_types.MANCER:
-                case textgen_types.TABBY: {
-                    logprobs = parseTabbyLogprobs(data) || null;
-                } break;
-            } break;
-        default:
-            return;
-    }
-
-    if (logprobs) {
-        saveLogprobsForActiveMessage(logprobs, continueFrom);
-    }
+export function parseAndSaveLogprobs(_data, _continueFrom) {
+    // OAI and other chat completion APIs handle logprobs earlier in `sendOpenAIRequest`.
 }
 
 /**
@@ -111,8 +76,6 @@ export function extractMessageFromData(data, activeApi = null) {
         }
 
         switch (activeApi ?? getScriptRuntime().main_api) {
-            case 'textgenerationwebui':
-                return data.choices?.[0]?.text ?? data.choices?.[0]?.message?.content ?? data.content ?? data.response ?? data[0]?.content ?? '';
             case 'openai':
                 return data?.content?.filter((/** @type {any} */ p) => p.type === 'text')?.map((/** @type {any} */ p) => p.text)?.join('\n\n') ?? data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.text ?? (Array.isArray(data?.message?.content) ? data.message.content.find((/** @type {any} */ p) => p?.type === 'text')?.text : (typeof data?.message?.content === 'string' ? data.message.content : undefined)) ?? data?.message?.tool_plan ?? '';
             default:
@@ -217,39 +180,19 @@ export function extractMultiSwipes(data, type) {
         return swipes;
     }
 
-    const main_api = getScriptRuntime().main_api;
-
-    if (main_api === 'textgenerationwebui' && textgen_settings.type === textgen_types.LLAMACPP) {
-        if (!Array.isArray(data)) {
-            return swipes;
-        }
-
-        const multiSwipeCount = data.length - 1;
-        if (multiSwipeCount <= 0) {
-            return swipes;
-        }
-
-        for (let i = 1; i < data.length; i++) {
-            const text = data?.[i]?.content ?? '';
-            swipes.push(text);
-        }
+    if (!Array.isArray(data.choices)) {
+        return swipes;
     }
 
-    if (main_api === 'openai' || (main_api === 'textgenerationwebui' && [textgen_types.MANCER, textgen_types.VLLM, textgen_types.APHRODITE, textgen_types.TABBY, textgen_types.INFERMATICAI].includes(textgen_settings.type))) {
-        if (!Array.isArray(data.choices)) {
-            return swipes;
-        }
+    const multiSwipeCount = data.choices.length - 1;
 
-        const multiSwipeCount = data.choices.length - 1;
+    if (multiSwipeCount <= 0) {
+        return swipes;
+    }
 
-        if (multiSwipeCount <= 0) {
-            return swipes;
-        }
-
-        for (let i = 1; i < data.choices.length; i++) {
-            const text = data?.choices[i]?.message?.content ?? data?.choices[i]?.text ?? '';
-            swipes.push(text);
-        }
+    for (let i = 1; i < data.choices.length; i++) {
+        const text = data?.choices[i]?.message?.content ?? data?.choices[i]?.text ?? '';
+        swipes.push(text);
     }
 
     const cleanedSwipes = swipes.map(text => cleanUpMessage({
@@ -361,32 +304,6 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
 
     if (message.indexOf('<|endoftext|>') != -1) {
         message = message.substring(0, message.indexOf('<|endoftext|>'));
-    }
-    const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
-    const isNotEmpty = (/** @type {string | null | undefined} */ str) => Boolean(str && str.trim() !== '');
-    if (isInstruct && power_user.instruct.stop_sequence) {
-        if (message.indexOf(power_user.instruct.stop_sequence) != -1) {
-            message = message.substring(0, message.indexOf(power_user.instruct.stop_sequence));
-        }
-    }
-    // Hana: Only use the first sequence (should be <|model|>)
-    // of the prompt before <|user|> (as KoboldAI Lite does it).
-    if (isInstruct && isNotEmpty(power_user.instruct.input_sequence)) {
-        if (message.indexOf(power_user.instruct.input_sequence) != -1) {
-            message = message.substring(0, message.indexOf(power_user.instruct.input_sequence));
-        }
-    }
-
-    // Remove instruct sequences leaking to the output
-    if (isInstruct && power_user.instruct.sequences_as_stop_strings) {
-        const sequences = [
-            { value: power_user.instruct.input_sequence, apply: Boolean(isImpersonate) && isNotEmpty(power_user.instruct.input_sequence) },
-            { value: power_user.instruct.output_sequence, apply: !isImpersonate && isNotEmpty(power_user.instruct.output_sequence) },
-            { value: power_user.instruct.last_output_sequence, apply: !isImpersonate && isNotEmpty(power_user.instruct.last_output_sequence) },
-        ];
-        for (const seq of sequences.filter(s => s.apply)) {
-            seq.value.split('\n').filter(line => line.trim() !== '').forEach(line => { message = message.replaceAll(line, ''); });
-        }
     }
 
     // clean-up group message from excessive generations

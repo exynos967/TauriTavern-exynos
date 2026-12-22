@@ -1595,36 +1595,12 @@ pub(crate) mod tests {
         ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             unimplemented!()
         }
-        async fn get_instruct_presets(
-            &self,
-        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-            unimplemented!()
-        }
-        async fn get_context_presets(
-            &self,
-        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-            unimplemented!()
-        }
-        async fn get_sysprompt_presets(
-            &self,
-        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-            unimplemented!()
-        }
         async fn get_reasoning_presets(
             &self,
         ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             unimplemented!()
         }
-        async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-            unimplemented!()
-        }
-        async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-            unimplemented!()
-        }
         async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-            unimplemented!()
-        }
-        async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
             unimplemented!()
         }
         async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {

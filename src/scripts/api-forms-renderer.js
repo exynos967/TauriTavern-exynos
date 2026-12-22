@@ -123,32 +123,6 @@ function renderApiKeyBlock(spec) {
 /**
  * @param {object} spec
  * @param {string} spec.id
- * @param {string} [spec.name]
- * @param {string} spec.history
- * @param {string} [spec.label]
- * @param {string} [spec.labelI18n]
- * @param {string} spec.example
- * @returns {string}
- */
-function renderServerUrlBlock(spec) {
-    const {
-        id,
-        name,
-        history,
-        label = 'API URL',
-        labelI18n = 'API url',
-        example,
-    } = spec;
-    const labelId = `${id}_label`;
-    const descId = `${id}_description`;
-    const nameAttr = name ? ` name="${esc(name)}"` : '';
-    const exampleText = `Example: ${example}`;
-    return `<div class="flex1"><h4><span data-i18n="${esc(labelI18n)}" id="${esc(labelId)}">${esc(label)}</span></h4><small data-i18n="${esc(exampleText)}" id="${esc(descId)}">${esc(exampleText)}</small><input id="${esc(id)}"${nameAttr} class="text_pole wide100p" value="" autocomplete="off" data-server-history="${esc(history)}" aria-labelledby="${esc(labelId)}" aria-describedby="${esc(descId)}"></div>`;
-}
-
-/**
- * @param {object} spec
- * @param {string} spec.id
  * @param {string} spec.label
  * @param {string} [spec.labelI18n]
  * @param {boolean} [spec.noLabelI18n]
@@ -226,170 +200,27 @@ function renderSimpleSelect(id, label, options, noLabelI18n = false) {
 }
 
 /**
- * @param {'text' | 'chat'} mode
  * @returns {{ creditsHtml: string, providersAndQuantHtml: string }}
  */
-function renderOpenRouterSharedParts(mode) {
-    const isChat = mode === 'chat';
-    const providersId = isChat ? 'openrouter_providers_chat' : 'openrouter_providers_text';
-    const warningId = isChat ? 'openrouter_provider_warning_chat' : 'openrouter_provider_warning_text';
-    const fallbackId = isChat ? 'openrouter_allow_fallbacks' : 'openrouter_allow_fallbacks_textgenerationwebui';
-    const quantId = isChat ? 'openrouter_quantizations_chat' : 'openrouter_quantizations_text';
-    const fallbackLabelClass = isChat ? 'checkbox_label marginTopBot5' : 'checkbox_label';
+function renderOpenRouterSharedParts() {
+    const providersId = 'openrouter_providers_chat';
+    const warningId = 'openrouter_provider_warning_chat';
+    const fallbackId = 'openrouter_allow_fallbacks';
+    const quantId = 'openrouter_quantizations_chat';
+    const fallbackLabelClass = 'checkbox_label marginTopBot5';
     const fallbackTitle = 'Automatically chooses an alternative provider if chosen providers can\'t serve your request.';
 
     const creditsHtml = `<div><small data-i18n="Click Authorize below or get the key from">Click "Authorize" below or get the key from </small><a target="_blank" href="https://openrouter.ai/keys/">OpenRouter</a>.<br><a href="https://openrouter.ai/settings/credits" target="_blank" class="openrouter_view_credits" data-i18n="View Remaining Credits">View Remaining Credits</a><span class="openrouter_credits_display marginLeft5"></span></div>`;
 
-    const chatFallbackModels = isChat
-        ? `<label for="openrouter_use_fallback" class="checkbox_label marginTopBot5" data-i18n="[title]Allow fallback routes Description" title="Automatically chooses an alternative model if the chosen model can't serve your request."><input id="openrouter_use_fallback" type="checkbox" title="Automatically chooses an alternative model if the chosen model can't serve your request." data-i18n="[title]Allow fallback routes Description"><span data-i18n="Allow fallback models">Allow fallback models</span></label>`
-        : '';
-
-    const chatInstructHint = isChat
-        ? `<small class="marginTopBot5"><i class="fa-solid fa-lightbulb"></i> <span data-i18n="To use instruct formatting, switch to OpenRouter under Text Completion API.">To use instruct formatting, switch to OpenRouter under Text Completion API.</span></small>`
-        : '';
+    const chatFallbackModels = `<label for="openrouter_use_fallback" class="checkbox_label marginTopBot5" data-i18n="[title]Allow fallback routes Description" title="Automatically chooses an alternative model if the chosen model can't serve your request."><input id="openrouter_use_fallback" type="checkbox" title="Automatically chooses an alternative model if the chosen model can't serve your request." data-i18n="[title]Allow fallback routes Description"><span data-i18n="Allow fallback models">Allow fallback models</span></label>`;
 
     const quantOptions = OPENROUTER_QUANTIZATIONS
         .map(([val, text]) => `<option data-i18n="${esc(text)}" value="${esc(val)}">${esc(text)}</option>`)
         .join('');
 
-    const providersAndQuantHtml = `${chatFallbackModels}<div><h4><span data-i18n="Model Providers" id="${providersId}_label">Model Providers</span> <i id="${warningId}" class="fa-solid fa-circle-exclamation displayNone" title="Deselect inapplicable provider(s) or select an applicable provider to avoid a 404 error."></i></h4><select id="${providersId}" class="openrouter_providers" multiple="" aria-labelledby="${providersId}_label"></select><label class="${fallbackLabelClass}" data-i18n="[title]${esc(fallbackTitle)}" for="${fallbackId}" title="${esc(fallbackTitle)}"><input id="${fallbackId}" type="checkbox" title="${esc(fallbackTitle)}" data-i18n="[title]${esc(fallbackTitle)}"><span data-i18n="Allow fallback providers">Allow fallback providers</span></label></div>${chatInstructHint}<div><h4><span data-i18n="Model Quantizations" id="${quantId}_label">Model Quantizations</span></h4><select id="${quantId}" class="openrouter_quantizations" multiple="" aria-labelledby="${quantId}_label">${quantOptions}</select></div>`;
+    const providersAndQuantHtml = `${chatFallbackModels}<div><h4><span data-i18n="Model Providers" id="${providersId}_label">Model Providers</span> <i id="${warningId}" class="fa-solid fa-circle-exclamation displayNone" title="Deselect inapplicable provider(s) or select an applicable provider to avoid a 404 error."></i></h4><select id="${providersId}" class="openrouter_providers" multiple="" aria-labelledby="${providersId}_label"></select><label class="${fallbackLabelClass}" data-i18n="[title]${esc(fallbackTitle)}" for="${fallbackId}" title="${esc(fallbackTitle)}"><input id="${fallbackId}" type="checkbox" title="${esc(fallbackTitle)}" data-i18n="[title]${esc(fallbackTitle)}"><span data-i18n="Allow fallback providers">Allow fallback providers</span></label></div><div><h4><span data-i18n="Model Quantizations" id="${quantId}_label">Model Quantizations</span></h4><select id="${quantId}" class="openrouter_quantizations" multiple="" aria-labelledby="${quantId}_label">${quantOptions}</select></div>`;
 
     return { creditsHtml, providersAndQuantHtml };
-}
-
-// ---------------------------------------------------------------------------
-// Text Completion Provider Schemas
-// ---------------------------------------------------------------------------
-
-const FEATHERLESS_EXTRA_HTML = `<hr><h4 data-i18n="Featherless Model Selection">Featherless Model Selection</h4><div class="flex-container wide100p flexGap10"><div class="flex1 overflowHidden wide100p"><div class="flex-container marginBot10 alignitemscenter"><input id="featherless_model_search_bar" class="text_pole width100p flex1 margin0" type="search" data-i18n="[placeholder]Search...;[aria-label]Search models..." placeholder="Search..." aria-label="Search models..."><select id="featherless_model_sort_order" class="margin0 text_pole" aria-label="Model Sorting" data-i18n="[aria-label]Model Sorting"><option value="search" data-i18n="Search" hidden>A-Z</option><option value="asc">A-Z</option><option value="desc">Z-A</option><option data-i18n="Date Asc" value="date_asc">Date Asc</option><option data-i18n="Date Desc" value="date_desc">Date Desc</option></select><select id="featherless_category_selection" class="text_pole" aria-label="Category" data-i18n="[aria-label]category"><option value="" disabled selected data-i18n="category">category</option><option value="Top" data-i18n="Top">Top</option><option value="New" data-i18n="New">New</option><option value="All" data-i18n="All">All</option></select><select id="featherless_class_selection" class="text_pole" aria-label="Model class" data-i18n="[aria-label]Model class"><option value="" selected data-i18n="All Classes">All Classes</option></select><div id="featherless_model_pagination_container" class="flex1"></div><i id="featherless_model_grid_toggle" class="fa-solid fa-table-cells-large menu_button" data-i18n="[title]Toggle grid view" title="Toggle grid view"></i></div><div id="featherless_model_card_block" data-i18n="[no_desc_text]No model description" no_desc_text="[No description]"></div></div></div><select id="featherless_model" class="displayNone" aria-label="Featherless Model" data-i18n="[aria-label]Featherless Model"><option value="" data-i18n="-- Connect to the API --">-- Connect to the API --</option></select>`;
-
-const TABBY_MODEL_AFTER_HTML = `<div class="marginTopBot5"><i class="fa-solid fa-flask"></i> <span data-i18n="Experimental feature. Use at your own risk.">Experimental feature. Use at your own risk.</span></div><div class="marginTopBot5"><small><i class="fa-solid fa-lightbulb"></i> &nbsp;<span data-i18n="Tabby model hint prefix"></span><code>inline_model_loading: True</code> <span data-i18n="must be set in Tabby's config.yml to switch models.">must be set in Tabby's config.yml to switch models.</span> <b data-i18n="Use an admin API key.">Use an admin API key.</b></small></div><div id="tabby_download_model" class="menu_button menu_button_icon"><i class="fa-solid fa-download"></i><span data-i18n="Download">Download</span></div>`;
-
-const OLLAMA_MODEL_AFTER_HTML = `<div id="ollama_download_model" class="menu_button menu_button_icon"><i class="fa-solid fa-download"></i><span data-i18n="Download">Download</span></div>`;
-
-function buildTextGenFormsHtml() {
-    const orText = renderOpenRouterSharedParts('text');
-
-    /** @type {Array<{ type: string, cls?: string, headerHtml?: string, apiKey?: any, serverUrl?: any, modelSelect?: any, extraHtml?: string }>} */
-    const specs = [
-        {
-            type: 'togetherai',
-            cls: 'flex-container flexFlowColumn',
-            apiKey: { id: 'api_key_togetherai', label: 'TogetherAI API Key' },
-            modelSelect: { id: 'model_togetherai_select', label: 'TogetherAI Model' },
-        },
-        {
-            type: 'openrouter',
-            cls: 'flex-container flexFlowColumn',
-            apiKey: {
-                id: 'api_key_openrouter-tg',
-                name: 'api_key_openrouter',
-                dataKey: 'api_key_openrouter',
-                label: 'OpenRouter API Key',
-                inputClass: 'text_pole flex1 api_key_openrouter',
-                beforeInputHtml: orText.creditsHtml,
-            },
-            modelSelect: { id: 'openrouter_model', label: 'OpenRouter Model' },
-            extraHtml: orText.providersAndQuantHtml,
-        },
-        {
-            type: 'infermaticai',
-            cls: 'flex-container flexFlowColumn',
-            apiKey: { id: 'api_key_infermaticai', label: 'InfermaticAI API Key' },
-            modelSelect: { id: 'model_infermaticai_select', label: 'InfermaticAI Model' },
-        },
-        {
-            type: 'dreamgen',
-            cls: 'flex-container flexFlowColumn',
-            apiKey: { id: 'api_key_dreamgen', label: 'DreamGen API key', docsHref: 'https://docs.sillytavern.app/usage/api-connections/dreamgen/' },
-            modelSelect: { id: 'model_dreamgen_select', label: 'DreamGen Model' },
-        },
-        {
-            type: 'mancer',
-            cls: 'flex-container flexFlowColumn',
-            apiKey: { id: 'api_key_mancer', label: 'Mancer API key', docsHref: 'https://mancer.tech/', inputClass: 'text_pole flex1 wide100p' },
-            modelSelect: { id: 'mancer_model', label: 'Mancer Model', wrapClass: 'flex1' },
-        },
-        {
-            type: 'generic',
-            cls: 'flex-container flexFlowColumn',
-            apiKey: { id: 'api_key_generic', label: 'API key (optional)', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'generic_api_url_text', name: 'generic_api_url', history: 'generic', label: 'Server URL', labelI18n: 'Server url', example: 'http://127.0.0.1:5000' },
-            extraHtml: '<datalist id="generic_model_fill"></datalist><input id="generic_model_textgenerationwebui" list="generic_model_fill" class="text_pole wide100p" placeholder="Model ID (optional)" data-i18n="[placeholder]Model ID (optional);[aria-label]Model ID (optional)" type="text" aria-label="Model ID (optional)">',
-        },
-        {
-            type: 'ooba',
-            cls: 'flex-container flexFlowColumn',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/oobabooga/text-generation-webui" target="_blank">oobabooga/text-generation-webui</a><div><span data-i18n="Make sure you run it with">Make sure you run it with</span> <code>--api</code> <span data-i18n="flag">flag</span></div></div>',
-            apiKey: { id: 'api_key_ooba', label: 'API key (optional)', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'textgenerationwebui_api_url_text', name: 'textgenerationwebui_api_url', history: 'ooba_blocking', label: 'Server URL', labelI18n: 'Server url', example: 'http://127.0.0.1:5000' },
-            extraHtml: '<input id="custom_model_textgenerationwebui" class="text_pole wide100p" placeholder="Custom model (optional)" data-i18n="[placeholder]Custom model (optional);[aria-label]Custom model (optional)" type="text" aria-label="Custom model (optional)">',
-        },
-        {
-            type: 'featherless',
-            cls: 'flex-container flexFlowColumn',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://featherless.ai/models/" target="_blank" rel="noopener noreferrer">featherless.ai</a></div>',
-            apiKey: { id: 'api_key_featherless', label: 'API key', labelI18n: 'API key (optional)', inputClass: 'text_pole flex1 wide100p' },
-            extraHtml: FEATHERLESS_EXTRA_HTML,
-        },
-        {
-            type: 'vllm',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/vllm-project/vllm" target="_blank" data-i18n="vllm-project/vllm">vllm-project/vllm (OpenAI API wrapper mode)</a></div>',
-            apiKey: { id: 'api_key_vllm', label: 'vLLM API key', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'vllm_api_url_text', history: 'vllm', example: 'http://127.0.0.1:8000' },
-            modelSelect: { id: 'vllm_model', label: 'vLLM Model' },
-        },
-        {
-            type: 'huggingface',
-            apiKey: { id: 'api_key_huggingface', label: 'HuggingFace Token', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'huggingface_api_url_text', history: 'huggingface', label: 'Endpoint URL', labelI18n: 'Endpoint URL', example: 'https://****.endpoints.huggingface.cloud' },
-        },
-        {
-            type: 'aphrodite',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/PygmalionAI/aphrodite-engine" target="_blank" data-i18n="PygmalionAI/aphrodite-engine">PygmalionAI/aphrodite-engine (OpenAI API wrapper mode)</a></div>',
-            apiKey: { id: 'api_key_aphrodite', label: 'Aphrodite API key', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'aphrodite_api_url_text', history: 'aphrodite', example: 'http://127.0.0.1:5000' },
-            modelSelect: { id: 'aphrodite_model', label: 'Aphrodite Model' },
-        },
-        {
-            type: 'llamacpp',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/ggml-org/llama.cpp/blob/master/README.md#llama-server" target="_blank" data-i18n="ggml-org/llama.cpp">ggml-org/llama.cpp (inference server)</a></div>',
-            apiKey: { id: 'api_key_llamacpp', label: 'API key (optional)', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'llamacpp_api_url_text', history: 'llamacpp', example: 'http://127.0.0.1:8080' },
-            modelSelect: { id: 'llamacpp_model', label: 'llama.cpp Model' },
-        },
-        {
-            type: 'ollama',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/ollama/ollama" target="_blank">ollama/ollama</a></div>',
-            serverUrl: { id: 'ollama_api_url_text', history: 'ollama', example: 'http://127.0.0.1:11434' },
-            modelSelect: { id: 'ollama_model', label: 'Ollama Model', wrapClass: 'flex1', afterSelectHtml: OLLAMA_MODEL_AFTER_HTML },
-        },
-        {
-            type: 'tabby',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/theroyallab/tabbyAPI" target="_blank">theroyallab/tabbyAPI</a></div>',
-            apiKey: { id: 'api_key_tabby', label: 'Tabby API key', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'tabby_api_url_text', history: 'tabby', example: 'http://127.0.0.1:5000' },
-            modelSelect: { id: 'tabby_model', label: 'Tabby Model', wrapClass: 'flex1', afterSelectHtml: TABBY_MODEL_AFTER_HTML },
-        },
-        {
-            type: 'koboldcpp',
-            headerHtml: '<div class="flex-container flexFlowColumn"><a href="https://github.com/LostRuins/koboldcpp" target="_blank">LostRuins/koboldcpp</a></div>',
-            apiKey: { id: 'api_key_koboldcpp', label: 'koboldcpp API key (optional)', inputClass: 'text_pole flex1 wide100p' },
-            serverUrl: { id: 'koboldcpp_api_url_text', history: 'koboldcpp', example: 'http://127.0.0.1:5001' },
-        },
-    ];
-
-    return specs.map((spec) => {
-        const clsAttr = spec.cls ? ` class="${spec.cls}"` : '';
-        const body = [
-            spec.headerHtml || '',
-            spec.apiKey ? renderApiKeyBlock(spec.apiKey) : '',
-            spec.serverUrl ? renderServerUrlBlock(spec.serverUrl) : '',
-            spec.modelSelect ? renderModelSelectBlock(spec.modelSelect) : '',
-            spec.extraHtml || '',
-        ].join('');
-        return `<div data-tg-type="${esc(spec.type)}"${clsAttr}>${body}</div>`;
-    }).join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -623,7 +454,7 @@ function buildAzureOpenAiFormHtml() {
 }
 
 function buildChatCompletionFormsHtml() {
-    const orChat = renderOpenRouterSharedParts('chat');
+    const orChat = renderOpenRouterSharedParts();
 
     /**
      * @param {object} spec
@@ -879,7 +710,6 @@ function buildChatCompletionFormsHtml() {
  */
 export function renderApiFormsInFragment(root) {
     const slotRenderers = {
-        textgen: buildTextGenFormsHtml,
         chat: buildChatCompletionFormsHtml,
     };
     for (const [slotName, buildHtml] of Object.entries(slotRenderers)) {

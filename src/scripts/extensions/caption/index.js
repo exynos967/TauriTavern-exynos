@@ -1,11 +1,17 @@
 import { ensureImageFormatSupported, getBase64Async, getFileExtension, isTrueBoolean, saveBase64AsFile } from '../../utils.js';
-import { getContext, getApiUrl, doExtrasFetch, extension_settings, modules, renderExtensionTemplateAsync } from '../../extensions.js';
+import { getContext, extension_settings, renderExtensionTemplateAsync } from '../../extensions.js';
 import { appendMediaToMessage, chat_metadata, eventSource, event_types, saveChatConditional, saveSettingsDebounced, substituteParamsExtended, withChatSurfaceStructureMutation } from '../../../script.js';
 import { getMessageTimeStamp } from '../../RossAscends-mods.js';
 import { oai_settings } from '../../openai.js';
 import { listMultimodalModels } from '../../tauri/ipc/caption-ipc.js';
-import { getMultimodalCaption, NATIVE_CAPTION_UNAVAILABLE_MESSAGE } from '../shared.js';
-import { textgenerationwebui_settings } from '../../textgen-settings.js';
+import {
+    getMultimodalCaption,
+    getUnsupportedCaptionProvider,
+    isSupportedCaptionMultimodalApi,
+    isSupportedCaptionSource,
+    UnsupportedCaptionProviderError,
+    warnUnsupportedCaptionProvider,
+} from '../shared.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../slash-commands/SlashCommandArgument.js';
@@ -16,6 +22,11 @@ export { MODULE_NAME };
 
 const MODULE_NAME = 'caption';
 
+const DEFAULT_CAPTION_SOURCE = 'multimodal';
+const DEFAULT_CAPTION_MULTIMODAL_API = 'openai';
+const DEFAULT_CAPTION_MULTIMODAL_MODEL = 'gpt-5.6-luna';
+const UNSUPPORTED_PLACEHOLDER_ATTR = 'data-unsupported-placeholder';
+
 const PROMPT_DEFAULT = 'What\'s in this image?';
 const TEMPLATE_DEFAULT = '[{{user}} sends {{char}} a picture that contains: {{caption}}]';
 
@@ -24,6 +35,52 @@ const GOOGLE_MODEL_MIGRATIONS = new Map([
     ['gemini-3.1-flash-image-preview', 'gemini-3.1-flash-image'],
     ['gemini-3-pro-image-preview', 'gemini-3-pro-image'],
 ]);
+
+/**
+ * Validates that current caption settings use a host-supported provider, warning the user if not.
+ * @returns {boolean} True when captioning is configured with a supported source and provider.
+ */
+function ensureCaptionProviderSupported() {
+    const settings = extension_settings.caption;
+    const unsupported = getUnsupportedCaptionProvider(settings);
+    if (unsupported) {
+        warnUnsupportedCaptionProvider(unsupported.provider);
+        return false;
+    }
+
+    if (!isSupportedCaptionSource(settings?.source)) {
+        warnUnsupportedCaptionProvider(String(settings?.source || 'unknown'));
+        return false;
+    }
+
+    if (!isSupportedCaptionMultimodalApi(settings?.multimodal_api)) {
+        warnUnsupportedCaptionProvider(String(settings?.multimodal_api || 'unknown'));
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * Sets or clears a disabled placeholder option on a select element so retired
+ * saved values never render as an empty invalid dropdown.
+ * @param {JQuery<HTMLElement>} selectElement
+ * @param {string | null} label Placeholder text, or null to remove placeholder
+ */
+function syncUnsupportedPlaceholder(selectElement, label) {
+    selectElement.find(`option[${UNSUPPORTED_PLACEHOLDER_ATTR}="true"]`).remove();
+    if (!label) {
+        return;
+    }
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    placeholder.setAttribute(UNSUPPORTED_PLACEHOLDER_ATTR, 'true');
+    placeholder.textContent = label;
+    selectElement.prepend(placeholder);
+    selectElement.val('');
+}
 
 /**
  * Migrates old extension settings to the new format.
@@ -37,13 +94,23 @@ function migrateSettings() {
     delete extension_settings.caption.local;
 
     if (!extension_settings.caption.source) {
-        extension_settings.caption.source = 'extras';
+        extension_settings.caption.source = DEFAULT_CAPTION_SOURCE;
     }
 
     if (extension_settings.caption.source === 'openai') {
-        extension_settings.caption.source = 'multimodal';
-        extension_settings.caption.multimodal_api = 'openai';
-        extension_settings.caption.multimodal_model = 'gpt-5.6-luna';
+        extension_settings.caption.source = DEFAULT_CAPTION_SOURCE;
+        extension_settings.caption.multimodal_api = DEFAULT_CAPTION_MULTIMODAL_API;
+        extension_settings.caption.multimodal_model = DEFAULT_CAPTION_MULTIMODAL_MODEL;
+    }
+
+    if (isSupportedCaptionSource(extension_settings.caption.source)) {
+        extension_settings.caption.source = extension_settings.caption.source.trim().toLowerCase();
+    }
+
+    if (!extension_settings.caption.multimodal_api) {
+        extension_settings.caption.multimodal_api = DEFAULT_CAPTION_MULTIMODAL_API;
+    } else if (isSupportedCaptionMultimodalApi(extension_settings.caption.multimodal_api)) {
+        extension_settings.caption.multimodal_api = extension_settings.caption.multimodal_api.trim().toLowerCase();
     }
 
     if (['google', 'vertexai'].includes(extension_settings.caption.multimodal_api)) {
@@ -51,12 +118,8 @@ function migrateSettings() {
             ?? extension_settings.caption.multimodal_model;
     }
 
-    if (!extension_settings.caption.multimodal_api) {
-        extension_settings.caption.multimodal_api = 'openai';
-    }
-
-    if (!extension_settings.caption.multimodal_model) {
-        extension_settings.caption.multimodal_model = 'gpt-5.6-luna';
+    if (!extension_settings.caption.multimodal_model && extension_settings.caption.multimodal_api === DEFAULT_CAPTION_MULTIMODAL_API) {
+        extension_settings.caption.multimodal_model = DEFAULT_CAPTION_MULTIMODAL_MODEL;
     }
 
     if (!extension_settings.caption.prompt) {
@@ -151,6 +214,10 @@ async function captionExistingMessage(message, mediaIndex) {
         return;
     }
 
+    if (!ensureCaptionProviderSupported()) {
+        return;
+    }
+
     if (mediaAttachment.type === MEDIA_TYPE.VIDEO && !isVideoCaptioningAvailable()) {
         throw new Error('Captioning videos is not supported for the current source.');
     }
@@ -232,53 +299,24 @@ async function sendCaptionedMessage(caption, image, mimeType) {
 
 /**
  * Generates a caption for an image using a selected source.
- * @param {string} base64Img Base64 encoded image without the data:image/...;base64, prefix
  * @param {string} fileData Base64 encoded image with the data:image/...;base64, prefix
  * @param {string} externalPrompt Caption prompt
  * @returns {Promise<{caption: string}>} Generated caption
  */
-async function doCaptionRequest(base64Img, fileData, externalPrompt) {
-    switch (extension_settings.caption.source) {
-        case 'local':
-        case 'horde':
-            throw new Error(NATIVE_CAPTION_UNAVAILABLE_MESSAGE);
-        case 'extras':
-            return await captionExtras(base64Img);
-        case 'multimodal':
-            return await captionMultimodal(fileData, externalPrompt);
-        default:
-            throw new Error('Unknown caption source.');
-    }
-}
-
-/**
- * Generates a caption for an image using Extras API.
- * @param {string} base64Img Base64 encoded image without the data:image/...;base64, prefix
- * @returns {Promise<{caption: string}>} Generated caption
- */
-async function captionExtras(base64Img) {
-    if (!modules.includes('caption')) {
-        throw new Error('No captioning module is available.');
+async function doCaptionRequest(fileData, externalPrompt) {
+    const unsupported = getUnsupportedCaptionProvider(extension_settings.caption);
+    if (unsupported) {
+        const message = warnUnsupportedCaptionProvider(unsupported.provider);
+        throw new UnsupportedCaptionProviderError(unsupported.field, unsupported.provider, message);
     }
 
-    const url = new URL(getApiUrl());
-    url.pathname = '/api/caption';
-
-    const apiResult = await doExtrasFetch(url, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Bypass-Tunnel-Reminder': 'bypass',
-        },
-        body: JSON.stringify({ image: base64Img }),
-    });
-
-    if (!apiResult.ok) {
-        throw new Error('Failed to caption image via Extras.');
+    if (isSupportedCaptionSource(extension_settings.caption.source)) {
+        return await captionMultimodal(fileData, externalPrompt);
     }
 
-    const data = await apiResult.json();
-    return data;
+    const provider = String(extension_settings.caption.source || 'unknown');
+    const message = warnUnsupportedCaptionProvider(provider);
+    throw new UnsupportedCaptionProviderError('source', provider, message);
 }
 
 /**
@@ -335,6 +373,10 @@ async function onSelectImage(e, prompt, quiet) {
  * @returns {Promise<string>} Generated caption
  */
 async function getCaptionForFile(file, prompt, quiet) {
+    if (!ensureCaptionProviderSupported()) {
+        return '';
+    }
+
     try {
         if (file.type.startsWith('video/') && !isVideoCaptioningAvailable()) {
             throw new Error('Video captioning is not available for the current source.');
@@ -345,7 +387,7 @@ async function getCaptionForFile(file, prompt, quiet) {
         const fileData = await getBase64Async(await ensureImageFormatSupported(file));
         const extension = getFileExtension(file);
         const base64Data = fileData.split(',')[1];
-        const { caption } = await doCaptionRequest(base64Data, fileData, prompt);
+        const { caption } = await doCaptionRequest(fileData, prompt);
         if (!quiet) {
             const imagePath = await saveBase64AsFile(base64Data, context.name2, '', extension);
             await sendCaptionedMessage(caption, imagePath, file.type);
@@ -353,6 +395,9 @@ async function getCaptionForFile(file, prompt, quiet) {
         return caption;
     }
     catch (error) {
+        if (error instanceof UnsupportedCaptionProviderError) {
+            return '';
+        }
         const errorMessage = error.message || 'Unknown error';
         toastr.error(errorMessage, 'Failed to caption');
         console.error(error);
@@ -374,6 +419,10 @@ function onRefineModeInput() {
  * @param {string} prompt Caption prompt
  */
 async function captionCommandCallback(args, prompt) {
+    if (!ensureCaptionProviderSupported()) {
+        return '';
+    }
+
     const quiet = isTrueBoolean(args?.quiet);
     const messageId = args?.mesId ?? args?.id;
     const index = Number(args?.index ?? 0);
@@ -443,12 +492,7 @@ export async function init() {
 
         $('#caption_wand_container').append(sendButton);
         $(sendButton).on('click', () => {
-            const settings = extension_settings.caption;
-            const hasCaptionModule = settings.source === 'multimodal'
-                || (settings.source === 'extras' && modules.includes('caption'));
-
-            if (!hasCaptionModule) {
-                toastr.error('Choose other captioning source in the extension settings.', 'Captioning is not available');
+            if (!ensureCaptionProviderSupported()) {
                 return;
             }
 
@@ -468,22 +512,68 @@ export async function init() {
         imgForm.hidden = true;
         $('#form_sheld').append(imgForm);
     }
-    async function switchMultimodalBlocks() {
+    async function switchMultimodalBlocks({ warnOnUnsupported = false } = {}) {
+        const sourceSelect = $('#caption_source');
+        const apiSelect = $('#caption_multimodal_api');
+        const modelSelect = $('#caption_multimodal_model');
+        const sourceSupported = isSupportedCaptionSource(extension_settings.caption.source);
+        const isMultimodal = sourceSupported && extension_settings.caption.source === DEFAULT_CAPTION_SOURCE;
+        const apiSupported = isSupportedCaptionMultimodalApi(extension_settings.caption.multimodal_api);
+
+        if (sourceSupported) {
+            syncUnsupportedPlaceholder(sourceSelect, null);
+            sourceSelect.val(extension_settings.caption.source);
+        } else {
+            const retiredSource = String(extension_settings.caption.source || 'unknown');
+            syncUnsupportedPlaceholder(sourceSelect, `Unsupported source (${retiredSource}) — select Multimodal`);
+            if (warnOnUnsupported) {
+                warnUnsupportedCaptionProvider(retiredSource);
+            }
+        }
+
+        $('#caption_multimodal_block').toggle(isMultimodal);
+        $('#caption_prompt_block').toggle(isMultimodal);
+
+        if (!isMultimodal) {
+            return;
+        }
+
+        if (!apiSupported) {
+            const retiredApi = String(extension_settings.caption.multimodal_api || 'unknown');
+            syncUnsupportedPlaceholder(apiSelect, `Unsupported provider (${retiredApi}) — select a supported API`);
+            $('#caption_multimodal_block [data-type]').each(function () {
+                $(this).toggle(false);
+            });
+            syncUnsupportedPlaceholder(modelSelect, 'Select a supported API first');
+            if (warnOnUnsupported) {
+                warnUnsupportedCaptionProvider(retiredApi);
+            }
+            return;
+        }
+
+        syncUnsupportedPlaceholder(apiSelect, null);
+        syncUnsupportedPlaceholder(modelSelect, null);
+        apiSelect.val(extension_settings.caption.multimodal_api);
+
         try {
             await addRemoteEndpointModels();
         } catch (error) {
             console.warn('Caption: multimodal model discovery failed', error);
         }
-        const isMultimodal = extension_settings.caption.source === 'multimodal';
-        if (!extension_settings.caption.multimodal_model) {
-            const dropdown = $('#caption_multimodal_model');
-            const options = dropdown.find(`option[data-type="${extension_settings.caption.multimodal_api}"]`);
-            extension_settings.caption.multimodal_model = String(options.first().val());
+
+        const options = modelSelect.find(`option[data-type="${extension_settings.caption.multimodal_api}"]`);
+        const hasCurrentModel = Boolean(
+            extension_settings.caption.multimodal_model
+            && options.filter((_, el) => $(el).val() === extension_settings.caption.multimodal_model).length > 0,
+        );
+        if (!hasCurrentModel && options.length > 0) {
+            const firstVal = options.first().val();
+            if (typeof firstVal === 'string' && firstVal) {
+                extension_settings.caption.multimodal_model = firstVal;
+            }
         }
-        $('#caption_multimodal_block').toggle(isMultimodal);
-        $('#caption_prompt_block').toggle(isMultimodal);
-        $('#caption_multimodal_api').val(extension_settings.caption.multimodal_api);
-        $('#caption_multimodal_model').val(extension_settings.caption.multimodal_model);
+
+        modelSelect.val(extension_settings.caption.multimodal_model);
         $('#caption_multimodal_block [data-type]').each(function () {
             const type = $(this).data('type');
             const types = type.split(',');
@@ -530,7 +620,6 @@ export async function init() {
         }
 
         await processEndpoint('openrouter');
-        await processEndpoint('aimlapi');
         await processEndpoint('pollinations', { pollinations_endpoint: oai_settings.pollinations_endpoint });
         await processEndpoint('nanogpt');
         await processEndpoint('chutes');
@@ -546,19 +635,22 @@ export async function init() {
     addSendPictureButton();
     setImageIcon();
     migrateSettings();
-    await switchMultimodalBlocks();
+    await switchMultimodalBlocks({ warnOnUnsupported: true });
 
     $('#caption_refine_mode').prop('checked', !!(extension_settings.caption.refine_mode));
     $('#caption_allow_reverse_proxy').prop('checked', !!(extension_settings.caption.allow_reverse_proxy));
     $('#caption_prompt_ask').prop('checked', !!(extension_settings.caption.prompt_ask));
     $('#caption_auto_mode').prop('checked', !!(extension_settings.caption.auto_mode));
-    $('#caption_source').val(extension_settings.caption.source);
     $('#caption_prompt').val(extension_settings.caption.prompt);
     $('#caption_template').val(extension_settings.caption.template);
     $('#caption_refine_mode').on('input', onRefineModeInput);
     $('#caption_source').on('change', async () => {
-        extension_settings.caption.source = String($('#caption_source').val());
-        await switchMultimodalBlocks();
+        const selectedSource = String($('#caption_source').val() || '');
+        if (!selectedSource) {
+            return;
+        }
+        extension_settings.caption.source = selectedSource;
+        await switchMultimodalBlocks({ warnOnUnsupported: true });
         saveSettingsDebounced();
     });
     $('#caption_prompt').on('input', () => {
@@ -581,39 +673,26 @@ export async function init() {
         extension_settings.caption.auto_mode = !!$('#caption_auto_mode').prop('checked');
         saveSettingsDebounced();
     });
-    $('#caption_ollama_pull').on('click', (e) => {
-        const selectedModel = extension_settings.caption.multimodal_model;
-        const staticModels = { 'ollama_current': textgenerationwebui_settings.ollama_model, 'ollama_custom': extension_settings.caption.ollama_custom_model };
-        const presetModel = staticModels[selectedModel] || selectedModel;
-        e.preventDefault();
-        $('#ollama_download_model').trigger('click');
-        $('.popup .popup-input').val(presetModel);
-    });
     $('#caption_multimodal_api').on('change', async () => {
-        const api = String($('#caption_multimodal_api').val());
+        const api = String($('#caption_multimodal_api').val() || '');
+        if (!api) {
+            return;
+        }
         extension_settings.caption.multimodal_api = api;
         extension_settings.caption.multimodal_model = '';
         await switchMultimodalBlocks();
         saveSettingsDebounced();
     });
     $('#caption_multimodal_model').on('change', () => {
-        extension_settings.caption.multimodal_model = String($('#caption_multimodal_model').val());
-        saveSettingsDebounced();
-    });
-    $('#caption_altEndpoint_url').val(extension_settings.caption.alt_endpoint_url).on('input', () => {
-        extension_settings.caption.alt_endpoint_url = String($('#caption_altEndpoint_url').val());
-        saveSettingsDebounced();
-    });
-    $('#caption_altEndpoint_enabled').prop('checked', !!(extension_settings.caption.alt_endpoint_enabled)).on('input', () => {
-        extension_settings.caption.alt_endpoint_enabled = !!$('#caption_altEndpoint_enabled').prop('checked');
+        const model = String($('#caption_multimodal_model').val() || '');
+        if (!model) {
+            return;
+        }
+        extension_settings.caption.multimodal_model = model;
         saveSettingsDebounced();
     });
     $('#caption_show_in_chat').prop('checked', !!(extension_settings.caption.show_in_chat)).on('input', () => {
         extension_settings.caption.show_in_chat = !!$('#caption_show_in_chat').prop('checked');
-        saveSettingsDebounced();
-    });
-    $('#caption_ollama_custom_model').val(extension_settings.caption.ollama_custom_model || '').on('input', () => {
-        extension_settings.caption.ollama_custom_model = String($('#caption_ollama_custom_model').val()).trim();
         saveSettingsDebounced();
     });
     $('#caption_custom_model').val(extension_settings.caption.custom_model || '').on('input', () => {
@@ -621,6 +700,9 @@ export async function init() {
         saveSettingsDebounced();
     });
     $('#caption_refresh_models').on('click', async () => {
+        if (!ensureCaptionProviderSupported()) {
+            return;
+        }
         extension_settings.caption.multimodal_model = '';
         await switchMultimodalBlocks();
         saveSettingsDebounced();
@@ -659,6 +741,9 @@ export async function init() {
     eventSource.on(event_types.MESSAGE_FILE_EMBEDDED, onMessageEvent);
 
     $(document).on('click', '.mes_img_caption', async function () {
+        if (!ensureCaptionProviderSupported()) {
+            return;
+        }
         const animationClass = 'fa-fade';
         const messageBlock = $(this).closest('.mes');
         const mediaContainer = $(this).closest('.mes_media_container');
@@ -673,6 +758,9 @@ export async function init() {
             appendMediaToMessage(data, messageBlock, SCROLL_BEHAVIOR.KEEP);
             await saveChatConditional();
         } catch (e) {
+            if (e instanceof UnsupportedCaptionProviderError) {
+                return;
+            }
             console.error('Message image recaption failed', e);
             toastr.error(e.message || 'Unknown error', 'Failed to caption');
         } finally {

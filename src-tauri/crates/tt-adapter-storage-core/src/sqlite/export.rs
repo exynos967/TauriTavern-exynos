@@ -5,26 +5,18 @@ use rusqlite::OptionalExtension;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, insert_personas};
-use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
 
 use crate::preset_file_naming::canonical_preset_file_stem;
 use crate::repositories::{
-    ALL_PRESET_TYPES, SqliteSettingsRepository, preset_type_db_key, validate_preset_name,
+    SqliteSettingsRepository, SyncPresetBucket, sync_preset_bucket_from_db_type,
+    validate_preset_name,
 };
 
 use super::migration::sha256_hex;
 use super::{SqliteLibrary, map_sqlite_error};
 
 const MAX_ARCHIVE_FILENAME_BYTES: usize = 255;
-
-fn resolve_preset_type(raw: &str) -> Option<PresetType> {
-    ALL_PRESET_TYPES
-        .iter()
-        .find(|pt| preset_type_db_key(pt) == raw)
-        .cloned()
-        .or_else(|| PresetType::from_api_id(raw))
-}
 
 fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
@@ -135,7 +127,7 @@ const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_sta
 /// - `themes/<name>.json`
 /// - `QuickReplies/<name>.json`
 /// - `movingUI/<name>.json`
-/// - `<PresetType::directory_name()>/<canonical_stem>.json` (from `presets`)
+/// - `<SyncPresetBucket::dir_name>/<canonical_stem>.json` (from `presets`)
 /// - `secrets.json` (only when `include_secrets == true`)
 pub fn export_user_structured_files(
     library: &SqliteLibrary,
@@ -408,10 +400,10 @@ pub fn export_user_structured_files(
             }
         }
 
-        // 7. Presets (`<PresetType::directory_name()>/<unique_stem>.json`)
+        // 7. Presets (`<SyncPresetBucket::dir_name>/<unique_stem>.json`)
         {
             struct StagedExportPreset {
-                preset_type: PresetType,
+                bucket: &'static SyncPresetBucket,
                 name: String,
                 bytes: Vec<u8>,
                 base_stem: Option<String>,
@@ -435,21 +427,20 @@ pub fn export_user_structured_files(
                 .map_err(|e| map_sqlite_error("Query export presets", e))?;
 
             let mut staged = Vec::<StagedExportPreset>::new();
-            let mut seen_logical_identities = HashSet::<(PresetType, String)>::new();
+            let mut seen_logical_identities = HashSet::<(&'static str, String)>::new();
             for row in rows {
                 let (raw_preset_type, name, raw) =
                     row.map_err(|e| map_sqlite_error("Read export preset", e))?;
-                let preset_type = resolve_preset_type(&raw_preset_type).ok_or_else(|| {
+                let bucket = sync_preset_bucket_from_db_type(&raw_preset_type).ok_or_else(|| {
                     DomainError::InvalidData(format!(
                         "Cannot export preset '{name}' with unknown preset_type '{raw_preset_type}'"
                     ))
                 })?;
                 validate_preset_name(&name)?;
-                if !seen_logical_identities.insert((preset_type.clone(), name.clone())) {
+                if !seen_logical_identities.insert((bucket.dir_name, name.clone())) {
                     return Err(DomainError::InvalidData(format!(
                         "Cannot export duplicate logical preset identity '{}/{}' (raw preset_type '{raw_preset_type}')",
-                        preset_type.directory_name(),
-                        name
+                        bucket.dir_name, name
                     )));
                 }
                 let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|error| {
@@ -467,7 +458,7 @@ pub fn export_user_structured_files(
                 };
                 let base_stem = canonical_preset_file_stem(&name).ok();
                 staged.push(StagedExportPreset {
-                    preset_type,
+                    bucket,
                     name,
                     bytes,
                     base_stem,
@@ -478,7 +469,7 @@ pub fn export_user_structured_files(
             for item in &staged {
                 if let Some(stem) = &item.base_stem {
                     *base_stem_counts
-                        .entry((item.preset_type.directory_name(), stem.to_lowercase()))
+                        .entry((item.bucket.dir_name, stem.to_lowercase()))
                         .or_insert(0) += 1;
                 }
             }
@@ -488,9 +479,9 @@ pub fn export_user_structured_files(
             staged.sort_by(|a, b| {
                 let a_non_exact = a.base_stem.as_deref() != Some(a.name.as_str());
                 let b_non_exact = b.base_stem.as_deref() != Some(b.name.as_str());
-                a.preset_type
-                    .directory_name()
-                    .cmp(b.preset_type.directory_name())
+                a.bucket
+                    .dir_name
+                    .cmp(b.bucket.dir_name)
                     .then_with(|| a_non_exact.cmp(&b_non_exact))
                     .then_with(|| a.name.cmp(&b.name))
             });
@@ -498,8 +489,8 @@ pub fn export_user_structured_files(
             let mut used_lower_paths = HashSet::<String>::new();
             let mut preset_files = Vec::<(String, Vec<u8>)>::with_capacity(staged.len());
             for item in staged {
-                let dir = item.preset_type.directory_name();
-                let ext = item.preset_type.extension();
+                let dir = item.bucket.dir_name;
+                let ext = item.bucket.extension();
                 let base_stem_collides = item.base_stem.as_deref().is_some_and(|stem| {
                     base_stem_counts
                         .get(&(dir, stem.to_lowercase()))
@@ -577,24 +568,11 @@ mod tests {
         )
         .await
         .unwrap();
-        repo.save_preset(
-            "Alpaca",
-            &PresetType::Instruct,
-            JsonDocument::parse(b"{\"input_sequence\":\"### Instruction:\"}").unwrap(),
-        )
-        .await
-        .unwrap();
-        repo.save_preset(
-            "StoryCtx",
-            &PresetType::Context,
-            JsonDocument::parse(br#"{"story_string":"{{description}}"}"#).unwrap(),
-        )
-        .await
-        .unwrap();
 
         // Seed colliding sanitized stems ("AB", "A:B", "A?B"), unencodable names ("???", "CON"),
-        // case-insensitive colliding names ("Alpha", "alpha"), legacy API id ("kobold"), and a
-        // row whose stored JSON is missing/mismatching `"name"`.
+        // case-insensitive colliding names ("Alpha", "alpha"), retired Text Completion rows
+        // ("instruct", "context"), legacy API id ("kobold"), and a row whose stored JSON is
+        // missing/mismatching `"name"`.
         for (name, temp_val) in [
             ("AB", 0.1),
             ("A:B", 0.2),
@@ -617,7 +595,9 @@ mod tests {
             .with_write(|conn| {
                 conn.execute(
                     "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
-                     VALUES ('kobold', 'LegacyApiId', '{\"temp\":0.9}', 'aaa', 1, 100),
+                     VALUES ('instruct', 'Alpaca', '{\"name\":\"Alpaca\",\"input_sequence\":\"### Instruction:\"}', 'iii', 1, 100),
+                            ('context', 'StoryCtx', '{\"name\":\"StoryCtx\",\"story_string\":\"{{description}}\"}', 'ccc', 1, 100),
+                            ('kobold', 'LegacyApiId', '{\"temp\":0.9}', 'aaa', 1, 100),
                             ('OpenAI Settings', 'BodyFixed', '{\"name\":\"Wrong\",\"temperature\":1.2}', 'bbb', 1, 100)",
                     params![],
                 )

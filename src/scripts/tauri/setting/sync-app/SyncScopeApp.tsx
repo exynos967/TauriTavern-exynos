@@ -44,6 +44,15 @@ export type SyncScopeHandle = {
     unmount(): void;
 };
 
+const HIDDEN_LEGACY_DATASET_IDS = new Set([
+    'preset.novelai',
+    'preset.textgen',
+    'preset.kobold',
+    'prompt.instruct',
+    'prompt.context',
+    'prompt.sysprompt',
+]);
+
 const DATASET_META: Record<string, DatasetMeta> = {
     'settings.core': { label: 'Core settings' },
     'settings.appearance': { label: 'Appearance & theme state' },
@@ -57,12 +66,6 @@ const DATASET_META: Record<string, DatasetMeta> = {
     'character.avatars': { label: 'Personas' },
     'world.info': { label: 'World info' },
     'preset.openai': { label: 'OpenAI presets' },
-    'preset.novelai': { label: 'NovelAI presets' },
-    'preset.textgen': { label: 'TextGen presets' },
-    'preset.kobold': { label: 'KoboldAI presets' },
-    'prompt.instruct': { label: 'Instruct prompts' },
-    'prompt.context': { label: 'Context prompts' },
-    'prompt.sysprompt': { label: 'System prompts' },
     'prompt.reasoning': { label: 'Reasoning prompts' },
     'quick.replies': { label: 'Quick replies' },
     'ui.themes': { label: 'Themes' },
@@ -120,12 +123,6 @@ const DATASET_GROUPS: DatasetGroup[] = [
         icon: 'fa-wand-magic-sparkles',
         datasetIds: [
             'preset.openai',
-            'preset.novelai',
-            'preset.textgen',
-            'preset.kobold',
-            'prompt.instruct',
-            'prompt.context',
-            'prompt.sysprompt',
             'prompt.reasoning',
         ],
     },
@@ -212,6 +209,16 @@ const PRESETS: ReadonlyArray<{ name: SyncScopePreset; label: string; icon: strin
     { name: 'full', label: 'Full', icon: 'fa-layer-group' },
 ];
 
+function filterVisibleCatalog(catalog: SyncScopeDatasetCatalog): SyncScopeDatasetCatalog {
+    const supportedDatasetIds = catalog.supportedDatasetIds.filter(id => !HIDDEN_LEGACY_DATASET_IDS.has(id));
+    const defaultDatasetIds = catalog.defaultDatasetIds.filter(id => !HIDDEN_LEGACY_DATASET_IDS.has(id));
+    return {
+        policyVersion: catalog.policyVersion,
+        supportedDatasetIds,
+        defaultDatasetIds: defaultDatasetIds.length > 0 ? defaultDatasetIds : supportedDatasetIds,
+    };
+}
+
 function uniqueSupported(ids: readonly string[] | undefined, supported: ReadonlySet<string>): string[] {
     const result: string[] = [];
     const seen = new Set<string>();
@@ -249,19 +256,41 @@ function createGroups(catalog: SyncScopeDatasetCatalog): DatasetGroup[] {
     return groups;
 }
 
+type SplitScopeSelection = {
+    selectedIds: string[];
+    visibleSelectedIds: string[];
+    preservedHiddenIds: string[];
+};
+
+function splitSelection(
+    selectedIds: readonly string[],
+    visibleSupported: ReadonlySet<string>,
+): SplitScopeSelection {
+    const visibleSelectedIds = selectedIds.filter(id => visibleSupported.has(id));
+    const preservedHiddenIds = selectedIds.filter(id => HIDDEN_LEGACY_DATASET_IDS.has(id));
+    return { selectedIds: [...selectedIds], visibleSelectedIds, preservedHiddenIds };
+}
+
 function normalizeInitialSelection(
     selection: SyncDatasetSelection | null | undefined,
-    catalog: SyncScopeDatasetCatalog,
-): string[] {
-    const supported = new Set(catalog.supportedDatasetIds);
-    const ids = uniqueSupported(selection?.dataset_ids ?? catalog.defaultDatasetIds, supported);
-    return ids.length > 0 ? ids : uniqueSupported(catalog.defaultDatasetIds, supported);
+    rawCatalog: SyncScopeDatasetCatalog,
+    visibleCatalog: SyncScopeDatasetCatalog,
+    visibleSupported: ReadonlySet<string>,
+): SplitScopeSelection {
+    const validFullIds = selection
+        ? uniqueSupported(selection.dataset_ids, new Set(rawCatalog.supportedDatasetIds))
+        : [];
+    const initialIds = validFullIds.length > 0
+        ? validFullIds
+        : uniqueSupported(visibleCatalog.defaultDatasetIds, visibleSupported);
+    return splitSelection(initialIds, visibleSupported);
 }
 
 type SyncScopeViewProps = {
     catalog: SyncScopeDatasetCatalog;
     groups: DatasetGroup[];
     selectedIds: string[];
+    preservedHiddenCount: number;
     tr: (key: string) => string;
     onPreset: (name: SyncScopePreset) => void;
     onToggleDataset: (id: string) => void;
@@ -272,6 +301,7 @@ function SyncScopeView({
     catalog,
     groups,
     selectedIds,
+    preservedHiddenCount,
     tr,
     onPreset,
     onToggleDataset,
@@ -301,6 +331,12 @@ function SyncScopeView({
                 <span>{tr('datasets selected')}</span>
                 {hasSensitiveSelection && <code>{tr('Sensitive')}</code>}
             </div>
+
+            {preservedHiddenCount > 0 && (
+                <div className="tt-sync-muted" role="status">
+                    {tr('Preserving legacy datasets for older devices')} ({preservedHiddenCount})
+                </div>
+            )}
 
             <div className="tt-sync-scope-groups">
                 {groups.map((group) => {
@@ -358,14 +394,16 @@ export function mountTauriTavernSyncScopeApp(
     if (!options.catalog) {
         throw new Error('TauriTavern Sync scope catalog is required');
     }
-    const { catalog, selection, tr } = options;
+    const { catalog: rawCatalog, selection, tr } = options;
+    const visibleCatalog = filterVisibleCatalog(rawCatalog);
+    const visibleSupported = new Set(visibleCatalog.supportedDatasetIds);
 
-    const groups = createGroups(catalog);
-    let selectedIds = normalizeInitialSelection(selection, catalog);
+    const groups = createGroups(visibleCatalog);
+    let selectionState = normalizeInitialSelection(selection, rawCatalog, visibleCatalog, visibleSupported);
     const root = createRoot(element);
 
     function commit(next: string[]): void {
-        selectedIds = next;
+        selectionState = splitSelection(next, visibleSupported);
         render();
     }
 
@@ -373,9 +411,10 @@ export function mountTauriTavernSyncScopeApp(
         root.render(
             <StrictMode>
                 <SyncScopeView
-                    catalog={catalog}
+                    catalog={visibleCatalog}
                     groups={groups}
-                    selectedIds={selectedIds}
+                    selectedIds={selectionState.visibleSelectedIds}
+                    preservedHiddenCount={selectionState.preservedHiddenIds.length}
                     tr={tr}
                     onPreset={applyPreset}
                     onToggleDataset={toggleDataset}
@@ -386,43 +425,43 @@ export function mountTauriTavernSyncScopeApp(
     }
 
     function applyPreset(name: SyncScopePreset): void {
-        const supported = new Set(catalog.supportedDatasetIds);
         const presets: Record<SyncScopePreset, readonly string[]> = {
-            default: catalog.defaultDatasetIds,
+            default: visibleCatalog.defaultDatasetIds,
             chat: CHAT_ONLY_DATASETS,
             agent: AGENT_CORE_DATASETS,
-            full: catalog.supportedDatasetIds,
+            full: visibleCatalog.supportedDatasetIds,
         };
-        const next = uniqueSupported(presets[name], supported);
-        if (next.length > 0) {
-            commit(next);
+        const nextVisible = uniqueSupported(presets[name], visibleSupported);
+        if (nextVisible.length > 0) {
+            commit([...nextVisible, ...selectionState.preservedHiddenIds]);
         }
     }
 
     function toggleDataset(id: string): void {
-        if (selectedIds.includes(id)) {
+        if (selectionState.selectedIds.includes(id)) {
             // The last selected dataset stays: syncing nothing is never valid.
-            if (selectedIds.length === 1) {
+            if (selectionState.selectedIds.length === 1) {
                 return;
             }
-            commit(selectedIds.filter(item => item !== id));
+            commit(selectionState.selectedIds.filter(item => item !== id));
             return;
         }
-        commit([...selectedIds, id]);
+        commit([...selectionState.selectedIds, id]);
     }
 
     function toggleGroup(group: DatasetGroup): void {
-        const selectedCount = group.datasetIds.filter(id => selectedIds.includes(id)).length;
+        const visibleSelectedSet = new Set(selectionState.visibleSelectedIds);
+        const selectedCount = group.datasetIds.filter(id => visibleSelectedSet.has(id)).length;
         if (selectedCount === group.datasetIds.length) {
             const groupSet = new Set(group.datasetIds);
-            const next = selectedIds.filter(id => !groupSet.has(id));
+            const next = selectionState.selectedIds.filter(id => !groupSet.has(id));
             if (next.length > 0) {
                 commit(next);
             }
             return;
         }
 
-        const next = [...selectedIds];
+        const next = [...selectionState.selectedIds];
         const seen = new Set(next);
         for (const id of group.datasetIds) {
             if (!seen.has(id)) {
@@ -437,8 +476,8 @@ export function mountTauriTavernSyncScopeApp(
     return {
         getSelection() {
             return {
-                policy_version: catalog.policyVersion,
-                dataset_ids: [...selectedIds],
+                policy_version: rawCatalog.policyVersion,
+                dataset_ids: [...selectionState.selectedIds],
             };
         },
         unmount() {

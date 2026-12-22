@@ -10,8 +10,6 @@ const SRC_ROOT = path.join(REPO_ROOT, 'src');
 const REAL_MODULE_PATHS = new Set([
     path.join(SRC_ROOT, 'scripts', 'tokenizers.js'),
     path.join(SRC_ROOT, 'scripts', 'logit-bias.js'),
-    path.join(SRC_ROOT, 'scripts', 'textgen-settings.js'),
-    path.join(SRC_ROOT, 'scripts', 'custom-request.js'),
     path.join(SRC_ROOT, 'scripts', 'slash-commands.js'),
     path.join(SRC_ROOT, 'scripts', 'logprobs.js'),
     path.join(SRC_ROOT, 'scripts', 'extensions', 'memory', 'index.js'),
@@ -26,15 +24,15 @@ const REAL_MODULE_PATHS = new Set([
 ]);
 
 const testState = {
-    mainApi: 'textgenerationwebui',
+    mainApi: 'openai',
     onlineStatus: 'no_connection',
-    generatingApi: 'textgenerationwebui',
+    generatingApi: 'openai',
     maxContext: 4096,
     chat: [],
     eventListeners: new Map(),
     emittedEvents: [],
     powerUser: {
-        tokenizer: 3, // LLAMA
+        tokenizer: 2, // OPENAI
         token_padding: 0,
         request_token_probabilities: false,
         smooth_streaming: false,
@@ -61,9 +59,7 @@ const testState = {
         },
     },
     registeredCommands: new Map(),
-    presetsByType: new Map(),
-    capturedTextCompletionRequests: [],
-    selectedTokenizerOption: { value: '3', text: 'LLaMA' },
+    selectedTokenizerOption: { value: '2', text: 'OpenAI' },
     renderedLogprobsTokens: [],
     logprobsViewVisible: false,
 };
@@ -312,7 +308,6 @@ const moduleHook = registerHooks({
                         chat = st.chat;
                     }
                     export const event_types = {
-                        TEXT_COMPLETION_SETTINGS_READY: 'text_completion_settings_ready',
                         ONLINE_STATUS_CHANGED: 'online_status_changed',
                         CHAT_CHANGED: 'chat_changed',
                         CHAT_DELETED: 'chat_deleted',
@@ -416,7 +411,6 @@ const moduleHook = registerHooks({
                 source: `
                     export const power_user = globalThis.__ttTokenizerBizState.powerUser;
                     export const chat_styles = {};
-                    export const context_presets = [];
                     export function registerDebugFunction() {}
                     export function addEphemeralStoppingString() {}
                     export function flushEphemeralStoppingStrings() {}
@@ -523,44 +517,14 @@ const moduleHook = registerHooks({
             };
         }
 
-        if (rel === 'scripts/preset-manager.js') {
-            return {
-                format: 'module',
-                shortCircuit: true,
-                source: `
-                    export function getPresetManager(type) {
-                        const presets = globalThis.__ttTokenizerBizState.presetsByType.get(type);
-                        if (!presets) return null;
-                        return {
-                            getCompletionPresetByName(name) {
-                                return presets.get(name) ?? null;
-                            },
-                        };
-                    }
-                `,
-            };
-        }
-
         if (rel === 'scripts/tauri/ipc/ai-generation-ipc.js') {
             return {
                 format: 'module',
                 shortCircuit: true,
                 source: `
-                    export async function generateTextCompletion(data) {
-                        globalThis.__ttTokenizerBizState.capturedTextCompletionRequests.push(JSON.parse(JSON.stringify(data)));
-                        return {
-                            ok: true,
-                            status: 200,
-                            async json() {
-                                return { choices: [{ text: 'ok' }] };
-                            },
-                        };
-                    }
                     export async function generateChatCompletion() {
                         return { ok: true, status: 200, async json() { return {}; } };
                     }
-                    export async function checkTextCompletionStatus() { return { ok: true }; }
-                    export async function getTextCompletionProps() { return { ok: true }; }
                 `,
             };
         }
@@ -702,31 +666,6 @@ const moduleHook = registerHooks({
             };
         }
 
-        if (rel === 'scripts/textgen-models.js') {
-            return {
-                format: 'module',
-                shortCircuit: true,
-                source: `
-                    export function getCurrentDreamGenModelTokenizer() { return 3; }
-                    export function getCurrentOpenRouterModelTokenizer() { return 3; }
-                    export function applySavedModelProviders() {}
-                    export function loadAphroditeModels() {}
-                    export function loadDreamGenModels() {}
-                    export function loadFeatherlessModels() {}
-                    export function loadGenericModels() {}
-                    export function loadInfermaticAIModels() {}
-                    export function loadLlamaCppModels() {}
-                    export function loadMancerModels() {}
-                    export function loadOllamaModels() {}
-                    export function loadOpenRouterModels() {}
-                    export function loadTabbyModels() {}
-                    export function loadTogetherAIModels() {}
-                    export function loadVllmModels() {}
-                    export function updateModelProvidersWarning() {}
-                `,
-            };
-        }
-
         if (rel === 'tauri/main/adapters/st/host-availability.js') {
             return {
                 format: 'module',
@@ -739,7 +678,6 @@ const moduleHook = registerHooks({
                     };
                     export function isMainApiAvailable() { return true; }
                     export const chatCompletionSources = alwaysAvailable;
-                    export const textCompletionTypes = alwaysAvailable;
                 `,
             };
         }
@@ -817,22 +755,6 @@ const moduleHook = registerHooks({
             };
         }
 
-        if (rel === 'scripts/instruct-mode.js') {
-            return {
-                format: 'module',
-                shortCircuit: true,
-                source: `
-                    export const instruct_presets = [];
-                    export function autoSelectInstructPreset() {}
-                    export function selectContextPreset() {}
-                    export function selectInstructPreset() {}
-                    export function formatInstructModeChat(_, content) { return content; }
-                    export function formatInstructModePrompt() { return ''; }
-                    export function getInstructStoppingSequences() { return []; }
-                `,
-            };
-        }
-
         if (rel === 'scripts/reasoning.js') {
             return {
                 format: 'module',
@@ -876,18 +798,6 @@ const moduleHook = registerHooks({
             };
         }
 
-        if (rel === 'scripts/samplerSelect.js') {
-            return {
-                format: 'module',
-                shortCircuit: true,
-                source: `
-                    export function getActiveManualApiSamplers() { return []; }
-                    export function loadApiSelectedSamplers() {}
-                    export function isSamplerManualPriorityEnabled() { return false; }
-                `,
-            };
-        }
-
         if (rel === 'scripts/dom-handlers.js') {
             return {
                 format: 'module',
@@ -917,14 +827,6 @@ const moduleHook = registerHooks({
                 format: 'module',
                 shortCircuit: true,
                 source: 'export function toUserFacingErrorText(err) { return String(err ?? ""); }',
-            };
-        }
-
-        if (rel === 'scripts/chat-templates.js') {
-            return {
-                format: 'module',
-                shortCircuit: true,
-                source: 'export function deriveTemplatesFromChatTemplate() { return null; }',
             };
         }
 
@@ -1152,14 +1054,6 @@ const moduleHook = registerHooks({
             };
         }
 
-        if (rel === 'scripts/kai-settings.js') {
-            return {
-                format: 'module',
-                shortCircuit: true,
-                source: 'export const kai_settings = {};',
-            };
-        }
-
         if (rel === 'scripts/chat-payload-transport.js') {
             return {
                 format: 'module',
@@ -1187,22 +1081,12 @@ const moduleHook = registerHooks({
 const scriptStub = await import('../src/script.js');
 const {
     decodeTextTokensAsync,
-    getTokenizerBestMatch,
     tokenizers,
 } = await import('../src/scripts/tokenizers.js');
 const {
     BIAS_CACHE,
     getLogitBiasListResultAsync,
 } = await import('../src/scripts/logit-bias.js');
-const textgenSettingsMod = await import('../src/scripts/textgen-settings.js');
-const {
-    createTextGenGenerationData,
-    createTextGenGenerationDataAsync,
-    getTextGenGenerationData,
-    textgen_types,
-    textgenerationwebui_settings,
-} = textgenSettingsMod;
-const { TextCompletionService } = await import('../src/scripts/custom-request.js');
 const { initDefaultSlashCommands } = await import('../src/scripts/slash-commands.js');
 const { initLogprobs, saveLogprobsForActiveMessage } = await import('../src/scripts/logprobs.js');
 const { countSourceTokens } = await import('../src/scripts/extensions/memory/index.js');
@@ -1232,28 +1116,20 @@ function resetTestState() {
     hostInvokeHandler = async () => ({});
     sessionStorageMap.clear();
     BIAS_CACHE.clear();
-    testState.mainApi = 'textgenerationwebui';
+    testState.mainApi = 'openai';
     testState.onlineStatus = 'no_connection';
-    testState.generatingApi = 'textgenerationwebui';
+    testState.generatingApi = 'openai';
     testState.chat.length = 0;
     testState.emittedEvents.length = 0;
-    testState.capturedTextCompletionRequests.length = 0;
-    testState.presetsByType.clear();
-    testState.powerUser.tokenizer = tokenizers.LLAMA;
+    testState.powerUser.tokenizer = tokenizers.OPENAI;
     testState.powerUser.token_padding = 0;
     testState.powerUser.request_token_probabilities = false;
     testState.powerUser.smooth_streaming = false;
     testState.oaiSettings.openai_model = 'gpt-4o';
     testState.extensionSettings.memory.source = 'extras';
-    testState.selectedTokenizerOption = { value: String(tokenizers.LLAMA), text: 'LLaMA' };
+    testState.selectedTokenizerOption = { value: String(tokenizers.OPENAI), text: 'OpenAI' };
     testState.renderedLogprobsTokens = [];
     testState.logprobsViewVisible = false;
-    textgenSettingsMod.textgenerationwebui_banned_in_macros.length = 0;
-    textgenerationwebui_settings.type = textgen_types.OOBA;
-    textgenerationwebui_settings.send_banned_tokens = false;
-    textgenerationwebui_settings.banned_tokens = '';
-    textgenerationwebui_settings.global_banned_tokens = '';
-    textgenerationwebui_settings.logit_bias = [];
     scriptStub.__syncScriptState();
 }
 
@@ -1288,8 +1164,6 @@ test('decodeTextTokensAsync decodes via decodeTokens IPC and skips IPC for unsup
     const callsBeforeUnsupported = hostInvokeCalls.length;
     await withSilencedConsole(['warn'], async () => {
         assert.deepEqual(await decodeTextTokensAsync(tokenizers.NONE, [1, 2]), { text: '', chunks: [] });
-        assert.deepEqual(await decodeTextTokensAsync(tokenizers.API_CURRENT, [1, 2]), { text: '', chunks: [] });
-        assert.deepEqual(await decodeTextTokensAsync(tokenizers.API_TEXTGENERATIONWEBUI, [1, 2]), { text: '', chunks: [] });
         assert.deepEqual(await decodeTextTokensAsync(9999, [1, 2]), { text: '', chunks: [] });
         // Invalid token ids throw in decodeTokens validation and are caught cleanly
         assert.deepEqual(await decodeTextTokensAsync(tokenizers.LLAMA, [-1]), { text: '', chunks: [] });
@@ -1340,172 +1214,6 @@ test('getLogitBiasListResultAsync handles verbatim, raw JSON ids, plain text, an
     );
 });
 
-test('getTextGenGenerationData & createTextGenGenerationDataAsync resolve text bans and logit bias for standard and LLAMACPP payloads', async () => {
-    resetTestState();
-
-    const encodeMap = new Map([
-        ['badword', [101, 102]],
-        ['globalban', [103]],
-        ['macroban', [104]],
-        [' hello', [201, 202]],
-        ['exact', [203]],
-        ['llamaban', [301]],
-        [' biasword', [401]],
-        ['verbatimBias', [402]],
-    ]);
-
-    hostInvokeHandler = async (command, args) => {
-        if (command === 'encode_tokens') {
-            const ids = [...(encodeMap.get(args.dto.text) ?? [])];
-            return { ids, count: ids.length, chunks: [] };
-        }
-        throw new Error(`Unexpected IPC command: ${command}`);
-    };
-
-    textgenerationwebui_settings.type = textgen_types.OOBA;
-    textgenerationwebui_settings.send_banned_tokens = true;
-    textgenerationwebui_settings.banned_tokens = 'badword\n"quoted phrase"\n[99, 100]';
-    textgenerationwebui_settings.global_banned_tokens = 'globalban\n"global phrase"';
-    textgenerationwebui_settings.logit_bias = [
-        { text: 'hello', value: -5 },
-        { text: '{exact}', value: 2.5 },
-        { text: '[42]', value: -10 },
-    ];
-    textgenSettingsMod.textgenerationwebui_banned_in_macros.push('macroban');
-
-    const standardParams = await withSilencedConsole(['log'], () =>
-        getTextGenGenerationData('Prompt text', 128, false, false, null, 'normal'),
-    );
-
-    assert.equal(standardParams.custom_token_bans, '101,102,99,100,103,104');
-    assert.deepEqual(standardParams.banned_strings, ['quoted phrase', 'global phrase']);
-    assert.deepEqual(standardParams.logit_bias, {
-        '201': -5,
-        '202': -5,
-        '203': 2.5,
-        '42': -10,
-    });
-    assert.equal(textgenSettingsMod.textgenerationwebui_banned_in_macros.length, 0);
-    assert.equal(testState.emittedEvents.length, 1);
-    assert.equal(testState.emittedEvents[0].type, 'text_completion_settings_ready');
-    assert.equal(testState.emittedEvents[0].args[0], standardParams);
-
-    assert.deepEqual(
-        hostInvokeCalls.map(c => ({ command: c.command, model: c.args.dto.model, text: c.args.dto.text })),
-        [
-            { command: 'encode_tokens', model: 'llama', text: 'badword' },
-            { command: 'encode_tokens', model: 'llama', text: 'globalban' },
-            { command: 'encode_tokens', model: 'llama', text: 'macroban' },
-            { command: 'encode_tokens', model: 'llama', text: ' hello' },
-            { command: 'encode_tokens', model: 'llama', text: 'exact' },
-        ],
-    );
-
-    // Second generation turn: macro bans were consumed once and BIAS_CACHE avoids re-encoding logit bias
-    hostInvokeCalls.length = 0;
-    const secondTurnParams = await getTextGenGenerationData('Prompt 2', 128, false, false, null, 'normal');
-    assert.equal(secondTurnParams.custom_token_bans, '101,102,99,100,103');
-    assert.deepEqual(secondTurnParams.logit_bias, standardParams.logit_bias);
-    assert.deepEqual(
-        hostInvokeCalls.map(c => c.args.dto.text),
-        ['badword', 'globalban'],
-    );
-
-    // LLAMACPP payload with custom settings object (must not read or poison shared BIAS_CACHE)
-    hostInvokeCalls.length = 0;
-    const llamaSettings = structuredClone(textgenerationwebui_settings);
-    llamaSettings.type = textgen_types.LLAMACPP;
-    llamaSettings.send_banned_tokens = true;
-    llamaSettings.banned_tokens = 'llamaban\n"llama phrase"\n[88]';
-    llamaSettings.global_banned_tokens = '';
-    llamaSettings.logit_bias = [
-        { text: 'biasword', value: -4 },
-        { text: '{verbatimBias}', value: 3 },
-        { text: '[77]', value: -8 },
-    ];
-
-    const llamaParams = await createTextGenGenerationDataAsync(llamaSettings, 'llama-model', 'Prompt 3', 64);
-    assert.deepEqual(llamaParams.banned_strings, ['llama phrase']);
-    assert.deepEqual(llamaParams.logit_bias, [
-        [77, -8],
-        [401, -4],
-        [402, 3],
-        [301, false],
-        [88, false],
-    ]);
-    assert.deepEqual(
-        hostInvokeCalls.map(c => c.args.dto.text),
-        ['llamaban', ' biasword', 'verbatimBias'],
-    );
-    // Shared BIAS_CACHE still holds the global settings bias, untouched by custom settings
-    assert.deepEqual(BIAS_CACHE.get('#textgenerationwebui_api-settings'), standardParams.logit_bias);
-
-    // Sync createTextGenGenerationData must not poison BIAS_CACHE for subsequent async calls,
-    // even when raw token IDs produce a non-empty partial result alongside text entries.
-    BIAS_CACHE.clear();
-    textgenerationwebui_settings.logit_bias = [
-        { text: '[123]', value: 2 },
-        { text: 'hello', value: -5 },
-    ];
-    const syncParams = createTextGenGenerationData(textgenerationwebui_settings, 'sync-model', 'Prompt 4', 32);
-    assert.deepEqual(syncParams.logit_bias, { '123': 2 });
-    assert.equal(BIAS_CACHE.has('#textgenerationwebui_api-settings'), false);
-
-    hostInvokeCalls.length = 0;
-    const recoveredAsyncParams = await getTextGenGenerationData('Prompt 5', 32, false, false, null, 'normal');
-    assert.deepEqual(recoveredAsyncParams.logit_bias, { '123': 2, '201': -5, '202': -5 });
-    assert.deepEqual(BIAS_CACHE.get('#textgenerationwebui_api-settings'), { '123': 2, '201': -5, '202': -5 });
-});
-
-test('TextCompletionService.presetToGeneratePayloadAsync and processRequest resolve preset bans and logit bias asynchronously', async () => {
-    resetTestState();
-
-    hostInvokeHandler = async (command, args) => {
-        if (command === 'encode_tokens') {
-            if (args.dto.text === 'forbid') return { ids: [701], count: 1, chunks: [] };
-            if (args.dto.text === ' boost') return { ids: [702], count: 1, chunks: [] };
-        }
-        throw new Error(`Unexpected IPC command: ${command}`);
-    };
-
-    const preset = {
-        temp: 0.7,
-        genamt: 96,
-        send_banned_tokens: true,
-        banned_tokens: 'forbid',
-        global_banned_tokens: '',
-        logit_bias: [{ text: 'boost', value: 4 }],
-    };
-
-    const payload = await TextCompletionService.presetToGeneratePayloadAsync(
-        preset,
-        {},
-        { prompt: 'Hello', api_type: textgen_types.LLAMACPP, model: 'test-model' },
-    );
-    assert.deepEqual(payload.logit_bias, [
-        [702, 4],
-        [701, false],
-    ]);
-
-    testState.presetsByType.set(TextCompletionService.TYPE, new Map([['custom-preset', preset]]));
-    const response = await TextCompletionService.processRequest(
-        {
-            prompt: 'Process prompt',
-            max_tokens: 64,
-            api_type: textgen_types.LLAMACPP,
-            api_server: 'http://127.0.0.1:8080',
-        },
-        { presetName: 'custom-preset' },
-    );
-
-    assert.deepEqual(response, { content: 'ok', reasoning: '' });
-    assert.equal(testState.capturedTextCompletionRequests.length, 1);
-    assert.deepEqual(testState.capturedTextCompletionRequests[0].logit_bias, [
-        [702, 4],
-        [701, false],
-    ]);
-});
-
 test('slash-commands /trimtokens uses getTextTokensAsync + decodeTextTokensAsync and falls back cleanly when decode is empty', async () => {
     resetTestState();
 
@@ -1513,8 +1221,8 @@ test('slash-commands /trimtokens uses getTextTokensAsync + decodeTextTokensAsync
     assert.ok(trimTokensCommand && typeof trimTokensCommand.callback === 'function', 'trimtokens command must be registered');
 
     hostInvokeHandler = async (command, args) => {
-        if (command === 'count_text_tokens') {
-            return { count: 6, fallback: false };
+        if (command === 'count_openai_tokens_batch') {
+            return { token_counts: args.dto.requests.map(() => 6), fallback: false };
         }
         if (command === 'encode_tokens') {
             return { ids: [10, 20, 30, 40, 50, 60], count: 6, chunks: [] };
@@ -1527,13 +1235,9 @@ test('slash-commands /trimtokens uses getTextTokensAsync + decodeTextTokensAsync
                 return { text: 'last two', chunks: ['last', ' two'] };
             }
         }
-        if (command === 'encode_text_completion_tokens') {
-            return { count: 4, ids: [1, 2, 3, 4] };
-        }
         throw new Error(`Unexpected IPC command: ${command}`);
     };
 
-    testState.selectedTokenizerOption = { value: String(tokenizers.LLAMA), text: 'LLaMA' };
     const startTrimmed = await trimTokensCommand.callback(
         { limit: '2', direction: 'start' },
         'one two three four five six',
@@ -1545,25 +1249,22 @@ test('slash-commands /trimtokens uses getTextTokensAsync + decodeTextTokensAsync
         'one two three four five six',
     );
     assert.equal(endTrimmed, 'last two');
-    assert.ok(hostInvokeCalls.some(c => c.command === 'encode_tokens'));
-    assert.ok(hostInvokeCalls.some(c => c.command === 'decode_tokens'));
+    assert.ok(hostInvokeCalls.some(c => c.command === 'encode_tokens' && c.args.dto.model === 'gpt-4o'));
+    assert.ok(hostInvokeCalls.some(c => c.command === 'decode_tokens' && c.args.dto.model === 'gpt-4o'));
 
-    // Remote textgen tokenizer supports encoding but not decoding -> must estimate with matching
-    // keep-ratio and direction (non-50% ratio catches inverted direction or inverted trim length)
+    // Empty decode falls back to proportional character estimation preserving direction
     hostInvokeCalls.length = 0;
-    hostInvokeHandler = async (command) => {
-        if (command === 'count_text_tokens') {
-            return { count: 10, fallback: false };
+    hostInvokeHandler = async (command, args) => {
+        if (command === 'count_openai_tokens_batch') {
+            return { token_counts: args.dto.requests.map(() => 10), fallback: false };
         }
-        if (command === 'encode_text_completion_tokens') {
-            return { count: 10, ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] };
+        if (command === 'encode_tokens') {
+            return { ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], count: 10, chunks: [] };
+        }
+        if (command === 'decode_tokens') {
+            return { text: '', chunks: [] };
         }
         throw new Error(`Unexpected IPC command: ${command}`);
-    };
-    testState.powerUser.tokenizer = tokenizers.API_TEXTGENERATIONWEBUI;
-    testState.selectedTokenizerOption = {
-        value: String(tokenizers.API_TEXTGENERATIONWEBUI),
-        text: 'API (Text Completion)',
     };
 
     const rawText = 'abcdefghijklmnopqrst'; // length 20, tokenCount 10, limit 2 => keepLength 4
@@ -1576,11 +1277,9 @@ test('slash-commands /trimtokens uses getTextTokensAsync + decodeTextTokensAsync
         trimTokensCommand.callback({ limit: '2', direction: 'end' }, rawText),
     );
     assert.equal(fallbackEndTrimmed, 'qrst');
-    assert.equal(hostInvokeCalls.some(c => c.command === 'decode_tokens'), false);
-    assert.equal(hostInvokeCalls.some(c => c.command === 'encode_text_completion_tokens'), true);
 });
 
-test('logprobs saveLogprobsForActiveMessage commits supported backends synchronously and rejects removed NovelAI backend cleanly', async () => {
+test('logprobs saveLogprobsForActiveMessage commits Chat Completion synchronously and rejects removed NovelAI backend cleanly', async () => {
     resetTestState();
 
     const message = { name: 'Char', mes: 'Hello world', swipe_id: 0 };
@@ -1588,8 +1287,8 @@ test('logprobs saveLogprobsForActiveMessage commits supported backends synchrono
     scriptStub.__syncScriptState();
     testState.logprobsViewVisible = true;
 
-    // 1. Supported text-completion backend commits synchronously without invoking decode_tokens
-    testState.generatingApi = 'textgenerationwebui';
+    // 1. Supported Chat Completion backend commits synchronously without invoking decode_tokens
+    testState.generatingApi = 'openai';
     const syncLogprobs = [
         { token: 'Sync', topLogprobs: [['Sync', -0.05]] },
     ];
@@ -1600,13 +1299,12 @@ test('logprobs saveLogprobsForActiveMessage commits supported backends synchrono
     await scriptStub.eventSource.emit(scriptStub.event_types.CHAT_CHANGED);
     assert.deepEqual(testState.renderedLogprobsTokens, ['Sync']);
 
-    // 2. Removed NovelAI backend does not map to a tokenizer, warns explicitly, never invokes decode_tokens,
+    // 2. Removed NovelAI backend warns explicitly, never invokes decode_tokens,
     // and never pollutes rendered logprobs with undecoded numeric token IDs
     const novelMessage = { name: 'Char', mes: 'Novel output', swipe_id: 1 };
     testState.chat.push(novelMessage);
     scriptStub.__syncScriptState();
     testState.generatingApi = 'novel';
-    assert.equal(getTokenizerBestMatch('novel'), tokenizers.NONE);
 
     const novelLogprobs = [
         { token: 101, topLogprobs: [[101, -0.1], [202, -1.2]] },
@@ -1619,20 +1317,6 @@ test('logprobs saveLogprobsForActiveMessage commits supported backends synchrono
 
     await scriptStub.eventSource.emit(scriptStub.event_types.CHAT_CHANGED);
     assert.deepEqual(testState.renderedLogprobsTokens, []);
-
-    // 3. Real production getTokenizerBestMatch -> decodeTextTokensAsync IPC path (no tokenizer override)
-    testState.onlineStatus = 'llama-3-8b-instruct';
-    scriptStub.__syncScriptState();
-    const matchedTokenizer = getTokenizerBestMatch('textgenerationwebui');
-    assert.equal(matchedTokenizer, tokenizers.LLAMA3);
-
-    hostInvokeHandler = async (command, args) => {
-        assert.equal(command, 'decode_tokens');
-        assert.deepEqual(args.dto, { model: 'llama3', ids: [101, 202] });
-        return { text: 'Hello world', chunks: ['Hello', ' world'] };
-    };
-    const decoded = await decodeTextTokensAsync(matchedTokenizer, [101, 202]);
-    assert.deepEqual(decoded, { text: 'Hello world', chunks: ['Hello', ' world'] });
 });
 
 test('extensions/memory countSourceTokens uses async GPT2 encoding and includes padding for Extras source', async () => {

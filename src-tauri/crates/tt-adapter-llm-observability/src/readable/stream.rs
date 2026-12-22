@@ -13,31 +13,19 @@ use tt_ports::repositories::chat_completion_repository::{NATIVE_CLAUDE, NATIVE_G
 type Object = Map<String, Value>;
 
 const MESSAGE_FRAGMENTS: [&str; 4] = ["content", "reasoning_content", "reasoning", "tool_plan"];
-const TEXT_OUTPUT_FRAGMENTS: [&str; 4] = ["text", "content", "reasoning", "thinking"];
 
 pub fn merge_stream_events(kind: RequestKindDto, events: impl Iterator<Item = Object>) -> Value {
+    let RequestKindDto::Chat = kind;
     let mut totals = Totals::default();
-    let choices = match kind {
-        RequestKindDto::Chat => {
-            let mut candidates = BTreeMap::<u64, Candidate>::new();
-            for event in events {
-                totals.push(&event);
-                push_chat_event(&mut candidates, &mut totals, &event);
-            }
-            candidates
-                .into_iter()
-                .map(|(index, candidate)| candidate.into_choice(index))
-                .collect()
-        }
-        RequestKindDto::Text => {
-            let mut outputs = BTreeMap::<u64, Object>::new();
-            for event in events {
-                totals.push(&event);
-                push_text_event(&mut outputs, &event);
-            }
-            outputs.into_values().map(Value::Object).collect()
-        }
-    };
+    let mut candidates = BTreeMap::<u64, Candidate>::new();
+    for event in events {
+        totals.push(&event);
+        push_chat_event(&mut candidates, &mut totals, &event);
+    }
+    let choices = candidates
+        .into_iter()
+        .map(|(index, candidate)| candidate.into_choice(index))
+        .collect();
     totals.into_document(choices)
 }
 
@@ -369,28 +357,7 @@ impl ToolCall {
     }
 }
 
-fn push_text_event(outputs: &mut BTreeMap<u64, Object>, event: &Object) {
-    match event.get("choices") {
-        Some(Value::Array(choices)) => {
-            for choice in choices.iter().filter_map(Value::as_object) {
-                push_text_output(outputs, choice);
-            }
-        }
-        // llama.cpp streams bare outputs.
-        None if event.contains_key("content") => push_text_output(outputs, event),
-        _ => {}
-    }
-}
-
-fn push_text_output(outputs: &mut BTreeMap<u64, Object>, output: &Object) {
-    merge_fields(
-        outputs.entry(candidate_index(output)).or_default(),
-        output,
-        &TEXT_OUTPUT_FRAGMENTS,
-    );
-}
-
-/// Ollama's events and single-candidate streams of some OpenAI-compatible servers carry no index.
+/// Single-candidate streams of some OpenAI-compatible servers carry no index.
 fn candidate_index(candidate: &Object) -> u64 {
     candidate.get("index").and_then(Value::as_u64).unwrap_or(0)
 }

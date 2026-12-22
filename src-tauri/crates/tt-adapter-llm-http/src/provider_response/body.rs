@@ -80,7 +80,7 @@ pub(crate) async fn read_upstream_json_body(
     )
 }
 
-pub(crate) fn parse_upstream_json_body(
+fn parse_upstream_json_body(
     provider_name: &str,
     operation: &str,
     status: StatusCode,

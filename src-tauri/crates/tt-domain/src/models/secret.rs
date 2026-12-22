@@ -165,10 +165,7 @@ pub struct SecretKeys;
 impl SecretKeys {
     pub const MIGRATED: &'static str = "_migrated";
     pub const HORDE: &'static str = "api_key_horde";
-    pub const MANCER: &'static str = "api_key_mancer";
     pub const VLLM: &'static str = "api_key_vllm";
-    pub const APHRODITE: &'static str = "api_key_aphrodite";
-    pub const TABBY: &'static str = "api_key_tabby";
     pub const OPENAI: &'static str = "api_key_openai";
     pub const OPENCODE: &'static str = "api_key_opencode";
     pub const NOVEL: &'static str = "api_key_novel";
@@ -186,8 +183,6 @@ impl SecretKeys {
     pub const SERPAPI: &'static str = "api_key_serpapi";
     pub const MISTRALAI: &'static str = "api_key_mistralai";
     pub const TOGETHERAI: &'static str = "api_key_togetherai";
-    pub const INFERMATICAI: &'static str = "api_key_infermaticai";
-    pub const DREAMGEN: &'static str = "api_key_dreamgen";
     pub const CUSTOM: &'static str = "api_key_custom";
     pub const OOBA: &'static str = "api_key_ooba";
     pub const NOMICAI: &'static str = "api_key_nomicai";
@@ -198,7 +193,6 @@ impl SecretKeys {
     pub const GROQ: &'static str = "api_key_groq";
     pub const AZURE_TTS: &'static str = "api_key_azure_tts";
     pub const AZURE_OPENAI: &'static str = "api_key_azure_openai";
-    pub const FEATHERLESS: &'static str = "api_key_featherless";
     pub const HUGGINGFACE: &'static str = "api_key_huggingface";
     pub const STABILITY: &'static str = "api_key_stability";
     pub const CUSTOM_OPENAI_TTS: &'static str = "api_key_custom_openai_tts";
@@ -208,7 +202,6 @@ impl SecretKeys {
     pub const TAVILY: &'static str = "api_key_tavily";
     pub const BFL: &'static str = "api_key_bfl";
     pub const COMFY_RUNPOD: &'static str = "api_key_comfy_runpod";
-    pub const GENERIC: &'static str = "api_key_generic";
     pub const DEEPSEEK: &'static str = "api_key_deepseek";
     pub const SERPER: &'static str = "api_key_serper";
     pub const AIMLAPI: &'static str = "api_key_aimlapi";
@@ -233,10 +226,7 @@ impl SecretKeys {
     pub fn known_keys() -> &'static [&'static str] {
         &[
             Self::HORDE,
-            Self::MANCER,
             Self::VLLM,
-            Self::APHRODITE,
-            Self::TABBY,
             Self::OPENAI,
             Self::OPENCODE,
             Self::NOVEL,
@@ -254,8 +244,6 @@ impl SecretKeys {
             Self::SERPAPI,
             Self::MISTRALAI,
             Self::TOGETHERAI,
-            Self::INFERMATICAI,
-            Self::DREAMGEN,
             Self::CUSTOM,
             Self::OOBA,
             Self::NOMICAI,
@@ -266,7 +254,6 @@ impl SecretKeys {
             Self::GROQ,
             Self::AZURE_TTS,
             Self::AZURE_OPENAI,
-            Self::FEATHERLESS,
             Self::HUGGINGFACE,
             Self::STABILITY,
             Self::CUSTOM_OPENAI_TTS,
@@ -276,7 +263,6 @@ impl SecretKeys {
             Self::TAVILY,
             Self::BFL,
             Self::COMFY_RUNPOD,
-            Self::GENERIC,
             Self::DEEPSEEK,
             Self::SERPER,
             Self::AIMLAPI,

@@ -577,21 +577,12 @@ impl SettingsService {
         let response = SillyTavernSettingsResponseDto {
             settings: settings_json,
             tauritavern_settings_revision,
-            koboldai_settings: presets_snapshot.koboldai_settings,
-            koboldai_setting_names: presets_snapshot.koboldai_setting_names,
             world_names,
-            novelai_settings: presets_snapshot.novelai_settings,
-            novelai_setting_names: presets_snapshot.novelai_setting_names,
             openai_settings: presets_snapshot.openai_settings,
             openai_setting_names: presets_snapshot.openai_setting_names,
-            textgenerationwebui_presets: presets_snapshot.textgen_settings,
-            textgenerationwebui_preset_names: presets_snapshot.textgen_setting_names,
             themes,
             moving_ui_presets,
             quick_reply_presets,
-            instruct: presets_snapshot.instruct_presets,
-            context: presets_snapshot.context_presets,
-            sysprompt: presets_snapshot.sysprompt_presets,
             reasoning: presets_snapshot.reasoning_presets,
             preset_revisions: presets_snapshot.preset_revisions,
             enable_extensions: true,
@@ -1126,43 +1117,13 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn get_instruct_presets(
-            &self,
-        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-            Ok(Vec::new())
-        }
-
-        async fn get_context_presets(
-            &self,
-        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-            Ok(Vec::new())
-        }
-
-        async fn get_sysprompt_presets(
-            &self,
-        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-            Ok(Vec::new())
-        }
-
         async fn get_reasoning_presets(
             &self,
         ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-            Ok((Vec::new(), Vec::new()))
-        }
-
-        async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-            Ok((Vec::new(), Vec::new()))
-        }
-
         async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-            Ok((Vec::new(), Vec::new()))
-        }
-
-        async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
             Ok((Vec::new(), Vec::new()))
         }
 

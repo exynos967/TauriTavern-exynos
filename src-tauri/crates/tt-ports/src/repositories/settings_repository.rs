@@ -36,17 +36,8 @@ impl SettingsAggregateSignature {
 /// optimistic-locking `preset_revisions`.
 #[derive(Debug, Default)]
 pub struct PresetsSettingsSnapshot {
-    pub koboldai_settings: Vec<String>,
-    pub koboldai_setting_names: Vec<String>,
-    pub novelai_settings: Vec<String>,
-    pub novelai_setting_names: Vec<String>,
     pub openai_settings: Vec<String>,
     pub openai_setting_names: Vec<String>,
-    pub textgen_settings: Vec<String>,
-    pub textgen_setting_names: Vec<String>,
-    pub instruct_presets: Vec<Box<RawValue>>,
-    pub context_presets: Vec<Box<RawValue>>,
-    pub sysprompt_presets: Vec<Box<RawValue>>,
     pub reasoning_presets: Vec<Box<RawValue>>,
     pub preset_revisions: BTreeMap<String, BTreeMap<String, i64>>,
 }
@@ -144,15 +135,9 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_themes(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
     async fn get_moving_ui_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
     async fn get_quick_reply_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
-    async fn get_instruct_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
-    async fn get_context_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
-    async fn get_sysprompt_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
     async fn get_reasoning_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError>;
 
-    async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
-    async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
     async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
-    async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
 
     /// Authoritative optimistic-locking revisions for presets grouped by canonical API ID
     /// (`PresetType::to_api_id()`) and preset name (`0` for unmigrated legacy flat files).

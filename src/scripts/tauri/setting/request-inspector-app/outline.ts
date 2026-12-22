@@ -13,7 +13,6 @@ import {
     buildMessage,
     emptyRow,
     indexProvenancePieces,
-    promptMessage,
 } from './outline-message';
 import { formatProvenancePieceName, segmentLabel } from './source-names';
 
@@ -129,9 +128,6 @@ export function buildOutline(
     request.messages.forEach((message, index) => {
         messages.push(buildMessage(context, 'request', index, message, ''));
     });
-    if (request.prompt !== undefined) {
-        messages.push(promptMessage(request.prompt));
-    }
 
     const items = foldDialogue(messages, context);
     const answers = (response?.candidates ?? []).map((candidate, index) => buildMessage(

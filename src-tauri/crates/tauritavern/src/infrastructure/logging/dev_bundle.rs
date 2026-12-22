@@ -451,7 +451,7 @@ mod tests {
                 "sd": { "auto_auth": "user:pass" },
                 "third-party": { "accessToken": "k", "endpoint": { "headers": { "X-Key": "k" } } }
             },
-            "textgenerationwebui_settings": { "add_bos_token": true, "banned_tokens": "a" },
+            "prompt_settings": { "add_bos_token": true, "banned_tokens": "a" },
             "request_proxy": { "url": "http://user:pass@127.0.0.1:7890" },
             "empty": { "password": "" }
         });
@@ -474,7 +474,7 @@ mod tests {
                     "sd": { "auto_auth": "[redacted]" },
                     "third-party": { "accessToken": "[redacted]", "endpoint": { "headers": "[redacted]" } }
                 },
-                "textgenerationwebui_settings": { "add_bos_token": true, "banned_tokens": "a" },
+                "prompt_settings": { "add_bos_token": true, "banned_tokens": "a" },
                 "request_proxy": { "url": "http://127.0.0.1:7890/" },
                 "empty": { "password": "" }
             })

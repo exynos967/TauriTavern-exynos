@@ -18,7 +18,6 @@ use tt_ports::repositories::chat_completion_repository::{
     NATIVE_CLAUDE, NATIVE_GEMINI, NATIVE_GEMINI_INTERACTIONS, NATIVE_OPENAI_RESPONSES,
 };
 
-use super::text_completion::{project_text_candidates, project_text_request};
 use super::wire::{data_url_media, parse_media_marker};
 
 const SYSTEM_FIELD_CANDIDATES: [&str; 4] = [
@@ -31,9 +30,7 @@ const TOOL_CHOICE_FIELD_CANDIDATES: [&str; 3] = ["tool_choice", "toolChoice", "t
 const RESPONSE_ROLE: &str = "assistant";
 
 pub fn project_request_view(kind: RequestKindDto, payload: &Value) -> RequestViewDto {
-    if kind == RequestKindDto::Text {
-        return project_text_request(payload);
-    }
+    let RequestKindDto::Chat = kind;
 
     let Some(root) = payload.as_object() else {
         return RequestViewDto {
@@ -46,7 +43,6 @@ pub fn project_request_view(kind: RequestKindDto, payload: &Value) -> RequestVie
             tools: Vec::new(),
             tool_choice: None,
             parameters: Vec::new(),
-            prompt: None,
         };
     };
 
@@ -108,7 +104,6 @@ pub fn project_request_view(kind: RequestKindDto, payload: &Value) -> RequestVie
         tools,
         tool_choice,
         parameters,
-        prompt: None,
     }
 }
 
@@ -117,10 +112,8 @@ pub fn project_response_view(
     document: &Value,
     base_path: Option<&str>,
 ) -> ResponseViewDto {
-    let (candidates, finish_reason) = match kind {
-        RequestKindDto::Chat => project_chat_candidates(document, base_path),
-        RequestKindDto::Text => project_text_candidates(document, base_path),
-    };
+    let RequestKindDto::Chat = kind;
+    let (candidates, finish_reason) = project_chat_candidates(document, base_path);
     ResponseViewDto {
         candidates,
         finish_reason,
@@ -254,7 +247,7 @@ fn native_item_parts(native: &Value, key: &str, provider_path: Option<&str>) -> 
         .collect()
 }
 
-pub(super) fn pointer_push(base: &str, segment: &str) -> String {
+fn pointer_push(base: &str, segment: &str) -> String {
     let mut out = String::with_capacity(base.len() + 1 + segment.len());
     out.push_str(base);
     out.push('/');
@@ -268,7 +261,7 @@ pub(super) fn pointer_push(base: &str, segment: &str) -> String {
     out
 }
 
-pub(super) fn pointer_index(base: &str, index: usize) -> String {
+fn pointer_index(base: &str, index: usize) -> String {
     format!("{base}/{index}")
 }
 

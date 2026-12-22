@@ -2,7 +2,6 @@
 
 import { hostInvoke } from '../host-invoke.js';
 import { extractErrorText } from '../../util/command-error-utils.js';
-import { getSillyTavernLocale } from '../../../tauri/main/adapters/st/sillytavern-i18n.js';
 import { createTokenCountBroker } from '../../../tauri/main/brokers/token-count-broker.js';
 
 const MAX_TOKEN_ID = 0xFFFF_FFFF;
@@ -54,20 +53,6 @@ const LOCAL_TOKENIZER_MODEL_SET = new Set(LOCAL_TOKENIZER_MODELS);
  *   chunks: string[];
  *   error?: string;
  * }} DecodeTokensResult
- * @typedef {{
- *   text: string;
- *   api_type?: string;
- *   url?: string;
- *   model?: string;
- *   vllm_model?: string;
- *   aphrodite_model?: string;
- * }} RemoteTextgenEncodeParams
- * @typedef {{
- *   count?: number;
- *   ids?: number[];
- *   fallback?: boolean;
- *   error?: boolean | string;
- * }} RemoteTextgenEncodeResult
  * @typedef {{
  *   text: string;
  *   value: number;
@@ -331,27 +316,6 @@ export async function decodeTokens(model, ids, invokeFn = hostInvoke) {
 }
 
 /**
- * Encodes text through a remote text-completion server tokenizer.
- * Marks successful results `fallback: false` so token caches may retain them; returns `{ error: true }` on failure.
- * @param {RemoteTextgenEncodeParams} params
- * @param {TokenizerInvokeFn} [invokeFn=hostInvoke]
- * @returns {Promise<RemoteTextgenEncodeResult>}
- */
-export async function encodeRemoteTextgenTokens(params, invokeFn = hostInvoke) {
-    try {
-        const tokens = await invokeFn('encode_text_completion_tokens', {
-            dto: params,
-            locale: getSillyTavernLocale(),
-        });
-        // The server's own tokenizer made the count, so the page may keep it.
-        return { ...tokens, fallback: false };
-    } catch (error) {
-        console.warn('Remote tokenization failed:', error);
-        return { error: true };
-    }
-}
-
-/**
  * Computes an OpenAI logit bias map from preset entries.
  * Returns `{}` on failure to preserve chat-completion fallback semantics.
  * @param {string} model
@@ -405,8 +369,6 @@ export function createTokenizerIpc(options = {}) {
         encodeTokens: (model, text) => encodeTokens(model, text, invokeFn),
         /** @param {string} model @param {number[] | undefined} ids */
         decodeTokens: (model, ids) => decodeTokens(model, ids, invokeFn),
-        /** @param {RemoteTextgenEncodeParams} params */
-        encodeRemoteTextgenTokens: (params) => encodeRemoteTextgenTokens(params, invokeFn),
         /** @param {string} model @param {OpenAiLogitBiasEntry[] | unknown} entries */
         computeOpenAiLogitBias: (model, entries) => computeOpenAiLogitBias(model, entries, invokeFn),
     };

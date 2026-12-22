@@ -16,11 +16,7 @@ import { savePreset } from '../tauri/ipc/settings-ipc.js';
  * @returns {string}
  */
 export function normalizePresetApiId(apiId) {
-    const normalized = String(apiId ?? '').trim();
-    if (normalized === 'koboldhorde') {
-        return 'kobold';
-    }
-    return normalized;
+    return String(apiId ?? '').trim();
 }
 
 /**
@@ -308,9 +304,6 @@ export function extractPresetFromSettingsSnapshot(snapshot, apiId, name) {
     /** @type {Record<string, [string, string]>} */
     const indexedApis = {
         openai: ['openai_setting_names', 'openai_settings'],
-        kobold: ['koboldai_setting_names', 'koboldai_settings'],
-        novel: ['novelai_setting_names', 'novelai_settings'],
-        textgenerationwebui: ['textgenerationwebui_preset_names', 'textgenerationwebui_presets'],
     };
 
     const indexedPair = indexedApis[canonicalApi];
@@ -341,7 +334,7 @@ export function extractPresetFromSettingsSnapshot(snapshot, apiId, name) {
             : { found: false, preset: null };
     }
 
-    if (['instruct', 'context', 'sysprompt', 'reasoning'].includes(canonicalApi)) {
+    if (canonicalApi === 'reasoning') {
         const list = snapshot[canonicalApi];
         if (!Array.isArray(list)) {
             return { found: false, preset: null };

@@ -58,7 +58,6 @@ pub mod sprite_commands;
 pub mod sync_commands;
 mod sync_pairing;
 pub mod tavern_helper_commands;
-pub mod text_completion_commands;
 pub mod theme_commands;
 pub mod tokenizer_commands;
 pub mod translate_commands;

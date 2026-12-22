@@ -1,4 +1,3 @@
-import { commandErrorForStatus } from '/scripts/util/command-error-utils.js';
 import { characterAvatarFileNameFromStem } from '/tauri/main/services/characters/character-identity.js';
 import { readChatRecords } from '../commands/chat.js';
 
@@ -160,84 +159,6 @@ function compileMockChatContext(backend, dto = {}) {
     };
 }
 
-function compileMockTextCompletionContext(backend, dto = {}) {
-    const rawHistory = resolveCompileHistory(backend, dto);
-    const userName = dto?.userName || 'User';
-    const charName = dto?.activeCharacterName || 'Character';
-    const lines = [];
-    const pieces = [];
-    let historyTokens = 0;
-    let historyMessageCount = 0;
-
-    rawHistory.forEach((record, index) => {
-        if (!record || record.is_system) return;
-        const speaker = record.name || (record.is_user ? userName : charName);
-        const content = String(record.mes ?? record.content ?? '');
-        const line = `${speaker}: ${content}`;
-        const tokens = estimateTokens(line);
-        lines.push(line);
-        historyTokens += tokens;
-        historyMessageCount += 1;
-        pieces.push({
-            segment: 'history',
-            sourceKind: 'chat',
-            identifier: `chat:${index}`,
-            label: `Message #${index}`,
-            tokens,
-            cachePinned: true,
-            messageIndex: index,
-        });
-    });
-
-    if (typeof dto?.quietPrompt === 'string' && dto.quietPrompt.length) {
-        lines.push(dto.quietPrompt);
-    }
-    if (typeof dto?.promptBias === 'string' && dto.promptBias.trim().length) {
-        lines.push(dto.promptBias);
-    }
-
-    const prompt = lines.join('\n');
-    const promptTokens = estimateTokens(prompt);
-    const stopStrings = [];
-    if (dto?.storyStringConfig?.names_as_stop_strings !== false && userName) {
-        stopStrings.push(`\n${userName}:`);
-    }
-    if (Array.isArray(dto?.customStoppingStrings)) {
-        for (const item of dto.customStoppingStrings) {
-            if (typeof item === 'string' && item.length && !stopStrings.includes(item)) {
-                stopStrings.push(item);
-            }
-        }
-    }
-
-    return {
-        prompt,
-        stopStrings,
-        negativePrompt: dto?.cfgConfig?.negative_prompt ?? null,
-        positivePrompt: dto?.cfgConfig?.positive_prompt ?? null,
-        cfgGuidanceScale: dto?.cfgConfig?.guidance_scale ?? null,
-        promptTokens,
-        historyMessageCount,
-        provenance: {
-            staticPrefixEndIndex: 0,
-            historyEndIndex: historyMessageCount,
-            totalTokens: promptTokens,
-            staticPrefixTokens: 0,
-            historyTokens,
-            ephemeralTailTokens: Math.max(0, promptTokens - historyTokens),
-            pieces,
-        },
-        worldInfoActivation: [],
-        effectiveStateId: null,
-        stateChanged: false,
-        nextVariables: {},
-        nextGlobalVariables: null,
-        settingsRevisionTransition: null,
-        nextSceneWorkingSet: {},
-        committedScopes: [],
-    };
-}
-
 export function createGenerationCommands(backend, settings) {
     const { json, request } = backend;
     const sessions = new Map();
@@ -310,29 +231,9 @@ export function createGenerationCommands(backend, settings) {
                 provenance: compiled.provenance,
             };
         },
-        compile_text_completion_context: ({ dto }) => compileMockTextCompletionContext(backend, dto),
         get_chat_completions_status: ({ dto }) => json('/api/backends/chat-completions/status', dto),
         generate_chat_completion: ({ dto }) => json('/api/backends/chat-completions/generate', dto),
         start_chat_completion_stream: ({ streamId, dto }) => start(streamId, '/api/backends/chat-completions/generate', dto),
-        get_text_completions_status: ({ dto }) => {
-            const response = request('/api/backends/text-completions/status', JSON.stringify(dto));
-            if (typeof response.body !== 'string') {
-                throw new Error('POST /api/backends/text-completions/status: expected a JSON response');
-            }
-            const { result, data } = JSON.parse(response.body);
-            const supports_tokenization = new Headers(response.headers).get('x-supports-tokenization') === 'true';
-            return { result, data, supports_tokenization };
-        },
-        get_text_completions_props: ({ dto }) => json('/api/backends/text-completions/props', dto),
-        generate_text_completion: ({ dto }) => {
-            const completion = json('/api/backends/text-completions/generate', dto);
-            if (completion?.error === true) {
-                const message = typeof completion.response === 'string' ? completion.response.trim() : '';
-                throw commandErrorForStatus(completion.status, message || 'Text completion generation failed');
-            }
-            return completion;
-        },
-        start_text_completion_stream: ({ streamId, dto }) => start(streamId, '/api/backends/text-completions/generate', dto),
         read_generation_stream: ({ streamId, afterSeq }) => {
             const session = get(streamId);
             if (afterSeq === session.cursor) return session.batch;

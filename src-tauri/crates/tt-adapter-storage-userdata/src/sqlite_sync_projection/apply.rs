@@ -8,10 +8,9 @@ use tt_adapter_storage_core::sqlite::{
     PRESETS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, next_monotonic_revision_in_tx,
     query_optional, raise_revision_watermark_in_tx,
 };
-use tt_adapter_storage_core::{SqliteSettingsRepository, preset_type_db_key, validate_preset_name};
+use tt_adapter_storage_core::{SqliteSettingsRepository, validate_preset_name};
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
-use tt_domain::models::preset::PresetType;
 
 use super::agent::{
     apply_agent_chat_state_version_delete_in_tx, apply_agent_chat_state_version_upsert_in_tx,
@@ -27,19 +26,6 @@ use super::world_info::{
     apply_world_info_delete_in_tx, apply_world_info_l1_overlay_delete_in_tx,
     apply_world_info_l1_overlay_upsert_in_tx, apply_world_info_upsert_in_tx,
 };
-
-fn preset_db_keys_for_type(preset_type: &PresetType) -> Vec<&'static str> {
-    let canonical = preset_type_db_key(preset_type);
-    let api_id = preset_type.to_api_id();
-    let mut keys = vec![canonical];
-    if api_id != canonical {
-        keys.push(api_id);
-    }
-    if matches!(preset_type, PresetType::Kobold) {
-        keys.push("koboldhorde");
-    }
-    keys
-}
 
 fn max_preset_revision_in_tx(
     tx: &Transaction<'_>,
@@ -189,7 +175,7 @@ pub(super) fn apply_upsert_in_tx(
                 true,
             )?;
         }
-        SyncTarget::Preset { preset_type, name } => {
+        SyncTarget::Preset { bucket, name } => {
             let name = validate_preset_name(name)?;
             let raw = String::from_utf8(bytes.to_vec()).map_err(|e| {
                 DomainError::InvalidData(format!("Sync payload {relative_path} is not UTF-8: {e}"))
@@ -213,8 +199,8 @@ pub(super) fn apply_upsert_in_tx(
                 )));
             }
             let digest = sha256_hex(raw.as_bytes());
-            let type_key = preset_type_db_key(&preset_type);
-            let all_keys = preset_db_keys_for_type(&preset_type);
+            let type_key = bucket.db_type;
+            let all_keys: Vec<&'static str> = bucket.all_db_keys().collect();
             let max_existing = max_preset_revision_in_tx(
                 tx,
                 &all_keys,
@@ -437,9 +423,9 @@ pub(super) fn apply_delete_in_tx(
         SyncTarget::WorldInfoL1Overlay { name } => {
             apply_world_info_l1_overlay_delete_in_tx(tx, name)?;
         }
-        SyncTarget::Preset { preset_type, name } => {
+        SyncTarget::Preset { bucket, name } => {
             let name = validate_preset_name(name)?;
-            let all_keys = preset_db_keys_for_type(&preset_type);
+            let all_keys: Vec<&'static str> = bucket.all_db_keys().collect();
             if let Some(max_revision) = max_preset_revision_in_tx(
                 tx,
                 &all_keys,

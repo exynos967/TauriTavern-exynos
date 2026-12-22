@@ -6,7 +6,7 @@ use tt_domain::json_document::JsonDocument;
 pub struct SavePresetDto {
     /// Name of the preset
     pub name: String,
-    /// API ID (e.g., "openai", "kobold", "novel")
+    /// API ID (e.g., "openai", "reasoning")
     #[serde(rename = "apiId")]
     pub api_id: String,
     /// The preset document as JSON text
@@ -21,7 +21,7 @@ pub struct SavePresetDto {
 pub struct DeletePresetDto {
     /// Name of the preset to delete
     pub name: String,
-    /// API ID (e.g., "openai", "kobold", "novel")
+    /// API ID (e.g., "openai", "reasoning")
     #[serde(rename = "apiId")]
     pub api_id: String,
 }
@@ -31,7 +31,7 @@ pub struct DeletePresetDto {
 pub struct RestorePresetDto {
     /// Name of the preset to restore
     pub name: String,
-    /// API ID (e.g., "openai", "kobold", "novel")
+    /// API ID (e.g., "openai", "reasoning")
     #[serde(rename = "apiId")]
     pub api_id: String,
 }

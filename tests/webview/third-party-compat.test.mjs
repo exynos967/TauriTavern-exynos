@@ -173,22 +173,40 @@ test('PersonaManagement hydration preserves #user_avatar_block identity and pre-
     expect(observed).toContain('DIV');
 });
 
-test('NovelAI compatibility shim links for third-party imports and fails fast on generation', async () => {
-    const { load, startHost, close } = await createFrontend();
+test('legacy main_api "textgenerationwebui" silently falls back to openai on startup without warning or DOM crash', async () => {
+    const { window, fixture, load, startHost, close } = await createFrontend();
     onTestFinished(close);
+
+    const savedPayload = JSON.parse(fixture.backend.handle({
+        method: 'POST',
+        url: '/api/settings/get',
+        headers: {},
+        body: '{}',
+    }).body);
+    const legacySettings = JSON.parse(savedPayload.settings);
+    legacySettings.main_api = 'textgenerationwebui';
+    fixture.backend.handle({
+        method: 'POST',
+        url: '/api/settings/save',
+        headers: {},
+        body: JSON.stringify(legacySettings),
+    });
+
+    const { errors, failed } = captureBrowserErrors(window);
+
     await startHost();
+    await load('script.js');
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const seenReady = new Promise(resolve => eventSource.once(event_types.APP_READY, resolve));
 
-    const naiMod = await load('scripts/nai-settings.js');
+    window.jQuery.holdReady(false);
+    await Promise.race([seenReady, failed]);
+
     const scriptMod = await load('script.js');
-
-    expect(naiMod.nai_settings).toEqual({});
-    expect(naiMod.novelai_settings).toEqual([]);
-    expect(naiMod.novelai_setting_names).toEqual([]);
-    expect(scriptMod.nai_settings).toBe(naiMod.nai_settings);
-    expect(scriptMod.novelai_settings).toBe(naiMod.novelai_settings);
-    expect(scriptMod.novelai_setting_names).toBe(naiMod.novelai_setting_names);
-    expect(() => naiMod.getNovelGenerationData()).toThrow(/NovelAI/i);
-    await expect(naiMod.generateNovelWithStreaming()).rejects.toThrow(/NovelAI/i);
+    expect(scriptMod.main_api).toBe('openai');
+    expect(window.SillyTavern?.getContext?.()?.mainApi).toBe('openai');
+    expect(window.document.querySelectorAll('.toast-warning')).toHaveLength(0);
+    expect(errors).toEqual([]);
 });
 
 test('PromptManager re-renders header, footer, and rows cleanly when an extension replaces #completion_prompt_manager_list inside a wrapper', async () => {
@@ -199,7 +217,7 @@ test('PromptManager re-renders header, footer, and rows cleanly when an extensio
     const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
     const openai = await load('scripts/openai.js');
     openai.initOpenAI();
-    script.changeMainAPI('openai');
+    script.changeMainAPI?.('openai');
     openai.loadOpenAISettings(
         { openai_setting_names: ['Default'], openai_settings: [JSON.stringify({})] },
         { ...openai.oai_settings, preset_settings_openai: 'Default' },

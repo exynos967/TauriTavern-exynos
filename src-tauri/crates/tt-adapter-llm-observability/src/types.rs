@@ -4,8 +4,6 @@ use tt_contracts::observability::{
     RequestDescriptionDto, RequestKindDto,
 };
 
-pub(super) const TEXT_COMPLETION_SOURCE_PREFIX: &str = "text_completion:";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LlmApiLogMeta {
@@ -30,11 +28,7 @@ pub(super) struct LlmApiLogMeta {
 
 impl LlmApiLogMeta {
     pub(super) fn request_kind(&self) -> RequestKindDto {
-        if self.source.starts_with(TEXT_COMPLETION_SOURCE_PREFIX) {
-            RequestKindDto::Text
-        } else {
-            RequestKindDto::Chat
-        }
+        RequestKindDto::Chat
     }
 }
 

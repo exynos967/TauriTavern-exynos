@@ -29,7 +29,6 @@ test('fetchBootstrapMetadata primes secret_handle read_state cache and normalize
                 return {
                     ios_policy: { scope: 'desktop' },
                     available_chat_completion_sources: ['openai'],
-                    available_text_completion_types: [],
                     supports_native_chat_compiler: true,
                     groups: [],
                     avatars: ['user.png'],

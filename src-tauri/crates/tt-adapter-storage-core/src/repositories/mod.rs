@@ -30,8 +30,9 @@ pub use sqlite_config_repositories::{
     SqliteSecretRepository, SqliteThemeRepository,
 };
 pub use sqlite_preset_repository::{
-    ALL_PRESET_TYPES, DefaultPresetAssetReader, SqlitePresetRepository, preset_type_db_key,
-    validate_preset_name,
+    ALL_PRESET_TYPES, ALL_SYNC_PRESET_BUCKETS, DefaultPresetAssetReader, SqlitePresetRepository,
+    SyncPresetBucket, preset_type_db_key, sync_preset_bucket_from_db_type,
+    sync_preset_bucket_from_dir_name, validate_preset_name,
 };
 pub use sqlite_script_repository::SqliteScriptRepository;
 pub use sqlite_settings_repository::{

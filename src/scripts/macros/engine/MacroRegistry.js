@@ -72,6 +72,7 @@ export const MacroValueType = Object.freeze({
  * @property {string} [displayOverride] - Override the auto-generated macro signature for display (must include curly braces, e.g. "{{macro::arg}}").
  * @property {string|string[]} [exampleUsage] - Example usage(s) shown in documentation (must include curly braces).
  * @property {boolean} [delayArgResolution=false] - If true, nested macros in arguments or scope are NOT resolved before calling the handler. The handler receives raw argument text and must call resolve() manually. Use sparingly - only for control-flow macros like {{if}}.
+ * @property {boolean} [hidden=false] - If true, macro evaluates normally but is hidden from autocomplete and documentation lists.
  * @property {MacroHandler} handler - The handler function for the macro.
  */
 
@@ -413,7 +414,7 @@ class MacroRegistry {
         if (excludeAliases) {
             macros = macros.filter(m => !m.aliasOf);
         } else if (excludeHiddenAliases) {
-            macros = macros.filter(m => !m.aliasOf || m.aliasVisible !== false);
+            macros = macros.filter(m => !m.hidden && (!m.aliasOf || m.aliasVisible !== false));
         }
         return macros;
     }
@@ -532,6 +533,7 @@ class MacroRegistry {
             displayOverride: rawDisplayOverride,
             exampleUsage: rawExampleUsage,
             delayArgResolution: rawDelayArgResolution,
+            hidden: rawHidden,
             handler,
         } = options;
 
@@ -703,6 +705,7 @@ class MacroRegistry {
             displayOverride,
             exampleUsage,
             delayArgResolution,
+            hidden: Boolean(rawHidden),
             handler,
             source: source ?? { name: 'dynamic', isExtension: false, isThirdParty: false },
             aliasOf: null,

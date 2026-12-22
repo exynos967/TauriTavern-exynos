@@ -5,8 +5,7 @@
     #UI-Customization,
     #power-user-options-block,
     #ContextSettings,
-    #InstructSettingsColumn,
-    #InstructSequencesColumn {
+    #SystemPromptColumn {
         flex-basis: 100%;
     }
 
@@ -319,7 +318,6 @@
     #right-nav-panel,
     #left-nav-panel,
     #floatingPrompt,
-    #cfgConfig,
     #logprobsViewer,
     #movingDivs>div {
         height: calc(var(--doc-height) - var(--topBarBlockSize));
@@ -351,7 +349,6 @@
     */
 
     #floatingPrompt,
-    #cfgConfig,
     #logprobsViewer,
     #movingDivs>div {
         height: min-content;
@@ -439,10 +436,6 @@
         overflow-x: hidden;
         max-height: calc(100vh - 90px);
         max-height: calc(100dvh - 90px);
-    }
-
-    .horde_multiple_hint {
-        display: none;
     }
 }
 

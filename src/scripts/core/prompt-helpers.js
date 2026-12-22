@@ -11,7 +11,6 @@ import {
     groups,
     selected_group,
 } from '../group-chats.js';
-import { getInstructStoppingSequences } from '../instruct-mode.js';
 import { MacroEnvBuilder } from '../macros/engine/MacroEnvBuilder.js';
 import { evaluateMacroEnv, hasPotentialMacroSyntax } from '../macros/macro-system.js';
 import { chat_completion_sources, oai_settings } from '../openai.js';
@@ -23,7 +22,6 @@ import {
 } from '../power-user.js';
 import { removeReasoningFromString } from '../reasoning.js';
 import { executeSlashCommandsOnChatInput } from '../slash-commands.js';
-import { textgenerationwebui_settings as textgen_settings } from '../textgen-settings.js';
 import { escapeRegex, onlyUnique, trimToEndSentence } from '../utils.js';
 import { getScriptRuntime } from './script-runtime.js';
 
@@ -100,59 +98,13 @@ export function substituteParams(content, options = {}) {
 
 /**
  * Gets stopping sequences for the prompt.
- * @param {boolean} isImpersonate A request is made to impersonate a user
- * @param {boolean} isContinue A request is made to continue the message
- * @param {string} [api] Optional API name to get API-specific stopping sequences for
+ * @param {boolean} [_isImpersonate] A request is made to impersonate a user
+ * @param {boolean} [_isContinue] A request is made to continue the message
+ * @param {string} [_api] Optional API name to get API-specific stopping sequences for
  * @returns {string[]} Array of stopping strings
  */
-export function getStoppingStrings(isImpersonate, isContinue, api = getScriptRuntime().main_api) {
-    // Only custom stop strings apply to Chat Completion
-    if (api === 'openai') {
-        return getCustomStoppingStrings();
-    }
-
-    /** @type {string[]} */
-    const result = [];
-
-    if (power_user.context.names_as_stop_strings) {
-        const rt = getScriptRuntime();
-        const name1 = rt.name1;
-        const name2 = rt.name2;
-        const chat = rt.chat;
-        const characters = rt.characters;
-
-        const charString = `\n${name2}:`;
-        const userString = `\n${name1}:`;
-        result.push(isImpersonate ? charString : userString);
-
-        result.push(userString);
-
-        if (isContinue && Array.isArray(chat) && chat[chat.length - 1]?.is_user) {
-            result.push(charString);
-        }
-
-        // Add group members as stopping strings if generating for a specific group member or user. (Allow slash commands to work around name stopping string restrictions)
-        if (selected_group && (name2 || isImpersonate)) {
-            const group = groups.find((/** @type {any} */ x) => x.id === selected_group);
-
-            if (group && Array.isArray(group.members)) {
-                const names = group.members
-                    .map((/** @type {any} */ x) => characters.find((/** @type {any} */ y) => y.avatar == x))
-                    .filter((/** @type {any} */ x) => x && x.name && x.name !== name2)
-                    .map((/** @type {any} */ x) => `\n${x.name}:`);
-                result.push(...names);
-            }
-        }
-    }
-
-    result.push(...getInstructStoppingSequences());
-    result.push(...getCustomStoppingStrings());
-
-    if (power_user.single_line) {
-        result.unshift('\n');
-    }
-
-    return result.filter(x => Boolean(x)).filter(onlyUnique);
+export function getStoppingStrings(_isImpersonate, _isContinue, _api = getScriptRuntime().main_api) {
+    return getCustomStoppingStrings().filter(x => Boolean(x)).filter(onlyUnique);
 }
 
 /**
@@ -607,14 +559,14 @@ export function getCharacterCardFields({ chid = undefined } = {}) {
 /**
  * Parses an examples string.
  * @param {string} examplesStr
- * @param {boolean} [isInstruct]
- * @param {Object} [options]
- * @param {any} [options.settings]
- * @param {string} [options.api]
- * @param {(content: string) => string} [options.substitute]
+ * @param {boolean} [_isInstruct]
+ * @param {Object} [_options]
+ * @param {any} [_options.settings]
+ * @param {string} [_options.api]
+ * @param {(content: string) => string} [_options.substitute]
  * @returns {string[]} Examples array with block heading
  */
-export function parseMesExamples(examplesStr, isInstruct, { settings = power_user, api = getScriptRuntime().main_api, substitute = substituteParams } = {}) {
+export function parseMesExamples(examplesStr, _isInstruct = false, _options = {}) {
     if (!examplesStr || examplesStr.length === 0 || examplesStr === '<START>') {
         return [];
     }
@@ -623,8 +575,7 @@ export function parseMesExamples(examplesStr, isInstruct, { settings = power_use
         examplesStr = '<START>\n' + examplesStr.trim();
     }
 
-    const exampleSeparator = settings.context.example_separator ? `${substitute(settings.context.example_separator)}\n` : '';
-    const blockHeading = (api === 'openai' || isInstruct) ? '<START>\n' : exampleSeparator;
+    const blockHeading = '<START>\n';
     const splitExamples = examplesStr.split(/<START>/gi).slice(1).map(block => `${blockHeading}${block.trim()}\n`);
 
     return splitExamples;
@@ -635,13 +586,9 @@ export function parseMesExamples(examplesStr, isInstruct, { settings = power_use
  * @returns {boolean}
  */
 export function isStreamingEnabled() {
-    const main_api = getScriptRuntime().main_api;
     return Boolean(
-        (main_api == 'openai' &&
-            oai_settings.stream_openai &&
-            !(oai_settings.chat_completion_source == chat_completion_sources.OPENAI && ['o1-2024-12-17', 'o1'].includes(oai_settings.openai_model))
-        )
-        || (main_api == 'textgenerationwebui' && textgen_settings.streaming),
+        oai_settings.stream_openai &&
+        !(oai_settings.chat_completion_source == chat_completion_sources.OPENAI && ['o1-2024-12-17', 'o1'].includes(oai_settings.openai_model)),
     );
 }
 

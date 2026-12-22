@@ -1,11 +1,9 @@
 import { localforage } from '../lib.js';
-import { characters, event_types, eventSource, main_api, online_status, this_chid } from '../script.js';
+import { characters, event_types, eventSource, main_api, this_chid } from '../script.js';
 import { power_user, registerDebugFunction } from './power-user.js';
 import { getChatCompletionModel, oai_settings as current_oai_settings } from './openai.js';
 import { groups, selected_group } from './group-chats.js';
 import { getStringHash } from './utils.js';
-import { textgen_types, textgenerationwebui_settings as textgen_settings, getTextGenServer, getTextGenModel } from './textgen-settings.js';
-import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer } from './textgen-models.js';
 import { getOpenAIConversationTokenCount } from './util/openai-token-count.js';
 import { createSingleFlight } from './util/single-flight.js';
 import { normalizeChatFileName } from './chat-payload-transport.js';
@@ -15,7 +13,6 @@ import {
     countOpenAiTokenPrefixBatch,
     countTextTokens,
     decodeTokens,
-    encodeRemoteTextgenTokens,
     encodeTokens,
 } from './tauri/ipc/tokenizer-ipc.js';
 
@@ -31,11 +28,8 @@ export const tokenizers = {
     LLAMA: 3,
     NERD: 4,
     NERD2: 5,
-    API_CURRENT: 6,
     MISTRAL: 7,
     YI: 8,
-    API_TEXTGENERATIONWEBUI: 9,
-    API_KOBOLD: 10,
     CLAUDE: 11,
     LLAMA3: 12,
     GEMMA: 13,
@@ -63,17 +57,7 @@ export const ENCODE_TOKENIZERS = [
     tokenizers.COMMAND_A,
     tokenizers.NEMO,
     tokenizers.DEEPSEEK,
-    // uncomment when NovelAI releases Kayra and Clio weights, lol
-    //tokenizers.NERD,
-    //tokenizers.NERD2,
 ];
-
-/**
- * A list of Text Completion sources that support remote tokenization.
- * Populated in initTokenziers due to circular dependencies.
- * @type {string[]}
- */
-export const TEXTGEN_TOKENIZERS = [];
 
 const TOKENIZER_MODELS = Object.freeze({
     [tokenizers.GPT2]: 'gpt2',
@@ -91,6 +75,27 @@ const TOKENIZER_MODELS = Object.freeze({
     [tokenizers.COMMAND_A]: 'command-a',
     [tokenizers.NEMO]: 'nemo',
     [tokenizers.DEEPSEEK]: 'deepseek',
+});
+
+const TOKENIZER_DISPLAY_NAMES = Object.freeze({
+    [tokenizers.BEST_MATCH]: 'Best match',
+    [tokenizers.NONE]: 'None / Guesstimate',
+    [tokenizers.GPT2]: 'GPT-2',
+    [tokenizers.OPENAI]: 'OpenAI (tiktoken)',
+    [tokenizers.LLAMA]: 'LLaMA',
+    [tokenizers.NERD]: 'NerdStash (v1)',
+    [tokenizers.NERD2]: 'NerdStash (v2)',
+    [tokenizers.MISTRAL]: 'Mistral v1',
+    [tokenizers.YI]: 'Yi',
+    [tokenizers.CLAUDE]: 'Claude',
+    [tokenizers.LLAMA3]: 'LLaMA 3',
+    [tokenizers.GEMMA]: 'Gemma',
+    [tokenizers.JAMBA]: 'Jamba',
+    [tokenizers.QWEN2]: 'Qwen2',
+    [tokenizers.COMMAND_R]: 'Command R',
+    [tokenizers.NEMO]: 'Mistral v3 (Tekken)',
+    [tokenizers.DEEPSEEK]: 'DeepSeek',
+    [tokenizers.COMMAND_A]: 'Command A',
 });
 
 /**
@@ -350,10 +355,25 @@ async function resetTokenCache() {
  */
 export function getAvailableTokenizers() {
     const tokenizerOptions = $('#tokenizer').find('option').toArray();
-    return tokenizerOptions.map(tokenizerOption => ({
-        tokenizerId: Number(tokenizerOption.value),
-        tokenizerKey: Object.entries(tokenizers).find(([_, value]) => value === Number(tokenizerOption.value))[0].toLocaleLowerCase(),
-        tokenizerName: tokenizerOption.text,
+    if (tokenizerOptions.length > 0) {
+        return tokenizerOptions
+            .map(tokenizerOption => {
+                const tokenizerId = Number(tokenizerOption.value);
+                const entry = Object.entries(tokenizers).find(([_, value]) => value === tokenizerId);
+                if (!entry) return null;
+                return {
+                    tokenizerId,
+                    tokenizerKey: entry[0].toLocaleLowerCase(),
+                    tokenizerName: tokenizerOption.text,
+                };
+            })
+            .filter(Boolean);
+    }
+
+    return Object.entries(tokenizers).map(([key, tokenizerId]) => ({
+        tokenizerId,
+        tokenizerKey: key.toLocaleLowerCase(),
+        tokenizerName: TOKENIZER_DISPLAY_NAMES[tokenizerId] ?? key,
     }));
 }
 
@@ -368,14 +388,19 @@ export function selectTokenizer(tokenizerId) {
             console.warn('Failed to find tokenizer with id', tokenizerId);
             return;
         }
-        $('#tokenizer').val(tokenizer.tokenizerId).trigger('change');
+        const $select = $('#tokenizer');
+        if ($select.length > 0) {
+            $select.val(tokenizer.tokenizerId).trigger('change');
+        } else {
+            power_user.tokenizer = tokenizer.tokenizerId;
+        }
         toastr.info(`Tokenizer: "${tokenizer.tokenizerName}" selected`);
     }
 }
 
 /**
  * Gets the friendly name of the current tokenizer.
- * @param {string} forApi API to get the tokenizer for. Defaults to the main API.
+ * @param {string} [forApi] API to get the tokenizer for. Defaults to the main API.
  * @returns {Tokenizer} Tokenizer info
  */
 export function getFriendlyTokenizerName(forApi) {
@@ -383,120 +408,34 @@ export function getFriendlyTokenizerName(forApi) {
         forApi = main_api;
     }
 
-    const tokenizerOption = $('#tokenizer').find(':selected');
-    let tokenizerId = Number(tokenizerOption.val());
-    let tokenizerName = tokenizerOption.text();
-
-    if (forApi !== 'openai' && tokenizerId === tokenizers.BEST_MATCH) {
-        tokenizerId = getTokenizerBestMatch(forApi);
-
-        switch (tokenizerId) {
-            case tokenizers.API_TEXTGENERATIONWEBUI:
-                tokenizerName = 'API (Text Completion)';
-                break;
-            default:
-                tokenizerName = $(`#tokenizer option[value="${tokenizerId}"]`).text();
-                break;
-        }
+    if (forApi === 'openai') {
+        return {
+            tokenizerName: getTokenizerModel(),
+            tokenizerKey: 'openai',
+            tokenizerId: tokenizers.OPENAI,
+        };
     }
 
-    tokenizerName = forApi == 'openai'
-        ? getTokenizerModel()
-        : tokenizerName;
+    const tokenizerId = typeof power_user.tokenizer === 'number' ? power_user.tokenizer : tokenizers.OPENAI;
+    const entry = Object.entries(tokenizers).find(([_, value]) => value === tokenizerId);
+    const resolvedId = entry ? tokenizerId : tokenizers.OPENAI;
+    const tokenizerKey = entry ? entry[0].toLocaleLowerCase() : 'openai';
+    const tokenizerName = TOKENIZER_DISPLAY_NAMES[resolvedId] ?? getTokenizerModel();
 
-    tokenizerId = forApi == 'openai'
-        ? tokenizers.OPENAI
-        : tokenizerId;
-
-    const tokenizerKey = Object.entries(tokenizers).find(([_, value]) => value === tokenizerId)[0].toLocaleLowerCase();
-
-    return { tokenizerName, tokenizerKey, tokenizerId };
+    return { tokenizerName, tokenizerKey, tokenizerId: resolvedId };
 }
 
 /**
  * Gets the best tokenizer for the current API.
- * @param {string} forApi API to get the tokenizer for. Defaults to the main API.
+ * @param {string} [_forApi] API to get the tokenizer for. Defaults to the main API.
  * @returns {number} Tokenizer type.
  */
-export function getTokenizerBestMatch(forApi) {
-    if (!forApi) {
-        forApi = main_api;
-    }
-
-    if (forApi === 'textgenerationwebui' || forApi === 'koboldhorde') {
-        // Try to use the API tokenizer if possible:
-        // - API must be connected
-        // - Tokenizer haven't reported an error previously
-        const hasTokenizerError = sessionStorage.getItem(TOKENIZER_WARNING_KEY);
-        const hasValidEndpoint = sessionStorage.getItem(TOKENIZER_SUPPORTED_KEY);
-        const isConnected = online_status !== 'no_connection';
-        const isTokenizerSupported = TEXTGEN_TOKENIZERS.includes(textgen_settings.type) && (textgen_settings.type !== textgen_types.OOBA || hasValidEndpoint);
-
-        if (!hasTokenizerError && isConnected) {
-            if (forApi === 'textgenerationwebui' && isTokenizerSupported) {
-                return tokenizers.API_TEXTGENERATIONWEBUI;
-            }
-            if (forApi === 'textgenerationwebui' && textgen_settings.type === textgen_types.OPENROUTER) {
-                return getCurrentOpenRouterModelTokenizer();
-            }
-            if (forApi === 'textgenerationwebui' && textgen_settings.type === textgen_types.DREAMGEN) {
-                return getCurrentDreamGenModelTokenizer();
-            }
-        }
-
-        if (forApi === 'textgenerationwebui') {
-            const model = String(getTextGenModel() || online_status).toLowerCase();
-            if (model.includes('llama3') || model.includes('llama-3')) {
-                return tokenizers.LLAMA3;
-            }
-            if (model.includes('mistral') || model.includes('mixtral')) {
-                return tokenizers.MISTRAL;
-            }
-            if (model.includes('gemma')) {
-                return tokenizers.GEMMA;
-            }
-            if (model.includes('nemo') || model.includes('pixtral')) {
-                return tokenizers.NEMO;
-            }
-            if (model.includes('deepseek')) {
-                return tokenizers.DEEPSEEK;
-            }
-            if (model.includes('yi')) {
-                return tokenizers.YI;
-            }
-            if (model.includes('jamba')) {
-                return tokenizers.JAMBA;
-            }
-            if (model.includes('command-r')) {
-                return tokenizers.COMMAND_R;
-            }
-            if (model.includes('command-a')) {
-                return tokenizers.COMMAND_A;
-            }
-            if (model.includes('qwen2')) {
-                return tokenizers.QWEN2;
-            }
-        }
-
-        return tokenizers.LLAMA;
-    }
-
-    return tokenizers.NONE;
-}
-
-// Get the current remote tokenizer API based on the current text generation API.
-function currentRemoteTokenizerAPI() {
-    switch (main_api) {
-        case 'textgenerationwebui':
-            return tokenizers.API_TEXTGENERATIONWEBUI;
-        default:
-            return tokenizers.NONE;
-    }
+export function getTokenizerBestMatch(_forApi) {
+    return tokenizers.OPENAI;
 }
 
 /**
- * Best match and the current API's tokenizer depend on the main API and its connection, so a count
- * resolves them once, before its cache lookup.
+ * Best match depends on the active API, so a count resolves it once before its cache lookup.
  * @param {number} selection
  * @returns {number}
  */
@@ -504,25 +443,19 @@ function resolveTokenizer(selection) {
     switch (selection) {
         case tokenizers.BEST_MATCH:
             return getTokenizerBestMatch(main_api);
-        case tokenizers.API_CURRENT:
-            return currentRemoteTokenizerAPI();
         default:
             return selection;
     }
 }
 
 /**
- * A text completion server tokenizes with the model it serves.
  * @param {number} tokenizerType Resolved tokenizer type.
  * @param {string} str
  * @param {number} padding
  * @returns {string}
  */
 function getTextTokenCacheKey(tokenizerType, str, padding) {
-    const modelHash = tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI
-        ? getStringHash(getTextGenModel() || online_status).toString()
-        : '';
-    return `${tokenizerType}-${getStringHash(str)}${modelHash}+${padding}`;
+    return `${tokenizerType}-${getStringHash(str)}+${padding}`;
 }
 
 /**
@@ -541,18 +474,12 @@ function getTextTokenCacheKey(tokenizerType, str, padding) {
 function callTokenizer(type, str) {
     if (type === tokenizers.NONE) return { count: guesstimate(str), fallback: false };
 
-    switch (type) {
-        case tokenizers.API_TEXTGENERATIONWEBUI:
-            return countTokensFromTextgenAPI(str);
-        default: {
-            const model = resolveCountTokenizerModel(type);
-            if (model === null) {
-                console.warn('Unknown tokenizer type', type);
-                return { count: apiFailureTokenCount(str), fallback: true };
-            }
-            return countTokensFromServer(model, str);
-        }
+    const model = resolveCountTokenizerModel(type);
+    if (model === null) {
+        console.warn('Unknown tokenizer type', type);
+        return { count: apiFailureTokenCount(str), fallback: true };
     }
+    return countTokensFromServer(model, str);
 }
 
 /**
@@ -567,18 +494,12 @@ function callTokenizerAsync(type, str) {
             return resolve({ count: guesstimate(str), fallback: false });
         }
 
-        switch (type) {
-            case tokenizers.API_TEXTGENERATIONWEBUI:
-                return countTokensFromTextgenAPI(str, resolve);
-            default: {
-                const model = resolveCountTokenizerModel(type);
-                if (model === null) {
-                    console.warn('Unknown tokenizer type', type);
-                    return resolve({ count: apiFailureTokenCount(str), fallback: true });
-                }
-                return countTokensFromServer(model, str, resolve);
-            }
+        const model = resolveCountTokenizerModel(type);
+        if (model === null) {
+            console.warn('Unknown tokenizer type', type);
+            return resolve({ count: apiFailureTokenCount(str), fallback: true });
         }
+        return countTokensFromServer(model, str, resolve);
     });
 }
 
@@ -774,9 +695,6 @@ export async function getTokenPrefixCountsAsync(base, suffixes, padding = undefi
  * @returns {string} Model name.
  */
 export function getTokenizerModel(settings = null) {
-    if (!settings && main_api === 'textgenerationwebui' && textgen_settings.type === textgen_types.OPENROUTER) {
-        return textgen_settings.openrouter_model;
-    }
     return getChatCompletionModel(settings ?? current_oai_settings);
 }
 
@@ -1011,64 +929,21 @@ function countTokensFromServer(model, str, resolve) {
     return null;
 }
 
-function getTextgenAPITokenizationParams(str) {
-    return {
-        text: str,
-        api_type: textgen_settings.type,
-        url: getTextGenServer(),
-        model: getTextGenModel(),
-        vllm_model: textgen_settings.vllm_model,
-        aphrodite_model: textgen_settings.aphrodite_model,
-    };
-}
-
-/**
- * Count tokens using the AI provider's API.
- * @param {string} str String to tokenize.
- * @param {function} [resolve] Promise resolve function.
- * @returns {TextTokenCount | null} The count, when counting synchronously.
- */
-function countTokensFromTextgenAPI(str, resolve) {
-    if (typeof resolve !== 'function') {
-        return { count: guesstimate(str), fallback: true };
-    }
-
-    void encodeRemoteTextgenTokens(getTextgenAPITokenizationParams(str)).then(
-        data => settleTokenCount(data, str, resolve),
-        () => settleTokenCount(null, str, resolve),
-    );
-    return null;
-}
-
 function recordTokenizerFailure() {
     console.error('Error counting tokens');
-    let shouldTryAgain = false;
-
     if (!sessionStorage.getItem(TOKENIZER_WARNING_KEY)) {
-        const bestMatchBefore = getTokenizerBestMatch(main_api);
         sessionStorage.setItem(TOKENIZER_WARNING_KEY, String(true));
-        const bestMatchAfter = getTokenizerBestMatch(main_api);
-        if (bestMatchBefore === tokenizers.API_TEXTGENERATIONWEBUI && bestMatchBefore !== bestMatchAfter) {
-            shouldTryAgain = true;
-        }
     }
-
-    return shouldTryAgain && power_user.tokenizer === tokenizers.BEST_MATCH;
+    return false;
 }
 
 function apiFailureTokenCount(str) {
-    if (recordTokenizerFailure()) {
-        return getTokenCount(str);
-    }
-
+    recordTokenizerFailure();
     return guesstimate(str);
 }
 
 async function apiFailureTokenCountAsync(str) {
-    if (recordTokenizerFailure()) {
-        return getTokenCountAsync(str);
-    }
-
+    recordTokenizerFailure();
     return guesstimate(str);
 }
 
@@ -1091,10 +966,6 @@ async function encodeTextTokensAsync(model, str) {
     return unwrapEncodedTokenIds(await encodeTokens(model, str));
 }
 
-async function encodeRemoteTextgenTokensAsync(params) {
-    return unwrapEncodedTokenIds(await encodeRemoteTextgenTokens(params));
-}
-
 /**
  * Encodes a string to tokens using the host tokenizer IPC.
  * @param {number} tokenizerType Tokenizer type.
@@ -1103,21 +974,13 @@ async function encodeRemoteTextgenTokensAsync(params) {
  * @deprecated Synchronous tokenization is unsupported over Tauri IPC; use getTextTokensAsync instead.
  */
 export function getTextTokens(tokenizerType, str) {
-    switch (tokenizerType) {
-        case tokenizers.API_CURRENT:
-            return getTextTokens(currentRemoteTokenizerAPI(), str);
-        case tokenizers.API_TEXTGENERATIONWEBUI:
-            return [];
-        default: {
-            const model = resolveCodecTokenizerModel(tokenizerType);
-            if (model === null) {
-                apiFailureTokenCount(str);
-                console.warn('Unknown tokenizer type', tokenizerType);
-                return [];
-            }
-            return [];
-        }
+    const model = resolveCodecTokenizerModel(tokenizerType);
+    if (model === null) {
+        apiFailureTokenCount(str);
+        console.warn('Unknown tokenizer type', tokenizerType);
+        return [];
     }
+    return [];
 }
 
 /**
@@ -1127,21 +990,14 @@ export function getTextTokens(tokenizerType, str) {
  * @returns {Promise<number[]>} Array of token ids.
  */
 export async function getTextTokensAsync(tokenizerType, str) {
-    switch (tokenizerType) {
-        case tokenizers.NONE:
-            return [];
-        case tokenizers.API_CURRENT:
-            return getTextTokensAsync(currentRemoteTokenizerAPI(), str);
-        case tokenizers.API_TEXTGENERATIONWEBUI:
-            return encodeRemoteTextgenTokensAsync(getTextgenAPITokenizationParams(str));
-        default: {
-            const model = resolveCodecTokenizerModel(tokenizerType);
-            if (model === null) {
-                throw new Error(`Tokenizer type ${tokenizerType} does not support encoding`);
-            }
-            return encodeTextTokensAsync(model, str);
-        }
+    if (tokenizerType === tokenizers.NONE) {
+        return [];
     }
+    const model = resolveCodecTokenizerModel(tokenizerType);
+    if (model === null) {
+        throw new Error(`Tokenizer type ${tokenizerType} does not support encoding`);
+    }
+    return encodeTextTokensAsync(model, str);
 }
 
 /**
@@ -1152,14 +1008,6 @@ export async function getTextTokensAsync(tokenizerType, str) {
  * @deprecated Synchronous decoding is unsupported over Tauri IPC; use decodeTextTokensAsync instead.
  */
 export function decodeTextTokens(tokenizerType, ids) {
-    // Currently, neither remote API can decode, but this may change in the future. Put this guard here to be safe
-    if (tokenizerType === tokenizers.API_CURRENT) {
-        return decodeTextTokens(tokenizers.NONE, ids);
-    }
-    if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
-        console.warn('This tokenizer type does not support decoding', tokenizerType);
-        return { text: '', chunks: [] };
-    }
     const model = resolveCodecTokenizerModel(tokenizerType);
     if (model === null) {
         console.warn('Unknown tokenizer type', tokenizerType);
@@ -1176,14 +1024,6 @@ export function decodeTextTokens(tokenizerType, ids) {
  */
 export async function decodeTextTokensAsync(tokenizerType, ids) {
     if (tokenizerType === tokenizers.NONE) {
-        return { text: '', chunks: [] };
-    }
-    // Currently, neither remote API can decode, but this may change in the future. Put this guard here to be safe
-    if (tokenizerType === tokenizers.API_CURRENT) {
-        return decodeTextTokensAsync(tokenizers.NONE, ids);
-    }
-    if (tokenizerType === tokenizers.API_TEXTGENERATIONWEBUI) {
-        console.warn('This tokenizer type does not support decoding', tokenizerType);
         return { text: '', chunks: [] };
     }
     const model = resolveCodecTokenizerModel(tokenizerType);
@@ -1204,20 +1044,6 @@ export async function decodeTextTokensAsync(tokenizerType, ids) {
 }
 
 export async function initTokenizers() {
-    TEXTGEN_TOKENIZERS.push(
-        textgen_types.OOBA,
-        textgen_types.TABBY,
-        textgen_types.KOBOLDCPP,
-        textgen_types.LLAMACPP,
-        textgen_types.VLLM,
-        textgen_types.APHRODITE,
-    );
-    eventSource.on(event_types.ONLINE_STATUS_CHANGED, async () => {
-        // Clear tokenizer warning when (re)connecting to an LLM backend that supports tokenization
-        if (main_api === 'textgenerationwebui' && TEXTGEN_TOKENIZERS.includes(textgen_settings.type)) {
-            sessionStorage.removeItem(TOKENIZER_WARNING_KEY);
-        }
-    });
     scheduleObsoleteTokenCacheCleanup();
     eventSource.on(event_types.CHAT_CHANGED, chatId => {
         getTokenCacheState(chatId);

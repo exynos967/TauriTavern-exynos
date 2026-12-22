@@ -48,7 +48,6 @@ use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_application::services::sync_automation_service::SyncAutomationService;
 use tt_application::services::tavern_helper_service::TavernHelperService;
-use tt_application::services::text_completion_service::TextCompletionService;
 use tt_application::services::theme_service::ThemeService;
 use tt_application::services::tokenization_service::TokenizationService;
 use tt_application::services::translate_service::TranslateService;
@@ -145,7 +144,6 @@ pub(crate) struct RuntimeServices {
 /// Outbound LLM, completion, metadata, search, proxy, TTS, and translate provider services.
 pub(crate) struct ProviderServices {
     pub(crate) chat_completion_service: Arc<ChatCompletionService>,
-    pub(crate) text_completion_service: Arc<TextCompletionService>,
     pub(crate) llm_connection_service: Arc<LlmConnectionService>,
     pub(crate) provider_metadata_service: Arc<ProviderMetadataService>,
     pub(crate) searxng_search_service: Arc<SearxngSearchService>,

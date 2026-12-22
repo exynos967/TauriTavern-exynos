@@ -1,5 +1,5 @@
-//! Streamed responses of model provider APIs. Server-sent events yield each `data` payload;
-//! newline-delimited JSON yields each line. Reading stops without error once `cancel` turns `true`.
+//! Streamed responses of model provider APIs. Server-sent events yield each `data` payload.
+//! Reading stops without error once `cancel` turns `true`.
 
 use std::future::Future;
 
@@ -38,28 +38,6 @@ where
         cancel,
     )
     .await
-}
-
-pub(crate) async fn consume_ndjson_until_cancelled<F>(
-    response: Response,
-    cancel: GenerationCancelReceiver,
-    mut on_line: F,
-) -> Result<(), DomainError>
-where
-    F: FnMut(&[u8]) -> Result<(), DomainError>,
-{
-    let consume = async {
-        let mut on_json_line = |line: &[u8]| {
-            if line.trim_ascii().is_empty() {
-                return Ok(());
-            }
-            on_line(line)
-        };
-        let rest = consume_lines(response, &mut on_json_line).await?;
-        // The last line may end without a line break.
-        on_json_line(&rest)
-    };
-    until_cancelled(consume, cancel).await
 }
 
 pub(crate) async fn consume_sse_response<F>(
@@ -356,27 +334,6 @@ mod tests {
 
         result.unwrap();
         assert_eq!(events, [b"a".to_vec(), b"b".to_vec()]);
-    }
-
-    #[tokio::test]
-    async fn ndjson_yields_each_line_across_chunk_boundaries() {
-        let (body, response) = delayed_body();
-        let (_stop, cancel) = tokio::sync::watch::channel(false);
-        let mut lines = Vec::new();
-
-        let read = consume_ndjson_until_cancelled(response, cancel, |line| {
-            lines.push(String::from_utf8(line.to_vec()).unwrap());
-            Ok(())
-        });
-        let write = async move {
-            // Split the 3-byte UTF-8 sequence for "好" (`e5 a5 bd`) across chunks.
-            body.send(b"{\"a\":1}\n{\"b\":\"\xe5").unwrap();
-            body.send(b"\xa5\xbd\"}\r\n\n{\"c\":3}").unwrap();
-        };
-        let (result, ()) = tokio::join!(read, write);
-
-        result.unwrap();
-        assert_eq!(lines, ["{\"a\":1}", "{\"b\":\"好\"}", "{\"c\":3}"]);
     }
 
     #[test]

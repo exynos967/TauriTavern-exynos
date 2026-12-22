@@ -8,10 +8,8 @@ import {
     characters,
     animateChatScrollTop,
     online_status,
-    main_api,
     isConnectionValidationSuspended,
     is_send_press,
-    max_context,
     saveSettingsDebounced,
     active_group,
     active_character,
@@ -22,6 +20,7 @@ import {
     selectCharacterById,
     setCharacterPopupOpen,
     setChatHistoryOpen,
+    event_types,
     eventSource,
     menu_type,
     substituteParams,
@@ -52,13 +51,11 @@ import {
 import { debounce, getStringHash, isValidUrl } from './utils.js';
 import { chat_completion_sources, oai_settings, POLLINATIONS_ENDPOINT } from './openai.js';
 import { getTokenCountAsync, getTokenCountsAsync } from './tokenizers.js';
-import { textgen_types, textgenerationwebui_settings as textgen_settings, getTextGenServer } from './textgen-settings.js';
 import { debounce_timeout, SWIPE_SOURCE } from './constants.js';
 
 import { Popup } from './popup.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getCurrentUserHandle } from './user.js';
-import { kai_settings } from './kai-settings.js';
 import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 var RPanelPin = document.getElementById('rm_button_panel_pin');
@@ -277,7 +274,7 @@ export async function RA_CountCharTokens() {
     }
 
     // Warn if total tokens exceeds the limit of half the max context
-    const tokenLimit = Math.max(((main_api !== 'openai' ? max_context : oai_settings.openai_max_context) / 2), 1024);
+    const tokenLimit = Math.max((oai_settings.openai_max_context / 2), 1024);
     const showWarning = (total_tokens > tokenLimit);
     $('#result_info_total_tokens').text(total_tokens);
     $('#result_info_permanent_tokens').text(permanent_tokens);
@@ -401,9 +398,9 @@ function RA_checkOnlineStatus() {
         }
     }
 }
-//Auto-connect to API (when set to kobold, API URL exists, and auto_connect is true)
+//Auto-connect to Chat Completion API when auto_connect is true
 
-function RA_autoconnect(PrevApi) {
+function RA_autoconnect() {
     // secrets.js or script.js not loaded
     if (SECRET_KEYS === undefined || online_status === undefined) {
         setTimeout(RA_autoconnect, 100);
@@ -413,71 +410,41 @@ function RA_autoconnect(PrevApi) {
         return;
     }
     if (online_status === 'no_connection' && power_user.auto_connect) {
-        switch (main_api) {
-            case 'kobold':
-                if (kai_settings.api_server && isValidUrl(kai_settings.api_server)) {
-                    $('#api_button').trigger('click');
-                }
-                break;
-            case 'novel':
-                if (secret_state[SECRET_KEYS.NOVEL]) {
-                    $('#api_button_novel').trigger('click');
-                }
-                break;
-            case 'textgenerationwebui':
-                if ((textgen_settings.type === textgen_types.MANCER && secret_state[SECRET_KEYS.MANCER])
-                    || (textgen_settings.type === textgen_types.TOGETHERAI && secret_state[SECRET_KEYS.TOGETHERAI])
-                    || (textgen_settings.type === textgen_types.INFERMATICAI && secret_state[SECRET_KEYS.INFERMATICAI])
-                    || (textgen_settings.type === textgen_types.DREAMGEN && secret_state[SECRET_KEYS.DREAMGEN])
-                    || (textgen_settings.type === textgen_types.OPENROUTER && secret_state[SECRET_KEYS.OPENROUTER])
-                    || (textgen_settings.type === textgen_types.FEATHERLESS && secret_state[SECRET_KEYS.FEATHERLESS])
-                ) {
-                    $('#api_button_textgenerationwebui').trigger('click');
-                }
-                else if (isValidUrl(getTextGenServer())) {
-                    $('#api_button_textgenerationwebui').trigger('click');
-                }
-                break;
-            case 'openai':
-                if (((secret_state[SECRET_KEYS.OPENAI] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI)
-                    || (secret_state[SECRET_KEYS.OPENCODE] && oai_settings.chat_completion_source == chat_completion_sources.OPENCODE)
-                    || ((secret_state[SECRET_KEYS.CLAUDE] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.CLAUDE)
-                    || (secret_state[SECRET_KEYS.OPENROUTER] && oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER)
-                    || (secret_state[SECRET_KEYS.AI21] && oai_settings.chat_completion_source == chat_completion_sources.AI21)
-                    || (secret_state[SECRET_KEYS.MAKERSUITE] && oai_settings.chat_completion_source == chat_completion_sources.MAKERSUITE)
-                    || (secret_state[SECRET_KEYS.VERTEXAI] && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'express')
-                    || (secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT] && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full')
-                    || (secret_state[SECRET_KEYS.MISTRALAI] && oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI)
-                    || (secret_state[SECRET_KEYS.COHERE] && oai_settings.chat_completion_source == chat_completion_sources.COHERE)
-                    || (secret_state[SECRET_KEYS.PERPLEXITY] && oai_settings.chat_completion_source == chat_completion_sources.PERPLEXITY)
-                    || (secret_state[SECRET_KEYS.GROQ] && oai_settings.chat_completion_source == chat_completion_sources.GROQ)
-                    || (secret_state[SECRET_KEYS.CHUTES] && oai_settings.chat_completion_source == chat_completion_sources.CHUTES)
-                    || (secret_state[SECRET_KEYS.SILICONFLOW] && oai_settings.chat_completion_source == chat_completion_sources.SILICONFLOW)
-                    || (secret_state[SECRET_KEYS.ELECTRONHUB] && oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB)
-                    || (secret_state[SECRET_KEYS.NANOGPT] && oai_settings.chat_completion_source == chat_completion_sources.NANOGPT)
-                    || (secret_state[SECRET_KEYS.DEEPSEEK] && oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK)
-                    || (secret_state[SECRET_KEYS.XAI] && oai_settings.chat_completion_source == chat_completion_sources.XAI)
-                    || (secret_state[SECRET_KEYS.AIMLAPI] && oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI)
-                    || (secret_state[SECRET_KEYS.MOONSHOT] && oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT)
-                    || (secret_state[SECRET_KEYS.FIREWORKS] && oai_settings.chat_completion_source == chat_completion_sources.FIREWORKS)
-                    || (secret_state[SECRET_KEYS.COMETAPI] && oai_settings.chat_completion_source == chat_completion_sources.COMETAPI)
-                    || (secret_state[SECRET_KEYS.ZAI] && oai_settings.chat_completion_source == chat_completion_sources.ZAI)
-                    || ((secret_state[SECRET_KEYS.POLLINATIONS] || oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.ANONYMOUS) && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS)
-                    || (secret_state[SECRET_KEYS.WORKERS_AI] && oai_settings.chat_completion_source == chat_completion_sources.WORKERS_AI)
-                    || (secret_state[SECRET_KEYS.MINIMAX] && oai_settings.chat_completion_source == chat_completion_sources.MINIMAX)
-                    || (secret_state[SECRET_KEYS.AWS_BEDROCK] && oai_settings.chat_completion_source == chat_completion_sources.AWS_BEDROCK)
-                    || (isValidUrl(oai_settings.custom_url) && oai_settings.chat_completion_source == chat_completion_sources.CUSTOM)
-                    || (secret_state[SECRET_KEYS.AZURE_OPENAI] && oai_settings.chat_completion_source == chat_completion_sources.AZURE_OPENAI)
-                ) {
-                    $('#api_button_openai').trigger('click');
-                }
-                break;
+        if (((secret_state[SECRET_KEYS.OPENAI] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI)
+            || (secret_state[SECRET_KEYS.OPENCODE] && oai_settings.chat_completion_source == chat_completion_sources.OPENCODE)
+            || ((secret_state[SECRET_KEYS.CLAUDE] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.CLAUDE)
+            || (secret_state[SECRET_KEYS.OPENROUTER] && oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER)
+            || (secret_state[SECRET_KEYS.AI21] && oai_settings.chat_completion_source == chat_completion_sources.AI21)
+            || (secret_state[SECRET_KEYS.MAKERSUITE] && oai_settings.chat_completion_source == chat_completion_sources.MAKERSUITE)
+            || (secret_state[SECRET_KEYS.VERTEXAI] && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'express')
+            || (secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT] && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full')
+            || (secret_state[SECRET_KEYS.MISTRALAI] && oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI)
+            || (secret_state[SECRET_KEYS.COHERE] && oai_settings.chat_completion_source == chat_completion_sources.COHERE)
+            || (secret_state[SECRET_KEYS.PERPLEXITY] && oai_settings.chat_completion_source == chat_completion_sources.PERPLEXITY)
+            || (secret_state[SECRET_KEYS.GROQ] && oai_settings.chat_completion_source == chat_completion_sources.GROQ)
+            || (secret_state[SECRET_KEYS.CHUTES] && oai_settings.chat_completion_source == chat_completion_sources.CHUTES)
+            || (secret_state[SECRET_KEYS.SILICONFLOW] && oai_settings.chat_completion_source == chat_completion_sources.SILICONFLOW)
+            || (secret_state[SECRET_KEYS.ELECTRONHUB] && oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB)
+            || (secret_state[SECRET_KEYS.NANOGPT] && oai_settings.chat_completion_source == chat_completion_sources.NANOGPT)
+            || (secret_state[SECRET_KEYS.DEEPSEEK] && oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK)
+            || (secret_state[SECRET_KEYS.XAI] && oai_settings.chat_completion_source == chat_completion_sources.XAI)
+            || (secret_state[SECRET_KEYS.AIMLAPI] && oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI)
+            || (secret_state[SECRET_KEYS.MOONSHOT] && oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT)
+            || (secret_state[SECRET_KEYS.FIREWORKS] && oai_settings.chat_completion_source == chat_completion_sources.FIREWORKS)
+            || (secret_state[SECRET_KEYS.COMETAPI] && oai_settings.chat_completion_source == chat_completion_sources.COMETAPI)
+            || (secret_state[SECRET_KEYS.ZAI] && oai_settings.chat_completion_source == chat_completion_sources.ZAI)
+            || ((secret_state[SECRET_KEYS.POLLINATIONS] || oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.ANONYMOUS) && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS)
+            || (secret_state[SECRET_KEYS.WORKERS_AI] && oai_settings.chat_completion_source == chat_completion_sources.WORKERS_AI)
+            || (secret_state[SECRET_KEYS.MINIMAX] && oai_settings.chat_completion_source == chat_completion_sources.MINIMAX)
+            || (secret_state[SECRET_KEYS.AWS_BEDROCK] && oai_settings.chat_completion_source == chat_completion_sources.AWS_BEDROCK)
+            || (isValidUrl(oai_settings.custom_url) && oai_settings.chat_completion_source == chat_completion_sources.CUSTOM)
+            || (secret_state[SECRET_KEYS.AZURE_OPENAI] && oai_settings.chat_completion_source == chat_completion_sources.AZURE_OPENAI)
+        ) {
+            $('#api_button_openai').trigger('click');
         }
 
         if (!connection_made) {
             retry_delay = Math.min(retry_delay * 2, 30000); // double retry delay up to to 30 secs
-            // console.log('connection attempts: ' + RA_AC_retries + ' delay: ' + (retry_delay / 1000) + 's');
-            // setTimeout(RA_autoconnect, retry_delay);
         }
     }
 }
@@ -532,6 +499,8 @@ const saveUserInputDebounced = debounce(saveUserInput);
  * @param {JQuery} $elmnt - The element to make draggable.
  */
 export function dragElement($elmnt) {
+    if (!$elmnt?.length) return;
+
     let actionType = null; // "drag" or "resize"
     let isMouseDown = false;
 
@@ -540,6 +509,7 @@ export function dragElement($elmnt) {
         maxX, maxY, winHeight, winWidth;
 
     const elmntName = $elmnt.attr('id');
+    if (!elmntName) return;
     const elmntNameEscaped = $.escapeSelector(elmntName);
     const $elmntHeader = $(`#${elmntNameEscaped}header`);
 
@@ -726,7 +696,6 @@ export async function initMovingUI() {
             if (!isMobile() && power_user.movingUI === true) {
                 dragElement($('#floatingPrompt'));
                 dragElement($('#logprobsViewer'));
-                dragElement($('#cfgConfig'));
             }
         });
     }
@@ -763,12 +732,9 @@ export function initRossMods() {
         RA_autoconnect();
     }
 
-    $('#main_api').on('change', function () {
-        var PrevAPI = main_api;
-        setTimeout(() => RA_autoconnect(PrevAPI), 100);
-    });
-
-    $('#api_button').on('click', () => checkStatusDebounced());
+    const scheduleReconnectOnSecretChange = () => setTimeout(() => RA_autoconnect(), 100);
+    eventSource.on(event_types.SECRET_DELETED, scheduleReconnectOnSecretChange);
+    eventSource.on(event_types.SECRET_ROTATED, scheduleReconnectOnSecretChange);
 
     //toggle pin class when lock toggle clicked
     $(RPanelPin).on('click', function () {
@@ -1278,7 +1244,6 @@ export function initRossMods() {
                 .not('#left-nav-panel')
                 .not('#right-nav-panel')
                 .not('#floatingPrompt')
-                .not('#cfgConfig')
                 .not('#logprobsViewer')
                 .not('#movingDivs > div')
                 .is(':visible')) {
@@ -1287,7 +1252,6 @@ export function initRossMods() {
                     .not('#left-nav-panel')
                     .not('#right-nav-panel')
                     .not('#floatingPrompt')
-                    .not('#cfgConfig')
                     .not('#logprobsViewer')
                     .not('#movingDivs > div');
                 $(visibleDrawerContent).parent().find('.drawer-icon').trigger('click');
@@ -1301,11 +1265,6 @@ export function initRossMods() {
 
             if ($('#WorldInfo').is(':visible')) {
                 $('#WIDrawerIcon').trigger('click');
-                return;
-            }
-
-            if ($('#cfgConfig').is(':visible')) {
-                $('#CFGClose').trigger('click');
                 return;
             }
 

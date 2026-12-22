@@ -1,6 +1,6 @@
 import { DOMPurify, Fuse } from '../../../lib.js';
 
-import { activateSendButtons, deactivateSendButtons, event_types, eventSource, main_api, online_status, saveSettingsDebounced, withConnectionValidationSuspended } from '../../../script.js';
+import { activateSendButtons, deactivateSendButtons, event_types, eventSource, online_status, saveSettingsDebounced, withConnectionValidationSuspended } from '../../../script.js';
 import { extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
@@ -69,22 +69,13 @@ const CC_COMMANDS = [
     'regex-preset',
 ];
 
-const TC_COMMANDS = [
-    'api',
-    'preset',
-    'api-url',
-    'model',
+const LEGACY_TC_FIELDS = [
     'sysprompt',
     'sysprompt-state',
     'instruct',
     'context',
     'instruct-state',
     'tokenizer',
-    'stop-strings',
-    'start-reply-with',
-    'reasoning-template',
-    'secret-id',
-    'regex-preset',
 ];
 
 const FANCY_NAMES = {
@@ -94,12 +85,6 @@ const FANCY_NAMES = {
     'preset': 'Settings Preset',
     'model': 'Model',
     'proxy': 'Proxy Preset',
-    'sysprompt-state': 'Use System Prompt',
-    'sysprompt': 'System Prompt Name',
-    'instruct-state': 'Instruct Mode',
-    'instruct': 'Instruct Template',
-    'context': 'Context Template',
-    'tokenizer': 'Tokenizer',
     'stop-strings': 'Custom Stopping Strings',
     'start-reply-with': 'Start Reply With',
     'reasoning-template': 'Reasoning Template',
@@ -107,6 +92,28 @@ const FANCY_NAMES = {
     'secret-id': 'Secret',
     'regex-preset': 'Regex Preset',
 };
+
+/**
+ * Checks whether a persisted profile/model target belongs to removed Text Completion mode.
+ * @param {ConnectionProfile|LlmModelTarget|null|undefined} item
+ * @returns {boolean}
+ */
+function isLegacyTextCompletionItem(item) {
+    return item?.mode === 'tc';
+}
+
+/**
+ * Notifies the user that a legacy Text Completion profile cannot be applied.
+ * @param {ConnectionProfile|LlmModelTarget|null|undefined} item
+ */
+function notifyLegacyTextCompletionUnsupported(item) {
+    const label = item?.name ? `"${item.name}"` : '';
+    toastr.warning(
+        t`Text Completion is no longer supported. Legacy profile ${label} was skipped.`.trim(),
+        t`Connection Manager`,
+        { preventDuplicates: true },
+    );
+}
 
 /**
  * A wrapper for the connection manager spinner.
@@ -172,7 +179,9 @@ function getNamedArguments(args = {}) {
 /** @type {() => SlashCommandEnumValue[]} */
 const profilesProvider = () => [
     new SlashCommandEnumValue(NONE),
-    ...extension_settings.connectionManager.profiles.map(p => new SlashCommandEnumValue(p.name, null, enumTypes.name, enumIcons.server)),
+    ...extension_settings.connectionManager.profiles
+        .filter(p => !isLegacyTextCompletionItem(p))
+        .map(p => new SlashCommandEnumValue(p.name, null, enumTypes.name, enumIcons.server)),
 ];
 
 /**
@@ -331,7 +340,10 @@ function getSelectedItem() {
  */
 function getSelectedOptionValue() {
     const selected = getSelectedItem();
-    return selected ? makeItemOptionValue(selected.kind, selected.item.id) : '';
+    if (!selected || isLegacyTextCompletionItem(selected.item)) {
+        return '';
+    }
+    return makeItemOptionValue(selected.kind, selected.item.id);
 }
 
 /**
@@ -353,44 +365,51 @@ function normalizeConnectionManagerSettings() {
  * @returns {ConnectionProfile|null} Best match or null
  */
 function findProfileByName(value) {
-    // Try to find exact match
-    const profile = extension_settings.connectionManager.profiles.find(p => p.name === value);
-
-    if (profile) {
-        return profile;
+    const activeProfiles = extension_settings.connectionManager.profiles.filter(p => !isLegacyTextCompletionItem(p));
+    const exactActive = activeProfiles.find(p => p.name === value);
+    if (exactActive) {
+        return exactActive;
     }
 
-    // Try to find fuzzy match
-    const fuse = new Fuse(extension_settings.connectionManager.profiles, { keys: ['name'] });
-    const results = fuse.search(value);
-
-    if (results.length === 0) {
-        return null;
+    const exactLegacy = extension_settings.connectionManager.profiles.find(p => p.name === value);
+    if (exactLegacy) {
+        return exactLegacy;
     }
 
-    const bestMatch = results[0];
-    return bestMatch.item;
+    // Try to find fuzzy match among active profiles first, then legacy profiles so callers can notify clearly.
+    for (const candidates of [activeProfiles, extension_settings.connectionManager.profiles]) {
+        if (candidates.length === 0) continue;
+        const fuse = new Fuse(candidates, { keys: ['name'] });
+        const results = fuse.search(value);
+        if (results.length > 0) {
+            return results[0].item;
+        }
+    }
+
+    return null;
 }
 
 /**
  * Reads the connection profile from the commands.
- * @param {string} mode Mode of the connection profile
  * @param {ConnectionProfile} profile Connection profile
  * @param {boolean} [cleanUp] Whether to clean up the profile
  */
-async function readProfileFromCommands(mode, profile, cleanUp = false) {
-    const commands = mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
-    const opposingCommands = mode === 'cc' ? TC_COMMANDS : CC_COMMANDS;
+async function readProfileFromCommands(profile, cleanUp = false) {
     const excludeList = Array.isArray(profile.exclude) ? profile.exclude : [];
-    for (const command of commands) {
+    for (const command of CC_COMMANDS) {
         try {
             if (excludeList.includes(command)) {
                 continue;
             }
 
+            const slashCommand = SlashCommandParser.commands[command];
+            if (!slashCommand) {
+                continue;
+            }
+
             const allowEmpty = ALLOW_EMPTY.includes(command);
             const args = getNamedArguments();
-            const result = await SlashCommandParser.commands[command].callback(args, '');
+            const result = await slashCommand.callback(args, '');
             if (result || (allowEmpty && result === '')) {
                 profile[command] = result;
                 continue;
@@ -401,17 +420,8 @@ async function readProfileFromCommands(mode, profile, cleanUp = false) {
     }
 
     if (cleanUp) {
-        for (const command of commands) {
-            if (command.endsWith('-state') && profile[command] === 'false') {
-                delete profile[command.replace('-state', '')];
-            }
-        }
-        for (const command of opposingCommands) {
-            if (commands.includes(command)) {
-                continue;
-            }
-
-            delete profile[command];
+        for (const legacyField of LEGACY_TC_FIELDS) {
+            delete profile[legacyField];
         }
     }
 }
@@ -499,22 +509,15 @@ function applyModelTargetAdapterHints(target) {
  * @returns {Promise<void>}
  */
 async function readModelTargetFromCommands(target) {
-    const mode = main_api === 'openai' ? 'cc' : 'tc';
-
     target.schemaVersion = MODEL_TARGET_SCHEMA_VERSION;
     target.kind = MODEL_TARGET_KIND;
-    target.mode = mode;
+    target.mode = 'cc';
     target.api = await requireManagedCommand('api');
 
-    if (mode === 'cc') {
-        setOptionalField(target, 'custom-api-format', await executeManagedCommand('custom-api-format'));
-        if (modelTargetSupportsReverseProxy(target)) {
-            setOptionalField(target, 'proxy', await executeManagedCommand('proxy'));
-        } else {
-            delete target.proxy;
-        }
+    setOptionalField(target, 'custom-api-format', await executeManagedCommand('custom-api-format'));
+    if (modelTargetSupportsReverseProxy(target)) {
+        setOptionalField(target, 'proxy', await executeManagedCommand('proxy'));
     } else {
-        delete target['custom-api-format'];
         delete target.proxy;
     }
 
@@ -605,14 +608,13 @@ function removeExcludedProfileFields(profile) {
  * @returns {Promise<ConnectionProfile>}
  */
 async function createConnectionProfileSnapshot() {
-    const mode = main_api === 'openai' ? 'cc' : 'tc';
     const profile = {
         id: uuidv4(),
-        mode,
+        mode: 'cc',
         exclude: [],
     };
 
-    await readProfileFromCommands(mode, profile);
+    await readProfileFromCommands(profile);
     return profile;
 }
 
@@ -631,7 +633,7 @@ async function createModelTarget(name) {
         schemaVersion: MODEL_TARGET_SCHEMA_VERSION,
         kind: MODEL_TARGET_KIND,
         id: uuidv4(),
-        mode: main_api === 'openai' ? 'cc' : 'tc',
+        mode: 'cc',
         name: String(name),
     };
 
@@ -863,11 +865,15 @@ function assertModelTargetCanApply(target) {
 /**
  * Applies a model target without changing preset or prompt-formatting settings.
  * @param {LlmModelTarget} target Model target
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 async function applyModelTarget(target) {
     if (!target) {
-        return;
+        return false;
+    }
+    if (isLegacyTextCompletionItem(target)) {
+        notifyLegacyTextCompletionUnsupported(target);
+        return false;
     }
     assertModelTargetCanApply(target);
 
@@ -929,6 +935,7 @@ async function applyModelTarget(target) {
         if (applicationVersion === profileApplicationVersion) {
             connectCurrentApi();
         }
+        return true;
     })();
 
     profileApplicationQueue = application.catch(() => {});
@@ -938,11 +945,15 @@ async function applyModelTarget(target) {
 /**
  * Applies the connection profile.
  * @param {ConnectionProfile} profile Connection profile
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 async function applyConnectionProfile(profile) {
     if (!profile) {
-        return;
+        return false;
+    }
+    if (isLegacyTextCompletionItem(profile)) {
+        notifyLegacyTextCompletionUnsupported(profile);
+        return false;
     }
 
     // Abort in-flight replay work and let the queued latest application own the final validation.
@@ -956,14 +967,12 @@ async function applyConnectionProfile(profile) {
             throw new Error('Profile application aborted');
         }
 
-        const mode = profile.mode;
-        const commands = mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
         const spinner = new ConnectionManagerSpinner();
         spinner.start();
 
         try {
             await withConnectionValidationSuspended('Connection profile application', async () => {
-                for (const command of commands) {
+                for (const command of CC_COMMANDS) {
                     if (spinner.isAborted() || applicationVersion !== profileApplicationVersion) {
                         throw new Error('Profile application aborted');
                     }
@@ -979,6 +988,11 @@ async function applyConnectionProfile(profile) {
                         continue;
                     }
 
+                    const slashCommand = SlashCommandParser.commands[command];
+                    if (!slashCommand) {
+                        continue;
+                    }
+
                     try {
                         const commandArgs = allowEmpty ? { force: 'true' } : {};
                         if (command === 'api-url') {
@@ -986,7 +1000,7 @@ async function applyConnectionProfile(profile) {
                             commandArgs.connect = 'false';
                         }
                         const args = getNamedArguments(commandArgs);
-                        await SlashCommandParser.commands[command].callback(args, argument);
+                        await slashCommand.callback(args, argument);
                     } catch (error) {
                         console.error(`Failed to execute command: ${command} ${argument}`, error);
                     }
@@ -1000,6 +1014,7 @@ async function applyConnectionProfile(profile) {
             // Validate only after all profile fields, including custom format and secret id, have settled.
             connectCurrentApi();
         }
+        return true;
     })();
 
     // Keep later applications queued even when an older replay is aborted or fails.
@@ -1013,8 +1028,8 @@ async function applyConnectionProfile(profile) {
  * @returns {Promise<void>}
  */
 async function updateConnectionProfile(profile) {
-    profile.mode = main_api === 'openai' ? 'cc' : 'tc';
-    await readProfileFromCommands(profile.mode, profile, true);
+    profile.mode = 'cc';
+    await readProfileFromCommands(profile, true);
 }
 
 /**
@@ -1084,7 +1099,7 @@ function renderConnectionProfiles(profiles) {
 
     const profileGroup = document.createElement('optgroup');
     profileGroup.label = t`Connection Profiles`;
-    for (const profile of extension_settings.connectionManager.profiles.slice().sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const profile of extension_settings.connectionManager.profiles.filter(p => !isLegacyTextCompletionItem(p)).sort((a, b) => a.name.localeCompare(b.name))) {
         const value = makeItemOptionValue(CONNECTION_ITEM_KIND.PROFILE, profile.id);
         const option = document.createElement('option');
         option.value = value;
@@ -1098,7 +1113,7 @@ function renderConnectionProfiles(profiles) {
 
     const modelTargetGroup = document.createElement('optgroup');
     modelTargetGroup.label = t`Models`;
-    for (const target of extension_settings.connectionManager.modelTargets.slice().sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const target of extension_settings.connectionManager.modelTargets.filter(t => !isLegacyTextCompletionItem(t)).sort((a, b) => a.name.localeCompare(b.name))) {
         const value = makeItemOptionValue(CONNECTION_ITEM_KIND.MODEL_TARGET, target.id);
         const option = document.createElement('option');
         option.value = value;
@@ -1121,11 +1136,18 @@ async function renderDetailsContent(detailsContent) {
         return;
     }
     const selected = getSelectedItem();
+    if (selected && isLegacyTextCompletionItem(selected.item)) {
+        detailsContent.textContent = t`Text Completion is no longer supported for this legacy profile.`;
+        return;
+    }
     if (selected?.kind === CONNECTION_ITEM_KIND.PROFILE) {
         const profileForDisplay = makeFancyProfile(selected.item);
         const templateParams = { profile: profileForDisplay };
         if (Array.isArray(selected.item.exclude) && selected.item.exclude.length > 0) {
-            templateParams.omitted = selected.item.exclude.map(e => FANCY_NAMES[e]).join(', ');
+            const omitted = selected.item.exclude.map(e => FANCY_NAMES[e]).filter(Boolean).join(', ');
+            if (omitted) {
+                templateParams.omitted = omitted;
+            }
         }
         const template = await renderExtensionTemplateAsync(MODULE_NAME, 'view', templateParams);
         detailsContent.innerHTML = template;
@@ -1354,7 +1376,8 @@ export async function init() {
         if (!profiles) {
             return;
         }
-        const hasSelection = Boolean(getSelectedItem());
+        const selected = getSelectedItem();
+        const hasSelection = Boolean(selected && !isLegacyTextCompletionItem(selected.item));
         const profileSpecificButtons = ['update_connection_profile', 'edit_connection_profile', 'reload_connection_profile', 'delete_connection_profile'];
         profileSpecificButtons.forEach(id => document.getElementById(id)?.classList.toggle('disabled', !hasSelection));
     }
@@ -1370,6 +1393,12 @@ export async function init() {
         }
 
         const selectedRef = parseItemOptionValue(selectedOption.value);
+        const selected = resolveItemRef(selectedRef);
+        if (selected && isLegacyTextCompletionItem(selected.item)) {
+            notifyLegacyTextCompletionUnsupported(selected.item);
+            return;
+        }
+
         setSelectedItemRef(selectedRef);
         saveSettingsDebounced();
         if (detailsContent) {
@@ -1384,18 +1413,21 @@ export async function init() {
             return;
         }
 
-        const selected = resolveItemRef(selectedRef);
         if (!selected) {
             console.log(`Connection Manager item not found: ${selectedRef.kind}:${selectedRef.id}`);
             return;
         }
 
         if (selected.kind === CONNECTION_ITEM_KIND.PROFILE) {
-            await applyConnectionProfile(selected.item);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
+            const applied = await applyConnectionProfile(selected.item);
+            if (applied) {
+                await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
+            }
         } else if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-            await applyModelTarget(selected.item);
-            await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
+            const applied = await applyModelTarget(selected.item);
+            if (applied) {
+                await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
+            }
         }
     }
 
@@ -1430,14 +1462,22 @@ export async function init() {
                     console.log('No profile selected');
                     return;
                 }
+                if (isLegacyTextCompletionItem(selected.item)) {
+                    notifyLegacyTextCompletionUnsupported(selected.item);
+                    return;
+                }
                 if (selected.kind === CONNECTION_ITEM_KIND.PROFILE) {
-                    await applyConnectionProfile(selected.item);
-                    await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
-                    toastr.success(t`Connection profile reloaded`, '', { timeOut: 1500 });
+                    const applied = await applyConnectionProfile(selected.item);
+                    if (applied) {
+                        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
+                        toastr.success(t`Connection profile reloaded`, '', { timeOut: 1500 });
+                    }
                 } else if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-                    await applyModelTarget(selected.item);
-                    await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
-                    toastr.success(t`Model reloaded`, '', { timeOut: 1500 });
+                    const applied = await applyModelTarget(selected.item);
+                    if (applied) {
+                        await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
+                        toastr.success(t`Model reloaded`, '', { timeOut: 1500 });
+                    }
                 }
                 if (detailsContent) {
                     await renderDetailsContent(detailsContent);
@@ -1548,8 +1588,7 @@ export async function init() {
                 }
 
                 const sortByViewOrder = (a, b) => Object.keys(FANCY_NAMES).indexOf(a) - Object.keys(FANCY_NAMES).indexOf(b);
-                const commands = profile.mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
-                const settings = commands.slice().sort(sortByViewOrder).reduce((acc, command) => {
+                const settings = CC_COMMANDS.slice().sort(sortByViewOrder).reduce((acc, command) => {
                     const fancyName = FANCY_NAMES[command];
                     acc[fancyName] = !profile.exclude.includes(command);
                     return acc;
@@ -1580,7 +1619,7 @@ export async function init() {
 
                 const newExcludeList = template.find('input[name="exclude"]:not(:checked)').map(function () {
                     return Object.entries(FANCY_NAMES).find(x => x[1] === String($(this).val()))?.[0];
-                }).get();
+                }).get().filter(Boolean);
 
                 const oldProfile = structuredClone(profile);
                 if (newExcludeList.length !== profile.exclude.length || !newExcludeList.every(e => profile.exclude.includes(e))) {
@@ -1682,9 +1721,17 @@ export async function init() {
             if (!profile) {
                 return '';
             }
+            if (isLegacyTextCompletionItem(profile)) {
+                notifyLegacyTextCompletionUnsupported(profile);
+                return '';
+            }
 
             await ensureUiMounted();
-            profiles.selectedIndex = Array.from(profiles.options).findIndex(o => o.value === makeItemOptionValue(CONNECTION_ITEM_KIND.PROFILE, profile.id));
+            const optionIndex = Array.from(profiles.options).findIndex(o => o.value === makeItemOptionValue(CONNECTION_ITEM_KIND.PROFILE, profile.id));
+            if (optionIndex === -1) {
+                return '';
+            }
+            profiles.selectedIndex = optionIndex;
             profiles.dispatchEvent(new Event('change'));
 
             if (!isFalseBoolean(String(args?.await))) {
@@ -1706,7 +1753,11 @@ export async function init() {
         name: 'profile-list',
         helpString: 'List all connection profile names.',
         returns: 'list of profile names',
-        callback: () => JSON.stringify(extension_settings.connectionManager.profiles.map(p => p.name)),
+        callback: () => JSON.stringify(
+            extension_settings.connectionManager.profiles
+                .filter(p => !isLegacyTextCompletionItem(p))
+                .map(p => p.name),
+        ),
     }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({

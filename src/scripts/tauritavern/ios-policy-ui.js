@@ -1,5 +1,4 @@
 import { getActiveIosPolicyActivationReport } from './ios-policy.js';
-import { syncMainApiOptionParking } from '../../tauri/main/adapters/st/host-availability.js';
 import { resolveTemplateContainer } from '../templates.js';
 import { onDrawerHydrated } from '../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
@@ -167,8 +166,6 @@ export function applyIosPolicyUiProjection() {
             hideElement(requireElement('#bg_chat_hint'));
         });
     }
-
-    syncMainApiOptionParking();
 
     const style = ensureStyleElement();
     style.textContent = cssRules.join('\n');

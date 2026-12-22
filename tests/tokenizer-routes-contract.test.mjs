@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { getSillyTavernLocale } from '../src/tauri/main/adapters/st/sillytavern-i18n.js';
 import {
     LOCAL_TOKENIZER_MODELS,
     computeOpenAiLogitBias,
@@ -11,7 +10,6 @@ import {
     countTextTokens,
     createTokenizerIpc,
     decodeTokens,
-    encodeRemoteTextgenTokens,
     encodeTokens,
     isLocalTokenizerModel,
 } from '../src/scripts/tauri/ipc/tokenizer-ipc.js';
@@ -244,30 +242,6 @@ test('Tokenizer encode/decode operational failures preserve upstream empty resul
             chunks: [],
             error: 'model unavailable',
         });
-    });
-});
-
-test('Remote text completion tokenization keeps the count and fails as upstream does', async () => {
-    let failure = null;
-    const calls = [];
-    const invokeFn = async (command, args) => {
-        assert.equal(command, 'encode_text_completion_tokens');
-        calls.push(args);
-        if (failure) {
-            throw failure;
-        }
-        return { count: 2, ids: [15043, 3186] };
-    };
-    const params = { text: 'Hello world', api_type: 'koboldcpp', url: 'http://127.0.0.1:5001' };
-
-    const tokens = await encodeRemoteTextgenTokens(params, invokeFn);
-    assert.deepEqual(tokens, { count: 2, ids: [15043, 3186], fallback: false });
-    assert.deepEqual(calls[0], { dto: params, locale: getSillyTavernLocale() });
-
-    failure = { Unauthorized: 'KoboldCpp endpoint rejected the API key' };
-    await withSilencedConsole('warn', async () => {
-        const failed = await encodeRemoteTextgenTokens(params, invokeFn);
-        assert.deepEqual(failed, { error: true });
     });
 });
 

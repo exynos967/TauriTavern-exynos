@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 pub use tt_adapter_llm_observability::{
     LLM_API_LOG_EVENT, LlmApiLogStore, LoggingChatCompletionRepository,
-    LoggingTextCompletionRepository, preview_chat_completion_request,
+    preview_chat_completion_request,
 };
 
 pub fn new_tauri_llm_api_log_store<R: Runtime>(

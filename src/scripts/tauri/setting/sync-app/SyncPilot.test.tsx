@@ -312,6 +312,164 @@ test('sync scope summary shows the sensitive badge once a sensitive dataset is s
     expect(summary?.querySelector('code')?.textContent).toBe('Sensitive');
 });
 
+const LEGACY_SCOPE_CATALOG: SyncScopeDatasetCatalog = {
+    policyVersion: 3,
+    supportedDatasetIds: [
+        'settings.core',
+        'chat.character.history',
+        'preset.openai',
+        'preset.novelai',
+        'preset.textgen',
+        'preset.kobold',
+        'prompt.instruct',
+        'prompt.context',
+        'prompt.sysprompt',
+        'prompt.reasoning',
+    ],
+    defaultDatasetIds: ['settings.core', 'preset.openai', 'preset.textgen', 'prompt.instruct'],
+};
+
+const HIDDEN_LEGACY_IDS = [
+    'preset.novelai',
+    'preset.textgen',
+    'preset.kobold',
+    'prompt.instruct',
+    'prompt.context',
+    'prompt.sysprompt',
+];
+
+function mountLegacyScope(selection?: { policy_version: number; dataset_ids: string[] } | null): {
+    container: HTMLElement;
+    handle: SyncScopeHandle;
+} {
+    const container = createContainer();
+    let handle!: SyncScopeHandle;
+    act(() => {
+        handle = mountTauriTavernSyncScopeApp(container, {
+            catalog: LEGACY_SCOPE_CATALOG,
+            selection,
+            tr,
+        });
+    });
+    track(handle);
+    return { container, handle };
+}
+
+test('sync scope preserves legacy-only selections without expanding to defaults', async () => {
+    const user = userEvent.setup();
+    const { container, handle } = mountLegacyScope({
+        policy_version: 3,
+        dataset_ids: ['preset.textgen', 'prompt.instruct'],
+    });
+
+    // Opening and confirming immediately must keep the exact legacy selection.
+    expect(handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['preset.textgen', 'prompt.instruct'],
+    });
+    expect(container.querySelector('.tt-sync-scope-summary b')?.textContent).toBe('0 / 4');
+    expect(within(container).getByRole('status').textContent)
+        .toContain('Preserving legacy datasets for older devices (2)');
+    expect(within(container).queryByRole('button', { name: /^Other/ })).toBeNull();
+    for (const hiddenId of HIDDEN_LEGACY_IDS) {
+        expect(container.textContent).not.toContain(hiddenId);
+    }
+
+    // Adding a visible dataset and then deselecting it returns cleanly to the preserved legacy selection.
+    const openaiCheckbox = scopeCheckbox(container, /OpenAI presets/);
+    await user.click(openaiCheckbox);
+    expect(handle.getSelection().dataset_ids).toEqual(['preset.textgen', 'prompt.instruct', 'preset.openai']);
+    await user.click(openaiCheckbox);
+    expect(openaiCheckbox.checked).toBe(false);
+    expect(handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['preset.textgen', 'prompt.instruct'],
+    });
+});
+
+test('sync scope preserves hidden legacy datasets while editing visible selections', async () => {
+    const user = userEvent.setup();
+    const { container, handle } = mountLegacyScope({
+        policy_version: 3,
+        dataset_ids: ['chat.character.history', 'preset.textgen'],
+    });
+
+    expect(handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['chat.character.history', 'preset.textgen'],
+    });
+    expect(container.querySelector('.tt-sync-scope-summary b')?.textContent).toBe('1 / 4');
+    expect(within(container).getByRole('status').textContent)
+        .toContain('Preserving legacy datasets for older devices (1)');
+    expect(within(container).queryByRole('button', { name: /^Other/ })).toBeNull();
+    for (const hiddenId of HIDDEN_LEGACY_IDS) {
+        expect(container.textContent).not.toContain(hiddenId);
+    }
+
+    // Adding and removing visible datasets must keep the hidden legacy dataset untouched.
+    await user.click(scopeCheckbox(container, /OpenAI presets/));
+    expect(handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['chat.character.history', 'preset.textgen', 'preset.openai'],
+    });
+    await user.click(scopeCheckbox(container, /Character chats/));
+    expect(handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['preset.textgen', 'preset.openai'],
+    });
+    await user.click(scopeCheckbox(container, /OpenAI presets/));
+    expect(handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['preset.textgen'],
+    });
+
+    // Group toggle and presets also preserve existing hidden legacy IDs without adding unselected ones.
+    const presetsHeader = within(container).getByRole('button', { name: /^Presets & prompts/ });
+    await user.click(presetsHeader);
+    expect(handle.getSelection().dataset_ids).toEqual(['preset.textgen', 'preset.openai', 'prompt.reasoning']);
+    await user.click(presetsHeader);
+    expect(handle.getSelection().dataset_ids).toEqual(['preset.textgen']);
+
+    await user.click(within(container).getByRole('button', { name: 'Recommended' }));
+    expect(handle.getSelection().dataset_ids).toEqual(['settings.core', 'preset.openai', 'preset.textgen']);
+
+    await user.click(within(container).getByRole('button', { name: 'Full' }));
+    expect(handle.getSelection().dataset_ids).toEqual([
+        'settings.core',
+        'chat.character.history',
+        'preset.openai',
+        'prompt.reasoning',
+        'preset.textgen',
+    ]);
+});
+
+test('sync scope falls back to visible defaults when selection is empty or invalid', () => {
+    for (const selection of [
+        null,
+        { policy_version: 3, dataset_ids: [] },
+        { policy_version: 3, dataset_ids: ['bogus'] },
+    ]) {
+        const { container, handle } = mountLegacyScope(selection);
+        expect(handle.getSelection()).toEqual({
+            policy_version: 3,
+            dataset_ids: ['settings.core', 'preset.openai'],
+        });
+        expect(container.querySelector('.tt-sync-scope-summary b')?.textContent).toBe('2 / 4');
+        expect(within(container).queryByRole('status')).toBeNull();
+    }
+
+    // Hidden legacy IDs are preserved only when the full catalog actually supports them.
+    const unsupportedHidden = mountScope({
+        policy_version: 3,
+        dataset_ids: ['preset.textgen'],
+    });
+    expect(unsupportedHidden.handle.getSelection()).toEqual({
+        policy_version: 3,
+        dataset_ids: ['settings.core', 'chat.character.history'],
+    });
+    expect(within(unsupportedHidden.container).queryByRole('status')).toBeNull();
+});
+
 test('sync scope unmount clears the mount element', () => {
     const { container, handle } = mountScope(null);
     expect(container.innerHTML).not.toBe('');

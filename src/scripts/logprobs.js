@@ -501,8 +501,7 @@ function withVirtualWhitespace(text, span) {
  * or the logprobs data will be saved to the wrong message.
  *
  * Callers:
- * - Generate:onSuccess via saveLogprobsForActiveMessage, for non-streaming text completion
- * - StreamingProcessor:onFinishStreaming, for streaming text completion
+ * - StreamingProcessor:onFinishStreaming, for streaming chat completion
  * - sendOpenAIRequest, for non-streaming chat completion
  *
  * @param {TokenLogprobs[]} logprobs - array of logprobs data for each token
@@ -515,8 +514,8 @@ export function saveLogprobsForActiveMessage(logprobs, continueFrom) {
     }
 
     const api = getGeneratingApi();
-    if (api === 'novel') {
-        console.warn('NovelAI logprobs token-ID decoding is not supported because NovelAI text generation was removed from TauriTavern.');
+    if (api !== 'openai') {
+        console.warn(`[Logprobs] Unsupported generation API "${api}"; ignoring logprobs payload.`);
         return;
     }
 

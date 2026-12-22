@@ -10,7 +10,7 @@ TauriTavern runs the SillyTavern 1.19.1 frontend on a Rust backend, as a native 
 
 ## How it differs from SillyTavern
 
-- **Chat Completion only.** The API selector `#main_api` is fixed to Chat Completion and the Text Completion APIs are hidden. Requests are built from the Chat Completion preset's Prompt Manager; the instruct and context templates in Advanced Formatting apply only to Text Completion.
+- **Chat Completion only.** Requests are built from the Chat Completion preset's Prompt Manager.
 - **No Node server or unsandboxed third-party JS extensions.** Server plugins and arbitrary third-party SillyTavern JS extensions do not run here. Built-in extensions run in the page, while community EJS templates, floor HTML cards and background scripts run in TauriTavern's native QuickJS/sandbox runtimes (tt-extensions skill).
 - **Platform features.** A movable data directory (desktop, needs a restart), LAN Sync and TT-Sync between devices, a one-time native approval for each custom API endpoint, and features turned off by policy in iOS TestFlight builds. The tt-docs skill has a document for each.
 - **This assistant lives in the Advanced Formatting drawer.** The real Advanced Formatting settings sit behind it.
@@ -39,7 +39,7 @@ Each top bar drawer is a `.drawer` holding a `.drawer-toggle` and a `.drawer-con
 |---|---|---|---|
 | AI Response Configuration | `#ai-config-button` | `#left-nav-panel` | Chat Completion presets (`#settings_preset_openai`), response length (`#openai_max_tokens`) and sampling, the Prompt Manager (`#completion_prompt_manager`) |
 | API Connections | `#sys-settings-button` | `#rm_api_block` | Connection profiles (`#connection_profiles`), source (`#chat_completion_source`), API key, endpoint, model, Connect (`#api_button_openai`), Test (`#test_api_button`) |
-| Advanced Formatting | `#advanced-formatting-button` | `#AdvancedFormatting` | This assistant; behind it the context, instruct, system prompt, tokenizer and reasoning settings |
+| Advanced Formatting | `#advanced-formatting-button` | `#AdvancedFormatting` | This assistant; behind it the tokenizer, formatting and reasoning settings |
 | World Info | `#WI-SP-button` | `#WorldInfo` | Active global lorebooks (`#world_info`), the lorebook editor (`#world_editor_select`) |
 | User Settings | `#user-settings-button` | `#user-settings-block` | Language (`#ui_language_select`), settings search (`#settingsSearch`), theme and interface options, the TauriTavern settings button (`#tauritavern_settings_button`) |
 | Backgrounds | `#backgrounds-button` | `#Backgrounds` | Chat backgrounds |

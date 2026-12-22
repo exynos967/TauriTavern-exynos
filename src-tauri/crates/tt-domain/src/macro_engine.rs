@@ -278,17 +278,6 @@ impl MacroEngine {
             ("maxprompttokens", "maxprompt"),
             ("maxcontexttokens", "maxcontext"),
             ("maxresponsetokens", "maxresponse"),
-            ("instructuserprefix", "instructinput"),
-            ("instructassistantprefix", "instructoutput"),
-            ("instructassistantsuffix", "instructseparator"),
-            ("instructfirstassistantprefix", "instructfirstoutput"),
-            ("instructfirstoutputprefix", "instructfirstoutput"),
-            ("instructlastassistantprefix", "instructlastoutput"),
-            ("instructlastoutputprefix", "instructlastoutput"),
-            ("instructfirstuserprefix", "instructfirstinput"),
-            ("instructlastuserprefix", "instructlastinput"),
-            ("instructsystem", "defaultsystemprompt"),
-            ("instructsystemprompt", "defaultsystemprompt"),
             ("exampleseparator", "chatseparator"),
         ] {
             if let Some(value) = values.get(fallback).cloned() {

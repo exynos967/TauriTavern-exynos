@@ -441,7 +441,7 @@
                                             <div class="flex1 flexGap5" title="Inserted before each part of the joined fields." data-i18n="[title]Inserted before each part of the joined fields.">
                                                 <label for="rm_group_generation_mode_join_prefix" class="flexnowrap width100p whitespacenowrap">
                                                     <span data-i18n="Join Prefix">Join Prefix</span>
-                                                    <div class="fa-solid fa-circle-info opacity50p" data-i18n="[title]When 'Join character cards' is selected, all respective fields of the characters are being joined together.This means that in the story string for example all character descriptions will be joined to one big text.If you want those fields to be separated, you can define a prefix or suffix here.This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)" title="When 'Join character cards' is selected, all respective fields of the characters are being joined together.&#13;This means that in the story string for example all character descriptions will be joined to one big text.&#13;If you want those fields to be separated, you can define a prefix or suffix here.&#13;&#13;This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)">
+                                                    <div class="fa-solid fa-circle-info opacity50p" data-i18n="[title]When 'Join character cards' is selected, all respective fields of the characters are being joined together.This means that in the prompt for example all character descriptions will be joined to one big text.If you want those fields to be separated, you can define a prefix or suffix here.This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)" title="When 'Join character cards' is selected, all respective fields of the characters are being joined together.&#13;This means that in the prompt for example all character descriptions will be joined to one big text.&#13;If you want those fields to be separated, you can define a prefix or suffix here.&#13;&#13;This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)">
                                                     </div>
                                                 </label>
                                                 <textarea id="rm_group_generation_mode_join_prefix" class="text_pole wide100p textarea_compact autoSetHeight" placeholder="&mdash;" rows="1"></textarea>
@@ -449,7 +449,7 @@
                                             <div class="flex1 flexGap5" title="Inserted after each part of the joined fields." data-i18n="[title]Inserted after each part of the joined fields.">
                                                 <label for="rm_group_generation_mode_join_suffix" class="flexnowrap width100p whitespacenowrap">
                                                     <span data-i18n="Join Suffix">Join Suffix</span>
-                                                    <div class="fa-solid fa-circle-info opacity50p" data-i18n="[title]When 'Join character cards' is selected, all respective fields of the characters are being joined together.This means that in the story string for example all character descriptions will be joined to one big text.If you want those fields to be separated, you can define a prefix or suffix here.This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)" title="When 'Join character cards' is selected, all respective fields of the characters are being joined together.&#13;This means that in the story string for example all character descriptions will be joined to one big text.&#13;If you want those fields to be separated, you can define a prefix or suffix here.&#13;&#13;This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)">
+                                                    <div class="fa-solid fa-circle-info opacity50p" data-i18n="[title]When 'Join character cards' is selected, all respective fields of the characters are being joined together.This means that in the prompt for example all character descriptions will be joined to one big text.If you want those fields to be separated, you can define a prefix or suffix here.This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)" title="When 'Join character cards' is selected, all respective fields of the characters are being joined together.&#13;This means that in the prompt for example all character descriptions will be joined to one big text.&#13;If you want those fields to be separated, you can define a prefix or suffix here.&#13;&#13;This value supports normal macros and will also replace {{char}} with the relevant char's name and &lt;FIELDNAME&gt; with the name of the part (e.g.: description, personality, scenario, etc.)">
                                                     </div>
                                                 </label>
                                                 <textarea id="rm_group_generation_mode_join_suffix" class="text_pole wide100p textarea_compact autoSetHeight" placeholder="&mdash;" rows="1"></textarea>
@@ -679,7 +679,7 @@
                 <div class="inline-drawer-toggle inline-drawer-header">
                     <h4>
                         <span data-i18n="Prompt Overrides" id="character_prompt_overrides_label">Prompt Overrides</span>
-                        <small data-i18n="(For Chat Completion and Instruct Mode)">(For Chat Completion and Instruct Mode)</small>
+                        <small data-i18n="(For Chat Completion)">(For Chat Completion)</small>
                     </h4>
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down" aria-labelledby="character_prompt_overrides_label"></div>
                 </div>
@@ -1456,14 +1456,6 @@
                 <i class="menu_button fa-solid fa-xmark openai_logit_bias_remove" data-i18n="[aria-label]Remove bias entry" aria-label="Remove bias entry"></i>
             </div>
         </script>
-        <script type="text/html" id="logit_bias_template">
-            <div class="logit_bias_form">
-                <span class="drag-handle">☰</span>
-                <input class="logit_bias_text text_pole" data-i18n="[placeholder]Type here...;[aria-label]Text or token ids" placeholder="type here..." aria-label="Text or token ids">
-                <input class="logit_bias_value text_pole" type="number" min="-100" value="0" max="100" step="0.01" data-i18n="[aria-label]Bias value" aria-label="Bias value">
-                <i class="menu_button fa-solid fa-xmark logit_bias_remove" data-i18n="[aria-label]Remove bias entry" aria-label="Remove bias entry"></i>
-            </div>
-        </script>
         <div id="completion_prompt_manager_popup" class="drawer-content closedDrawer" data-tt-lazy-drawer="completion-prompt-manager-popup"></div>
         <template id="message_template">
             <div class="mes" role="group" tabindex="-1" mesid="" ch_name="" is_user="" is_system="" bookmark_link="">
@@ -1872,10 +1864,6 @@
             <a id="option_toggle_AN">
                 <i class="fa-lg fa-solid fa-note-sticky"></i>
                 <span data-i18n="Author's Note">Author's Note</span>
-            </a>
-            <a id="option_toggle_CFG">
-                <i class="fa-lg fa-solid fa-scale-balanced"></i>
-                <span data-i18n="CFG Scale">CFG Scale</span>
             </a>
             <a id="option_toggle_logprobs">
                 <i class="fa-lg fa-solid fa-pie-chart"></i>

@@ -721,6 +721,7 @@ test('src/script.js wires versioned forcedWorldInfoRefs snapshot/acknowledge str
     assert.match(scriptSource, /\bsnapshotForcedWorldInfoRefs\b/);
     assert.match(scriptSource, /\backnowledgeForcedWorldInfoRefs\b/);
     assert.doesNotMatch(scriptSource, /\bconsumeForcedWorldInfoRefs\s*\(/);
+    assert.doesNotMatch(scriptSource, /\bcompile_text_completion_context\b/);
 
     const snapshotIdx = scriptSource.indexOf(
         'const forcedWorldInfoSnapshot = !skipWIAN ? snapshotForcedWorldInfoRefs() : null;',
@@ -728,21 +729,17 @@ test('src/script.js wires versioned forcedWorldInfoRefs snapshot/acknowledge str
     const ackIdx = scriptSource.indexOf('acknowledgeForcedWorldInfoRefs(forcedWorldInfoSnapshot);');
     const createToolIdx = scriptSource.indexOf('let toolData = await createToolData({');
     const compileChatIdx = scriptSource.indexOf("await invoke('compile_chat_context',");
-    const compileTextIdx = scriptSource.indexOf("await invoke('compile_text_completion_context',");
     const reconcileFnIdx = scriptSource.indexOf('async function reconcileCompiledContext(compiled)');
 
     assert.ok(snapshotIdx > 0, 'expected guarded snapshotForcedWorldInfoRefs() in src/script.js');
     assert.ok(reconcileFnIdx > snapshotIdx, 'expected reconcileCompiledContext after snapshot capture');
     assert.ok(ackIdx > reconcileFnIdx, 'expected acknowledgeForcedWorldInfoRefs inside reconcileCompiledContext');
-    assert.ok(createToolIdx > ackIdx, 'expected Tier 1 compile block after reconcileCompiledContext definition');
+    assert.ok(createToolIdx > ackIdx, 'expected chat compile block after reconcileCompiledContext definition');
     assert.ok(compileChatIdx > createToolIdx, 'expected compile_chat_context IPC after createToolData');
-    assert.ok(compileTextIdx > compileChatIdx, 'expected compile_text_completion_context in Tier 2 branch');
 
-    // Verify both compile paths call reconcileCompiledContext ONLY after their invoke completes.
+    // Verify compile_chat_context calls reconcileCompiledContext ONLY after invoke completes.
     const tier1ReconcileIdx = scriptSource.indexOf('await reconcileCompiledContext(compiled)', compileChatIdx);
-    const tier2ReconcileIdx = scriptSource.indexOf('await reconcileCompiledContext(compiled)', compileTextIdx);
-    assert.ok(tier1ReconcileIdx > compileChatIdx && tier1ReconcileIdx < compileTextIdx);
-    assert.ok(tier2ReconcileIdx > compileTextIdx);
+    assert.ok(tier1ReconcileIdx > compileChatIdx, 'expected reconcileCompiledContext after compile_chat_context');
 
     // Verify acknowledge is gated on !dryRun && !skipWIAN && forcedWorldInfoSnapshot.
     const ackRegion = scriptSource.slice(reconcileFnIdx, ackIdx + 120);

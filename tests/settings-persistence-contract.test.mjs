@@ -1470,3 +1470,410 @@ test('C2-R2-05 (P1-06): special literal global-variable keys (__proto__, constru
         delete globalThis.__c2R205ScopesState;
     }
 });
+
+function createLegacyTcBaseline(overrides = {}) {
+    return {
+        // Deliberately keep legacy keys in a different order than script.js's save payload
+        // to prove section dirty-checking is order-insensitive after passthrough restoration.
+        kai_settings: { temp: 0.72, rep_pen: 1.15 },
+        nai_settings: { model: 'kayra-v1', temperature: 1.35 },
+        textgenerationwebui_settings: { type: 'llamacpp', temp: 0.8 },
+        horde_settings: { models: ['aphrodite/test'], auto_adjust_response_length: true },
+        preset_settings: '',
+        preset_settings_novel: 'Carefree',
+        amount_gen: 0,
+        max_context: 8192,
+        api_server: 'http://127.0.0.1:5000/api',
+        api_server_textgenerationwebui: 'http://127.0.0.1:5001',
+        firstRun: false,
+        main_api: 'openai',
+        oai_settings: { temp_openai: 1.0, openai_max_context: 128000 },
+        power_user: {
+            instruct: { enabled: true, preset: 'ChatML' },
+            context: { preset: 'Default', story_string: '{{description}}' },
+            sysprompt: { enabled: true, name: 'Classic', content: 'Legacy sysprompt' },
+            instruct_derived: true,
+            context_derived: false,
+            context_size_derived: true,
+            model_templates_mappings: { llama: 'Llama 3' },
+            chat_template_hash: 'sha256:legacy-template',
+            single_line: false,
+            pin_examples: true,
+            strip_examples: false,
+            always_force_name2: true,
+            max_context_unlocked: true,
+            enableZenSliders: true,
+            enableLabMode: false,
+            theme: 'Dark Lite',
+            reasoning: { name: 'Default', auto_parse: false },
+            personas: {},
+            persona_descriptions: {},
+        },
+        extension_settings: {
+            cfg: { guidance_scale: 1.5, negative_prompt: 'bad' },
+            variables: { global: { gold: 10 } },
+            customExt: { enabled: false },
+        },
+        ...overrides,
+    };
+}
+
+function createChatCompletionOnlyPayload(overrides = {}) {
+    return {
+        firstRun: false,
+        main_api: 'openai',
+        power_user: {
+            theme: 'Dark Lite',
+            reasoning: { name: 'Default', auto_parse: false },
+            personas: {},
+            persona_descriptions: {},
+        },
+        extension_settings: {
+            variables: { global: { gold: 10 } },
+            customExt: { enabled: false },
+        },
+        oai_settings: { temp_openai: 1.0, openai_max_context: 128000 },
+        ...overrides,
+    };
+}
+
+test('P1-01: legacy TC settings editing only theme triggers ONLY appearance commit, leaves presets/core clean, and never mutates live payload', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const baseline = createLegacyTcBaseline();
+    captureSettingsSaveState(baseline, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: initialHashes,
+    });
+    // Mutating the originally passed baseline object afterwards must NOT affect captured passthrough state.
+    baseline.kai_settings.temp = 999;
+    baseline.power_user.instruct.preset = 'MUTATED';
+    baseline.extension_settings.cfg.guidance_scale = 999;
+
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    const payload = createChatCompletionOnlyPayload();
+    // 1. Unchanged save (even though all retired TC fields are omitted from payload) is a 0-IPC no-op.
+    await saveSettingsSnapshot(payload, {});
+    assert.equal(host.sectionRequests.length, 0);
+    assert.equal(host.chunkedRequests.length, 0);
+
+    // 2. Edit ONLY theme -> ONLY `appearance` section is dirty and committed; `presets` & `core` stay untouched.
+    payload.power_user.theme = 'Aurora';
+    const payloadBeforeSave = JSON.stringify(payload);
+    await saveSettingsSnapshot(payload, {});
+
+    assert.equal(JSON.stringify(payload), payloadBeforeSave, 'live payload and power_user/extension_settings must not be mutated');
+    assert.equal(Object.hasOwn(payload, 'kai_settings'), false);
+    assert.equal(Object.hasOwn(payload.power_user, 'instruct'), false);
+    assert.equal(Object.hasOwn(payload.extension_settings, 'cfg'), false);
+
+    assert.equal(host.sectionRequests.length, 1);
+    assert.deepEqual(Object.keys(host.sectionRequests[0].sections), ['appearance']);
+    assert.deepEqual(host.sectionRequests[0].sections.appearance, {
+        power_user: {
+            theme: 'Aurora',
+            enableZenSliders: true,
+            enableLabMode: false,
+        },
+    });
+    assert.equal(host.sectionRequests[0].sections.presets, undefined);
+    assert.equal(host.sectionRequests[0].sections.core, undefined);
+
+    // 3. Subsequent unchanged save remains a 0-IPC no-op.
+    await saveSettingsSnapshot(payload, {});
+    assert.equal(host.sectionRequests.length, 1);
+});
+
+test('P1-01: incremental section commits preserve retired root, power_user, and extension_settings.cfg TC fields verbatim', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const baseline = createLegacyTcBaseline();
+    captureSettingsSaveState(baseline, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: initialHashes,
+    });
+
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    const payload = createChatCompletionOnlyPayload();
+    payload.oai_settings.temp_openai = 0.65;
+    payload.extension_settings.customExt.enabled = true;
+
+    await saveSettingsSnapshot(payload, {});
+    assert.equal(host.sectionRequests.length, 1);
+    assert.deepEqual(Object.keys(host.sectionRequests[0].sections).sort(), ['core', 'presets']);
+
+    const submittedPresets = host.sectionRequests[0].sections.presets;
+    assert.deepEqual(submittedPresets.oai_settings, { temp_openai: 0.65, openai_max_context: 128000 });
+    assert.deepEqual(submittedPresets.kai_settings, baseline.kai_settings);
+    assert.deepEqual(submittedPresets.nai_settings, baseline.nai_settings);
+    assert.deepEqual(submittedPresets.textgenerationwebui_settings, baseline.textgenerationwebui_settings);
+    assert.deepEqual(submittedPresets.horde_settings, baseline.horde_settings);
+    assert.equal(submittedPresets.preset_settings, '');
+    assert.equal(submittedPresets.preset_settings_novel, 'Carefree');
+    assert.equal(submittedPresets.amount_gen, 0);
+    assert.equal(submittedPresets.max_context, 8192);
+    assert.deepEqual(submittedPresets.power_user.instruct, baseline.power_user.instruct);
+    assert.deepEqual(submittedPresets.power_user.context, baseline.power_user.context);
+    assert.deepEqual(submittedPresets.power_user.sysprompt, baseline.power_user.sysprompt);
+    assert.deepEqual(submittedPresets.power_user.reasoning, baseline.power_user.reasoning);
+
+    const submittedCore = host.sectionRequests[0].sections.core;
+    assert.equal(submittedCore.api_server, baseline.api_server);
+    assert.equal(submittedCore.api_server_textgenerationwebui, baseline.api_server_textgenerationwebui);
+    assert.equal(submittedCore.power_user.instruct_derived, true);
+    assert.equal(submittedCore.power_user.context_derived, false);
+    assert.equal(submittedCore.power_user.context_size_derived, true);
+    assert.deepEqual(submittedCore.power_user.model_templates_mappings, baseline.power_user.model_templates_mappings);
+    assert.equal(submittedCore.power_user.chat_template_hash, baseline.power_user.chat_template_hash);
+    assert.equal(submittedCore.power_user.single_line, false);
+    assert.equal(submittedCore.power_user.pin_examples, true);
+    assert.equal(submittedCore.power_user.strip_examples, false);
+    assert.equal(submittedCore.power_user.always_force_name2, true);
+    assert.equal(submittedCore.power_user.max_context_unlocked, true);
+    assert.deepEqual(submittedCore.extension_settings.cfg, baseline.extension_settings.cfg);
+    assert.deepEqual(submittedCore.extension_settings.customExt, { enabled: true });
+
+    // Caller payload remains clean of retired TC fields.
+    assert.equal(Object.hasOwn(payload, 'kai_settings'), false);
+    assert.equal(Object.hasOwn(payload.power_user, 'instruct'), false);
+    assert.equal(Object.hasOwn(payload.power_user, 'single_line'), false);
+    assert.equal(Object.hasOwn(payload.extension_settings, 'cfg'), false);
+});
+
+test('P1-01: full commit and legacy fallback paths preserve all retired TC fields verbatim', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const baseline = createLegacyTcBaseline();
+    captureSettingsSaveState(baseline, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: initialHashes,
+    });
+
+    const host = createSectionedHostMock(initialHashes);
+    // 1. Unsupported section commit falls back to full chunked commit.
+    host.install({ rejectUnsupported: true });
+
+    const payload = createChatCompletionOnlyPayload();
+    payload.oai_settings.temp_openai = 0.55;
+    await saveSettingsSnapshot(payload, {});
+
+    assert.equal(host.chunkedRequests.length, 1);
+    const fallbackBody = host.chunkedRequests[0].body;
+    assert.equal(fallbackBody.oai_settings.temp_openai, 0.55);
+    assert.deepEqual(fallbackBody.kai_settings, baseline.kai_settings);
+    assert.deepEqual(fallbackBody.nai_settings, baseline.nai_settings);
+    assert.deepEqual(fallbackBody.textgenerationwebui_settings, baseline.textgenerationwebui_settings);
+    assert.deepEqual(fallbackBody.horde_settings, baseline.horde_settings);
+    assert.equal(fallbackBody.preset_settings, '');
+    assert.equal(fallbackBody.preset_settings_novel, 'Carefree');
+    assert.equal(fallbackBody.amount_gen, 0);
+    assert.equal(fallbackBody.max_context, 8192);
+    assert.equal(fallbackBody.api_server, baseline.api_server);
+    assert.equal(fallbackBody.api_server_textgenerationwebui, baseline.api_server_textgenerationwebui);
+    assert.deepEqual(fallbackBody.power_user.instruct, baseline.power_user.instruct);
+    assert.deepEqual(fallbackBody.power_user.context, baseline.power_user.context);
+    assert.deepEqual(fallbackBody.power_user.sysprompt, baseline.power_user.sysprompt);
+    assert.equal(fallbackBody.power_user.always_force_name2, true);
+    assert.equal(fallbackBody.power_user.max_context_unlocked, true);
+    assert.equal(fallbackBody.power_user.enableZenSliders, true);
+    assert.equal(fallbackBody.power_user.enableLabMode, false);
+    assert.deepEqual(fallbackBody.extension_settings.cfg, baseline.extension_settings.cfg);
+
+    // 2. Explicit forceFullCommit also preserves retired fields.
+    host.install({ rejectUnsupported: false });
+    payload.power_user.theme = 'Midnight';
+    await saveSettingsSnapshot(payload, {}, { forceFullCommit: true });
+    assert.equal(host.sectionRequests.length, 0);
+    assert.equal(host.chunkedRequests.length, 2);
+    assert.equal(host.chunkedRequests[1].body.power_user.theme, 'Midnight');
+    assert.deepEqual(host.chunkedRequests[1].body.kai_settings, baseline.kai_settings);
+    assert.deepEqual(host.chunkedRequests[1].body.power_user.instruct, baseline.power_user.instruct);
+    assert.deepEqual(host.chunkedRequests[1].body.extension_settings.cfg, baseline.extension_settings.cfg);
+
+    // 3. After full commit updates baseline, subsequent unchanged incremental save is 0-IPC no-op.
+    await saveSettingsSnapshot(payload, {});
+    assert.equal(host.sectionRequests.length, 0);
+});
+
+test('P1-01: fresh user baseline without legacy TC keys never injects retired fields on incremental or full commits', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    // First load a legacy baseline to prove reloading a fresh baseline clears prior passthrough state completely.
+    captureSettingsSaveState(createLegacyTcBaseline(), {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'legacy-rev',
+        section_hashes: initialHashes,
+    });
+
+    const freshSettings = createChatCompletionOnlyPayload();
+    captureSettingsSaveState(freshSettings, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'fresh-rev-0',
+        section_hashes: initialHashes,
+    });
+
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    const payload = createChatCompletionOnlyPayload();
+    payload.oai_settings.temp_openai = 0.9;
+    payload.power_user.theme = 'FreshLight';
+    payload.extension_settings.customExt.enabled = true;
+
+    await saveSettingsSnapshot(payload, {});
+    assert.equal(host.sectionRequests.length, 1);
+
+    const retiredRootKeys = [
+        'kai_settings', 'nai_settings', 'textgenerationwebui_settings', 'horde_settings',
+        'preset_settings', 'preset_settings_novel', 'amount_gen', 'max_context',
+        'api_server', 'api_server_textgenerationwebui',
+    ];
+    const retiredPowerUserKeys = [
+        'instruct', 'context', 'sysprompt', 'instruct_derived', 'context_derived',
+        'context_size_derived', 'model_templates_mappings', 'chat_template_hash',
+        'single_line', 'pin_examples', 'strip_examples', 'always_force_name2',
+        'max_context_unlocked', 'enableZenSliders', 'enableLabMode',
+    ];
+    for (const key of retiredRootKeys) {
+        assert.equal(Object.hasOwn(host.sectionRequests[0].sections.presets, key), false, `must not inject root key ${key} into presets`);
+        assert.equal(Object.hasOwn(host.sectionRequests[0].sections.core, key), false, `must not inject root key ${key} into core`);
+    }
+    for (const key of retiredPowerUserKeys) {
+        assert.equal(Object.hasOwn(host.sectionRequests[0].sections.presets.power_user ?? {}, key), false, `must not inject power_user.${key} into presets`);
+        assert.equal(Object.hasOwn(host.sectionRequests[0].sections.appearance.power_user ?? {}, key), false, `must not inject power_user.${key} into appearance`);
+        assert.equal(Object.hasOwn(host.sectionRequests[0].sections.core.power_user ?? {}, key), false, `must not inject power_user.${key} into core`);
+    }
+    assert.equal(Object.hasOwn(host.sectionRequests[0].sections.core.extension_settings, 'cfg'), false);
+
+    // Full commit must likewise never invent retired keys.
+    await saveSettingsSnapshot(payload, {}, { forceFullCommit: true });
+    assert.equal(host.chunkedRequests.length, 1);
+    const fullBody = host.chunkedRequests[0].body;
+    for (const key of retiredRootKeys) {
+        assert.equal(Object.hasOwn(fullBody, key), false, `must not inject root key ${key} into full commit`);
+    }
+    for (const key of retiredPowerUserKeys) {
+        assert.equal(Object.hasOwn(fullBody.power_user, key), false, `must not inject power_user.${key} into full commit`);
+    }
+    assert.equal(Object.hasOwn(fullBody.extension_settings, 'cfg'), false);
+});
+
+test('P1-01: main_api normalization to openai persists cleanly without being reverted by legacy baseline and tracks refreshed baselines', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const legacyBaseline = createLegacyTcBaseline({ main_api: 'textgenerationwebui' });
+    captureSettingsSaveState(legacyBaseline, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'legacy-main-api-0',
+        section_hashes: initialHashes,
+    });
+
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    // 1. Silent main_api migration saves ONLY `presets` with `main_api: 'openai'` while keeping retired TC fields.
+    const migratedPayload = createChatCompletionOnlyPayload({ main_api: 'openai' });
+    await saveSettingsSnapshot(migratedPayload, {});
+    assert.equal(host.sectionRequests.length, 1);
+    assert.deepEqual(Object.keys(host.sectionRequests[0].sections), ['presets']);
+    assert.equal(host.sectionRequests[0].sections.presets.main_api, 'openai');
+    assert.deepEqual(host.sectionRequests[0].sections.presets.kai_settings, legacyBaseline.kai_settings);
+    assert.deepEqual(host.sectionRequests[0].sections.presets.textgenerationwebui_settings, legacyBaseline.textgenerationwebui_settings);
+    assert.deepEqual(host.sectionRequests[0].sections.presets.power_user.instruct, legacyBaseline.power_user.instruct);
+
+    // 2. Full commit with omitted `main_api` must still NOT restore legacy `main_api: 'textgenerationwebui'`.
+    captureSettingsSaveState(createLegacyTcBaseline({ main_api: 'kobold' }), {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'legacy-kobold-0',
+        section_hashes: initialHashes,
+    });
+    const omittedMainApiPayload = createChatCompletionOnlyPayload();
+    delete omittedMainApiPayload.main_api;
+    await saveSettingsSnapshot(omittedMainApiPayload, {}, { forceFullCommit: true });
+    assert.equal(host.chunkedRequests.length, 1);
+    assert.equal(Object.hasOwn(host.chunkedRequests[0].body, 'main_api'), false, 'main_api must never be restored from legacy baseline');
+    assert.deepEqual(host.chunkedRequests[0].body.kai_settings, legacyBaseline.kai_settings);
+
+    // 3. Reloading a refreshed authoritative baseline (e.g. after sync) updates the passthrough source
+    //    and drops keys that no longer exist in the latest baseline.
+    const refreshedBaseline = createLegacyTcBaseline({
+        main_api: 'openai',
+        kai_settings: { temp: 0.95, synced: true },
+        power_user: {
+            ...legacyBaseline.power_user,
+            instruct: { enabled: false, preset: 'SyncedPreset' },
+        },
+        extension_settings: {
+            variables: { global: { gold: 10 } },
+            customExt: { enabled: false },
+            // `cfg` removed in refreshed authoritative baseline!
+        },
+    });
+    const refreshedHashes = {
+        appearance: 'app-sync-1',
+        presets: 'pre-sync-1',
+        layout: 'lay-sync-1',
+        persona_state: 'per-sync-1',
+        core: 'cor-sync-1',
+    };
+    const refreshedHost = createSectionedHostMock(refreshedHashes);
+    refreshedHost.install();
+    captureSettingsSaveState(refreshedBaseline, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'synced-rev-1',
+        section_hashes: refreshedHashes,
+    });
+
+    const postSyncPayload = createChatCompletionOnlyPayload();
+    postSyncPayload.oai_settings.temp_openai = 0.88;
+    postSyncPayload.extension_settings.customExt.enabled = true;
+    await saveSettingsSnapshot(postSyncPayload, {});
+
+    assert.equal(refreshedHost.sectionRequests.length, 1);
+    assert.deepEqual(refreshedHost.sectionRequests[0].sections.presets.kai_settings, { temp: 0.95, synced: true });
+    assert.deepEqual(refreshedHost.sectionRequests[0].sections.presets.power_user.instruct, { enabled: false, preset: 'SyncedPreset' });
+    assert.equal(Object.hasOwn(refreshedHost.sectionRequests[0].sections.core.extension_settings, 'cfg'), false);
+
+    // 4. Explicitly supplying a tracked key (e.g. `enableZenSliders: false`) overrides baseline and updates it after commit.
+    postSyncPayload.power_user.enableZenSliders = false;
+    await saveSettingsSnapshot(postSyncPayload, {});
+    assert.equal(refreshedHost.sectionRequests.length, 2);
+    assert.deepEqual(Object.keys(refreshedHost.sectionRequests[1].sections), ['appearance']);
+    assert.equal(refreshedHost.sectionRequests[1].sections.appearance.power_user.enableZenSliders, false);
+    // Subsequent save omitting `enableZenSliders` retains the newly committed `false` instead of reverting to `true`.
+    delete postSyncPayload.power_user.enableZenSliders;
+    await saveSettingsSnapshot(postSyncPayload, {});
+    assert.equal(refreshedHost.sectionRequests.length, 2, 'newly committed value must stay aligned without spurious diff');
+});

@@ -20,17 +20,101 @@ use crate::sqlite::{
     raise_revision_watermark_in_tx,
 };
 
-/// All supported preset types migrated and managed in the unified SQLite `presets` table.
-pub const ALL_PRESET_TYPES: [PresetType; 8] = [
-    PresetType::Kobold,
-    PresetType::Novel,
-    PresetType::OpenAI,
-    PresetType::TextGen,
-    PresetType::Instruct,
-    PresetType::Context,
-    PresetType::SysPrompt,
-    PresetType::Reasoning,
+/// All active business preset types exposed to the application/UI.
+pub const ALL_PRESET_TYPES: [PresetType; 2] = [PresetType::OpenAI, PresetType::Reasoning];
+
+/// Storage/sync/archive descriptor for a preset bucket in the SQLite `presets` table.
+///
+/// Covers all 8 `ttsync-core 2.6.0` / legacy SillyTavern preset directories so SQLite sync
+/// projection, archive export, and legacy flat-file migration continue to handle historical
+/// Text Completion preset rows losslessly without coupling to the narrowed business [`PresetType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SyncPresetBucket {
+    /// Canonical `presets.preset_type` key stored in SQLite (matches `dir_name`).
+    pub db_type: &'static str,
+    /// Canonical directory name under `default-user/` and in `ttsync-core 2.6.0`.
+    pub dir_name: &'static str,
+    /// Historical `presets.preset_type` API-ID aliases that map to this canonical bucket
+    /// (for deduplication on sync upsert/delete and lossless archive export).
+    pub legacy_db_types: &'static [&'static str],
+}
+
+impl SyncPresetBucket {
+    /// Returns all SQLite `presets.preset_type` keys (canonical first, then legacy aliases)
+    /// that belong to this bucket.
+    pub fn all_db_keys(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.db_type).chain(self.legacy_db_types.iter().copied())
+    }
+
+    /// Returns `true` if `raw` matches either the canonical `db_type` or any legacy alias.
+    pub fn matches_db_type(&self, raw: &str) -> bool {
+        self.db_type == raw || self.legacy_db_types.contains(&raw)
+    }
+
+    pub const fn extension(&self) -> &'static str {
+        ".json"
+    }
+}
+
+/// All 8 preset buckets required for `ttsync-core 2.6.0` protocol and legacy backup
+/// compatibility (2 active Chat Completion / Reasoning buckets + 6 retired Text Completion
+/// passthrough buckets).
+pub const ALL_SYNC_PRESET_BUCKETS: &[SyncPresetBucket] = &[
+    SyncPresetBucket {
+        db_type: "OpenAI Settings",
+        dir_name: "OpenAI Settings",
+        legacy_db_types: &["openai"],
+    },
+    SyncPresetBucket {
+        db_type: "reasoning",
+        dir_name: "reasoning",
+        legacy_db_types: &[],
+    },
+    SyncPresetBucket {
+        db_type: "KoboldAI Settings",
+        dir_name: "KoboldAI Settings",
+        legacy_db_types: &["kobold", "koboldhorde"],
+    },
+    SyncPresetBucket {
+        db_type: "NovelAI Settings",
+        dir_name: "NovelAI Settings",
+        legacy_db_types: &["novel"],
+    },
+    SyncPresetBucket {
+        db_type: "TextGen Settings",
+        dir_name: "TextGen Settings",
+        legacy_db_types: &["textgenerationwebui"],
+    },
+    SyncPresetBucket {
+        db_type: "instruct",
+        dir_name: "instruct",
+        legacy_db_types: &[],
+    },
+    SyncPresetBucket {
+        db_type: "context",
+        dir_name: "context",
+        legacy_db_types: &[],
+    },
+    SyncPresetBucket {
+        db_type: "sysprompt",
+        dir_name: "sysprompt",
+        legacy_db_types: &[],
+    },
 ];
+
+/// Resolves any canonical or legacy `presets.preset_type` database key to its [`SyncPresetBucket`].
+pub fn sync_preset_bucket_from_db_type(raw: &str) -> Option<&'static SyncPresetBucket> {
+    ALL_SYNC_PRESET_BUCKETS
+        .iter()
+        .find(|bucket| bucket.matches_db_type(raw))
+}
+
+/// Resolves a `default-user/<dir_name>/` sync/archive directory name to its [`SyncPresetBucket`].
+pub fn sync_preset_bucket_from_dir_name(dir_name: &str) -> Option<&'static SyncPresetBucket> {
+    ALL_SYNC_PRESET_BUCKETS
+        .iter()
+        .find(|bucket| bucket.dir_name == dir_name)
+}
 
 /// Canonical database key stored in `presets.preset_type`.
 pub fn preset_type_db_key(preset_type: &PresetType) -> &'static str {
@@ -172,9 +256,9 @@ impl SqlitePresetRepository {
         let mut skipped_diagnostics: Vec<String> = Vec::new();
         let canon_user_dir = std::fs::canonicalize(user_dir).ok();
 
-        for preset_type in &ALL_PRESET_TYPES {
-            let dir = user_dir.join(preset_type.directory_name());
-            let type_key = preset_type_db_key(preset_type);
+        for bucket in ALL_SYNC_PRESET_BUCKETS {
+            let dir = user_dir.join(bucket.dir_name);
+            let type_key = bucket.db_type;
             let (files, dir_skipped) = load_named_preset_files_strict_io(&dir).await?;
             for reason in dir_skipped {
                 tracing::warn!(
@@ -354,13 +438,7 @@ impl SqlitePresetRepository {
 
     fn map_content_type(content_type: &ContentType) -> Option<PresetType> {
         match content_type {
-            ContentType::KoboldPreset => Some(PresetType::Kobold),
-            ContentType::NovelPreset => Some(PresetType::Novel),
             ContentType::OpenAIPreset => Some(PresetType::OpenAI),
-            ContentType::TextGenPreset => Some(PresetType::TextGen),
-            ContentType::Instruct => Some(PresetType::Instruct),
-            ContentType::Context => Some(PresetType::Context),
-            ContentType::SysPrompt => Some(PresetType::SysPrompt),
             ContentType::Reasoning => Some(PresetType::Reasoning),
             _ => None,
         }
@@ -730,8 +808,8 @@ mod tests {
             .unwrap();
         repo.save_preset(
             "Shared",
-            &PresetType::Instruct,
-            doc(r#"{"kind":"instruct"}"#),
+            &PresetType::Reasoning,
+            doc(r#"{"kind":"reasoning"}"#),
         )
         .await
         .unwrap();
@@ -748,8 +826,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let instruct = repo
-            .get_preset("Shared", &PresetType::Instruct)
+        let reasoning = repo
+            .get_preset("Shared", &PresetType::Reasoning)
             .await
             .unwrap()
             .unwrap();
@@ -758,8 +836,8 @@ mod tests {
             Some(json!("openai"))
         );
         assert_eq!(
-            instruct.get::<Value>(&["kind"]).unwrap(),
-            Some(json!("instruct"))
+            reasoning.get::<Value>(&["kind"]).unwrap(),
+            Some(json!("reasoning"))
         );
 
         let openai_names = repo.list_presets(&PresetType::OpenAI).await.unwrap();
@@ -767,12 +845,12 @@ mod tests {
         assert!(openai_names.contains(&"Shared".to_string()));
         assert!(openai_names.contains(&"【明月青秋】".to_string()));
 
-        // Deleting OpenAI "Shared" leaves Instruct "Shared" intact.
+        // Deleting OpenAI "Shared" leaves Reasoning "Shared" intact.
         repo.delete_preset("Shared", &PresetType::OpenAI)
             .await
             .unwrap();
         assert!(
-            repo.preset_exists("Shared", &PresetType::Instruct)
+            repo.preset_exists("Shared", &PresetType::Reasoning)
                 .await
                 .unwrap()
         );
@@ -811,9 +889,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let user_dir = temp.path().join("default-user");
         let openai_dir = user_dir.join(PresetType::OpenAI.directory_name());
-        let context_dir = user_dir.join(PresetType::Context.directory_name());
+        let reasoning_dir = user_dir.join(PresetType::Reasoning.directory_name());
         tokio::fs::create_dir_all(&openai_dir).await.unwrap();
-        tokio::fs::create_dir_all(&context_dir).await.unwrap();
+        tokio::fs::create_dir_all(&reasoning_dir).await.unwrap();
 
         tokio::fs::write(
             openai_dir.join("【明月青秋】.json"),
@@ -828,8 +906,8 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(
-            context_dir.join("StoryContext.json"),
-            r#"{"story_string":"{{description}}"}"#,
+            reasoning_dir.join("DeepSeek.json"),
+            r#"{"prefix":"<think>"}"#,
         )
         .await
         .unwrap();
@@ -837,11 +915,11 @@ mod tests {
         let library = SqliteLibrary::open(temp.path()).expect("open library");
         let repo = SqlitePresetRepository::new(library);
 
-        // Pre-seed a newer SQLite edit for "StoryContext" to prove migration never clobbers SQLite.
+        // Pre-seed a newer SQLite edit for "DeepSeek" to prove migration never clobbers SQLite.
         repo.save_preset(
-            "StoryContext",
-            &PresetType::Context,
-            doc(r#"{"story_string":"SQLITE_WINS"}"#),
+            "DeepSeek",
+            &PresetType::Reasoning,
+            doc(r#"{"prefix":"SQLITE_WINS"}"#),
         )
         .await
         .unwrap();
@@ -869,7 +947,7 @@ mod tests {
             "non-JSON file must remain untouched"
         );
         assert!(
-            context_dir.join("StoryContext.json").exists(),
+            reasoning_dir.join("DeepSeek.json").exists(),
             "legacy file with content divergent from SQLite edit must remain untouched"
         );
 
@@ -890,14 +968,14 @@ mod tests {
             Some(0.6)
         );
 
-        let preserved_context = repo
-            .get_preset("StoryContext", &PresetType::Context)
+        let preserved_reasoning = repo
+            .get_preset("DeepSeek", &PresetType::Reasoning)
             .await
             .unwrap()
-            .expect("SQLite context preset preserved");
+            .expect("SQLite reasoning preset preserved");
         assert_eq!(
-            preserved_context
-                .get::<String>(&["story_string"])
+            preserved_reasoning
+                .get::<String>(&["prefix"])
                 .unwrap()
                 .as_deref(),
             Some("SQLITE_WINS")
@@ -939,8 +1017,8 @@ mod tests {
                     content_type: ContentType::OpenAIPreset,
                 },
                 ContentItem {
-                    filename: "Alpaca.json".to_string(),
-                    content_type: ContentType::Instruct,
+                    filename: "DeepSeek.json".to_string(),
+                    content_type: ContentType::Reasoning,
                 },
             ],
         });
@@ -961,7 +1039,7 @@ mod tests {
 
         // Mismatched type returns None without invoking asset reader.
         assert!(
-            repo.get_default_preset("Default", &PresetType::Instruct)
+            repo.get_default_preset("Default", &PresetType::Reasoning)
                 .await
                 .unwrap()
                 .is_none()
@@ -978,19 +1056,19 @@ mod tests {
     async fn legacy_migration_aborts_without_marker_on_io_error_and_records_corrupt_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let user_dir = temp.path().join("default-user");
-        let kobold_dir = user_dir.join(PresetType::Kobold.directory_name());
-        tokio::fs::create_dir_all(&kobold_dir).await.unwrap();
+        let openai_dir = user_dir.join(PresetType::OpenAI.directory_name());
+        tokio::fs::create_dir_all(&openai_dir).await.unwrap();
         tokio::fs::write(
-            kobold_dir.join("Classic.json"),
-            r#"{"name":"Classic","temp":0.8}"#,
+            openai_dir.join("Classic.json"),
+            r#"{"name":"Classic","temperature":0.8}"#,
         )
         .await
         .unwrap();
 
-        // Place a regular file where the OpenAI Settings directory belongs to trigger a
+        // Place a regular file where the reasoning directory belongs to trigger a
         // deterministic non-NotFound directory error across all platforms and privileges.
-        let openai_path = user_dir.join(PresetType::OpenAI.directory_name());
-        tokio::fs::write(&openai_path, b"not a directory")
+        let reasoning_path = user_dir.join(PresetType::Reasoning.directory_name());
+        tokio::fs::write(&reasoning_path, b"not a directory")
             .await
             .unwrap();
 
@@ -1019,31 +1097,31 @@ mod tests {
             "completion marker must NOT be recorded after migration I/O error"
         );
         assert!(
-            repo.get_preset("Classic", &PresetType::Kobold)
+            repo.get_preset("Classic", &PresetType::OpenAI)
                 .await
                 .unwrap()
                 .is_none(),
             "aborted migration must not partially commit presets"
         );
         assert!(
-            kobold_dir.join("Classic.json").exists(),
+            openai_dir.join("Classic.json").exists(),
             "aborted migration must not remove legacy files"
         );
 
-        // Remove the blocker and create a valid OpenAI Settings directory containing both
+        // Remove the blocker and create a valid reasoning directory containing both
         // valid presets and permanently corrupt JSON / invalid UTF-8 files.
-        tokio::fs::remove_file(&openai_path).await.unwrap();
-        tokio::fs::create_dir_all(&openai_path).await.unwrap();
+        tokio::fs::remove_file(&reasoning_path).await.unwrap();
+        tokio::fs::create_dir_all(&reasoning_path).await.unwrap();
         tokio::fs::write(
-            openai_path.join("Recovered.json"),
-            r#"{"name":"Recovered","temperature":0.95}"#,
+            reasoning_path.join("Recovered.json"),
+            r#"{"name":"Recovered","prefix":"<think>"}"#,
         )
         .await
         .unwrap();
-        tokio::fs::write(openai_path.join("Corrupt.json"), "{broken-json")
+        tokio::fs::write(reasoning_path.join("Corrupt.json"), "{broken-json")
             .await
             .unwrap();
-        tokio::fs::write(openai_path.join("BadUtf8.json"), [0xffu8, 0xfe])
+        tokio::fs::write(reasoning_path.join("BadUtf8.json"), [0xffu8, 0xfe])
             .await
             .unwrap();
 
@@ -1053,34 +1131,37 @@ mod tests {
             .expect("retry migration after fixing blocker");
         assert_eq!(imported, 2);
         assert!(
-            !kobold_dir.join("Classic.json").exists(),
+            !openai_dir.join("Classic.json").exists(),
             "verified migrated Classic.json should be cleaned up post-commit"
         );
         assert!(
-            !openai_path.join("Recovered.json").exists(),
+            !reasoning_path.join("Recovered.json").exists(),
             "verified migrated Recovered.json should be cleaned up post-commit"
         );
         assert!(
-            openai_path.join("Corrupt.json").exists(),
+            reasoning_path.join("Corrupt.json").exists(),
             "corrupt JSON file must remain untouched"
         );
         assert!(
-            openai_path.join("BadUtf8.json").exists(),
+            reasoning_path.join("BadUtf8.json").exists(),
             "invalid UTF-8 file must remain untouched"
         );
 
         assert!(
-            repo.get_preset("Classic", &PresetType::Kobold)
+            repo.get_preset("Classic", &PresetType::OpenAI)
                 .await
                 .unwrap()
                 .is_some()
         );
         let recovered = repo
-            .get_preset("Recovered", &PresetType::OpenAI)
+            .get_preset("Recovered", &PresetType::Reasoning)
             .await
             .unwrap()
             .expect("recovered preset imported");
-        assert_eq!(recovered.get::<f64>(&["temperature"]).unwrap(), Some(0.95));
+        assert_eq!(
+            recovered.get::<String>(&["prefix"]).unwrap().as_deref(),
+            Some("<think>")
+        );
 
         let (marker_after, skipped_raw): (Option<String>, Option<String>) = library
             .with_read(|conn| {

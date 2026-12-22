@@ -10,18 +10,19 @@ use tt_contracts::settings::{CORE_FILE, USER_SETTINGS_FILES};
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, insert_personas};
-use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
 
-const SQLITE_OWNED_PRESET_TYPES: [PresetType; 8] = [
-    PresetType::Kobold,
-    PresetType::Novel,
-    PresetType::OpenAI,
-    PresetType::TextGen,
-    PresetType::Instruct,
-    PresetType::Context,
-    PresetType::SysPrompt,
-    PresetType::Reasoning,
+/// All 8 SillyTavern / `ttsync-core 2.6.0` preset directories owned by SQLite `presets`
+/// (2 active Chat Completion / Reasoning buckets + 6 retired Text Completion buckets).
+const SQLITE_OWNED_PRESET_DIRS: [&str; 8] = [
+    "OpenAI Settings",
+    "reasoning",
+    "KoboldAI Settings",
+    "NovelAI Settings",
+    "TextGen Settings",
+    "instruct",
+    "context",
+    "sysprompt",
 ];
 
 type ReadPersonas = fn(&Path) -> Result<Personas, DomainError>;
@@ -436,10 +437,8 @@ fn is_sqlite_owned_preset_json_entry(relative_path: &Path) -> bool {
     match components.as_slice() {
         [directory, file_name] => {
             let lower_file = file_name.to_ascii_lowercase();
-            let is_standard_preset = SQLITE_OWNED_PRESET_TYPES.iter().any(|preset_type| {
-                preset_type.directory_name() == directory.as_str()
-                    && lower_file.ends_with(preset_type.extension())
-            });
+            let is_standard_preset = SQLITE_OWNED_PRESET_DIRS.contains(&directory.as_str())
+                && lower_file.ends_with(".json");
             let is_moving_ui_preset = directory == "movingUI" && lower_file.ends_with(".json");
             is_standard_preset || is_moving_ui_preset
         }

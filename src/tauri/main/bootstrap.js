@@ -16,7 +16,6 @@ import { installMobileWindowOpenCompat } from './compat/mobile/mobile-window-ope
 import { installDialogPolyfillCoverage } from './compat/dialog/dialog-polyfill-coverage.js';
 import { installJQueryDelegationPerf } from './compat/jquery-delegation-perf.js';
 import { DEFAULT_TRACE_HEADER } from './kernel/tracing/trace.js';
-import { installMainApiOptionParking } from './adapters/st/host-availability.js';
 import { confirmImageDownload } from './adapters/st/image-download-popup.js';
 import { installDesktopFullscreenShortcut, leaveDesktopFullscreenForShutdown } from './adapters/window/desktop-fullscreen-shortcut.js';
 import { installChatApi } from './api/chat.js';
@@ -154,7 +153,6 @@ export function bootstrapTauriMain() {
     installLlmConnectionsApi(api, context); installMcpApi(api, context); installSkillApi(api, context); installDevApi(api, context); installExtensionStoreApi(api, context); installWorldInfoApi(api, context); installTavernHelperApi(api, context);
     window.__tauritavernTavernHelper = api.tavernHelper;
     installTavernHelperHostRuntime(hostAbi, api);
-    installMainApiOptionParking();
     if (perfEnabled) {
         perfReadyPromise = import('./perf/perf-hud.js')
             .then(({ installPerfHud }) => installPerfHud({ context }))

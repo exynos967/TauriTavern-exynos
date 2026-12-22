@@ -4,13 +4,9 @@ import { createFrontend } from '../helpers/frontend.mjs';
 const { window, load, startHost } = await createFrontend();
 const invoke = window.__TAURI_INTERNALS__.invoke;
 const capturedDtos = [];
-const capturedTextGenDtos = [];
 window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
     if (command === 'compile_chat_context') {
         capturedDtos.push(args.dto);
-    }
-    if (command === 'compile_text_completion_context') {
-        capturedTextGenDtos.push(args.dto);
     }
     return invoke(command, args, options);
 };
@@ -22,7 +18,7 @@ const { power_user } = await load('scripts/power-user.js');
 const { parsePrefillReasoning } = await load('scripts/reasoning.js');
 const { initRegisterMacros } = await load('scripts/macros/macro-system.js');
 initRegisterMacros();
-script.changeMainAPI('openai');
+script.changeMainAPI?.('openai');
 
 test('parsePrefillReasoning extracts closed and unclosed reasoning blocks', () => {
     power_user.reasoning.prefix = '<think>';
@@ -90,28 +86,5 @@ test('Generate forwards Moonshot continuePrefill, promptBias, and reasoning sett
         power_user.reasoning.separator = prevSeparator;
         power_user.reasoning.add_to_prompts = prevAddToPrompts;
         power_user.reasoning.max_additions = prevMaxAdditions;
-    }
-});
-
-test('Generate routes Text Completion through compile_text_completion_context and forwards Rust stopStrings', async () => {
-    const prevApi = script.main_api;
-    const prevCustomStops = power_user.custom_stopping_strings;
-    try {
-        script.changeMainAPI('textgenerationwebui');
-        power_user.custom_stopping_strings = JSON.stringify(['<|eot_id|>']);
-        capturedTextGenDtos.length = 0;
-
-        const { generateData } = await script.Generate('normal', {}, true);
-        expect(capturedTextGenDtos).toHaveLength(1);
-        expect(capturedTextGenDtos[0]).toMatchObject({
-            generationType: 'normal',
-            readOnlyPreview: true,
-            customStoppingStrings: ['<|eot_id|>'],
-        });
-        expect(generateData.stopping_strings).toContain('<|eot_id|>');
-        expect(generateData.stop).toContain('<|eot_id|>');
-    } finally {
-        script.changeMainAPI(prevApi);
-        power_user.custom_stopping_strings = prevCustomStops;
     }
 });

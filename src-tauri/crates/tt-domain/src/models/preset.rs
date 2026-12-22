@@ -10,25 +10,15 @@ use crate::json_document::JsonDocument;
 /// Represents different types of presets based on API source
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetType {
-    /// Kobold AI presets (includes KoboldHorde)
-    Kobold,
-    /// Novel AI presets
-    Novel,
     /// OpenAI presets
     OpenAI,
-    /// Text Generation WebUI presets
-    TextGen,
-    /// Instruct templates
-    Instruct,
-    /// Context templates
-    Context,
-    /// System prompt templates
-    SysPrompt,
     /// Reasoning templates
     Reasoning,
 }
 
 impl PresetType {
+    pub const ALL: &'static [Self] = &[Self::OpenAI, Self::Reasoning];
+
     /// Get the file extension for this preset type
     pub fn extension(&self) -> &'static str {
         ".json"
@@ -37,13 +27,7 @@ impl PresetType {
     /// Get the directory name for this preset type
     pub fn directory_name(&self) -> &'static str {
         match self {
-            PresetType::Kobold => "KoboldAI Settings",
-            PresetType::Novel => "NovelAI Settings",
             PresetType::OpenAI => "OpenAI Settings",
-            PresetType::TextGen => "TextGen Settings",
-            PresetType::Instruct => "instruct",
-            PresetType::Context => "context",
-            PresetType::SysPrompt => "sysprompt",
             PresetType::Reasoning => "reasoning",
         }
     }
@@ -51,13 +35,7 @@ impl PresetType {
     /// Convert from API ID string to PresetType
     pub fn from_api_id(api_id: &str) -> Option<Self> {
         match api_id {
-            "kobold" | "koboldhorde" => Some(PresetType::Kobold),
-            "novel" => Some(PresetType::Novel),
             "openai" => Some(PresetType::OpenAI),
-            "textgenerationwebui" => Some(PresetType::TextGen),
-            "instruct" => Some(PresetType::Instruct),
-            "context" => Some(PresetType::Context),
-            "sysprompt" => Some(PresetType::SysPrompt),
             "reasoning" => Some(PresetType::Reasoning),
             _ => None,
         }
@@ -66,13 +44,7 @@ impl PresetType {
     /// Convert to API ID string
     pub fn to_api_id(&self) -> &'static str {
         match self {
-            PresetType::Kobold => "kobold",
-            PresetType::Novel => "novel",
             PresetType::OpenAI => "openai",
-            PresetType::TextGen => "textgenerationwebui",
-            PresetType::Instruct => "instruct",
-            PresetType::Context => "context",
-            PresetType::SysPrompt => "sysprompt",
             PresetType::Reasoning => "reasoning",
         }
     }
@@ -408,5 +380,39 @@ impl PresetDocument {
             );
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PresetType;
+
+    #[test]
+    fn preset_type_supports_only_openai_and_reasoning() {
+        assert_eq!(
+            PresetType::ALL,
+            [PresetType::OpenAI, PresetType::Reasoning].as_slice()
+        );
+        assert_eq!(PresetType::from_api_id("openai"), Some(PresetType::OpenAI));
+        assert_eq!(
+            PresetType::from_api_id("reasoning"),
+            Some(PresetType::Reasoning)
+        );
+        assert_eq!(PresetType::OpenAI.to_api_id(), "openai");
+        assert_eq!(PresetType::Reasoning.to_api_id(), "reasoning");
+        assert_eq!(PresetType::OpenAI.directory_name(), "OpenAI Settings");
+        assert_eq!(PresetType::Reasoning.directory_name(), "reasoning");
+
+        for legacy in [
+            "kobold",
+            "koboldhorde",
+            "novel",
+            "textgenerationwebui",
+            "instruct",
+            "context",
+            "sysprompt",
+        ] {
+            assert_eq!(PresetType::from_api_id(legacy), None, "{legacy}");
+        }
     }
 }

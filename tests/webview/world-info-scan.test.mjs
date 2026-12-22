@@ -254,7 +254,6 @@ test('Generate preserves forcedWorldInfoRefs on pre-compile errors, compile reje
     initRegisterMacros();
 
     const capturedCompileDtos = [];
-    const capturedTextCompileDtos = [];
     let compileBehavior = 'ok';
     let compileEntered = null;
     let compileGate = null;
@@ -283,20 +282,6 @@ test('Generate preserves forcedWorldInfoRefs on pre-compile errors, compile reje
                 cacheScope: 'test',
             };
         }
-        if (command === 'compile_text_completion_context') {
-            capturedTextCompileDtos.push(structuredClone(args.dto));
-            if (compileBehavior === 'reject') {
-                throw new Error('simulated compile_text_completion_context failure');
-            }
-            return {
-                prompt: 'hello world',
-                worldInfoActivation: [],
-                stateChanged: false,
-                provenance: { pieces: [] },
-                historyMessageCount: 1,
-                stopStrings: [],
-            };
-        }
         if (command === 'get_sillytavern_settings') {
             return new window.TextEncoder().encode(JSON.stringify({ result: 'file not find' }));
         }
@@ -317,7 +302,7 @@ test('Generate preserves forcedWorldInfoRefs on pre-compile errors, compile reje
         JSON.parse(initialSettingsPayload.settings),
         initialSettingsPayload.tauritavern_settings_revision,
     );
-    main.changeMainAPI('openai');
+    main.changeMainAPI?.('openai');
     main.setOnlineStatus('connected');
     main.chat.length = 0;
     main.chat.push({ name: 'User', is_user: true, is_system: false, mes: 'hello world' });
@@ -390,20 +375,7 @@ test('Generate preserves forcedWorldInfoRefs on pre-compile errors, compile reje
     // GenBook#8 was acknowledged and removed; re-queued GenBook#7 survived with bumped version!
     expect(wi.peekForcedWorldInfoRefs()).toEqual([{ world: 'GenBook', uid: '7' }]);
 
-    // 6. Tier 2 (textgenerationwebui) rejection retains GenBook#7; skipWIAN skips; live compile consumes it.
-    main.changeMainAPI('textgenerationwebui');
-    main.cancelPendingSettingsSave();
-    main.setOnlineStatus('connected');
-    capturedTextCompileDtos.length = 0;
-    compileBehavior = 'reject';
-    await expect(main.Generate('quiet', { quiet_prompt: 'tc-fail' }, false))
-        .rejects.toThrow('simulated compile_text_completion_context failure');
-    expect(capturedTextCompileDtos).toHaveLength(1);
-    expect(capturedTextCompileDtos[0].forcedWorldInfoRefs).toEqual([{ world: 'GenBook', uid: '7' }]);
-    expect(wi.peekForcedWorldInfoRefs()).toEqual([{ world: 'GenBook', uid: '7' }]);
-
     // Final clean generation on OpenAI consumes the re-queued GenBook#7 once.
-    main.changeMainAPI('openai');
     main.cancelPendingSettingsSave();
     main.setOnlineStatus('connected');
     capturedCompileDtos.length = 0;

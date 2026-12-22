@@ -30,7 +30,6 @@ import libCoreBundle, {
     observeElementOffset,
     observeElementRect,
 } from './dist/lib.core.bundle.js';
-import { ensureStylesheetLoaded } from './tauri/main/services/asset-loader/lazy-assets.js';
 
 let optionalBundlePromise = null;
 let stscriptLanguageRegistered = false;
@@ -46,9 +45,11 @@ async function loadOptionalBundle() {
 
 export async function getHljs() {
     if (typeof document !== 'undefined') {
-        void ensureStylesheetLoaded('css/bright.min.css').catch((error) => {
-            console.warn('Failed to load highlight.js stylesheet:', error);
-        });
+        void import('./tauri/main/services/asset-loader/lazy-assets.js')
+            .then(({ ensureStylesheetLoaded }) => ensureStylesheetLoaded('css/bright.min.css'))
+            .catch((error) => {
+                console.warn('Failed to load highlight.js stylesheet:', error);
+            });
     }
     const { hljs } = await loadOptionalBundle();
 

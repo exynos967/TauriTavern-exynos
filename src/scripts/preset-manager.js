@@ -1,15 +1,11 @@
 import { Fuse, lodash } from '../lib.js';
 
 import {
-    amount_gen,
     characters,
     eventSource,
     event_types,
     isConnectionValidationSuspended,
-    koboldai_setting_names,
-    koboldai_settings,
     main_api,
-    max_context,
     online_status,
     saveSettings,
     saveSettingsDebounced,
@@ -17,24 +13,15 @@ import {
 } from '../script.js';
 import { groups, selected_group } from './group-chats.js';
 import { t } from './i18n.js';
-import { instruct_presets } from './instruct-mode.js';
-import { kai_settings } from './kai-settings.js';
 import { getPresetApplicationPromise, oai_settings, openai_setting_names, openai_settings } from './openai.js';
-import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
-import { context_presets, getContextSettings, power_user } from './power-user.js';
+import { POPUP_TYPE, Popup } from './popup.js';
+import { power_user } from './power-user.js';
 import { reasoning_templates } from './reasoning.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument } from './slash-commands/SlashCommandArgument.js';
 import { enumIcons } from './slash-commands/SlashCommandCommonEnumsProvider.js';
 import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandEnumValue.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
-import { checkForSystemPromptInInstructTemplate, system_prompts } from './sysprompt.js';
-import { renderTemplateAsync } from './templates.js';
-import {
-    textgenerationwebui_settings as textgen_settings,
-    textgenerationwebui_preset_names,
-    textgenerationwebui_presets,
-} from './textgen-settings.js';
 import { sanitizePortableAgentProfilePackage } from './tauritavern/agent/agent-profile-portable.js';
 import {
     retargetAgentProfilesAfterPresetRename,
@@ -60,12 +47,7 @@ import { ensureDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/d
 const presetManagers = {};
 
 const BUILTIN_PRESET_MANAGERS = [
-    { apiId: 'kobold', selectId: 'settings_preset', drawerId: 'left-nav-panel' },
     { apiId: 'openai', selectId: 'settings_preset_openai', drawerId: 'left-nav-panel' },
-    { apiId: 'textgenerationwebui', selectId: 'settings_preset_textgenerationwebui', drawerId: 'left-nav-panel' },
-    { apiId: 'context', selectId: 'context_presets', drawerId: 'AdvancedFormatting' },
-    { apiId: 'instruct', selectId: 'instruct_presets', drawerId: 'AdvancedFormatting' },
-    { apiId: 'sysprompt', selectId: 'sysprompt_select', drawerId: 'AdvancedFormatting' },
     { apiId: 'reasoning', selectId: 'reasoning_select', drawerId: 'AdvancedFormatting' },
 ];
 
@@ -117,11 +99,8 @@ async function autoSelectPreset() {
  * @returns {PresetManager} Preset manager
  */
 export function getPresetManager(apiId = '') {
-    if (apiId === 'koboldhorde') {
-        apiId = 'kobold';
-    }
     if (!apiId) {
-        apiId = main_api == 'koboldhorde' ? 'kobold' : main_api;
+        apiId = main_api || 'openai';
     }
 
     if (!Object.keys(presetManagers).includes(apiId)) {
@@ -183,277 +162,11 @@ class PresetManager {
         switch (this.apiId) {
             case 'openai':
                 return oai_settings.preset_settings_openai || '';
-            case 'textgenerationwebui':
-                return textgen_settings.preset_settings || '';
-            case 'koboldhorde':
-            case 'kobold':
-                return kai_settings.preset_settings || '';
-            case 'context':
-                return power_user.context.preset || '';
-            case 'instruct':
-                return power_user.instruct.preset || '';
-            case 'sysprompt':
-                return power_user.sysprompt.name || '';
             case 'reasoning':
                 return power_user.reasoning.name || '';
             default:
                 return '';
         }
-    }
-
-    static masterSections = {
-        'instruct': {
-            name: 'Instruct Template',
-            getData: () => {
-                const manager = getPresetManager('instruct');
-                const name = manager.getSelectedPresetName();
-                return manager.getPresetSettings(name);
-            },
-            setData: (data) => {
-                const manager = getPresetManager('instruct');
-                const name = data.name;
-                return manager.savePreset(name, data);
-            },
-            isValid: (data) => PresetManager.isPossiblyInstructData(data),
-        },
-        'context': {
-            name: 'Context Template',
-            getData: () => {
-                const manager = getPresetManager('context');
-                const name = manager.getSelectedPresetName();
-                return manager.getPresetSettings(name);
-            },
-            setData: (data) => {
-                const manager = getPresetManager('context');
-                const name = data.name;
-                return manager.savePreset(name, data);
-            },
-            isValid: (data) => PresetManager.isPossiblyContextData(data),
-        },
-        'sysprompt': {
-            name: 'System Prompt',
-            getData: () => {
-                const manager = getPresetManager('sysprompt');
-                const name = manager.getSelectedPresetName();
-                return manager.getPresetSettings(name);
-            },
-            setData: (data) => {
-                const manager = getPresetManager('sysprompt');
-                const name = data.name;
-                return manager.savePreset(name, data);
-            },
-            isValid: (data) => PresetManager.isPossiblySystemPromptData(data),
-        },
-        'preset': {
-            name: 'Text Completion Preset',
-            getData: () => {
-                const manager = getPresetManager('textgenerationwebui');
-                const name = manager.getSelectedPresetName();
-                const data = manager.getPresetSettings(name);
-                data.name = name;
-                return data;
-            },
-            setData: (data) => {
-                const manager = getPresetManager('textgenerationwebui');
-                const name = data.name;
-                return manager.savePreset(name, data);
-            },
-            isValid: (data) => PresetManager.isPossiblyTextCompletionData(data),
-        },
-        'reasoning': {
-            name: 'Reasoning Formatting',
-            getData: () => {
-                const manager = getPresetManager('reasoning');
-                const name = manager.getSelectedPresetName();
-                return manager.getPresetSettings(name);
-            },
-            setData: (data) => {
-                const manager = getPresetManager('reasoning');
-                const name = data.name;
-                return manager.savePreset(name, data);
-            },
-            isValid: (data) => PresetManager.isPossiblyReasoningData(data),
-        },
-        'srw': {
-            name: 'Start Reply With',
-            getData: () => {
-                return {
-                    value: power_user.user_prompt_bias ?? '',
-                    show: power_user.show_user_prompt_bias ?? false,
-                };
-            },
-            setData: (data) => {
-                power_user.user_prompt_bias = data.value ?? '';
-                power_user.show_user_prompt_bias = data.show ?? false;
-                $('#start_reply_with').val(power_user.user_prompt_bias);
-                $('#chat-show-reply-prefix-checkbox').prop('checked', power_user.show_user_prompt_bias);
-                return saveSettingsDebounced();
-            },
-            isValid: (data) => PresetManager.isPossiblyStartReplyWithData(data),
-        },
-    };
-
-    static isPossiblyInstructData(data) {
-        const instructProps = ['name', 'input_sequence', 'output_sequence'];
-        return data && instructProps.every(prop => Object.keys(data).includes(prop));
-    }
-
-    static isPossiblyContextData(data) {
-        const contextProps = ['name', 'story_string'];
-        return data && contextProps.every(prop => Object.keys(data).includes(prop));
-    }
-
-    static isPossiblySystemPromptData(data) {
-        const sysPromptProps = ['name', 'content'];
-        return data && sysPromptProps.every(prop => Object.keys(data).includes(prop));
-    }
-
-    static isPossiblyTextCompletionData(data) {
-        const textCompletionProps = ['temp', 'top_k', 'top_p', 'rep_pen'];
-        return data && textCompletionProps.every(prop => Object.keys(data).includes(prop));
-    }
-
-    static isPossiblyReasoningData(data) {
-        const reasoningProps = ['name', 'prefix', 'suffix', 'separator'];
-        return data && reasoningProps.every(prop => Object.keys(data).includes(prop));
-    }
-
-    static isPossiblyStartReplyWithData(data) {
-        return data && 'value' in data && 'show' in data;
-    }
-
-    /**
-     * Imports master settings from JSON data.
-     * @param {object} data Data to import
-     * @param {string} fileName File name
-     * @returns {Promise<void>}
-     */
-    static async performMasterImport(data, fileName) {
-        if (!data || typeof data !== 'object') {
-            toastr.error(t`Invalid data provided for master import`);
-            return;
-        }
-
-        // Check for legacy file imports
-        // 1. Instruct Template
-        if (this.isPossiblyInstructData(data)) {
-            toastr.info(t`Importing instruct template...`, t`Instruct template detected`);
-            return await getPresetManager('instruct').savePreset(data.name, data);
-        }
-
-        // 2. Context Template
-        if (this.isPossiblyContextData(data)) {
-            toastr.info(t`Importing as context template...`, t`Context template detected`);
-            return await getPresetManager('context').savePreset(data.name, data);
-        }
-
-        // 3. System Prompt
-        if (this.isPossiblySystemPromptData(data)) {
-            toastr.info(t`Importing as system prompt...`, t`System prompt detected`);
-            return await getPresetManager('sysprompt').savePreset(data.name, data);
-        }
-
-        // 4. Text Completion settings
-        if (this.isPossiblyTextCompletionData(data)) {
-            toastr.info(t`Importing as settings preset...`, t`Text Completion settings detected`);
-            return await getPresetManager('textgenerationwebui').savePreset(fileName, data);
-        }
-
-        // 5. Reasoning Template
-        if (this.isPossiblyReasoningData(data)) {
-            toastr.info(t`Importing as reasoning template...`, t`Reasoning template detected`);
-            return await getPresetManager('reasoning').savePreset(data.name, data);
-        }
-
-        const validSections = [];
-        for (const [key, section] of Object.entries(this.masterSections)) {
-            if (key in data && section.isValid(data[key])) {
-                validSections.push(key);
-            }
-        }
-
-        if (validSections.length === 0) {
-            toastr.error(t`No valid sections found in imported data`);
-            return;
-        }
-
-        const sectionNames = validSections.reduce((acc, key) => {
-            acc[key] = { key: key, name: this.masterSections[key].name, preset: data[key]?.name || '' };
-            return acc;
-        }, {});
-
-        const html = $(await renderTemplateAsync('masterImport', { sections: sectionNames }));
-        const popup = new Popup(html, POPUP_TYPE.CONFIRM, '', {
-            okButton: t`Import`,
-            cancelButton: t`Cancel`,
-        });
-
-        const result = await popup.show();
-
-        // Import cancelled
-        if (result !== POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        const importedSections = [];
-        const confirmedSections = html.find('input:checked').map((_, el) => el instanceof HTMLInputElement && el.value).get();
-
-        if (confirmedSections.length === 0) {
-            toastr.info(t`No sections selected for import`);
-            return;
-        }
-
-        for (const section of confirmedSections) {
-            const sectionData = data[section];
-            const masterSection = this.masterSections[section];
-            if (sectionData && masterSection) {
-                await masterSection.setData(sectionData);
-                importedSections.push(masterSection.name);
-            }
-        }
-
-        toastr.success(t`Imported ${importedSections.length} settings: ${importedSections.join(', ')}`);
-    }
-
-    /**
-     * Exports master settings to JSON data.
-     * @returns {Promise<string>} JSON data
-     */
-    static async performMasterExport() {
-        const sectionNames = Object.entries(this.masterSections).reduce((acc, [key, section]) => {
-            acc[key] = { key: key, name: section.name, checked: !['preset', 'srw'].includes(key) };
-            return acc;
-        }, {});
-        const html = $(await renderTemplateAsync('masterExport', { sections: sectionNames }));
-
-        const popup = new Popup(html, POPUP_TYPE.CONFIRM, '', {
-            okButton: t`Export`,
-            cancelButton: t`Cancel`,
-        });
-
-        const result = await popup.show();
-
-        // Export cancelled
-        if (result !== POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        const confirmedSections = html.find('input:checked').map((_, el) => el instanceof HTMLInputElement && el.value).get();
-        const data = {};
-
-        if (confirmedSections.length === 0) {
-            toastr.info(t`No sections selected for export`);
-            return;
-        }
-
-        for (const section of confirmedSections) {
-            const masterSection = this.masterSections[section];
-            if (masterSection) {
-                data[section] = masterSection.getData();
-            }
-        }
-
-        return JSON.stringify(data, null, 4);
     }
 
     /**
@@ -654,10 +367,6 @@ class PresetManager {
      * @param {boolean} [options.allowConflictPrompt=true] If false, throws `PresetConflictError` without prompting.
      */
     async savePreset(name, settings, { skipUpdate = false, force = false, expectedRevision, allowConflictPrompt = true } = {}) {
-        if (this.apiId === 'instruct' && settings) {
-            await checkForSystemPromptInInstructTemplate(name, settings);
-        }
-
         const preset = settings ?? this.getPresetSettings(name);
         const existsLocally = this.hasPresetLocally(name);
         const isTemplate = this.isAdvancedFormatting();
@@ -758,36 +467,10 @@ class PresetManager {
         }
 
         switch (api) {
-            case 'koboldhorde':
-            case 'kobold':
-                presets = koboldai_settings;
-                preset_names = koboldai_setting_names;
-                settings = kai_settings;
-                break;
-            case 'textgenerationwebui':
-                presets = textgenerationwebui_presets;
-                preset_names = textgenerationwebui_preset_names;
-                settings = textgen_settings;
-                break;
             case 'openai':
                 presets = openai_settings;
                 preset_names = openai_setting_names;
                 settings = oai_settings;
-                break;
-            case 'context':
-                presets = context_presets;
-                preset_names = context_presets.map(x => x.name);
-                settings = power_user.context;
-                break;
-            case 'instruct':
-                presets = instruct_presets;
-                preset_names = instruct_presets.map(x => x.name);
-                settings = power_user.instruct;
-                break;
-            case 'sysprompt':
-                presets = system_prompts;
-                preset_names = system_prompts.map(x => x.name);
-                settings = power_user.sysprompt;
                 break;
             case 'reasoning':
                 presets = reasoning_templates;
@@ -805,14 +488,14 @@ class PresetManager {
      * Returns true if the API is keyed, meaning it uses a name to identify presets.
      */
     isKeyedApi() {
-        return this.apiId == 'textgenerationwebui' || this.isAdvancedFormatting();
+        return this.isAdvancedFormatting();
     }
 
     /**
      * Returns true if the API is from Advanced Formatting group.
      */
     isAdvancedFormatting() {
-        return ['context', 'instruct', 'sysprompt', 'reasoning'].includes(this.apiId);
+        return this.apiId === 'reasoning';
     }
 
     /**
@@ -863,29 +546,9 @@ class PresetManager {
     getPresetSettings(name) {
         function getSettingsByApiId(apiId) {
             switch (apiId) {
-                case 'koboldhorde':
-                case 'kobold':
-                    return kai_settings;
-                case 'textgenerationwebui':
-                    return textgen_settings;
-                case 'context': {
-                    const context_preset = getContextSettings();
-                    context_preset.name = name || power_user.context.preset;
-                    return context_preset;
-                }
-                case 'instruct': {
-                    const instruct_preset = structuredClone(power_user.instruct);
-                    instruct_preset.name = name || power_user.instruct.preset;
-                    return instruct_preset;
-                }
-                case 'sysprompt': {
-                    const sysprompt_preset = structuredClone(power_user.sysprompt);
-                    sysprompt_preset.name = name || power_user.sysprompt.preset;
-                    return sysprompt_preset;
-                }
                 case 'reasoning': {
                     const reasoning_preset = structuredClone(power_user.reasoning);
-                    reasoning_preset.name = name || power_user.reasoning.preset;
+                    reasoning_preset.name = name || power_user.reasoning.name;
                     return reasoning_preset;
                 }
                 default:
@@ -895,50 +558,6 @@ class PresetManager {
         }
 
         const filteredKeys = [
-            'api_server',
-            'preset',
-            'streaming',
-            'truncation_length',
-            'n',
-            'streaming_url',
-            'stopping_strings',
-            'can_use_tokenization',
-            'can_use_streaming',
-            'preset_settings_novel',
-            'preset_settings',
-            'streaming_novel',
-            'nai_preamble',
-            'model_novel',
-            'streaming_kobold',
-            'enabled',
-            'bind_to_context',
-            'seed',
-            'legacy_api',
-            'mancer_model',
-            'togetherai_model',
-            'ollama_model',
-            'vllm_model',
-            'aphrodite_model',
-            'llamacpp_model',
-            'server_urls',
-            'type',
-            'custom_model',
-            'bypass_status_check',
-            'infermaticai_model',
-            'dreamgen_model',
-            'openrouter_model',
-            'featherless_model',
-            'max_tokens_second',
-            'openrouter_providers',
-            'openrouter_quantizations',
-            'openrouter_allow_fallbacks',
-            'tabby_model',
-            'derived',
-            'generic_model',
-            'include_reasoning',
-            'global_banned_tokens',
-            'send_banned_tokens',
-
             // Reasoning exclusions
             'auto_parse',
             'add_to_prompts',
@@ -953,11 +572,6 @@ class PresetManager {
             if (Object.hasOwn(settings, key)) {
                 delete settings[key];
             }
-        }
-
-        if (!this.isAdvancedFormatting() && this.apiId !== 'openai') {
-            settings.genamt = amount_gen;
-            settings.max_length = max_context;
         }
 
         return settings;
@@ -1466,36 +1080,5 @@ export async function initPresetManager() {
             const successToast = !presetManager.isAdvancedFormatting() ? t`Preset restored` : t`Template restored`;
             toastr.success(successToast);
         }
-    });
-
-    $('#af_master_import').on('click', () => {
-        $('#af_master_import_file').trigger('click');
-    });
-
-    $('#af_master_import_file').on('change', async function (e) {
-        if (!(e.target instanceof HTMLInputElement)) {
-            return;
-        }
-        const file = e.target.files[0];
-
-        if (!file) {
-            return;
-        }
-
-        const data = await parseJsonFile(file);
-        const fileName = file.name.replace('.json', '');
-        await PresetManager.performMasterImport(data, fileName);
-        e.target.value = null;
-    });
-
-    $('#af_master_export').on('click', async () => {
-        const data = await PresetManager.performMasterExport();
-
-        if (!data) {
-            return;
-        }
-
-        const shortDate = new Date().toISOString().split('T')[0];
-        download(data, `ST-formatting-${shortDate}.json`, 'application/json');
     });
 }

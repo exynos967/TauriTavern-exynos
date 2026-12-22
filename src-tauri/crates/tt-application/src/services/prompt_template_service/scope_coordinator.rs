@@ -23,7 +23,7 @@ struct HostRevisionTable {
 
 /// Instance-scoped coordinator owning per-scope async mutexes and the monotonic host variable
 /// revision clock across `PromptTemplateService`, `ContextCompilerService`, `TavernHelperService`,
-/// `TextCompletionCompiler`, `CharacterService`, `ScriptService`, and `ChatCommitService`.
+/// `CharacterService`, `ScriptService`, and `ChatCommitService`.
 ///
 /// Replaces process-global static lock/revision state so distinct runtimes and parallel test
 /// harnesses maintain completely isolated lock tables and revision clocks.

@@ -62,8 +62,7 @@
 - 一条记录是请求体、响应与 meta 三个文件。meta 保存索引字段、错误信息、响应文件的种类、请求描述以及原生编译出处（`provenance`，存在时保存），不保存派生投影视图。
 - 记录在后台任务中完成，不阻塞响应。日志故障不影响生成结果与流式转发。
 - 流式生成被调用方中途放弃时，记录照常完成：结果记为取消，响应是已收到的事件。被取消的非流式请求不留记录。
-- 写入前把内联媒体换成只含类型与长度的占位标记，预览同样处理。
-- 文本补全的来源写作 `text_completion:<type>`。辅助请求不记录。
+- 写入前把内联媒体换成只含类型与长度的占位标记，预览同样处理。辅助请求不记录。
 
 ## 6. 视图
 
@@ -107,7 +106,7 @@ Rust 路径相对 `src-tauri/crates/`，前端路径相对 `src/`。
 - 预览编排：`tauri/main/services/dev-logging/compile-preview-context.js`、`tauritavern/src/presentation/commands/chat_completion_commands.rs`（`compile_chat_context_preview`）
 - 视图类型：`tt-contracts/src/observability.rs`（`LlmApiLogViewDto`、`PromptProvenanceDto`、`TemplateEvalTraceDto`、`WorldInfoRetrievalTraceDto`）
 - 准备与预览命令：`tt-application/src/services/chat_completion_service/mod.rs`
-- 构造与凭据替换：`tt-adapter-provider-http/src/provider_request.rs`，各家的 `generation_request` 在 `http_chat_completion_repository/` 与 `http_text_completion_repository/`；端口在 `tt-ports/src/repositories/`
+- 构造与凭据替换：`tt-adapter-llm-http/src/provider_request.rs`，各家的 `generation_request` 在 `http_chat_completion_repository/`；端口在 `tt-ports/src/repositories/`
 - 记录与存储：`tauritavern/src/infrastructure/logging/llm_api_logs/` 的 `request.rs`、`recording.rs`、`store.rs`、`types.rs`、`files.rs`
 - 合并、投影与渲染：同目录 `readable/`
 - 适配器里的另一份合并：`http_chat_completion_repository/` 的 `openai.rs`、`claude.rs`、`gemini.rs`、`normalizers.rs`

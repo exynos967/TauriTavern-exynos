@@ -1,6 +1,6 @@
 ---
 name: tt-docs
-description: TauriTavern's own documentation for this version — the page API (window.__TAURITAVERN__.api), frontend structure, extension support, chat rendering, text completion, logs, custom endpoints, sync, data directory, updates, iOS and mobile limits, and the in-app assistant. Open its index when another TauriTavern skill points here, or when you need the exact behavior of a TauriTavern API or feature.
+description: TauriTavern's own documentation for this version — the page API (window.__TAURITAVERN__.api), frontend structure, extension support, chat rendering, logs, custom endpoints, sync, data directory, updates, iOS and mobile limits, and the in-app assistant. Open its index when another TauriTavern skill points here, or when you need the exact behavior of a TauriTavern API or feature.
 license: AGPL-3.0
 ---
 
@@ -33,7 +33,6 @@ These are TauriTavern's own documents, from the same source revision as this app
 ## Features and platforms
 
 - `references/CurrentState/NativeApiFormats.md` — How chat completion payloads and responses translate to provider-native formats (Responses, Claude, Gemini).
-- `references/CurrentState/TextCompletion.md` — Text completion for self-hosted servers and cloud services: supported types, routes, prompt/stream handling, error shapes, cancellation and iOS policy.
 - `references/CurrentState/ThirdPartyExtensions.md` — Extension model and host resource bridge: built-in system extension loading, retirement of unsandboxed third-party JS extensions in favor of native runtimes, and browser-native host resource endpoints.
 - `references/CurrentState/LoggingObservability.md` — Where logs go, how errors reach the user as notifications, and the developer observability tools.
 - `references/CurrentState/RequestInspector.md` — The Request Inspector: how an LLM request is recorded, how the structured view and readable text are derived from the record, and the request preview before sending.

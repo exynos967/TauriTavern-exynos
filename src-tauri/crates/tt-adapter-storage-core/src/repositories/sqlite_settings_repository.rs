@@ -939,14 +939,8 @@ impl SqliteSettingsRepository {
 
     fn preset_type_index(preset_type: &PresetType) -> usize {
         match preset_type {
-            PresetType::Kobold => 0,
-            PresetType::Novel => 1,
-            PresetType::OpenAI => 2,
-            PresetType::TextGen => 3,
-            PresetType::Instruct => 4,
-            PresetType::Context => 5,
-            PresetType::SysPrompt => 6,
-            PresetType::Reasoning => 7,
+            PresetType::OpenAI => 0,
+            PresetType::Reasoning => 1,
         }
     }
 
@@ -986,8 +980,8 @@ impl SqliteSettingsRepository {
         sqlite_rows: Vec<SqlitePresetSnapshotRow>,
         legacy_rows: Vec<(PresetType, String, String)>,
     ) -> PresetsSettingsSnapshot {
-        let mut buckets: [Vec<(String, String, i64)>; 8] = Default::default();
-        let mut seen: [HashSet<String>; 8] = Default::default();
+        let mut buckets: [Vec<(String, String, i64)>; 2] = Default::default();
+        let mut seen: [HashSet<String>; 2] = Default::default();
 
         for row in sqlite_rows {
             let Some(preset_type) = preset_type_from_db_key(&row.preset_type) else {
@@ -1046,34 +1040,13 @@ impl SqliteSettingsRepository {
             out
         };
 
-        let [
-            kobold_items,
-            novel_items,
-            openai_items,
-            textgen_items,
-            instruct_items,
-            context_items,
-            sysprompt_items,
-            reasoning_items,
-        ] = buckets;
+        let [openai_items, reasoning_items] = buckets;
 
-        let (koboldai_settings, koboldai_setting_names) = split_ai(kobold_items);
-        let (novelai_settings, novelai_setting_names) = split_ai(novel_items);
         let (openai_settings, openai_setting_names) = split_ai(openai_items);
-        let (textgen_settings, textgen_setting_names) = split_ai(textgen_items);
 
         PresetsSettingsSnapshot {
-            koboldai_settings,
-            koboldai_setting_names,
-            novelai_settings,
-            novelai_setting_names,
             openai_settings,
             openai_setting_names,
-            textgen_settings,
-            textgen_setting_names,
-            instruct_presets: to_raw_objects(instruct_items),
-            context_presets: to_raw_objects(context_items),
-            sysprompt_presets: to_raw_objects(sysprompt_items),
             reasoning_presets: to_raw_objects(reasoning_items),
             preset_revisions,
         }
@@ -1917,36 +1890,12 @@ impl SettingsRepository for SqliteSettingsRepository {
         self.read_table_raw_objects("quick_replies").await
     }
 
-    async fn get_instruct_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_presets_raw_objects(&PresetType::Instruct).await
-    }
-
-    async fn get_context_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_presets_raw_objects(&PresetType::Context).await
-    }
-
-    async fn get_sysprompt_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_presets_raw_objects(&PresetType::SysPrompt).await
-    }
-
     async fn get_reasoning_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_raw_objects(&PresetType::Reasoning).await
     }
 
-    async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings(&PresetType::Kobold).await
-    }
-
-    async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings(&PresetType::Novel).await
-    }
-
     async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
         self.read_ai_settings(&PresetType::OpenAI).await
-    }
-
-    async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings(&PresetType::TextGen).await
     }
 
     async fn get_preset_revisions(
@@ -2378,9 +2327,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let user_dir = temp.path().join("default-user");
         let openai_dir = user_dir.join(PresetType::OpenAI.directory_name());
-        let instruct_dir = user_dir.join(PresetType::Instruct.directory_name());
+        let reasoning_dir = user_dir.join(PresetType::Reasoning.directory_name());
         tokio::fs::create_dir_all(&openai_dir).await.unwrap();
-        tokio::fs::create_dir_all(&instruct_dir).await.unwrap();
+        tokio::fs::create_dir_all(&reasoning_dir).await.unwrap();
 
         // Seed legacy filesystem fixtures: one overlapping name ("Shared") and one legacy-only name.
         tokio::fs::write(
@@ -2396,14 +2345,14 @@ mod tests {
         .await
         .unwrap();
         tokio::fs::write(
-            instruct_dir.join("Alpaca.json"),
-            r#"{"name":"Alpaca","input_sequence":"FS_ALPACA"}"#,
+            reasoning_dir.join("AlphaReason.json"),
+            r#"{"name":"AlphaReason","prefix":"FS_ALPHA"}"#,
         )
         .await
         .unwrap();
         tokio::fs::write(
-            instruct_dir.join("LegacyInstruct.json"),
-            r#"{"name":"LegacyInstruct","input_sequence":"FS_LEGACY"}"#,
+            reasoning_dir.join("LegacyReasoning.json"),
+            r#"{"name":"LegacyReasoning","prefix":"FS_LEGACY"}"#,
         )
         .await
         .unwrap();
@@ -2424,7 +2373,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Write live SQLite presets without touching disk: overrides "Shared" & "Alpaca", adds "SqliteOnly" & "ChatML".
+        // Write live SQLite presets without touching disk: overrides "Shared" & "AlphaReason", adds "SqliteOnly" & "BetaReason".
         preset_repo
             .save_preset(
                 "Shared",
@@ -2443,17 +2392,17 @@ mod tests {
             .unwrap();
         preset_repo
             .save_preset(
-                "Alpaca",
-                &PresetType::Instruct,
-                JsonDocument::parse(br#"{"input_sequence":"SQLITE_ALPACA"}"#).unwrap(),
+                "AlphaReason",
+                &PresetType::Reasoning,
+                JsonDocument::parse(br#"{"prefix":"SQLITE_ALPHA"}"#).unwrap(),
             )
             .await
             .unwrap();
         preset_repo
             .save_preset(
-                "ChatML",
-                &PresetType::Instruct,
-                JsonDocument::parse(br#"{"input_sequence":"<|im_start|>"}"#).unwrap(),
+                "BetaReason",
+                &PresetType::Reasoning,
+                JsonDocument::parse(br#"{"prefix":"<think>"}"#).unwrap(),
             )
             .await
             .unwrap();
@@ -2478,20 +2427,23 @@ mod tests {
         let sqlite_only_val: Value = serde_json::from_str(&openai_raws[sqlite_only_idx]).unwrap();
         assert_eq!(sqlite_only_val["temperature"], 0.9);
 
-        // 3. Instruct presets return RawValue objects sorted in JS default order with SQLite precedence.
-        let instruct = settings_repo.get_instruct_presets().await.unwrap();
-        let parsed_instruct: Vec<Value> = instruct
+        // 3. Reasoning presets return RawValue objects sorted in JS default order with SQLite precedence.
+        let reasoning = settings_repo.get_reasoning_presets().await.unwrap();
+        let parsed_reasoning: Vec<Value> = reasoning
             .iter()
             .map(|raw| serde_json::from_str(raw.get()).unwrap())
             .collect();
-        let instruct_names: Vec<&str> = parsed_instruct
+        let reasoning_names: Vec<&str> = parsed_reasoning
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect();
-        assert_eq!(instruct_names, vec!["Alpaca", "ChatML", "LegacyInstruct"]);
-        assert_eq!(parsed_instruct[0]["input_sequence"], "SQLITE_ALPACA");
-        assert_eq!(parsed_instruct[1]["input_sequence"], "<|im_start|>");
-        assert_eq!(parsed_instruct[2]["input_sequence"], "FS_LEGACY");
+        assert_eq!(
+            reasoning_names,
+            vec!["AlphaReason", "BetaReason", "LegacyReasoning"]
+        );
+        assert_eq!(parsed_reasoning[0]["prefix"], "SQLITE_ALPHA");
+        assert_eq!(parsed_reasoning[1]["prefix"], "<think>");
+        assert_eq!(parsed_reasoning[2]["prefix"], "FS_LEGACY");
 
         // 4. Preset revisions expose authoritative monotonic SQLite revisions plus `0` for unmigrated legacy files.
         let snapshot_before = settings_repo.get_presets_snapshot().await.unwrap();
@@ -2511,14 +2463,14 @@ mod tests {
             .and_then(|map| map.get("SqliteOnly"))
             .copied()
             .expect("SqliteOnly revision present");
-        let alpaca_rev = revisions_before
-            .get("instruct")
-            .and_then(|map| map.get("Alpaca"))
+        let alpha_rev = revisions_before
+            .get("reasoning")
+            .and_then(|map| map.get("AlphaReason"))
             .copied()
-            .expect("Alpaca revision present");
+            .expect("AlphaReason revision present");
         assert_eq!(shared_rev_1, 1);
         assert_eq!(sqlite_only_rev, 2);
-        assert_eq!(alpaca_rev, 3);
+        assert_eq!(alpha_rev, 3);
         assert_eq!(
             revisions_before
                 .get("openai")
@@ -2528,8 +2480,8 @@ mod tests {
         );
         assert_eq!(
             revisions_before
-                .get("instruct")
-                .and_then(|map| map.get("LegacyInstruct"))
+                .get("reasoning")
+                .and_then(|map| map.get("LegacyReasoning"))
                 .copied(),
             Some(0)
         );
@@ -2608,17 +2560,17 @@ mod tests {
             )
             .await
             .unwrap();
-        let alpaca_rev1 = preset_repo
+        let deepseek_rev1 = preset_repo
             .save_preset_with_revision(
-                "Alpaca",
-                &PresetType::Instruct,
-                JsonDocument::parse(br#"{"input_sequence":"v1","version":2}"#).unwrap(),
+                "DeepSeek",
+                &PresetType::Reasoning,
+                JsonDocument::parse(br#"{"prefix":"v1","version":2}"#).unwrap(),
                 Some(0),
             )
             .await
             .unwrap();
         assert_eq!(shared_rev1, 1);
-        assert_eq!(alpaca_rev1, 2);
+        assert_eq!(deepseek_rev1, 2);
 
         // Part 1 (Deterministic): Open a DEFERRED WAL read snapshot at v1, commit external v2
         // writes on a background thread while the snapshot is active, and verify the snapshot
@@ -2641,13 +2593,13 @@ mod tests {
                     )
                     .map_err(|e| map_sqlite_error("update Shared to v2", e))?;
                     tx.execute(
-                        "UPDATE presets SET raw_json = ?1, revision = 4 WHERE preset_type = ?2 AND name = 'Alpaca'",
+                        "UPDATE presets SET raw_json = ?1, revision = 4 WHERE preset_type = ?2 AND name = 'DeepSeek'",
                         params![
-                            r#"{"name":"Alpaca","input_sequence":"v2","version":4}"#,
-                            preset_type_db_key(&PresetType::Instruct)
+                            r#"{"name":"DeepSeek","prefix":"v2","version":4}"#,
+                            preset_type_db_key(&PresetType::Reasoning)
                         ],
                     )
-                    .map_err(|e| map_sqlite_error("update Alpaca to v2", e))?;
+                    .map_err(|e| map_sqlite_error("update DeepSeek to v2", e))?;
                     tx.execute(
                         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '4')",
                         [crate::sqlite::PRESETS_REVISION_WATERMARK_KEY],
@@ -2690,13 +2642,13 @@ mod tests {
             snapshot_v1.preset_revisions["openai"]["Shared"], 1,
             "snapshot must pair v1 OpenAI body with revision 1"
         );
-        let alpaca_body_v1: Value =
-            serde_json::from_str(snapshot_v1.instruct_presets[0].get()).unwrap();
-        assert_eq!(alpaca_body_v1["input_sequence"], "v1");
-        assert_eq!(alpaca_body_v1["version"], 2);
+        let deepseek_body_v1: Value =
+            serde_json::from_str(snapshot_v1.reasoning_presets[0].get()).unwrap();
+        assert_eq!(deepseek_body_v1["prefix"], "v1");
+        assert_eq!(deepseek_body_v1["version"], 2);
         assert_eq!(
-            snapshot_v1.preset_revisions["instruct"]["Alpaca"], 2,
-            "snapshot must pair v1 Instruct body with revision 2"
+            snapshot_v1.preset_revisions["reasoning"]["DeepSeek"], 2,
+            "snapshot must pair v1 Reasoning body with revision 2"
         );
 
         // Fresh snapshot now observes consistent (v2 body, v2 revision) pairs.
@@ -2717,7 +2669,7 @@ mod tests {
         let writer_presets = Arc::clone(&preset_repo);
         let writer = tokio::spawn(async move {
             let mut shared_rev = 3_i64;
-            let mut alpaca_rev = 4_i64;
+            let mut deepseek_rev = 4_i64;
             for (step, next_expected_rev) in (0..30).zip(5_i64..) {
                 if step % 2 == 0 {
                     let body = format!(r#"{{"version":{next_expected_rev},"step":{step}}}"#);
@@ -2736,15 +2688,15 @@ mod tests {
                     let body = format!(r#"{{"version":{next_expected_rev},"step":{step}}}"#);
                     let actual = writer_presets
                         .save_preset_with_revision(
-                            "Alpaca",
-                            &PresetType::Instruct,
+                            "DeepSeek",
+                            &PresetType::Reasoning,
                             JsonDocument::parse(body.as_bytes()).unwrap(),
-                            Some(alpaca_rev),
+                            Some(deepseek_rev),
                         )
                         .await
-                        .expect("sequential Alpaca update");
+                        .expect("sequential DeepSeek update");
                     assert_eq!(actual, next_expected_rev);
-                    alpaca_rev = actual;
+                    deepseek_rev = actual;
                 }
             }
         });
@@ -2766,12 +2718,12 @@ mod tests {
                     "OpenAI body version must match snapshot revision"
                 );
 
-                let alpaca_body: Value =
-                    serde_json::from_str(snap.instruct_presets[0].get()).unwrap();
+                let deepseek_body: Value =
+                    serde_json::from_str(snap.reasoning_presets[0].get()).unwrap();
                 assert_eq!(
-                    alpaca_body["version"].as_i64(),
-                    Some(snap.preset_revisions["instruct"]["Alpaca"]),
-                    "Instruct body version must match snapshot revision"
+                    deepseek_body["version"].as_i64(),
+                    Some(snap.preset_revisions["reasoning"]["DeepSeek"]),
+                    "Reasoning body version must match snapshot revision"
                 );
             }
         });

@@ -34,7 +34,7 @@ function createProductionPresetStack(initialPresets = {}) {
     const table = new Map();
     let revisionWatermark = 0;
 
-    const canonicalApi = (apiId) => (apiId === 'koboldhorde' ? 'kobold' : String(apiId || '').trim());
+    const canonicalApi = (apiId) => String(apiId || '').trim();
 
     for (const [apiId, entries] of Object.entries(initialPresets)) {
         const bucket = new Map();
@@ -51,9 +51,7 @@ function createProductionPresetStack(initialPresets = {}) {
     const serializeSettingsPayload = () => {
         const openaiNames = [];
         const openaiSettings = [];
-        const koboldNames = [];
-        const koboldSettings = [];
-        const instruct = [];
+        const reasoning = [];
         /** @type {Record<string, Record<string, number>>} */
         const presetRevisions = {};
 
@@ -64,11 +62,8 @@ function createProductionPresetStack(initialPresets = {}) {
                 if (apiId === 'openai') {
                     openaiNames.push(name);
                     openaiSettings.push(JSON.stringify(row.preset));
-                } else if (apiId === 'kobold') {
-                    koboldNames.push(name);
-                    koboldSettings.push(JSON.stringify(row.preset));
-                } else if (apiId === 'instruct') {
-                    instruct.push(structuredClone(row.preset));
+                } else if (apiId === 'reasoning') {
+                    reasoning.push(structuredClone(row.preset));
                 }
             }
             if (Object.keys(revBucket).length > 0) {
@@ -80,9 +75,7 @@ function createProductionPresetStack(initialPresets = {}) {
             settings: JSON.stringify({}),
             openai_setting_names: openaiNames,
             openai_settings: openaiSettings,
-            koboldai_setting_names: koboldNames,
-            koboldai_settings: koboldSettings,
-            instruct,
+            reasoning,
             preset_revisions: presetRevisions,
         };
     };
@@ -281,23 +274,23 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
     const windowBStore = createPresetRevisionStore();
 
     const createdA = await savePresetWithOptimisticLock({
-        apiId: 'instruct',
+        apiId: 'reasoning',
         name: 'NewTemplate',
-        preset: { name: 'NewTemplate', input_sequence: '<|A|>', output_sequence: '<|end|>' },
+        preset: { name: 'NewTemplate', prefix: '<think>', suffix: '</think>' },
         existsLocally: false,
         store: windowAStore,
         savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
     assert.deepEqual(createdA.data, { name: 'NewTemplate', revision: 1 });
-    assert.equal(windowAStore.get('instruct', 'NewTemplate'), 1);
+    assert.equal(windowAStore.get('reasoning', 'NewTemplate'), 1);
 
     // Racing Window B also believes preset is brand-new (existsLocally: false -> expectedRevision: 0) -> 409 Conflict.
     await assert.rejects(
         () => savePresetWithOptimisticLock({
-            apiId: 'instruct',
+            apiId: 'reasoning',
             name: 'NewTemplate',
-            preset: { name: 'NewTemplate', input_sequence: '<|B|>', output_sequence: '<|end|>' },
+            preset: { name: 'NewTemplate', prefix: '<B>', suffix: '</B>' },
             existsLocally: false,
             store: windowBStore,
             savePresetFn: stack.savePresetFn,
@@ -305,20 +298,20 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === 0,
     );
-    assert.equal(stack.getStored('instruct', 'NewTemplate')?.preset.input_sequence, '<|A|>');
-    assert.equal(stack.getStored('instruct', 'NewTemplate')?.revision, 1);
+    assert.equal(stack.getStored('reasoning', 'NewTemplate')?.preset.prefix, '<think>');
+    assert.equal(stack.getStored('reasoning', 'NewTemplate')?.revision, 1);
 
     // Deleting clears baseline so re-creation passes expectedRevision=0 and allocates a strictly
     // higher monotonic revision (> deletedRevision), blocking stale pre-delete ABA writes with 409.
-    const deletedRevision = stack.getStored('instruct', 'NewTemplate')?.revision ?? 0;
-    const deleteRes = await stack.deletePreset({ apiId: 'instruct', name: 'NewTemplate' });
+    const deletedRevision = stack.getStored('reasoning', 'NewTemplate')?.revision ?? 0;
+    const deleteRes = await stack.deletePreset({ apiId: 'reasoning', name: 'NewTemplate' });
     assert.deepEqual(deleteRes, { ok: true });
-    windowAStore.delete('instruct', 'NewTemplate');
+    windowAStore.delete('reasoning', 'NewTemplate');
 
     const recreated = await savePresetWithOptimisticLock({
-        apiId: 'instruct',
+        apiId: 'reasoning',
         name: 'NewTemplate',
-        preset: { name: 'NewTemplate', input_sequence: '<|recreated|>', output_sequence: '<|end|>' },
+        preset: { name: 'NewTemplate', prefix: '<recreated>', suffix: '</recreated>' },
         existsLocally: false,
         store: windowAStore,
         savePresetFn: stack.savePresetFn,
@@ -329,16 +322,16 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
         (recreated.data.revision ?? 0) > deletedRevision,
         `recreated revision ${recreated.data.revision} must be strictly greater than deleted revision ${deletedRevision}`,
     );
-    assert.equal(stack.getStored('instruct', 'NewTemplate')?.preset.input_sequence, '<|recreated|>');
+    assert.equal(stack.getStored('reasoning', 'NewTemplate')?.preset.prefix, '<recreated>');
 
     // A stale window holding deletedRevision (1) from before deletion must be rejected with 409.
     const staleAbaStore = createPresetRevisionStore();
-    staleAbaStore.set('instruct', 'NewTemplate', deletedRevision);
+    staleAbaStore.set('reasoning', 'NewTemplate', deletedRevision);
     await assert.rejects(
         () => savePresetWithOptimisticLock({
-            apiId: 'instruct',
+            apiId: 'reasoning',
             name: 'NewTemplate',
-            preset: { name: 'NewTemplate', input_sequence: '<|stale-aba|>', output_sequence: '<|end|>' },
+            preset: { name: 'NewTemplate', prefix: '<stale-aba>', suffix: '</stale-aba>' },
             existsLocally: true,
             store: staleAbaStore,
             savePresetFn: stack.savePresetFn,
@@ -346,7 +339,7 @@ test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and re
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === deletedRevision,
     );
-    assert.equal(stack.getStored('instruct', 'NewTemplate')?.preset.input_sequence, '<|recreated|>');
+    assert.equal(stack.getStored('reasoning', 'NewTemplate')?.preset.prefix, '<recreated>');
 });
 
 test('R3-02: single-preset reload latest updates only target preset revision without polluting sibling stale presets', async () => {
@@ -355,8 +348,8 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
             PresetA: { temperature: 0.5, marker: 'a-v1' },
             PresetB: { temperature: 0.6, marker: 'b-v1' },
         },
-        instruct: {
-            TemplateC: { input_sequence: 'c-v1' },
+        reasoning: {
+            TemplateC: { prefix: '<c-v1>', suffix: '</c>' },
         },
     });
 
@@ -371,7 +364,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
 
     assert.equal(localStore.get('openai', 'PresetA'), 1);
     assert.equal(localStore.get('openai', 'PresetB'), 1);
-    assert.equal(localStore.get('instruct', 'TemplateC'), 1);
+    assert.equal(localStore.get('reasoning', 'TemplateC'), 1);
 
     // Remote window updates PresetA, PresetB, and TemplateC.
     const remoteSaveA = await savePresetWithOptimisticLock({
@@ -393,9 +386,9 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
         allowConflictPrompt: false,
     });
     const remoteSaveC = await savePresetWithOptimisticLock({
-        apiId: 'instruct',
+        apiId: 'reasoning',
         name: 'TemplateC',
-        preset: { name: 'TemplateC', input_sequence: 'c-remote' },
+        preset: { name: 'TemplateC', prefix: '<c-remote>', suffix: '</c>' },
         existsLocally: true,
         store: remoteStore,
         savePresetFn: stack.savePresetFn,
@@ -435,7 +428,7 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
     assert.equal(localBodies.PresetA.marker, 'a-remote');
     assert.equal(localStore.get('openai', 'PresetA'), remoteSaveA.data.revision);
     assert.equal(localStore.get('openai', 'PresetB'), 1);
-    assert.equal(localStore.get('instruct', 'TemplateC'), 1);
+    assert.equal(localStore.get('reasoning', 'TemplateC'), 1);
 
     // Saving stale local PresetB must STILL send expectedRevision=1 and be rejected with 409!
     await assert.rejects(
@@ -455,9 +448,9 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
     // Cross-API preset TemplateC is equally protected at baseline 1.
     await assert.rejects(
         () => savePresetWithOptimisticLock({
-            apiId: 'instruct',
+            apiId: 'reasoning',
             name: 'TemplateC',
-            preset: { name: 'TemplateC', input_sequence: 'c-stale-clobber' },
+            preset: { name: 'TemplateC', prefix: '<c-stale-clobber>', suffix: '</c>' },
             existsLocally: true,
             store: localStore,
             savePresetFn: stack.savePresetFn,
@@ -465,22 +458,22 @@ test('R3-02: single-preset reload latest updates only target preset revision wit
         }),
         (error) => isPresetConflictError(error) && error.status === 409 && error.expectedRevision === 1,
     );
-    assert.equal(stack.getStored('instruct', 'TemplateC')?.preset.input_sequence, 'c-remote');
+    assert.equal(stack.getStored('reasoning', 'TemplateC')?.preset.prefix, '<c-remote>');
 
     // Verify top-level `captureSinglePresetRevision` updates/clears strictly the target entry.
     resetPresetRevisionsForTest();
     try {
-        capturePresetRevisions({ openai: { PresetA: 1, PresetB: 1 }, kobold: { Classic: 4 } });
+        capturePresetRevisions({ openai: { PresetA: 1, PresetB: 1 }, reasoning: { DefaultReasoning: 4 } });
         assert.equal(captureSinglePresetRevision('openai', 'PresetA', { openai: { PresetA: 7, PresetB: 9 } }), 7);
         assert.equal(getPresetRevision('openai', 'PresetA'), 7);
         assert.equal(getPresetRevision('openai', 'PresetB'), 1);
-        assert.equal(getPresetRevision('kobold', 'Classic'), 4);
+        assert.equal(getPresetRevision('reasoning', 'DefaultReasoning'), 4);
 
         // Missing target clears only that target entry while leaving siblings intact.
         assert.equal(captureSinglePresetRevision('openai', 'PresetA', { openai: { PresetB: 99 } }), undefined);
         assert.equal(getPresetRevision('openai', 'PresetA'), undefined);
         assert.equal(getPresetRevision('openai', 'PresetB'), 1);
-        assert.equal(getPresetRevision('kobold', 'Classic'), 4);
+        assert.equal(getPresetRevision('reasoning', 'DefaultReasoning'), 4);
     } finally {
         resetPresetRevisionsForTest();
     }
@@ -538,44 +531,47 @@ test('R3-04: deleting and recreating a preset with the same name never reuses pr
     });
 });
 
-test('A-06: koboldhorde aliases normalize to canonical kobold revisions and legacy stores without preset_revisions stay compatible', async () => {
+test('A-06: reasoning presets extract from snapshots and legacy stores without preset_revisions stay compatible', async () => {
     const stack = createProductionPresetStack({
-        kobold: {
-            Classic: { temp: 0.8 },
+        reasoning: {
+            DefaultReasoning: { prefix: '<think>', suffix: '</think>' },
         },
     });
     const store = createPresetRevisionStore();
     const snapshot = await stack.getSettingsSnapshot();
     store.captureFromSettingsSnapshot(snapshot.preset_revisions);
 
-    assert.equal(store.get('koboldhorde', 'Classic'), 1);
+    assert.equal(store.get('reasoning', 'DefaultReasoning'), 1);
+    assert.deepEqual(extractPresetFromSettingsSnapshot(snapshot, 'reasoning', 'DefaultReasoning'), {
+        found: true,
+        preset: { name: 'DefaultReasoning', prefix: '<think>', suffix: '</think>' },
+    });
 
     const saved = await savePresetWithOptimisticLock({
-        apiId: 'koboldhorde',
-        name: 'Classic',
-        preset: { temp: 0.95 },
+        apiId: 'reasoning',
+        name: 'DefaultReasoning',
+        preset: { prefix: '<thought>', suffix: '</thought>' },
         existsLocally: true,
         store,
         savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
-    assert.deepEqual(saved.data, { name: 'Classic', revision: 2 });
-    assert.equal(store.get('kobold', 'Classic'), 2);
-    assert.equal(store.get('koboldhorde', 'Classic'), 2);
+    assert.deepEqual(saved.data, { name: 'DefaultReasoning', revision: 2 });
+    assert.equal(store.get('reasoning', 'DefaultReasoning'), 2);
 
     // Legacy window that loaded before server emitted preset_revisions can still save existing preset
     // without fabricating a guessed expectedRevision, then immediately adopts authoritative revision.
     const legacyStore = createPresetRevisionStore();
     legacyStore.captureFromSettingsSnapshot(undefined);
     const legacySaved = await savePresetWithOptimisticLock({
-        apiId: 'kobold',
-        name: 'Classic',
-        preset: { temp: 1.05 },
+        apiId: 'reasoning',
+        name: 'DefaultReasoning',
+        preset: { prefix: '<plan>', suffix: '</plan>' },
         existsLocally: true,
         store: legacyStore,
         savePresetFn: stack.savePresetFn,
         allowConflictPrompt: false,
     });
-    assert.deepEqual(legacySaved.data, { name: 'Classic', revision: 3 });
-    assert.equal(legacyStore.get('kobold', 'Classic'), 3);
+    assert.deepEqual(legacySaved.data, { name: 'DefaultReasoning', revision: 3 });
+    assert.equal(legacyStore.get('reasoning', 'DefaultReasoning'), 3);
 });

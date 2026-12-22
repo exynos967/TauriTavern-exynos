@@ -96,7 +96,6 @@ pub struct IosPolicyLlmCapabilities {
     pub chat_completion_sources: IosPolicyChatCompletionSourceCapabilities,
     pub chat_completion_features: IosPolicyChatCompletionFeatureCapabilities,
     pub endpoint_overrides: bool,
-    pub text_completions: IosPolicyTextCompletionCapabilities,
 }
 
 impl IosPolicyLlmCapabilities {
@@ -138,12 +137,6 @@ impl IosPolicyChatCompletionSourceCapabilities {
 pub struct IosPolicyChatCompletionFeatureCapabilities {
     pub web_search: bool,
     pub request_images: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub struct IosPolicyTextCompletionCapabilities {
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -265,8 +258,6 @@ struct IosPolicyLlmCapabilitiesOverride {
     #[serde(default)]
     pub chat_completion_features: IosPolicyChatCompletionFeatureCapabilitiesOverride,
     pub endpoint_overrides: Option<bool>,
-    #[serde(default)]
-    pub text_completions: IosPolicyTextCompletionCapabilitiesOverride,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -280,12 +271,6 @@ struct IosPolicyChatCompletionSourceCapabilitiesOverride {
 struct IosPolicyChatCompletionFeatureCapabilitiesOverride {
     pub web_search: Option<bool>,
     pub request_images: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct IosPolicyTextCompletionCapabilitiesOverride {
-    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -349,7 +334,6 @@ impl IosPolicyCapabilities {
                         request_images: true,
                     },
                     endpoint_overrides: true,
-                    text_completions: IosPolicyTextCompletionCapabilities { enabled: true },
                 },
                 network: IosPolicyNetworkCapabilities {
                     request_proxy: true,
@@ -408,7 +392,6 @@ impl IosPolicyCapabilities {
                         request_images: false,
                     },
                     endpoint_overrides: false,
-                    text_completions: IosPolicyTextCompletionCapabilities { enabled: false },
                 },
                 network: IosPolicyNetworkCapabilities {
                     request_proxy: false,
@@ -518,12 +501,6 @@ impl IosPolicyCapabilitiesOverride {
         if let Some(value) = llm.endpoint_overrides {
             capabilities.llm.endpoint_overrides = value;
             overridden.push("llm.endpoint_overrides".to_string());
-        }
-
-        let text_completions = llm.text_completions;
-        if let Some(value) = text_completions.enabled {
-            capabilities.llm.text_completions.enabled = value;
-            overridden.push("llm.text_completions.enabled".to_string());
         }
 
         let network = self.network;

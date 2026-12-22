@@ -91,7 +91,7 @@ import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { COMETAPI_IGNORE_PATTERNS } from './constants.js';
 import { macros } from './macros/macro-system.js';
-import { applySavedModelProviders, syncModelProviders, updateModelProvidersWarning } from './textgen-models.js';
+import { applySavedModelProviders, syncModelProviders, updateModelProvidersWarning } from './model-providers.js';
 
 export {
     oai_settings,

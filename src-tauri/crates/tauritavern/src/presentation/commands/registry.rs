@@ -227,14 +227,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         // Sandbox document protocol commands
         super::sandbox_commands::register_sandbox_document,
         super::sandbox_commands::revoke_sandbox_document,
-        // Text completion commands
-        super::text_completion_commands::get_text_completions_status,
-        super::text_completion_commands::get_text_completions_props,
-        super::text_completion_commands::generate_text_completion,
-        super::text_completion_commands::start_text_completion_stream,
-        super::text_completion_commands::encode_text_completion_tokens,
-        super::text_completion_commands::download_ollama_model,
-        super::text_completion_commands::compile_text_completion_context,
         // Generation commands shared by every API family
         super::generation_commands::get_generation_notification_state,
         super::generation_commands::read_generation_stream,

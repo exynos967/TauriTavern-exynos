@@ -29,8 +29,6 @@ pub mod settings;
 pub mod siliconflow;
 pub mod skill;
 pub mod tavern_helper;
-pub mod text_completion_prompt;
-pub mod text_completion_type;
 pub mod theme;
 pub mod tool;
 pub mod tt_sync;

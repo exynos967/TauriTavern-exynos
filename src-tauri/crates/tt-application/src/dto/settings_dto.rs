@@ -190,23 +190,14 @@ pub struct SettingsJsonDto {
 pub struct SillyTavernSettingsResponseDto {
     pub settings: String,
     pub tauritavern_settings_revision: UserSettingsRevisionDto,
-    pub koboldai_settings: Vec<String>,
-    pub koboldai_setting_names: Vec<String>,
     pub world_names: Vec<String>,
-    pub novelai_settings: Vec<String>,
-    pub novelai_setting_names: Vec<String>,
     pub openai_settings: Vec<String>,
     pub openai_setting_names: Vec<String>,
-    pub textgenerationwebui_presets: Vec<String>,
-    pub textgenerationwebui_preset_names: Vec<String>,
     pub themes: Vec<Box<RawValue>>,
     #[serde(rename = "movingUIPresets")]
     pub moving_ui_presets: Vec<Box<RawValue>>,
     #[serde(rename = "quickReplyPresets")]
     pub quick_reply_presets: Vec<Box<RawValue>>,
-    pub instruct: Vec<Box<RawValue>>,
-    pub context: Vec<Box<RawValue>>,
-    pub sysprompt: Vec<Box<RawValue>>,
     pub reasoning: Vec<Box<RawValue>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub preset_revisions: BTreeMap<String, BTreeMap<String, i64>>,

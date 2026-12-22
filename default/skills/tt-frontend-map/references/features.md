@@ -17,10 +17,9 @@ Each feature lists the files that implement it, as served from the app, and the 
 - **Chat Completion requests**, in `/scripts/openai.js`:
   - `prepareOpenAIMessages` assembles the messages, using `populateChatCompletion` and `populateChatHistory`.
   - `sendOpenAIRequest` with `createGenerationParameters` sends them, and `getStreamingReply` reads the stream.
-  - Chat and text completion requests go straight to the Rust backend through `/scripts/tauri/ipc/ai-generation-ipc.js`.
+  - Chat completion requests go straight to the Rust backend through `/scripts/tauri/ipc/ai-generation-ipc.js`.
 - **Prompt Manager**: `/scripts/PromptManager.js` (`PromptManager`). The order of prompts is in `SillyTavern.getContext().chatCompletionSettings.prompt_order`.
 - **Presets**: `/scripts/preset-manager.js` (`getPresetManager`, `PresetManager`).
-- **Text Completion formatting** (not used by Chat Completion): instruct mode in `/scripts/instruct-mode.js`, system prompts in `/scripts/sysprompt.js`, and the context template's story string in `/scripts/power-user.js` (`renderStoryString`).
 
 ## World info
 

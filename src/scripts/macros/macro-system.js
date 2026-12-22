@@ -3,7 +3,7 @@
  *
  * Exposes the MacroEngine / MacroRegistry singletons and provides a
  * single registerMacros() function that wires up all built-in macro
- * definition sets (core, env, state, chat, time, variables, instruct).
+ * definition sets (core, env, state, chat, time, variables).
  */
 
 // Engine singletons and enums
@@ -32,7 +32,6 @@ import { registerStateMacros } from './definitions/state-macros.js';
 import { registerChatMacros } from './definitions/chat-macros.js';
 import { registerTimeMacros } from './definitions/time-macros.js';
 import { registerVariableMacros } from './definitions/variable-macros.js';
-import { registerInstructMacros } from './definitions/instruct-macros.js';
 
 // Re-export the category enum for external use
 export { MacroCategory, MacroValueType };
@@ -131,6 +130,31 @@ export const macros = {
     registerAlias: MacroRegistry.registerMacroAlias.bind(MacroRegistry),
 };
 
+const LEGACY_EMPTY_PROMPT_MACROS = [
+    'instructStoryStringPrefix', 'instructStoryStringSuffix',
+    'instructUserPrefix', 'instructInput', 'instructUserSuffix',
+    'instructAssistantPrefix', 'instructOutput', 'instructAssistantSuffix', 'instructSeparator',
+    'instructSystemPrefix', 'instructSystemSuffix',
+    'instructFirstAssistantPrefix', 'instructFirstOutputPrefix',
+    'instructLastAssistantPrefix', 'instructLastOutputPrefix',
+    'instructStop', 'instructUserFiller', 'instructSystemInstructionPrefix',
+    'instructFirstUserPrefix', 'instructFirstInput',
+    'instructLastUserPrefix', 'instructLastInput',
+    'defaultSystemPrompt', 'instructSystem', 'instructSystemPrompt',
+    'exampleSeparator', 'chatSeparator', 'chatStart',
+];
+
+function registerLegacyPromptMacros() {
+    for (const name of LEGACY_EMPTY_PROMPT_MACROS) {
+        MacroRegistry.registerMacro(name, { category: MacroCategory.PROMPTS, hidden: true, handler: () => '' });
+    }
+    MacroRegistry.registerMacro('systemPrompt', {
+        category: MacroCategory.PROMPTS,
+        hidden: true,
+        handler: ({ env }) => env.character.charPrompt || '',
+    });
+}
+
 /**
  * Registers all built-in macros in a well-defined order.
  * Intended to be called once during app initialization.
@@ -151,7 +175,7 @@ export function initRegisterMacros() {
     // Time / date / durations
     registerTimeMacros();
 
-    // Variable and instruct macros
+    // Variable macros and legacy Text Completion no-op fallbacks
     registerVariableMacros();
-    registerInstructMacros();
+    registerLegacyPromptMacros();
 }

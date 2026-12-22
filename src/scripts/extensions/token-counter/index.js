@@ -1,4 +1,3 @@
-import { main_api } from '../../../script.js';
 import { getContext } from '../../extensions.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
@@ -10,7 +9,7 @@ import { renderExtensionTemplateAsync } from '../../extensions.js';
 import { t } from '../../i18n.js';
 
 async function doTokenCounter() {
-    const { tokenizerName, tokenizerId } = getFriendlyTokenizerName(main_api);
+    const { tokenizerName } = getFriendlyTokenizerName('openai');
     const html = await renderExtensionTemplateAsync('token-counter', 'window', { tokenizerName });
 
     const dialog = $(html);
@@ -18,7 +17,7 @@ async function doTokenCounter() {
     const countDebounced = debounce(async () => {
         const revision = inputRevision;
         const text = String($('#token_counter_textarea').val());
-        const tokenizerType = main_api == 'openai' ? tokenizers.OPENAI : tokenizerId;
+        const tokenizerType = tokenizers.OPENAI;
         let ids = [];
 
         try {

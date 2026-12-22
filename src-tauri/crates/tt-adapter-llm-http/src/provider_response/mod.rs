@@ -11,14 +11,13 @@ mod context_overflow;
 mod stream;
 
 pub(crate) use body::{
-    log_upstream_body_parse_failure, parse_upstream_json_body, provider_error,
-    provider_error_message, read_upstream_json_body,
+    log_upstream_body_parse_failure, provider_error, provider_error_message,
+    read_upstream_json_body,
 };
 use context_overflow::context_overflow_error;
 pub(crate) use context_overflow::context_overflow_or;
 pub(crate) use stream::{
-    consume_ndjson_until_cancelled, consume_sse_response, consume_sse_until_cancelled, send_event,
-    stream_sse_response,
+    consume_sse_response, consume_sse_until_cancelled, send_event, stream_sse_response,
 };
 
 pub(crate) async fn send_checked(

@@ -3,7 +3,6 @@ mod render;
 mod stream;
 #[cfg(test)]
 mod tests;
-mod text_completion;
 mod wire;
 
 pub(super) use projection::{project_request_view, project_response_view};

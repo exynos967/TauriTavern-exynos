@@ -1,15 +1,89 @@
-import { chatCompletionSources, textCompletionTypes } from '../../tauri/main/adapters/st/host-availability.js';
-import { isMainApiAvailable } from '../../tauri/main/adapters/st/host-availability.js';
+import { chatCompletionSources, isMainApiAvailable } from '../../tauri/main/adapters/st/host-availability.js';
 import { CONNECT_API_MAP, createModelIcon } from '../../script.js';
 import { extension_settings } from '../extensions.js';
 import { t } from '../i18n.js';
 import { applyAdditionalParametersToRequest, oai_settings, POLLINATIONS_ENDPOINT, proxies, ZAI_ENDPOINT } from '../openai.js';
-import { captionImage } from '../tauri/ipc/caption-ipc.js';
-import { textgen_types, textgenerationwebui_settings } from '../textgen-settings.js';
+import { CAPTION_SOURCES, CAPTION_UNAVAILABLE_MESSAGE, captionImage } from '../tauri/ipc/caption-ipc.js';
 import { getTokenCountAsync } from '../tokenizers.js';
 import { createThumbnail, isValidUrl } from '../utils.js';
 
-export const NATIVE_CAPTION_UNAVAILABLE_MESSAGE = 'Image captioning is not implemented in the TauriTavern native backend.';
+export const NATIVE_CAPTION_UNAVAILABLE_MESSAGE = CAPTION_UNAVAILABLE_MESSAGE;
+export const SUPPORTED_CAPTION_SOURCES = Object.freeze(['multimodal']);
+
+export class UnsupportedCaptionProviderError extends Error {
+    /**
+     * @param {'source' | 'multimodal_api'} field
+     * @param {string} provider
+     * @param {string} message
+     */
+    constructor(field, provider, message) {
+        super(message);
+        this.name = 'UnsupportedCaptionProviderError';
+        this.field = field;
+        this.provider = provider;
+    }
+}
+
+/**
+ * Checks whether a caption source value is supported by the TauriTavern native host.
+ * @param {unknown} source
+ * @returns {boolean}
+ */
+export function isSupportedCaptionSource(source) {
+    return typeof source === 'string' && SUPPORTED_CAPTION_SOURCES.includes(source.trim().toLowerCase());
+}
+
+/**
+ * Checks whether a multimodal caption API provider is supported by the TauriTavern native host.
+ * @param {unknown} api
+ * @returns {boolean}
+ */
+export function isSupportedCaptionMultimodalApi(api) {
+    return typeof api === 'string' && Object.prototype.hasOwnProperty.call(CAPTION_SOURCES, api.trim().toLowerCase());
+}
+
+/**
+ * Detects whether saved caption settings reference a retired/unsupported source or multimodal API.
+ * @param {Record<string, any> | null | undefined} settings
+ * @returns {{ field: 'source' | 'multimodal_api'; provider: string } | null}
+ */
+export function getUnsupportedCaptionProvider(settings) {
+    if (!settings || typeof settings !== 'object') {
+        return null;
+    }
+
+    if (typeof settings.source === 'string' && settings.source.trim() && !isSupportedCaptionSource(settings.source)) {
+        return { field: 'source', provider: settings.source.trim() };
+    }
+
+    if (typeof settings.multimodal_api === 'string' && settings.multimodal_api.trim() && !isSupportedCaptionMultimodalApi(settings.multimodal_api)) {
+        return { field: 'multimodal_api', provider: settings.multimodal_api.trim() };
+    }
+
+    return null;
+}
+
+/**
+ * Formats a user-facing warning message for an unsupported saved caption provider.
+ * @param {string} provider
+ * @returns {string}
+ */
+export function formatUnsupportedCaptionProviderMessage(provider) {
+    return `Image captioning provider "${provider}" is not supported in TauriTavern. Please select a supported provider in the Image Captioning settings.`;
+}
+
+/**
+ * Displays a warning toast asking the user to select a supported caption provider.
+ * @param {string} provider
+ * @returns {string}
+ */
+export function warnUnsupportedCaptionProvider(provider) {
+    const message = formatUnsupportedCaptionProviderMessage(provider);
+    if (typeof globalThis.toastr?.warning === 'function') {
+        globalThis.toastr.warning(message, 'Image Captioning', { preventDuplicates: true });
+    }
+    return message;
+}
 
 /**
  * Generates a caption for an image using a multimodal model.
@@ -19,34 +93,35 @@ export const NATIVE_CAPTION_UNAVAILABLE_MESSAGE = 'Image captioning is not imple
  * @returns {Promise<string>} Generated caption
  */
 export async function getMultimodalCaption(base64Img, prompt, signal) {
+    const captionSettings = extension_settings.caption ?? {};
+    const unsupported = getUnsupportedCaptionProvider(captionSettings);
+    if (unsupported) {
+        const message = warnUnsupportedCaptionProvider(unsupported.provider);
+        throw new UnsupportedCaptionProviderError(unsupported.field, unsupported.provider, message);
+    }
+
+    const rawApi = typeof captionSettings.multimodal_api === 'string' ? captionSettings.multimodal_api.trim().toLowerCase() : '';
+    const api = rawApi || 'openai';
+
     const useReverseProxy =
-        (['openai', 'anthropic', 'google', 'mistral', 'vertexai', 'xai', 'zai', 'moonshot'].includes(extension_settings.caption.multimodal_api))
-        && extension_settings.caption.allow_reverse_proxy
+        (['openai', 'anthropic', 'google', 'mistral', 'vertexai', 'xai', 'zai', 'moonshot'].includes(api))
+        && captionSettings.allow_reverse_proxy
         && oai_settings.reverse_proxy
         && isValidUrl(oai_settings.reverse_proxy);
 
     // OpenRouter has a payload limit of ~2MB. Google is 4MB, but we love democracy.
-    // Ooba requires all images to be JPEGs. Koboldcpp just asked nicely.
-    const isOllama = extension_settings.caption.multimodal_api === 'ollama';
-    const isLlamaCpp = extension_settings.caption.multimodal_api === 'llamacpp';
-    const isCustom = extension_settings.caption.multimodal_api === 'custom';
-    const isOoba = extension_settings.caption.multimodal_api === 'ooba';
-    const isKoboldCpp = extension_settings.caption.multimodal_api === 'koboldcpp';
-    const isVllm = extension_settings.caption.multimodal_api === 'vllm';
+    const isCustom = api === 'custom';
     const base64Bytes = base64Img.length * 0.75;
     const compressionLimit = 2 * 1024 * 1024;
     const safeMimeTypes = ['image/jpeg', 'image/png', 'image/webp'];
     const mimeType = base64Img?.split(';')?.[0]?.split(':')?.[1] || 'image/jpeg';
     const isImage = mimeType.startsWith('image/');
-    const thumbnailNeeded = ['google', 'openrouter', 'mistral', 'groq', 'vertexai'].includes(extension_settings.caption.multimodal_api);
-    if ((isImage && thumbnailNeeded && base64Bytes > compressionLimit) || isOoba || isKoboldCpp) {
+    const thumbnailNeeded = ['google', 'openrouter', 'mistral', 'groq', 'vertexai'].includes(api);
+    if (isImage && thumbnailNeeded && base64Bytes > compressionLimit) {
         const maxSide = 2048;
         base64Img = await createThumbnail(base64Img, maxSide, maxSide);
     } else if (isImage && !safeMimeTypes.includes(mimeType)) {
         base64Img = await createThumbnail(base64Img, null, null);
-    }
-    if (isOllama && base64Img.startsWith('data:image/')) {
-        base64Img = base64Img.split(',')[1];
     }
 
     const proxyUrl = useReverseProxy ? oai_settings.reverse_proxy : '';
@@ -57,90 +132,48 @@ export async function getMultimodalCaption(base64Img, prompt, signal) {
         prompt: prompt,
         reverse_proxy: proxyUrl,
         proxy_password: proxyPassword,
-        api: extension_settings.caption.multimodal_api || 'openai',
-        model: extension_settings.caption.multimodal_model || 'gpt-4-turbo',
+        api: api,
+        model: captionSettings.multimodal_model || 'gpt-4-turbo',
     };
 
     // Add Vertex AI specific parameters if using Vertex AI
-    if (extension_settings.caption.multimodal_api === 'vertexai') {
+    if (api === 'vertexai') {
         requestBody.vertexai_auth_mode = oai_settings.vertexai_auth_mode;
         requestBody.vertexai_region = oai_settings.vertexai_region;
         requestBody.vertexai_express_project_id = oai_settings.vertexai_express_project_id;
     }
 
-    if (isOllama) {
-        if (extension_settings.caption.multimodal_model === 'ollama_current') {
-            requestBody.model = textgenerationwebui_settings.ollama_model;
-        }
-
-        if (extension_settings.caption.multimodal_model === 'ollama_custom') {
-            requestBody.model = extension_settings.caption.ollama_custom_model;
-        }
-
-        requestBody.server_url = extension_settings.caption.alt_endpoint_enabled
-            ? extension_settings.caption.alt_endpoint_url
-            : textgenerationwebui_settings.server_urls[textgen_types.OLLAMA];
-    }
-
-    if (isVllm) {
-        if (extension_settings.caption.multimodal_model === 'vllm_current') {
-            requestBody.model = textgenerationwebui_settings.vllm_model;
-        }
-
-        requestBody.server_url = extension_settings.caption.alt_endpoint_enabled
-            ? extension_settings.caption.alt_endpoint_url
-            : textgenerationwebui_settings.server_urls[textgen_types.VLLM];
-    }
-
-    if (isLlamaCpp) {
-        requestBody.server_url = extension_settings.caption.alt_endpoint_enabled
-            ? extension_settings.caption.alt_endpoint_url
-            : textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP];
-    }
-
-    if (isOoba) {
-        requestBody.server_url = extension_settings.caption.alt_endpoint_enabled
-            ? extension_settings.caption.alt_endpoint_url
-            : textgenerationwebui_settings.server_urls[textgen_types.OOBA];
-    }
-
-    if (isKoboldCpp) {
-        requestBody.server_url = extension_settings.caption.alt_endpoint_enabled
-            ? extension_settings.caption.alt_endpoint_url
-            : textgenerationwebui_settings.server_urls[textgen_types.KOBOLDCPP];
-    }
-
     if (isCustom) {
-        if (extension_settings.caption.multimodal_model === 'custom_current') {
+        if (captionSettings.multimodal_model === 'custom_current') {
             requestBody.model = oai_settings.custom_model || '';
         }
 
-        if (extension_settings.caption.multimodal_model === 'custom_custom') {
-            requestBody.model = extension_settings.caption.custom_model || '';
+        if (captionSettings.multimodal_model === 'custom_custom') {
+            requestBody.model = captionSettings.custom_model || '';
         }
 
         requestBody.server_url = oai_settings.custom_url;
         applyAdditionalParametersToRequest(requestBody, oai_settings, { sourceKey: 'custom' });
     }
 
-    if (extension_settings.caption.multimodal_api === 'zai') {
+    if (api === 'zai') {
         requestBody.zai_endpoint = oai_settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
     }
 
-    if (extension_settings.caption.multimodal_api === 'pollinations') {
+    if (api === 'pollinations') {
         requestBody.pollinations_endpoint = oai_settings.pollinations_endpoint || POLLINATIONS_ENDPOINT.AUTHENTICATED;
     }
 
-    if (extension_settings.caption.multimodal_api === 'workers_ai') {
+    if (api === 'workers_ai') {
         requestBody.workers_ai_account_id = oai_settings.workers_ai_account_id;
     }
 
-    if (extension_settings.caption.multimodal_api === 'moonshot') {
+    if (api === 'moonshot') {
         requestBody.moonshot_endpoint = oai_settings.moonshot_endpoint;
     }
 
     const { caption } = await captionImage(
-        extension_settings.caption.multimodal_api || 'openai',
+        api,
         requestBody,
         { signal },
     );
@@ -239,12 +272,9 @@ export async function getWebLlmContextSize() {
 }
 
 function getApiEndpointKey(apiMap) {
-    // Some providers do not need a model, like koboldcpp, so support is decided by endpoint key.
     switch (apiMap?.selected) {
         case 'openai':
             return chatCompletionSources.isAvailable(apiMap.source) ? apiMap.source : null;
-        case 'textgenerationwebui':
-            return textCompletionTypes.isAvailable(apiMap.type) ? apiMap.type : null;
         default:
             return null;
     }
@@ -259,8 +289,6 @@ export class ConnectionManagerRequestService {
         signal: null,
         extractData: true,
         includePreset: true,
-        includeInstruct: true,
-        instructSettings: {},
     };
 
     static getAllowedTypes() {
@@ -268,28 +296,23 @@ export class ConnectionManagerRequestService {
         if (isMainApiAvailable('openai')) {
             types.openai = t`Chat Completion`;
         }
-        if (isMainApiAvailable('textgenerationwebui')) {
-            types.textgenerationwebui = t`Text Completion`;
-        }
         return types;
     }
 
     /**
      * @param {string} profileId
-     * @param {string | (import('../custom-request.js').ChatCompletionMessage & {ignoreInstruct?: boolean})[]} prompt
+     * @param {string | import('../custom-request.js').ChatCompletionMessage[]} prompt
      * @param {number} maxTokens
      * @param {Object} custom
      * @param {boolean?} [custom.stream=false]
      * @param {AbortSignal?} [custom.signal]
      * @param {boolean?} [custom.extractData=true]
      * @param {boolean?} [custom.includePreset=true]
-     * @param {boolean?} [custom.includeInstruct=true]
-     * @param {Partial<InstructSettings>?} [custom.instructSettings] Override instruct settings
      * @param {Record<string, any>} [overridePayload] - Override payload for the request
      * @returns {Promise<import('../custom-request.js').ExtractedData | (() => AsyncGenerator<import('../custom-request.js').StreamResponse>)>} If not streaming, returns extracted data; if streaming, returns a function that creates an AsyncGenerator
      */
     static async sendRequest(profileId, prompt, maxTokens, custom = this.defaultSendRequestParams, overridePayload = {}) {
-        const { stream, signal, extractData, includePreset, includeInstruct, instructSettings } = { ...this.defaultSendRequestParams, ...custom };
+        const { stream, signal, extractData, includePreset } = { ...this.defaultSendRequestParams, ...custom };
 
         const context = SillyTavern.getContext();
         if (context.extensionSettings.disabledExtensions.includes('connection-manager')) {
@@ -330,22 +353,6 @@ export class ConnectionManagerRequestService {
                         presetName: includePreset ? profile.preset : undefined,
                     }, extractData, signal);
                 }
-                case 'textgenerationwebui': {
-                    return await context.TextCompletionService.processRequest({
-                        stream,
-                        prompt,
-                        max_tokens: maxTokens,
-                        model: profile.model,
-                        api_type: selectedApiMap.type,
-                        api_server: profile['api-url'],
-                        secret_id: profile['secret-id'],
-                        ...overridePayload,
-                    }, {
-                        instructName: includeInstruct ? profile.instruct : undefined,
-                        presetName: includePreset ? profile.preset : undefined,
-                        instructSettings: includeInstruct ? instructSettings : undefined,
-                    }, extractData, signal);
-                }
                 default: {
                     throw new Error(`Unknown API type ${selectedApiMap.selected}`);
                 }
@@ -356,23 +363,17 @@ export class ConnectionManagerRequestService {
     }
 
     /**
-    * If using text completion, return a formatted prompt string given an array of messages, a given profile ID, and optional instruct settings.
-    * If using chat completion, simply return the given prompt as-is.
-    * @param {ChatCompletionMessage[]} prompt An array of prompt messages.
-    * @param {string} profileId ID of a given connection profile (from which to infer a completion preset).
-    * @param {InstructSettings} instructSettings optional instruct settings
-    */
-    static constructPrompt(prompt, profileId, instructSettings = null) {
-        const context = SillyTavern.getContext();
+     * Returns the given Chat Completion prompt messages as-is after validating the profile.
+     * @param {ChatCompletionMessage[]} prompt An array of prompt messages.
+     * @param {string} profileId ID of a given connection profile.
+     */
+    static constructPrompt(prompt, profileId) {
         const profile = this.getProfile(profileId);
         const selectedApiMap = this.validateProfile(profile);
-        const instructName = profile.instruct;
 
         switch (selectedApiMap.selected) {
             case 'openai':
                 return prompt;
-            case 'textgenerationwebui':
-                return context.TextCompletionService.constructPrompt(prompt, instructName, instructSettings);
             default:
                 throw new Error(`Unknown API type ${selectedApiMap.selected}`);
         }

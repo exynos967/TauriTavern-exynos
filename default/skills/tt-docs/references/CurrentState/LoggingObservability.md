@@ -43,7 +43,7 @@ user-error layer 将消息交给 `app/backend_errors.rs::BackendErrorHub`。前�
 
 Dev Observability 通过 `app/dev_observability.rs` 暴露给 presentation commands，commands 不直接接触 `infrastructure::logging::*`。
 
-LLM API logs 由 infrastructure decorator `LoggingChatCompletionRepository` 与 `LoggingTextCompletionRepository` 记录，两者写入同一存储。记录、脱敏与读取时派生视图的规则见[请求查看器](RequestInspector.md)。
+LLM API logs 由 infrastructure decorator `LoggingChatCompletionRepository` 记录。记录、脱敏与读取时派生视图的规则见[请求查看器](RequestInspector.md)。
 
 ## 5. 持续开发守卫
 

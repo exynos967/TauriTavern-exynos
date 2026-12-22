@@ -2,10 +2,7 @@
     "firstRun": true,
     "username": "User",
     "api_server": "http://127.0.0.1:5000/api",
-    "preset_settings": "RecoveredRuins",
     "user_avatar": "user-default.png",
-    "amount_gen": 350,
-    "max_context": 8192,
     "main_api": "openai",
     "world_info_settings": {
         "world_info": {
@@ -21,76 +18,12 @@
         "world_info_character_strategy": 1,
         "world_info_budget_cap": 0
     },
-    "textgenerationwebui_settings": {
-        "temp": 0.5,
-        "top_p": 0.9,
-        "top_k": 0,
-        "top_a": 0,
-        "tfs": 1,
-        "epsilon_cutoff": 0,
-        "eta_cutoff": 0,
-        "typical_p": 1,
-        "rep_pen": 1.1,
-        "rep_pen_range": 0,
-        "no_repeat_ngram_size": 0,
-        "penalty_alpha": 0,
-        "num_beams": 1,
-        "length_penalty": 1,
-        "min_length": 0,
-        "encoder_rep_pen": 1,
-        "do_sample": true,
-        "early_stopping": false,
-        "seed": -1,
-        "preset": "Default",
-        "add_bos_token": true,
-        "stopping_strings": [],
-        "ban_eos_token": false,
-        "skip_special_tokens": true,
-        "streaming": false,
-        "sampler_priority": [
-            "temperature",
-            "dynamic_temperature",
-            "quadratic_sampling",
-            "top_k",
-            "top_p",
-            "typical_p",
-            "epsilon_cutoff",
-            "eta_cutoff",
-            "tfs",
-            "top_a",
-            "min_p",
-            "mirostat"
-        ],
-        "samplers": [
-            "top_k",
-            "tfs_z",
-            "typical_p",
-            "top_p",
-            "min_p",
-            "temperature"
-        ],
-        "mirostat_mode": 0,
-        "mirostat_tau": 5,
-        "mirostat_eta": 0.1,
-        "guidance_scale": 1,
-        "negative_prompt": "",
-        "rep_pen_size": 0
-    },
     "swipes": true,
-    "horde_settings": {
-        "models": [],
-        "auto_adjust_response_length": true,
-        "auto_adjust_context_length": false,
-        "trusted_workers_only": false
-    },
     "power_user": {
         "tokenizer": 99,
         "token_padding": 64,
         "collapse_newlines": false,
-        "pin_examples": false,
-        "strip_examples": false,
         "trim_sentences": false,
-        "always_force_name2": true,
         "user_prompt_bias": "",
         "show_user_prompt_bias": true,
         "markdown_escape_strings": "",
@@ -148,40 +81,6 @@
         "continue_on_send": false,
         "trim_spaces": true,
         "relaxed_api_urls": false,
-        "instruct": {
-            "enabled": false,
-            "preset": "Alpaca",
-            "input_sequence": "### Instruction:",
-            "output_sequence": "### Response:",
-            "last_output_sequence": "",
-            "system_sequence": "### Input:",
-            "stop_sequence": "",
-            "wrap": true,
-            "macro": true,
-            "names_behavior": "force",
-            "activation_regex": "",
-            "system_sequence_prefix": "",
-            "system_sequence_suffix": "",
-            "first_output_sequence": "",
-            "skip_examples": false,
-            "output_suffix": "\n\n",
-            "input_suffix": "\n\n",
-            "system_suffix": "\n\n",
-            "user_alignment_message": "",
-            "system_same_as_user": false
-        },
-        "sysprompt": {
-            "enabled": true,
-            "name": "Neutral - Chat",
-            "content": "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}."
-        },
-        "context": {
-            "preset": "Default",
-            "story_string": "{{#if system}}{{system}}\n{{/if}}{{#if wiBefore}}{{wiBefore}}\n{{/if}}{{#if description}}{{description}}\n{{/if}}{{#if personality}}{{char}}'s personality: {{personality}}\n{{/if}}{{#if scenario}}Scenario: {{scenario}}\n{{/if}}{{#if wiAfter}}{{wiAfter}}\n{{/if}}{{#if persona}}{{persona}}\n{{/if}}",
-            "chat_start": "***",
-            "example_separator": "***",
-            "use_stop_strings": true
-        },
         "personas": {},
         "default_persona": null,
         "persona_descriptions": {},
@@ -388,13 +287,6 @@
             "protect": 0.33,
             "voicMapText": "",
             "voiceMap": {}
-        },
-        "cfg": {
-            "global": {
-                "guidance_scale": 1,
-                "negative_prompt": ""
-            },
-            "chara": []
         }
     },
     "tags": [
@@ -408,60 +300,6 @@
         "default_Seraphina.png": [
             "1345561466591"
         ]
-    },
-    "nai_settings": {
-        "temperature": 1.5,
-        "repetition_penalty": 2.25,
-        "repetition_penalty_range": 2048,
-        "repetition_penalty_slope": 0.09,
-        "repetition_penalty_frequency": 0,
-        "repetition_penalty_presence": 0.005,
-        "tail_free_sampling": 0.975,
-        "top_k": 10,
-        "top_p": 0.75,
-        "top_a": 0.08,
-        "typical_p": 0.975,
-        "min_length": 1,
-        "model_novel": "clio-v1",
-        "preset_settings_novel": "Talker-Chat-Clio",
-        "streaming_novel": true,
-        "preamble": "[ Style: chat, complex, sensory, visceral ]",
-        "banned_tokens": "",
-        "order": [
-            1,
-            5,
-            0,
-            2,
-            3,
-            4
-        ],
-        "logit_bias": []
-    },
-    "kai_settings": {
-        "temp": 1,
-        "rep_pen": 1.1,
-        "rep_pen_range": 600,
-        "top_p": 0.95,
-        "top_a": 0,
-        "top_k": 0,
-        "typical": 1,
-        "tfs": 1,
-        "rep_pen_slope": 0,
-        "streaming_kobold": false,
-        "sampler_order": [
-            6,
-            0,
-            1,
-            2,
-            3,
-            4,
-            5
-        ],
-        "mirostat": 0,
-        "mirostat_tau": 5,
-        "mirostat_eta": 0.1,
-        "use_default_badwordsids": false,
-        "grammar": ""
     },
     "oai_settings": {
         "preset_settings_openai": "Default",

@@ -30,8 +30,50 @@ export {
     registerGlobalVariablesFlusher,
 };
 
+/** @typedef {import('./settings-sections.js').SettingsSectionKey} SettingsSectionKey */
 /** @typedef {{ hash_algorithm: string; settings_hash: string; section_hashes?: Record<string, string> }} SettingsRevisionShape */
 /** @typedef {{ onDrainedGlobalVariables?: (prev: Record<string, any>, next: Record<string, any>) => void; sectionHint?: string | Iterable<string> | null; forceFullCommit?: boolean }} SaveSettingsOptions */
+/** @typedef {{ root: Record<string, any>; powerUser: Record<string, any>; extensionSettings: Record<string, any> }} LegacyRetiredBaseline */
+
+/**
+ * Retired Text Completion settings keys transparently preserved from the loaded
+ * authoritative baseline when omitted by the Chat-Completion-only save payload.
+ * Intentionally excludes `main_api` so silent normalization to `'openai'` always persists.
+ */
+const LEGACY_RETIRED_ROOT_KEYS = Object.freeze([
+    'kai_settings',
+    'nai_settings',
+    'textgenerationwebui_settings',
+    'horde_settings',
+    'preset_settings',
+    'preset_settings_novel',
+    'amount_gen',
+    'max_context',
+    'api_server',
+    'api_server_textgenerationwebui',
+]);
+
+const LEGACY_RETIRED_POWER_USER_KEYS = Object.freeze([
+    'instruct',
+    'context',
+    'sysprompt',
+    'instruct_derived',
+    'context_derived',
+    'context_size_derived',
+    'model_templates_mappings',
+    'chat_template_hash',
+    'single_line',
+    'pin_examples',
+    'strip_examples',
+    'always_force_name2',
+    'max_context_unlocked',
+    'enableZenSliders',
+    'enableLabMode',
+]);
+
+const LEGACY_RETIRED_EXTENSION_SETTINGS_KEYS = Object.freeze([
+    'cfg',
+]);
 
 /** @type {unknown} */
 let settingsRevision = null;
@@ -39,6 +81,8 @@ let settingsRevision = null;
 let sectionHashes = null;
 /** @type {Record<string, string> | null} */
 let sectionBaselineSerialized = null;
+/** @type {LegacyRetiredBaseline} */
+let legacyRetiredBaseline = { root: {}, powerUser: {}, extensionSettings: {} };
 /** @type {Record<string, any>} */
 let personaBaseline = {};
 /** @type {Array<{ previous: SettingsRevisionShape; current: SettingsRevisionShape; nextGlobals: Record<string, any> | null }>} */
@@ -62,6 +106,180 @@ function isPlainObject(value) {
 /** @param {unknown} value */
 function cloneGlobalVariablesMap(value) {
     return isPlainObject(value) ? JSON.parse(JSON.stringify(value)) : {};
+}
+
+/**
+ * Deep-clone a JSON-serializable value (including Proxy-wrapped live objects),
+ * returning `{ ok: false, value: undefined }` when the value is not JSON-serializable.
+ * @param {any} value
+ * @returns {{ ok: true; value: any } | { ok: false; value: undefined }}
+ */
+function tryCloneJsonValue(value) {
+    if (value === undefined) return { ok: false, value: undefined };
+    const serialized = JSON.stringify(value);
+    if (typeof serialized !== 'string') return { ok: false, value: undefined };
+    return { ok: true, value: JSON.parse(serialized) };
+}
+
+/**
+ * Pick defined own keys in `keys` from `source`, deep-cloned to detach from mutable objects.
+ * @param {unknown} source
+ * @param {readonly string[]} keys
+ * @returns {Record<string, any>}
+ */
+function pickClonedLegacyKeys(source, keys) {
+    /** @type {Record<string, any>} */
+    const picked = {};
+    if (!isPlainObject(source)) return picked;
+    for (const key of keys) {
+        if (Object.hasOwn(source, key) && source[key] !== undefined) {
+            const cloned = tryCloneJsonValue(source[key]);
+            if (cloned.ok) picked[key] = cloned.value;
+        }
+    }
+    return picked;
+}
+
+/**
+ * Snapshot retired Text Completion fields present in the loaded authoritative settings baseline.
+ * @param {any} settings
+ * @returns {LegacyRetiredBaseline}
+ */
+function extractLegacyRetiredBaseline(settings) {
+    return {
+        root: pickClonedLegacyKeys(settings, LEGACY_RETIRED_ROOT_KEYS),
+        powerUser: pickClonedLegacyKeys(settings?.power_user, LEGACY_RETIRED_POWER_USER_KEYS),
+        extensionSettings: pickClonedLegacyKeys(settings?.extension_settings, LEGACY_RETIRED_EXTENSION_SETTINGS_KEYS),
+    };
+}
+
+/**
+ * Return a shallow copy of `source` with any baseline keys omitted by `source` cloned in,
+ * or `null` when nothing needed restoration.
+ * @param {unknown} source
+ * @param {Record<string, any>} baselineMap
+ * @returns {Record<string, any> | null}
+ */
+function restoreMissingLegacyKeys(source, baselineMap) {
+    const baselineKeys = Object.keys(baselineMap);
+    if (baselineKeys.length === 0) return null;
+    const base = isPlainObject(source) ? source : null;
+    /** @type {Record<string, any> | null} */
+    let patched = null;
+    for (const key of baselineKeys) {
+        if (!base || !Object.hasOwn(base, key) || base[key] === undefined) {
+            const cloned = tryCloneJsonValue(baselineMap[key]);
+            if (cloned.ok) {
+                patched ??= base ? { ...base } : {};
+                patched[key] = cloned.value;
+            }
+        }
+    }
+    return patched;
+}
+
+/**
+ * Transparently re-attach retired TC fields that existed in the loaded authoritative baseline
+ * whenever the current save payload omits them, without mutating `payload` or live nested objects.
+ * @param {any} payload
+ * @param {LegacyRetiredBaseline} baseline
+ */
+function applyLegacyRetiredSettingsPassthrough(payload, baseline) {
+    if (!isPlainObject(payload)) return payload;
+    const patchedRoot = restoreMissingLegacyKeys(payload, baseline.root);
+    const patchedPowerUser = restoreMissingLegacyKeys(payload.power_user, baseline.powerUser);
+    const patchedExtensionSettings = restoreMissingLegacyKeys(payload.extension_settings, baseline.extensionSettings);
+    if (!patchedRoot && !patchedPowerUser && !patchedExtensionSettings) return payload;
+
+    const next = patchedRoot ?? { ...payload };
+    if (patchedPowerUser) next.power_user = patchedPowerUser;
+    if (patchedExtensionSettings) next.extension_settings = patchedExtensionSettings;
+    return next;
+}
+
+/**
+ * Update tracked retired baseline entries when the caller explicitly supplied new values
+ * in committed sections, without adding keys absent from the authoritative baseline.
+ * @param {any} originalPayload
+ * @param {Record<SettingsSectionKey, Record<string, any>>} partitioned
+ * @param {string[] | null} committedSectionKeys
+ */
+function syncLegacyRetiredBaselineFromCommit(originalPayload, partitioned, committedSectionKeys) {
+    if (!isPlainObject(originalPayload)) return;
+    const keysToSync = committedSectionKeys ?? SETTINGS_SECTION_KEYS;
+    for (const rawKey of keysToSync) {
+        const section = partitioned[/** @type {SettingsSectionKey} */ (rawKey)];
+        if (!isPlainObject(section)) continue;
+        for (const key of Object.keys(legacyRetiredBaseline.root)) {
+            if (Object.hasOwn(originalPayload, key) && originalPayload[key] !== undefined && Object.hasOwn(section, key)) {
+                const cloned = tryCloneJsonValue(section[key]);
+                if (cloned.ok) legacyRetiredBaseline.root[key] = cloned.value;
+            }
+        }
+        if (isPlainObject(originalPayload.power_user) && isPlainObject(section.power_user)) {
+            for (const key of Object.keys(legacyRetiredBaseline.powerUser)) {
+                if (
+                    Object.hasOwn(originalPayload.power_user, key)
+                    && originalPayload.power_user[key] !== undefined
+                    && Object.hasOwn(section.power_user, key)
+                ) {
+                    const cloned = tryCloneJsonValue(section.power_user[key]);
+                    if (cloned.ok) legacyRetiredBaseline.powerUser[key] = cloned.value;
+                }
+            }
+        }
+        if (isPlainObject(originalPayload.extension_settings) && isPlainObject(section.extension_settings)) {
+            for (const key of Object.keys(legacyRetiredBaseline.extensionSettings)) {
+                if (
+                    Object.hasOwn(originalPayload.extension_settings, key)
+                    && originalPayload.extension_settings[key] !== undefined
+                    && Object.hasOwn(section.extension_settings, key)
+                ) {
+                    const cloned = tryCloneJsonValue(section.extension_settings[key]);
+                    if (cloned.ok) legacyRetiredBaseline.extensionSettings[key] = cloned.value;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Recursively produce a key-sorted copy for order-insensitive section dirty-checking
+ * without reordering keys sent over IPC.
+ * @param {any} value
+ * @returns {any}
+ */
+function canonicalizeJsonValue(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (typeof value.toJSON === 'function') return canonicalizeJsonValue(value.toJSON());
+    if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+    /** @type {Record<string, any>} */
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+        const entry = value[key];
+        if (entry !== undefined) {
+            Object.defineProperty(sorted, key, {
+                value: canonicalizeJsonValue(entry),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+    }
+    return sorted;
+}
+
+/**
+ * @param {Record<SettingsSectionKey, Record<string, any>>} sections
+ * @returns {Record<SettingsSectionKey, Record<string, any>>}
+ */
+function canonicalizePartitionedSections(sections) {
+    /** @type {Record<string, Record<string, any>>} */
+    const out = {};
+    for (const key of SETTINGS_SECTION_KEYS) {
+        out[key] = canonicalizeJsonValue(sections[key] ?? {});
+    }
+    return /** @type {Record<SettingsSectionKey, Record<string, any>>} */ (out);
 }
 
 /** @param {unknown} revision @returns {Record<string, string> | null} */
@@ -107,7 +325,10 @@ function requireSettingsRevision(revision) {
 export function captureSettingsSaveState(settings, revision) {
     settingsRevision = requireSettingsRevision(revision);
     sectionHashes = extractSectionHashes(revision);
-    sectionBaselineSerialized = serializeSettingsSections(partitionSettingsIntoSections(settings));
+    legacyRetiredBaseline = extractLegacyRetiredBaseline(settings);
+    sectionBaselineSerialized = serializeSettingsSections(
+        canonicalizePartitionedSections(partitionSettingsIntoSections(settings)),
+    );
     personaBaseline = structuredClone(personaRecords(settings));
     pendingNativeTransitions = [];
     lastUnresolvedConflictExpectedRevision = null;
@@ -327,8 +548,11 @@ function mapCommitError(error, requestExpectedRevision) {
  * `committedSectionKeys` so concurrent edits in other windows are never silently masked.
  * @param {any} result @param {Record<string, any>} personaUpdates @param {Record<string, string>} nextSerialized
  * @param {string[] | null} committedSectionKeys @param {Record<string, any> | null} submittedGlobals @param {SaveSettingsOptions} options
+ * @param {any} originalPayload @param {Record<SettingsSectionKey, Record<string, any>>} partitioned
  */
-function finalizeSettingsCommit(result, personaUpdates, nextSerialized, committedSectionKeys, submittedGlobals, options) {
+function finalizeSettingsCommit(
+    result, personaUpdates, nextSerialized, committedSectionKeys, submittedGlobals, options, originalPayload, partitioned,
+) {
     lastUnresolvedConflictExpectedRevision = null;
     const returnedRevision = requireSettingsRevision(result.tauritavern_settings_revision);
     const returnedHashes = extractSectionHashes(returnedRevision);
@@ -378,6 +602,7 @@ function finalizeSettingsCommit(result, personaUpdates, nextSerialized, committe
         if (returnedHashes) sectionHashes = { ...returnedHashes };
         sectionBaselineSerialized = { ...nextSerialized };
     }
+    syncLegacyRetiredBaselineFromCommit(originalPayload, partitioned, committedSectionKeys);
 
     const drained = drainPendingNativeTransitions();
     const baseGlobals = submittedGlobals
@@ -411,22 +636,31 @@ function finalizeSettingsCommit(result, personaUpdates, nextSerialized, committe
 export async function saveSettingsSnapshot(payload, _headers, options = {}) {
     if (settingsRevision == null) throw new Error('Cannot save settings before settings have loaded');
 
+    const effectivePayload = applyLegacyRetiredSettingsPassthrough(payload, legacyRetiredBaseline);
+
     /** @type {Record<string, any>} */
     let personaUpdates = Object.fromEntries(
-        Object.entries(personaRecords(payload)).filter(([id, value]) => !sameJsonValue(personaBaseline[id], value)),
+        Object.entries(personaRecords(effectivePayload)).filter(([id, value]) => !sameJsonValue(personaBaseline[id], value)),
     );
     personaUpdates = JSON.parse(JSON.stringify(personaUpdates));
     const hasPersonaUpdates = Object.keys(personaUpdates).length > 0;
     const requestExpectedRevision = settingsRevision;
 
     if (sectionHashes !== null && !options.forceFullCommit) {
-        const partitioned = partitionSettingsIntoSections(payload);
-        const { dirtySections, nextSerialized } = diffDirtySections(
-            partitioned, sectionBaselineSerialized, options.sectionHint ?? null,
+        const partitioned = partitionSettingsIntoSections(effectivePayload);
+        const { dirtySections: canonicalDirtySections, nextSerialized } = diffDirtySections(
+            canonicalizePartitionedSections(partitioned), sectionBaselineSerialized, options.sectionHint ?? null,
         );
-        const dirtyKeys = Object.keys(dirtySections);
+        const dirtyKeys = Object.keys(canonicalDirtySections);
         if (dirtyKeys.length === 0 && !hasPersonaUpdates) {
             return { personaErrors: {}, drainedGlobalVariables: null };
+        }
+        /** @type {Record<string, Record<string, any>>} */
+        const dirtySections = {};
+        for (const key of dirtyKeys) {
+            const rawJson = JSON.stringify(partitioned[/** @type {SettingsSectionKey} */ (key)] ?? {});
+            if (typeof rawJson !== 'string') throw new Error(`Settings section '${key}' is not JSON serializable`);
+            dirtySections[key] = JSON.parse(rawJson);
         }
         /** @type {Record<string, string>} */
         const expectedSectionHashes = {};
@@ -447,18 +681,24 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
             try {
                 const result = await invoke('commit_settings_sections', { request });
                 invalidateHostSettingsCache();
-                return finalizeSettingsCommit(result, personaUpdates, nextSerialized, dirtyKeys, null, options);
+                return finalizeSettingsCommit(
+                    result, personaUpdates, nextSerialized, dirtyKeys, null, options, payload, partitioned,
+                );
             } catch (error) {
                 if (!isUnsupportedSectionCommitError(error)) throw mapCommitError(error, requestExpectedRevision);
             }
         }
     }
 
-    const fullPayload = { ...payload, power_user: { ...payload.power_user, ...personaProjection(personaUpdates) } };
+    const fullPayload = {
+        ...effectivePayload,
+        power_user: { ...effectivePayload.power_user, ...personaProjection(personaUpdates) },
+    };
     const body = JSON.stringify(fullPayload);
     if (typeof body !== 'string') throw new Error('Settings payload is not JSON serializable');
     const submittedGlobals = cloneGlobalVariablesMap(fullPayload?.extension_settings?.variables?.global);
-    const fullSerialized = serializeSettingsSections(partitionSettingsIntoSections(fullPayload));
+    const fullPartitioned = partitionSettingsIntoSections(fullPayload);
+    const fullSerialized = serializeSettingsSections(canonicalizePartitionedSections(fullPartitioned));
 
     let result;
     try {
@@ -466,7 +706,9 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
     } catch (error) {
         throw mapCommitError(error, requestExpectedRevision);
     }
-    return finalizeSettingsCommit(result, personaUpdates, fullSerialized, null, submittedGlobals, options);
+    return finalizeSettingsCommit(
+        result, personaUpdates, fullSerialized, null, submittedGlobals, options, payload, fullPartitioned,
+    );
 }
 
 if (typeof globalThis === 'object' && globalThis !== null) {

@@ -4,13 +4,6 @@ use tt_contracts::observability::{
 };
 
 pub fn render_request_readable(request: &RequestViewDto) -> String {
-    if request.kind == RequestKindDto::Text {
-        return request
-            .prompt
-            .clone()
-            .unwrap_or_else(|| "<prompt unavailable>".to_string());
-    }
-
     let mut out = String::new();
     append_tools_summary(&mut out, request);
 
@@ -38,18 +31,9 @@ pub fn render_request_readable(request: &RequestViewDto) -> String {
 }
 
 pub fn render_response_readable(kind: RequestKindDto, response: &ResponseViewDto) -> String {
+    let RequestKindDto::Chat = kind;
     if response.candidates.is_empty() {
         return response.error.clone().unwrap_or_default();
-    }
-
-    if kind == RequestKindDto::Text {
-        let rendered = response
-            .candidates
-            .iter()
-            .map(render_text_candidate)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        return append_trailing_error(rendered, response.error.as_deref());
     }
 
     let mut out = String::new();
@@ -70,26 +54,6 @@ fn append_trailing_error(mut rendered: String, error: Option<&str>) -> String {
     }
     rendered.push_str(error);
     rendered
-}
-
-fn render_text_candidate(candidate: &MessageViewDto) -> String {
-    let mut reasoning = String::new();
-    let mut text = String::new();
-
-    for part in &candidate.parts {
-        match part {
-            PartViewDto::Reasoning { text: chunk, .. } => reasoning.push_str(chunk),
-            PartViewDto::Text { text: chunk, .. } => text.push_str(chunk),
-            _ => {}
-        }
-    }
-
-    match (reasoning.trim().is_empty(), text.trim().is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => text,
-        (false, true) => format!("[reasoning]\n{reasoning}"),
-        (false, false) => format!("[reasoning]\n{reasoning}\n\n[assistant]\n{text}"),
-    }
 }
 
 fn append_tools_summary(out: &mut String, request: &RequestViewDto) {

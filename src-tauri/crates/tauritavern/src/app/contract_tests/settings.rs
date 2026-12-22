@@ -225,22 +225,22 @@ async fn settings_get_preset_body_and_revision_stay_snapshot_consistent_under_co
         )
         .await
         .expect("seed OpenAI Shared");
-    let alpaca_rev0 = preset_service
+    let reasoning_rev0 = preset_service
         .save_preset_with_revision(
-            "Alpaca",
-            &PresetType::Instruct,
-            r#"{"input_sequence":"v2","version":2}"#,
+            "DeepSeek",
+            &PresetType::Reasoning,
+            r#"{"prefix":"<think>","version":2}"#,
             Some(0),
         )
         .await
-        .expect("seed Instruct Alpaca");
+        .expect("seed Reasoning DeepSeek");
     assert_eq!(shared_rev0, 1);
-    assert_eq!(alpaca_rev0, 2);
+    assert_eq!(reasoning_rev0, 2);
 
     let writer_service = Arc::clone(&preset_service);
     let writer = tokio::spawn(async move {
         let mut shared_rev = shared_rev0;
-        let mut alpaca_rev = alpaca_rev0;
+        let mut reasoning_rev = reasoning_rev0;
         for (step, next_rev) in (0..30).zip(3_i64..) {
             if step % 2 == 0 {
                 let payload =
@@ -257,19 +257,18 @@ async fn settings_get_preset_body_and_revision_stay_snapshot_consistent_under_co
                 assert_eq!(saved, next_rev);
                 shared_rev = saved;
             } else {
-                let payload =
-                    format!(r#"{{"input_sequence":"seq-{next_rev}","version":{next_rev}}}"#);
+                let payload = format!(r#"{{"prefix":"<think-{next_rev}>","version":{next_rev}}}"#);
                 let saved = writer_service
                     .save_preset_with_revision(
-                        "Alpaca",
-                        &PresetType::Instruct,
+                        "DeepSeek",
+                        &PresetType::Reasoning,
                         &payload,
-                        Some(alpaca_rev),
+                        Some(reasoning_rev),
                     )
                     .await
-                    .expect("concurrent Alpaca write");
+                    .expect("concurrent DeepSeek write");
                 assert_eq!(saved, next_rev);
-                alpaca_rev = saved;
+                reasoning_rev = saved;
             }
         }
     });
@@ -301,18 +300,18 @@ async fn settings_get_preset_body_and_revision_stay_snapshot_consistent_under_co
                 "settings_get must never pair stale OpenAI preset body with newer revision"
             );
 
-            let instruct_list = payload["instruct"].as_array().unwrap();
-            let alpaca_body = instruct_list
+            let reasoning_list = payload["reasoning"].as_array().unwrap();
+            let reasoning_body = reasoning_list
                 .iter()
-                .find(|item| item["name"].as_str() == Some("Alpaca"))
-                .expect("Alpaca present in instruct");
-            let alpaca_rev = payload["preset_revisions"]["instruct"]["Alpaca"]
+                .find(|item| item["name"].as_str() == Some("DeepSeek"))
+                .expect("DeepSeek present in reasoning");
+            let reasoning_rev = payload["preset_revisions"]["reasoning"]["DeepSeek"]
                 .as_i64()
-                .expect("Alpaca revision present");
+                .expect("DeepSeek revision present");
             assert_eq!(
-                alpaca_body["version"].as_i64(),
-                Some(alpaca_rev),
-                "settings_get must never pair stale Instruct preset body with newer revision"
+                reasoning_body["version"].as_i64(),
+                Some(reasoning_rev),
+                "settings_get must never pair stale Reasoning preset body with newer revision"
             );
         }
     });

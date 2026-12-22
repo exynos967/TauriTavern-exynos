@@ -64,8 +64,6 @@ pub mod sync_automation_service;
 pub mod sync_job_coordinator;
 pub mod sync_policy;
 pub mod tavern_helper_service;
-pub mod text_completion_compiler;
-pub mod text_completion_service;
 pub mod theme_service;
 pub mod tokenization_service;
 pub(crate) mod tool_request_gate;

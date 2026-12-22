@@ -75,41 +75,36 @@ impl FileContentRepository {
 
     fn preset_type_for_content(content_type: &ContentType) -> Option<PresetType> {
         match content_type {
-            ContentType::KoboldPreset => Some(PresetType::Kobold),
             ContentType::OpenAIPreset => Some(PresetType::OpenAI),
-            ContentType::NovelPreset => Some(PresetType::Novel),
-            ContentType::TextGenPreset => Some(PresetType::TextGen),
-            ContentType::Instruct => Some(PresetType::Instruct),
-            ContentType::Context => Some(PresetType::Context),
-            ContentType::SysPrompt => Some(PresetType::SysPrompt),
             ContentType::Reasoning => Some(PresetType::Reasoning),
             _ => None,
         }
     }
 
-    /// Convert content type string to enum
-    fn content_type_from_string(&self, content_type: &str) -> Result<ContentType, DomainError> {
+    /// Convert content type string to enum.
+    /// Retired Text Completion content types return `Ok(None)` so upgrades with stale index
+    /// entries log a warning and skip cleanly instead of aborting startup.
+    fn content_type_from_string(
+        &self,
+        content_type: &str,
+    ) -> Result<Option<ContentType>, DomainError> {
         match content_type {
-            "settings" => Ok(ContentType::Settings),
-            "character" => Ok(ContentType::Character),
-            "sprites" => Ok(ContentType::Sprites),
-            "background" => Ok(ContentType::Background),
-            "world" => Ok(ContentType::World),
-            "avatar" => Ok(ContentType::Avatar),
-            "theme" => Ok(ContentType::Theme),
-            "workflow" => Ok(ContentType::Workflow),
-            "kobold_preset" => Ok(ContentType::KoboldPreset),
-            "openai_preset" => Ok(ContentType::OpenAIPreset),
-            "novel_preset" => Ok(ContentType::NovelPreset),
-            "textgen_preset" => Ok(ContentType::TextGenPreset),
-            "instruct" => Ok(ContentType::Instruct),
-            "context" => Ok(ContentType::Context),
-            "moving_ui" => Ok(ContentType::MovingUI),
-            "quick_replies" => Ok(ContentType::QuickReplies),
-            "sysprompt" => Ok(ContentType::SysPrompt),
-            "reasoning" => Ok(ContentType::Reasoning),
-            "error_page" => Ok(ContentType::ErrorPage),
-            "stylesheet" => Ok(ContentType::Stylesheet),
+            "settings" => Ok(Some(ContentType::Settings)),
+            "character" => Ok(Some(ContentType::Character)),
+            "sprites" => Ok(Some(ContentType::Sprites)),
+            "background" => Ok(Some(ContentType::Background)),
+            "world" => Ok(Some(ContentType::World)),
+            "avatar" => Ok(Some(ContentType::Avatar)),
+            "theme" => Ok(Some(ContentType::Theme)),
+            "workflow" => Ok(Some(ContentType::Workflow)),
+            "openai_preset" => Ok(Some(ContentType::OpenAIPreset)),
+            "moving_ui" => Ok(Some(ContentType::MovingUI)),
+            "quick_replies" => Ok(Some(ContentType::QuickReplies)),
+            "reasoning" => Ok(Some(ContentType::Reasoning)),
+            "error_page" => Ok(Some(ContentType::ErrorPage)),
+            "stylesheet" => Ok(Some(ContentType::Stylesheet)),
+            "kobold_preset" | "novel_preset" | "textgen_preset" | "instruct" | "context"
+            | "sysprompt" => Ok(None),
             _ => Err(DomainError::InvalidData(format!(
                 "Unknown default content type: {}",
                 content_type
@@ -128,15 +123,9 @@ impl FileContentRepository {
             ContentType::Avatar => user_dir.join("User Avatars"),
             ContentType::Theme => user_dir.join("themes"),
             ContentType::Workflow => user_dir.join("user").join("workflows"),
-            ContentType::KoboldPreset => user_dir.join("KoboldAI Settings"),
             ContentType::OpenAIPreset => user_dir.join("OpenAI Settings"),
-            ContentType::NovelPreset => user_dir.join("NovelAI Settings"),
-            ContentType::TextGenPreset => user_dir.join("TextGen Settings"),
-            ContentType::Instruct => user_dir.join("instruct"),
-            ContentType::Context => user_dir.join("context"),
             ContentType::MovingUI => user_dir.join("movingUI"),
             ContentType::QuickReplies => user_dir.join("QuickReplies"),
-            ContentType::SysPrompt => user_dir.join("sysprompt"),
             ContentType::Reasoning => user_dir.join("reasoning"),
             ContentType::ErrorPage => self.data_root.join("_errors"),
             ContentType::Stylesheet => self.data_root.join("_css"),
@@ -560,13 +549,22 @@ impl ContentRepository for FileContentRepository {
         let index_items: Vec<ContentIndexItem> =
             read_resource_json(self.resources.as_ref(), "default/content/index.json")?;
 
-        // Convert to domain model
+        // Convert to domain model, skipping retired Text Completion types cleanly.
         let mut content_items = Vec::with_capacity(index_items.len());
         for item in index_items {
-            content_items.push(ContentItem {
-                filename: item.filename,
-                content_type: self.content_type_from_string(&item.content_type)?,
-            });
+            match self.content_type_from_string(&item.content_type)? {
+                Some(content_type) => content_items.push(ContentItem {
+                    filename: item.filename,
+                    content_type,
+                }),
+                None => {
+                    tracing::warn!(
+                        filename = %item.filename,
+                        content_type = %item.content_type,
+                        "Skipping retired default content index entry"
+                    );
+                }
+            }
         }
 
         Ok(content_items)
@@ -579,7 +577,7 @@ mod tests {
     use std::collections::BTreeSet;
     use tempfile::TempDir;
     use tt_adapter_storage_core::commit_stage::PageGeneration;
-    use tt_adapter_storage_core::{ALL_PRESET_TYPES, SqliteSettingsRepository};
+    use tt_adapter_storage_core::{ALL_SYNC_PRESET_BUCKETS, SqliteSettingsRepository};
     use tt_domain::json_document::JsonDocument;
     use tt_domain::models::settings::TauriTavernSettings;
     use tt_ports::repositories::preset_repository::PresetRepository;
@@ -757,11 +755,6 @@ mod tests {
         for (preset_type, expected_name) in [
             (PresetType::OpenAI, "Default"),
             (PresetType::OpenAI, "Agent"),
-            (PresetType::Kobold, "Neutral"),
-            (PresetType::TextGen, "Default"),
-            (PresetType::Context, "Default"),
-            (PresetType::Instruct, "Alpaca"),
-            (PresetType::SysPrompt, "Blank"),
             (PresetType::Reasoning, "DeepSeek"),
         ] {
             assert!(
@@ -790,13 +783,69 @@ mod tests {
             .await
             .expect("count seeded presets");
         assert_eq!(actual_preset_count, expected_preset_count);
-        for preset_type in &ALL_PRESET_TYPES {
+        for bucket in ALL_SYNC_PRESET_BUCKETS {
             assert!(
-                !user_dir.join(preset_type.directory_name()).exists(),
+                !user_dir.join(bucket.dir_name).exists(),
                 "fresh install should not create duplicate flat preset directory `{}`",
-                preset_type.directory_name()
+                bucket.dir_name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn skips_retired_text_completion_types_in_content_index_without_error() {
+        struct StaticIndexResources {
+            index_json: Vec<u8>,
+        }
+
+        impl BundledResources for StaticIndexResources {
+            fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>, DomainError> {
+                if relative_path == "default/content/index.json" {
+                    Ok(self.index_json.clone())
+                } else {
+                    Err(DomainError::NotFound(relative_path.to_string()))
+                }
+            }
+
+            fn list_default_files_under(&self, _root: &str, _prefix: &str) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let data_root = tmp.path().to_path_buf();
+        let user_dir = data_root.join("default-user");
+        let resources: Arc<dyn BundledResources> = Arc::new(StaticIndexResources {
+            index_json: br#"[
+                {"filename": "presets/openai/Default.json", "type": "openai_preset"},
+                {"filename": "presets/kobold/Neutral.json", "type": "kobold_preset"},
+                {"filename": "presets/novel/Clio.json", "type": "novel_preset"},
+                {"filename": "presets/textgen/Default.json", "type": "textgen_preset"},
+                {"filename": "presets/instruct/Alpaca.json", "type": "instruct"},
+                {"filename": "presets/context/Default.json", "type": "context"},
+                {"filename": "presets/sysprompt/Blank.json", "type": "sysprompt"},
+                {"filename": "presets/reasoning/DeepSeek.json", "type": "reasoning"}
+            ]"#
+            .to_vec(),
+        });
+        let repo = FileContentRepository::new(resources, data_root.clone(), user_dir.clone());
+        let items = repo
+            .get_content_index()
+            .await
+            .expect("retired content types must be skipped without error");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].content_type, ContentType::OpenAIPreset);
+        assert_eq!(items[1].content_type, ContentType::Reasoning);
+
+        let unknown_resources: Arc<dyn BundledResources> = Arc::new(StaticIndexResources {
+            index_json: br#"[{"filename": "bad.json", "type": "totally_unknown_type"}]"#.to_vec(),
+        });
+        let unknown_repo = FileContentRepository::new(unknown_resources, data_root, user_dir);
+        let err = unknown_repo
+            .get_content_index()
+            .await
+            .expect_err("unknown content type must still fail fast");
+        assert!(matches!(err, DomainError::InvalidData(_)));
     }
 
     #[tokio::test]

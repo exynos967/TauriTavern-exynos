@@ -32,10 +32,7 @@ const TARGET_KIND = Object.freeze({
 });
 
 const PRESET_API_LABELS: Readonly<Record<string, string>> = Object.freeze({
-    kobold: 'KoboldAI',
-    novel: 'NovelAI',
     openai: 'Chat Completion',
-    textgenerationwebui: 'Text Completion',
 });
 
 type PresetManager = {

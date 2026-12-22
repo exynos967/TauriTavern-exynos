@@ -25,7 +25,6 @@ import { getDataBankAttachments, getDataBankAttachmentsForSource, getFileAttachm
 import { debounce, getStringHash as calculateHash, waitUntilCondition, onlyUnique, splitRecursive, trimToStartSentence, trimToEndSentence, escapeHtml, isTrueBoolean } from '../../utils.js';
 import { debounce_timeout } from '../../constants.js';
 import { getSortedEntries } from '../../world-info.js';
-import { textgen_types, textgenerationwebui_settings } from '../../textgen-settings.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../slash-commands/SlashCommandArgument.js';
@@ -62,7 +61,7 @@ const settings = {
     source: 'transformers',
     transformers_model: DEFAULT_LOCAL_EMBEDDING_MODEL,
     alt_endpoint_url: '',
-    use_alt_endpoint: false,
+    alt_endpoint_migrated: false,
     include_wi: false,
     togetherai_model: 'togethercomputer/m2-bert-80M-32k-retrieval',
     openai_model: 'text-embedding-ada-002',
@@ -140,6 +139,134 @@ const VECTOR_SOURCE_ABORT_CAUSES = new Set(['account_id_missing', 'api_key_missi
 /** @type {Set<string>} */
 const VECTOR_JOB_ABORT_CAUSES = new Set([...VECTOR_SOURCE_ABORT_CAUSES, 'summary_endpoint_invalid', 'vector_index_conflict']);
 const vectorApiRequiresUrl = ['llamacpp', 'vllm', 'ollama', 'koboldcpp'];
+const VECTOR_ACTIONS_REQUIRING_ENDPOINT = new Set(['list', 'insert', 'delete', 'query', 'query-multi']);
+export const STANDALONE_VECTOR_ENDPOINT_WARNING = 'Please reconfigure a standalone Embedding endpoint URL in Vector Storage settings.';
+let clearedLegacyEndpointOnInit = false;
+
+/**
+ * Checks whether a settings object explicitly authorizes using a standalone
+ * embedding endpoint URL (already migrated or legacy `use_alt_endpoint === true`).
+ * @param {Record<string, any>} targetSettings
+ * @returns {boolean}
+ */
+function isStandaloneVectorEndpointAuthorized(targetSettings) {
+    return targetSettings.alt_endpoint_migrated === true
+        || targetSettings.use_alt_endpoint === true;
+}
+
+/**
+ * Idempotently migrates legacy `use_alt_endpoint` / `alt_endpoint_url` vector settings
+ * to standalone endpoint configuration without re-activating previously unauthorized URLs.
+ * @param {Record<string, any>} targetSettings
+ * @returns {{ migrated: boolean, clearedLegacyEndpoint: boolean, clearedUrl: string }}
+ */
+export function migrateLegacyVectorEndpointSettings(targetSettings) {
+    if (!targetSettings || typeof targetSettings !== 'object') {
+        return { migrated: false, clearedLegacyEndpoint: false, clearedUrl: '' };
+    }
+
+    const hadLegacyFlag = Object.hasOwn(targetSettings, 'use_alt_endpoint');
+    const alreadyMigrated = targetSettings.alt_endpoint_migrated === true;
+
+    if (alreadyMigrated) {
+        if (hadLegacyFlag) {
+            delete targetSettings.use_alt_endpoint;
+            return { migrated: true, clearedLegacyEndpoint: false, clearedUrl: '' };
+        }
+        return { migrated: false, clearedLegacyEndpoint: false, clearedUrl: '' };
+    }
+
+    const rawUrl = typeof targetSettings.alt_endpoint_url === 'string'
+        ? targetSettings.alt_endpoint_url.trim()
+        : '';
+    let clearedLegacyEndpoint = false;
+    let clearedUrl = '';
+
+    if (!isStandaloneVectorEndpointAuthorized(targetSettings)) {
+        if (rawUrl) {
+            clearedLegacyEndpoint = true;
+            clearedUrl = rawUrl;
+        }
+        targetSettings.alt_endpoint_url = '';
+    } else if (typeof targetSettings.alt_endpoint_url !== 'string') {
+        targetSettings.alt_endpoint_url = '';
+    }
+
+    if (hadLegacyFlag) {
+        delete targetSettings.use_alt_endpoint;
+    }
+    targetSettings.alt_endpoint_migrated = true;
+
+    return { migrated: true, clearedLegacyEndpoint, clearedUrl };
+}
+
+/**
+ * Resolves the active standalone embedding endpoint URL in fail-closed mode.
+ * Never returns an unmigrated `alt_endpoint_url` unless `use_alt_endpoint === true`
+ * explicitly authorized it prior to migration.
+ * @param {Record<string, any>} [targetSettings=settings]
+ * @returns {string}
+ */
+export function resolveStandaloneVectorEndpointUrl(targetSettings = settings) {
+    if (!targetSettings || typeof targetSettings !== 'object') {
+        return '';
+    }
+    if (!isStandaloneVectorEndpointAuthorized(targetSettings)) {
+        return '';
+    }
+    return typeof targetSettings.alt_endpoint_url === 'string'
+        ? targetSettings.alt_endpoint_url.trim()
+        : '';
+}
+
+function warnMissingStandaloneVectorEndpoint() {
+    if (typeof globalThis.toastr?.warning === 'function') {
+        globalThis.toastr.warning(
+            STANDALONE_VECTOR_ENDPOINT_WARNING,
+            'Vector Storage',
+            { preventDuplicates: true },
+        );
+    }
+}
+
+/**
+ * Resolves and validates a required standalone embedding endpoint URL.
+ * Blocks requests fail-closed before backend IPC if the URL is missing or disabled by legacy config.
+ * @param {Record<string, any>} [targetSettings=settings]
+ * @returns {string}
+ */
+export function requireStandaloneVectorEndpointUrl(targetSettings = settings) {
+    const endpointUrl = resolveStandaloneVectorEndpointUrl(targetSettings);
+    if (!endpointUrl) {
+        warnMissingStandaloneVectorEndpoint();
+        throw new Error('Vectors: API URL missing', { cause: 'api_url_missing' });
+    }
+    return endpointUrl;
+}
+
+/**
+ * Records an explicit user update to the standalone embedding endpoint URL,
+ * completing migration and clearing any legacy toggle key.
+ * @param {Record<string, any>} targetSettings
+ * @param {string} url
+ * @returns {Record<string, any>}
+ */
+export function updateStandaloneVectorEndpointUrl(targetSettings, url) {
+    if (!targetSettings || typeof targetSettings !== 'object') {
+        return targetSettings;
+    }
+    targetSettings.alt_endpoint_url = typeof url === 'string' ? url.trim() : '';
+    targetSettings.alt_endpoint_migrated = true;
+    delete targetSettings.use_alt_endpoint;
+    return targetSettings;
+}
+
+function updateAltEndpointMigrationNotice() {
+    const showNotice = clearedLegacyEndpointOnInit
+        && vectorApiRequiresUrl.includes(settings.source)
+        && !resolveStandaloneVectorEndpointUrl(settings);
+    $('#vector_altEndpoint_migration_notice').toggle(showNotice);
+}
 
 /**
  * @typedef {object} RemoteEmbeddingEndpointConfig
@@ -533,7 +660,7 @@ async function synchronizeChat(batchSize = 5) {
                 case 'api_key_missing':
                     return 'API key missing. Save it in the "API Connections" panel.';
                 case 'api_url_missing':
-                    return 'API URL missing. Save it in the "API Connections" panel.';
+                    return 'API URL missing. Set the embedding endpoint URL in Vector Storage settings.';
                 case 'api_model_missing':
                     return 'Vectorization Source Model is required, but not set.';
                 case 'embedding_auth_failed':
@@ -981,13 +1108,14 @@ async function getQueryText(chat, initiator) {
 /**
  * Gets common body parameters for vector requests.
  * @param {object} args Additional arguments
+ * @param {Record<string, any>} [targetSettings=settings] Vector settings source
  * @returns {object} Request body
  */
-function getVectorsRequestBody(args = {}) {
+function getVectorsRequestBody(args = {}, targetSettings = settings) {
     const body = Object.assign({}, args);
-    switch (settings.source) {
+    switch (targetSettings.source) {
         case 'transformers':
-            body.model = settings.transformers_model;
+            body.model = targetSettings.transformers_model;
             break;
         case 'extras':
             body.extrasUrl = extension_settings.apiUrl;
@@ -1009,19 +1137,19 @@ function getVectorsRequestBody(args = {}) {
             body.model = extension_settings.vectors.cohere_model;
             break;
         case 'ollama':
-            body.model = extension_settings.vectors.ollama_model;
-            body.apiUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.OLLAMA];
-            body.keep = !!extension_settings.vectors.ollama_keep;
+            body.model = extension_settings.vectors?.ollama_model ?? targetSettings.ollama_model;
+            body.apiUrl = resolveStandaloneVectorEndpointUrl(targetSettings);
+            body.keep = !!(extension_settings.vectors?.ollama_keep ?? targetSettings.ollama_keep);
             break;
         case 'llamacpp':
-            body.apiUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP];
+            body.apiUrl = resolveStandaloneVectorEndpointUrl(targetSettings);
             break;
         case 'vllm':
-            body.apiUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.VLLM];
-            body.model = extension_settings.vectors.vllm_model;
+            body.apiUrl = resolveStandaloneVectorEndpointUrl(targetSettings);
+            body.model = extension_settings.vectors?.vllm_model ?? targetSettings.vllm_model;
             break;
         case 'koboldcpp':
-            body.apiUrl = settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.KOBOLDCPP];
+            body.apiUrl = resolveStandaloneVectorEndpointUrl(targetSettings);
             break;
         case 'webllm':
             body.model = extension_settings.vectors.webllm_model;
@@ -1095,11 +1223,19 @@ function rethrowVectorError(error, action, collectionId = '') {
 }
 
 async function postVectorApi(endpoint, body, action, { collectionId, parseJson = false, args } = {}) {
+    const effectiveSource = body?.source ?? settings.source;
+    const resolvedEndpointUrl = VECTOR_ACTIONS_REQUIRING_ENDPOINT.has(endpoint) && vectorApiRequiresUrl.includes(effectiveSource)
+        ? requireStandaloneVectorEndpointUrl(settings)
+        : undefined;
     try {
-        const result = await callVectorAction(endpoint, {
+        const requestBody = {
             ...getVectorsRequestBody(args),
             ...body,
-        });
+        };
+        if (resolvedEndpointUrl !== undefined) {
+            requestBody.apiUrl = resolvedEndpointUrl;
+        }
+        const result = await callVectorAction(endpoint, requestBody);
         return parseJson ? result : undefined;
     } catch (error) {
         rethrowVectorError(error, action, collectionId);
@@ -1149,18 +1285,8 @@ function throwIfSourceInvalid() {
         throw new Error('Vectors: API key missing', { cause: 'api_key_missing' });
     }
 
-    if (vectorApiRequiresUrl.includes(settings.source) && settings.use_alt_endpoint) {
-        if (!settings.alt_endpoint_url) {
-            throw new Error('Vectors: API URL missing', { cause: 'api_url_missing' });
-        }
-    }
-    else {
-        if (settings.source === 'ollama' && !textgenerationwebui_settings.server_urls[textgen_types.OLLAMA] ||
-            settings.source === 'vllm' && !textgenerationwebui_settings.server_urls[textgen_types.VLLM] ||
-            settings.source === 'koboldcpp' && !textgenerationwebui_settings.server_urls[textgen_types.KOBOLDCPP] ||
-            settings.source === 'llamacpp' && !textgenerationwebui_settings.server_urls[textgen_types.LLAMACPP]) {
-            throw new Error('Vectors: API URL missing', { cause: 'api_url_missing' });
-        }
+    if (vectorApiRequiresUrl.includes(settings.source)) {
+        requireStandaloneVectorEndpointUrl(settings);
     }
 
     if (settings.source === 'ollama' && !settings.ollama_model || settings.source === 'vllm' && !settings.vllm_model) {
@@ -1316,6 +1442,7 @@ function toggleSettings() {
     $('#koboldcpp_vectorsModel').toggle(source === 'koboldcpp');
     $('#google_vectorsModel').toggle(source === 'palm' || source === 'vertexai');
     $('#vector_altEndpointUrl').toggle(vectorApiRequiresUrl.includes(source));
+    updateAltEndpointMigrationNotice();
 
     if (source === 'webllm') {
         loadWebLlmModels();
@@ -1447,12 +1574,13 @@ async function createWebLlmEmbeddings(items) {
  * @returns {Promise<{embeddings: Record<string, number[]>, model: string}>} Calculated embeddings
  */
 async function createKoboldCppEmbeddings(items, isQuery = false) {
+    const server = requireStandaloneVectorEndpointUrl(settings);
     let data;
     try {
         data = await embedKobold({
             items,
             isQuery,
-            server: settings.use_alt_endpoint ? settings.alt_endpoint_url : textgenerationwebui_settings.server_urls[textgen_types.KOBOLDCPP],
+            server,
         });
     } catch (error) {
         rethrowVectorError(error, 'create KoboldCpp embeddings');
@@ -1715,14 +1843,16 @@ async function activateWorldInfo(chat) {
 }
 
 function saveVectorSettings() {
+    if (!extension_settings.vectors || typeof extension_settings.vectors !== 'object') {
+        extension_settings.vectors = {};
+    }
     Object.assign(extension_settings.vectors, settings);
+    delete extension_settings.vectors.use_alt_endpoint;
     saveSettingsDebounced();
 }
 
 // [selectorOrRadioName, key, kind ('bool'|'rawBool'|'str'|'num'|'radioNum'), event, opts?]
 const VECTOR_CONTROL_BINDINGS = [
-    ['#vector_altEndpointUrl_enabled', 'use_alt_endpoint', 'rawBool', 'input'],
-    ['#vector_altEndpoint_address', 'alt_endpoint_url', 'str', 'change'],
     ['#vectors_togetherai_model', 'togetherai_model', 'str', 'change'],
     ['#vectors_openai_model', 'openai_model', 'str', 'change'],
     ['#vectors_electronhub_model', 'electronhub_model', 'str', 'change'],
@@ -1839,16 +1969,25 @@ function registerVectorSettingCommand({ name, helpString, returns, argDescriptio
 }
 
 export async function init() {
-    if (!extension_settings.vectors) {
+    const hasPersistedVectors = Boolean(extension_settings.vectors && typeof extension_settings.vectors === 'object');
+    if (!hasPersistedVectors) {
         extension_settings.vectors = settings;
     }
+
+    Object.assign(settings, extension_settings.vectors);
 
     // Migrate from old settings
     if (settings.enabled) {
         settings.enabled_chats = true;
     }
 
-    Object.assign(settings, extension_settings.vectors);
+    const endpointMigration = migrateLegacyVectorEndpointSettings(settings);
+    clearedLegacyEndpointOnInit = endpointMigration.clearedLegacyEndpoint;
+    Object.assign(extension_settings.vectors, settings);
+    delete extension_settings.vectors.use_alt_endpoint;
+    if (hasPersistedVectors && endpointMigration.migrated) {
+        saveSettingsDebounced();
+    }
 
     // Migrate from TensorFlow to Transformers
     settings.source = settings.source !== 'local' ? settings.source : 'transformers';
@@ -1867,19 +2006,20 @@ export async function init() {
     bindVectorControl(['#vectors_transformers_model', 'transformers_model', 'str', 'change']);
     await showLocalModelDownloads();
     VECTOR_CONTROL_BINDINGS.forEach(bindVectorControl);
+    const $altEndpointAddress = $('#vector_altEndpoint_address');
+    $altEndpointAddress.val(settings.alt_endpoint_url);
+    $altEndpointAddress.on('input change', () => {
+        updateStandaloneVectorEndpointUrl(settings, String($altEndpointAddress.val()));
+        clearedLegacyEndpointOnInit = false;
+        saveVectorSettings();
+        updateAltEndpointMigrationNotice();
+    });
 
     $('#vectors_vectorize_all').on('click', onVectorizeAllClick);
     $('#vectors_purge').on('click', onPurgeClick);
     $('#vectors_view_stats').on('click', onViewStatsClick);
     $('#vectors_files_vectorize_all').on('click', onVectorizeAllFilesClick);
     $('#vectors_files_purge').on('click', onPurgeFilesClick);
-
-    $('#vectors_ollama_pull').on('click', (e) => {
-        const presetModel = extension_settings.vectors.ollama_model || '';
-        e.preventDefault();
-        $('#ollama_download_model').trigger('click');
-        $('#dialogue_popup_input').val(presetModel);
-    });
 
     $('#vectors_webllm_install').on('click', (e) => {
         e.preventDefault();
@@ -1908,6 +2048,13 @@ export async function init() {
     });
 
     toggleSettings();
+    if (
+        clearedLegacyEndpointOnInit
+        && vectorApiRequiresUrl.includes(settings.source)
+        && (settings.enabled_chats || settings.enabled_files || settings.enabled_world_info)
+    ) {
+        warnMissingStandaloneVectorEndpoint();
+    }
     eventSource.on(event_types.MESSAGE_DELETED, onChatEvent);
     eventSource.on(event_types.MESSAGE_EDITED, onChatEvent);
     eventSource.on(event_types.MESSAGE_SENT, onChatEvent);

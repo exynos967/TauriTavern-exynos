@@ -233,7 +233,7 @@ async fn profile_preset_retarget_rejects_same_or_cross_api_refs() {
     let cross_api_error = profile_service
         .retarget_preset_refs(
             preset_ref("openai", "Writer Preset"),
-            preset_ref("textgenerationwebui", "Writer Preset"),
+            preset_ref("reasoning", "Writer Preset"),
         )
         .await
         .expect_err("preset refs cannot cross api groups");
@@ -242,6 +242,98 @@ async fn profile_preset_retarget_rejects_same_or_cross_api_refs() {
             .to_string()
             .contains("agent.profile_preset_retarget_api_mismatch")
     );
+
+    let retired_api_error = profile_service
+        .retarget_preset_refs(
+            preset_ref("textgenerationwebui", "Old Preset"),
+            preset_ref("textgenerationwebui", "New Preset"),
+        )
+        .await
+        .expect_err("retired preset apiId must be rejected");
+    assert!(
+        retired_api_error
+            .to_string()
+            .contains("agent.profile_preset_api_invalid")
+    );
+}
+
+#[tokio::test]
+async fn legacy_profile_with_retired_preset_api_does_not_block_listing_or_discovery() {
+    let profile_repository = Arc::new(TestAgentProfileRepository::default());
+    let profile_service = AgentProfileService::new(
+        profile_repository.clone(),
+        Arc::new(TestPresetRepository::with_user_openai("New Writer Preset")),
+        profile_repository.clone(),
+    );
+
+    let mut legacy = super::defaults::default_writer_profile().expect("default writer profile");
+    legacy.id = AgentProfileId::parse("legacy-textgen").expect("profile id");
+    legacy.preset.mode = AgentPresetBindingMode::Ref;
+    legacy.preset.ref_ = Some(preset_ref("textgenerationwebui", "Legacy Preset"));
+    legacy.preset.required = true;
+    profile_repository
+        .save_profile(&legacy)
+        .await
+        .expect("seed legacy profile directly");
+
+    save_profile_with_preset_ref(&profile_service, "writer", "openai", "Old Writer Preset").await;
+
+    let listed = profile_service
+        .list_profiles()
+        .await
+        .expect("legacy preset apiId must not block profile listing");
+    assert!(
+        listed
+            .profiles
+            .iter()
+            .any(|summary| summary.id.as_str() == "legacy-textgen")
+    );
+    assert!(
+        listed
+            .profiles
+            .iter()
+            .any(|summary| summary.id.as_str() == "writer")
+    );
+
+    let loaded_legacy = profile_service
+        .load_profile("legacy-textgen")
+        .await
+        .expect("legacy profile remains readable for inspection/repair")
+        .expect("legacy profile exists");
+    assert_eq!(
+        loaded_legacy
+            .preset
+            .ref_
+            .as_ref()
+            .map(|ref_| ref_.api_id.as_str()),
+        Some("textgenerationwebui")
+    );
+
+    let registry = BuiltinAgentToolRegistry::all();
+    let discovered = profile_service
+        .list_resolved_profiles_for_discovery(registry.catalog())
+        .await
+        .expect("discovery omits invalid legacy profile without failing");
+    assert!(
+        discovered
+            .iter()
+            .all(|profile| profile.id.as_str() != "legacy-textgen")
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|profile| profile.id.as_str() == "default-writer")
+    );
+
+    let retargeted = profile_service
+        .retarget_preset_refs(
+            preset_ref("openai", "Old Writer Preset"),
+            preset_ref("openai", "New Writer Preset"),
+        )
+        .await
+        .expect("legacy profile must not block retargeting openai preset refs");
+    assert_eq!(retargeted.profile_ids.len(), 1);
+    assert_eq!(retargeted.profile_ids[0].as_str(), "writer");
 }
 
 #[tokio::test]

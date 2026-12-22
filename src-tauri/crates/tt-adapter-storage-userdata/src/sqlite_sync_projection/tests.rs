@@ -2,16 +2,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
+use tt_adapter_storage_core::ALL_SYNC_PRESET_BUCKETS;
 use tt_adapter_storage_core::commit_stage::PageGeneration;
 use tt_adapter_storage_core::repositories::SqliteChatRepository;
 use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
 use tt_adapter_storage_core::sqlite::{PRESETS_REVISION_WATERMARK_KEY, SqliteLibrary};
-use tt_adapter_storage_core::{ALL_PRESET_TYPES, preset_type_db_key};
 use tt_domain::errors::DomainError;
 use tt_domain::models::persona::Personas;
-use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::ChatBackupSettings;
 use tt_domain::models::settings::revision::MAX_VARIABLE_PAYLOAD_BYTES;
 use tt_ports::repositories::chat_commit_repository::{
@@ -831,7 +830,7 @@ fn world_info_l1_overlay_round_trips_applies_after_book_and_reverts_on_delete() 
 
 fn read_preset_row(
     lib: &SqliteLibrary,
-    preset_type: &PresetType,
+    db_type: &str,
     name: &str,
 ) -> Option<(String, String, i64, i64)> {
     lib.with_read(|conn| {
@@ -839,7 +838,7 @@ fn read_preset_row(
             "SELECT raw_json, sha256, revision, updated_at_ms
              FROM presets
              WHERE preset_type = ?1 AND name = ?2",
-            params![preset_type_db_key(preset_type), name],
+            params![db_type, name],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
@@ -896,9 +895,10 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
     let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
     let projection = SqliteSyncProjection::new(Arc::clone(&lib));
 
-    // All 8 PresetType canonical paths are owned; traversal/invalid/nested paths are rejected.
-    for preset_type in &ALL_PRESET_TYPES {
-        let valid_path = format!("default-user/{}/Sample.json", preset_type.directory_name());
+    // All 8 ttsync-core 2.6.0 preset bucket canonical paths are owned; traversal/invalid/nested paths are rejected.
+    assert_eq!(ALL_SYNC_PRESET_BUCKETS.len(), 8);
+    for bucket in ALL_SYNC_PRESET_BUCKETS {
+        let valid_path = format!("default-user/{}/Sample.json", bucket.dir_name);
         assert!(
             projection.owns_sync_path(&valid_path),
             "expected owns_sync_path true for {valid_path}"
@@ -955,7 +955,7 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         .unwrap();
 
     assert_eq!(
-        read_preset_row(&lib, &PresetType::OpenAI, "Creative"),
+        read_preset_row(&lib, "OpenAI Settings", "Creative"),
         Some((
             String::from_utf8_lossy(openai_v1).into_owned(),
             sha256_hex(openai_v1),
@@ -964,7 +964,7 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         ))
     );
     assert_eq!(
-        read_preset_row(&lib, &PresetType::Instruct, "Alpaca"),
+        read_preset_row(&lib, "instruct", "Alpaca"),
         Some((
             String::from_utf8_lossy(instruct_v1).into_owned(),
             sha256_hex(instruct_v1),
@@ -1010,7 +1010,7 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
     // 3. Updating existing preset monotonically advances revision (1 -> 4) and updates sha256 + payload.
     apply_single_upsert(&projection, openai_path, openai_v2, 12_000).unwrap();
     assert_eq!(
-        read_preset_row(&lib, &PresetType::OpenAI, "Creative"),
+        read_preset_row(&lib, "OpenAI Settings", "Creative"),
         Some((
             String::from_utf8_lossy(openai_v2).into_owned(),
             sha256_hex(openai_v2),
@@ -1025,7 +1025,7 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         Err(DomainError::InvalidData(_))
     ));
     assert_eq!(
-        read_preset_row(&lib, &PresetType::OpenAI, "Creative")
+        read_preset_row(&lib, "OpenAI Settings", "Creative")
             .unwrap()
             .2,
         4
@@ -1033,9 +1033,9 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
 
     // 4. Delete removes only the targeted preset while preserving siblings & other types.
     apply_single_delete(&projection, openai_path).unwrap();
-    assert_eq!(read_preset_row(&lib, &PresetType::OpenAI, "Creative"), None);
-    assert!(read_preset_row(&lib, &PresetType::OpenAI, "【明月青秋】").is_some());
-    assert!(read_preset_row(&lib, &PresetType::Instruct, "Alpaca").is_some());
+    assert_eq!(read_preset_row(&lib, "OpenAI Settings", "Creative"), None);
+    assert!(read_preset_row(&lib, "OpenAI Settings", "【明月青秋】").is_some());
+    assert!(read_preset_row(&lib, "instruct", "Alpaca").is_some());
 
     let remaining_openai = projection
         .project_selected(
@@ -1772,7 +1772,7 @@ fn legacy_api_id_preset_upsert_deduplicates_delete_prevents_resurrection_and_exp
     let recreated = br#"{"name":"LegacyOpenAI","temperature":1.1}"#;
     apply_single_upsert(&projection, legacy_openai_path, recreated, 3_000).unwrap();
     assert_eq!(
-        read_preset_row(&lib, &PresetType::OpenAI, "LegacyOpenAI"),
+        read_preset_row(&lib, "OpenAI Settings", "LegacyOpenAI"),
         Some((
             String::from_utf8_lossy(recreated).into_owned(),
             sha256_hex(recreated),

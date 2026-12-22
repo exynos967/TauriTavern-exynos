@@ -142,44 +142,14 @@ impl SettingsRepository for TestSettingsRepository {
         Err(unused_settings_method("get_quick_reply_presets"))
     }
 
-    async fn get_instruct_presets(
-        &self,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-        Err(unused_settings_method("get_instruct_presets"))
-    }
-
-    async fn get_context_presets(
-        &self,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-        Err(unused_settings_method("get_context_presets"))
-    }
-
-    async fn get_sysprompt_presets(
-        &self,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
-        Err(unused_settings_method("get_sysprompt_presets"))
-    }
-
     async fn get_reasoning_presets(
         &self,
     ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
         Err(unused_settings_method("get_reasoning_presets"))
     }
 
-    async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        Err(unused_settings_method("get_koboldai_settings"))
-    }
-
-    async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        Err(unused_settings_method("get_novelai_settings"))
-    }
-
     async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
         Err(unused_settings_method("get_openai_settings"))
-    }
-
-    async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        Err(unused_settings_method("get_textgen_settings"))
     }
 
     async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {

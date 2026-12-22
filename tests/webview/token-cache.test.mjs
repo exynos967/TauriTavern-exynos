@@ -4,9 +4,7 @@ import { createFrontend } from '../helpers/frontend.mjs';
 const { window, load, startHost } = await createFrontend();
 
 await startHost();
-const { eventSource, event_types, changeMainAPI, setOnlineStatus } = await load('script.js');
-const { power_user } = await load('scripts/power-user.js');
-const textgen = await load('scripts/textgen-settings.js');
+const { eventSource, event_types } = await load('script.js');
 const tokenizers = await load('scripts/tokenizers.js');
 await tokenizers.initTokenizers();
 
@@ -14,20 +12,8 @@ await tokenizers.initTokenizers();
 const nonce = window.crypto.randomUUID();
 let fallback = false;
 let counted = [];
-const serverCounts = { 'model-a': 11, 'model-b': 29 };
-let serverModels = [];
 const originalSafeInvoke = window.__TAURITAVERN__.invoke.safeInvoke;
 window.__TAURITAVERN__.invoke.safeInvoke = async (command, args, options) => {
-    if (command === 'encode_text_completion_tokens') {
-        const dto = args?.dto ?? {};
-        const text = String(dto.text ?? '');
-        const model = String(dto.model ?? '');
-        if (!text.startsWith(nonce)) {
-            return originalSafeInvoke(command, args, options);
-        }
-        serverModels.push(model);
-        return { count: serverCounts[model], ids: [] };
-    }
     if (command === 'count_openai_tokens_batch') {
         const requests = Array.isArray(args?.dto?.requests) ? args.dto.requests : [];
         const matched = requests.some((entry) => Array.isArray(entry?.messages) && entry.messages.some((m) => String(m?.content ?? '').startsWith(nonce)));
@@ -69,31 +55,4 @@ test('fallback counts are counted again', async () => {
     fallback = false;
     expect(await count('four')).toEqual(['four']);
     expect(await count('four')).toEqual([]);
-});
-
-test('the API tokenizer counts with the model the server serves, however it is selected', async () => {
-    const { main_api: previousMainApi } = await load('script.js');
-    const settings = textgen.textgenerationwebui_settings;
-    const previous = { tokenizer: power_user.tokenizer, type: settings.type, model: settings.llamacpp_model };
-    try {
-        changeMainAPI('textgenerationwebui');
-        settings.type = textgen.textgen_types.LLAMACPP;
-        setOnlineStatus('Connected');
-        for (const selection of [tokenizers.tokenizers.API_CURRENT, tokenizers.tokenizers.BEST_MATCH]) {
-            power_user.tokenizer = selection;
-            serverModels = [];
-            const text = `${nonce} api ${selection}`;
-            settings.llamacpp_model = 'model-a';
-            expect(await tokenizers.getTokenCountAsync(text)).toBe(11);
-            settings.llamacpp_model = 'model-b';
-            expect(await tokenizers.getTokenCountAsync(text)).toBe(29);
-            expect(await tokenizers.getTokenCountAsync(text)).toBe(29);
-            expect(serverModels).toEqual(['model-a', 'model-b']);
-        }
-    } finally {
-        power_user.tokenizer = previous.tokenizer;
-        settings.type = previous.type;
-        settings.llamacpp_model = previous.model;
-        changeMainAPI(previousMainApi);
-    }
 });

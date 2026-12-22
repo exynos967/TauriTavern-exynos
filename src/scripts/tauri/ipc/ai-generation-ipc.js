@@ -2,7 +2,7 @@
 
 import { getSillyTavernLocale } from '../../../tauri/main/adapters/st/sillytavern-i18n.js';
 import { getActiveHostContext } from '../../../tauri/main/context/runtime-context.js';
-import { createAbortError, isAbortError } from '../../../tauri/main/kernel/abort-error.js';
+import { createAbortError } from '../../../tauri/main/kernel/abort-error.js';
 import {
     getUpstreamFailureDetails,
     getUserFacingErrorMessage,
@@ -16,7 +16,6 @@ import {
     createGenerationSessions,
     isRequestCancelled,
 } from '../../../tauri/main/services/ai/generation-sessions.js';
-import { commandErrorResponse } from '../../util/command-error-utils.js';
 import { hostInvoke } from '../host-invoke.js';
 
 /**
@@ -70,25 +69,6 @@ function jsonResponse(data, status = 200, statusText = '') {
         init.statusText = safe;
     }
     return new Response(JSON.stringify(data), init);
-}
-
-/**
- * @param {string} text
- * @param {number} [status]
- * @param {string} [statusText]
- * @returns {Response}
- */
-function textResponse(text, status = 200, statusText = '') {
-    /** @type {ResponseInit} */
-    const init = {
-        status,
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    };
-    const safe = safeStatusText(statusText);
-    if (safe) {
-        init.statusText = safe;
-    }
-    return new Response(String(text), init);
 }
 
 /**
@@ -359,22 +339,6 @@ function extractChatChunkText(data) {
     return typeof delta?.content === 'string' ? delta.content : '';
 }
 
-/** @param {string} text */
-const buildTextErrorChunk = text => ({ choices: [{ index: 0, text }] });
-
-/** @param {string} text */
-const buildTextErrorCompletion = text => ({ choices: [{ index: 0, text, finish_reason: 'stop' }] });
-
-/**
- * @param {string} data
- * @returns {string}
- */
-function extractTextChunkText(data) {
-    const parsed = JSON.parse(data);
-    const text = parsed?.choices?.[0]?.text ?? parsed?.content;
-    return typeof text === 'string' ? text : '';
-}
-
 /**
  * @param {{
  *   safeInvoke: AiInvokeFn;
@@ -481,148 +445,10 @@ function createBoundAiGenerationIpc(runtime) {
         });
     }
 
-    /**
-     * Checks text-completion backend status and projects `supports_tokenization`
-     * into the `x-supports-tokenization` response header.
-     * Failures return non-JSON error responses so callers treat them as disconnected.
-     * @param {unknown} payload
-     * @param {AiGenerationRequestOptions} [options]
-     * @returns {Promise<Response>}
-     */
-    async function checkTextCompletionStatus(payload, options = {}) {
-        const signal = options?.signal;
-        if (signal?.aborted) {
-            throw createAbortError();
-        }
-
-        try {
-            const status = await withAbortSignal(
-                safeInvoke('get_text_completions_status', {
-                    dto: payload,
-                    locale: getLocale(),
-                }),
-                signal,
-            );
-            const response = jsonResponse({ result: status.result, data: status.data });
-            if (status.supports_tokenization) {
-                response.headers.set('x-supports-tokenization', 'true');
-            }
-            return response;
-        } catch (error) {
-            if (signal?.aborted || isAbortError(error)) {
-                throw isAbortError(error) ? error : createAbortError();
-            }
-            const resolved = commandErrorResponse(error);
-            console.error('Text completion status failed:', error);
-            return textResponse(resolved.body, resolved.status, resolved.body);
-        }
-    }
-
-    /**
-     * Fetches text-completion server properties (chat template, context size).
-     * Returns non-OK text Response on failure so status checks can skip template derivation safely.
-     * @param {unknown} payload
-     * @param {AiGenerationRequestOptions} [options]
-     * @returns {Promise<Response>}
-     */
-    async function getTextCompletionProps(payload, options = {}) {
-        const signal = options?.signal;
-        if (signal?.aborted) {
-            throw createAbortError();
-        }
-
-        try {
-            const props = await withAbortSignal(
-                safeInvoke('get_text_completions_props', {
-                    dto: payload,
-                    locale: getLocale(),
-                }),
-                signal,
-            );
-            return jsonResponse(props);
-        } catch (error) {
-            if (signal?.aborted || isAbortError(error)) {
-                throw isAbortError(error) ? error : createAbortError();
-            }
-            const resolved = commandErrorResponse(error);
-            console.error('Text completion props failed:', error);
-            return textResponse(resolved.body, resolved.status, resolved.body);
-        }
-    }
-
-    /**
-     * Triggers an Ollama model download via `download_ollama_model`.
-     * @param {unknown} payload
-     * @param {AiGenerationRequestOptions} [options]
-     * @returns {Promise<Response>}
-     */
-    async function downloadOllamaModel(payload, options = {}) {
-        const signal = options?.signal;
-        if (signal?.aborted) {
-            throw createAbortError();
-        }
-
-        try {
-            await withAbortSignal(
-                safeInvoke('download_ollama_model', {
-                    dto: payload,
-                    locale: getLocale(),
-                }),
-                signal,
-            );
-            return jsonResponse({ ok: true });
-        } catch (error) {
-            if (signal?.aborted || isAbortError(error)) {
-                throw isAbortError(error) ? error : createAbortError();
-            }
-            const resolved = commandErrorResponse(error);
-            console.error('Ollama model download failed:', error);
-            return textResponse(resolved.body, resolved.status, resolved.body);
-        }
-    }
-
-    /**
-     * Runs a streaming or non-streaming text completion via direct Tauri IPC,
-     * returning a standard Web `Response` (SSE stream or JSON completion).
-     * @param {unknown} payload
-     * @param {AiGenerationRequestOptions} [options]
-     * @returns {Promise<Response>}
-     */
-    function generateTextCompletion(payload, options = {}) {
-        const normalizedPayload = copyGenerationPayload(payload);
-        const args = { dto: normalizedPayload, locale: getLocale() };
-
-        return generation.generate({
-            payload: normalizedPayload,
-            signal: options?.signal,
-            chunkText: extractTextChunkText,
-            startStream: (streamId) => safeInvoke('start_text_completion_stream', { ...args, streamId }),
-            errorChunk: buildTextErrorChunk,
-            nonStream: {
-                run: () => generation.request({
-                    command: 'generate_text_completion',
-                    args,
-                    signal: options?.signal,
-                }),
-                errorCompletion: buildTextErrorCompletion,
-                quietErrorResponse: (error, errorMessage) => jsonResponse({
-                    error: true,
-                    status: commandErrorResponse(error).status,
-                    response: errorMessage,
-                }),
-            },
-            label: 'Text completion',
-        });
-    }
-
     return {
         requestChatCompletion,
         checkChatCompletionStatus,
         generateChatCompletion,
-        checkTextCompletionStatus,
-        getTextCompletionProps,
-        downloadOllamaModel,
-        generateTextCompletion,
     };
 }
 
@@ -663,44 +489,4 @@ export function checkChatCompletionStatus(payload, options = {}, deps = {}) {
  */
 export function generateChatCompletion(payload, options = {}, deps = {}) {
     return createBoundAiGenerationIpc(resolveAiRuntime(deps)).generateChatCompletion(payload, options);
-}
-
-/**
- * @param {unknown} payload
- * @param {AiGenerationRequestOptions} [options]
- * @param {AiGenerationIpcDeps} [deps]
- * @returns {Promise<Response>}
- */
-export function checkTextCompletionStatus(payload, options = {}, deps = {}) {
-    return createBoundAiGenerationIpc(resolveAiRuntime(deps)).checkTextCompletionStatus(payload, options);
-}
-
-/**
- * @param {unknown} payload
- * @param {AiGenerationRequestOptions} [options]
- * @param {AiGenerationIpcDeps} [deps]
- * @returns {Promise<Response>}
- */
-export function getTextCompletionProps(payload, options = {}, deps = {}) {
-    return createBoundAiGenerationIpc(resolveAiRuntime(deps)).getTextCompletionProps(payload, options);
-}
-
-/**
- * @param {unknown} payload
- * @param {AiGenerationRequestOptions} [options]
- * @param {AiGenerationIpcDeps} [deps]
- * @returns {Promise<Response>}
- */
-export function downloadOllamaModel(payload, options = {}, deps = {}) {
-    return createBoundAiGenerationIpc(resolveAiRuntime(deps)).downloadOllamaModel(payload, options);
-}
-
-/**
- * @param {unknown} payload
- * @param {AiGenerationRequestOptions} [options]
- * @param {AiGenerationIpcDeps} [deps]
- * @returns {Promise<Response>}
- */
-export function generateTextCompletion(payload, options = {}, deps = {}) {
-    return createBoundAiGenerationIpc(resolveAiRuntime(deps)).generateTextCompletion(payload, options);
 }

@@ -417,29 +417,21 @@ export function registerCoreMacros() {
             .map((/** @type {string} */ item) => item.trim().replace(/##�COMMA�##/g, ','));
     }
 
-    // Banned words macro: {{banned "word"}}
+    // Legacy banned words macro: stateless no-op to avoid literal leakage in legacy cards
     MacroRegistry.registerMacro('banned', {
         category: MacroCategory.UTILITY,
+        hidden: true,
         unnamedArgs: [
             {
                 name: 'word',
                 sampleValue: 'word',
-                description: 'Word to ban for Text Completion backend.',
+                description: 'Legacy Text Completion macro (no-op).',
                 type: 'string',
             },
         ],
-        description: 'Bans a word for Text Completion backend. (Strips quotes surrounding the banned word, if present)',
+        description: 'Legacy Text Completion macro (no-op).',
         returns: '',
-        exampleUsage: ['{{banned::delve}}'],
-        handler: ({ env, unnamedArgs: [bannedWord] }) => {
-            // Strip quotes via regex, which were allowed in legacy syntax
-            bannedWord = bannedWord.replace(/^"|"$/g, '');
-            if (env.system.api === 'textgenerationwebui') {
-                console.log('Found banned word in macros: ' + bannedWord);
-                env.bannedWords.push(bannedWord);
-            }
-            return '';
-        },
+        handler: () => '',
     });
 
     // Outlet macro: {{outlet::key}}

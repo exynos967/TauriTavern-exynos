@@ -4,11 +4,10 @@ use std::path::Path;
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Params, params};
 use tt_adapter_storage_core::sqlite::{map_sqlite_error, query_optional};
 use tt_adapter_storage_core::{
-    ALL_PRESET_TYPES, SqliteSettingsRepository, preset_type_db_key, validate_preset_name,
+    ALL_SYNC_PRESET_BUCKETS, SqliteSettingsRepository, SyncPresetBucket, validate_preset_name,
 };
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
-use tt_domain::models::preset::PresetType;
 use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
 use super::agent::{
@@ -32,19 +31,6 @@ use super::world_info::{
     read_world_info_l1_overlay_file, scan_world_books_metadata,
     scan_world_info_l1_overlays_metadata,
 };
-
-fn preset_db_keys_for_type(preset_type: &PresetType) -> Vec<&'static str> {
-    let canonical = preset_type_db_key(preset_type);
-    let api_id = preset_type.to_api_id();
-    let mut keys = vec![canonical];
-    if api_id != canonical {
-        keys.push(api_id);
-    }
-    if matches!(preset_type, PresetType::Kobold) {
-        keys.push("koboldhorde");
-    }
-    keys
-}
 
 /// Keeps valid/omitted/blank-name preset payloads byte-identical so manifests stay
 /// stable, while normalizing a conflicting non-empty embedded `"name"` field to match
@@ -316,14 +302,14 @@ fn project_presets(
     include_path: &(dyn Fn(&str) -> bool + Sync),
     files: &mut Vec<SyncProjectedFile>,
 ) -> Result<(), DomainError> {
-    let selected_types: Vec<&PresetType> = ALL_PRESET_TYPES
+    let selected_buckets: Vec<&'static SyncPresetBucket> = ALL_SYNC_PRESET_BUCKETS
         .iter()
-        .filter(|preset_type| {
-            let probe = format!("default-user/{}/_probe.json", preset_type.directory_name());
+        .filter(|bucket| {
+            let probe = format!("default-user/{}/_probe.json", bucket.dir_name);
             include_path(&probe)
         })
         .collect();
-    if selected_types.is_empty() {
+    if selected_buckets.is_empty() {
         return Ok(());
     }
 
@@ -336,10 +322,10 @@ fn project_presets(
         )
         .map_err(|e| map_sqlite_error("Prepare project presets", e))?;
 
-    for preset_type in selected_types {
-        let dir = preset_type.directory_name();
+    for bucket in selected_buckets {
+        let dir = bucket.dir_name;
         let mut seen_names = HashSet::<String>::new();
-        for type_key in preset_db_keys_for_type(preset_type) {
+        for type_key in bucket.all_db_keys() {
             let rows = stmt
                 .query_map([type_key], |r| {
                     Ok((
@@ -837,14 +823,14 @@ fn scan_presets_metadata(
     cache: &mut ProjectionScanCache,
     entries: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
-    let selected_types: Vec<&PresetType> = ALL_PRESET_TYPES
+    let selected_buckets: Vec<&'static SyncPresetBucket> = ALL_SYNC_PRESET_BUCKETS
         .iter()
-        .filter(|preset_type| {
-            let probe = format!("default-user/{}/_probe.json", preset_type.directory_name());
+        .filter(|bucket| {
+            let probe = format!("default-user/{}/_probe.json", bucket.dir_name);
             include_path(&probe)
         })
         .collect();
-    if selected_types.is_empty() {
+    if selected_buckets.is_empty() {
         return Ok(());
     }
 
@@ -860,10 +846,10 @@ fn scan_presets_metadata(
         .prepare("SELECT raw_json FROM presets WHERE preset_type = ?1 AND name = ?2")
         .map_err(|e| map_sqlite_error("Prepare scan preset raw fallback", e))?;
 
-    for preset_type in selected_types {
-        let dir = preset_type.directory_name();
+    for bucket in selected_buckets {
+        let dir = bucket.dir_name;
         let mut seen_names = HashSet::<String>::new();
-        for type_key in preset_db_keys_for_type(preset_type) {
+        for type_key in bucket.all_db_keys() {
             let rows = meta_stmt
                 .query_map([type_key], |r| {
                     Ok((
@@ -1280,8 +1266,8 @@ pub(super) fn read_projected_file_conn(
         ),
         SyncTarget::WorldInfo { name } => read_world_book_file(conn, name),
         SyncTarget::WorldInfoL1Overlay { name } => read_world_info_l1_overlay_file(conn, name),
-        SyncTarget::Preset { preset_type, name } => {
-            for type_key in preset_db_keys_for_type(&preset_type) {
+        SyncTarget::Preset { bucket, name } => {
+            for type_key in bucket.all_db_keys() {
                 if let Some((raw_json, updated_at_ms)) = query_optional(
                     conn,
                     "SELECT raw_json, updated_at_ms FROM presets WHERE preset_type = ?1 AND name = ?2",

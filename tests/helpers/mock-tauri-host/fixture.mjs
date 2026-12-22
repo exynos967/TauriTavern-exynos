@@ -33,12 +33,11 @@ export function createMockTauriFixture(defaultSettings, theme, extensions) {
     let lore = { entries: { 0: { uid: 0, key: ['Review'], content: 'Review lore loaded.', disable: false, order: 100, position: 0 } } };
     const payload = {
         settings: JSON.stringify(settings), enable_extensions: true, enable_extensions_auto_update: false, enable_accounts: false,
-        koboldai_settings: [], koboldai_setting_names: [], novelai_settings: [], novelai_setting_names: [],
-        openai_settings: [], openai_setting_names: [], textgenerationwebui_presets: [], textgenerationwebui_preset_names: [],
+        openai_settings: [], openai_setting_names: [],
         themes: [theme],
         movingUIPresets: [],
         quickReplyPresets: [{ version: 2, name: 'Review QR', qrList: [{ id: 1, label: 'Continue', message: 'Continue the story' }] }],
-        instruct: [], context: [], sysprompt: [], reasoning: [],
+        reasoning: [],
         world_names: ['Review lore'],
     };
     let state = null;

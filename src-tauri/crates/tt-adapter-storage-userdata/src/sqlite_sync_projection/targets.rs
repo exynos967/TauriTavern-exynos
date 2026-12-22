@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
-use tt_adapter_storage_core::{ALL_PRESET_TYPES, validate_preset_name};
+use tt_adapter_storage_core::{ALL_SYNC_PRESET_BUCKETS, SyncPresetBucket, validate_preset_name};
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
-use tt_domain::models::preset::PresetType;
 use tt_domain::models::script::ScriptScopeKind;
 use tt_ports::sync::SyncProjectedMutation;
 
@@ -102,7 +101,7 @@ pub(super) enum SyncTarget<'a> {
         name: &'a str,
     },
     Preset {
-        preset_type: PresetType,
+        bucket: &'static SyncPresetBucket,
         name: &'a str,
     },
     NamedJson(&'static NamedJsonTable, &'a str),
@@ -275,15 +274,12 @@ pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
     }
 
     if let Some(user_rest) = relative_path.strip_prefix("default-user/") {
-        for preset_type in &ALL_PRESET_TYPES {
-            if let Some(dir_rest) = user_rest.strip_prefix(preset_type.directory_name())
+        for bucket in ALL_SYNC_PRESET_BUCKETS {
+            if let Some(dir_rest) = user_rest.strip_prefix(bucket.dir_name)
                 && let Some(name) = json_stem_under(dir_rest, "/")
                 && validate_preset_name(name).is_ok()
             {
-                return Some(SyncTarget::Preset {
-                    preset_type: preset_type.clone(),
-                    name,
-                });
+                return Some(SyncTarget::Preset { bucket, name });
             }
         }
     }

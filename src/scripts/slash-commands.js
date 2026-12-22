@@ -1,6 +1,5 @@
 import { Fuse, DOMPurify } from '../lib.js';
-import { isMainApiAvailable } from '../tauri/main/adapters/st/host-availability.js';
-import { chatCompletionSources, textCompletionTypes } from '../tauri/main/adapters/st/host-availability.js';
+import { chatCompletionSources, isMainApiAvailable } from '../tauri/main/adapters/st/host-availability.js';
 import { canUseNegativeLookbehind, copyText, findPersona, flashHighlight, resolveAvatarData } from './utils.js';
 
 import {
@@ -82,8 +81,7 @@ import { getRegexedString, regex_placement } from './extensions/regex/engine.js'
 import { deleteGroupChat, findGroupMemberId, groups, is_group_generating, openGroupById, regenerateGroup, resetSelectedGroup, saveGroupChat, selected_group, getGroupMembers } from './group-chats.js';
 import { addAndSelectCustomModelForSource, chat_completion_sources, getChatCompletionModelControl, isCustomModelActionValue, MINIMAX_ENDPOINT, MOONSHOT_ENDPOINT, oai_settings, OPENCODE_API_FORMAT, OPENCODE_ENDPOINT, POLLINATIONS_ENDPOINT, promptManager, SILICONFLOW_ENDPOINT, ZAI_ENDPOINT } from './openai.js';
 import { user_avatar } from './personas.js';
-import { addEphemeralStoppingString, chat_styles, context_presets, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
-import { SERVER_INPUTS, textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
+import { addEphemeralStoppingString, chat_styles, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
 import { decodeTextTokensAsync, getAvailableTokenizers, getFriendlyTokenizerName, getTextTokensAsync, getTokenCountAsync, selectTokenizer } from './tokenizers.js';
 import { debounce, delay, equalsIgnoreCaseAndAccents, findChar, getCharIndex, isFalseBoolean, isTrueBoolean, onlyUnique, regexFromString, showFontAwesomePicker, stringToRange, trimToEndSentence, trimToStartSentence, waitUntilCondition } from './utils.js';
 import { registerVariableCommands, resolveVariable } from './variables.js';
@@ -111,8 +109,6 @@ import { accountStorage } from './util/AccountStorage.js';
 import { SlashCommandDebugController } from './slash-commands/SlashCommandDebugController.js';
 import { SlashCommandScope } from './slash-commands/SlashCommandScope.js';
 import { t } from './i18n.js';
-import { kai_settings } from './kai-settings.js';
-import { instruct_presets, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
 import { debounce_timeout, SWIPE_DIRECTION, SWIPE_SOURCE } from './constants.js';
 export {
     executeSlashCommands, executeSlashCommandsWithOptions, getSlashCommandsHelp, registerSlashCommand,
@@ -146,10 +142,9 @@ function closureToFilter(closure) {
 
 /**
  * @typedef {object} ConnectAPIMap
- * @property {string} selected - API name (e.g. "textgenerationwebui", "openai")
+ * @property {string} selected - API name ("openai")
  * @property {string?} [button] - CSS selector for the API button
- * @property {string?} [type] - API type, mostly used by text completion. (e.g. "openrouter")
- * @property {string?} [source] - API source, mostly used by chat completion. (e.g. "openai")
+ * @property {string?} [source] - API source used by chat completion (e.g. "openai")
  */
 
 /** @type {Record<string, ConnectAPIMap>} */
@@ -164,28 +159,12 @@ export const UNIQUE_APIS = [];
  */
 function isConnectApiAvailable(apiConfig) {
     return isMainApiAvailable(apiConfig.selected)
-        && (!apiConfig.source || chatCompletionSources.isAvailable(apiConfig.source))
-        && (!apiConfig.type || textCompletionTypes.isAvailable(apiConfig.type));
+        && (!apiConfig.source || chatCompletionSources.isAvailable(apiConfig.source));
 }
 
 function setupConnectAPIMap() {
     /** @type {Record<string, ConnectAPIMap>} */
     const result = {
-        // Default APIs not contained inside text gen / chat gen
-        'horde': {
-            selected: 'koboldhorde',
-        },
-        'koboldcpp': {
-            selected: 'textgenerationwebui',
-            button: '#api_button_textgenerationwebui',
-            type: textgen_types.KOBOLDCPP,
-        },
-        // KoboldCpp alias
-        'kcpp': {
-            selected: 'textgenerationwebui',
-            button: '#api_button_textgenerationwebui',
-            type: textgen_types.KOBOLDCPP,
-        },
         'openai': {
             selected: 'openai',
             button: '#api_button_openai',
@@ -224,28 +203,12 @@ function setupConnectAPIMap() {
             button: '#api_button_openai',
             source: chat_completion_sources.MAKERSUITE,
         },
-        // OpenRouter special naming, to differentiate between chat comp and text comp
         'openrouter': {
             selected: 'openai',
             button: '#api_button_openai',
             source: chat_completion_sources.OPENROUTER,
         },
-        'openrouter-text': {
-            selected: 'textgenerationwebui',
-            button: '#api_button_textgenerationwebui',
-            type: textgen_types.OPENROUTER,
-        },
     };
-
-    // Fill connections map from textgen_types and chat_completion_sources
-    for (const textGenType of Object.values(textgen_types)) {
-        if (result[textGenType]) continue;
-        result[textGenType] = {
-            selected: 'textgenerationwebui',
-            button: '#api_button_textgenerationwebui',
-            type: textGenType,
-        };
-    }
 
     for (const chatCompletionSource of Object.values(chat_completion_sources)) {
         if (result[chatCompletionSource]) continue;
@@ -271,10 +234,6 @@ function getCurrentConnectApiConfig() {
         }
 
         if (config.source && oai_settings.chat_completion_source !== config.source) {
-            return false;
-        }
-
-        if (config.type && textgenerationwebui_settings.type !== config.type) {
             return false;
         }
 
@@ -314,16 +273,6 @@ export function initDefaultSlashCommands() {
     eventSource.on(event_types.CHAT_CHANGED, processChatSlashCommands);
     setupConnectAPIMap();
     const promptInjectionsAllowed = getActiveIosPolicyCapabilities()?.scripting?.prompt_injections !== false;
-
-    async function enableInstructCallback() {
-        $('#instruct_enabled').prop('checked', true).trigger('input').trigger('change');
-        return '';
-    }
-
-    async function disableInstructCallback() {
-        $('#instruct_enabled').prop('checked', false).trigger('input').trigger('change');
-        return '';
-    }
 
     function getSlashCommandErrorMessage(error) {
         return error?.message ? String(error.message) : String(error);
@@ -365,13 +314,6 @@ export function initDefaultSlashCommands() {
         description: t`Character name or avatar key. If omitted, uses the current character.`,
         typeList: [ARGUMENT_TYPE.STRING],
         enumProvider: commonEnumProviders.characters('character'),
-    });
-    const makeQuietTemplateChangeArg = () => SlashCommandNamedArgument.fromProps({
-        name: 'quiet',
-        description: t`Suppress the toast message on template change`,
-        typeList: [ARGUMENT_TYPE.BOOLEAN],
-        defaultValue: 'false',
-        enumList: commonEnumProviders.boolean('trueFalse')(),
     });
     const makeModifyMessageAtArg = () => SlashCommandNamedArgument.fromProps({
         name: 'at',
@@ -428,23 +370,13 @@ export function initDefaultSlashCommands() {
             if (!text?.toString()?.trim()) {
                 // Keep custom APIs stable for Connection Profiles:
                 // custom_api_format is recorded separately via /custom-api-format.
-                if (main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.CUSTOM) {
+                if (oai_settings.chat_completion_source === chat_completion_sources.CUSTOM) {
                     return chat_completion_sources.CUSTOM;
                 }
 
                 for (const [key, config] of Object.entries(CONNECT_API_MAP)) {
-                    if (config.selected !== main_api) continue;
-
                     if (config.source) {
                         if (oai_settings.chat_completion_source === config.source) {
-                            return key;
-                        } else {
-                            continue;
-                        }
-                    }
-
-                    if (config.type) {
-                        if (textgenerationwebui_settings.type === config.type) {
                             return key;
                         } else {
                             continue;
@@ -471,12 +403,6 @@ export function initDefaultSlashCommands() {
             let connectionRequired = false;
             const requestedKey = text?.toString()?.toLowerCase()?.trim() ?? '';
 
-            if (main_api !== apiConfig.selected) {
-                $(`#main_api option[value='${apiConfig.selected || text}']`).prop('selected', true);
-                $('#main_api').trigger('change');
-                connectionRequired = true;
-            }
-
             if (apiConfig.source) {
                 const desiredSourceSelectValue = requestedKey.startsWith('custom_')
                     ? requestedKey
@@ -488,12 +414,6 @@ export function initDefaultSlashCommands() {
                     $('#chat_completion_source').trigger('change');
                     connectionRequired = true;
                 }
-            }
-
-            if (apiConfig.type && textgenerationwebui_settings.type !== apiConfig.type) {
-                $(`#textgen_type option[value='${apiConfig.type}']`).prop('selected', true);
-                $('#textgen_type').trigger('change');
-                connectionRequired = true;
             }
 
             const quiet = isTrueBoolean(args?.quiet?.toString());
@@ -554,13 +474,12 @@ export function initDefaultSlashCommands() {
         name: 'custom-api-format',
         callback: async function (_args, format) {
             const rawFormat = String(format || '').trim();
-            const isOpenCode = main_api === 'openai'
-                && oai_settings.chat_completion_source === chat_completion_sources.OPENCODE;
+            const isOpenCode = oai_settings.chat_completion_source === chat_completion_sources.OPENCODE;
             if (!rawFormat) {
                 if (isOpenCode) {
                     return String(oai_settings.opencode_api_format || OPENCODE_API_FORMAT.OPENAI_COMPAT);
                 }
-                if (main_api !== 'openai' || oai_settings.chat_completion_source !== chat_completion_sources.CUSTOM) {
+                if (oai_settings.chat_completion_source !== chat_completion_sources.CUSTOM) {
                     return '';
                 }
                 return String(oai_settings.custom_api_format || 'openai_compat');
@@ -584,11 +503,6 @@ export function initDefaultSlashCommands() {
             if (!isConnectApiAvailable(CONNECT_API_MAP[chat_completion_sources.CUSTOM])) {
                 toastr.error(t`Error: ${chat_completion_sources.CUSTOM} is not available`);
                 return '';
-            }
-
-            if (main_api !== 'openai') {
-                $(`#main_api option[value='openai']`).prop('selected', true);
-                $('#main_api').trigger('change');
             }
 
             let sourceSelectValue = chat_completion_sources.CUSTOM;
@@ -785,125 +699,6 @@ export function initDefaultSlashCommands() {
             return '';
         },
         helpString: t`Forces a save of the current chat and settings`,
-    }));
-    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-        name: 'instruct',
-        callback: async function (args, name) {
-            if (!name) {
-                return power_user.instruct.enabled || isTrueBoolean(args?.forceGet?.toString()) ? power_user.instruct.preset : '';
-            }
-
-            const quiet = isTrueBoolean(args?.quiet?.toString());
-            const instructNames = instruct_presets.map(preset => preset.name);
-            const fuse = new Fuse(instructNames);
-            const result = fuse.search(name?.toString() ?? '');
-
-            if (result.length === 0) {
-                !quiet && toastr.warning(t`Instruct template '${name}' not found`);
-                return '';
-            }
-
-            const foundName = result[0].item;
-            selectInstructPreset(foundName, { quiet: quiet });
-            return foundName;
-        },
-        returns: t`current template`,
-        namedArgumentList: [
-            makeQuietTemplateChangeArg(),
-            SlashCommandNamedArgument.fromProps({
-                name: 'forceGet',
-                description: t`Force getting a name even if instruct mode is disabled`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'false',
-                enumList: commonEnumProviders.boolean('trueFalse')(),
-            }),
-        ],
-        unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`instruct template name`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                enumProvider: () => instruct_presets.map(preset => new SlashCommandEnumValue(preset.name, null, enumTypes.enum, enumIcons.preset)),
-            }),
-        ],
-        helpString: `
-            <div>
-                ${t`Selects instruct mode template by name. Enables instruct mode if not already enabled.`}
-                ${t`Gets the current instruct template if no name is provided and instruct mode is enabled or <code>forceGet=true</code> is passed.`}
-            </div>
-            <div>
-                <strong>${t`Example:`}</strong>
-                <ul>
-                    <li>
-                        <pre><code class="language-stscript">/instruct creative</code></pre>
-                    </li>
-                </ul>
-            </div>
-        `,
-    }));
-    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-        name: 'instruct-on',
-        callback: enableInstructCallback,
-        helpString: t`Enables instruct mode.`,
-    }));
-    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-        name: 'instruct-off',
-        callback: disableInstructCallback,
-        helpString: t`Disables instruct mode`,
-    }));
-    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-        name: 'instruct-state',
-        aliases: ['instruct-toggle'],
-        helpString: t`Gets the current instruct mode state. If an argument is provided, it will set the instruct mode state.`,
-        unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`instruct mode state`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                enumList: commonEnumProviders.boolean('trueFalse')(),
-            }),
-        ],
-        callback: async (_args, state) => {
-            if (!state || typeof state !== 'string') {
-                return String(power_user.instruct.enabled);
-            }
-
-            const newState = isTrueBoolean(state);
-            newState ? enableInstructCallback() : disableInstructCallback();
-            return String(power_user.instruct.enabled);
-        },
-    }));
-    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-        name: 'context',
-        callback: async function (args, name) {
-            if (!name) {
-                return power_user.context.preset;
-            }
-
-            const quiet = isTrueBoolean(args?.quiet?.toString());
-            const contextNames = context_presets.map(preset => preset.name);
-            const fuse = new Fuse(contextNames);
-            const result = fuse.search(name?.toString() ?? '');
-
-            if (result.length === 0) {
-                !quiet && toastr.warning(t`Context template '${name}' not found`);
-                return '';
-            }
-
-            const foundName = result[0].item;
-            selectContextPreset(foundName, { quiet: quiet });
-            return foundName;
-        },
-        returns: t`template name`,
-        namedArgumentList: [
-            makeQuietTemplateChangeArg(),
-        ],
-        unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`context template name`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                enumProvider: () => context_presets.map(preset => new SlashCommandEnumValue(preset.name, null, enumTypes.enum, enumIcons.preset)),
-            }),
-        ],
-        helpString: t`Selects context template by name. Gets the current template if no name is provided`,
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'chat-manager',
@@ -2125,7 +1920,7 @@ export function initDefaultSlashCommands() {
                 'lock', t`lock user input during generation`, [ARGUMENT_TYPE.BOOLEAN], false, false, 'off', commonEnumProviders.boolean('onOff')(),
             ),
             new SlashCommandNamedArgument(
-                'instruct', t`use instruct mode`, [ARGUMENT_TYPE.BOOLEAN], false, false, 'on', commonEnumProviders.boolean('onOff')(),
+                'instruct', t`legacy no-op kept for compatibility`, [ARGUMENT_TYPE.BOOLEAN], false, false, 'on', commonEnumProviders.boolean('onOff')(),
             ),
             new SlashCommandNamedArgument(
                 'stop', t`one-time custom stop strings`, [ARGUMENT_TYPE.LIST], false, false, '[]',
@@ -2161,9 +1956,6 @@ export function initDefaultSlashCommands() {
         helpString: `
         <div>
             ${t`Generates text using the provided prompt and passes it to the next command through the pipe, optionally locking user input while generating. Does not include chat history or character card.`}
-        </div>
-        <div>
-            ${t`Use instruct=off to skip instruct formatting, e.g. <pre><code>/genraw instruct=off Why is the sky blue?</code></pre>`}
         </div>
         <div>
             ${t`Use stop=... with a JSON-serialized array to add one-time custom stop strings, e.g. <pre><code>/genraw stop=["\\n"] Say hi</code></pre>`}
@@ -2984,7 +2776,6 @@ export function initDefaultSlashCommands() {
                     new SlashCommandEnumValue('minimax', 'MiniMax', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'minimax')), 'M'),
                     new SlashCommandEnumValue('moonshot', 'Moonshot AI', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'moonshot')), 'M'),
                     new SlashCommandEnumValue('pollinations', 'Pollinations', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'pollinations')), 'P'),
-                    ...Object.values(textgen_types).map(api => new SlashCommandEnumValue(api, null, enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'textgenerationwebui')), 'T')),
                 ],
             }),
             SlashCommandNamedArgument.fromProps({
@@ -3023,7 +2814,7 @@ export function initDefaultSlashCommands() {
                 ${t`If a manual API is provided to <b>set</b> the URL, make sure to set <code>connect=false</code>, as auto-connect only works for the currently selected API, or consider switching to it with <code>/api</code> first.`}
             </div>
             <div>
-                ${t`This slash command works for most of the Text Completion sources, KoboldAI Classic, and also Custom OpenAI compatible, Z.AI, SiliconFlow, MiniMax, and Google Vertex AI for the Chat Completion sources. If unsure which APIs are supported, check the auto-completion of the optional <code>api</code> argument of this command.`}
+                ${t`This slash command works for Chat Completion sources with configurable endpoints (Custom OpenAI-compatible, OpenCode, Z.AI, SiliconFlow, MiniMax, Moonshot AI, Pollinations, and Google Vertex AI). If unsure which APIs are supported, check the auto-completion of the optional <code>api</code> argument of this command.`}
             </div>
         `,
     }));
@@ -3035,7 +2826,7 @@ export function initDefaultSlashCommands() {
             SlashCommandArgument.fromProps({
                 description: t`tokenizer name`,
                 typeList: [ARGUMENT_TYPE.STRING],
-                enumList: getAvailableTokenizers().map(tokenizer =>
+                enumProvider: () => getSelectableTokenizers().map(tokenizer =>
                     new SlashCommandEnumValue(tokenizer.tokenizerKey, tokenizer.tokenizerName, enumTypes.enum, enumIcons.default)),
             }),
         ],
@@ -3045,7 +2836,7 @@ export function initDefaultSlashCommands() {
             </div>
             <div>
                 <strong>${t`Available tokenizers:`}</strong>
-                <pre><code>${getAvailableTokenizers().map(t => t.tokenizerKey).join(', ')}</code></pre>
+                <pre><code>${getSelectableTokenizers().map(t => t.tokenizerKey).join(', ')}</code></pre>
             </div>
         `,
     }));
@@ -4356,7 +4147,6 @@ async function generateRawCallback(args, value) {
         /** @type {import('../script.js').GenerateRawParams} */
         const params = {
             prompt: value,
-            instructOverride: isFalseBoolean(args?.instruct),
             quietToLoud: quietToLoud,
             systemPrompt: systemPrompt,
             responseLength: length,
@@ -6005,39 +5795,11 @@ function setBackgroundCallback(_, bg) {
  */
 function getModelOptions(quiet) {
     const nullResult = { control: null, options: null, supportsCustomModels: false, customModelSource: null };
-    const modelSelectMap = [
-        { id: 'generic_model_textgenerationwebui', api: 'textgenerationwebui', type: textgen_types.GENERIC },
-        { id: 'custom_model_textgenerationwebui', api: 'textgenerationwebui', type: textgen_types.OOBA },
-        { id: 'model_togetherai_select', api: 'textgenerationwebui', type: textgen_types.TOGETHERAI },
-        { id: 'openrouter_model', api: 'textgenerationwebui', type: textgen_types.OPENROUTER },
-        { id: 'model_infermaticai_select', api: 'textgenerationwebui', type: textgen_types.INFERMATICAI },
-        { id: 'model_dreamgen_select', api: 'textgenerationwebui', type: textgen_types.DREAMGEN },
-        { id: 'mancer_model', api: 'textgenerationwebui', type: textgen_types.MANCER },
-        { id: 'vllm_model', api: 'textgenerationwebui', type: textgen_types.VLLM },
-        { id: 'aphrodite_model', api: 'textgenerationwebui', type: textgen_types.APHRODITE },
-        { id: 'ollama_model', api: 'textgenerationwebui', type: textgen_types.OLLAMA },
-        { id: 'tabby_model', api: 'textgenerationwebui', type: textgen_types.TABBY },
-        { id: 'llamacpp_model', api: 'textgenerationwebui', type: textgen_types.LLAMACPP },
-        { id: 'featherless_model', api: 'textgenerationwebui', type: textgen_types.FEATHERLESS },
-        { id: 'horde_model', api: 'koboldhorde', type: null },
-    ];
-
-    function getSubType() {
-        switch (main_api) {
-            case 'textgenerationwebui':
-                return textgenerationwebui_settings.type;
-            case 'openai':
-                return oai_settings.chat_completion_source;
-            default:
-                return null;
-        }
-    }
-
-    const apiSubType = getSubType();
-    const chatCompletionModelControl = main_api === 'openai' ? getChatCompletionModelControl(apiSubType) : null;
+    const apiSubType = oai_settings.chat_completion_source;
+    const chatCompletionModelControl = getChatCompletionModelControl(apiSubType);
     const modelSelectItem = chatCompletionModelControl?.selector?.startsWith('#')
         ? chatCompletionModelControl.selector.slice(1)
-        : modelSelectMap.find(x => x.api == main_api && x.type == apiSubType)?.id;
+        : null;
 
     if (!modelSelectItem) {
         !quiet && toastr.info(t`Setting a model for your API is not supported or not implemented yet.`);
@@ -6421,7 +6183,7 @@ function handleChatApiUrl(spec, url, { isQuiet, autoConnect, isClear, isCurrentl
 }
 
 /**
- * Sets the API URL and triggers the text generation web UI button click.
+ * Sets or reads the API URL for supported Chat Completion sources.
  *
  * @param {object} args - named args
  * @param {string?} [args.api=null] - the API name to set/get the URL for
@@ -6436,83 +6198,41 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
     const autoConnect = isTrueBoolean(connect);
     const isClear = isTrueBoolean(clear);
 
-    const chatApiSpec = getChatApiUrlSpecs().find(spec => api === spec.source || (!api && main_api === 'openai' && oai_settings.chat_completion_source === spec.source));
+    const chatApiSpec = getChatApiUrlSpecs().find(spec => api === spec.source || (!api && oai_settings.chat_completion_source === spec.source));
     if (chatApiSpec) {
-        const isCurrentlySelected = main_api === 'openai' && oai_settings.chat_completion_source === chatApiSpec.source;
+        const isCurrentlySelected = oai_settings.chat_completion_source === chatApiSpec.source;
         return handleChatApiUrl(chatApiSpec, url, { isQuiet, autoConnect, isClear, isCurrentlySelected });
     }
 
-    // Do some checks and get the api type we are targeting with this command
-    if (api && !Object.values(textgen_types).includes(api)) {
-        !isQuiet && toastr.warning(t`API '${api}' is not a valid text_gen API.`);
-        return '';
-    }
-    if (!api && main_api !== 'textgenerationwebui') {
-        if (isClear) {
-            return '';
-        }
-
-        !isQuiet && toastr.warning(t`API type '${main_api}' does not support setting the server URL.`);
-        return '';
-    }
-    if (!api && !Object.values(textgen_types).includes(textgenerationwebui_settings.type)) {
-        !isQuiet && toastr.warning(t`API '${textgenerationwebui_settings.type}' is not a valid text_gen API.`);
-        return '';
-    }
-    if (api && url && autoConnect && api !== textgenerationwebui_settings.type) {
-        !isQuiet && toastr.warning(t`API '${api}' is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-        return '';
-    }
-    const type = api || textgenerationwebui_settings.type;
-
-    const inputSelector = SERVER_INPUTS[type];
-    if (!inputSelector) {
-        if (isClear) {
-            return '';
-        }
-
-        !isQuiet && toastr.warning(t`API '${type}' does not have a server url input.`);
-        return '';
-    }
-
     if (isClear) {
-        $(inputSelector).val('').trigger('input');
-        // trigger blur debounced, so we hide the autocomplete menu
-        setTimeout(() => $(inputSelector).trigger('blur'), 1);
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_textgenerationwebui');
-        }
-
         return '';
     }
 
-    // If no url was provided, return the current one
-    if (!url) {
-        return textgenerationwebui_settings.server_urls[type] ?? '';
-    }
+    const targetApi = api || oai_settings.chat_completion_source || main_api;
+    !isQuiet && toastr.warning(t`API '${targetApi}' does not support setting the server URL.`);
+    return '';
+}
 
-    // else, we want to actually set the url
-    $(inputSelector).val(url).trigger('input');
-    // trigger blur debounced, so we hide the autocomplete menu
-    setTimeout(() => $(inputSelector).trigger('blur'), 1);
+const REMOVED_TC_TOKENIZER_KEYS = new Set([
+    'api_current',
+    'api_textgenerationwebui',
+    'api_kobold',
+    'best_match',
+]);
 
-    // Trigger the auto connect via connect button, if requested
-    if (autoConnect) {
-        triggerApiConnectionButton('#api_button_textgenerationwebui');
-    }
-
-    // We still re-acquire the value, as it might have been modified by the validation on connect
-    return textgenerationwebui_settings.server_urls[type] ?? '';
+function getSelectableTokenizers() {
+    return getAvailableTokenizers().filter(tokenizer => !REMOVED_TC_TOKENIZER_KEYS.has(tokenizer.tokenizerKey));
 }
 
 async function selectTokenizerCallback(_, name) {
+    const availableTokenizers = getSelectableTokenizers();
     if (!name) {
-        return getAvailableTokenizers().find(tokenizer => tokenizer.tokenizerId === power_user.tokenizer)?.tokenizerKey ?? '';
+        return availableTokenizers.find(tokenizer => tokenizer.tokenizerId === power_user.tokenizer)?.tokenizerKey
+            ?? getFriendlyTokenizerName(main_api).tokenizerKey
+            ?? '';
     }
 
-    const tokenizers = getAvailableTokenizers();
-    const fuse = new Fuse(tokenizers, { keys: ['tokenizerKey', 'tokenizerName'] });
+    const fuse = new Fuse(availableTokenizers, { keys: ['tokenizerKey', 'tokenizerName'] });
     const result = fuse.search(name);
 
     if (result.length === 0) {

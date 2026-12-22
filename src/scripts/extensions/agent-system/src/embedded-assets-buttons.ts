@@ -10,9 +10,7 @@ function openEmbeddedAssetsPanelLazy(target: EmbeddedAssetTargetInput): void {
 }
 
 const PRESET_BUTTONS = Object.freeze([
-    { apiId: 'kobold', selectId: 'settings_preset' },
     { apiId: 'openai', selectId: 'settings_preset_openai' },
-    { apiId: 'textgenerationwebui', selectId: 'settings_preset_textgenerationwebui' },
 ]);
 
 type EmbeddedAssetEventName =

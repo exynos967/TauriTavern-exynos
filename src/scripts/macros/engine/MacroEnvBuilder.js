@@ -7,7 +7,6 @@ import { groups, selected_group } from '../../group-chats.js';
 import { power_user, collapseNewlines, EPHEMERAL_STOPPING_STRINGS } from '../../power-user.js';
 import { extension_settings, extensionNames } from '../../extensions.js';
 import { isMobile } from '../../RossAscends-mods.js';
-import { textgenerationwebui_banned_in_macros } from '../../textgen-settings.js';
 import {
     getLastMessage, getLastUserMessage, getLastCharMessage, getLastMessageId,
     getLastSwipeId, getCurrentSwipeId, getFirstIncludedMessageId, getFirstDisplayedMessageId,
@@ -47,13 +46,9 @@ function readSettings() {
     const group = groups.find(entry => entry.id === selected_group);
     const members = (group?.members ?? []).map(avatar => characters.find(c => c.avatar === avatar)).filter(Boolean);
     return {
-        instruct: power_user.instruct,
-        sysprompt: power_user.sysprompt,
-        context: power_user.context,
         reasoning: power_user.reasoning,
         prefer_character_prompt: power_user.prefer_character_prompt,
         collapse_newlines: power_user.collapse_newlines,
-        pin_examples: power_user.pin_examples,
         custom_stopping_strings: power_user.custom_stopping_strings,
         custom_stopping_strings_macro: power_user.custom_stopping_strings_macro,
         isGroup: Boolean(selected_group),
@@ -130,7 +125,6 @@ function readLiveContext() {
         now: Date.now(),
         variables: { local: chat_metadata.variables ?? {}, global: extension_settings.variables?.global ?? {} },
         extensionPrompts: extension_prompts,
-        bannedWords: [],
         extra: {},
     };
 }
@@ -152,7 +146,6 @@ class EnvBuilder {
         const context = readLiveContext();
         const env = this.#build({ ...ctx, replaceCharacterCard: ctx.replaceCharacterCard ?? false },
             context, liveVariables, substituteParams, getCharacterCardFieldsLazy);
-        env.bannedWords = textgenerationwebui_banned_in_macros;
         for (const { fn } of this.#providers.slice().sort((a, b) => a.order - b.order)) {
             try {
                 fn(env, ctx);
@@ -219,7 +212,6 @@ class EnvBuilder {
             now: context.now,
             extra: context.extra,
             extensionPrompts: context.extensionPrompts,
-            bannedWords: context.bannedWords,
             content: ctx.content,
             contentHash: getStringHash(ctx.content),
             names,
@@ -269,7 +261,7 @@ class EnvBuilder {
             state: { input: text(lastUserMessage), isMobile: isMobile(), lastGenerationType: 'normal', extensions: readExtensions(), ephemeralStoppingStrings: [] },
             now: Date.now(),
             variables: structuredClone(variables ?? { local: {}, global: extension_settings.variables?.global ?? {} }),
-            extensionPrompts: {}, bannedWords: [], extra: {},
+            extensionPrompts: {}, extra: {},
         };
     }
 }

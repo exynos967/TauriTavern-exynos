@@ -213,20 +213,6 @@ function textRow(id: string, text: string, path: string | null, open: boolean, l
     return { ...emptyRow(id, path), lead: firstLine(text), body: { kind: 'text', text, labels }, open };
 }
 
-export function promptMessage(prompt: string): OutlineMessage {
-    return {
-        id: 'prompt',
-        role: 'prompt',
-        tone: 'system',
-        note: '',
-        tokens: null,
-        path: '/prompt',
-        rows: [textRow('prompt.0', prompt, '/prompt', true)],
-        dialogue: false,
-        chatIds: [],
-    };
-}
-
 function callLead(name: string, args: unknown, argumentsText: string | undefined): string {
     if (argumentsText !== undefined) {
         return `${name}(${firstLine(argumentsText)})`;

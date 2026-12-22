@@ -1306,7 +1306,7 @@ async fn agent_runtime_replays_frozen_macros_before_reading_and_searching() {
 
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
-    let source = "heading\n{{description}}\n{{char}}\n{{greeting::1}} / {{getvar::Name}} / {{getglobalvar::Name}} / {{outlet::Lore}} / {{date}} / {{instructUserPrefix}}";
+    let source = "heading\n{{description}}\n{{char}}\n{{greeting::1}} / {{getvar::Name}} / {{getglobalvar::Name}} / {{outlet::Lore}} / {{date}} / {{maxPromptTokens}}";
     let fixture = agent_runtime_fixture_with_responses(
         root,
         vec![
@@ -1428,7 +1428,7 @@ async fn agent_runtime_replays_frozen_macros_before_reading_and_searching() {
                     "alternateGreetings": ["Alternate"]
                 },
                 "variableValues": { "local": { "Name": "Local" }, "global": { "Name": "Global" } },
-                "builtins": { "date": "2026-09-05", "instructInput": "USER:" }
+                "builtins": { "date": "2026-09-05", "maxPrompt": "4096" }
             }
         }
     });
@@ -1503,9 +1503,9 @@ async fn agent_runtime_replays_frozen_macros_before_reading_and_searching() {
     assert!(
         results["script"]
             .content
-            .contains("Alternate / Local / Global / Outlet / 2026-09-05 / USER:")
+            .contains("Alternate / Local / Global / Outlet / 2026-09-05 / 4096")
     );
-    let rendered = "heading\nfirst line\nblue lantern\nlast line\nFrozen name\nAlternate / Local / Global / Outlet / 2026-09-05 / USER:";
+    let rendered = "heading\nfirst line\nblue lantern\nlast line\nFrozen name\nAlternate / Local / Global / Outlet / 2026-09-05 / 4096";
     let rendered_file = tt_ports::workspace_fs::WorkspaceFile::from_text(
         WorkspacePath::parse("skills/macro-demo/references/template.md").unwrap(),
         rendered.to_string(),

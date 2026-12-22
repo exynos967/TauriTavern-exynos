@@ -61,7 +61,6 @@ import {
     getCsrfToken,
     pingBackend,
 } from './scripts/tauri/ipc/system-ipc.js';
-import { generateTextCompletion } from './scripts/tauri/ipc/ai-generation-ipc.js';
 import { getSillyTavernSettingsSnapshot } from './scripts/tauri/ipc/settings-ipc.js';
 import {
     CHARACTER_CREATE_WARNINGS,
@@ -85,7 +84,7 @@ import {
 } from './scripts/tauri/ipc/chat-ops-ipc.js';
 import { extractErrorText } from './scripts/util/command-error-utils.js';
 import { getActiveChatSnapshot } from './tauri/main/adapters/st/active-chat-ref.js';
-import { chatCompletionSources, textCompletionTypes } from './tauri/main/adapters/st/host-availability.js';
+import { chatCompletionSources } from './tauri/main/adapters/st/host-availability.js';
 import { extension_prompt_roles, extension_prompt_types, isWorldInfoInjection } from './scripts/extension-prompts.js';
 import {
     ChatInputFocusIntent,
@@ -132,23 +131,6 @@ import {
 
 import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isMobile, initRossMods, autoloadLastChat } from './scripts/RossAscends-mods.js';
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
-import {
-    kai_settings,
-    loadKoboldSettings,
-    getKoboldGenerationData,
-    koboldai_settings,
-    koboldai_setting_names,
-    initKoboldSettings,
-} from './scripts/kai-settings.js';
-
-import {
-    textgenerationwebui_settings as textgen_settings,
-    loadTextGenSettings,
-    generateTextGenWithStreaming,
-    getTextGenGenerationData,
-    textgen_types,
-    initTextGenSettings,
-} from './scripts/textgen-settings.js';
 
 import {
     world_info,
@@ -204,9 +186,6 @@ import {
     persona_description_positions,
     loadMovingUIState,
     loadCharListState,
-    getCustomStoppingStrings,
-    MAX_CONTEXT_DEFAULT,
-    MAX_RESPONSE_DEFAULT,
     sortEntitiesList,
     registerDebugFunction,
     flushEphemeralStoppingStrings,
@@ -238,12 +217,6 @@ import {
     initBookmarks,
     showBookmarksButtons,
 } from './scripts/bookmarks.js';
-
-import {
-    horde_settings,
-    loadHordeSettings,
-    isHordeGenerationNotAllowed,
-} from './scripts/horde.js';
 
 import {
     cancelDebounce,
@@ -311,13 +284,6 @@ import { registerPromptManagerMigration } from './scripts/PromptManager.js';
 import { getRegexedString, regex_placement } from './scripts/extensions/regex/engine.js';
 import { initLogprobs } from './scripts/logprobs.js';
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
-import { getCfgPrompt, getGuidanceScale, initCfg } from './scripts/cfg-scale.js';
-import {
-    formatInstructModeChat,
-    formatInstructModePrompt,
-    formatInstructModeStoryString,
-    getInstructMacroValues,
-} from './scripts/instruct-mode.js';
 import { getCurrentLocale, initLocales, populateLanguageSelect, t, translate } from './scripts/i18n.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from './tauri/main/services/drawer-runtime/drawer-hydrator.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache, warmTokenizerCache } from './scripts/tokenizers.js';
@@ -337,7 +303,7 @@ import { getBackgrounds, initBackgrounds, loadBackgroundSettings, background_set
 import { hideLoader, showLoader, removePreloader } from './scripts/loader.js';
 import { loader } from './scripts/action-loader.js';
 import { BulkEditOverlay } from './scripts/BulkEditOverlay.js';
-import { initTextGenModels } from './scripts/textgen-models.js';
+import { initModelProviders } from './scripts/model-providers.js';
 import { hasPendingFileAttachment, populateFileAttachment, isExternalMediaAllowed, preserveNeutralChat, restoreNeutralChat, formatCreatorNotes, initChatUtilities, addDOMPurifyHooks } from './scripts/chats.js';
 import {
     registerHtmlCodePreviewParticipant,
@@ -349,7 +315,6 @@ import { currentUser, setUserControls } from './scripts/user.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
 import { cloneTemplateElement, getRowTemplate, renderTemplate, renderTemplateAsync } from './scripts/templates.js';
 import { initScrapers } from './scripts/scrapers.js';
-import { initCustomSelectedSamplers, validateDisabledSamplers } from './scripts/samplerSelect.js';
 import { DragAndDropHandler } from './scripts/dragdrop.js';
 import { initializeShareTargetImport } from './scripts/share-target-import.js';
 import { INTERACTABLE_CONTROL_CLASS, initKeyboard } from './scripts/keyboard.js';
@@ -357,7 +322,6 @@ import { CONTROL_SHELL_CLASS, preinitializeLegacyControlsSubtree } from './scrip
 import { initDynamicStyles } from './scripts/dynamic-styles.js';
 import { initInputMarkdown } from './scripts/input-md-formatting.js';
 import { AbortReason } from './scripts/util/AbortReason.js';
-import { initSystemPrompts } from './scripts/sysprompt.js';
 import { registerExtensionSlashCommands as initExtensionSlashCommands } from './scripts/extensions-slashcommands.js';
 import { ToolManager } from './scripts/tool-calling.js';
 import { addShowdownPatch } from './scripts/util/showdown-patch.js';
@@ -379,7 +343,7 @@ import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMess
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
 import { initSortableList } from './scripts/sortable-list.js';
-import { initDomHandlers, restoreNumericInput, showNumericAdjustments, setAriaRelation, keepFocus, ensureElementId } from './scripts/dom-handlers.js';
+import { initDomHandlers, setAriaRelation, keepFocus, ensureElementId } from './scripts/dom-handlers.js';
 import { makeKeyboardInteractable } from './scripts/legacy-controls.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { yieldIfNeeded } from './scripts/util/main-thread-yield.js';
@@ -714,7 +678,6 @@ registerScriptRuntime({
     get invalidateMessageDepths() { return invalidateMessageDepths; },
     get invalidateMessageFormattingCache() { return invalidateMessageFormattingCache; },
     get isGenerating() { return isGenerating; },
-    get isHordeGenerationNotAllowed() { return isHordeGenerationNotAllowed; },
     get isMatchingPendingChatSaveKind() { return isMatchingPendingChatSaveKind; },
     get isPendingBranchStateRealignmentForActiveSession() { return isPendingBranchStateRealignmentForActiveSession; },
     get isSameActiveChatSession() { return isSameActiveChatSession; },
@@ -795,9 +758,6 @@ globalThis.SillyTavern = {
     },
 };
 
-// Re-export thin NovelAI compat shim so third-party extensions importing from script.js still link.
-export { nai_settings, novelai_settings, novelai_setting_names } from './scripts/nai-settings.js';
-
 export {
     user_avatar,
     setUserAvatar,
@@ -815,8 +775,6 @@ export {
     replaceItemizedPromptText,
     deleteItemizedPrompts,
     findItemizedPromptSet,
-    koboldai_settings,
-    koboldai_setting_names,
     UNIQUE_APIS,
     CONNECT_API_MAP,
     system_messages,
@@ -1671,8 +1629,6 @@ let this_edit_mes_id = undefined;
 
 //settings
 export let settings;
-export let amount_gen = 80; //default max length of AI generated responses
-export let max_context = 2048;
 
 /** User preference for swipeable messages */
 let swipes = true;
@@ -1686,7 +1642,7 @@ export let recentSwipes = 0;
 
 export let extension_prompts = {};
 
-export let main_api;// = "kobold";
+export let main_api = 'openai';
 let abortController = new AbortController();
 
 //css
@@ -1873,7 +1829,6 @@ async function firstLoadInit() {
             window.__TAURITAVERN__.iosPolicy = bootstrapMetadata.ios_policy;
         }
         chatCompletionSources.install(bootstrapMetadata.available_chat_completion_sources);
-        textCompletionTypes.install(bootstrapMetadata.available_text_completion_types);
         hostSupportsNativeChatCompiler = bootstrapMetadata?.supports_native_chat_compiler !== false;
         applyIosPolicyUiProjection();
         const extensionsEnabled = Boolean(settingsSnapshot?.enable_extensions)
@@ -1885,11 +1840,8 @@ async function firstLoadInit() {
         await clientVersionPromise;
         initChatUtilities();
         initDefaultSlashCommands();
-        initTextGenModels();
+        initModelProviders();
         initOpenAI();
-        initTextGenSettings();
-        initKoboldSettings();
-        initSystemPrompts();
 
         setStage('full', t`Starting: loading extensions and optional modules…`);
         initExtensions();
@@ -1926,7 +1878,6 @@ async function firstLoadInit() {
         initWorldInfo();
         initRossMods();
         initStats();
-        initCfg();
         initLogprobs();
         initInputMarkdown();
         initServerHistory();
@@ -1934,7 +1885,6 @@ async function firstLoadInit() {
         initBulkEdit();
         initReasoning();
         initWelcomeScreen();
-        initCustomSelectedSamplers();
         initDataMaid();
         initItemizedPrompts();
         initAccessibility();
@@ -3203,18 +3153,16 @@ async function maybeSubmitAgentGuidanceFromComposer() {
 }
 
 /**
- * Constructs a prompt to be used for either Text Completion or Chat Completion. Input is format-agnostic.
+ * Constructs a Chat Completion prompt. Input is format-agnostic.
  * @param {string | object[]} prompt Input prompt. Can be a string or an array of chat-style messages, i.e. [{role: '', content: ''}, ...]
- * @param {string} api API to use.
- * @param {boolean} instructOverride true to override instruct mode, false to use the default value
- * @param {boolean} quietToLoud true to generate a message in system mode, false to generate a message in character mode
+ * @param {string} [_api] API to use (always Chat Completion).
+ * @param {boolean} [_instructOverride] Unused legacy parameter kept for signature compatibility.
+ * @param {boolean} [_quietToLoud] Unused legacy parameter kept for signature compatibility.
  * @param {string} [systemPrompt] System prompt to use.
  * @param {string} [prefill] Prefill for the prompt.
- * @returns {string | object[]} Prompt ready for use in generation. If using TC, this will be a string. If using CC, this will be an array of chat-style messages.
+ * @returns {object[]} Array of chat-style messages ready for Chat Completion.
  */
-export function createRawPrompt(prompt, api, instructOverride, quietToLoud, systemPrompt, prefill) {
-    const isInstruct = power_user.instruct.enabled && api !== 'openai' && api !== 'novel' && !instructOverride;
-
+export function createRawPrompt(prompt, _api, _instructOverride, _quietToLoud, systemPrompt, prefill) {
     // If the prompt was given as a string, convert to a message-style object assuming user role
     if (typeof prompt === 'string') {
         const message = { role: 'user', content: prompt.trim() };
@@ -3228,41 +3176,18 @@ export function createRawPrompt(prompt, api, instructOverride, quietToLoud, syst
 
     // Format each message in the prompt, accounting for the provided roles
     for (const message of prompt) {
-        let name = '';
-        if (message.role === 'user') name = message.name ?? name1;
-        if (message.role === 'assistant') name = message.name ?? name2;
-        if (message.role === 'system') name = message.name ?? '';
-        const prefix = isInstruct || api === 'openai' ? '' : (name ? `${name}: ` : '');
-        message.content = prefix + substituteParams(message.content ?? '');
-        if (isInstruct) {  // instruct formatting for text completion
-            const isUser = message.role === 'user';
-            const isNarrator = message.role === 'system';
-            message.content = formatInstructModeChat(name, message.content, isUser, isNarrator, '', name1, name2, false);
-        }
+        message.content = substituteParams(message.content ?? '');
     }
 
     // prepend system prompt, if provided
     if (systemPrompt) {
-        systemPrompt = substituteParams(systemPrompt);
-        systemPrompt = isInstruct ? formatInstructModeStoryString(systemPrompt) : systemPrompt.trim();
-        if (isInstruct && systemPrompt.length > 0 && !systemPrompt.endsWith('\n')) {
-            if (power_user.instruct.wrap && !power_user.instruct.story_string_suffix) {
-                systemPrompt += '\n';
-            }
-        }
+        systemPrompt = substituteParams(systemPrompt).trim();
         prompt.unshift({ role: 'system', content: systemPrompt });
     }
 
     // with Chat Completion, the prefill is an additional assistant message at the end.
-    if (api === 'openai' && prefill) {
+    if (prefill) {
         prompt.push({ role: 'assistant', content: prefill });
-    }
-
-    // if text completion, convert to text prompt by concatenating all message contents and adding the prefill as a promptBias.
-    if (api !== 'openai') {
-        const joiner = isInstruct ? '' : '\n';
-        prompt = prompt.map(message => message.content).join(joiner);
-        prompt = prompt + (isInstruct ? formatInstructModePrompt(name2, false, prefill, name1, name2, true, quietToLoud) : `\n${prefill}`);  // add last line
     }
 
     return prompt;
@@ -3271,9 +3196,9 @@ export function createRawPrompt(prompt, api, instructOverride, quietToLoud, syst
 /**
  * @typedef {object} GenerateRawParams
  * @prop {string | object[]} [prompt] Prompt to generate a message from. Can be a string or an array of chat-style messages, i.e. [{role: '', content: ''}, ...]
- * @prop {string} [api] API to use. Main API is used if not specified.
- * @prop {boolean} [instructOverride] true to override instruct mode, false to use the default value
- * @prop {boolean} [quietToLoud] true to generate a message in system mode, false to generate a message in character mode
+ * @prop {string} [api] API to use. Main API ('openai') is used if not specified.
+ * @prop {boolean} [instructOverride] Unused legacy parameter kept for compatibility.
+ * @prop {boolean} [quietToLoud] Unused legacy parameter kept for compatibility.
  * @prop {string} [systemPrompt] System prompt to use.
  * @prop {number} [responseLength] Maximum response length. If unset, the global default value is used.
  * @prop {boolean} [trimNames] Whether to allow trimming "{{user}}:" and "{{char}}:" from the response.
@@ -3291,12 +3216,15 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
     if (!api) {
         api = main_api;
     }
+    if (api !== 'openai') {
+        throw new Error(`Unsupported API: ${api}`);
+    }
 
     const abortController = new AbortController();
     const responseLengthCustomized = typeof responseLength === 'number' && responseLength > 0;
     let eventHook = () => { };
 
-    // construct final prompt from the input. Can either be a string or an array of chat-style messages.
+    // construct final prompt from the input.
     prompt = createRawPrompt(prompt, api, instructOverride, quietToLoud, systemPrompt, prefill);
 
     // Allow extensions to stop generation before it happens
@@ -3311,63 +3239,19 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
         if (responseLengthCustomized) {
             TempResponseLength.save(api, responseLength);
         }
-        /** @type {object|any[]} */
-        let generateData = {};
 
         // Allow extensions to modify the prompt before generation
-        // 1. for text completion
-        if (typeof prompt === 'string') {
-            const eventData = { prompt: prompt, dryRun: false };
-            await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, eventData);
-            prompt = eventData.prompt;
-        }
-        // 2. for chat completion
-        if (Array.isArray(prompt)) {
-            const eventData = { chat: prompt, dryRun: false };
-            await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, eventData);
-            prompt = eventData.chat;
-        }
+        const eventData = { chat: prompt, dryRun: false };
+        await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, eventData);
+        prompt = eventData.chat;
 
         // Check if the generation was aborted during the event
         eventAbortController.signal.throwIfAborted();
 
-        if (api === 'koboldhorde') {
-            throw new Error(t`AI Horde is not available in TauriTavern.`);
-        }
+        const generateData = prompt;
+        eventHook = TempResponseLength.setupEventHook(api);
 
-        switch (api) {
-            case 'textgenerationwebui':
-                generateData = await getTextGenGenerationData(prompt, amount_gen, false, false, null, 'quiet');
-                TempResponseLength.restore(api);
-                break;
-            case 'openai': {
-                generateData = prompt;  // generateData is just the chat message object
-                eventHook = TempResponseLength.setupEventHook(api);
-            } break;
-        }
-
-        let data = {};
-
-        if (api === 'openai') {
-            data = await sendOpenAIRequest('quiet', generateData, abortController.signal, { jsonSchema });
-        } else if (api === 'textgenerationwebui') {
-            const response = await generateTextCompletion(generateData, { signal: abortController.signal });
-
-            if (!response.ok) {
-                throw await response.json();
-            }
-
-            data = await response.json();
-        } else {
-            throw new Error(`Unknown API: ${api}`);
-        }
-
-        // should only happen for text completions
-        // other frontend paths do not return data if calling the backend fails,
-        // they throw things instead
-        if (data.error) {
-            throw new Error(data.response);
-        }
+        const data = await sendOpenAIRequest('quiet', generateData, abortController.signal, { jsonSchema });
 
         if (jsonSchema) {
             return extractJsonFromData(data, {
@@ -3390,7 +3274,6 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
 
 /**
  * Generates a message using the provided prompt.
- * If the prompt is an array of chat-style messages and not using chat completion, it will be converted to a text prompt.
  * @param {GenerateRawParams} params Parameters for generating a message
  * @returns {Promise<string>} Generated output: a cleaned-up message string when `jsonSchema` is not provided, or an extracted JSON string conforming to `jsonSchema` when it is.
  */
@@ -3409,7 +3292,7 @@ export async function generateRaw({ prompt = '', api = null, instructOverride = 
 
     // format result, exclude user prompt bias
     const message = cleanUpMessage({
-        getMessage: extractMessageFromData(data, api),
+        getMessage: extractMessageFromData(data, api ?? 'openai'),
         isImpersonate: false,
         isContinue: false,
         displayIncompleteSentences: true,
@@ -3427,7 +3310,6 @@ export async function generateRaw({ prompt = '', api = null, instructOverride = 
 
 class TempResponseLength {
     static #originalResponseLength = -1;
-    static #lastApi = null;
     /** @type {Promise<void>} */
     static #restorePromise = Promise.resolve();
     /** @type {(() => void) | null} */
@@ -3442,89 +3324,61 @@ class TempResponseLength {
     }
 
     /**
-     * Save the current response length for the specified API.
-     * @param {string} api API identifier
+     * Save the current response length.
+     * @param {string} _api API identifier
      * @param {number} responseLength New response length
      */
-    static save(api, responseLength) {
+    static save(_api, responseLength) {
         this.#restorePromise = new Promise(resolve => {
             this.#resolveRestore = resolve;
         });
-        if (api === 'openai') {
-            this.#originalResponseLength = oai_settings.openai_max_tokens;
-            oai_settings.openai_max_tokens = responseLength;
-        } else {
-            this.#originalResponseLength = amount_gen;
-            amount_gen = responseLength;
-        }
+        this.#originalResponseLength = oai_settings.openai_max_tokens;
+        oai_settings.openai_max_tokens = responseLength;
 
-        this.#lastApi = api;
         console.log('[TempResponseLength] Saved original response length:', TempResponseLength.#originalResponseLength);
     }
 
     /**
-     * Restore the original response length for the specified API.
-     * @param {string|null} api API identifier
+     * Restore the original response length.
+     * @param {string|null} [_api] API identifier
      * @returns {void}
      */
-    static restore(api) {
+    static restore(_api = null) {
         if (this.#originalResponseLength === -1) {
             return;
         }
-        if (!api && this.#lastApi) {
-            api = this.#lastApi;
-        }
-        if (api === 'openai') {
-            oai_settings.openai_max_tokens = this.#originalResponseLength;
-        } else {
-            amount_gen = this.#originalResponseLength;
-        }
+        oai_settings.openai_max_tokens = this.#originalResponseLength;
 
         console.log('[TempResponseLength] Restored original response length:', this.#originalResponseLength);
         this.#originalResponseLength = -1;
-        this.#lastApi = null;
         this.#resolveRestore?.();
         this.#resolveRestore = null;
     }
 
     /**
      * Sets up an event hook to restore the original response length when the event is emitted.
-     * @param {string} api API identifier
+     * @param {string} _api API identifier
      * @returns {function(): void} Event hook function
      */
-    static setupEventHook(api) {
+    static setupEventHook(_api) {
         const eventHook = () => {
             if (this.isCustomized()) {
-                this.restore(api);
+                this.restore();
             }
         };
 
-        switch (api) {
-            case 'openai':
-                eventSource.once(event_types.CHAT_COMPLETION_SETTINGS_READY, eventHook);
-                break;
-            default:
-                eventSource.once(event_types.GENERATE_AFTER_DATA, eventHook);
-                break;
-        }
+        eventSource.once(event_types.CHAT_COMPLETION_SETTINGS_READY, eventHook);
 
         return eventHook;
     }
 
     /**
-     * Removes the event hook for the specified API.
-     * @param {string} api API identifier
+     * Removes the event hook.
+     * @param {string} _api API identifier
      * @param {function(): void} eventHook Previously set up event hook
      */
-    static removeEventHook(api, eventHook) {
-        switch (api) {
-            case 'openai':
-                eventSource.removeListener(event_types.CHAT_COMPLETION_SETTINGS_READY, eventHook);
-                break;
-            default:
-                eventSource.removeListener(event_types.GENERATE_AFTER_DATA, eventHook);
-                break;
-        }
+    static removeEventHook(_api, eventHook) {
+        eventSource.removeListener(event_types.CHAT_COMPLETION_SETTINGS_READY, eventHook);
     }
 }
 
@@ -3772,11 +3626,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         return Promise.resolve();
     }
 
-    if (isHordeGenerationNotAllowed()) {
-        unblockGeneration(type);
-        return Promise.resolve();
-    }
-
     if (!dryRun) {
         // Ping server to make sure it is still alive
         const pingResult = await pingServer();
@@ -3966,7 +3815,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         personality,
         persona,
         scenario,
-        system,
         charDepthPrompt,
     } = characterFields;
 
@@ -4079,7 +3927,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         }
     }
 
-    if ((promptBias && !isUserPromptBias) || power_user.always_force_name2) {
+    if (promptBias && !isUserPromptBias) {
         force_name2 = true;
     }
 
@@ -4087,12 +3935,11 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         force_name2 = false;
     }
 
-    if (main_api !== 'openai' && main_api !== 'textgenerationwebui') {
+    if (main_api !== 'openai') {
         throw new Error(`Unsupported generation API: ${main_api}`);
     }
 
     let worldInfoString = '';
-    let finalPrompt = '';
     let oaiMessages = [];
     let compiledHistoryCount = 0;
     let generate_data;
@@ -4107,12 +3954,10 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         is_send_press = true;
     }
 
-    if (main_api === 'openai') {
-        await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, { prompt: '', dryRun });
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
-            unblockGeneration(type);
-            return Promise.resolve();
-        }
+    await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, { prompt: '', dryRun });
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return Promise.resolve();
     }
 
     const extensionPrompts = [];
@@ -4265,282 +4110,135 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         return true;
     }
 
-    if (main_api === 'openai') {
-        const presetToolDefinitions = getEnabledPresetToolDefinitions(oai_settings, type || 'normal');
-        let toolData = await createToolData({
-            type: type || 'normal',
-            settings: oai_settings,
-            agentMode: false,
-            allowToolCalls: canAdvertiseToolCalls,
-            quietToolRequest,
-            legacyMcpToolRound,
-            toolDefinitions: presetToolDefinitions,
-        });
-        const toolTokenOverhead = Array.isArray(toolData?.tools) && toolData.tools.length > 0
-            ? await getTokenCountAsync(JSON.stringify(toolData.tools))
-            : 0;
-        const normalizedQuietImage = typeof quietImage === 'string' && quietImage.trim()
-            ? quietImage.trim()
-            : null;
-        const chatMetadataOverrides = (chat_metadata?.system_prompt != null || chat_metadata?.scenario != null || chat_metadata?.mes_example != null)
-            ? {
-                systemPrompt: typeof chat_metadata.system_prompt === 'string' ? chat_metadata.system_prompt : null,
-                scenario: typeof chat_metadata.scenario === 'string' ? chat_metadata.scenario : null,
-                mesExample: typeof chat_metadata.mes_example === 'string' ? chat_metadata.mes_example : null,
-            }
-            : null;
-
-        const compiled = await invoke('compile_chat_context', {
-            dto: {
-                chatRef,
-                stableChatId,
-                generationType: type || 'normal',
-                userName: name1,
-                presetName: frozenPresetName,
-                personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
-                extraWorldBooks: authoritativeGlobalWorldBooks,
-                extensionPrompts,
-                includeWorldInfo: !skipWIAN,
-                upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
-                readOnlyPreview: dryRun,
-                evaluateEjs: true,
-                characterId: activeCharacterId,
-                activeCharacterName,
-                groupMemberNames,
-                groupGenerationMode: activeGroupGenerationMode,
-                groupJoinPrefix: activeGroupObj?.generation_mode_join_prefix ?? null,
-                groupJoinSuffix: activeGroupObj?.generation_mode_join_suffix ?? null,
-                groupMemberCharacterIds,
-                groupNudgePrompt: selected_group && oai_settings?.group_nudge_prompt ? substituteParams(oai_settings.group_nudge_prompt) : null,
-                continueMode: type === 'continue',
-                continuePrefill: Boolean(oai_settings?.continue_prefill),
-                quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
-                quietImage: normalizedQuietImage,
-                impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
-                inlineMessages,
-                inlineHeaderMeta,
-                toolTokenOverhead,
-                stripOldToolCalls: Boolean(stripOldToolCalls),
-                literalTailPrompt: quietToolRequest?.prompt ?? null,
-                promptBias: normalizedPromptBias,
-                promptBiasIsUser: Boolean(isUserPromptBias),
-                forcedWorldInfoRefs,
-                chatMetadataOverrides,
-                namesBehavior: typeof oai_settings?.names_behavior === 'number' ? oai_settings.names_behavior : null,
-                acceptsImages: isImageInliningSupported(oai_settings),
-                reasoningPrefix: power_user.reasoning?.prefix ?? null,
-                reasoningSuffix: power_user.reasoning?.suffix ?? null,
-                reasoningSeparator: power_user.reasoning?.separator ?? null,
-                reasoningAddToPrompts: typeof power_user.reasoning?.add_to_prompts === 'boolean' ? power_user.reasoning.add_to_prompts : null,
-                reasoningMaxAdditions: Number.isFinite(Number(power_user.reasoning?.max_additions)) ? Number(power_user.reasoning.max_additions) : null,
-            },
-        });
-
-        if (Array.isArray(compiled?.presetToolDefinitions) && compiled.presetToolDefinitions.length > 0) {
-            const compiledJson = JSON.stringify(compiled.presetToolDefinitions);
-            if (compiledJson !== JSON.stringify(presetToolDefinitions)) {
-                toolData = await createToolData({
-                    type: type || 'normal',
-                    settings: oai_settings,
-                    agentMode: false,
-                    allowToolCalls: canAdvertiseToolCalls,
-                    quietToolRequest,
-                    legacyMcpToolRound,
-                    toolDefinitions: compiled.presetToolDefinitions,
-                });
-            }
+    const presetToolDefinitions = getEnabledPresetToolDefinitions(oai_settings, type || 'normal');
+    let toolData = await createToolData({
+        type: type || 'normal',
+        settings: oai_settings,
+        agentMode: false,
+        allowToolCalls: canAdvertiseToolCalls,
+        quietToolRequest,
+        legacyMcpToolRound,
+        toolDefinitions: presetToolDefinitions,
+    });
+    const toolTokenOverhead = Array.isArray(toolData?.tools) && toolData.tools.length > 0
+        ? await getTokenCountAsync(JSON.stringify(toolData.tools))
+        : 0;
+    const normalizedQuietImage = typeof quietImage === 'string' && quietImage.trim()
+        ? quietImage.trim()
+        : null;
+    const chatMetadataOverrides = (chat_metadata?.system_prompt != null || chat_metadata?.scenario != null || chat_metadata?.mes_example != null)
+        ? {
+            systemPrompt: typeof chat_metadata.system_prompt === 'string' ? chat_metadata.system_prompt : null,
+            scenario: typeof chat_metadata.scenario === 'string' ? chat_metadata.scenario : null,
+            mesExample: typeof chat_metadata.mes_example === 'string' ? chat_metadata.mes_example : null,
         }
+        : null;
 
-        if (!await reconcileCompiledContext(compiled)) {
-            return;
+    const compiled = await invoke('compile_chat_context', {
+        dto: {
+            chatRef,
+            stableChatId,
+            generationType: type || 'normal',
+            userName: name1,
+            presetName: frozenPresetName,
+            personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
+            extraWorldBooks: authoritativeGlobalWorldBooks,
+            extensionPrompts,
+            includeWorldInfo: !skipWIAN,
+            upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
+            readOnlyPreview: dryRun,
+            evaluateEjs: true,
+            characterId: activeCharacterId,
+            activeCharacterName,
+            groupMemberNames,
+            groupGenerationMode: activeGroupGenerationMode,
+            groupJoinPrefix: activeGroupObj?.generation_mode_join_prefix ?? null,
+            groupJoinSuffix: activeGroupObj?.generation_mode_join_suffix ?? null,
+            groupMemberCharacterIds,
+            groupNudgePrompt: selected_group && oai_settings?.group_nudge_prompt ? substituteParams(oai_settings.group_nudge_prompt) : null,
+            continueMode: type === 'continue',
+            continuePrefill: Boolean(oai_settings?.continue_prefill),
+            quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
+            quietImage: normalizedQuietImage,
+            impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
+            inlineMessages,
+            inlineHeaderMeta,
+            toolTokenOverhead,
+            stripOldToolCalls: Boolean(stripOldToolCalls),
+            literalTailPrompt: quietToolRequest?.prompt ?? null,
+            promptBias: normalizedPromptBias,
+            promptBiasIsUser: Boolean(isUserPromptBias),
+            forcedWorldInfoRefs,
+            chatMetadataOverrides,
+            namesBehavior: typeof oai_settings?.names_behavior === 'number' ? oai_settings.names_behavior : null,
+            acceptsImages: isImageInliningSupported(oai_settings),
+            reasoningPrefix: power_user.reasoning?.prefix ?? null,
+            reasoningSuffix: power_user.reasoning?.suffix ?? null,
+            reasoningSeparator: power_user.reasoning?.separator ?? null,
+            reasoningAddToPrompts: typeof power_user.reasoning?.add_to_prompts === 'boolean' ? power_user.reasoning.add_to_prompts : null,
+            reasoningMaxAdditions: Number.isFinite(Number(power_user.reasoning?.max_additions)) ? Number(power_user.reasoning.max_additions) : null,
+        },
+    });
+
+    if (Array.isArray(compiled?.presetToolDefinitions) && compiled.presetToolDefinitions.length > 0) {
+        const compiledJson = JSON.stringify(compiled.presetToolDefinitions);
+        if (compiledJson !== JSON.stringify(presetToolDefinitions)) {
+            toolData = await createToolData({
+                type: type || 'normal',
+                settings: oai_settings,
+                agentMode: false,
+                allowToolCalls: canAdvertiseToolCalls,
+                quietToolRequest,
+                legacyMcpToolRound,
+                toolDefinitions: compiled.presetToolDefinitions,
+            });
         }
+    }
 
-        syncPromptManagerFromProvenance(compiled, { render: !dryRun });
+    if (!await reconcileCompiledContext(compiled)) {
+        return;
+    }
 
-        const promptReady = { chat: compiled.messages, dryRun };
-        await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, promptReady);
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
-            unblockGeneration(type);
-            return;
-        }
-        oaiMessages = Array.isArray(promptReady.chat) ? promptReady.chat : [];
-        generate_data = {
-            prompt: promptReady.chat,
-            toolData,
-            _tauritavern_context: {
-                _tauritavern_stable_chat_id: stableChatId,
-                _tauritavern_cache_scope: compiled.cacheScope,
-                _tauritavern_cache_static_prefix_end: compiled.staticPrefixEndIndex,
-                _tauritavern_cache_history_end: compiled.historyEndIndex,
-                _tauritavern_provenance: compiled.provenance,
-            },
-        };
-        promptAssembly = {
-            provenance: compiled.provenance ?? null,
-            tools: (toolData?.tools ?? []).map(tool => {
-                const name = tool?.function?.name;
-                const server = legacyMcpToolRound?.serverDisplayName?.(name);
-                return server ? { name, type: 'mcp', server } : { name, type: 'function' };
-            }),
-            mcpDiagnostics: legacyMcpToolRound ? (legacyMcpContext?.diagnostics ?? []) : [],
-            error: null,
-        };
-        const hasProvenancePieces = Array.isArray(compiled.provenance?.pieces) && compiled.provenance.pieces.length > 0;
-        compiledHistoryCount = hasProvenancePieces
-            ? new Set(
-                compiled.provenance.pieces
-                    .filter(piece => piece?.sourceKind === 'chat' && typeof piece.messageIndex === 'number')
-                    .map(piece => piece.messageIndex),
-            ).size
-            : Math.max(0, (compiled.historyEndIndex ?? 0) - (compiled.staticPrefixEndIndex ?? 0));
-        if (!dryRun) {
-            setInContextMessages(compiledHistoryCount, type);
-        }
-    } else {
-        const cfgGuidanceScale = getGuidanceScale();
-        const useCfgPrompt = Boolean(cfgGuidanceScale && cfgGuidanceScale.value !== 1);
-        const cfgPositive = useCfgPrompt ? getCfgPrompt(cfgGuidanceScale, false, true) : null;
-        const cfgNegative = useCfgPrompt ? getCfgPrompt(cfgGuidanceScale, true, true) : null;
-        const cfgConfig = useCfgPrompt ? {
-            guidance_scale: Number(cfgGuidanceScale.value),
-            positive_prompt: cfgPositive?.value || null,
-            negative_prompt: cfgNegative?.value || null,
-            insertion_depth: Number(cfgNegative?.depth ?? cfgPositive?.depth ?? 1),
-            separator: '\n',
-            combine_mode: 'replace',
-        } : null;
+    syncPromptManagerFromProvenance(compiled, { render: !dryRun });
 
-        const storyStringConfig = {
-            story_string: String(power_user.context?.story_string ?? ''),
-            example_separator: String(power_user.context?.example_separator ?? ''),
-            chat_start: String(power_user.context?.chat_start ?? ''),
-            story_string_position: Number(power_user.context?.story_string_position ?? extension_prompt_types.IN_PROMPT),
-            story_string_depth: Number(power_user.context?.story_string_depth ?? 1),
-            story_string_role: Number(power_user.context?.story_string_role ?? extension_prompt_roles.SYSTEM),
-            use_stop_strings: Boolean(power_user.context?.use_stop_strings ?? true),
-            names_as_stop_strings: Boolean(power_user.context?.names_as_stop_strings ?? true),
-            always_force_name2: Boolean(power_user.always_force_name2),
-            trim_sentences: Boolean(power_user.trim_sentences),
-            single_line: Boolean(power_user.single_line),
-            collapse_newlines: Boolean(power_user.collapse_newlines),
-            pin_examples: Boolean(power_user.pin_examples),
-            strip_examples: Boolean(power_user.strip_examples),
-        };
-        const instructConfig = {
-            enabled: Boolean(power_user.instruct?.enabled),
-            input_sequence: String(power_user.instruct?.input_sequence ?? ''),
-            input_suffix: String(power_user.instruct?.input_suffix ?? ''),
-            output_sequence: String(power_user.instruct?.output_sequence ?? ''),
-            output_suffix: String(power_user.instruct?.output_suffix ?? ''),
-            system_sequence: String(power_user.instruct?.system_sequence ?? ''),
-            system_suffix: String(power_user.instruct?.system_suffix ?? ''),
-            stop_sequence: String(power_user.instruct?.stop_sequence ?? ''),
-            first_input_sequence: String(power_user.instruct?.first_input_sequence ?? ''),
-            first_output_sequence: String(power_user.instruct?.first_output_sequence ?? ''),
-            last_input_sequence: String(power_user.instruct?.last_input_sequence ?? ''),
-            last_output_sequence: String(power_user.instruct?.last_output_sequence ?? ''),
-            last_system_sequence: String(power_user.instruct?.last_system_sequence ?? ''),
-            story_string_prefix: String(power_user.instruct?.story_string_prefix ?? ''),
-            story_string_suffix: String(power_user.instruct?.story_string_suffix ?? ''),
-            user_alignment_message: String(power_user.instruct?.user_alignment_message ?? ''),
-            wrap: Boolean(power_user.instruct?.wrap ?? true),
-            macro_replace: Boolean(power_user.instruct?.macro ?? true),
-            names_behavior: power_user.instruct?.names_behavior ?? 1,
-            names_force_groups: Boolean(power_user.instruct?.names_force_groups),
-            system_same_as_user: Boolean(power_user.instruct?.system_same_as_user),
-            sequences_as_stop_strings: Boolean(power_user.instruct?.sequences_as_stop_strings ?? true),
-            skip_examples: Boolean(power_user.instruct?.skip_examples),
-        };
-        const syspromptConfig = {
-            enabled: Boolean(power_user.sysprompt?.enabled),
-            content: String(power_user.sysprompt?.content ?? ''),
-            post_history: String(power_user.sysprompt?.post_history ?? ''),
-            prefer_character_prompt: Boolean(power_user.prefer_character_prompt),
-            prefer_character_jailbreak: Boolean(power_user.prefer_character_jailbreak),
-        };
-
-        const maxLength = Number(amount_gen);
-        const compiled = await invoke('compile_text_completion_context', {
-            dto: {
-                chatRef,
-                stableChatId: stableChatId || null,
-                generationType: type || 'normal',
-                inlineMessages,
-                inlineHeaderMeta,
-                characterId: activeCharacterId,
-                activeCharacterName,
-                groupId: selected_group || null,
-                groupMemberNames,
-                userName: name1,
-                personaDescription: power_user.persona_description || '',
-                personaDescriptionPosition: Number(power_user.persona_description_position ?? persona_description_positions.IN_PROMPT),
-                personaDescriptionDepth: Number(power_user.persona_description_depth ?? 2),
-                personaDescriptionRole: Number(power_user.persona_description_role ?? extension_prompt_roles.SYSTEM),
-                maxContext: getMaxContextTokens(),
-                maxResponse: maxLength,
-                tokenPadding: Number(power_user.token_padding ?? 64),
-                storyStringConfig,
-                instructConfig,
-                syspromptConfig,
-                cfgConfig,
-                alwaysForceName2: Boolean(power_user.always_force_name2),
-                customStoppingStrings: getCustomStoppingStrings(undefined, { substitute: text => text }),
-                customStoppingStringsMacro: Boolean(power_user.custom_stopping_strings_macro),
-                extraWorldBooks: authoritativeGlobalWorldBooks,
-                includeWorldInfo: !skipWIAN,
-                skipWian: Boolean(skipWIAN),
-                forcedWorldInfoRefs,
-                upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
-                evaluateEjs: true,
-                readOnlyPreview: dryRun,
-                extensionPrompts,
-                quietPrompt: type === 'quiet' ? (quiet_prompt || null) : null,
-                quietToLoud: Boolean(quietToLoud),
-                quietName: quietName ?? null,
-                promptBias: normalizedPromptBias,
-                isUserPromptBias: Boolean(isUserPromptBias),
-                forceName2: Boolean(force_name2),
-            },
-        });
-
-        if (!await reconcileCompiledContext(compiled)) {
-            return;
-        }
-
-        const eventData = { prompt: String(compiled.prompt ?? ''), dryRun };
-        await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, eventData);
-        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
-            unblockGeneration(type);
-            return;
-        }
-        finalPrompt = eventData.prompt;
-
-        const cfgValues = useCfgPrompt
-            ? {
-                guidanceScale: cfgGuidanceScale,
-                negativePrompt: compiled.negativePrompt ?? '',
-                ...(compiled.positivePrompt != null ? { positivePrompt: compiled.positivePrompt } : {}),
-            }
-            : null;
-        generate_data = await getTextGenGenerationData(
-            finalPrompt,
-            maxLength,
-            isImpersonate,
-            isContinue,
-            cfgValues,
-            type,
-            { stopStrings: Array.isArray(compiled.stopStrings) ? compiled.stopStrings : null },
-        );
-        promptAssembly = {
-            provenance: compiled.provenance ?? null,
-            tools: [],
-            mcpDiagnostics: [],
-            error: null,
-        };
-        compiledHistoryCount = Number(compiled.historyMessageCount ?? 0);
-        if (!dryRun) {
-            setInContextMessages(compiledHistoryCount, type);
-        }
+    const promptReady = { chat: compiled.messages, dryRun };
+    await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, promptReady);
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return;
+    }
+    oaiMessages = Array.isArray(promptReady.chat) ? promptReady.chat : [];
+    generate_data = {
+        prompt: promptReady.chat,
+        toolData,
+        _tauritavern_context: {
+            _tauritavern_stable_chat_id: stableChatId,
+            _tauritavern_cache_scope: compiled.cacheScope,
+            _tauritavern_cache_static_prefix_end: compiled.staticPrefixEndIndex,
+            _tauritavern_cache_history_end: compiled.historyEndIndex,
+            _tauritavern_provenance: compiled.provenance,
+        },
+    };
+    promptAssembly = {
+        provenance: compiled.provenance ?? null,
+        tools: (toolData?.tools ?? []).map(tool => {
+            const name = tool?.function?.name;
+            const server = legacyMcpToolRound?.serverDisplayName?.(name);
+            return server ? { name, type: 'mcp', server } : { name, type: 'function' };
+        }),
+        mcpDiagnostics: legacyMcpToolRound ? (legacyMcpContext?.diagnostics ?? []) : [],
+        error: null,
+    };
+    const hasProvenancePieces = Array.isArray(compiled.provenance?.pieces) && compiled.provenance.pieces.length > 0;
+    compiledHistoryCount = hasProvenancePieces
+        ? new Set(
+            compiled.provenance.pieces
+                .filter(piece => piece?.sourceKind === 'chat' && typeof piece.messageIndex === 'number')
+                .map(piece => piece.messageIndex),
+        ).size
+        : Math.max(0, (compiled.historyEndIndex ?? 0) - (compiled.staticPrefixEndIndex ?? 0));
+    if (!dryRun) {
+        setInContextMessages(compiledHistoryCount, type);
     }
 
     await eventSource.emit(event_types.GENERATE_AFTER_DATA, generate_data, dryRun);
@@ -4557,7 +4255,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     /**
      * Saves itemized prompt bits and calls streaming or non-streaming generation API.
      * @returns {Promise<void|*|Awaited<*>|String|{fromStream}|string|undefined|Object>}
-     * @throws {Error|object} Error with message text, or Error with response JSON (OAI/Horde), or the actual response JSON (novel|textgenerationwebui|kobold)
+     * @throws {Error|object} Error with message text or response JSON
      */
     async function finishGenerating() {
         if (!isSameActiveChatSession(generationSessionGuard)) {
@@ -4591,18 +4289,18 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             mesSendString: '',
             generatedPromptCache: '',
             promptBias: promptBias,
-            finalPrompt: finalPrompt,
+            finalPrompt: '',
             charDescription: description,
             charPersonality: personality,
             scenarioText: scenario,
             this_max_context: this_max_context,
             padding: power_user.token_padding,
             main_api: main_api,
-            instruction: main_api !== 'openai' && power_user.sysprompt.enabled ? substituteParams(power_user.prefer_character_prompt && system ? system : power_user.sysprompt.content) : '',
+            instruction: '',
             userPersona: (power_user.persona_description_position == persona_description_positions.IN_PROMPT ? (persona || '') : ''),
             tokenizer: getFriendlyTokenizerName(main_api).tokenizerName || '',
             presetName: getPresetManager()?.getSelectedPresetName() || '',
-            messagesCount: main_api !== 'openai' ? compiledHistoryCount : oaiMessages.length,
+            messagesCount: oaiMessages.length,
             examplesCount: 0,
         };
 
@@ -4956,7 +4654,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
      * @throws {Error|object} Re-throws the exception
      */
     function onError(exception) {
-        // if the response JSON was thrown (novel|textgenerationwebui|kobold), show the error message
         if (typeof exception?.error?.message === 'string') {
             toastr.error(exception.error.message, t`Text generation error`, { timeOut: 10000, extendedTimeOut: 20000 });
         }
@@ -5529,30 +5226,18 @@ export function sendMessageAsUserAtProviderBarrier(messageText, messageBias, ses
 
 /**
  * Gets the maximum context token limit (the full context window size before subtracting response length).
- * @returns {number} The maximum context token limit for the current API.
+ * @returns {number} The maximum context token limit for Chat Completion.
  */
 export function getMaxContextTokens() {
-    if (main_api == 'textgenerationwebui') {
-        return max_context;
-    }
-    if (main_api == 'openai') {
-        return oai_settings.openai_max_context;
-    }
-    return 1487;
+    return oai_settings.openai_max_context;
 }
 
 /**
  * Gets the maximum response token limit (the max generation/reply length).
- * @returns {number} The maximum response token limit for the current API.
+ * @returns {number} The maximum response token limit for Chat Completion.
  */
 export function getMaxResponseTokens() {
-    if (main_api == 'textgenerationwebui') {
-        return amount_gen;
-    }
-    if (main_api == 'openai') {
-        return oai_settings.openai_max_tokens;
-    }
-    return 0;
+    return oai_settings.openai_max_tokens;
 }
 
 /**
@@ -5661,25 +5346,7 @@ function syncLastInContextMessageMarker() {
  * @throws {Error|object}
  */
 export async function sendGenerationRequest(type, data, options = {}) {
-    if (main_api === 'openai') {
-        return await sendOpenAIRequest(type, data.prompt, abortController.signal, { ...options, toolData: data.toolData, tauriContext: data._tauritavern_context });
-    }
-
-    if (main_api === 'koboldhorde') {
-        throw new Error(t`AI Horde is not available in TauriTavern.`);
-    }
-
-    if (main_api !== 'textgenerationwebui') {
-        throw new Error(`Unknown API: ${main_api}`);
-    }
-
-    const response = await generateTextCompletion(data, { signal: abortController.signal });
-
-    if (!response.ok) {
-        throw await response.json();
-    }
-
-    return await response.json();
+    return await sendOpenAIRequest(type, data.prompt, abortController.signal, { ...options, toolData: data.toolData, tauriContext: data._tauritavern_context });
 }
 
 /**
@@ -5694,14 +5361,7 @@ export async function sendStreamingRequest(type, data, options = {}) {
         throw new Error('Generation was aborted.');
     }
 
-    switch (main_api) {
-        case 'openai':
-            return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, { ...options, toolData: data.toolData, tauriContext: data._tauritavern_context });
-        case 'textgenerationwebui':
-            return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal);
-        default:
-            throw new Error('Streaming is enabled, but the current API does not support streaming.');
-    }
+    return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, { ...options, toolData: data.toolData, tauriContext: data._tauritavern_context });
 }
 
 /**
@@ -5711,14 +5371,10 @@ export async function sendStreamingRequest(type, data, options = {}) {
  * @throws {Error} If the API is unknown
  */
 export function getGenerateUrl(api) {
-    switch (api) {
-        case 'koboldhorde':
-            throw new Error(t`AI Horde is not available in TauriTavern.`);
-        case 'textgenerationwebui':
-            return '/api/backends/text-completions/generate';
-        default:
-            throw new Error(`Unknown API: ${api}`);
+    if (api === 'openai') {
+        return '/api/backends/chat-completions/generate';
     }
+    throw new Error(`Unknown API: ${api}`);
 }
 
 /**
@@ -6127,27 +5783,11 @@ function saveImageToMessage(img, mes) {
 }
 
 export function getGeneratingApi() {
-    switch (main_api) {
-        case 'openai':
-            return oai_settings.chat_completion_source || 'openai';
-        case 'textgenerationwebui':
-            return textgen_settings.type === textgen_types.OOBA ? 'textgenerationwebui' : textgen_settings.type;
-        default:
-            return main_api;
-    }
+    return oai_settings.chat_completion_source || 'openai';
 }
 
-export function getGeneratingModel(mes) {
-    let model = '';
-    switch (main_api) {
-        case 'openai':
-            model = getChatCompletionModel();
-            break;
-        case 'textgenerationwebui':
-            model = online_status;
-            break;
-    }
-    return model;
+export function getGeneratingModel(_mes) {
+    return getChatCompletionModel();
 }
 
 /**
@@ -7510,83 +7150,21 @@ export async function openCharacterChat(fileName, avatar = characters[this_chid]
 
 ////////// OPTIMZED MAIN API CHANGE FUNCTION ////////////
 
-function syncMainApiPanelsDom(selectedVal) {
-    $('#kobold_horde').css('display', 'none');
-    const apiElements = {
-        'textgenerationwebui': {
-            apiStreaming: $('#streaming_textgenerationwebui_block'),
-            apiSettings: $('#textgenerationwebui_api-settings'),
-            apiConnector: $('#textgenerationwebui_api'),
-            apiPresets: $('#textgenerationwebui_api-presets'),
-            apiRanges: $('#range_block_textgenerationwebui'),
-            maxContextElem: $('#max_context_block'),
-            amountGenElem: $('#amount_gen_block'),
-        },
-        'openai': {
-            apiStreaming: $('#NULL_SELECTOR'),
-            apiSettings: $('#openai_settings'),
-            apiConnector: $('#openai_api'),
-            apiPresets: $('#openai_api-presets'),
-            apiRanges: $('#range_block_openai'),
-            maxContextElem: $('#max_context_block'),
-            amountGenElem: $('#amount_gen_block'),
-        },
-    };
-
-    for (const apiName in apiElements) {
-        const apiObj = apiElements[apiName];
-        if (selectedVal === apiName) {
-            continue;
-        }
-        apiObj.apiSettings.css('display', 'none');
-        apiObj.apiConnector.css('display', 'none');
-        apiObj.apiRanges.css('display', 'none');
-        apiObj.apiPresets.css('display', 'none');
-        apiObj.apiStreaming.css('display', 'none');
-    }
-
-    const activeItem = apiElements[selectedVal];
-    if (!activeItem) {
-        return;
-    }
-
-    activeItem.apiStreaming.css('display', 'block');
-    activeItem.apiSettings.css('display', 'block');
-    activeItem.apiConnector.css('display', 'block');
-    activeItem.apiRanges.css('display', 'block');
-    activeItem.apiPresets.css('display', 'block');
-
-    if (selectedVal === 'openai') {
-        activeItem.apiPresets.css('display', 'flex');
-    }
-
-    if (selectedVal === 'textgenerationwebui') {
-        activeItem.amountGenElem.find('input').prop('disabled', false);
-        activeItem.amountGenElem.css('opacity', 1.0);
-    }
-
-    $('#prompt_cost_block').toggle(selectedVal === 'textgenerationwebui' && textgen_settings.type === textgen_types.OPENROUTER);
-
-    if (selectedVal == 'openai') {
-        $('#common-gen-settings-block').css('display', 'none');
-    } else {
-        $('#common-gen-settings-block').css('display', 'block');
-    }
+function syncMainApiPanelsDom() {
+    $('#openai_settings').css('display', 'block');
+    $('#openai_api').css('display', 'block');
+    $('#range_block_openai').css('display', 'block');
+    $('#openai_api-presets').css('display', 'flex');
 }
 
-export function changeMainAPI(api = null) {
-    let selectedVal = api ?? $('#main_api').val() ?? main_api;
-    if (selectedVal === 'koboldhorde') {
-        selectedVal = 'openai';
-        $('#main_api').val(selectedVal);
-    }
-    syncMainApiPanelsDom(selectedVal);
+export function changeMainAPI(_api = null) {
+    const selectedVal = 'openai';
+    syncMainApiPanelsDom();
 
     main_api = selectedVal;
     document.body.dataset.mainApi = selectedVal;
     setOnlineStatus('no_connection');
 
-    validateDisabledSamplers();
     setupChatCompletionPromptManager(oai_settings);
     forceCharacterEditorTokenize();
 }
@@ -7648,7 +7226,7 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
     if (Array.isArray(data?.quickReplyPresets)) {
         startupQuickReplyPresets = data.quickReplyPresets;
     }
-    const adjustments = [];
+    let needsMainApiMigration = false;
     if (data.result != 'file not find' && data.settings) {
         settings = JSON.parse(data.settings);
         captureSettingsSaveState(settings, data.tauritavern_settings_revision);
@@ -7657,35 +7235,26 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
             $('#your_name').text(name1);
         }
 
+        // Silently normalize legacy non-Chat-Completion main_api before subscribers inspect settings.
+        if (settings.main_api !== 'openai') {
+            settings.main_api = 'openai';
+            needsMainApiMigration = true;
+        }
+
         accountStorage.init(settings?.accountStorage);
         await setUserControls(data.enable_accounts);
 
         // Allow subscribers to mutate settings
         await eventSource.emit(event_types.SETTINGS_LOADED_BEFORE, settings);
 
-        //Load AI model config settings
-        amount_gen = settings.amount_gen ?? amount_gen;
-        max_context = parseInt(settings.max_context ?? max_context);
-
         swipes = settings.swipes !== undefined ? !!settings.swipes : true;  // enable swipes by default
         $('#swipes-checkbox').prop('checked', swipes); /// swipecode
         refreshSwipeButtons();
 
         prepareGenerationControls(settings.power_user);
-        restoreNumericInput(document.getElementById('max_context'), max_context, adjustments, t`General`);
-        restoreNumericInput(document.getElementById('amount_gen'), amount_gen, adjustments, t`General`);
 
-        // Kobold (used by AI Horde)
-        loadKoboldSettings(data, settings.kai_settings ?? settings, settings, adjustments);
-
-        // TextGen
-        await loadTextGenSettings(data, settings, adjustments);
-
-        // OpenAI
+        // OpenAI / Chat Completion
         loadOpenAISettings(data, settings.oai_settings ?? settings);
-
-        // Horde
-        loadHordeSettings(settings);
 
         // Load power user settings
         await loadPowerUserSettings(settings, data);
@@ -7705,15 +7274,13 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
         // Allow subscribers to mutate settings
         await eventSource.emit(event_types.SETTINGS_LOADED_AFTER, settings);
 
-        //Load which API we are using
-        if (settings.main_api == undefined || settings.main_api == 'poe') {
+        if (settings.main_api !== 'openai') {
             settings.main_api = 'openai';
+            needsMainApiMigration = true;
         }
 
-        main_api = settings.main_api;
-        $('#main_api').val(main_api);
-        $(`#main_api option[value=${main_api}]`).attr('selected', 'true');
-        changeMainAPI();
+        main_api = 'openai';
+        changeMainAPI('openai');
 
         //Load User's Name and Avatar
         initUserAvatar(settings.user_avatar);
@@ -7752,10 +7319,11 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
             firstRun = false;
         }
     }
-    await validateDisabledSamplers();
     settingsReady = true;
     await eventSource.emit(event_types.SETTINGS_LOADED);
-    showNumericAdjustments(adjustments);
+    if (needsMainApiMigration) {
+        saveSettingsDebounced();
+    }
 }
 
 //MARK: getSettings()
@@ -7856,18 +7424,13 @@ async function saveSettingsNowInternal(loopCounter = 0) {
         active_character: active_character,
         active_group: active_group,
         user_avatar: user_avatar,
-        amount_gen: amount_gen,
-        max_context: max_context,
         main_api: main_api,
         world_info_settings: getWorldInfoSettings(),
-        textgenerationwebui_settings: textgen_settings,
         swipes: swipes,
-        horde_settings: horde_settings,
         power_user: power_user,
         extension_settings: extension_settings,
         tags: tags,
         tag_map: tag_map,
-        kai_settings: kai_settings,
         oai_settings: oai_settings,
         background: background_settings,
         proxies: proxies,
@@ -7899,26 +7462,6 @@ async function saveSettingsNowInternal(loopCounter = 0) {
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Settings could not be saved`);
         }
         return { saved: false, deferredByTempLength: false, supersededByNativeWrite: false };
-    }
-}
-
-/**
- * Sets the generation parameters from a preset object.
- * @param {{ genamt?: number, max_length?: number }} preset Preset object
- * @param {import('./scripts/dom-handlers.js').NumericAdjustment[]} adjustments Changes collected by this operation.
- */
-export function setGenerationParamsFromPreset(preset, adjustments) {
-    const needsUnlock = (preset.max_length ?? max_context) > MAX_CONTEXT_DEFAULT || (preset.genamt ?? amount_gen) > MAX_RESPONSE_DEFAULT;
-    $('#max_context_unlocked').prop('checked', needsUnlock).trigger('change');
-
-    if (preset.genamt !== undefined) {
-        amount_gen = preset.genamt;
-        restoreNumericInput(document.getElementById('amount_gen'), amount_gen, adjustments, t`General`);
-    }
-
-    if (preset.max_length !== undefined) {
-        max_context = preset.max_length;
-        restoreNumericInput(document.getElementById('max_context'), max_context, adjustments, t`General`);
     }
 }
 
@@ -9580,22 +9123,15 @@ function addDebugFunctions() {
 
     registerDebugFunction('copySetup', 'Copy ST setup to clipboard [WIP]', 'Useful data when reporting bugs', async () => {
         const getContextContents = getContext();
-        const getSettingsContents = settings;
-        //console.log(getSettingsContents);
         const logMessage = `
 \`\`\`
-API: ${getSettingsContents.main_api}
-API Type: ${getSettingsContents[getSettingsContents.main_api + '_settings'].type}
-API server: ${getSettingsContents.api_server}
-Model: ${getContextContents.onlineStatus}
-Context Template: ${power_user.context.preset}
-Instruct Template: ${power_user.instruct.preset}
-API Settings: ${JSON.stringify(getSettingsContents[getSettingsContents.main_api + '_settings'], null, 2)}
+API: ${main_api}
+Chat Completion Source: ${oai_settings.chat_completion_source}
+Model: ${getGeneratingModel() || getContextContents.onlineStatus}
+Preset: ${oai_settings.preset_settings_openai}
+API Settings: ${JSON.stringify(oai_settings, null, 2)}
 \`\`\`
     `;
-
-        //console.log(getSettingsContents)
-        //console.log(logMessage);
 
         try {
             await copyText(logMessage);
@@ -10191,22 +9727,12 @@ jQuery(async function () {
     });
 
     onDrawerHydrated('rm_api_block', () => {
-        $('#main_api').val(main_api);
-        $(`#main_api option[value=${main_api}]`).attr('selected', 'true');
-        syncMainApiPanelsDom(main_api);
-        $('#main_api').on('change', async function () {
-            cancelStatusCheck('Canceled because main api changed');
-            changeMainAPI();
-            saveSettingsDebounced();
-            await eventSource.emit(event_types.MAIN_API_CHANGED, { apiId: main_api });
-        });
+        syncMainApiPanelsDom();
     });
 
     onDrawerHydrated('left-nav-panel', () => {
         prepareGenerationControls(settings?.power_user);
-        restoreNumericInput(document.getElementById('max_context'), max_context, [], t`General`);
-        restoreNumericInput(document.getElementById('amount_gen'), amount_gen, [], t`General`);
-        syncMainApiPanelsDom(main_api);
+        syncMainApiPanelsDom();
     });
 
     ////////////////// OPTIMIZED RANGE SLIDER LISTENERS////////////////
@@ -10232,31 +9758,6 @@ jQuery(async function () {
         if (sliderLocked) {
             event.preventDefault();
         }
-    });
-
-    const sliders = [
-        {
-            sliderId: '#amount_gen',
-            counterId: '#amount_gen_counter',
-            format: (val) => `${val}`,
-            setValue: (val) => { amount_gen = Number(val); },
-        },
-        {
-            sliderId: '#max_context',
-            counterId: '#max_context_counter',
-            format: (val) => `${val}`,
-            setValue: (val) => { max_context = Number(val); },
-        },
-    ];
-
-    sliders.forEach(slider => {
-        onDocumentInput(slider.sliderId, function () {
-            const value = $(this).val();
-            const formattedValue = slider.format(value);
-            slider.setValue(value);
-            $(slider.counterId).val(formattedValue);
-            saveSettingsDebounced();
-        });
     });
 
     //////////////////////////////////////////////////////////////

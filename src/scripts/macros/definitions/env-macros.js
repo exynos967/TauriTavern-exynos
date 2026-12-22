@@ -1,6 +1,5 @@
 import { MacroRegistry, MacroCategory, MacroValueType } from '../engine/MacroRegistry.js';
 import { parseMesExamples } from '../../../script.js';
-import { formatInstructModeExamples } from '../../instruct-mode.js';
 
 /** @typedef {import('../engine/MacroEnv.types.js').MacroEnv} MacroEnv */
 
@@ -102,7 +101,7 @@ export function registerEnvMacros() {
 
     MacroRegistry.registerMacro('mesExamples', {
         category: MacroCategory.CHARACTER,
-        description: 'The character\'s dialogue examples, formatted for instruct mode when enabled.',
+        description: 'The character\'s dialogue examples.',
         returns: 'Formatted dialogue examples.',
         handler: ({ env }) => getMacroMessageExamples(env),
     });
@@ -190,15 +189,8 @@ export function registerEnvMacros() {
 export function getMacroMessageExamples(env) {
     const raw = env.character.mesExamplesRaw ?? '';
     if (!raw) return '';
-    const isInstruct = !!env.settings.instruct.enabled && env.system.api !== 'openai';
     const substitute = env.functions.substitute;
-    const parsed = parseMesExamples(raw, isInstruct, { settings: env.settings, api: env.system.api, substitute });
+    const parsed = parseMesExamples(raw, false, { settings: env.settings, api: env.system.api, substitute });
     if (!parsed.length) return '';
-    if (!isInstruct) return parsed.join('');
-    return formatInstructModeExamples(parsed, env.names.user, env.names.char, {
-        settings: env.settings,
-        isGroup: env.settings.isGroup,
-        groupNames: env.settings.groupNames,
-        substitute,
-    }).join('');
+    return parsed.join('');
 }
