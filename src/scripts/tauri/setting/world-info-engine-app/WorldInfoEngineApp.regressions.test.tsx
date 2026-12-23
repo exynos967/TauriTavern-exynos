@@ -65,8 +65,15 @@ function makeEntry(overrides: Partial<WorldInfoEntry> = {}): WorldInfoEntry {
     };
 }
 
-function makeBook(name: string, entryCount = 1): WorldInfoBook {
-    return { name, displayName: name, entryCount, revision: 1, updatedAtMs: 1_700_000_000_000 };
+function makeBook(name: string, entryCount = 1, constantTokens = 0): WorldInfoBook {
+    return {
+        name,
+        displayName: name,
+        entryCount,
+        constantTokens,
+        revision: 1,
+        updatedAtMs: 1_700_000_000_000,
+    };
 }
 
 function makeStateVersion(id: string, createdAtMs: number, mood: string): ChatStateVersion {
@@ -163,30 +170,57 @@ test('mapWithConcurrency caps in-flight work and preserves settled order', async
     expect(outcomes.map(o => (o.status === 'fulfilled' ? o.value : 'err'))).toEqual([10, 20, 'err', 40, 50, 60]);
 });
 
-test('loadouts closes active editor on delete, surfaces partial token-load failures, and marks missing on empty library', async () => {
+test('loadouts derives constant tokens without listEntries, surfaces missing active books, handles listBooks failure, and closes active editor on delete', async () => {
+    const listEntriesCalls: string[] = [];
     const options = makeOptions({
-        books: [],
+        books: [makeBook('GoodBook', 1, 150)],
         activeBooks: ['GoodBook', 'BrokenBook'],
         loadouts: [{ id: 'l1', name: 'Edited Loadout', books: ['GoneBook'], updatedAtMs: 1 }],
-        listEntriesImpl: (bookName) => (
-            bookName === 'BrokenBook'
-                ? Promise.reject(new Error('disk error'))
-                : Promise.resolve([makeEntry({ bookName, constant: true, tokenCount: 150 })])
-        ),
+        listEntriesImpl: (bookName) => {
+            listEntriesCalls.push(bookName);
+            return Promise.reject(new Error('LoadoutsTab must not call listEntries'));
+        },
     });
     render(<WorldInfoEngineApp options={options} />);
 
     await screen.findByText(/150 constant tokens/);
     await screen.findByText('Could not load 1 active book(s) for token estimate.');
-
-    // Edit loadout on empty library marks GoneBook as Missing once booksLoaded is true
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-    expect(screen.getByText('Missing')).toBeTruthy();
+    expect(listEntriesCalls).toEqual([]);
 
     // Deleting the actively edited loadout closes the edit card cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByText('Missing')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm delete' }));
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'Edit loadout' })).toBeNull());
+
+    // Empty library still marks missing loadout books once booksLoaded is true
+    cleanup();
+    render(
+        <WorldInfoEngineApp
+            options={makeOptions({
+                books: [],
+                activeBooks: [],
+                loadouts: [{ id: 'l2', name: 'EmptyLib Loadout', books: ['GoneBook'], updatedAtMs: 2 }],
+            })}
+        />,
+    );
+    await screen.findByText('EmptyLib Loadout');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    await screen.findByText('Missing');
+
+    // listBooks failure surfaces error banner and hides the calculating token spinner
+    cleanup();
+    render(
+        <WorldInfoEngineApp
+            options={makeOptions({
+                activeBooks: ['GoodBook'],
+                listBooksImpl: () => Promise.reject(new Error('SQLite busy')),
+            })}
+        />,
+    );
+    await screen.findByText('SQLite busy');
+    expect(screen.queryByText('Calculating constant tokens…')).toBeNull();
 });
 
 test('health check audits succeeded books and surfaces skipped failed books banner', async () => {

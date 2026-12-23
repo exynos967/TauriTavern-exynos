@@ -1298,6 +1298,117 @@ test('P1 worldInfoCache clean LRU bounds idle books, protects dirty/conflicted/p
     }
 });
 
+test('worldInfoCache byte-budget LRU evicts older clean oversized books while preserving MRU clean book and protected entries', async () => {
+    const chunk15M = 'x'.repeat(15 * 1024 * 1024);
+    const chunk26M = 'm'.repeat(26 * 1024 * 1024);
+
+    const encodedBooks = new Map([
+        ['MegaSolo', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk26M } } }),
+        }],
+        ['BigCleanA', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk15M } } }),
+        }],
+        ['BigCleanB', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk15M } } }),
+        }],
+        ['BigOrigData', {
+            revision: 1,
+            bytes: encodeJson({
+                entries: { 0: { uid: 0, content: 'tiny' } },
+                originalData: { entries: [{ uid: 0, content: chunk15M }] },
+            }),
+        }],
+        ['DirtyBig', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk15M } } }),
+        }],
+        ['ConflictedBig', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk15M } } }),
+        }],
+        ['PrefetchBig1', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk15M } } }),
+        }],
+        ['PrefetchBig2', {
+            revision: 1,
+            bytes: encodeJson({ entries: { 0: { uid: 0, content: chunk15M } } }),
+        }],
+    ]);
+
+    installInvokeMock({
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const book = encodedBooks.get(dto.name);
+            return book ? { bytes: book.bytes, revision: book.revision } : null;
+        }),
+        ...createByteCommitHandlers('world_info', ({ metadata, text }) => {
+            const { name } = JSON.parse(text);
+            const state = encodedBooks.get(name);
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== state.revision) {
+                throw { Conflict: `Conflict on ${name}` };
+            }
+            state.revision += 1;
+            return { revision: state.revision };
+        }),
+    });
+
+    try {
+        // 1. A single oversized clean mega-book (> 24 MB) stays resident (minimum 1 clean book).
+        await persistence.loadWorldInfo('MegaSolo');
+        assert.equal(persistence.worldInfoCache.has('MegaSolo'), true);
+
+        // 2. Loading BigCleanA (15 MB) evicts MegaSolo (26 MB) because cleanCount > 1 and total > 24 MB.
+        await persistence.loadWorldInfo('BigCleanA');
+        assert.equal(persistence.worldInfoCache.has('MegaSolo'), false);
+        assert.equal(persistence.worldInfoCache.has('BigCleanA'), true);
+
+        // 3. Loading BigCleanB (15 MB) evicts BigCleanA while keeping MRU BigCleanB resident.
+        await persistence.loadWorldInfo('BigCleanB');
+        assert.equal(persistence.worldInfoCache.has('BigCleanA'), false);
+        assert.equal(persistence.worldInfoCache.has('BigCleanB'), true);
+
+        // 4. `originalData.entries` size is counted toward byte budget too (evicts BigCleanB).
+        await persistence.loadWorldInfo('BigOrigData');
+        assert.equal(persistence.worldInfoCache.has('BigCleanB'), false);
+        assert.equal(persistence.worldInfoCache.has('BigOrigData'), true);
+
+        // 5. Dirty and conflicted oversized books are NEVER evicted by byte-budget pressure.
+        const dirtyDoc = await persistence.loadWorldInfo('DirtyBig');
+        await persistence.saveWorldInfo('DirtyBig', dirtyDoc, false);
+
+        const conflictedDoc = await persistence.loadWorldInfo('ConflictedBig');
+        encodedBooks.get('ConflictedBig').revision = 9;
+        await assert.rejects(
+            () => persistence.saveWorldInfo('ConflictedBig', conflictedDoc, true),
+            (err) => persistence.isWorldInfoConflictError(err),
+        );
+        assert.equal(persistence.hasWorldInfoConflict('ConflictedBig'), true);
+
+        await persistence.loadWorldInfo('BigCleanA');
+        await persistence.loadWorldInfo('BigCleanB');
+        assert.equal(persistence.worldInfoCache.has('DirtyBig'), true);
+        assert.equal(persistence.worldInfoCache.has('ConflictedBig'), true);
+        assert.equal(persistence.worldInfoCache.has('BigCleanA'), false);
+        assert.equal(persistence.worldInfoCache.has('BigCleanB'), true);
+
+        // 6. Prefetch-pinned oversized books stay resident for the whole batch while evicting older clean books.
+        await persistence.prefetchWorldInfos(['PrefetchBig1', 'PrefetchBig2']);
+        assert.equal(persistence.worldInfoCache.has('PrefetchBig1'), true);
+        assert.equal(persistence.worldInfoCache.has('PrefetchBig2'), true);
+        assert.equal(persistence.worldInfoCache.has('BigCleanB'), false);
+        assert.equal(persistence.worldInfoCache.has('DirtyBig'), true);
+        assert.equal(persistence.worldInfoCache.has('ConflictedBig'), true);
+    } finally {
+        for (const name of encodedBooks.keys()) {
+            persistence.discardWorldInfoDocument(name);
+        }
+    }
+});
+
 test('EventEmitter.listenerCount tracks on, once, makeFirst, makeLast, and removeListener accurately', async () => {
     const { EventEmitter } = await import('../src/lib/eventemitter.js');
     const previousLocalStorage = globalThis.localStorage;

@@ -66,11 +66,12 @@ function makeEntry(overrides: Partial<WorldInfoEntry> = {}): WorldInfoEntry {
     };
 }
 
-function makeBook(name: string, entryCount = 1): WorldInfoBook {
+function makeBook(name: string, entryCount = 1, constantTokens = 0): WorldInfoBook {
     return {
         name,
         displayName: name,
         entryCount,
+        constantTokens,
         revision: 1,
         updatedAtMs: 1_700_000_000_000,
     };
@@ -84,7 +85,7 @@ function createHarness(overrides: {
     loadouts?: WorldInfoGlobalLoadout[];
     noActiveChat?: boolean;
 } = {}) {
-    const books = overrides.books ?? [makeBook('Lore', 2), makeBook('SideQuest', 1)];
+    const books = overrides.books ?? [makeBook('Lore', 2, 0), makeBook('SideQuest', 1, 420)];
     const defaultEntries: Record<string, WorldInfoEntry[]> = overrides.entriesByBook ?? {
         Lore: [
             makeEntry(),
@@ -125,6 +126,7 @@ function createHarness(overrides: {
     ])];
 
     const calls = {
+        listEntriesCalls: [] as string[],
         updatedL1: [] as { bookName: string; uid: number; l1Card: string; source?: string }[],
         openedEntries: [] as WorldInfoEntryRef[],
         copiedTexts: [] as string[],
@@ -164,7 +166,10 @@ function createHarness(overrides: {
         tr: (key: string) => key,
         engine: {
             listBooks: () => Promise.resolve(books),
-            listEntries: (bookName: string) => Promise.resolve(defaultEntries[bookName] ?? []),
+            listEntries: (bookName: string) => {
+                calls.listEntriesCalls.push(bookName);
+                return Promise.resolve(defaultEntries[bookName] ?? []);
+            },
             getEntry: (bookName: string, uid: number) => Promise.resolve(
                 (defaultEntries[bookName] ?? []).find(item => item.uid === uid) ?? null,
             ),
@@ -269,11 +274,13 @@ test('loadouts tab computes constant tokens, creates, applies with missing notic
     expect(loadoutsTab.getAttribute('aria-controls')).toBe('tt-wie-panel-loadouts');
     expect(healthTab.getAttribute('aria-controls')).toBeNull();
     await screen.findByText(/420 constant tokens/);
+    expect(calls.listEntriesCalls).toEqual([]);
 
     // Apply existing loadout that includes a missing book
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
     await screen.findByText(/skipped missing: MissingBook/);
     expect(calls.appliedBooksHistory).toEqual([['Lore', 'MissingBook']]);
+    expect(calls.listEntriesCalls).toEqual([]);
 
     // Save current as a new loadout
     fireEvent.click(screen.getByRole('button', { name: 'Save current as loadout' }));

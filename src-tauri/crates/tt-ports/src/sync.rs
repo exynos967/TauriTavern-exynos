@@ -182,4 +182,7 @@ pub trait SyncPrimaryStorageProjection: Send + Sync {
         mutations: &[SyncProjectedMutation],
         holds_exclusive_lease: bool,
     ) -> Result<(), DomainError>;
+
+    /// Releases any bounded transient scan-to-upload handoff buffers after a sync session ends.
+    fn finish_sync_session(&self) {}
 }

@@ -11,17 +11,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedMutexGuard};
 
 use super::super::*;
-use tt_adapter_llm_http::ProviderWirePayloadBuilder;
-use tt_adapter_storage_core::{SqlitePromptCacheRepository, SqliteScriptRepository};
-use tt_application::services::chat_commit_service::ChatCommitService;
-use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::context_compiler_service::CompileChatContextRequest;
-use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::prompt_template_service::{
     HostVariableScopeCoordinator, PromptTemplateService,
 };
-use tt_application::services::script_service::ScriptService;
-use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::observability::{RequestDescriptionDto, RequestHeaderDto, RequestTransportDto};
@@ -30,7 +23,6 @@ use tt_contracts::world_info::WorldInfoListItem;
 use tt_domain::models::character::Character;
 use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_domain::models::preset::PresetType;
-use tt_domain::models::script::{ScriptRecord, ScriptScopeKind};
 use tt_domain::models::secret::Secrets;
 use tt_domain::models::world_info::{WorldBookMeta, WorldEntry, WorldEntryL1Source};
 use tt_ports::avatar_images::ImageCrop;
@@ -46,7 +38,6 @@ use tt_ports::repositories::chat_completion_repository::{
     ChatCompletionSource, ChatCompletionStreamDelta, GenerationCall, WireRequest,
 };
 use tt_ports::repositories::preset_repository::PresetRepository;
-use tt_ports::repositories::script_repository::ScriptRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::vector_repository::{
     VectorMatch, VectorRecord, VectorRepository, VectorScope,
@@ -71,54 +62,15 @@ async fn wait_atomic_flag(flag: &AtomicBool, notify: &Notify) {
     }
 }
 
-pub(super) struct StreamControl {
-    pub(super) started: Arc<AtomicBool>,
-    pub(super) started_notify: Arc<Notify>,
-    pub(super) release_first: Arc<Notify>,
-    pub(super) cancelled: Arc<AtomicBool>,
-    pub(super) cancelled_notify: Arc<Notify>,
-}
-
-impl StreamControl {
-    pub(super) fn new() -> Self {
-        Self {
-            started: Arc::new(AtomicBool::new(false)),
-            started_notify: Arc::new(Notify::new()),
-            release_first: Arc::new(Notify::new()),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancelled_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    pub(super) async fn wait_started(&self) {
-        wait_atomic_flag(&self.started, &self.started_notify).await;
-    }
-
-    pub(super) async fn wait_cancelled(&self) {
-        wait_atomic_flag(&self.cancelled, &self.cancelled_notify).await;
-    }
-}
-
 pub(super) struct RecordingChatCompletionRepo {
     pub(super) recorded_payloads: StdMutex<Vec<Value>>,
-    stream_controls: StdMutex<HashMap<String, Arc<StreamControl>>>,
 }
 
 impl RecordingChatCompletionRepo {
     pub(super) fn new() -> Self {
         Self {
             recorded_payloads: StdMutex::new(Vec::new()),
-            stream_controls: StdMutex::new(HashMap::new()),
         }
-    }
-
-    pub(super) fn register_stream_control(&self, marker: &str) -> Arc<StreamControl> {
-        let ctrl = Arc::new(StreamControl::new());
-        self.stream_controls
-            .lock()
-            .unwrap()
-            .insert(marker.to_string(), Arc::clone(&ctrl));
-        ctrl
     }
 }
 
@@ -156,46 +108,9 @@ impl ChatCompletionRepository for RecordingChatCompletionRepo {
         _endpoint_path: &str,
         payload: &Value,
         sender: GenerationStreamSender,
-        mut cancel: GenerationCancelReceiver,
+        _cancel: GenerationCancelReceiver,
     ) -> Result<(), DomainError> {
         self.recorded_payloads.lock().unwrap().push(payload.clone());
-        let serialized = payload.to_string();
-        let control = {
-            let guard = self.stream_controls.lock().unwrap();
-            guard
-                .iter()
-                .find(|(marker, _)| serialized.contains(marker.as_str()))
-                .map(|(_, ctrl)| Arc::clone(ctrl))
-        };
-
-        if let Some(ctrl) = control {
-            struct DropCancelGuard(Arc<StreamControl>);
-            impl Drop for DropCancelGuard {
-                fn drop(&mut self) {
-                    self.0.cancelled.store(true, Ordering::SeqCst);
-                    self.0.cancelled_notify.notify_waiters();
-                }
-            }
-            let _drop_guard = DropCancelGuard(Arc::clone(&ctrl));
-            ctrl.started.store(true, Ordering::SeqCst);
-            ctrl.started_notify.notify_waiters();
-            tokio::select! {
-                _ = ctrl.release_first.notified() => {
-                    let _ = sender.send(
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"chunk-1\"}}]}\n\n".to_string()
-                    );
-                }
-                _ = cancel.changed() => {
-                    return Err(DomainError::generation_cancelled_by_user());
-                }
-            }
-            if *cancel.borrow() {
-                return Err(DomainError::generation_cancelled_by_user());
-            }
-            let _ = cancel.changed().await;
-            return Err(DomainError::generation_cancelled_by_user());
-        }
-
         let _ = sender
             .send("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_string());
         let _ = sender.send("data: [DONE]\n\n".to_string());
@@ -1110,84 +1025,10 @@ pub(super) async fn save_openai_secret(repo: &Arc<SqliteSecretRepository>, key: 
     repo.save(&secrets).await.expect("save test api key");
 }
 
-pub(super) fn build_test_tavern_helper(
-    fixture: &AgentRuntimeFixture,
-    recording_repo: Arc<RecordingChatCompletionRepo>,
-) -> TavernHelperService {
-    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(
-        &fixture.sqlite_library,
-    )));
-    let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
-    let ios_policy = tt_domain::ios_policy::resolve_ios_policy_activation_report(
-        tt_domain::ios_policy::IosPolicyScope::Ignored,
-        None,
-        None,
-    )
-    .expect("ios policy");
-    let chat_completion_service = Arc::new(ChatCompletionService::new(
-        recording_repo,
-        Arc::new(ProviderWirePayloadBuilder),
-        secret_repo,
-        fixture.settings_repository.clone(),
-        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(
-            &fixture.sqlite_library,
-        ))),
-        Arc::clone(&generation_runtime),
-        ios_policy,
-    ));
-    let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
-        fixture.chat_repository.clone(),
-        fixture.chat_repository.clone(),
-    ));
-    let chat_commit_service = Arc::new(
-        ChatCommitService::new(fixture.chat_repository.clone(), chat_history_coordinator)
-            .with_host_scope_coordinator(fixture.host_scope_coordinator.clone()),
-    );
-    TavernHelperService::new(
-        fixture.chat_state_service.clone(),
-        fixture.world_info_engine.clone(),
-        fixture.world_info_repository.clone(),
-        fixture.chat_repository.clone(),
-        fixture.chat_repository.clone(),
-        chat_commit_service,
-        fixture.character_repository.clone(),
-        fixture.preset_repository.clone(),
-        Arc::new(SqliteScriptRepository::new(Arc::clone(
-            &fixture.sqlite_library,
-        ))),
-        fixture.settings_repository.clone(),
-        fixture.regex_service.clone(),
-        fixture.context_compiler.clone(),
-        chat_completion_service,
-        generation_runtime,
-        fixture.llm_connection_service.clone(),
-    )
-    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone())
-    .with_compiled_turn_coordinator(fixture.compiled_turn_coordinator.clone())
-}
-
-pub(super) fn build_test_script_service(
-    fixture: &AgentRuntimeFixture,
-) -> (Arc<dyn ScriptRepository>, Arc<ScriptService>) {
-    let script_repo: Arc<dyn ScriptRepository> = Arc::new(SqliteScriptRepository::new(Arc::clone(
-        &fixture.sqlite_library,
-    )));
-    let script_svc = Arc::new(
-        ScriptService::new(
-            Arc::clone(&script_repo),
-            fixture.character_repository.clone(),
-            fixture.preset_repository.clone(),
-        )
-        .with_host_scope_coordinator(fixture.host_scope_coordinator.clone()),
-    );
-    (script_repo, script_svc)
-}
-
 pub(super) fn build_test_character_service_with_repo(
     fixture: &AgentRuntimeFixture,
     temp_root: &Path,
     char_repo: Arc<dyn CharacterRepository>,
-    script_service: Option<Arc<ScriptService>>,
 ) -> CharacterService {
     let chat_coord = Arc::new(ChatHistoryCoordinator::new(
         fixture.chat_repository.clone(),
@@ -1201,31 +1042,92 @@ pub(super) fn build_test_character_service_with_repo(
         fixture.service.clone(),
         Arc::new(tokio::sync::Mutex::new(())),
     ));
-    let service = CharacterService::new(
+    CharacterService::new(
         char_repo,
         fixture.chat_repository.clone(),
         fixture.world_info_repository.clone(),
         lifecycle_svc,
         chat_coord,
     )
-    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone());
-    match script_service {
-        Some(svc) => service.with_script_service(svc),
-        None => service,
-    }
+    .with_host_scope_coordinator(fixture.host_scope_coordinator.clone())
 }
 
-pub(super) fn build_test_character_service(
-    fixture: &AgentRuntimeFixture,
-    temp_root: &Path,
-    script_service: Option<Arc<ScriptService>>,
-) -> CharacterService {
-    build_test_character_service_with_repo(
-        fixture,
-        temp_root,
-        fixture.character_repository.clone(),
-        script_service,
-    )
+pub(super) async fn read_character_tavern_vars(
+    repo: &Arc<dyn CharacterRepository>,
+    name: &str,
+) -> serde_json::Map<String, Value> {
+    let raw = repo
+        .read_character_card_json(name)
+        .await
+        .expect("read character card json");
+    let card: Value = serde_json::from_str(&raw).expect("parse character card json");
+    card.pointer("/data/extensions")
+        .and_then(Value::as_object)
+        .map(tt_domain::models::tavern_helper::extract_character_tavern_variables)
+        .unwrap_or_default()
+}
+
+pub(super) async fn write_character_tavern_vars(
+    repo: &Arc<dyn CharacterRepository>,
+    name: &str,
+    vars: serde_json::Map<String, Value>,
+) {
+    let raw = repo
+        .read_character_card_json(name)
+        .await
+        .expect("read character card json");
+    let mut card: Value = serde_json::from_str(&raw).expect("parse character card json");
+    tt_domain::models::tavern_helper::write_character_tavern_variables(&mut card, vars);
+    repo.write_character_card_json(name, &card.to_string(), None, None)
+        .await
+        .expect("write character card json");
+}
+
+pub(super) async fn read_preset_tavern_vars<T: PresetRepository + ?Sized>(
+    repo: &Arc<T>,
+    name: &str,
+) -> serde_json::Map<String, Value> {
+    let doc = repo
+        .get_preset(name, &PresetType::OpenAI)
+        .await
+        .expect("get preset")
+        .expect("preset exists");
+    let map: serde_json::Map<String, Value> =
+        doc.get(&[]).expect("parse preset json").unwrap_or_default();
+    tt_domain::models::tavern_helper::extract_preset_tavern_variables(&map)
+}
+
+pub(super) async fn write_preset_tavern_vars<T: PresetRepository + ?Sized>(
+    repo: &Arc<T>,
+    name: &str,
+    vars: serde_json::Map<String, Value>,
+) {
+    let doc = repo
+        .get_preset(name, &PresetType::OpenAI)
+        .await
+        .expect("get preset")
+        .expect("preset exists");
+    let mut val: Value = doc
+        .get(&[])
+        .expect("parse preset json")
+        .unwrap_or_else(|| json!({}));
+    tt_domain::models::tavern_helper::write_preset_tavern_variables(&mut val, vars);
+    let updated = JsonDocument::from_serialize(&val).expect("serialize preset json");
+    repo.save_preset(name, &PresetType::OpenAI, updated)
+        .await
+        .expect("save preset");
+}
+
+pub(super) async fn merge_preset_tavern_vars<T: PresetRepository + ?Sized>(
+    repo: &Arc<T>,
+    name: &str,
+    patch: serde_json::Map<String, Value>,
+) {
+    let mut vars = read_preset_tavern_vars(repo, name).await;
+    for (k, v) in patch {
+        vars.insert(k, v);
+    }
+    write_preset_tavern_vars(repo, name, vars).await;
 }
 
 pub(super) fn build_test_prompt_template_service(
@@ -1363,32 +1265,6 @@ pub(super) fn test_tool_response(calls: Vec<Value>) -> Value {
             }
         }]
     })
-}
-
-pub(super) fn make_script_record(
-    scope_kind: ScriptScopeKind,
-    owner_id: &str,
-    id: &str,
-    name: &str,
-    content: &str,
-    data: Value,
-) -> ScriptRecord {
-    let scope_str = match scope_kind {
-        ScriptScopeKind::Global => "global",
-        ScriptScopeKind::Preset => "preset",
-        ScriptScopeKind::Character => "character",
-    };
-    serde_json::from_value(json!({
-        "id": id,
-        "scopeKind": scope_str,
-        "ownerId": owner_id,
-        "name": name,
-        "enabled": true,
-        "content": content,
-        "data": data,
-        "updatedAtMs": 1_000
-    }))
-    .expect("construct ScriptRecord")
 }
 
 pub(super) async fn resolve_chat_commits_until_terminal(

@@ -7,8 +7,8 @@ import { commitSettingsSnapshot } from '../../../tauri/main/services/settings/se
 import {
     SETTINGS_SECTION_KEYS,
     diffDirtySections,
+    digestSettingsSections,
     partitionSettingsIntoSections,
-    serializeSettingsSections,
 } from './settings-sections.js';
 import {
     cancelPendingGlobalVariablesSaves,
@@ -79,8 +79,8 @@ const LEGACY_RETIRED_EXTENSION_SETTINGS_KEYS = Object.freeze([
 let settingsRevision = null;
 /** @type {Record<string, string> | null} */
 let sectionHashes = null;
-/** @type {Record<string, string> | null} */
-let sectionBaselineSerialized = null;
+/** @type {Record<SettingsSectionKey, string> | null} */
+let sectionBaselineDigests = null;
 /** @type {LegacyRetiredBaseline} */
 let legacyRetiredBaseline = { root: {}, powerUser: {}, extensionSettings: {} };
 /** @type {Record<string, any>} */
@@ -243,45 +243,6 @@ function syncLegacyRetiredBaselineFromCommit(originalPayload, partitioned, commi
     }
 }
 
-/**
- * Recursively produce a key-sorted copy for order-insensitive section dirty-checking
- * without reordering keys sent over IPC.
- * @param {any} value
- * @returns {any}
- */
-function canonicalizeJsonValue(value) {
-    if (value === null || typeof value !== 'object') return value;
-    if (typeof value.toJSON === 'function') return canonicalizeJsonValue(value.toJSON());
-    if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
-    /** @type {Record<string, any>} */
-    const sorted = {};
-    for (const key of Object.keys(value).sort()) {
-        const entry = value[key];
-        if (entry !== undefined) {
-            Object.defineProperty(sorted, key, {
-                value: canonicalizeJsonValue(entry),
-                writable: true,
-                enumerable: true,
-                configurable: true,
-            });
-        }
-    }
-    return sorted;
-}
-
-/**
- * @param {Record<SettingsSectionKey, Record<string, any>>} sections
- * @returns {Record<SettingsSectionKey, Record<string, any>>}
- */
-function canonicalizePartitionedSections(sections) {
-    /** @type {Record<string, Record<string, any>>} */
-    const out = {};
-    for (const key of SETTINGS_SECTION_KEYS) {
-        out[key] = canonicalizeJsonValue(sections[key] ?? {});
-    }
-    return /** @type {Record<SettingsSectionKey, Record<string, any>>} */ (out);
-}
-
 /** @param {unknown} revision @returns {Record<string, string> | null} */
 function extractSectionHashes(revision) {
     if (!isPlainObject(revision) || !isPlainObject(revision.section_hashes)) return null;
@@ -326,9 +287,7 @@ export function captureSettingsSaveState(settings, revision) {
     settingsRevision = requireSettingsRevision(revision);
     sectionHashes = extractSectionHashes(revision);
     legacyRetiredBaseline = extractLegacyRetiredBaseline(settings);
-    sectionBaselineSerialized = serializeSettingsSections(
-        canonicalizePartitionedSections(partitionSettingsIntoSections(settings)),
-    );
+    sectionBaselineDigests = digestSettingsSections(partitionSettingsIntoSections(settings));
     personaBaseline = structuredClone(personaRecords(settings));
     pendingNativeTransitions = [];
     lastUnresolvedConflictExpectedRevision = null;
@@ -506,7 +465,7 @@ export function hasCapturedSettingsRevision() {
 
 /**
  * Syncs local dirty-checking and passthrough baselines after an external/compat-route write.
- * When the persisted full settings object is unavailable, invalidates `sectionBaselineSerialized`
+ * When the persisted full settings object is unavailable, invalidates `sectionBaselineDigests`
  * so subsequent incremental saves never silently 0-IPC skip edits.
  * @param {unknown} persistedSettings
  * @param {Record<string, any> | null | undefined} reconciledGlobals
@@ -514,9 +473,7 @@ export function hasCapturedSettingsRevision() {
  */
 function syncExternalWriteBaselines(persistedSettings, reconciledGlobals, updateGlobals) {
     if (isPlainObject(persistedSettings)) {
-        sectionBaselineSerialized = serializeSettingsSections(
-            canonicalizePartitionedSections(partitionSettingsIntoSections(persistedSettings)),
-        );
+        sectionBaselineDigests = digestSettingsSections(partitionSettingsIntoSections(persistedSettings));
         personaBaseline = structuredClone(personaRecords(persistedSettings));
         legacyRetiredBaseline = extractLegacyRetiredBaseline(persistedSettings);
         if (updateGlobals) {
@@ -525,7 +482,7 @@ function syncExternalWriteBaselines(persistedSettings, reconciledGlobals, update
                 : cloneGlobalVariablesMap(persistedSettings.extension_settings?.variables?.global);
         }
     } else {
-        sectionBaselineSerialized = null;
+        sectionBaselineDigests = null;
         if (updateGlobals && isPlainObject(reconciledGlobals)) {
             lastCommittedGlobalVariables = cloneGlobalVariablesMap(reconciledGlobals);
         }
@@ -562,10 +519,20 @@ export function reconcileExternalSettingsWrite(
         const outcome = advanceSettingsRevisionAfterNativeGlobalWrite(input, effectiveGlobals);
         if (outcome.applied) {
             const nextHashes = extractSectionHashes(input.current);
-            if (nextHashes) {
+            if (nextHashes && sameSettingsRevision(settingsRevision, input.current)) {
                 sectionHashes = { ...nextHashes };
                 if (isPlainObject(settingsRevision)) {
                     settingsRevision = { ...settingsRevision, section_hashes: { ...sectionHashes } };
+                }
+            } else {
+                // Either `input.current` omitted `section_hashes` or draining queued native
+                // transitions moved `settingsRevision` past `input.current`; clear local
+                // section hashes so the next save falls back to composite-revision CAS
+                // instead of sending stale `expectedSectionHashes`.
+                sectionHashes = null;
+                if (isPlainObject(settingsRevision) && Object.hasOwn(settingsRevision, 'section_hashes')) {
+                    const { section_hashes: _dropped, ...rest } = settingsRevision;
+                    settingsRevision = rest;
                 }
             }
             syncExternalWriteBaselines(persistedSettings, reconciledGlobals, outcome.authoritativeGlobals === null);
@@ -580,10 +547,16 @@ export function reconcileExternalSettingsWrite(
     const nextHashes = extractSectionHashes(nextRevision);
     if (nextHashes) {
         sectionHashes = { ...nextHashes };
+        settingsRevision = { ...nextRevision, section_hashes: { ...sectionHashes } };
+    } else {
+        sectionHashes = null;
+        if (Object.hasOwn(nextRevision, 'section_hashes')) {
+            const { section_hashes: _dropped, ...rest } = nextRevision;
+            settingsRevision = rest;
+        } else {
+            settingsRevision = nextRevision;
+        }
     }
-    settingsRevision = sectionHashes
-        ? { ...nextRevision, section_hashes: { ...sectionHashes } }
-        : nextRevision;
     syncExternalWriteBaselines(persistedSettings, reconciledGlobals, true);
     invalidateHostSettingsCache();
     drainPendingNativeTransitions();
@@ -635,14 +608,14 @@ function mapCommitError(error, requestExpectedRevision) {
 
 /**
  * Shared post-commit state reconciliation for both incremental section commits and legacy chunked commits.
- * Incremental commits advance `sectionHashes` and `sectionBaselineSerialized` strictly for
+ * Incremental commits advance `sectionHashes` and `sectionBaselineDigests` strictly for
  * `committedSectionKeys` so concurrent edits in other windows are never silently masked.
- * @param {any} result @param {Record<string, any>} personaUpdates @param {Record<string, string>} nextSerialized
- * @param {string[] | null} committedSectionKeys @param {Record<string, any> | null} submittedGlobals @param {SaveSettingsOptions} options
+ * @param {any} result @param {Record<string, any>} personaUpdates @param {Record<SettingsSectionKey, string>} nextDigests
+ * @param {SettingsSectionKey[] | null} committedSectionKeys @param {Record<string, any> | null} submittedGlobals @param {SaveSettingsOptions} options
  * @param {any} originalPayload @param {Record<SettingsSectionKey, Record<string, any>>} partitioned
  */
 function finalizeSettingsCommit(
-    result, personaUpdates, nextSerialized, committedSectionKeys, submittedGlobals, options, originalPayload, partitioned,
+    result, personaUpdates, nextDigests, committedSectionKeys, submittedGlobals, options, originalPayload, partitioned,
 ) {
     lastUnresolvedConflictExpectedRevision = null;
     const returnedRevision = requireSettingsRevision(result.tauritavern_settings_revision);
@@ -682,18 +655,18 @@ function finalizeSettingsCommit(
                 ? { ...returnedRevision, section_hashes: { ...sectionHashes } }
                 : returnedRevision;
         }
-        if (sectionBaselineSerialized) {
+        if (sectionBaselineDigests) {
             for (const key of committedSectionKeys) {
-                const val = nextSerialized[key];
-                if (typeof val === 'string') sectionBaselineSerialized[key] = val;
+                const val = nextDigests[key];
+                if (typeof val === 'string') sectionBaselineDigests[key] = val;
             }
-        } else if (SETTINGS_SECTION_KEYS.every(key => typeof nextSerialized[key] === 'string')) {
-            sectionBaselineSerialized = { ...nextSerialized };
+        } else if (SETTINGS_SECTION_KEYS.every(key => committedSet.has(key) && typeof nextDigests[key] === 'string')) {
+            sectionBaselineDigests = { ...nextDigests };
         }
     } else {
         settingsRevision = returnedRevision;
         if (returnedHashes) sectionHashes = { ...returnedHashes };
-        sectionBaselineSerialized = { ...nextSerialized };
+        sectionBaselineDigests = { ...nextDigests };
     }
     syncLegacyRetiredBaselineFromCommit(originalPayload, partitioned, committedSectionKeys);
 
@@ -741,19 +714,11 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
 
     if (sectionHashes !== null && !options.forceFullCommit) {
         const partitioned = partitionSettingsIntoSections(effectivePayload);
-        const { dirtySections: canonicalDirtySections, nextSerialized } = diffDirtySections(
-            canonicalizePartitionedSections(partitioned), sectionBaselineSerialized, options.sectionHint ?? null,
+        const { dirtyKeys, nextDigests } = diffDirtySections(
+            partitioned, sectionBaselineDigests, options.sectionHint ?? null,
         );
-        const dirtyKeys = Object.keys(canonicalDirtySections);
         if (dirtyKeys.length === 0 && !hasPersonaUpdates) {
             return { personaErrors: {}, drainedGlobalVariables: null };
-        }
-        /** @type {Record<string, Record<string, any>>} */
-        const dirtySections = {};
-        for (const key of dirtyKeys) {
-            const rawJson = JSON.stringify(partitioned[/** @type {SettingsSectionKey} */ (key)] ?? {});
-            if (typeof rawJson !== 'string') throw new Error(`Settings section '${key}' is not JSON serializable`);
-            dirtySections[key] = JSON.parse(rawJson);
         }
         /** @type {Record<string, string>} */
         const expectedSectionHashes = {};
@@ -767,6 +732,13 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
             expectedSectionHashes[key] = hash;
         }
         if (hasAllExpectedHashes) {
+            /** @type {Record<string, Record<string, any>>} */
+            const dirtySections = {};
+            for (const key of dirtyKeys) {
+                const rawJson = JSON.stringify(partitioned[key] ?? {});
+                if (typeof rawJson !== 'string') throw new Error(`Settings section '${key}' is not JSON serializable`);
+                dirtySections[key] = JSON.parse(rawJson);
+            }
             /** @type {Record<string, any>} */
             const request = { sections: dirtySections, expectedSectionHashes };
             if (hasPersonaUpdates) request.personaUpdates = personaUpdates;
@@ -775,7 +747,7 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
                 const result = await invoke('commit_settings_sections', { request });
                 invalidateHostSettingsCache();
                 return finalizeSettingsCommit(
-                    result, personaUpdates, nextSerialized, dirtyKeys, null, options, payload, partitioned,
+                    result, personaUpdates, nextDigests, dirtyKeys, null, options, payload, partitioned,
                 );
             } catch (error) {
                 if (!isUnsupportedSectionCommitError(error)) throw mapCommitError(error, requestExpectedRevision);
@@ -791,7 +763,7 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
     if (typeof body !== 'string') throw new Error('Settings payload is not JSON serializable');
     const submittedGlobals = cloneGlobalVariablesMap(fullPayload?.extension_settings?.variables?.global);
     const fullPartitioned = partitionSettingsIntoSections(fullPayload);
-    const fullSerialized = serializeSettingsSections(canonicalizePartitionedSections(fullPartitioned));
+    const fullDigests = digestSettingsSections(fullPartitioned);
 
     let result;
     try {
@@ -800,7 +772,7 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
         throw mapCommitError(error, requestExpectedRevision);
     }
     return finalizeSettingsCommit(
-        result, personaUpdates, fullSerialized, null, submittedGlobals, options, payload, fullPartitioned,
+        result, personaUpdates, fullDigests, null, submittedGlobals, options, payload, fullPartitioned,
     );
 }
 

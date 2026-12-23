@@ -1,6 +1,8 @@
 import { isHttpSource, isRemoteSource, isSameOrigin } from './kernel/remote-source.js';
 
 const IMAGE_EXTENSIONS = { jpeg: 'jpg', 'svg+xml': 'svg' };
+const MAX_TRACKED_BLOB_URLS = 64;
+const MAX_TRACKED_BLOB_BYTES = 32 * 1024 * 1024;
 
 export function createDownloadBridge({
     deliverBlob,
@@ -12,12 +14,43 @@ export function createDownloadBridge({
 }) {
     const patchStateByWindow = new WeakMap();
     const trackedBlobUrls = new Map();
+    let trackedBlobBytes = 0;
 
     function isBlobLike(value) {
         return !!value
             && typeof value === 'object'
             && typeof value.arrayBuffer === 'function'
             && typeof value.type === 'string';
+    }
+
+    function untrackBlobUrl(objectUrl) {
+        const key = String(objectUrl || '');
+        const entry = trackedBlobUrls.get(key);
+        if (!entry) {
+            return;
+        }
+
+        trackedBlobUrls.delete(key);
+        trackedBlobBytes -= entry.bytes;
+    }
+
+    function trackBlobUrl(objectUrl, blob) {
+        untrackBlobUrl(objectUrl);
+
+        const bytes = Number.isFinite(blob.size) && blob.size > 0 ? blob.size : 0;
+        while (
+            trackedBlobUrls.size >= MAX_TRACKED_BLOB_URLS
+            || (trackedBlobUrls.size > 0 && trackedBlobBytes + bytes > MAX_TRACKED_BLOB_BYTES)
+        ) {
+            const oldest = trackedBlobUrls.keys().next();
+            if (oldest.done) {
+                break;
+            }
+            untrackBlobUrl(oldest.value);
+        }
+
+        trackedBlobUrls.set(objectUrl, { blob, bytes });
+        trackedBlobBytes += bytes;
     }
 
     function getPatchState(targetWindow) {
@@ -94,8 +127,8 @@ export function createDownloadBridge({
     }
 
     function readDownloadBlob(targetWindow, href) {
-        const trackedBlob = href.startsWith('blob:') ? trackedBlobUrls.get(href) : null;
-        return trackedBlob ? Promise.resolve(trackedBlob) : readHrefAsBlob(targetWindow, href);
+        const trackedEntry = href.startsWith('blob:') ? trackedBlobUrls.get(href) : null;
+        return trackedEntry ? Promise.resolve(trackedEntry.blob) : readHrefAsBlob(targetWindow, href);
     }
 
     function resolveSameOriginDownloadUrl(targetWindow, href) {
@@ -250,7 +283,7 @@ export function createDownloadBridge({
             const patchedCreateObjectURL = function patchedCreateObjectURL(value) {
                 const objectUrl = delegateCreateObjectURL(value);
                 if (typeof objectUrl === 'string' && objectUrl.startsWith('blob:') && isBlobLike(value)) {
-                    trackedBlobUrls.set(objectUrl, value);
+                    trackBlobUrl(objectUrl, value);
                 }
                 return objectUrl;
             };
@@ -266,7 +299,7 @@ export function createDownloadBridge({
         if (typeof currentRevokeObjectURL === 'function' && state.patchedRevokeObjectURL !== currentRevokeObjectURL) {
             const delegateRevokeObjectURL = currentRevokeObjectURL.bind(urlApi);
             const patchedRevokeObjectURL = function patchedRevokeObjectURL(objectUrl) {
-                trackedBlobUrls.delete(String(objectUrl || ''));
+                untrackBlobUrl(objectUrl);
                 return delegateRevokeObjectURL(objectUrl);
             };
 

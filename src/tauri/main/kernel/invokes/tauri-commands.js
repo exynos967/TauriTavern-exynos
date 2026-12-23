@@ -178,7 +178,6 @@ export {};
  *   | 'world_info_engine_handle'
  *   | 'export_world_info_png'
  *   | 'prompt_template_handle'
- *   | 'tavern_helper_handle'
  *   | 'register_sandbox_document'
  *   | 'revoke_sandbox_document'
  *   | 'start_export_data_archive'

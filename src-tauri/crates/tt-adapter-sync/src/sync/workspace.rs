@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tt_ports::database::{DatabaseFileAccess, DatabaseMaintenanceGuard};
 use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedEntry, SyncProjectedMutation};
 use ttsync_core::database::namespace_directory;
@@ -17,8 +18,43 @@ use ttsync_core::error::SyncError;
 
 use crate::sync::http_client::domain_error_to_sync;
 use crate::sync::staging::{StagedPullWorkspace, cleanup_orphan_sync_pull_staging_dirs};
-use crate::tt_sync::fs::scan_manifest_with_policy;
+use crate::tt_sync::fs::{
+    SkipSyncPathFn, is_retired_sync_path, scan_manifest_with_policy_skipping,
+};
 use crate::{sync_fs, sync_transfer};
+
+#[derive(Default)]
+struct SyncWorkspaceMetrics {
+    prepare_sqlite_ms: AtomicU64,
+    scan_disk_ms: AtomicU64,
+    read_file_calls: AtomicU64,
+    read_file_sqlite_calls: AtomicU64,
+    read_file_bytes: AtomicU64,
+    read_file_cpu_us: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SyncWorkspaceMetricsSnapshot {
+    pub(crate) prepare_sqlite_ms: u64,
+    pub(crate) scan_disk_ms: u64,
+    pub(crate) read_file_calls: u64,
+    pub(crate) read_file_sqlite_calls: u64,
+    pub(crate) read_file_bytes: u64,
+    pub(crate) read_file_cpu_ms: u64,
+}
+
+impl SyncWorkspaceMetrics {
+    fn snapshot(&self) -> SyncWorkspaceMetricsSnapshot {
+        SyncWorkspaceMetricsSnapshot {
+            prepare_sqlite_ms: self.prepare_sqlite_ms.load(Ordering::Relaxed),
+            scan_disk_ms: self.scan_disk_ms.load(Ordering::Relaxed),
+            read_file_calls: self.read_file_calls.load(Ordering::Relaxed),
+            read_file_sqlite_calls: self.read_file_sqlite_calls.load(Ordering::Relaxed),
+            read_file_bytes: self.read_file_bytes.load(Ordering::Relaxed),
+            read_file_cpu_ms: self.read_file_cpu_us.load(Ordering::Relaxed) / 1_000,
+        }
+    }
+}
 
 struct PreparedProjectionState {
     policy: ResolvedDatasetPolicy,
@@ -34,7 +70,18 @@ pub struct TauriTavernSyncWorkspace {
     projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
     prepared_projection: Option<PreparedProjectionState>,
     transfer: Option<DatabaseTransfer>,
+    metrics: Arc<SyncWorkspaceMetrics>,
     _guard: Option<Arc<DatabaseMaintenanceGuard>>,
+}
+
+impl Drop for TauriTavernSyncWorkspace {
+    fn drop(&mut self) {
+        if self.prepared_projection.is_some()
+            && let Some(projection) = &self.projection
+        {
+            projection.finish_sync_session();
+        }
+    }
 }
 
 impl TauriTavernSyncWorkspace {
@@ -45,8 +92,13 @@ impl TauriTavernSyncWorkspace {
             projection: None,
             prepared_projection: None,
             transfer: None,
+            metrics: Arc::new(SyncWorkspaceMetrics::default()),
             _guard: None,
         }
+    }
+
+    pub(crate) fn metrics_snapshot(&self) -> SyncWorkspaceMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     pub fn with_projection(
@@ -112,20 +164,52 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 .await
                 .map_err(|error| SyncError::Internal(error.to_string()))??;
             }
+            struct PrepareCancelGuard {
+                cancelled: Arc<AtomicBool>,
+                projection: Arc<dyn SyncPrimaryStorageProjection>,
+                armed: bool,
+            }
+            impl Drop for PrepareCancelGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.cancelled.store(true, Ordering::Release);
+                        self.projection.finish_sync_session();
+                    }
+                }
+            }
+
+            let scan_started = Instant::now();
             let scan_policy = policy.clone();
             let holds_exclusive_lease = guard.is_some();
             let blocking_guard = guard.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let blocking_cancelled = Arc::clone(&cancelled);
+            let mut cancel_guard = PrepareCancelGuard {
+                cancelled,
+                projection: Arc::clone(&projection),
+                armed: true,
+            };
             let projected_entries = tokio::task::spawn_blocking(move || {
                 // Keep the exclusive guard alive inside the blocking task even if `prepare` is cancelled.
                 let _guard = blocking_guard;
-                projection.scan_selected_metadata(
+                let res = projection.scan_selected_metadata(
                     &|rel| scan_policy.contains_path(rel),
                     holds_exclusive_lease,
-                )
+                );
+                // Pull (`receiving = true`) never reads projected files for upload, and a cancelled
+                // `prepare()` never constructs the prepared workspace whose `Drop` clears the buffer.
+                if receiving || blocking_cancelled.load(Ordering::Acquire) {
+                    projection.finish_sync_session();
+                }
+                res
             })
             .await
             .map_err(|error| SyncError::Internal(error.to_string()))?
             .map_err(domain_error_to_sync)?;
+            cancel_guard.armed = false;
+            self.metrics
+                .prepare_sqlite_ms
+                .fetch_add(scan_started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
             let mut snapshot = BTreeMap::new();
             for entry in projected_entries {
@@ -149,6 +233,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             prepared_projection,
             transfer: (receiving && includes_trivium)
                 .then(|| DatabaseTransfer::new(&self.sync_root)),
+            metrics: Arc::clone(&self.metrics),
             _guard: guard,
         }))
     }
@@ -160,6 +245,9 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     fn is_applied(&self, path: &str) -> bool {
+        if is_retired_sync_path(path) {
+            return false;
+        }
         if self.is_sqlite_owned(path) {
             return self
                 .prepared_projection
@@ -283,16 +371,26 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     async fn scan(&self, policy: ResolvedDatasetPolicy) -> Result<ManifestV2, SyncError> {
-        let mut manifest = scan_manifest_with_policy(self.sync_root.clone(), policy.clone())
-            .await
-            .map_err(domain_error_to_sync)?;
+        let disk_started = Instant::now();
+        let skip_sqlite_owned: Option<SkipSyncPathFn> = if self.prepared_projection.is_some() {
+            self.projection.clone().map(|projection| -> SkipSyncPathFn {
+                Arc::new(move |rel: &str| projection.owns_sync_path(rel))
+            })
+        } else {
+            None
+        };
+        let mut manifest = scan_manifest_with_policy_skipping(
+            self.sync_root.clone(),
+            policy.clone(),
+            skip_sqlite_owned,
+        )
+        .await
+        .map_err(domain_error_to_sync)?;
+        self.metrics
+            .scan_disk_ms
+            .fetch_add(disk_started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
         if let Some(prepared) = &self.prepared_projection {
-            // SQLite is authoritative for SQLite-owned paths; never double-emit shadow files.
-            manifest
-                .entries
-                .retain(|entry| !self.is_sqlite_owned(entry.path.as_str()));
-
             for (relative_path, entry) in &prepared.snapshot {
                 if !policy.contains_path(relative_path) {
                     continue;
@@ -318,6 +416,13 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         &self,
         path: &SyncPath,
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, SyncError> {
+        if is_retired_sync_path(path.as_str()) {
+            return Err(SyncError::NotFound(format!(
+                "Sync path has been retired: {path}"
+            )));
+        }
+        let read_started = Instant::now();
+        self.metrics.read_file_calls.fetch_add(1, Ordering::Relaxed);
         if self.is_sqlite_owned(path.as_str()) {
             let Some(prepared) = &self.prepared_projection else {
                 return Err(SyncError::Internal(
@@ -349,12 +454,29 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     "Projected sync path disappeared before read_file: {path}"
                 ))
             })?;
+            self.metrics
+                .read_file_sqlite_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .read_file_bytes
+                .fetch_add(file.bytes.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .read_file_cpu_us
+                .fetch_add(read_started.elapsed().as_micros() as u64, Ordering::Relaxed);
             return Ok(Box::new(Cursor::new(file.bytes)));
         }
 
         let file = tokio::fs::File::open(self.resolve(path))
             .await
             .map_err(|error| SyncError::Io(error.to_string()))?;
+        if let Ok(meta) = file.metadata().await {
+            self.metrics
+                .read_file_bytes
+                .fetch_add(meta.len(), Ordering::Relaxed);
+        }
+        self.metrics
+            .read_file_cpu_us
+            .fetch_add(read_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(Box::new(file))
     }
 
@@ -364,6 +486,16 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         data: &mut (dyn AsyncRead + Send + Unpin),
         modified_ms: u64,
     ) -> Result<(), WorkspaceWriteError> {
+        if is_retired_sync_path(path.as_str()) {
+            tokio::io::copy(data, &mut tokio::io::sink())
+                .await
+                .map_err(|error| {
+                    WorkspaceWriteError::unchanged(SyncError::Io(format!(
+                        "Failed to drain retired sync payload {path}: {error}"
+                    )))
+                })?;
+            return Ok(());
+        }
         if self.is_sqlite_owned(path.as_str()) {
             let Some(prepared) = &self.prepared_projection else {
                 return Err(WorkspaceWriteError::unchanged(SyncError::Internal(
@@ -437,6 +569,9 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     async fn delete_file(&self, path: &SyncPath) -> Result<(), WorkspaceWriteError> {
+        if is_retired_sync_path(path.as_str()) {
+            return Ok(());
+        }
         if self.is_sqlite_owned(path.as_str()) {
             let Some(prepared) = &self.prepared_projection else {
                 return Err(WorkspaceWriteError::unchanged(SyncError::Internal(
@@ -1241,5 +1376,162 @@ mod tests {
                 "subsequent orphan sweep MUST NOT delete a preserved anomalous staging directory"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn retired_script_sync_paths_are_ignored_on_scan_and_drained_without_writing_disk() {
+        use std::sync::Arc;
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+        use ttsync_core::error::SyncError;
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["extensions.store".to_string()],
+        ))
+        .expect("resolve extensions.store policy");
+
+        let retired_path = SyncPath::new(
+            "_tauritavern/extension-store/.tauritavern/scripts/global.json".to_string(),
+        )
+        .expect("valid retired path");
+        let active_path =
+            SyncPath::new("_tauritavern/extension-store/demo-ext/kv/state/main.json".to_string())
+                .expect("valid active extension store path");
+
+        let workspace = Arc::new(TauriTavernSyncWorkspace::new(
+            temp.path().to_path_buf(),
+            super::empty_database_access(),
+        ));
+        let prepared = workspace
+            .clone()
+            .prepare(policy.clone(), true)
+            .await
+            .expect("prepare receiving workspace");
+
+        // Pulling a retired script path drains the incoming stream cleanly, writes NO file to disk,
+        // and reports `is_applied == false`.
+        let payload = b"{\"scripts\":[{\"id\":\"legacy\"}]}".to_vec();
+        let mut cursor = Cursor::new(payload.clone());
+        prepared
+            .write_file(&retired_path, &mut cursor, 1_700_000_000_000)
+            .await
+            .expect("write_file must drain retired path cleanly");
+        assert_eq!(
+            cursor.position() as usize,
+            payload.len(),
+            "retired sync stream must be drained completely so bundle framing stays aligned"
+        );
+        assert!(
+            !temp
+                .path()
+                .join("_tauritavern/extension-store/.tauritavern/scripts/global.json")
+                .exists(),
+            "retired script sync path must never be materialized as a loose disk file"
+        );
+        assert!(!prepared.is_applied(retired_path.as_str()));
+        assert!(matches!(
+            prepared.read_file(&retired_path).await,
+            Err(SyncError::NotFound(_))
+        ));
+        prepared
+            .delete_file(&retired_path)
+            .await
+            .expect("delete_file on retired path must be a clean no-op");
+
+        // Active extension-store paths still work normally, while pre-existing retired disk files
+        // are excluded from scan.
+        let retired_disk = temp
+            .path()
+            .join("_tauritavern/extension-store/.tauritavern/scripts/character/Hero.json");
+        std::fs::create_dir_all(retired_disk.parent().unwrap()).unwrap();
+        std::fs::write(&retired_disk, b"{}").unwrap();
+        let mut active_cursor = Cursor::new(b"{\"ok\":true}".to_vec());
+        prepared
+            .write_file(&active_path, &mut active_cursor, 1_700_000_000_000)
+            .await
+            .expect("write active extension store file");
+
+        let manifest = prepared.scan(policy).await.expect("scan manifest");
+        let paths: Vec<_> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec![active_path.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn pull_prepare_releases_handoff_immediately_and_push_releases_on_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tt_domain::errors::DomainError;
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+
+        struct CountingProjection {
+            finishes: AtomicUsize,
+        }
+        impl SyncPrimaryStorageProjection for CountingProjection {
+            fn owns_sync_path(&self, _relative_path: &str) -> bool {
+                false
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                _holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                _mutations: &[SyncProjectedMutation],
+                _holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            fn finish_sync_session(&self) {
+                self.finishes.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let projection = Arc::new(CountingProjection {
+            finishes: AtomicUsize::new(0),
+        });
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["settings.core".to_string()],
+        ))
+        .expect("resolve settings.core policy");
+        let ws = Arc::new(
+            TauriTavernSyncWorkspace::new(
+                temp.path().to_path_buf(),
+                super::empty_database_access(),
+            )
+            .with_projection(Some(projection.clone())),
+        );
+
+        // Pull (`receiving = true`) must release transient handoff bytes before `prepare()` returns
+        // so download sessions never retain cached projection payloads.
+        let prepared_pull = ws
+            .clone()
+            .prepare(policy.clone(), true)
+            .await
+            .expect("prepare pull");
+        assert_eq!(projection.finishes.load(Ordering::Acquire), 1);
+        drop(prepared_pull);
+        assert_eq!(projection.finishes.load(Ordering::Acquire), 2);
+
+        // Push (`receiving = false`) must keep handoff intact across `prepare()` for `read_file`,
+        // then clear it when the prepared workspace drops.
+        let prepared_push = ws
+            .clone()
+            .prepare(policy, false)
+            .await
+            .expect("prepare push");
+        assert_eq!(projection.finishes.load(Ordering::Acquire), 2);
+        drop(prepared_push);
+        assert_eq!(projection.finishes.load(Ordering::Acquire), 3);
     }
 }

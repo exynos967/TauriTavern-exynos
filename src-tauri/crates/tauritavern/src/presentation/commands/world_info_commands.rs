@@ -31,7 +31,9 @@ use tt_domain::json_document::JsonDocument;
 use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::world_info::matcher::GreenLightScanContext;
-use tt_domain::models::world_info::{WorldBookScope, WorldEntry, WorldEntryL1Source};
+use tt_domain::models::world_info::{
+    WorldBookMeta, WorldBookScope, WorldEntry, WorldEntryL1Source,
+};
 use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
 
 #[tauri::command]
@@ -374,16 +376,8 @@ pub(crate) async fn execute_world_info_engine_request_with_context(
                 .list_books()
                 .await
                 .map_err(map_command_error("Failed to list world books"))?;
-            let summaries: Vec<WorldBookSummaryDto> = books
-                .into_iter()
-                .map(|b| WorldBookSummaryDto {
-                    name: b.name,
-                    display_name: b.display_name,
-                    entry_count: b.entry_count,
-                    revision: b.revision,
-                    updated_at_ms: b.updated_at_ms,
-                })
-                .collect();
+            let summaries: Vec<WorldBookSummaryDto> =
+                books.into_iter().map(world_book_summary_dto).collect();
             to_json_value(summaries)
         }
         WorldInfoEngineRequest::GetBookMeta { book_name } => {
@@ -394,22 +388,21 @@ pub(crate) async fn execute_world_info_engine_request_with_context(
                 .get_book_meta(&book_name)
                 .await
                 .map_err(map_command_error("Failed to read world book metadata"))?;
-            let summary = meta.map(|b| WorldBookSummaryDto {
-                name: b.name,
-                display_name: b.display_name,
-                entry_count: b.entry_count,
-                revision: b.revision,
-                updated_at_ms: b.updated_at_ms,
-            });
-            to_json_value(summary)
+            to_json_value(meta.map(world_book_summary_dto))
         }
         WorldInfoEngineRequest::ListEntries { book_name } => {
-            run_json_command(
-                "world_info_engine_handle:list_entries",
-                "Failed to list world entries",
-                engine.list_entries(&book_name),
-            )
-            .await
+            log_command("world_info_engine_handle:list_entries");
+            let mut entries = engine
+                .list_entries(&book_name)
+                .await
+                .map_err(map_command_error("Failed to list world entries"))?;
+            // Strip lossless raw ST roundtrip blobs at the list IPC boundary so bulk
+            // entry listings never duplicate full entry JSON over IPC (`GetEntry` and
+            // internal Rust callers remain lossless).
+            for entry in &mut entries {
+                entry.extra_raw_json.clear();
+            }
+            to_json_value(entries)
         }
         WorldInfoEngineRequest::GetEntry { book_name, uid } => {
             run_json_command(
@@ -832,6 +825,17 @@ async fn execute_world_info_activate(
         "timedStateCommitted": timed_state_committed,
         "chatRevision": chat_revision,
     }))
+}
+
+fn world_book_summary_dto(meta: WorldBookMeta) -> WorldBookSummaryDto {
+    WorldBookSummaryDto {
+        name: meta.name,
+        display_name: meta.display_name,
+        entry_count: meta.entry_count,
+        constant_tokens: meta.constant_tokens,
+        revision: meta.revision,
+        updated_at_ms: meta.updated_at_ms,
+    }
 }
 
 fn read_global_worldbooks(doc: &JsonDocument) -> Vec<String> {

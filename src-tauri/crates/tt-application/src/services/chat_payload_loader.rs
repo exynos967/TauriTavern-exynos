@@ -1,7 +1,7 @@
 //! Unified fail-fast chat & group-chat payload loader and absolute-index message reader.
 //!
 //! Enforces a single truth across `ContextCompilerService`, `PromptTemplateService`,
-//! `TavernHelperService`, and `AgentRuntimeService`:
+//! and `AgentRuntimeService`:
 //! - Explicit `DomainError::NotFound` returns an empty chat (`(None, Vec::new())`).
 //! - Both character and group chats use the repository's structured header/lines pagination
 //!   ports (`*_tail_lines` + `*_before_lines`) so headers are never guessed from message

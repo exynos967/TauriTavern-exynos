@@ -41,7 +41,7 @@ use crate::png_card_metadata::{
 use crate::repositories::character_avatar_outbox::{
     canonical_character_avatar, enqueue_pending_avatar_write_in_tx,
     list_character_png_files_ci_blocking, publish_avatar_write_blocking,
-    reconcile_pending_character_avatars_blocking, wipe_character_ownership_in_tx,
+    reconcile_pending_character_avatars_blocking,
 };
 use crate::repositories::character_card_codec::{
     decode_character, file_ctime_millis, file_modified_millis,
@@ -799,9 +799,6 @@ fn migrate_userdata_flat_data_with_avatars_in_tx(
                 },
             )?;
             if mode == MigrationMode::ArchiveOverlayImport {
-                // P1-01 / P2-01: Archive overlay character overwrite must not inherit prior
-                // local character script ownership or approvals.
-                wipe_character_ownership_in_tx(tx, &stem)?;
                 overlay_pure_avatars.push((avatar, pure_avatar));
             } else {
                 let _ =
@@ -1754,8 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_overlay_import_strips_character_png_chunks_normalizes_case_and_wipes_old_approvals()
-    {
+    fn archive_overlay_import_strips_character_png_chunks_and_normalizes_case() {
         use crate::png_card_metadata::{read_character_data_from_png, write_character_data_to_png};
         use crate::repositories::character_card_codec::PLACEHOLDER_AVATAR_PNG;
 
@@ -1766,25 +1762,6 @@ mod tests {
         fs::create_dir_all(&overlay_chars).unwrap();
 
         let lib = SqliteLibrary::open(&live_root).expect("open live sqlite");
-        // Seed existing local character + approved script + seed state that MUST NOT survive overlay overwrite.
-        lib.with_tx(|tx| {
-            tx.execute(
-                "INSERT INTO scripts (
-                    scope_kind, owner_id, id, name, enabled, content, content_sha256,
-                    approved_sha256, updated_at_ms
-                 ) VALUES ('character', 'OverlayHero', 's1', 'Old Script', 1, 'old()', 'sha-old', 'sha-old', 1000)",
-                [],
-            )
-            .map_err(|e| map_sqlite_error("seed script", e))?;
-            tx.execute(
-                "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-                 VALUES ('character', 'OverlayHero', 1000)",
-                [],
-            )
-            .map_err(|e| map_sqlite_error("seed script state", e))?;
-            Ok(())
-        })
-        .unwrap();
 
         let card_json = serde_json::json!({
             "spec": "chara_card_v2",
@@ -1815,36 +1792,7 @@ mod tests {
             .unwrap();
         assert!(stored_card.contains("from legacy archive"));
 
-        // 2. Prior local scripts, approvals, and seed state were atomically wiped (P1-01/P2-01).
-        let (scripts_left, seeds_left): (i64, i64) = lib
-            .with_read(|conn| {
-                let s: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'OverlayHero'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| map_sqlite_error("count scripts", e))?;
-                let st: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = 'OverlayHero'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| map_sqlite_error("count seed state", e))?;
-                Ok((s, st))
-            })
-            .unwrap();
-        assert_eq!(
-            scripts_left, 0,
-            "overlay character overwrite must wipe old scripts"
-        );
-        assert_eq!(
-            seeds_left, 0,
-            "overlay character overwrite must wipe old seed state"
-        );
-
-        // 3. Staged physical PNG in `overlay_root` is now exact lowercase `.png` and stripped of chara/ccv3!
+        // 2. Staged physical PNG in `overlay_root` is now exact lowercase `.png` and stripped of chara/ccv3!
         let names: Vec<String> = fs::read_dir(&overlay_chars)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

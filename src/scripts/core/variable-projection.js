@@ -216,15 +216,36 @@ if (typeof globalThis === 'object' && globalThis !== null) {
     g.__tauritavernSettingsPersistence = {
         ...(g.__tauritavernSettingsPersistence || {}),
         advanceSettingsRevisionAfterNativeGlobalWrite,
+        captureGlobalVariablesSnapshot() {
+            const rt = getScriptRuntime();
+            return {
+                preIpcGlobalEpoch: rt.globalVariablesMutationEpoch,
+                preIpcGlobalVars: snapshotGlobalVariablesObject(),
+            };
+        },
         /**
          * @param {TauriTavernSettingsRevisionTransition | null | undefined} transition
          * @param {Record<string, unknown> | null} [reconciledGlobals=null]
+         * @param {TauriTavernGlobalVariablesSnapshot | null} [preIpcSnapshot=null]
          */
-        reconcileNativeSettingsWrite(transition, reconciledGlobals = null) {
+        reconcileNativeSettingsWrite(transition, reconciledGlobals = null, preIpcSnapshot = null) {
+            const validSnapshot = preIpcSnapshot
+                && typeof preIpcSnapshot === 'object'
+                && typeof preIpcSnapshot.preIpcGlobalEpoch === 'number'
+                && preIpcSnapshot.preIpcGlobalVars
+                && typeof preIpcSnapshot.preIpcGlobalVars === 'object'
+                && !Array.isArray(preIpcSnapshot.preIpcGlobalVars)
+                ? preIpcSnapshot
+                : null;
+            // Without a CAS revision transition OR a true pre-IPC snapshot, never overwrite
+            // live globals against a post-IPC snapshot (which would bypass concurrent-edit guards).
+            if (!transition && !validSnapshot) {
+                return;
+            }
             const rt = getScriptRuntime();
             return reconcileNativeGlobalVariablesWrite({
-                preIpcGlobalEpoch: rt.globalVariablesMutationEpoch,
-                preIpcGlobalVars: snapshotGlobalVariablesObject(),
+                preIpcGlobalEpoch: validSnapshot ? validSnapshot.preIpcGlobalEpoch : rt.globalVariablesMutationEpoch,
+                preIpcGlobalVars: validSnapshot ? validSnapshot.preIpcGlobalVars : snapshotGlobalVariablesObject(),
                 nextGlobalVariables: reconciledGlobals,
                 settingsRevisionTransition: transition,
             });
@@ -454,90 +475,24 @@ export function resolveFrozenTurnSpeakerAndPreset(chatRef = getScriptRuntime().t
 }
 
 /**
- * @param {any} committedScopes
- */
-export function broadcastCommittedScopesToTavernHelper(committedScopes) {
-    if (!Array.isArray(committedScopes) || committedScopes.length === 0) return;
-    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
-    if (typeof helperApi?.emitMirrorSync !== 'function') return;
-    for (const entry of committedScopes) {
-        if (!entry || typeof entry !== 'object') continue;
-        if (typeof entry.scopeKey !== 'string' || !entry.scopeKey.trim()) continue;
-        helperApi.emitMirrorSync(entry);
-    }
-}
-
-/**
- * Syncs in-memory `selected_world_info` and `world_info_settings.world_info.globalSelect`
- * with the authoritative backend `world_info_settings.world_info.globalSelect` setting so
- * frontend state never diverges after `rebindGlobalWorldbooks` mutations. Preserves an
- * unpersisted local UI selection only during pre-hydration startup (`!settingsReady`) or
- * while a local settings save is pending (`settingsSavePending || settingsSavePromise`),
- * whereas a post-hydration authoritative empty backend list clears local selection to `[]`.
+ * Normalizes and returns the currently selected global worldbooks from in-memory runtime state.
  *
- * @param {{ allowEmptyOverride?: boolean }} [options]
  * @returns {Promise<string[]>}
  */
-export async function syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride } = {}) {
-    const rt = getScriptRuntime();
-    const initialSelected = rt.selected_world_info;
+export async function syncAuthoritativeGlobalWorldbooks() {
+    const selected = getScriptRuntime().selected_world_info;
+    if (!Array.isArray(selected)) {
+        return [];
+    }
     /** @type {string[]} */
-    const fallback = Array.isArray(initialSelected) ? [...initialSelected] : [];
-    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
-    if (typeof helperApi?.getGlobalWorldbookNames !== 'function') {
-        return fallback;
+    const normalized = [];
+    for (const raw of selected) {
+        const trimmed = typeof raw === 'string' ? raw.trim() : '';
+        if (trimmed && !normalized.includes(trimmed)) {
+            normalized.push(trimmed);
+        }
     }
-    try {
-        const names = await helperApi.getGlobalWorldbookNames();
-        if (!Array.isArray(names)) {
-            return fallback;
-        }
-        /** @type {string[]} */
-        const normalized = [];
-        for (const raw of names) {
-            const trimmed = typeof raw === 'string' ? raw.trim() : '';
-            if (trimmed && !normalized.includes(trimmed)) {
-                normalized.push(trimmed);
-            }
-        }
-        // Preserve existing UI selection only before settings hydrate or while a local settings save is pending.
-        const hasPendingLocalSave = Boolean(rt.settingsSavePending || rt.settingsSavePromise);
-        if (normalized.length === 0 && fallback.length > 0 && (allowEmptyOverride === false || !rt.settingsReady || hasPendingLocalSave)) {
-            return fallback;
-        }
-        const selectedWorldInfo = rt.selected_world_info;
-        const worldInfo = rt.world_info;
-        const settings = rt.settings;
-        const unchanged = Array.isArray(selectedWorldInfo)
-            && selectedWorldInfo.length === normalized.length
-            && selectedWorldInfo.every((item, idx) => item === normalized[idx])
-            && (!worldInfo || worldInfo.globalSelect === selectedWorldInfo)
-            && (!settings?.world_info_settings?.world_info || settings.world_info_settings.world_info.globalSelect === selectedWorldInfo);
-        if (!unchanged && Array.isArray(selectedWorldInfo)) {
-            selectedWorldInfo.splice(0, selectedWorldInfo.length, ...normalized);
-            if (worldInfo && typeof worldInfo === 'object') {
-                worldInfo.globalSelect = selectedWorldInfo;
-            }
-            if (settings?.world_info_settings && typeof settings.world_info_settings === 'object') {
-                if (!settings.world_info_settings.world_info || typeof settings.world_info_settings.world_info !== 'object') {
-                    settings.world_info_settings.world_info = worldInfo;
-                } else if (settings.world_info_settings.world_info !== worldInfo) {
-                    settings.world_info_settings.world_info.globalSelect = selectedWorldInfo;
-                }
-            }
-            const selectEl = document.getElementById('world_info');
-            if (selectEl instanceof HTMLSelectElement) {
-                for (const option of selectEl.options) {
-                    option.selected = normalized.includes(option.textContent?.trim() ?? '')
-                        || normalized.includes(option.value);
-                }
-            }
-        }
-        return normalized;
-    } catch (error) {
-        console.warn('[WorldInfo] Failed to sync global worldbooks from backend:', error);
-        return fallback;
-    }
+    return normalized;
 }
 
 /**
@@ -645,9 +600,9 @@ export async function applyNativeOutputSideEffects(messageId, type, options = {}
 
     const preIpcMutationEpoch = rt.chatStateMutationEpoch;
     const preIpcVariablesJson = safeSnapshotVariablesJson();
-    const preIpcGlobalEpoch = rt.globalVariablesMutationEpoch;
-    const preIpcGlobalVarsSnapshot = snapshotGlobalVariablesObject();
 
+    // `api.promptTemplate.applyOutputSideEffects` owns the single pre-IPC snapshot +
+    // settings-revision / global-variable reconciliation path for this command.
     const result = await api.promptTemplate.applyOutputSideEffects(/** @type {any} */ ({
         characterName: chatRef.kind === 'character' ? chatRef.characterId : undefined,
         activeCharacterId,
@@ -658,17 +613,6 @@ export async function applyNativeOutputSideEffects(messageId, type, options = {}
         presetName,
         activeWorldBooks: activeBooksSnapshot, ...explicitParentStateParam,
     }));
-    if (result?.settingsRevisionTransition || (result?.applied && result?.nextGlobalVariables != null)) {
-        reconcileNativeGlobalVariablesWrite({
-            preIpcGlobalEpoch,
-            preIpcGlobalVars: preIpcGlobalVarsSnapshot,
-            nextGlobalVariables: result.nextGlobalVariables,
-            settingsRevisionTransition: result.settingsRevisionTransition,
-        });
-    }
-    if (Array.isArray(result?.committedScopes)) {
-        broadcastCommittedScopesToTavernHelper(result.committedScopes);
-    }
 
     // Re-verify chat/session/message identity after IPC before mutating live in-memory state.
     const liveIdxAfterIpc = rt.chat.indexOf(message);

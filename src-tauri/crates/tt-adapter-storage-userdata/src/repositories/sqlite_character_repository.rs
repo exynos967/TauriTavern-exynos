@@ -21,8 +21,7 @@ use crate::repositories::character_avatar_outbox::{
     has_pending_character_avatar_ops, list_character_png_files_ci_blocking,
     next_character_revision_in_tx, raise_character_revision_watermark_in_tx,
     read_consistent_character_snapshot_async, reconcile_pending_character_avatars_async,
-    stage_avatar_temp_file_async, wipe_character_ownership_in_tx,
-    with_consistent_character_avatars_blocking,
+    stage_avatar_temp_file_async, with_consistent_character_avatars_blocking,
 };
 use crate::repositories::character_card_codec::{
     CharacterImportMode, ImportedCharacterCard, PLACEHOLDER_AVATAR_PNG, decode_character,
@@ -36,14 +35,12 @@ use tt_adapter_storage_core::sqlite::rusqlite::{
     Connection, Transaction, TransactionBehavior, params,
 };
 use tt_adapter_storage_core::sqlite::{
-    CHARACTER_REPLACE_QUARANTINE_PREFIX, SqliteLibrary, character_replace_quarantine_key, exec,
-    map_sqlite_error, now_epoch_ms, query_optional, query_vec,
+    SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_optional, query_vec,
 };
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::character::Character;
-use tt_domain::models::script::{ScriptScopeKind, normalize_script_owner};
 use tt_ports::avatar_images::{AvatarImageProcessor, ImageCrop};
 use tt_ports::repositories::character_repository::{
     CHARACTER_CREATE_WARNING_AVATAR_IMPORT_FAILED, CharacterChat, CharacterCreateResult,
@@ -76,13 +73,10 @@ enum CharacterWriteMode {
     /// Updating card JSON/avatar for an already-existing character.
     UpdateExisting,
     /// Creating a brand-new character (`import_character` New, `create_with_avatar`, `duplicate`):
-    /// atomically verifies inside SQLite Immediate tx that no prior character row, legacy replace
-    /// quarantine marker, orphaned character script/approval, or script seed state occupies
-    /// `stem` (P1-R10-08).
+    /// atomically verifies inside SQLite Immediate tx that no prior character row occupies `stem`.
     NewAsset,
-    /// Replacing an existing character: atomically verifies target exists, upserts the row, AND
-    /// wipes prior character scripts, approvals, seed state, and any legacy replace quarantine
-    /// marker in one Immediate tx.
+    /// Replacing an existing character: atomically verifies target exists and upserts the row
+    /// in one Immediate tx.
     Replace,
 }
 
@@ -205,17 +199,8 @@ impl SqliteCharacterRepository {
         }
     }
 
-    fn canonical_script_owner(stem: &str) -> String {
-        normalize_script_owner(ScriptScopeKind::Character, stem)
-    }
-
     fn canonical_lock_key(stem: &str) -> String {
-        let owner = Self::canonical_script_owner(stem);
-        if owner.is_empty() {
-            stem.to_owned()
-        } else {
-            owner
-        }
+        stem.trim().to_string()
     }
 
     async fn lock_stem(&self, stem: &str) -> OwnedMutexGuard<()> {
@@ -292,218 +277,7 @@ impl SqliteCharacterRepository {
         reconcile_pending_character_avatars_async(&self.library, &self.characters_dir, None)
             .await?;
 
-        let mut migrated_count = 0usize;
-
-        // 1. Reconcile any legacy pre-v9 `character_replace_in_progress:*` quarantine markers.
-        let legacy_markers: Vec<(String, String)> = self
-            .library
-            .read_async(|conn| {
-                query_vec(
-                    conn,
-                    "SELECT key, value FROM schema_meta
-                     WHERE key LIKE 'character_replace_in_progress:%'
-                     ORDER BY key ASC",
-                    [],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    [
-                        "Prepare legacy character quarantine query",
-                        "Query legacy character quarantine markers",
-                        "Read legacy character quarantine marker",
-                    ],
-                )
-            })
-            .await?;
-
-        for (marker_key, prev_sha) in legacy_markers {
-            let Some(stem) = marker_key.strip_prefix(CHARACTER_REPLACE_QUARANTINE_PREFIX) else {
-                continue;
-            };
-            let _stem_guard = self.lock_stem(stem).await;
-            let canonical_owner = Self::canonical_script_owner(stem);
-            let canonical_marker_key = character_replace_quarantine_key(&canonical_owner);
-
-            let disk_state = match self.get_character_path(stem) {
-                Ok(path) => match fs::read(&path).await {
-                    Ok(bytes) => {
-                        let stat = Self::stat_png(&path).await?;
-                        Some((bytes, stat))
-                    }
-                    Err(error) if error.kind() == ErrorKind::NotFound => None,
-                    Err(error) => {
-                        return Err(DomainError::InternalError(format!(
-                            "Failed to read character PNG during v9 migration for `{stem}`: {error}"
-                        )));
-                    }
-                },
-                Err(_) => None,
-            };
-
-            match disk_state {
-                Some((disk_bytes, (png_size, png_mtime_ms, png_ctime_ms)))
-                    if sha256_hex(&disk_bytes) != prev_sha =>
-                {
-                    let decoded_card = read_character_data_from_png(&disk_bytes)
-                        .and_then(|card_json| {
-                            let decoded = decode_character(card_json.clone())?;
-                            Ok((decoded, card_json))
-                        })
-                        .ok();
-                    let stem_owned = stem.to_owned();
-                    let avatar = format!("{stem}.png");
-                    let owner_key = Self::owner_key(stem);
-                    let marker_del = marker_key.clone();
-                    let canonical_marker_del = canonical_marker_key.clone();
-                    let upserted = self
-                        .library
-                        .write_async(move |conn| {
-                            let tx = conn
-                                .transaction_with_behavior(TransactionBehavior::Immediate)
-                                .map_err(|e| {
-                                    map_sqlite_error("Begin legacy quarantine reconcile tx", e)
-                                })?;
-                            let did_upsert = if let Some((decoded, card_json)) = decoded_card {
-                                let (chat_size, date_last_chat) =
-                                    Self::query_owner_chat_stats(&tx, &owner_key)?;
-                                let character = Self::apply_file_and_chat_facts(
-                                    decoded,
-                                    &stem_owned,
-                                    &avatar,
-                                    png_ctime_ms,
-                                    png_mtime_ms,
-                                    chat_size,
-                                    date_last_chat,
-                                );
-                                let db_row = Self::build_db_row(
-                                    &character,
-                                    &card_json,
-                                    &avatar,
-                                    png_size,
-                                    png_mtime_ms,
-                                    png_ctime_ms,
-                                )?;
-                                Self::upsert_row_in_conn(&tx, &db_row)?;
-                                true
-                            } else {
-                                false
-                            };
-                            tx.execute(
-                                "DELETE FROM scripts
-                                 WHERE scope_kind = 'character'
-                                   AND (owner_id = ?1 OR owner_id = ?2)",
-                                params![&stem_owned, &canonical_owner],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error(
-                                    "Wipe scripts during legacy quarantine migration",
-                                    e,
-                                )
-                            })?;
-                            tx.execute(
-                                "DELETE FROM script_scope_seed_state
-                                 WHERE scope_kind = 'character'
-                                   AND (owner_id = ?1 OR owner_id = ?2)",
-                                params![&stem_owned, &canonical_owner],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error(
-                                    "Wipe script seed state during legacy quarantine migration",
-                                    e,
-                                )
-                            })?;
-                            tx.execute(
-                                "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-                                params![&marker_del, &canonical_marker_del],
-                            )
-                            .map_err(|e| map_sqlite_error("Clear legacy quarantine marker", e))?;
-                            tx.commit().map_err(|e| {
-                                map_sqlite_error("Commit legacy quarantine reconcile tx", e)
-                            })?;
-                            Ok(did_upsert)
-                        })
-                        .await?;
-                    if upserted {
-                        migrated_count += 1;
-                    }
-                }
-                Some((disk_bytes, _)) if sha256_hex(&disk_bytes) == prev_sha => {
-                    // Original pre-replace PNG is provably untouched: safe to clear the legacy
-                    // marker while keeping prior approved scripts intact.
-                    let marker_del = marker_key.clone();
-                    let canonical_marker_del = canonical_marker_key.clone();
-                    self.library
-                        .write_async(move |conn| {
-                            conn.execute(
-                                "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-                                params![&marker_del, &canonical_marker_del],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error("Clear unchanged legacy quarantine marker", e)
-                            })?;
-                            Ok(())
-                        })
-                        .await?;
-                }
-                None => {
-                    // Fail-closed: disk PNG is missing while a legacy replace quarantine marker
-                    // is active, so wipe prior character scripts & seed state before clearing.
-                    let stem_owned = stem.to_owned();
-                    let marker_del = marker_key.clone();
-                    let canonical_marker_del = canonical_marker_key.clone();
-                    self.library
-                        .write_async(move |conn| {
-                            let tx = conn
-                                .transaction_with_behavior(TransactionBehavior::Immediate)
-                                .map_err(|e| {
-                                    map_sqlite_error(
-                                        "Begin fail-closed missing-PNG quarantine tx",
-                                        e,
-                                    )
-                                })?;
-                            tx.execute(
-                                "DELETE FROM scripts
-                                 WHERE scope_kind = 'character'
-                                   AND (owner_id = ?1 OR owner_id = ?2)",
-                                params![&stem_owned, &canonical_owner],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error(
-                                    "Wipe scripts for missing-PNG legacy quarantine",
-                                    e,
-                                )
-                            })?;
-                            tx.execute(
-                                "DELETE FROM script_scope_seed_state
-                                 WHERE scope_kind = 'character'
-                                   AND (owner_id = ?1 OR owner_id = ?2)",
-                                params![&stem_owned, &canonical_owner],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error(
-                                    "Wipe script seed state for missing-PNG legacy quarantine",
-                                    e,
-                                )
-                            })?;
-                            tx.execute(
-                                "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-                                params![&marker_del, &canonical_marker_del],
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error("Clear missing-PNG legacy quarantine marker", e)
-                            })?;
-                            tx.commit().map_err(|e| {
-                                map_sqlite_error("Commit fail-closed missing-PNG quarantine tx", e)
-                            })?;
-                            Ok(())
-                        })
-                        .await?;
-                }
-                Some(_) => {
-                    unreachable!("covered by prev_sha equality and inequality guards")
-                }
-            }
-        }
-
-        // 2. Scan `self.characters_dir/*.png` (ASCII case-insensitive, rejecting case collisions)
+        // 1. Scan `self.characters_dir/*.png` (ASCII case-insensitive, rejecting case collisions)
         //    ONCE: import unindexed/modified legacy SillyTavern PNG cards into SQLite, strip
         //    embedded `chara`/`ccv3` chunks to pure avatar PNGs (P2-01), normalize non-lowercase
         //    extensions to `.png` (P2-02), and NEVER swallow real filesystem I/O errors (P1-05).
@@ -848,6 +622,16 @@ impl SqliteCharacterRepository {
                     )?;
                 }
 
+                // Clean up any obsolete pre-v9 `character_replace_in_progress:%` markers left
+                // in `schema_meta` after importing disk PNGs.
+                tx.execute(
+                    "DELETE FROM schema_meta WHERE key LIKE 'character_replace_in_progress:%'",
+                    [],
+                )
+                .map_err(|e| {
+                    map_sqlite_error("Clear obsolete character replace quarantine markers", e)
+                })?;
+
                 // R4-P1-04: Do NOT commit `META_CHARACTERS_SQLITE_TRUTH_MIGRATED = '1'` before
                 // step 4 completes pure-avatar stripping! If an external file replacement causes a
                 // `Conflict`, leaving the migration flag unset guarantees the next startup/retry
@@ -882,7 +666,7 @@ impl SqliteCharacterRepository {
             .await?;
 
         self.migrated_checked.store(true, Ordering::Release);
-        Ok(migrated_count + newly_upserted)
+        Ok(newly_upserted)
     }
 
     async fn ensure_migrated_if_needed(&self) -> Result<(), DomainError> {
@@ -914,17 +698,11 @@ impl SqliteCharacterRepository {
         }
     }
 
-    /// Checks whether `stem` has ANY existing ownership state in SQLite — including character row,
-    /// legacy replace quarantine marker, OR orphaned character-scope scripts/approvals/seed
-    /// state — normalizing owner identities identically to `SqliteScriptRepository`
-    /// (`normalize_script_owner`) so no filename variant can inherit prior approvals
-    /// (P1-R9-07, P1-R10-08).
+    /// Checks whether `stem` (or its trimmed canonical form) already has a character row in SQLite.
     fn is_stem_occupied_in_conn(conn: &Connection, stem: &str) -> Result<bool, DomainError> {
-        let canonical_owner = Self::canonical_script_owner(stem);
+        let trimmed = stem.trim();
         let avatar = format!("{stem}.png");
-        let canonical_avatar = format!("{canonical_owner}.png");
-        let marker_key = character_replace_quarantine_key(stem);
-        let canonical_marker_key = character_replace_quarantine_key(&canonical_owner);
+        let canonical_avatar = format!("{trimmed}.png");
         let row_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM characters WHERE avatar = ?1 OR avatar = ?2",
@@ -932,39 +710,7 @@ impl SqliteCharacterRepository {
                 |r| r.get(0),
             )
             .map_err(|e| map_sqlite_error("Check character row existence", e))?;
-        if row_count > 0 {
-            return Ok(true);
-        }
-        let marker_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_meta WHERE key = ?1 OR key = ?2",
-                params![&marker_key, &canonical_marker_key],
-                |r| r.get(0),
-            )
-            .map_err(|e| map_sqlite_error("Check character quarantine existence", e))?;
-        if marker_count > 0 {
-            return Ok(true);
-        }
-        let script_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM scripts
-                 WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                params![stem, &canonical_owner],
-                |r| r.get(0),
-            )
-            .map_err(|e| map_sqlite_error("Check orphaned character scripts existence", e))?;
-        if script_count > 0 {
-            return Ok(true);
-        }
-        let seed_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM script_scope_seed_state
-                 WHERE scope_kind = 'character' AND (owner_id = ?1 OR owner_id = ?2)",
-                params![stem, &canonical_owner],
-                |r| r.get(0),
-            )
-            .map_err(|e| map_sqlite_error("Check orphaned character script seed state", e))?;
-        Ok(seed_count > 0)
+        Ok(row_count > 0)
     }
 
     async fn is_stem_occupied_in_db(&self, stem: &str) -> Result<bool, DomainError> {
@@ -1230,13 +976,9 @@ impl SqliteCharacterRepository {
                         (png_size_override.unwrap_or(existing_size), ctime)
                     }
                     CharacterWriteMode::NewAsset => {
-                        // Enforce ownership non-inheritance inside the exclusive SQLite write tx
-                        // so a brand-new character row can NEVER land on a stem that already owns
-                        // characters, legacy quarantine markers, or orphaned script approvals/seed
-                        // state (P1-R9-07, P1-R10-08).
                         if Self::is_stem_occupied_in_conn(&tx, &stem_owned)? {
                             return Err(DomainError::Conflict(format!(
-                                "Character stem `{stem_owned}` already has existing character or script ownership state"
+                                "Character stem `{stem_owned}` already exists"
                             )));
                         }
                         (png_size_override.unwrap_or(0), now)
@@ -1281,12 +1023,6 @@ impl SqliteCharacterRepository {
                     png_ctime_ms,
                 )?;
                 Self::upsert_row_in_conn(&tx, &db_row)?;
-
-                if write_mode == CharacterWriteMode::Replace {
-                    // Atomically wipe prior character scripts, approvals, seed state, and any
-                    // legacy quarantine marker inside the SAME SQLite Immediate tx.
-                    wipe_character_ownership_in_tx(&tx, &stem_owned)?;
-                }
 
                 let op_seq = if let Some(pure_avatar) = pending_avatar_write.as_deref() {
                     // Durably queue pure avatar publication with a monotonic unique `op_seq`
@@ -1754,54 +1490,26 @@ impl SqliteCharacterRepository {
 
         let old_owner = Self::owner_key(old_name);
         let new_owner = Self::owner_key(&target_file_stem);
-        let old_script_owner = Self::canonical_script_owner(old_name);
-        let new_script_owner = Self::canonical_script_owner(&target_file_stem);
 
         let tx_old_name = old_name.to_owned();
         let tx_old_avatar = old_avatar.clone();
         let tx_new_avatar = new_avatar.clone();
         let tx_old_owner = old_owner.clone();
         let tx_new_owner = new_owner.clone();
-        let tx_old_script_owner = old_script_owner.clone();
-        let tx_new_script_owner = new_script_owner.clone();
         let tx_target_stem = target_file_stem.clone();
         let tx_card_json = updated_card_json.clone();
         let tx_expected_card_json = card_json;
-        let tx_old_quarantine = character_replace_quarantine_key(old_name);
-        let tx_old_canon_quarantine = character_replace_quarantine_key(&old_script_owner);
-        let tx_new_quarantine = character_replace_quarantine_key(&target_file_stem);
-        let tx_new_canon_quarantine = character_replace_quarantine_key(&new_script_owner);
 
         // Single authoritative SQLite commit point (R3-P1-02):
         // - Verifies source character version matches the snapshot read (CAS) so concurrent
         //   updates can never be clobbered by a stale rename snapshot.
         // - Verifies target stem/chat scope is unoccupied.
-        // - Migrates character, chats, chat_store_kv, scripts, and seed state atomically.
+        // - Migrates character, chats, and chat_store_kv atomically.
         // - Enqueues `new_avatar` write + `old_avatar` delete inside `pending_character_avatar_ops`
         //   in the exact same transaction.
         let sql_result = self
             .library
             .tx_async(move |tx| {
-                let quarantined_count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM schema_meta
-                         WHERE key = ?1 OR key = ?2 OR key = ?3 OR key = ?4",
-                        params![
-                            tx_old_quarantine,
-                            tx_old_canon_quarantine,
-                            tx_new_quarantine,
-                            tx_new_canon_quarantine,
-                        ],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| map_sqlite_error("Check replace quarantine on rename", e))?;
-                if quarantined_count > 0 {
-                    return Err(DomainError::Conflict(format!(
-                        "Cannot rename character to '{}': an unresolved replace quarantine marker is active",
-                        tx_target_stem
-                    )));
-                }
-
                 // CAS check against the snapshot version we read before staging (R3-P1-02, R4-P1-03):
                 // checks monotonic internal `revision` in addition to JSON & timestamp so even a
                 // Sync update with identical JSON + identical `modified_ms` + different avatar pixels
@@ -1875,27 +1583,6 @@ impl SqliteCharacterRepository {
                 }
 
                 let now = now_epoch_ms();
-                if tx_old_script_owner != tx_new_script_owner {
-                    tx.execute(
-                        "UPDATE scripts SET owner_id = ?1, updated_at_ms = ?2
-                         WHERE scope_kind = 'character' AND (owner_id = ?3 OR owner_id = ?4)",
-                        params![
-                            &tx_new_script_owner,
-                            now,
-                            &tx_old_name,
-                            &tx_old_script_owner
-                        ],
-                    )
-                    .map_err(|e| map_sqlite_error("Move character scripts on rename", e))?;
-                    tx.execute(
-                        "UPDATE script_scope_seed_state SET owner_id = ?1
-                         WHERE scope_kind = 'character' AND (owner_id = ?2 OR owner_id = ?3)",
-                        params![&tx_new_script_owner, &tx_old_name, &tx_old_script_owner],
-                    )
-                    .map_err(|e| {
-                        map_sqlite_error("Move character script_scope_seed_state on rename", e)
-                    })?;
-                }
 
                 if tx_old_avatar != tx_new_avatar {
                     tx.execute(
@@ -2153,7 +1840,7 @@ impl CharacterRepository for SqliteCharacterRepository {
 
         let avatar = canonical_character_avatar(name);
         let owner_key = Self::owner_key(name);
-        let stem_for_scripts = name.to_owned();
+        let stem_name = name.to_owned();
 
         self.library
             .tx_async(move |tx| {
@@ -2173,11 +1860,10 @@ impl CharacterRepository for SqliteCharacterRepository {
                 )?;
                 if deleted == 0 {
                     return Err(DomainError::NotFound(format!(
-                        "Character not found: {stem_for_scripts}"
+                        "Character not found: {stem_name}"
                     )));
                 }
                 let _ = raise_character_revision_watermark_in_tx(tx, existing_revision)?;
-                wipe_character_ownership_in_tx(tx, &stem_for_scripts)?;
                 let _ = enqueue_pending_avatar_delete_in_tx(tx, &avatar, now_epoch_ms())?;
                 if delete_chats {
                     exec(
@@ -2731,9 +2417,6 @@ mod sqlite_truth_tests {
     use super::*;
     use crate::png_card_metadata::read_text_chunks_from_png;
     use serde_json::json;
-    use tt_adapter_storage_core::SqliteScriptRepository;
-    use tt_domain::models::script::{ScriptRecord, ScriptScopeKind};
-    use tt_ports::repositories::script_repository::ScriptRepository;
 
     struct NoopAvatarProcessor;
 
@@ -2893,7 +2576,7 @@ mod sqlite_truth_tests {
     }
 
     #[tokio::test]
-    async fn atomic_replace_wipes_scripts_in_one_tx_with_zero_quarantine_marker() {
+    async fn atomic_replace_updates_character_and_stores_pure_avatar_png() {
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
         let chars_dir = temp.path().join("default-user").join("characters");
@@ -2907,28 +2590,8 @@ mod sqlite_truth_tests {
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
-        let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
 
         repo.create_with_avatar("HeroAtomic", &sample_card("HeroOld", "old"), None, None)
-            .await
-            .unwrap();
-        let script = script_repo
-            .upsert(
-                serde_json::from_value::<ScriptRecord>(json!({
-                    "id": "atomic-s1",
-                    "scopeKind": "character",
-                    "ownerId": "HeroAtomic",
-                    "name": "Trusted",
-                    "enabled": true,
-                    "content": "console.log('old');",
-                    "updatedAtMs": 1_000
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        script_repo
-            .approve(&script.key().unwrap(), &script.content_sha256)
             .await
             .unwrap();
 
@@ -2945,21 +2608,6 @@ mod sqlite_truth_tests {
             .await
             .expect("replace succeeds atomically");
         assert_eq!(replaced.name, "HeroNew");
-        assert!(
-            script_repo
-                .list_by_scope(ScriptScopeKind::Character, "HeroAtomic")
-                .await
-                .unwrap()
-                .is_empty(),
-            "replace must atomically wipe prior scripts & approvals"
-        );
-        assert!(
-            !script_repo
-                .is_scope_seeded(ScriptScopeKind::Character, "HeroAtomic")
-                .await
-                .unwrap(),
-            "replace must atomically wipe script seed state"
-        );
 
         let quarantine_count: i64 = lib
             .read_async(|conn| {
@@ -2985,15 +2633,14 @@ mod sqlite_truth_tests {
     }
 
     #[tokio::test]
-    async fn legacy_v8_to_v9_migration_imports_disk_pngs_and_reconciles_quarantine_idempotently() {
+    async fn legacy_v8_to_v9_migration_imports_disk_pngs_and_clears_obsolete_markers_idempotently()
+    {
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = Arc::new(SqliteLibrary::open(temp.path()).expect("open sqlite"));
         let chars_dir = temp.path().join("default-user").join("characters");
         let default_avatar = temp.path().join("default_avatar.png");
         std::fs::create_dir_all(&chars_dir).unwrap();
         std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
-
-        let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
 
         // 1. Legacy SillyTavern PNG on disk with no SQLite row yet.
         let legacy_bytes = write_character_data_to_png(
@@ -3006,79 +2653,30 @@ mod sqlite_truth_tests {
         // 2. Pure avatar PNG on disk without metadata (must be skipped silently).
         std::fs::write(chars_dir.join("PureOnly.png"), PLACEHOLDER_AVATAR_PNG).unwrap();
 
-        // 3. Pre-v9 interrupted replacement quarantine (disk SHA != prev_sha -> recover + wipe scripts).
-        let crash_old_bytes =
-            write_character_data_to_png(PLACEHOLDER_AVATAR_PNG, &sample_card("CrashOld", "old"))
-                .unwrap();
+        // 3. Additional legacy disk PNGs alongside obsolete `character_replace_in_progress:*` rows.
         let crash_new_bytes = write_character_data_to_png(
             PLACEHOLDER_AVATAR_PNG,
             &sample_card("CrashNew", "recovered"),
         )
         .unwrap();
         std::fs::write(chars_dir.join("CrashHero.png"), &crash_new_bytes).unwrap();
-        let crash_script = script_repo
-            .upsert(
-                serde_json::from_value::<ScriptRecord>(json!({
-                    "id": "crash-s1",
-                    "scopeKind": "character",
-                    "ownerId": "CrashHero",
-                    "name": "StaleApproved",
-                    "enabled": true,
-                    "content": "console.log('stale');",
-                    "updatedAtMs": 1_000
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        script_repo
-            .approve(&crash_script.key().unwrap(), &crash_script.content_sha256)
-            .await
-            .unwrap();
 
-        // 4. Pre-v9 quarantine where disk PNG did NOT change (disk SHA == prev_sha -> keep scripts, clear marker).
         let unchanged_bytes = write_character_data_to_png(
             PLACEHOLDER_AVATAR_PNG,
             &sample_card("UnchangedHero", "intact"),
         )
         .unwrap();
         std::fs::write(chars_dir.join("UnchangedHero.png"), &unchanged_bytes).unwrap();
-        let unchanged_script = script_repo
-            .upsert(
-                serde_json::from_value::<ScriptRecord>(json!({
-                    "id": "keep-s1",
-                    "scopeKind": "character",
-                    "ownerId": "UnchangedHero",
-                    "name": "KeepApproved",
-                    "enabled": true,
-                    "content": "console.log('keep');",
-                    "updatedAtMs": 1_000
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        script_repo
-            .approve(
-                &unchanged_script.key().unwrap(),
-                &unchanged_script.content_sha256,
-            )
-            .await
-            .unwrap();
 
-        lib.write_async({
-            let crash_k = character_replace_quarantine_key("CrashHero");
-            let crash_v = sha256_hex(&crash_old_bytes);
-            let keep_k = character_replace_quarantine_key("UnchangedHero");
-            let keep_v = sha256_hex(&unchanged_bytes);
-            move |conn| {
-                conn.execute(
-                    "INSERT INTO schema_meta (key, value) VALUES (?1, ?2), (?3, ?4)",
-                    params![crash_k, crash_v, keep_k, keep_v],
-                )
-                .unwrap();
-                Ok(())
-            }
+        lib.write_async(|conn| {
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES
+                    ('character_replace_in_progress:CrashHero', 'obsolete-sha-1'),
+                    ('character_replace_in_progress:UnchangedHero', 'obsolete-sha-2')",
+                [],
+            )
+            .unwrap();
+            Ok(())
         })
         .await
         .unwrap();
@@ -3114,25 +2712,10 @@ mod sqlite_truth_tests {
             repo.find_by_name("CrashHero").await.unwrap().name,
             "CrashNew"
         );
-        assert!(
-            script_repo
-                .list_by_scope(ScriptScopeKind::Character, "CrashHero")
-                .await
-                .unwrap()
-                .is_empty(),
-            "changed replacement PNG under pre-v9 quarantine must wipe stale approvals"
-        );
-
         assert_eq!(
             repo.find_by_name("UnchangedHero").await.unwrap().name,
             "UnchangedHero"
         );
-        let unchanged_scripts = script_repo
-            .list_by_scope(ScriptScopeKind::Character, "UnchangedHero")
-            .await
-            .unwrap();
-        assert_eq!(unchanged_scripts.len(), 1);
-        assert!(unchanged_scripts[0].is_approved());
 
         let (flag, markers_left): (Option<String>, i64) = lib
             .read_async(|conn| {
@@ -3159,8 +2742,8 @@ mod sqlite_truth_tests {
     }
 
     /// R11-10 (P2-R10-03): When `DupHero_1.png` does not exist on disk but SQLite still holds
-    /// ownership state for `DupHero_1` (e.g., orphaned script approval or quarantine marker),
-    /// `duplicate("DupHero")` MUST advance suffix past `DupHero_1` and allocate `DupHero_2.png`!
+    /// a `characters` row for `DupHero_1.png`, `duplicate("DupHero")` MUST advance suffix past
+    /// `DupHero_1` and allocate `DupHero_2.png`!
     #[tokio::test]
     async fn duplicate_skips_db_occupied_stem_and_allocates_next_suffix() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3176,29 +2759,27 @@ mod sqlite_truth_tests {
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
-        let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
 
         let card = sample_card("DupHero", "original");
         repo.create_with_avatar("DupHero", &card, None, None)
             .await
             .unwrap();
 
-        // Occupy `DupHero_1` ONLY in SQLite (`scripts` table — NO `DupHero_1.png` on disk!).
-        script_repo
-            .upsert(
-                serde_json::from_value::<ScriptRecord>(json!({
-                    "id": "orphan-dup1",
-                    "scopeKind": "character",
-                    "ownerId": "DupHero_1",
-                    "name": "Orphan",
-                    "enabled": true,
-                    "content": "console.log('orphan');",
-                    "updatedAtMs": 1_000
-                }))
-                .unwrap(),
+        // Occupy `DupHero_1` ONLY in SQLite (`characters` table — NO `DupHero_1.png` on disk!).
+        let orphan_card = sample_card("DupHero_1", "db-only row");
+        lib.write_async(move |conn| {
+            conn.execute(
+                "INSERT INTO characters (
+                    avatar, name, chat_stem, shallow_json, full_card_json,
+                    png_size, png_mtime_ms, png_ctime_ms, updated_at_ms
+                 ) VALUES ('DupHero_1.png', 'DupHero_1', NULL, '{}', ?1, 0, 1000, 1000, 1000)",
+                [orphan_card],
             )
-            .await
             .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert!(!chars_dir.join("DupHero_1.png").exists());
 
         let duplicated = repo
@@ -3211,11 +2792,9 @@ mod sqlite_truth_tests {
     }
 
     /// R12-09 (Item G): Preserved filenames with leading/trailing whitespace MUST be rejected,
-    /// `is_stem_occupied_in_db` normalizes character script owners identically to
-    /// `SqliteScriptRepository`, AND seed-only orphaned ownership (`script_scope_seed_state` with
-    /// 0 `characters`, 0 `scripts`, and 0 quarantine markers) MUST still block reuse!
+    /// and a DB-only character row with no disk PNG MUST still block preserved reuse!
     #[tokio::test]
-    async fn preserved_import_rejects_unnormalized_whitespace_stem_and_seed_only_owner() {
+    async fn preserved_import_rejects_unnormalized_whitespace_stem_and_db_occupied_owner() {
         assert!(matches!(
             normalize_preserved_file_stem(" Alice.png"),
             Err(DomainError::InvalidData(_))
@@ -3239,11 +2818,14 @@ mod sqlite_truth_tests {
             Arc::new(NoopAvatarProcessor),
         );
 
-        lib.write_async(|conn| {
+        let existing_card = sample_card("DbOnlyR12", "existing db row");
+        lib.write_async(move |conn| {
             conn.execute(
-                "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-                 VALUES ('character', 'SeedOnlyR12', 1000)",
-                [],
+                "INSERT INTO characters (
+                    avatar, name, chat_stem, shallow_json, full_card_json,
+                    png_size, png_mtime_ms, png_ctime_ms, updated_at_ms
+                 ) VALUES ('DbOnlyR12.png', 'DbOnlyR12', NULL, '{}', ?1, 0, 1000, 1000, 1000)",
+                [existing_card],
             )
             .unwrap();
             Ok(())
@@ -3251,29 +2833,29 @@ mod sqlite_truth_tests {
         .await
         .unwrap();
 
-        assert!(repo.is_stem_occupied_in_db("SeedOnlyR12").await.unwrap());
-        assert!(repo.is_stem_occupied_in_db(" SeedOnlyR12 ").await.unwrap());
+        assert!(repo.is_stem_occupied_in_db("DbOnlyR12").await.unwrap());
+        assert!(repo.is_stem_occupied_in_db(" DbOnlyR12 ").await.unwrap());
 
-        let import_json = temp.path().join("seed_only_import.json");
-        std::fs::write(&import_json, sample_card("SeedOnlyR12", "new card")).unwrap();
+        let import_json = temp.path().join("db_only_import.json");
+        std::fs::write(&import_json, sample_card("DbOnlyR12", "new card")).unwrap();
 
         let ws_err = repo
-            .import_character(&import_json, Some(" SeedOnlyR12.png".to_string()))
+            .import_character(&import_json, Some(" DbOnlyR12.png".to_string()))
             .await
             .expect_err("leading whitespace preserved filename MUST be rejected");
         assert!(matches!(ws_err, DomainError::InvalidData(_)));
 
-        let seed_err = repo
-            .import_character(&import_json, Some("SeedOnlyR12.png".to_string()))
+        let conflict_err = repo
+            .import_character(&import_json, Some("DbOnlyR12.png".to_string()))
             .await
-            .expect_err("seed-only orphaned owner MUST reject preserved reuse with Conflict");
-        assert!(matches!(seed_err, DomainError::Conflict(_)));
+            .expect_err("DB-only character row MUST reject preserved reuse with Conflict");
+        assert!(matches!(conflict_err, DomainError::Conflict(_)));
 
         let auto_imported = repo
             .import_character(&import_json, None)
             .await
-            .expect("auto import skips seed-only owner cleanly");
-        assert_ne!(auto_imported.avatar, "SeedOnlyR12.png");
+            .expect("auto import skips DB-occupied owner cleanly");
+        assert_ne!(auto_imported.avatar, "DbOnlyR12.png");
     }
 
     /// R12-10 (Item J): `duplicate` MUST return `DomainError::InvalidData` instead of panicking
@@ -3338,7 +2920,6 @@ mod sqlite_truth_tests {
             default_avatar.clone(),
             Arc::new(NoopAvatarProcessor),
         );
-        let script_repo = SqliteScriptRepository::new(Arc::clone(&lib));
 
         let avatar_a = make_solid_png(200, 10, 10);
         let avatar_b = make_solid_png(10, 200, 20);
@@ -3360,25 +2941,6 @@ mod sqlite_truth_tests {
         repo.import_character(&card_a_path, Some("Hero.png".to_string()))
             .await
             .expect("import Hero A");
-        let script = script_repo
-            .upsert(
-                serde_json::from_value::<ScriptRecord>(json!({
-                    "id": "approved-a",
-                    "scopeKind": "character",
-                    "ownerId": "Hero",
-                    "name": "Approved A",
-                    "enabled": true,
-                    "content": "console.log('A');",
-                    "updatedAtMs": 1_000
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        script_repo
-            .approve(&script.key().unwrap(), &script.content_sha256)
-            .await
-            .unwrap();
 
         // Inject persistent publish failure for `Hero.png` AFTER SQLite commit point.
         let target_png = chars_dir.join("Hero.png");
@@ -3394,16 +2956,6 @@ mod sqlite_truth_tests {
         assert!(
             replace_err.to_string().contains("publish failure"),
             "{replace_err}"
-        );
-
-        // Prior scripts & approvals are permanently wiped (never re-granted on recovery).
-        assert!(
-            script_repo
-                .list_by_scope(ScriptScopeKind::Character, "Hero")
-                .await
-                .unwrap()
-                .is_empty(),
-            "old scripts/approvals must stay wiped after commit point"
         );
 
         // While publish remains blocked, repository reads, single export, AND archive export ALL
@@ -3436,8 +2988,7 @@ mod sqlite_truth_tests {
             .await
             .expect("restart reconciles pending avatar B");
 
-        // Disk avatar is now exact pure Avatar B, pending outbox is empty, export is consistent B+B,
-        // and old approvals remain wiped.
+        // Disk avatar is now exact pure Avatar B, pending outbox is empty, and export is consistent B+B.
         let card_json_b = restarted_repo
             .read_character_card_json("Hero")
             .await
@@ -3459,13 +3010,6 @@ mod sqlite_truth_tests {
             read_character_data_from_png(&exported)
                 .unwrap()
                 .contains("Card B")
-        );
-        assert!(
-            script_repo
-                .list_by_scope(ScriptScopeKind::Character, "Hero")
-                .await
-                .unwrap()
-                .is_empty()
         );
     }
 

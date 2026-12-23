@@ -19,7 +19,6 @@ mod settings_fields;
 mod sqlite_chat_repository;
 mod sqlite_config_repositories;
 mod sqlite_preset_repository;
-mod sqlite_script_repository;
 mod sqlite_settings_repository;
 
 pub use file_asset_repository::FileAssetRepository;
@@ -37,7 +36,6 @@ pub use sqlite_preset_repository::{
     SyncPresetBucket, preset_type_db_key, sync_preset_bucket_from_db_type,
     sync_preset_bucket_from_dir_name, validate_preset_name,
 };
-pub use sqlite_script_repository::SqliteScriptRepository;
 pub use sqlite_settings_repository::{
     META_LEGACY_MOVING_UI_MIGRATED, SqliteSettingsRepository, list_sorted_world_names,
     load_native_settings_from_sqlite, load_tauritavern_settings_for_data_root,

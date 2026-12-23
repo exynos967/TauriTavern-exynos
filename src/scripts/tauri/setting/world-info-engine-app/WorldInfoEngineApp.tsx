@@ -153,8 +153,8 @@ export function WorldInfoEngineApp({ options }: { options: WorldInfoEngineOption
                     <LoadoutsTab
                         books={books}
                         booksLoaded={booksLoaded}
+                        booksError={booksError}
                         activeBooks={activeBooks}
-                        engine={engine}
                         loadouts={loadouts}
                         actions={actions}
                         tr={tr}

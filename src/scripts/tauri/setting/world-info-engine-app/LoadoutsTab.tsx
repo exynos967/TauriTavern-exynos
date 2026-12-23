@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import {
     bookSetsMatch,
@@ -6,14 +6,12 @@ import {
     createLoadoutId,
     fill,
     formatTokenCount,
-    mapWithConcurrency,
 } from './format';
 import { LoadoutEditorCard, type LoadoutEditorState } from './LoadoutEditorCard';
 import type {
     Translate,
     WorldInfoBook,
     WorldInfoEngineActions,
-    WorldInfoEngineClient,
     WorldInfoGlobalLoadout,
     WorldInfoLoadoutsPort,
 } from './WorldInfoEngineContract';
@@ -21,8 +19,8 @@ import type {
 export type LoadoutsTabProps = {
     books: readonly WorldInfoBook[];
     booksLoaded: boolean;
+    booksError: string;
     activeBooks: readonly string[];
-    engine: WorldInfoEngineClient;
     loadouts: WorldInfoLoadoutsPort;
     actions: WorldInfoEngineActions;
     tr: Translate;
@@ -30,17 +28,11 @@ export type LoadoutsTabProps = {
     onOpenBook: (book: string) => void;
 };
 
-type TokenStats = {
-    key: string;
-    constantTokens: number;
-    failedCount: number;
-};
-
 export function LoadoutsTab({
     books,
     booksLoaded,
+    booksError,
     activeBooks,
-    engine,
     loadouts,
     actions,
     tr,
@@ -56,38 +48,6 @@ export function LoadoutsTab({
     const [confirmClear, setConfirmClear] = useState(false);
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
     const [editor, setEditor] = useState<LoadoutEditorState | null>(null);
-    const [tokenStats, setTokenStats] = useState<TokenStats | null>(null);
-    const tokenEpochRef = useRef(0);
-
-    const activeKey = activeBooks.join('\u0000');
-
-    useEffect(() => {
-        if (activeBooks.length === 0) return;
-        const epoch = ++tokenEpochRef.current;
-        const targetKey = activeKey;
-        const booksSnapshot = [...activeBooks];
-
-        void mapWithConcurrency(booksSnapshot, 4, name => engine.listEntries(name)).then((results) => {
-            if (epoch !== tokenEpochRef.current) return;
-            let sum = 0;
-            let failedCount = 0;
-            for (const outcome of results) {
-                if (outcome.status !== 'fulfilled') {
-                    failedCount += 1;
-                    continue;
-                }
-                for (const entry of outcome.value) {
-                    if (!entry.disabled && entry.constant && Number.isFinite(entry.tokenCount)) {
-                        sum += Math.max(0, entry.tokenCount);
-                    }
-                }
-            }
-            setTokenStats({ key: targetKey, constantTokens: sum, failedCount });
-        });
-        return () => {
-            tokenEpochRef.current += 1;
-        };
-    }, [activeBooks, activeKey, engine]);
 
     const knownBooksMap = useMemo(() => {
         const map = new Map<string, WorldInfoBook>();
@@ -95,13 +55,32 @@ export function LoadoutsTab({
         return map;
     }, [books]);
 
-    const currentTokenStats = activeBooks.length > 0 && tokenStats?.key === activeKey ? tokenStats : null;
+    const { constantTokens, missingActiveCount } = useMemo(() => {
+        if (!booksLoaded || activeBooks.length === 0) {
+            return { constantTokens: 0, missingActiveCount: 0 };
+        }
+        let sum = 0;
+        let missing = 0;
+        for (const bookName of activeBooks) {
+            const book = knownBooksMap.get(bookName);
+            if (!book) {
+                missing += 1;
+                continue;
+            }
+            if (Number.isFinite(book.constantTokens)) {
+                sum += Math.max(0, book.constantTokens);
+            }
+        }
+        return { constantTokens: sum, missingActiveCount: missing };
+    }, [activeBooks, booksLoaded, knownBooksMap]);
 
     const constantTokenLabel = activeBooks.length === 0
         ? fill(tr('{tokens} constant tokens'), { tokens: 0 })
-        : currentTokenStats
-            ? fill(tr('{tokens} constant tokens'), { tokens: formatTokenCount(currentTokenStats.constantTokens) })
-            : tr('Calculating constant tokens…');
+        : booksLoaded
+            ? fill(tr('{tokens} constant tokens'), { tokens: formatTokenCount(constantTokens) })
+            : booksError
+                ? null
+                : tr('Calculating constant tokens…');
 
     const applyBooks = async (
         nextBooks: string[],
@@ -239,7 +218,9 @@ export function LoadoutsTab({
                     <div className="tt-wie-card-title-group">
                         <h3 className="tt-wie-card-title">{tr('Active Global Worldbooks')}</h3>
                         <span className="tt-wie-pill">{activeBooks.length}</span>
-                        <span className="tt-wie-pill tt-wie-pill-muted">{constantTokenLabel}</span>
+                        {constantTokenLabel && (
+                            <span className="tt-wie-pill tt-wie-pill-muted">{constantTokenLabel}</span>
+                        )}
                     </div>
                     <div className="tt-wie-actions">
                         <button
@@ -321,11 +302,11 @@ export function LoadoutsTab({
                     </div>
                 )}
 
-                {currentTokenStats && currentTokenStats.failedCount > 0 && (
+                {missingActiveCount > 0 && (
                     <output className="tt-wie-banner tt-wie-banner-warning" aria-live="polite">
                         {fill(
                             tr('Could not load {count} active book(s) for token estimate.'),
-                            { count: currentTokenStats.failedCount },
+                            { count: missingActiveCount },
                         )}
                     </output>
                 )}

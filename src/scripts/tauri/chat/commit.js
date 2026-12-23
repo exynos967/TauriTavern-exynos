@@ -252,9 +252,9 @@ export function reconcileActiveChatRevision(target, nextRevision) {
 
 /**
  * Monotonically advances `activeChatSession.revision` after an in-process native Rust
- * write (`compile_chat_context`, `apply_output_side_effects`, `world_info_engine_handle`,
- * `tavern_helper_handle`) bumps `chats.revision` in SQLite. Ignores missing/non-positive
- * revisions and never regresses a newer tracked revision.
+ * write (`compile_chat_context`, `apply_output_side_effects`, `world_info_engine_handle`)
+ * bumps `chats.revision` in SQLite. Ignores missing/non-positive revisions and never
+ * regresses a newer tracked revision.
  * @param {object | null | undefined} target
  * @param {unknown} nextRevision
  * @returns {boolean}

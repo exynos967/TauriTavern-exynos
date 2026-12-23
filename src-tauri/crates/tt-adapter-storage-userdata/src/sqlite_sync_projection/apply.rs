@@ -19,7 +19,6 @@ use super::agent::{
     apply_agent_run_upsert_in_tx,
 };
 use super::characters::{apply_character_delete_in_tx, apply_character_upsert_in_tx};
-use super::scripts::{apply_script_scope_delete_in_tx, apply_script_scope_upsert_in_tx};
 use super::targets::{SyncTarget, parse_sync_target};
 use super::validate_utf8_json;
 use super::world_info::{
@@ -280,19 +279,6 @@ pub(super) fn apply_upsert_in_tx(
             )
             .map_err(|e| map_sqlite_error("Apply sync mcp catalog", e))?;
         }
-        SyncTarget::ScriptScope {
-            scope_kind,
-            owner_hash,
-        } => {
-            apply_script_scope_upsert_in_tx(
-                tx,
-                relative_path,
-                scope_kind,
-                owner_hash,
-                bytes,
-                mtime_ms,
-            )?;
-        }
         SyncTarget::ExtensionKv {
             namespace,
             table_name,
@@ -478,12 +464,6 @@ pub(super) fn apply_delete_in_tx(
                 [id],
             )
             .map_err(|e| map_sqlite_error("Delete sync mcp catalog", e))?;
-        }
-        SyncTarget::ScriptScope {
-            scope_kind,
-            owner_hash,
-        } => {
-            apply_script_scope_delete_in_tx(tx, scope_kind, owner_hash)?;
         }
         SyncTarget::ExtensionKv {
             namespace,

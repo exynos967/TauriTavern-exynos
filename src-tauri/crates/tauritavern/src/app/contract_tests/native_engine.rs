@@ -2365,3 +2365,195 @@ async fn global_dynamic_outlet_does_not_starve_global_pool_and_trace_semantics_h
         Some(&serde_json::json!("yes"))
     );
 }
+
+#[tokio::test]
+async fn world_info_ipc_list_books_reports_constant_tokens_and_list_entries_omits_extra_raw_json() {
+    use crate::presentation::commands::world_info_commands::{
+        WorldInfoEngineRequest, execute_world_info_engine_request,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    // Book 1: mix of enabled constant, disabled constant, and enabled dynamic entries,
+    // plus custom unknown fields in `extra_raw_json` to verify IPC stripping vs lossless get_entry.
+    let mut const_enabled_a = make_entry(
+        "TokenBook",
+        1,
+        "Const A",
+        &[],
+        "Alpha law of the citadel endures through winter.",
+        true,
+        "",
+    );
+    const_enabled_a.extra_raw_json =
+        r#"{"uid":1,"custom_blob":"must-not-leak-in-list-entries"}"#.to_string();
+    let const_enabled_b = make_entry(
+        "TokenBook",
+        2,
+        "Const B",
+        &[],
+        "Beta law of the harbor.",
+        true,
+        "",
+    );
+    let mut const_disabled = make_entry(
+        "TokenBook",
+        3,
+        "Const Disabled",
+        &[],
+        "Disabled constant entry must not count toward constantTokens.",
+        true,
+        "",
+    );
+    const_disabled.disabled = true;
+    let dynamic_enabled = make_entry(
+        "TokenBook",
+        4,
+        "Dynamic",
+        &["spire"],
+        "Dynamic entry must not count toward constantTokens.",
+        false,
+        "",
+    );
+
+    let expected_const_tokens = const_enabled_a.token_count + const_enabled_b.token_count;
+    assert!(expected_const_tokens > 0);
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(
+            "TokenBook",
+            vec![
+                const_enabled_a,
+                const_enabled_b,
+                const_disabled,
+                dynamic_enabled,
+            ],
+        )
+        .await
+        .expect("seed TokenBook");
+
+    // Book 2: only dynamic entries -> constantTokens must be 0.
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(
+            "DynamicOnlyBook",
+            vec![make_entry(
+                "DynamicOnlyBook",
+                10,
+                "Dyn",
+                &["key"],
+                "Only dynamic content.",
+                false,
+                "",
+            )],
+        )
+        .await
+        .expect("seed DynamicOnlyBook");
+
+    let list_books_val = execute_world_info_engine_request(
+        WorldInfoEngineRequest::ListBooks,
+        &fixture.world_info_engine,
+    )
+    .await
+    .expect("list_books ipc");
+    let books = list_books_val.as_array().expect("books array");
+    let token_book = books
+        .iter()
+        .find(|b| b["name"] == "TokenBook")
+        .expect("TokenBook in list_books");
+    assert_eq!(
+        token_book["constantTokens"].as_u64(),
+        Some(expected_const_tokens as u64)
+    );
+    let dynamic_only = books
+        .iter()
+        .find(|b| b["name"] == "DynamicOnlyBook")
+        .expect("DynamicOnlyBook in list_books");
+    assert_eq!(dynamic_only["constantTokens"].as_u64(), Some(0));
+
+    let book_meta_val = execute_world_info_engine_request(
+        WorldInfoEngineRequest::GetBookMeta {
+            book_name: "TokenBook".to_string(),
+        },
+        &fixture.world_info_engine,
+    )
+    .await
+    .expect("get_book_meta ipc");
+    assert_eq!(
+        book_meta_val["constantTokens"].as_u64(),
+        Some(expected_const_tokens as u64)
+    );
+
+    // `list_entries` IPC response must omit `extraRawJson`, while `get_entry` and internal
+    // Rust `engine.list_entries` preserve the lossless raw JSON blob.
+    let list_entries_val = execute_world_info_engine_request(
+        WorldInfoEngineRequest::ListEntries {
+            book_name: "TokenBook".to_string(),
+        },
+        &fixture.world_info_engine,
+    )
+    .await
+    .expect("list_entries ipc");
+    let entries = list_entries_val.as_array().expect("entries array");
+    assert_eq!(entries.len(), 4);
+    for entry in entries {
+        assert!(
+            entry.get("extraRawJson").is_none(),
+            "list_entries IPC must omit extraRawJson, got: {entry}"
+        );
+    }
+
+    let get_entry_val = execute_world_info_engine_request(
+        WorldInfoEngineRequest::GetEntry {
+            book_name: "TokenBook".to_string(),
+            uid: 1,
+        },
+        &fixture.world_info_engine,
+    )
+    .await
+    .expect("get_entry ipc");
+    let raw_blob = get_entry_val["extraRawJson"]
+        .as_str()
+        .expect("get_entry keeps extraRawJson");
+    assert!(raw_blob.contains("must-not-leak-in-list-entries"));
+
+    let internal_entries = fixture
+        .world_info_engine
+        .list_entries("TokenBook")
+        .await
+        .expect("internal list_entries");
+    assert!(
+        internal_entries
+            .iter()
+            .find(|e| e.uid == 1)
+            .expect("uid 1")
+            .extra_raw_json
+            .contains("must-not-leak-in-list-entries")
+    );
+
+    // Roundtripping an entry returned by `list_entries` (without `extraRawJson`) back into
+    // `upsert_entry` must backfill and preserve existing unknown ST fields in SQLite.
+    let mut roundtrip_entry: tt_domain::models::world_info::WorldEntry =
+        serde_json::from_value(entries[0].clone()).expect("deserialize list_entries item");
+    assert!(roundtrip_entry.extra_raw_json.is_empty());
+    roundtrip_entry.comment = "Const A Updated".to_string();
+    let upserted = execute_world_info_engine_request(
+        WorldInfoEngineRequest::UpsertEntry {
+            book_name: "TokenBook".to_string(),
+            entry: Box::new(roundtrip_entry),
+            expected_revision: None,
+        },
+        &fixture.world_info_engine,
+    )
+    .await
+    .expect("upsert_entry roundtrip");
+    assert_eq!(upserted["comment"].as_str(), Some("Const A Updated"));
+    assert!(
+        upserted["extraRawJson"]
+            .as_str()
+            .expect("backfilled extraRawJson")
+            .contains("must-not-leak-in-list-entries")
+    );
+}

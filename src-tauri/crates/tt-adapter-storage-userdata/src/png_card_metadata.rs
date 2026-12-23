@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
-use std::io::Cursor;
+use std::borrow::Cow;
+use std::io::{Cursor, Write};
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(test)]
@@ -11,7 +12,8 @@ use tt_adapter_storage_core::png_metadata::{
     CHUNK_TYPE_IEND, CHUNK_TYPE_ITXT, CHUNK_TYPE_ZTXT, read_next_png_chunk,
 };
 use tt_adapter_storage_core::png_metadata::{
-    PNG_SIGNATURE, read_preferred_text_chunk, replace_text_chunks, write_text_chunk,
+    PNG_SIGNATURE, read_preferred_text_chunk, replace_text_chunks, replace_text_chunks_with,
+    write_text_chunk,
 };
 pub use tt_adapter_storage_core::png_metadata::{TextChunk, read_text_chunks_from_png};
 use tt_domain::errors::DomainError;
@@ -132,12 +134,23 @@ pub fn write_character_data_to_png(
 ) -> Result<Vec<u8>, DomainError> {
     tracing::debug!("Writing character data to PNG");
 
-    let mut chunks = Vec::new();
-    write_text_chunk(&mut chunks, CHUNK_NAME_V2, &encode_base64(character_data));
-    if let Some(payload) = build_v3_payload(character_data) {
-        write_text_chunk(&mut chunks, CHUNK_NAME_V3, &payload);
-    }
-    replace_text_chunks(image_data, &[CHUNK_NAME_V2, CHUNK_NAME_V3], &chunks)
+    let v2_payload = encode_base64(character_data);
+    let v3_payload = build_v3_payload_or_reuse(character_data, &v2_payload);
+    let replacement_len = (12 + CHUNK_NAME_V2.len() + 1 + v2_payload.len())
+        + v3_payload
+            .as_ref()
+            .map_or(0, |payload| 12 + CHUNK_NAME_V3.len() + 1 + payload.len());
+    replace_text_chunks_with(
+        image_data,
+        &[CHUNK_NAME_V2, CHUNK_NAME_V3],
+        replacement_len,
+        |output| {
+            write_text_chunk(output, CHUNK_NAME_V2, &v2_payload);
+            if let Some(payload) = v3_payload.as_deref() {
+                write_text_chunk(output, CHUNK_NAME_V3, payload);
+            }
+        },
+    )
 }
 
 /// Strips embedded SillyTavern character metadata chunks (`chara` / `ccv3` across
@@ -187,11 +200,68 @@ fn decode_base64(data: &str) -> Result<String, DomainError> {
         .map_err(|e| DomainError::InvalidData(format!("Failed to convert from UTF-8: {}", e)))
 }
 
-fn build_v3_payload(character_data: &str) -> Option<String> {
+/// Zero-allocation `Write` sink that verifies whether serialized bytes equal `expected`
+/// byte-for-byte, letting already-compact V3 character cards reuse the V2 Base64 encoding
+/// without allocating a second JSON `Vec<u8>` or running Base64 twice.
+struct ByteEqualityWriter<'a> {
+    expected: &'a [u8],
+    pos: usize,
+    matched: bool,
+}
+
+impl<'a> ByteEqualityWriter<'a> {
+    fn new(expected: &'a [u8]) -> Self {
+        Self {
+            expected,
+            pos: 0,
+            matched: true,
+        }
+    }
+
+    fn is_exact_match(&self) -> bool {
+        self.matched && self.pos == self.expected.len()
+    }
+}
+
+impl Write for ByteEqualityWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.matched {
+            let end = self.pos.saturating_add(buf.len());
+            if end <= self.expected.len() && &self.expected[self.pos..end] == buf {
+                self.pos = end;
+            } else {
+                self.matched = false;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_v3_payload_or_reuse<'a>(
+    character_data: &str,
+    v2_payload: &'a str,
+) -> Option<Cow<'a, str>> {
     let mut card = JsonDocument::parse(character_data.as_bytes()).ok()?;
+    let already_v3 = card
+        .get_raw("spec")
+        .is_some_and(|raw| raw.get() == "\"chara_card_v3\"")
+        && card
+            .get_raw("spec_version")
+            .is_some_and(|raw| raw.get() == "\"3.0\"");
+    if already_v3 {
+        let mut eq = ByteEqualityWriter::new(character_data.as_bytes());
+        if serde_json::to_writer(&mut eq, &card).is_ok() && eq.is_exact_match() {
+            return Some(Cow::Borrowed(v2_payload));
+        }
+        return Some(Cow::Owned(encode_base64(card.to_vec())));
+    }
     card.set("spec", &Value::from("chara_card_v3"));
     card.set("spec_version", &Value::from("3.0"));
-    Some(encode_base64(card.to_vec()))
+    Some(Cow::Owned(encode_base64(card.to_vec())))
 }
 
 #[cfg(test)]
@@ -482,5 +552,43 @@ mod tests {
         let decoded = image::load_from_memory(&stripped).expect("valid PNG image");
         assert_eq!(decoded.width(), 1);
         assert_eq!(decoded.height(), 1);
+    }
+
+    #[test]
+    fn write_character_data_to_png_fast_path_is_byte_identical_for_compact_and_pretty_v3_and_v2() {
+        let base_png = build_minimal_png();
+
+        for (label, card_json) in [
+            (
+                "compact-v3",
+                r#"{"spec":"chara_card_v3","spec_version":"3.0","name":"Alya","data":{"nested":1}}"#,
+            ),
+            (
+                "pretty-v3",
+                "{\n  \"spec\": \"chara_card_v3\",\n  \"spec_version\": \"3.0\",\n  \"name\": \"Alya\"\n}",
+            ),
+            (
+                "compact-v2",
+                r#"{"spec":"chara_card_v2","spec_version":"2.0","name":"Alya"}"#,
+            ),
+        ] {
+            let actual = write_character_data_to_png(&base_png, card_json).expect(label);
+
+            // Reference implementation using explicit JsonDocument serialization + replace_text_chunks.
+            let mut card = super::JsonDocument::parse(card_json.as_bytes()).unwrap();
+            card.set("spec", &Value::from("chara_card_v3"));
+            card.set("spec_version", &Value::from("3.0"));
+            let mut expected_chunks = Vec::new();
+            write_text_chunk(&mut expected_chunks, "chara", &encode_base64(card_json));
+            write_text_chunk(&mut expected_chunks, "ccv3", &encode_base64(card.to_vec()));
+            let expected =
+                super::replace_text_chunks(&base_png, &["chara", "ccv3"], &expected_chunks)
+                    .unwrap();
+
+            assert_eq!(
+                actual, expected,
+                "write_character_data_to_png must remain byte-identical for {label}"
+            );
+        }
     }
 }

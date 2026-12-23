@@ -14,7 +14,6 @@ use crate::repositories::character_avatar_outbox::{
     avatar_stem, canonical_character_avatar, enqueue_pending_avatar_delete_in_tx,
     enqueue_pending_avatar_write_in_tx, ensure_no_pending_character_avatars_in_conn,
     next_character_revision_in_tx, raise_character_revision_watermark_in_tx,
-    wipe_character_ownership_in_tx,
 };
 use crate::repositories::character_card_codec::decode_character;
 use crate::repositories::{SqliteCharacterRepository, project_character_png_bytes_blocking};
@@ -96,7 +95,10 @@ pub(super) fn project_characters(
     })
 }
 
-fn disk_avatar_stat_fingerprint(characters_dir: &Path, stem: &str) -> Result<String, DomainError> {
+pub(super) fn disk_avatar_stat_fingerprint(
+    characters_dir: &Path,
+    stem: &str,
+) -> Result<String, DomainError> {
     let avatar_path = characters_dir.join(format!("{stem}.png"));
     match std::fs::symlink_metadata(&avatar_path) {
         Ok(meta) if meta.file_type().is_file() => {
@@ -147,10 +149,13 @@ pub(super) fn scan_characters_metadata(
     };
     ensure_no_pending_character_avatars_in_conn(conn, None)?;
 
+    // Uses covering index `idx_characters_sync_meta` so warm cache hits never touch table
+    // leaf pages or `full_card_json` overflow chains. SQLite triggers on `characters`
+    // auto-invalidate `sync_projection_meta_cache` on any row mutation, while `disk_sig`
+    // detects any out-of-band physical avatar PNG modification.
     let mut stmt = conn
         .prepare(
-            "SELECT avatar, revision, png_size, png_mtime_ms, updated_at_ms,
-                    LENGTH(CAST(full_card_json AS BLOB))
+            "SELECT avatar, revision, png_size, png_mtime_ms, updated_at_ms
              FROM characters
              ORDER BY avatar ASC",
         )
@@ -166,14 +171,13 @@ pub(super) fn scan_characters_metadata(
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
             ))
         })
         .map_err(|e| map_sqlite_error("Query scan projected characters metadata", e))?;
 
     let mut seen_rel_paths = BTreeSet::<String>::new();
     for row in rows {
-        let (avatar, revision, png_size, png_mtime_ms, updated_at_ms, card_len) =
+        let (avatar, revision, png_size, png_mtime_ms, updated_at_ms) =
             row.map_err(|e| map_sqlite_error("Read scan projected character row", e))?;
         let stem = avatar_stem(&avatar);
         if stem.is_empty() || !validate_path_segment(stem) {
@@ -190,8 +194,9 @@ pub(super) fn scan_characters_metadata(
         }
         let disk_sig = disk_avatar_stat_fingerprint(characters_dir, stem)?;
         let fingerprint = format!(
-            "char:v1:{avatar}:{revision}:{png_size}:{png_mtime_ms}:{updated_at_ms}:{card_len}:{disk_sig}"
+            "char:v2:{avatar}:{revision}:{png_size}:{png_mtime_ms}:{updated_at_ms}:{disk_sig}"
         );
+        let modified_ms = non_negative_ms(updated_at_ms.max(png_mtime_ms));
         let size_bytes = if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
             hit.projected_size
         } else {
@@ -201,20 +206,21 @@ pub(super) fn scan_characters_metadata(
             let bytes =
                 project_character_png_bytes_blocking(characters_dir, stem, &full_card_json)?;
             let len = bytes.len() as u64;
-            cache.record_computed(
+            cache.record_computed_with_handoff(
                 rel_path.clone(),
                 DOMAIN_CHARACTER,
                 avatar,
                 fingerprint,
-                &bytes,
+                bytes,
+                modified_ms,
+                Some(disk_sig),
             );
-            // `bytes` drops here immediately, keeping peak RAM O(1 avatar).
             len
         };
         entries.push(SyncProjectedEntry {
             relative_path: rel_path,
             size_bytes,
-            modified_ms: non_negative_ms(updated_at_ms.max(png_mtime_ms)),
+            modified_ms,
         });
     }
     Ok(())
@@ -360,13 +366,6 @@ pub(super) fn apply_character_upsert_in_tx(
         "Apply sync character row",
     )?;
 
-    // P1-01: Atomically wipe prior character script ownership, device-local approvals,
-    // seed state, and any legacy replace quarantine marker. Because `coalesce_sync_mutations`
-    // executes Character Upserts (priority 0) BEFORE ScriptScope Upserts (priority 1), any
-    // same-batch remote scripts are imported freshly right afterward without inheriting old
-    // device-local approvals.
-    wipe_character_ownership_in_tx(tx, stem)?;
-
     // P1-03: Durably queue pure avatar publication inside the SAME SQLite transaction so
     // any partial disk failure or crash after commit is recoverable on retry/restart and
     // blocks inconsistent projections until published.
@@ -402,10 +401,6 @@ pub(super) fn apply_character_delete_in_tx(
     tx.execute("DELETE FROM characters WHERE avatar = ?1", [&avatar])
         .map_err(|e| map_sqlite_error("Delete sync character row", e))?;
     let _ = raise_character_revision_watermark_in_tx(tx, existing_revision)?;
-
-    // P1-01: Wipe character scripts, approvals, seed state, and quarantine markers so a
-    // subsequent same-name character creation cannot inherit orphaned scripts or approvals.
-    wipe_character_ownership_in_tx(tx, stem)?;
 
     // P1-03: Durably queue disk avatar removal inside the SAME SQLite transaction.
     let _ = enqueue_pending_avatar_delete_in_tx(tx, &avatar, now_epoch_ms())?;

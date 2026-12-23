@@ -18,9 +18,80 @@ pub(super) fn encode_lower_hex(bytes: &[u8]) -> String {
 pub(super) const DOMAIN_WORLD_BOOK: &str = "world_book";
 pub(super) const DOMAIN_WORLD_L1: &str = "world_l1";
 pub(super) const DOMAIN_PRESET: &str = "preset";
-pub(super) const DOMAIN_SCRIPT_SCOPE: &str = "script_scope";
 pub(super) const DOMAIN_CHAT_STATE: &str = "chat_state";
 pub(super) const DOMAIN_CHARACTER: &str = "character";
+pub(super) const DOMAIN_CHAT: &str = "chat";
+pub(super) const DOMAIN_SETTINGS_CORE: &str = "settings_core";
+
+const MAX_SESSION_HANDOFF_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SESSION_HANDOFF_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(super) struct SessionHandoffEntry {
+    pub(super) bytes: Vec<u8>,
+    pub(super) modified_ms: u64,
+    pub(super) disk_sig: Option<String>,
+}
+
+/// Bounded one-shot scan-to-upload handoff buffer storing freshly-projected payloads
+/// computed on metadata cache misses during `scan_selected_metadata`, avoiding double
+/// projection when `read_projected_file` immediately uploads the modified file.
+///
+/// Safety guarantees:
+/// - Strictly gated by `mutation_epoch`: any SQLite write invalidates the entire buffer.
+/// - Characters additionally verify live `disk_sig` before serving.
+/// - Consumed via `remove()` on hit and cleared completely when the sync session finishes,
+///   retaining 0 idle bytes between sync runs.
+#[derive(Default)]
+pub(super) struct SessionHandoffCache {
+    epoch: u64,
+    total_bytes: usize,
+    entries: HashMap<String, SessionHandoffEntry>,
+}
+
+impl SessionHandoffCache {
+    pub(super) fn replace_for_epoch(
+        &mut self,
+        epoch: u64,
+        entries: HashMap<String, SessionHandoffEntry>,
+        total_bytes: usize,
+    ) {
+        self.epoch = epoch;
+        self.entries = entries;
+        self.total_bytes = total_bytes;
+    }
+
+    pub(super) fn take_if_valid(
+        &mut self,
+        current_epoch: u64,
+        relative_path: &str,
+        expected_disk_sig: Option<&str>,
+    ) -> Option<SessionHandoffEntry> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.epoch != current_epoch {
+            self.clear();
+            return None;
+        }
+        let matches_disk = self
+            .entries
+            .get(relative_path)
+            .is_some_and(|entry| entry.disk_sig.as_deref() == expected_disk_sig);
+        if !matches_disk {
+            return None;
+        }
+        let entry = self.entries.remove(relative_path)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len());
+        Some(entry)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.epoch = 0;
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedProjectionEntry {
@@ -56,6 +127,8 @@ pub(super) struct ProjectionScanStats {
 pub(super) struct ProjectionScanCache {
     existing: HashMap<String, CachedProjectionEntry>,
     pending_updates: Vec<ProjectionCacheUpdate>,
+    handoff_entries: HashMap<String, SessionHandoffEntry>,
+    handoff_bytes: usize,
     hits: usize,
     misses: usize,
 }
@@ -94,6 +167,8 @@ impl ProjectionScanCache {
         Ok(Self {
             existing,
             pending_updates: Vec::new(),
+            handoff_entries: HashMap::new(),
+            handoff_bytes: 0,
             hits: 0,
             misses: 0,
         })
@@ -137,6 +212,64 @@ impl ProjectionScanCache {
         });
     }
 
+    /// Records a computed payload both in persistent `sync_projection_meta_cache` AND (when
+    /// within bounded budget) in the one-shot scan-to-upload handoff map so the immediately
+    /// following `read_projected_file` avoids re-serializing the freshly-changed file.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_computed_with_handoff(
+        &mut self,
+        relative_path: String,
+        domain: &'static str,
+        scope_key: String,
+        source_fingerprint: String,
+        bytes: Vec<u8>,
+        modified_ms: u64,
+        disk_sig: Option<String>,
+    ) {
+        self.record_computed(
+            relative_path.clone(),
+            domain,
+            scope_key,
+            source_fingerprint,
+            &bytes,
+        );
+        let len = bytes.len();
+        if len <= MAX_SESSION_HANDOFF_ENTRY_BYTES
+            && self.handoff_bytes.saturating_add(len) <= MAX_SESSION_HANDOFF_TOTAL_BYTES
+        {
+            self.handoff_bytes += len;
+            self.handoff_entries.insert(
+                relative_path,
+                SessionHandoffEntry {
+                    bytes,
+                    modified_ms,
+                    disk_sig,
+                },
+            );
+        }
+    }
+
+    /// Records a size-only metadata computation (e.g. `chats`, computed directly in SQL via
+    /// `SUM(LENGTH(...))` without materializing full JSONL bytes).
+    pub(super) fn record_computed_size_only(
+        &mut self,
+        relative_path: String,
+        domain: &'static str,
+        scope_key: String,
+        source_fingerprint: String,
+        projected_size: u64,
+    ) {
+        self.pending_updates.push(ProjectionCacheUpdate {
+            relative_path,
+            domain,
+            scope_key,
+            source_fingerprint,
+            projected_size,
+            projected_sha256: String::new(),
+            is_omitted: false,
+        });
+    }
+
     pub(super) fn record_omitted(
         &mut self,
         relative_path: String,
@@ -155,13 +288,22 @@ impl ProjectionScanCache {
         });
     }
 
-    pub(super) fn into_parts(self) -> (Vec<ProjectionCacheUpdate>, ProjectionScanStats) {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        Vec<ProjectionCacheUpdate>,
+        ProjectionScanStats,
+        HashMap<String, SessionHandoffEntry>,
+        usize,
+    ) {
         (
             self.pending_updates,
             ProjectionScanStats {
                 hits: self.hits,
                 misses: self.misses,
             },
+            self.handoff_entries,
+            self.handoff_bytes,
         )
     }
 }
@@ -173,18 +315,27 @@ impl ProjectionScanCache {
 /// database reopen occurred since the read snapshot began, backfill is skipped cleanly so a
 /// concurrent write + trigger invalidation can never be overwritten with stale cache rows.
 /// Never fails a read-only sync scan if the database is quarantined or temporarily busy.
+///
+/// Returns `Some(post_epoch)` when the snapshot remained clean through persistence (yielding
+/// `expected_mutation_epoch` when `updates` is empty, or `expected_mutation_epoch + 1` after
+/// the backfill write transaction increments `mutation_epoch`), or `None` when concurrent
+/// mutations or write errors invalidated the snapshot.
 pub(super) fn persist_projection_cache_updates(
     library: &SqliteLibrary,
     expected_mutation_epoch: u64,
     updates: &[ProjectionCacheUpdate],
-) {
-    if updates.is_empty() || library.mutation_epoch() != expected_mutation_epoch {
-        return;
+) -> Option<u64> {
+    if updates.is_empty() {
+        return (library.mutation_epoch() == expected_mutation_epoch)
+            .then_some(expected_mutation_epoch);
+    }
+    if library.mutation_epoch() != expected_mutation_epoch {
+        return None;
     }
     let now = now_epoch_ms();
     let result = library.with_tx(|tx| {
         if library.mutation_epoch() != expected_mutation_epoch {
-            return Ok(());
+            return Ok(false);
         }
         for update in updates {
             exec(
@@ -206,12 +357,17 @@ pub(super) fn persist_projection_cache_updates(
                 "Persist sync_projection_meta_cache entry",
             )?;
         }
-        Ok(())
+        Ok(true)
     });
-    if let Err(error) = result {
-        tracing::debug!(
-            updates = updates.len(),
-            "Skipped best-effort sync_projection_meta_cache backfill: {error}"
-        );
+    match result {
+        Ok(true) => Some(expected_mutation_epoch.wrapping_add(1)),
+        Ok(false) => None,
+        Err(error) => {
+            tracing::debug!(
+                updates = updates.len(),
+                "Skipped best-effort sync_projection_meta_cache backfill: {error}"
+            );
+            None
+        }
     }
 }

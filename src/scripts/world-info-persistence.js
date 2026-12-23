@@ -23,9 +23,14 @@ import {
 
 export const WORLD_INFO_CONFLICT_CODE = 'world_info_conflict';
 const MAX_CLEAN_WORLD_INFO_CACHE_BOOKS = 16;
+/** Approximate char-unit budget (~48 MB UTF-16) for clean resident worldbooks. */
+const MAX_CLEAN_WORLD_INFO_CACHE_BYTES = 24 * 1024 * 1024;
+const ESTIMATED_WORLD_ENTRY_OVERHEAD = 256;
 
 /** Working documents, including edits awaiting persistence. API reads still read disk. */
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
+/** Approximate estimated char-unit size keyed by cached document object (GC-tracked, zero drift). */
+const worldInfoCacheSizes = new WeakMap();
 /** Lazily captured pre-mutation full-document baseline per book while saves/conflicts are active. */
 const committedDocs = new Map();
 const reads = new Map();
@@ -213,6 +218,74 @@ function resolveExpectedRevisionForEntry(name, entry) {
     return getTrackedWorldInfoRevision(name);
 }
 
+function estimateStringListLength(list) {
+    if (!Array.isArray(list)) return 0;
+    let total = 0;
+    for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (typeof item === 'string') {
+            total += item.length;
+        }
+    }
+    return total;
+}
+
+function estimateWorldEntrySize(entry) {
+    if (!entry || typeof entry !== 'object') return 0;
+    let size = ESTIMATED_WORLD_ENTRY_OVERHEAD;
+    if (typeof entry.content === 'string') size += entry.content.length;
+    if (typeof entry.comment === 'string') size += entry.comment.length;
+    if (typeof entry.outletName === 'string') size += entry.outletName.length;
+    if (typeof entry.group === 'string') size += entry.group.length;
+    if (typeof entry.name === 'string') size += entry.name.length;
+    size += estimateStringListLength(entry.key);
+    size += estimateStringListLength(entry.keysecondary);
+    size += estimateStringListLength(entry.keys);
+    size += estimateStringListLength(entry.secondary_keys);
+    size += estimateStringListLength(entry.triggers);
+    size += estimateStringListLength(entry.decorators);
+    return size;
+}
+
+function estimateWorldEntriesCollectionSize(entries) {
+    if (!entries || typeof entries !== 'object') return 0;
+    let size = 0;
+    if (Array.isArray(entries)) {
+        for (let i = 0; i < entries.length; i++) {
+            size += estimateWorldEntrySize(entries[i]);
+        }
+        return size;
+    }
+    for (const key of Object.keys(entries)) {
+        size += key.length + estimateWorldEntrySize(entries[key]);
+    }
+    return size;
+}
+
+function estimateWorldInfoDocumentSize(doc) {
+    if (!doc || typeof doc !== 'object') return 0;
+    let size = 64;
+    if (typeof doc.name === 'string') size += doc.name.length;
+    size += estimateWorldEntriesCollectionSize(doc.entries);
+    if (doc.originalData && typeof doc.originalData === 'object') {
+        if (typeof doc.originalData.name === 'string') size += doc.originalData.name.length;
+        size += estimateWorldEntriesCollectionSize(doc.originalData.entries);
+    }
+    return size;
+}
+
+function getWorldInfoCacheEntrySize(name) {
+    if (!worldInfoCache.has(name)) return 0;
+    const doc = Map.prototype.get.call(worldInfoCache, name);
+    if (!doc || typeof doc !== 'object') return 0;
+    let size = worldInfoCacheSizes.get(doc);
+    if (size === undefined) {
+        size = estimateWorldInfoDocumentSize(doc);
+        worldInfoCacheSizes.set(doc, size);
+    }
+    return size;
+}
+
 function touchWorldInfoCacheKey(name) {
     if (!worldInfoCache.has(name)) return;
     const raw = Map.prototype.get.call(worldInfoCache, name);
@@ -223,6 +296,13 @@ function touchWorldInfoCacheKey(name) {
 function setWorldInfoCacheEntry(name, value) {
     worldInfoCache.delete(name);
     worldInfoCache.set(name, value);
+    if (value && typeof value === 'object') {
+        worldInfoCacheSizes.set(value, estimateWorldInfoDocumentSize(value));
+    }
+}
+
+function deleteWorldInfoCacheEntry(name) {
+    worldInfoCache.delete(name);
 }
 
 function ensureCommittedDocBaseline(name) {
@@ -257,28 +337,36 @@ function isWorldInfoCacheEntryProtected(name) {
 }
 
 function evictCleanWorldInfoCacheIfNeeded() {
-    if (worldInfoCache.size <= MAX_CLEAN_WORLD_INFO_CACHE_BOOKS) {
+    if (worldInfoCache.size <= 1) {
         return;
     }
     let cleanCount = 0;
+    let cleanBytes = 0;
     for (const key of worldInfoCache.keys()) {
         if (!isWorldInfoCacheDirtyOrInFlight(key)) {
             cleanCount++;
+            cleanBytes += getWorldInfoCacheEntrySize(key);
         }
     }
-    if (cleanCount <= MAX_CLEAN_WORLD_INFO_CACHE_BOOKS) {
+    const needsEviction = () => (
+        cleanCount > MAX_CLEAN_WORLD_INFO_CACHE_BOOKS
+        || (cleanCount > 1 && cleanBytes > MAX_CLEAN_WORLD_INFO_CACHE_BYTES)
+    );
+    if (!needsEviction()) {
         return;
     }
     for (const key of worldInfoCache.keys()) {
-        if (cleanCount <= MAX_CLEAN_WORLD_INFO_CACHE_BOOKS) {
+        if (!needsEviction()) {
             break;
         }
         if (isWorldInfoCacheEntryProtected(key)) {
             continue;
         }
-        worldInfoCache.delete(key);
+        const entrySize = getWorldInfoCacheEntrySize(key);
+        deleteWorldInfoCacheEntry(key);
         committedDocs.delete(key);
         cleanCount--;
+        cleanBytes = Math.max(0, cleanBytes - entrySize);
     }
 }
 
@@ -1151,7 +1239,7 @@ export function discardWorldInfoDocument(name) {
     name = String(name ?? '');
     pendingQueues.delete(name);
     reads.delete(name);
-    worldInfoCache.delete(name);
+    deleteWorldInfoCacheEntry(name);
     committedDocs.delete(name);
     conflictedBooks.delete(name);
     clearTrackedWorldInfoRevision(name);
@@ -1168,7 +1256,7 @@ export function reconcileExternalWorldInfoWrite(bookName, nextRevision = undefin
     if (name === '') return;
     pendingQueues.delete(name);
     reads.delete(name);
-    worldInfoCache.delete(name);
+    deleteWorldInfoCacheEntry(name);
     committedDocs.delete(name);
     conflictedBooks.delete(name);
     if (typeof nextRevision === 'number' && Number.isSafeInteger(nextRevision) && nextRevision >= 0) {

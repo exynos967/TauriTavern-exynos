@@ -12,7 +12,6 @@ use tt_adapter_storage_core::sqlite::{PRESETS_REVISION_WATERMARK_KEY, SqliteLibr
 use tt_domain::errors::DomainError;
 use tt_domain::models::persona::Personas;
 use tt_domain::models::settings::ChatBackupSettings;
-use tt_domain::models::settings::revision::MAX_VARIABLE_PAYLOAD_BYTES;
 use tt_ports::repositories::chat_commit_repository::{
     ChatCommitOperation, ChatCommitRepository, ChatCommitTarget,
 };
@@ -1418,10 +1417,7 @@ fn scan_selected_metadata_and_on_demand_read_match_full_projection_byte_for_byte
 }
 
 #[test]
-fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and_rejects_tampering()
-{
-    use tt_domain::models::script::compute_script_sha256;
-
+fn mcp_zero_fork_sync_round_trip_under_extensions_store_prefix() {
     let src_temp = tempfile::tempdir().expect("src tempdir");
     let dst_temp = tempfile::tempdir().expect("dst tempdir");
     let src_lib = SqliteLibrary::open(src_temp.path()).expect("open src sqlite");
@@ -1429,35 +1425,8 @@ fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and
     let src_proj = SqliteSyncProjection::new(Arc::clone(&src_lib));
     let dst_proj = SqliteSyncProjection::new(Arc::clone(&dst_lib));
 
-    let global_code_v1 = "console.log('hello global v1');";
-    let global_sha_v1 = compute_script_sha256(global_code_v1);
-    let preset_owner = "My:Preset / 中文 V1";
-    let preset_code = "return 42;";
-    let preset_sha = compute_script_sha256(preset_code);
-    let char_owner = "Seraphina";
-
-    // Seed global script (approved on source), nested preset folder+script with special chars in owner_id,
-    // empty seeded character scope (must still sync seeded_at_ms!), and MCP registration+catalog.
     src_lib
         .with_tx(|tx| {
-            tx.execute(
-                "INSERT INTO scripts (
-                    scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
-                    content, content_sha256, approved_sha256, info, button_enabled,
-                    buttons_json, data_json, export_with_json, display_order, updated_at_ms
-                 ) VALUES
-                    ('global', '', 'g1', NULL, 0, 'Global Helper', 1, ?1, ?2, ?2, 'info', 1, '[{\"name\":\"Run\",\"visible\":true}]', '{\"counter\":1}', '{\"data\":true,\"button\":true}', 0, 5000),
-                    ('preset', ?3, 'folder-1', NULL, 1, 'Tools', 1, '', '', NULL, '', 1, '[]', '{}', '{\"data\":true,\"button\":true}', 0, 5100),
-                    ('preset', ?3, 'p1', 'folder-1', 0, 'Preset Tool', 1, ?4, ?5, ?5, '', 1, '[]', '{\"k\":\"v\"}', '{\"data\":true,\"button\":true}', 1, 5200)",
-                params![global_code_v1, global_sha_v1, preset_owner, preset_code, preset_sha],
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed src scripts", e))?;
-            tx.execute(
-                "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-                 VALUES ('character', ?1, 5300)",
-                params![char_owner],
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed src seed state", e))?;
             tx.execute(
                 "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
                  VALUES ('srv-zero-fork', '{\"id\":\"srv-zero-fork\",\"name\":\"ZeroFork\"}', '{\"tools\":[\"search\"]}', 5400)",
@@ -1478,8 +1447,8 @@ fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and
         .project_selected(&ext_store_only, true)
         .expect("project extensions.store");
     assert_eq!(scanned.len(), projected.len());
-    // 3 script scopes (global, preset, character) + 2 MCP files (registration + catalog) = 5 files.
-    assert_eq!(projected.len(), 5);
+    // 2 MCP files (registration + catalog).
+    assert_eq!(projected.len(), 2);
 
     for entry in &scanned {
         let on_demand = src_proj
@@ -1488,13 +1457,6 @@ fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and
             .expect("entry exists");
         assert_eq!(on_demand.bytes.len() as u64, entry.size_bytes);
         assert_eq!(on_demand.modified_ms, entry.modified_ms);
-        // Never leak source device `approved_sha256` into synced payloads.
-        let text = std::str::from_utf8(&on_demand.bytes).expect("utf8 json");
-        assert!(
-            !text.contains("approvedSha256") && !text.contains("approved_sha256"),
-            "sync payload must never contain device-local approval field: {}",
-            entry.relative_path
-        );
     }
 
     // Apply onto fresh receiver in reverse order (ensuring MCP catalog before registration works!).
@@ -1509,43 +1471,7 @@ fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and
         .collect();
     dst_proj
         .apply_mutations(&mutations, true)
-        .expect("apply synced scripts + mcp on receiver");
-
-    let read_approval = |lib: &SqliteLibrary,
-                         scope: &str,
-                         owner: &str,
-                         id: &str|
-     -> Option<String> {
-        lib.with_read(|conn| {
-            conn.query_row(
-                "SELECT approved_sha256 FROM scripts WHERE scope_kind = ?1 AND owner_id = ?2 AND id = ?3",
-                params![scope, owner, id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read approval", e))
-        })
-        .unwrap()
-        .flatten()
-    };
-
-    // Receiver MUST NOT inherit source approvals (`approved_sha256` must be None).
-    assert_eq!(read_approval(&dst_lib, "global", "", "g1"), None);
-    assert_eq!(read_approval(&dst_lib, "preset", preset_owner, "p1"), None);
-
-    // Character seed-only scope was preserved on receiver.
-    let char_seeded: Option<i64> = dst_lib
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT seeded_at_ms FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = ?1",
-                params![char_owner],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read seed", e))
-        })
-        .unwrap();
-    assert_eq!(char_seeded, Some(5300));
+        .expect("apply synced mcp on receiver");
 
     // MCP registration + catalog both landed cleanly.
     let mcp_row: (String, Option<String>) = dst_lib
@@ -1560,128 +1486,6 @@ fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and
         .unwrap();
     assert!(mcp_row.0.contains("ZeroFork"));
     assert_eq!(mcp_row.1.as_deref(), Some(r#"{"tools":["search"]}"#));
-
-    // Approve `g1` locally on receiver, then sync a metadata-only update (data changed, code unchanged):
-    // local approval MUST be preserved.
-    dst_lib
-        .with_tx(|tx| {
-            tx.execute(
-                "UPDATE scripts SET approved_sha256 = ?1 WHERE scope_kind = 'global' AND owner_id = '' AND id = 'g1'",
-                params![global_sha_v1],
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("approve g1", e))?;
-            Ok(())
-        })
-        .unwrap();
-    src_lib
-        .with_tx(|tx| {
-            tx.execute(
-                "UPDATE scripts SET data_json = '{\"counter\":2}', updated_at_ms = 6000
-                 WHERE scope_kind = 'global' AND owner_id = '' AND id = 'g1'",
-                [],
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("bump data", e))?;
-            Ok(())
-        })
-        .unwrap();
-    let global_v1_meta_update = src_proj
-        .read_projected_file(
-            "_tauritavern/extension-store/.tauritavern/scripts/global.json",
-            true,
-        )
-        .unwrap()
-        .expect("global file");
-    dst_proj
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: global_v1_meta_update.relative_path,
-                bytes: global_v1_meta_update.bytes,
-                modified_ms: global_v1_meta_update.modified_ms,
-            }],
-            true,
-        )
-        .unwrap();
-    assert_eq!(
-        read_approval(&dst_lib, "global", "", "g1"),
-        Some(global_sha_v1.clone()),
-        "metadata-only sync must keep local approval when script content is unchanged"
-    );
-
-    // Now change script source code on source and sync: receiver approval MUST be cleared!
-    let global_code_v2 = "console.log('changed code v2');";
-    let global_sha_v2 = compute_script_sha256(global_code_v2);
-    src_lib
-        .with_tx(|tx| {
-            tx.execute(
-                "UPDATE scripts SET content = ?1, content_sha256 = ?2, updated_at_ms = 7000
-                 WHERE scope_kind = 'global' AND owner_id = '' AND id = 'g1'",
-                params![global_code_v2, global_sha_v2],
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("change code", e))?;
-            Ok(())
-        })
-        .unwrap();
-    let global_v2 = src_proj
-        .read_projected_file(
-            "_tauritavern/extension-store/.tauritavern/scripts/global.json",
-            true,
-        )
-        .unwrap()
-        .expect("global v2");
-    dst_proj
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: global_v2.relative_path,
-                bytes: global_v2.bytes,
-                modified_ms: global_v2.modified_ms,
-            }],
-            true,
-        )
-        .unwrap();
-    assert_eq!(
-        read_approval(&dst_lib, "global", "", "g1"),
-        None,
-        "code change must invalidate local approval"
-    );
-
-    // Tampered ownerId hash mismatch must fail fast without mutating SQLite.
-    let preset_path = format!(
-        "_tauritavern/extension-store/.tauritavern/scripts/preset/{}.json",
-        sha256_hex(preset_owner.as_bytes())
-    );
-    let tampered = br#"{"version":1,"scopeKind":"preset","ownerId":"DifferentOwner","scripts":[]}"#;
-    assert!(matches!(
-        dst_proj.apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: preset_path.clone(),
-                bytes: tampered.to_vec(),
-                modified_ms: 8000,
-            }],
-            true,
-        ),
-        Err(DomainError::InvalidData(_))
-    ));
-
-    // Mirror delete clears scoped scripts + seed state cleanly.
-    dst_proj
-        .apply_mutations(
-            &[SyncProjectedMutation::Delete {
-                relative_path: preset_path,
-            }],
-            true,
-        )
-        .unwrap();
-    let preset_count: i64 = dst_lib
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'preset' AND owner_id = ?1",
-                params![preset_owner],
-                |r| r.get(0),
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count preset", e))
-        })
-        .unwrap();
-    assert_eq!(preset_count, 0);
 }
 
 #[test]
@@ -1783,367 +1587,6 @@ fn legacy_api_id_preset_upsert_deduplicates_delete_prevents_resurrection_and_exp
     assert_eq!(read_preset_watermark(&lib), Some(16));
     export_user_structured_files(&lib, temp.path(), false, |_| Ok(Personas::default()))
         .expect("structured export remains clean after recreate");
-}
-
-#[test]
-fn scripts_sync_edge_cases_validation_tree_seed_clearing_owner_normalization_and_path_guards() {
-    use tt_domain::models::script::compute_script_sha256;
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
-    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
-
-    let valid_hash = sha256_hex(b"OwnerOne");
-    let global_path = "_tauritavern/extension-store/.tauritavern/scripts/global.json";
-    let preset_path =
-        format!("_tauritavern/extension-store/.tauritavern/scripts/preset/{valid_hash}.json");
-    let char_path =
-        format!("_tauritavern/extension-store/.tauritavern/scripts/character/{valid_hash}.json");
-
-    // 1. `owns_sync_path` accepts valid 64-char lowercase hex and rejects uppercase / bad lengths / non-hex.
-    assert!(projection.owns_sync_path(global_path));
-    assert!(projection.owns_sync_path(&preset_path));
-    assert!(projection.owns_sync_path(&char_path));
-    for invalid in [
-        format!(
-            "_tauritavern/extension-store/.tauritavern/scripts/preset/{}.json",
-            valid_hash.to_uppercase()
-        ),
-        format!(
-            "_tauritavern/extension-store/.tauritavern/scripts/character/{}.json",
-            &valid_hash[..63]
-        ),
-        format!(
-            "_tauritavern/extension-store/.tauritavern/scripts/preset/{}0.json",
-            valid_hash
-        ),
-        format!(
-            "_tauritavern/extension-store/.tauritavern/scripts/character/{}g.json",
-            &valid_hash[..63]
-        ),
-        "_tauritavern/extension-store/.tauritavern/scripts/preset/.json".to_string(),
-        format!(
-            "_tauritavern/extension-store/.tauritavern/scripts/preset/nested/{valid_hash}.json"
-        ),
-    ] {
-        assert!(
-            !projection.owns_sync_path(&invalid),
-            "expected owns_sync_path false for {invalid}"
-        );
-    }
-
-    // 2. Protocol header validation: bad version, scope mismatch, global non-empty ownerId,
-    //    and empty ownerId for preset/character.
-    let bad_headers: Vec<(&str, serde_json::Value)> = vec![
-        (
-            global_path,
-            serde_json::json!({ "version": 2, "scopeKind": "global", "ownerId": "", "scripts": [] }),
-        ),
-        (
-            global_path,
-            serde_json::json!({ "version": 1, "scopeKind": "preset", "ownerId": "", "scripts": [] }),
-        ),
-        (
-            global_path,
-            serde_json::json!({ "version": 1, "scopeKind": "global", "ownerId": "forbidden", "scripts": [] }),
-        ),
-        (
-            &preset_path,
-            serde_json::json!({ "version": 1, "scopeKind": "character", "ownerId": "OwnerOne", "scripts": [] }),
-        ),
-        (
-            &preset_path,
-            serde_json::json!({ "version": 1, "scopeKind": "preset", "ownerId": "   ", "scripts": [] }),
-        ),
-        (
-            &char_path,
-            serde_json::json!({ "version": 1, "scopeKind": "character", "ownerId": "", "scripts": [] }),
-        ),
-    ];
-    for (path, body) in bad_headers {
-        let bytes = serde_json::to_vec(&body).unwrap();
-        assert!(
-            matches!(
-                apply_single_upsert(&projection, path, &bytes, 1_000),
-                Err(DomainError::InvalidData(_))
-            ),
-            "expected InvalidData for header payload {body} on {path}"
-        );
-    }
-
-    // 3. Oversized variable payload rejection (> MAX_VARIABLE_PAYLOAD_BYTES).
-    let oversized_doc = serde_json::json!({
-        "version": 1,
-        "scopeKind": "global",
-        "ownerId": "",
-        "scripts": [{
-            "id": "too-big",
-            "name": "Huge Vars",
-            "content": "1;",
-            "data": { "blob": "x".repeat(MAX_VARIABLE_PAYLOAD_BYTES + 64) }
-        }]
-    });
-    assert!(matches!(
-        apply_single_upsert(
-            &projection,
-            global_path,
-            &serde_json::to_vec(&oversized_doc).unwrap(),
-            1_100
-        ),
-        Err(DomainError::InvalidData(_))
-    ));
-
-    // 4. Invalid script trees: cycle, self-parent, missing parent, non-folder parent, duplicate id.
-    let invalid_trees = vec![
-        serde_json::json!([
-            { "id": "f1", "parentId": "f2", "isFolder": true, "name": "F1" },
-            { "id": "f2", "parentId": "f1", "isFolder": true, "name": "F2" }
-        ]),
-        serde_json::json!([
-            { "id": "f1", "parentId": "f1", "isFolder": true, "name": "Self" }
-        ]),
-        serde_json::json!([
-            { "id": "s1", "parentId": "missing-folder", "isFolder": false, "name": "Orphan" }
-        ]),
-        serde_json::json!([
-            { "id": "s1", "isFolder": false, "name": "Leaf" },
-            { "id": "s2", "parentId": "s1", "isFolder": false, "name": "ChildOfLeaf" }
-        ]),
-        serde_json::json!([
-            { "id": "dup", "isFolder": false, "name": "First" },
-            { "id": "dup", "isFolder": false, "name": "Second" }
-        ]),
-    ];
-    for scripts in invalid_trees {
-        let body = serde_json::json!({
-            "version": 1,
-            "scopeKind": "global",
-            "ownerId": "",
-            "scripts": scripts,
-        });
-        assert!(
-            matches!(
-                apply_single_upsert(
-                    &projection,
-                    global_path,
-                    &serde_json::to_vec(&body).unwrap(),
-                    1_200
-                ),
-                Err(DomainError::InvalidData(_))
-            ),
-            "expected InvalidData for invalid script tree {body}"
-        );
-    }
-
-    // 5. `script_scope_seed_state` clearing (`seededAtMs: null`) and full Delete of `character` & `global`.
-    let char_seeded_doc = serde_json::json!({
-        "version": 1,
-        "scopeKind": "character",
-        "ownerId": "OwnerOne",
-        "seededAtMs": 5000,
-        "scripts": [{ "id": "c1", "name": "CharScript", "content": "console.log(1);" }]
-    });
-    let global_seeded_doc = serde_json::json!({
-        "version": 1,
-        "scopeKind": "global",
-        "ownerId": "",
-        "seededAtMs": 4000,
-        "scripts": [{ "id": "g1", "name": "GlobalScript", "content": "console.log(2);" }]
-    });
-    apply_single_upsert(
-        &projection,
-        &char_path,
-        &serde_json::to_vec(&char_seeded_doc).unwrap(),
-        5_000,
-    )
-    .unwrap();
-    apply_single_upsert(
-        &projection,
-        global_path,
-        &serde_json::to_vec(&global_seeded_doc).unwrap(),
-        4_000,
-    )
-    .unwrap();
-
-    let count_scope_rows = |scope: &str| -> (i64, i64) {
-        lib.with_read(|conn| {
-            let scripts: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM scripts WHERE scope_kind = ?1",
-                    [scope],
-                    |r| r.get(0),
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("cnt scripts", e))?;
-            let seeds: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = ?1",
-                    [scope],
-                    |r| r.get(0),
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("cnt seeds", e))?;
-            Ok((scripts, seeds))
-        })
-        .unwrap()
-    };
-    assert_eq!(count_scope_rows("character"), (1, 1));
-    assert_eq!(count_scope_rows("global"), (1, 1));
-
-    // Upserting `seededAtMs: null` clears `script_scope_seed_state` while keeping scripts intact.
-    let char_unseeded_doc = serde_json::json!({
-        "version": 1,
-        "scopeKind": "character",
-        "ownerId": "OwnerOne",
-        "seededAtMs": null,
-        "scripts": [{ "id": "c1", "name": "CharScript", "content": "console.log(1);" }]
-    });
-    apply_single_upsert(
-        &projection,
-        &char_path,
-        &serde_json::to_vec(&char_unseeded_doc).unwrap(),
-        5_500,
-    )
-    .unwrap();
-    assert_eq!(count_scope_rows("character"), (1, 0));
-
-    // Re-seed character then delete both `character` and `global`: removes both tables cleanly.
-    apply_single_upsert(
-        &projection,
-        &char_path,
-        &serde_json::to_vec(&char_seeded_doc).unwrap(),
-        5_600,
-    )
-    .unwrap();
-    assert_eq!(count_scope_rows("character"), (1, 1));
-    projection
-        .apply_mutations(
-            &[
-                SyncProjectedMutation::Delete {
-                    relative_path: char_path,
-                },
-                SyncProjectedMutation::Delete {
-                    relative_path: global_path.to_string(),
-                },
-            ],
-            true,
-        )
-        .unwrap();
-    assert_eq!(count_scope_rows("character"), (0, 0));
-    assert_eq!(count_scope_rows("global"), (0, 0));
-
-    // 6. Owner normalization consistency: rows whose stored `owner_id` had surrounding whitespace
-    //    must project/read identically under normalized hash, heal on upsert without leaving
-    //    orphaned duplicates, and delete completely.
-    let padded_preset_code = "return 'padded';";
-    let padded_preset_sha = compute_script_sha256(padded_preset_code);
-    lib.with_tx(|tx| {
-        tx.execute(
-            "INSERT INTO scripts (
-                scope_kind, owner_id, id, name, content, content_sha256,
-                approved_sha256, updated_at_ms
-             ) VALUES
-                ('preset', '  PaddedPreset  ', 'p1', 'Padded', ?1, ?2, ?2, 6000),
-                ('character', '  PaddedChar  ', 'c1', 'PaddedC', '1;', 'h', NULL, 6100)",
-            params![padded_preset_code, padded_preset_sha],
-        )
-        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed padded scripts", e))?;
-        tx.execute(
-            "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-             VALUES ('preset', '  PaddedPreset  ', 6000), ('character', '  PaddedChar  ', 6100)",
-            [],
-        )
-        .map_err(|e| {
-            tt_adapter_storage_core::sqlite::map_sqlite_error("seed padded seed_state", e)
-        })?;
-        Ok(())
-    })
-    .unwrap();
-
-    let norm_preset_path = format!(
-        "_tauritavern/extension-store/.tauritavern/scripts/preset/{}.json",
-        sha256_hex(b"PaddedPreset")
-    );
-    let norm_char_path = format!(
-        "_tauritavern/extension-store/.tauritavern/scripts/character/{}.json",
-        sha256_hex(b"PaddedChar")
-    );
-
-    let projected = projection
-        .project_selected(&|rel| rel.contains("/scripts/"), true)
-        .unwrap();
-    let scanned = projection
-        .scan_selected_metadata(&|rel| rel.contains("/scripts/"), true)
-        .unwrap();
-    assert_eq!(projected.len(), 2);
-    assert_eq!(scanned.len(), 2);
-    for expected_path in [&norm_preset_path, &norm_char_path] {
-        let proj_file = projected
-            .iter()
-            .find(|f| f.relative_path == *expected_path)
-            .expect("projected normalized owner path");
-        let on_demand = projection
-            .read_projected_file(expected_path, true)
-            .unwrap()
-            .expect("on-demand read for normalized owner path");
-        assert_eq!(on_demand.bytes, proj_file.bytes);
-        let parsed: serde_json::Value = serde_json::from_slice(&on_demand.bytes).unwrap();
-        assert_eq!(
-            parsed["ownerId"].as_str().unwrap().trim(),
-            parsed["ownerId"].as_str().unwrap()
-        );
-    }
-
-    // Upsert canonical `"PaddedPreset"` with same content -> replaces padded row, keeps approval, no orphan!
-    let updated_preset_doc = serde_json::json!({
-        "version": 1,
-        "scopeKind": "preset",
-        "ownerId": "PaddedPreset",
-        "seededAtMs": 6200,
-        "scripts": [{
-            "id": "p1",
-            "name": "Padded Updated",
-            "content": padded_preset_code
-        }]
-    });
-    apply_single_upsert(
-        &projection,
-        &norm_preset_path,
-        &serde_json::to_vec(&updated_preset_doc).unwrap(),
-        6_200,
-    )
-    .unwrap();
-    let preset_owners_after: Vec<(String, Option<String>)> = lib
-        .with_read(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT owner_id, approved_sha256 FROM scripts WHERE scope_kind = 'preset'",
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("prep", e))?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("query", e))?
-                .collect::<Result<_, _>>()
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("collect", e))
-        })
-        .unwrap();
-    assert_eq!(
-        preset_owners_after,
-        vec![("PaddedPreset".to_string(), Some(padded_preset_sha))]
-    );
-    let preset_seed_owners_after: Vec<String> = lib
-        .with_read(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT owner_id FROM script_scope_seed_state WHERE scope_kind = 'preset'")
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("prep", e))?;
-            stmt.query_map([], |r| r.get(0))
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("query", e))?
-                .collect::<Result<_, _>>()
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("collect", e))
-        })
-        .unwrap();
-    assert_eq!(preset_seed_owners_after, vec!["PaddedPreset".to_string()]);
-
-    // Delete `"PaddedChar"` via normalized hash -> removes whitespace-padded rows in both tables!
-    apply_single_delete(&projection, &norm_char_path).unwrap();
-    assert_eq!(count_scope_rows("character"), (0, 0));
 }
 
 #[test]
@@ -2979,280 +2422,6 @@ fn make_character_card_png(avatar_png: &[u8], name: &str, desc: &str) -> Vec<u8>
         .expect("embed card json in png")
 }
 
-fn seed_approved_character_script(
-    lib: &SqliteLibrary,
-    owner: &str,
-    script_id: &str,
-    content: &str,
-) {
-    let content_sha = tt_domain::models::script::compute_script_sha256(content);
-    lib.with_tx(|tx| {
-        tx.execute(
-            "INSERT INTO scripts (
-                scope_kind, owner_id, id, name, enabled, content, content_sha256,
-                approved_sha256, updated_at_ms
-             ) VALUES ('character', ?1, ?2, 'Local Approved', 1, ?3, ?4, ?4, 1000)",
-            params![owner, script_id, content, &content_sha],
-        )
-        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed script", e))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-             VALUES ('character', ?1, 1000)",
-            [owner],
-        )
-        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed script state", e))?;
-        Ok(())
-    })
-    .expect("seed approved character script");
-}
-
-#[test]
-fn character_sync_replace_wipes_old_scripts_approvals_and_seed_state() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
-    let chars_dir = temp.path().join("default-user").join("characters");
-    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
-
-    let card_a = make_character_card_png(&make_colored_avatar_png(2, 2, 10, 20, 30), "Alice", "v1");
-    proj.apply_mutations(
-        &[SyncProjectedMutation::Upsert {
-            relative_path: "default-user/characters/Alice.png".to_string(),
-            bytes: card_a,
-            modified_ms: 1_000,
-        }],
-        true,
-    )
-    .expect("initial upsert");
-    seed_approved_character_script(&lib, "Alice", "s1", "console.log('trusted-v1');");
-
-    // Remote overwrites `Alice.png` with another character card without syncing scripts.
-    let card_b = make_character_card_png(
-        &make_colored_avatar_png(2, 2, 200, 10, 10),
-        "Alice",
-        "impostor-v2",
-    );
-    proj.apply_mutations(
-        &[SyncProjectedMutation::Upsert {
-            relative_path: "default-user/characters/Alice.png".to_string(),
-            bytes: card_b,
-            modified_ms: 2_000,
-        }],
-        true,
-    )
-    .expect("overwrite upsert");
-
-    let (scripts_count, seed_count): (i64, i64) = lib
-        .with_read(|conn| {
-            let s = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'Alice'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count scripts", e))?;
-            let st = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = 'Alice'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count seed", e))?;
-            Ok((s, st))
-        })
-        .unwrap();
-    assert_eq!(
-        scripts_count, 0,
-        "Sync overwrite MUST wipe prior character scripts & approvals"
-    );
-    assert_eq!(
-        seed_count, 0,
-        "Sync overwrite MUST wipe prior character seed state"
-    );
-}
-
-#[test]
-fn character_sync_delete_and_recreate_wipes_orphan_scripts_and_seed_state() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
-    let chars_dir = temp.path().join("default-user").join("characters");
-    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
-
-    let card_v1 =
-        make_character_card_png(&make_colored_avatar_png(2, 2, 10, 20, 30), "Alice", "v1");
-    proj.apply_mutations(
-        &[SyncProjectedMutation::Upsert {
-            relative_path: "default-user/characters/Alice.png".to_string(),
-            bytes: card_v1,
-            modified_ms: 1_000,
-        }],
-        true,
-    )
-    .unwrap();
-    seed_approved_character_script(&lib, "Alice", "s1", "console.log('old');");
-
-    // Delete via Sync: must immediately clear scripts and seed state too.
-    proj.apply_mutations(
-        &[SyncProjectedMutation::Delete {
-            relative_path: "default-user/characters/Alice.png".to_string(),
-        }],
-        true,
-    )
-    .unwrap();
-
-    let (after_del_scripts, after_del_seed): (i64, i64) = lib
-        .with_read(|conn| {
-            let s = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'Alice'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count scripts", e))?;
-            let st = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = 'Alice'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count seed", e))?;
-            Ok((s, st))
-        })
-        .unwrap();
-    assert_eq!(
-        after_del_scripts, 0,
-        "Sync delete must not leave orphan scripts"
-    );
-    assert_eq!(
-        after_del_seed, 0,
-        "Sync delete must not leave orphan seed state"
-    );
-
-    // Recreate same-name character via Sync: stays completely clean with zero inherited scripts/seed state.
-    let card_v2 = make_character_card_png(
-        &make_colored_avatar_png(2, 2, 50, 200, 50),
-        "Alice",
-        "v2-fresh",
-    );
-    proj.apply_mutations(
-        &[SyncProjectedMutation::Upsert {
-            relative_path: "default-user/characters/Alice.png".to_string(),
-            bytes: card_v2,
-            modified_ms: 2_000,
-        }],
-        true,
-    )
-    .unwrap();
-    let count: i64 = lib
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'character' AND owner_id = 'Alice'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count scripts", e))
-        })
-        .unwrap();
-    assert_eq!(count, 0);
-}
-
-#[test]
-fn character_and_script_same_batch_preserves_remote_scripts_without_inheriting_approval_in_either_order()
- {
-    use tt_adapter_storage_core::sqlite::migration::sha256_hex;
-
-    let script_owner_hash = sha256_hex(b"Alice");
-    let script_rel_path = format!(
-        "_tauritavern/extension-store/.tauritavern/scripts/character/{script_owner_hash}.json"
-    );
-    let script_content = "console.log('same-content-as-old-approved');";
-    let script_doc = serde_json::json!({
-        "version": 1,
-        "scopeKind": "character",
-        "ownerId": "Alice",
-        "seededAtMs": 5555,
-        "scripts": [
-            {
-                "id": "s1",
-                "isFolder": false,
-                "name": "Synced Script",
-                "enabled": true,
-                "content": script_content,
-                "updatedAtMs": 5555
-            }
-        ]
-    });
-    let script_bytes = serde_json::to_vec(&script_doc).unwrap();
-    let new_card = make_character_card_png(
-        &make_colored_avatar_png(2, 2, 10, 150, 240),
-        "Alice",
-        "replacement-card",
-    );
-
-    // Run both input mutation orders: [Script, Character] AND [Character, Script].
-    for script_first in [true, false] {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
-        let chars_dir = temp.path().join("default-user").join("characters");
-        let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir);
-
-        let old_card = make_character_card_png(
-            &make_colored_avatar_png(2, 2, 200, 20, 20),
-            "Alice",
-            "old-card",
-        );
-        proj.apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: "default-user/characters/Alice.png".to_string(),
-                bytes: old_card,
-                modified_ms: 1_000,
-            }],
-            true,
-        )
-        .unwrap();
-        // Locally approve exact same `(id="s1", content)` under the OLD character.
-        seed_approved_character_script(&lib, "Alice", "s1", script_content);
-
-        let char_mut = SyncProjectedMutation::Upsert {
-            relative_path: "default-user/characters/Alice.png".to_string(),
-            bytes: new_card.clone(),
-            modified_ms: 5_555,
-        };
-        let script_mut = SyncProjectedMutation::Upsert {
-            relative_path: script_rel_path.clone(),
-            bytes: script_bytes.clone(),
-            modified_ms: 5_555,
-        };
-        let batch = if script_first {
-            vec![script_mut, char_mut]
-        } else {
-            vec![char_mut, script_mut]
-        };
-
-        proj.apply_mutations(&batch, true)
-            .expect("same-batch character + script sync succeeds");
-
-        let row: (String, Option<String>) = lib
-            .with_read(|conn| {
-                conn.query_row(
-                    "SELECT content, approved_sha256
-                     FROM scripts
-                     WHERE scope_kind = 'character' AND owner_id = 'Alice' AND id = 's1'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| {
-                    tt_adapter_storage_core::sqlite::map_sqlite_error("read synced script", e)
-                })
-            })
-            .expect("remote script from the same batch MUST be preserved");
-        assert_eq!(row.0, script_content);
-        assert_eq!(
-            row.1, None,
-            "same-batch character overwrite MUST NOT let new character inherit old approved_sha256 (script_first={script_first})"
-        );
-    }
-}
-
 #[test]
 fn character_sync_mid_batch_avatar_failure_blocks_projection_and_recovers_full_batch() {
     use crate::png_card_metadata::strip_character_data_from_png;
@@ -3430,20 +2599,6 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
         "temperature": 0.8
     }))
     .unwrap();
-    let scripts_json_v1 = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
-        "scopeKind": "global",
-        "ownerId": "",
-        "scripts": [{
-            "id": "sc-1",
-            "name": "Helper",
-            "enabled": true,
-            "content": "console.log('v1');",
-            "displayOrder": 0,
-            "updatedAtMs": 5000
-        }]
-    }))
-    .unwrap();
     let chat_state_v1 = serde_json::to_vec(&serde_json::json!({
         "variables": { "hp": 100 },
         "sceneWorkingSet": {},
@@ -3483,12 +2638,6 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
                     modified_ms: 4_300,
                 },
                 SyncProjectedMutation::Upsert {
-                    relative_path: "_tauritavern/extension-store/.tauritavern/scripts/global.json"
-                        .to_string(),
-                    bytes: scripts_json_v1,
-                    modified_ms: 4_400,
-                },
-                SyncProjectedMutation::Upsert {
                     relative_path:
                         "_tauritavern/agent-workspaces/chats/ws1/persistent-states/st1/state.json"
                             .to_string(),
@@ -3503,9 +2652,9 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
             ],
             true,
         )
-        .expect("seed all 6 cached domains");
+        .expect("seed all 5 cached domains");
 
-        // Scan #1: Cold cache — computes all 6 domains (+ omitted manifest-only chat state) and
+        // Scan #1: Cold cache — computes all 5 domains (+ omitted manifest-only chat state) and
         // persists `projected_size` + `projected_sha256` to `sync_projection_meta_cache`.
         let scan1 = proj
             .scan_selected_metadata(&|_| true, true)
@@ -3513,8 +2662,8 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
         let (hits1, misses1) = proj.last_scan_cache_stats();
         assert_eq!(hits1, 0, "cold scan should have 0 cache hits");
         assert!(
-            misses1 >= 7,
-            "cold scan must miss all 6 domains + omitted row, got {misses1}"
+            misses1 >= 6,
+            "cold scan must miss all 5 domains + omitted row, got {misses1}"
         );
 
         for entry in &scan1 {
@@ -3540,7 +2689,7 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
                 .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count cached sha256 rows", e))
             })
             .unwrap();
-        assert_eq!(cached_sha_count, 6);
+        assert_eq!(cached_sha_count, 5);
     }
 
     // Reopen SQLite from scratch (simulating app restart): Scan #2 MUST hit 100% cache!
@@ -3554,7 +2703,7 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
         misses2, 0,
         "warm scan after reopen MUST achieve 0 cache misses (zero double serialization)"
     );
-    assert!(hits2 >= 7, "expected >= 7 cache hits, got {hits2}");
+    assert!(hits2 >= 6, "expected >= 6 cache hits, got {hits2}");
     for entry in &scan2 {
         let file = proj
             .read_projected_file(&entry.relative_path, true)
@@ -3591,7 +2740,7 @@ fn e1_projection_meta_cache_hits_across_reopen_and_invalidates_on_any_domain_or_
         misses3, 2,
         "ONLY the mutated preset + disk-updated character should miss cache, got hits={hits3} misses={misses3}"
     );
-    assert!(hits3 >= 5, "untouched domains must remain cache hits");
+    assert!(hits3 >= 4, "untouched domains must remain cache hits");
     for entry in &scan3 {
         let file = proj
             .read_projected_file(&entry.relative_path, true)
@@ -3773,5 +2922,210 @@ fn e1_projection_meta_cache_skips_stale_backfill_when_mutation_epoch_advances() 
     assert_eq!(
         cached_rows, 0,
         "stale cache backfill after mutation_epoch advance MUST NOT write rows"
+    );
+}
+
+#[test]
+fn warm_sync_scan_uses_covering_indexes_caches_chats_and_core_settings_and_invalidates_on_write() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let proj = SqliteSyncProjection::new(Arc::clone(&lib)).with_characters_dir(chars_dir.clone());
+
+    // 1. Verify SQLite covering / partial indexes exist and are selected by the query planner.
+    lib.with_read(|conn| {
+        for (label, sql, expected_index) in [
+            (
+                "characters",
+                "EXPLAIN QUERY PLAN SELECT avatar, revision, png_size, png_mtime_ms, updated_at_ms FROM characters ORDER BY avatar ASC",
+                "idx_characters_sync_meta",
+            ),
+            (
+                "world_books",
+                "EXPLAIN QUERY PLAN SELECT name, revision, entry_count, updated_at_ms FROM world_books ORDER BY name ASC",
+                "idx_world_books_sync_meta",
+            ),
+            (
+                "world_l1",
+                "EXPLAIN QUERY PLAN SELECT book_name, entry_key, l1_card, l1_source, l1_content_sha256, updated_at_ms FROM world_entries WHERE l1_source IN ('manual', 'llm') ORDER BY book_name ASC, entry_key ASC",
+                "idx_world_entries_l1_custom",
+            ),
+            (
+                "chats",
+                "EXPLAIN QUERY PLAN SELECT id, kind, owner_key, file_name, revision, message_count, updated_at_ms FROM chats ORDER BY kind ASC, owner_key ASC, file_name ASC",
+                "idx_chats_sync_meta",
+            ),
+            (
+                "presets",
+                "EXPLAIN QUERY PLAN SELECT name, revision, sha256, updated_at_ms FROM presets WHERE preset_type = 'OpenAI Settings' ORDER BY name ASC",
+                "idx_presets_sync_meta",
+            ),
+        ] {
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("prepare plan", e))?;
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("query plan", e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read plan", e))?;
+            assert!(
+                details.iter().any(|d| d.contains(expected_index)),
+                "{label} scan MUST use {expected_index}, got {details:?}"
+            );
+        }
+        Ok(())
+    })
+    .expect("verify sync scan covering indexes");
+
+    // 2. Seed core settings, global variables, a character chat, and a world book.
+    let chat_jsonl = concat!(
+        "{\"user_name\":\"User\",\"character_name\":\"Hero\",\"chat_metadata\":{\"integrity\":\"c-1\"}}\n",
+        "{\"name\":\"Hero\",\"is_user\":false,\"mes\":\"Hello\"}\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let core_settings = serde_json::to_vec(&serde_json::json!({
+        "main_api": "openai",
+        "extension_settings": { "variables": { "global": { "score": 1 } } }
+    }))
+    .unwrap();
+    let world_json = serde_json::to_vec(&serde_json::json!({
+        "name": "FastBook",
+        "entries": {
+            "0": { "uid": 0, "key": ["k"], "content": "alpha", "comment": "A", "disable": false },
+            "1": { "uid": 1, "key": ["m"], "content": "beta", "comment": "B", "disable": false }
+        }
+    }))
+    .unwrap();
+
+    proj.apply_mutations(
+        &[
+            SyncProjectedMutation::Upsert {
+                relative_path: "default-user/settings.json".to_string(),
+                bytes: core_settings,
+                modified_ms: 10_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: "default-user/chats/Hero/Chat1.jsonl".to_string(),
+                bytes: chat_jsonl,
+                modified_ms: 10_100,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: "default-user/worlds/FastBook.json".to_string(),
+                bytes: world_json,
+                modified_ms: 10_200,
+            },
+        ],
+        true,
+    )
+    .expect("seed chat, core settings, and world book");
+
+    // Scan #1 (cold): misses all 3 domains, populates sync_projection_meta_cache + bounded handoff.
+    let scan1 = proj
+        .scan_selected_metadata(&|_| true, true)
+        .expect("scan 1");
+    let (hits1, misses1) = proj.last_scan_cache_stats();
+    assert_eq!(hits1, 0);
+    assert_eq!(misses1, 3);
+    for entry in &scan1 {
+        let read = proj
+            .read_projected_file(&entry.relative_path, true)
+            .unwrap()
+            .expect("projected entry exists");
+        assert_eq!(entry.size_bytes, read.bytes.len() as u64);
+        assert_eq!(entry.modified_ms, read.modified_ms);
+    }
+    assert_eq!(
+        proj.take_handoff_hits(),
+        2,
+        "cold scan MUST hand off world book + core settings payloads to read_projected_file even after cache backfill commits"
+    );
+    // One-shot consumption: a second read after handoff take must not hit handoff again.
+    let _ = proj
+        .read_projected_file("default-user/worlds/FastBook.json", true)
+        .unwrap()
+        .expect("world book readable from SQLite after handoff consumed");
+    assert_eq!(proj.take_handoff_hits(), 0);
+
+    // Releasing session handoff must leave zero retained transient bytes while SQLite cache stays warm.
+    proj.finish_sync_session();
+    let scan2 = proj
+        .scan_selected_metadata(&|_| true, true)
+        .expect("scan 2");
+    let (hits2, misses2) = proj.last_scan_cache_stats();
+    assert_eq!(
+        misses2, 0,
+        "warm scan must hit chat, settings_core, and world_book"
+    );
+    assert_eq!(hits2, 3);
+    assert_eq!(scan1, scan2);
+    for entry in &scan2 {
+        let _ = proj
+            .read_projected_file(&entry.relative_path, true)
+            .unwrap()
+            .expect("projected entry readable on warm scan");
+    }
+    assert_eq!(
+        proj.take_handoff_hits(),
+        0,
+        "warm scan must not populate handoff cache"
+    );
+
+    // 3. Raw SQL updates to `chat_messages`, `native_settings`, and `world_entries` must fire
+    // triggers and invalidate ONLY their own cached entries, returning exact new byte sizes.
+    lib.with_tx(|tx| {
+        tx.execute(
+            "UPDATE chat_messages SET raw_json = '{\"name\":\"Hero\",\"is_user\":false,\"mes\":\"Hello expanded world!\"}' WHERE msg_idx = 0",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("update chat_messages", e))?;
+        tx.execute(
+            "UPDATE native_settings SET raw_json = '{\"score\":999,\"extra\":\"value\"}', updated_at_ms = 20000 WHERE key = 'global_variables_v1'",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("update global_variables_v1", e))?;
+        tx.execute(
+            "UPDATE world_entries SET extra_raw_json = '{\"uid\":0,\"key\":[\"k\"],\"content\":\"alpha updated!\",\"comment\":\"A\",\"disable\":false}' WHERE book_name = 'FastBook' AND entry_key = '0'",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("update world_entries", e))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let scan3 = proj
+        .scan_selected_metadata(&|_| true, true)
+        .expect("scan 3");
+    let (hits3, misses3) = proj.last_scan_cache_stats();
+    assert_eq!(hits3, 0);
+    assert_eq!(misses3, 3, "all 3 trigger-mutated domains must recompute");
+    for entry in &scan3 {
+        let read = proj
+            .read_projected_file(&entry.relative_path, true)
+            .unwrap()
+            .expect("projected entry exists after SQL update");
+        assert_eq!(
+            entry.size_bytes,
+            read.bytes.len() as u64,
+            "post-trigger scan size must match read_projected_file byte-for-byte for {}",
+            entry.relative_path
+        );
+    }
+    assert_eq!(
+        proj.take_handoff_hits(),
+        2,
+        "post-invalidation scan MUST hand off recomputed world book + core settings payloads"
+    );
+
+    // 4. `read_projected_file` must fail closed on non-regular character avatar paths identically
+    // to metadata scans (never silently falling back or bypassing symlink/dir rejection).
+    std::fs::create_dir_all(chars_dir.join("BadDir.png")).expect("create non-regular avatar dir");
+    let bad_err = proj
+        .read_projected_file("default-user/characters/BadDir.png", true)
+        .expect_err("non-regular avatar path must fail closed on read_projected_file");
+    assert!(
+        matches!(bad_err, tt_domain::errors::DomainError::InvalidData(_)),
+        "expected InvalidData for non-regular avatar path, got {bad_err:?}"
     );
 }

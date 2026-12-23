@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 use tt_contracts::host::HostKind;
 use tt_ports::database::DatabaseFileAccess;
 
@@ -162,7 +163,7 @@ impl InfrastructureSyncJobExecutor {
         );
         let engine = ClientSyncEngine::new(
             client,
-            workspace,
+            Arc::clone(&workspace),
             ClientSyncTarget {
                 device_id: identity.device_id,
                 ed25519_seed_b64url: identity.ed25519_seed,
@@ -170,15 +171,27 @@ impl InfrastructureSyncJobExecutor {
             "TT-Sync server",
         );
         let observer = SyncJobProgressObserver::new(self.events.clone(), job.context());
+        let started = Instant::now();
         let result = engine
             .pull(
                 client_options(mode, options, tt_sync_transfer_concurrency(self.host_kind)),
                 &observer,
             )
             .await;
+        let metrics = workspace.metrics_snapshot();
 
         match result {
             Ok(report) => {
+                tracing::info!(
+                    direction = "tt_pull",
+                    total_ms = started.elapsed().as_millis() as u64,
+                    prepare_sqlite_ms = metrics.prepare_sqlite_ms,
+                    scan_disk_ms = metrics.scan_disk_ms,
+                    files_total = report.summary.files_total,
+                    bytes_total = report.summary.bytes_total,
+                    files_deleted = report.summary.files_deleted,
+                    "TT-Sync pull completed"
+                );
                 let local_applied = execution_local_applied(&report);
                 server.permissions = report.granted_permissions;
                 server.last_sync_ms = Some(sync_transfer::now_ms());
@@ -222,7 +235,7 @@ impl InfrastructureSyncJobExecutor {
         );
         let engine = ClientSyncEngine::new(
             client,
-            workspace,
+            Arc::clone(&workspace),
             ClientSyncTarget {
                 device_id: identity.device_id,
                 ed25519_seed_b64url: identity.ed25519_seed,
@@ -230,15 +243,31 @@ impl InfrastructureSyncJobExecutor {
             "TT-Sync server",
         );
         let observer = SyncJobProgressObserver::new(self.events.clone(), job.context());
+        let started = Instant::now();
         let result = engine
             .direct_push(
                 client_options(mode, options, tt_sync_transfer_concurrency(self.host_kind)),
                 &observer,
             )
             .await;
+        let metrics = workspace.metrics_snapshot();
 
         match result {
             Ok(report) => {
+                tracing::info!(
+                    direction = "tt_push",
+                    total_ms = started.elapsed().as_millis() as u64,
+                    prepare_sqlite_ms = metrics.prepare_sqlite_ms,
+                    scan_disk_ms = metrics.scan_disk_ms,
+                    files_total = report.summary.files_total,
+                    bytes_total = report.summary.bytes_total,
+                    files_deleted = report.summary.files_deleted,
+                    read_file_calls = metrics.read_file_calls,
+                    read_file_sqlite_calls = metrics.read_file_sqlite_calls,
+                    read_file_bytes = metrics.read_file_bytes,
+                    read_file_cpu_ms = metrics.read_file_cpu_ms,
+                    "TT-Sync push completed"
+                );
                 let local_applied = execution_local_applied(&report);
                 server.permissions = report.granted_permissions;
                 server.last_sync_ms = Some(sync_transfer::now_ms());

@@ -20,11 +20,11 @@
 
 ## 2. 原生能力与委派
 
-`extensions.js` 统一判定代码渲染、提示词模板和作用域脚本的委派状态。`code_render` 迁移到 v2 时一次性恢复旧版默认关闭的预览，之后保留用户开关。第三方渲染器接管代码块时仅抑制原生预览；启用 ST-Prompt-Template 时生成、预览与输出副作用跳过原生 EJS。
+`extensions.js` 统一判定代码渲染与提示词模板的委派状态。`code_render` 迁移到 v2 时一次性恢复旧版默认关闭的预览，之后保留用户开关。第三方渲染器接管代码块时仅抑制原生预览；启用 ST-Prompt-Template 时生成、预览与输出副作用跳过原生 EJS。原生 TavernHelper、`Scoped Script Runtime` 与内置 `Script Manager` 已退役，用户脚本、MVU 与酒馆助手扩展 API 统一交由第三方 `JS-Slash-Runner` 承载。
 
-- **提示词模板（替代 `ST-Prompt-Template`）**：由 Rust QuickJS 异步 EJS 引擎（`tt-adapter-prompt-template`）原生执行，无页面 DOM 依赖。
-- **楼层交互卡片（替代 `JS-Slash-Runner` / 小白X HTML 前端）**：默认使用禁止 `allow-same-origin` 的 `tt-sandbox`。用户确认脚本 SHA-256 后，在本设备改用同源 `srcdoc`，同摘要楼层同步切换；撤销或脚本变化后恢复隔离。外部脚本的摘要涵盖引用地址及完整性属性，不包含远端响应内容。两种模式都保留 `MessagePort` 和同步镜像，并与 `ChatSurface` 虚拟化协同（见 [ChatSurface.md](../API/ChatSurface.md)）。
-- **后台脚本与 MVU（替代 `JS-Slash-Runner` 全局/预设/角色脚本）**：仅当 SQLite 审批摘要匹配时，`Scoped Script Runtime` 才会挂载同源无头帧。启用 `JS-Slash-Runner` 后先卸载内置脚本和按钮栏；第三方模块未完成停用钩子时在页面刷新后接管。
+- **提示词模板（轻量原生 `PromptTemplateService`）**：由 Rust QuickJS 异步 EJS 引擎（`tt-adapter-prompt-template`）原生执行，无页面 DOM 依赖；安装并启用第三方 `ST-Prompt-Template` 时自动委派跳过。
+- **楼层交互卡片（内置 `code-render`）**：默认使用禁止 `allow-same-origin` 的 `tt-sandbox` 隔离预览，与 `ChatSurface` 虚拟化协同（见 [ChatSurface.md](../API/ChatSurface.md)）。用户确认脚本 SHA-256 后，在本设备改用同源 `srcdoc`，同摘要楼层同步切换；撤销或脚本变化后恢复隔离。外部脚本的摘要涵盖引用地址及完整性属性，不包含远端响应内容。安装并启用 `JS-Slash-Runner` 或小白X 代码块渲染时自动委派抑制原生预览。
+- **后台脚本、MVU 与酒馆助手脚本生态**：已退役原生 `Scoped Script Runtime` 与内置 `Script Manager`，需要全局/预设/角色脚本与 MVU 时直接安装第三方 `JS-Slash-Runner` 扩展运行。
 - **外部工具与工作流**：通过 MCP（[API/MCP.md](../API/MCP.md)）与 Skills（[API/Skill.md](../API/Skill.md)）接入。
 
 ## 3. 浏览器原生宿主资源端点与开发态资源桥

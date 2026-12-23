@@ -6,9 +6,6 @@ use serde_json::{Map, Value, json};
 use super::super::*;
 use super::support::*;
 use tt_application::services::prompt_template_service::compute_output_idempotency_key;
-use tt_contracts::tavern_helper::{
-    TavernChatContextDto, TavernVariableOptionDto, TavernVariableScopeDto,
-};
 use tt_domain::models::chat::ChatMessage;
 use tt_domain::models::chat_state::{SceneWorkingSet, chat_workspace_key};
 use tt_domain::models::settings::revision::{GlobalVariableOp, GlobalVariablesUpdate};
@@ -19,7 +16,6 @@ use tt_ports::repositories::settings_repository::SettingsRepository;
 async fn outbox_recovery_heals_failed_character_write_without_rerunning_ejs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // P1-R3-10: Outbox recovery heals failed auxiliary character write on retry WITHOUT re-running EJS.
     let char_name = "OutboxCharRetryHero";
@@ -84,20 +80,9 @@ async fn outbox_recovery_heals_failed_character_write_without_rerunning_ejs() {
     assert!(!replayed.applied);
     assert!(replayed.committed_scopes.is_empty());
 
-    let final_char_vars = th
-        .get_variables(
-            &TavernChatContextDto {
-                character_id: Some(char_name.to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Character,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(final_char_vars.variables.get("char_once"), Some(&json!(1)));
+    let final_char_vars =
+        read_character_tavern_vars(&fixture.character_repository, char_name).await;
+    assert_eq!(final_char_vars.get("char_once"), Some(&json!(1)));
 }
 
 #[tokio::test]
@@ -192,7 +177,6 @@ async fn outbox_recovery_re_delivers_settings_transition_on_combined_global_and_
 async fn outbox_recovery_three_scope_partial_retry_preserves_transition_and_intervening_globals() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // P1-R5-06 & P1-R5-05B: 3-scope outbox (Global + Character + Preset via active settings preset)
     // where Character succeeds on attempt 1 and Preset fails, followed by an intervening global write:
@@ -278,27 +262,13 @@ async fn outbox_recovery_three_scope_partial_retry_preserves_transition_and_inte
         "attempt 1 must fail on preset AFTER character already succeeded and rewrote pending_aux_json"
     );
 
-    let ctx = TavernChatContextDto {
-        chat_ref: Some(AgentChatRef::Character {
-            character_id: char_name.to_string(),
-            file_name: chat_file.to_string(),
-        }),
-        character_id: Some(char_name.to_string()),
-        character_name: Some(char_name.to_string()),
-        ..Default::default()
-    };
     let mut extra_global = Map::new();
     extra_global.insert("g_intervening".to_string(), json!(777));
-    th.insert_or_assign_variables(
-        &ctx,
-        extra_global,
-        &TavernVariableOptionDto {
-            scope: TavernVariableScopeDto::Global,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    fixture
+        .chat_state_service
+        .patch_global_variables(extra_global, Vec::new())
+        .await
+        .unwrap();
     let rev_after_intervening = fixture
         .settings_repository
         .load_user_settings()
@@ -328,17 +298,8 @@ async fn outbox_recovery_three_scope_partial_retry_preserves_transition_and_inte
         Some(&json!(777)),
         "recovered globals MUST reflect latest authoritative SQLite globals, never stale pre-intervening snapshot"
     );
-    let preset_after = th
-        .get_variables(
-            &ctx,
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Preset,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(preset_after.variables.get("p_3scope"), Some(&json!(30)));
+    let preset_after = read_preset_tavern_vars(&fixture.preset_repository, active_preset).await;
+    assert_eq!(preset_after.get("p_3scope"), Some(&json!(30)));
 }
 
 #[tokio::test]
@@ -346,7 +307,6 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
  {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // P1-R6-07, P1-R6-08 & R8-10 (P1-R7-07):
     // (a) Outbox retry merges incremental Preset ops onto concurrent `{ newValue: 777 }` write;
@@ -428,19 +388,7 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
     // Concurrent user preset write adds `{ newValue: 777 }` BEFORE retry.
     let mut preset_concurrent = Map::new();
     preset_concurrent.insert("newValue".to_string(), json!(777));
-    th.insert_or_assign_variables(
-        &TavernChatContextDto {
-            preset_name: Some(merge_preset.to_string()),
-            ..Default::default()
-        },
-        preset_concurrent,
-        &TavernVariableOptionDto {
-            scope: TavernVariableScopeDto::Preset,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    merge_preset_tavern_vars(&fixture.preset_repository, merge_preset, preset_concurrent).await;
 
     // Attempt 2: Preset save SUCCEEDS, THEN real SQLite decoupled `global_variables_v1` read FAILS.
     let globals_key =
@@ -485,22 +433,10 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
         .unwrap();
     assert_eq!(flaky_preset.save_calls.load(Ordering::SeqCst), 2);
 
-    let merged_preset = th
-        .get_variables(
-            &TavernChatContextDto {
-                preset_name: Some(merge_preset.to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Preset,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(merged_preset.variables.get("count"), Some(&json!(2)));
+    let merged_preset = read_preset_tavern_vars(&fixture.preset_repository, merge_preset).await;
+    assert_eq!(merged_preset.get("count"), Some(&json!(2)));
     assert_eq!(
-        merged_preset.variables.get("newValue"),
+        merged_preset.get("newValue"),
         Some(&json!(777)),
         "outbox retry MUST merge incremental ops without clobbering concurrent preset keys"
     );
@@ -585,7 +521,6 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
 async fn outbox_replay_array_element_delete_does_not_double_delete() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // R8-11 (P1-R7-08): Array element deletion `delvar('items[0]')` MUST NOT double-delete when
     // preset save succeeds and subsequent outbox clearing fails before retry.
@@ -669,21 +604,9 @@ async fn outbox_replay_array_element_delete_does_not_double_delete() {
         .apply_output_side_effects(del_req)
         .await
         .expect("retry after simulated outbox clear failure succeeds");
-    let items_after = th
-        .get_variables(
-            &TavernChatContextDto {
-                preset_name: Some(arr_preset.to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Preset,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let items_after = read_preset_tavern_vars(&fixture.preset_repository, arr_preset).await;
     assert_eq!(
-        items_after.variables.get("items"),
+        items_after.get("items"),
         Some(&json!(["B", "C"])),
         "retrying delvar('items[0]') MUST NOT double-delete to ['C']"
     );
@@ -693,7 +616,6 @@ async fn outbox_replay_array_element_delete_does_not_double_delete() {
 async fn outbox_pending_keys_survive_fifo_eviction_past_64_ops_for_preset_and_character() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // R9-11 (P1-R8-06): Unfinished outbox idempotency key for BOTH Preset AND Character MUST
     // NOT be evicted by 64+ subsequent operations on the same asset, preventing duplicate delvar.
@@ -722,19 +644,12 @@ async fn outbox_pending_keys_survive_fifo_eviction_past_64_ops_for_preset_and_ch
     save_test_character(&fixture.character_repository, fifo_char, "", json!({})).await;
     let mut init_fifo_char_vars = Map::new();
     init_fifo_char_vars.insert("items".to_string(), json!(["X", "Y", "Z"]));
-    th.replace_variables(
-        &TavernChatContextDto {
-            character_id: Some(fifo_char.to_string()),
-            ..Default::default()
-        },
+    write_character_tavern_vars(
+        &fixture.character_repository,
+        fifo_char,
         init_fifo_char_vars,
-        &TavernVariableOptionDto {
-            scope: TavernVariableScopeDto::Character,
-            ..Default::default()
-        },
     )
-    .await
-    .unwrap();
+    .await;
     let fifo_chat_file = "r8_fifo.jsonl";
     save_test_chat_with_integrity(
         &fixture.chat_repository,
@@ -808,39 +723,15 @@ async fn outbox_pending_keys_survive_fifo_eviction_past_64_ops_for_preset_and_ch
         .apply_output_side_effects(k_req)
         .await
         .expect("retry K after 70 intervening ops succeeds");
-    let preset_after_70 = th
-        .get_variables(
-            &TavernChatContextDto {
-                preset_name: Some(fifo_preset.to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Preset,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let char_after_70 = th
-        .get_variables(
-            &TavernChatContextDto {
-                character_id: Some(fifo_char.to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Character,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let preset_after_70 = read_preset_tavern_vars(&fixture.preset_repository, fifo_preset).await;
+    let char_after_70 = read_character_tavern_vars(&fixture.character_repository, fifo_char).await;
     assert_eq!(
-        preset_after_70.variables.get("items"),
+        preset_after_70.get("items"),
         Some(&json!(["B", "C"])),
         "preset pending outbox key MUST NOT be evicted after 70 intervening ops"
     );
     assert_eq!(
-        char_after_70.variables.get("items"),
+        char_after_70.get("items"),
         Some(&json!(["Y", "Z"])),
         "character pending outbox key MUST NOT be evicted after 70 intervening ops"
     );
@@ -850,7 +741,6 @@ async fn outbox_pending_keys_survive_fifo_eviction_past_64_ops_for_preset_and_ch
 async fn outbox_replay_retains_pending_aux_when_preset_array_growth_exceeds_limit() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // R8-12 (P1-R7-09): Outbox replay MUST fail & retain outbox when concurrent array shrink
     // causes `items[499]` to exceed `MAX_VARIABLE_ARRAY_GROWTH = 256`.
@@ -920,19 +810,7 @@ async fn outbox_replay_retains_pending_aux_when_preset_array_growth_exceeds_limi
 
     let mut shrunk = Map::new();
     shrunk.insert("items".to_string(), json!([]));
-    th.replace_variables(
-        &TavernChatContextDto {
-            preset_name: Some(grow_preset.to_string()),
-            ..Default::default()
-        },
-        shrunk,
-        &TavernVariableOptionDto {
-            scope: TavernVariableScopeDto::Preset,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    write_preset_tavern_vars(&fixture.preset_repository, grow_preset, shrunk).await;
 
     let grow_err = flaky_grow_tpl
         .apply_output_side_effects(grow_req)

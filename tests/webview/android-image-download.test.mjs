@@ -85,3 +85,59 @@ test.each(['stopPropagation', 'preventDefault'])('only preventDefault cancels th
     expect(download.blob).toBe(blob);
     expect(download.fileName).toMatch(/\.png$/);
 });
+
+test('evicts the oldest tracked blob URL past the limit while keeping recent revoked downloads intact', async () => {
+    const frame = createFrame();
+    const fetchCalls = [];
+    const deliveredBlobs = new Map();
+    const allDelivered = Promise.withResolvers();
+    const bridge = createDownloadBridge({
+        deliverBlob: async (blob, fileName) => {
+            deliveredBlobs.set(fileName, blob);
+            if (deliveredBlobs.size === 2) {
+                allDelivered.resolve();
+            }
+            return { delivered: true };
+        },
+        notifyDownloadError: (error) => allDelivered.reject(error),
+    });
+    const originalFetch = frame.fetch.bind(frame);
+    frame.fetch = async (url, ...args) => {
+        fetchCalls.push(String(url));
+        return originalFetch(url, ...args);
+    };
+    bridge.patchWindow(frame);
+
+    const created = [];
+    try {
+        for (let index = 0; index < 65; index += 1) {
+            const blob = new frame.Blob([`blob-${index}`], { type: 'text/plain' });
+            created.push({ blob, url: frame.URL.createObjectURL(blob) });
+        }
+
+        const oldest = created[0];
+        const latest = created.at(-1);
+
+        const oldestAnchor = frame.document.createElement('a');
+        oldestAnchor.href = oldest.url;
+        oldestAnchor.download = 'oldest.txt';
+        oldestAnchor.click();
+
+        const latestAnchor = frame.document.createElement('a');
+        latestAnchor.href = latest.url;
+        latestAnchor.download = 'latest.txt';
+        latestAnchor.click();
+        frame.URL.revokeObjectURL(latest.url);
+
+        await allDelivered.promise;
+
+        expect(fetchCalls).toEqual([oldest.url]);
+        expect(deliveredBlobs.get('oldest.txt')).not.toBe(oldest.blob);
+        expect(await deliveredBlobs.get('oldest.txt').text()).toBe('blob-0');
+        expect(deliveredBlobs.get('latest.txt')).toBe(latest.blob);
+    } finally {
+        for (const { url } of created) {
+            frame.URL.revokeObjectURL(url);
+        }
+    }
+});

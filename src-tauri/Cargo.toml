@@ -64,6 +64,25 @@ debug = false
 [profile.dev.package.gemm-f16]
 opt-level = 1
 
+# Keep compression, hashing, and PNG/Base64 codecs fast in `tauri:dev` without slowing
+# incremental workspace crate rebuilds.
+[profile.dev.package.zstd-sys]
+opt-level = 2
+[profile.dev.package.zstd-safe]
+opt-level = 2
+[profile.dev.package.zstd]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.crc32fast]
+opt-level = 2
+[profile.dev.package.base64]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
 [profile.test.package.kitoken]
 opt-level = 2
 

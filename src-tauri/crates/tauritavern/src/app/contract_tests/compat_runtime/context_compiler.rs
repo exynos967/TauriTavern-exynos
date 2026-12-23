@@ -15,7 +15,6 @@ use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::prompt_template_service::resolve_authoritative_chat_scope_key;
 use tt_contracts::context_compiler::{CompilationMode, ExtensionPromptDto};
-use tt_contracts::tavern_helper::TavernLorebookEntryInputDto;
 use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_domain::models::quick_reply::QuickReplySet;
 use tt_domain::models::secret::Secrets;
@@ -1235,7 +1234,6 @@ async fn async_ejs_three_mode_worldinfo_injects_generate_shortcuts_and_group_spe
 async fn context_compiler_inject_ordering_unmatched_skips_ejs_getqr_and_quiet_image() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     let char_name = "InjectOrderHero";
     save_test_character(&fixture.character_repository, char_name, "", json!({})).await;
@@ -1257,37 +1255,23 @@ async fn context_compiler_inject_ordering_unmatched_skips_ejs_getqr_and_quiet_im
         .await
         .unwrap();
 
-    th.create_worldbook(
-        "InjectOrderBook",
-        vec![
-            TavernLorebookEntryInputDto {
-                uid: Some(1),
-                disabled: Some(true),
-                display_order: Some(10),
-                comment: Some("@INJECT pos=0".into()),
-                content: Some("ORDER_TEN qr=<%- getqr('CombatQR', 'Strike')?.message %>".into()),
-                ..Default::default()
-            },
-            TavernLorebookEntryInputDto {
-                uid: Some(2),
-                disabled: Some(true),
-                display_order: Some(20),
-                comment: Some("@INJECT pos=0".into()),
-                content: Some("ORDER_TWENTY".into()),
-                ..Default::default()
-            },
-            TavernLorebookEntryInputDto {
-                uid: Some(3),
-                disabled: Some(true),
-                display_order: Some(30),
-                comment: Some("@INJECT regex=/WILL_NEVER_MATCH/ at=after".into()),
-                content: Some("<% setvar('leaked_unmatched', 'BAD'); %>NEVER".into()),
-                ..Default::default()
-            },
-        ],
-    )
-    .await
-    .unwrap();
+    let mut e1 = WorldEntry::new_default("InjectOrderBook", 1, 10);
+    e1.disabled = true;
+    e1.comment = "@INJECT pos=0".into();
+    e1.content = "ORDER_TEN qr=<%- getqr('CombatQR', 'Strike')?.message %>".into();
+    let mut e2 = WorldEntry::new_default("InjectOrderBook", 2, 20);
+    e2.disabled = true;
+    e2.comment = "@INJECT pos=0".into();
+    e2.content = "ORDER_TWENTY".into();
+    let mut e3 = WorldEntry::new_default("InjectOrderBook", 3, 30);
+    e3.disabled = true;
+    e3.comment = "@INJECT regex=/WILL_NEVER_MATCH/ at=after".into();
+    e3.content = "<% setvar('leaked_unmatched', 'BAD'); %>NEVER".into();
+    fixture
+        .world_info_repository
+        .upsert_entries_batch("InjectOrderBook", vec![e1, e2, e3])
+        .await
+        .unwrap();
 
     let chat_file = "phase1_invariants.jsonl";
     save_test_chat_with_integrity(
@@ -1345,24 +1329,28 @@ async fn context_compiler_inject_ordering_unmatched_skips_ejs_getqr_and_quiet_im
 async fn context_compiler_continue_nudge_prompt_and_global_worldbook_activation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // P1-R2-01 & P1-R2-02: continue_nudge_prompt reads explicit PresetDocument field + expands
     // `{{lastChatMessage}}`, and auto-includes global worldbook from nested settings.
-    th.create_worldbook(
-        "ContinueGlobalLore",
-        vec![TavernLorebookEntryInputDto {
-            uid: Some(1),
-            comment: Some("Original".into()),
-            content: Some("SafeLore".into()),
-            keys: Some(vec!["dragon".into()]),
-            constant: Some(true),
-            ..Default::default()
-        }],
-    )
-    .await
-    .expect("create ContinueGlobalLore");
-    th.rebind_global_worldbooks(vec!["ContinueGlobalLore".to_string()])
+    let mut entry = WorldEntry::new_default("ContinueGlobalLore", 1, 0);
+    entry.comment = "Original".into();
+    entry.content = "SafeLore".into();
+    entry.keys = vec!["dragon".into()];
+    entry.constant = true;
+    fixture
+        .world_info_repository
+        .upsert_entries_batch("ContinueGlobalLore", vec![entry])
+        .await
+        .expect("create ContinueGlobalLore");
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(json!({
+            "world_info_settings": {
+                "world_info": {
+                    "globalSelect": ["ContinueGlobalLore"]
+                }
+            }
+        })))
         .await
         .expect("rebind global worldbooks");
 
@@ -3500,14 +3488,6 @@ async fn build_contract_test_app_state(
             .services
             .runtime
             .compiled_turn_coordinator
-            .host_scope_coordinator(),
-    ));
-    assert!(Arc::ptr_eq(
-        &app_state.services.runtime.host_scope_coordinator,
-        app_state
-            .services
-            .runtime
-            .tavern_helper_service
             .host_scope_coordinator(),
     ));
     (app_state, lib)

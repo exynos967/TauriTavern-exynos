@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Params, params};
@@ -18,10 +18,10 @@ use super::agent::{
 };
 use super::characters::{project_characters, read_character_file, scan_characters_metadata};
 use super::meta_cache::{
-    DOMAIN_PRESET, ProjectionCacheUpdate, ProjectionScanCache, ProjectionScanStats,
+    DOMAIN_CHAT, DOMAIN_PRESET, DOMAIN_SETTINGS_CORE, ProjectionCacheUpdate, ProjectionScanCache,
+    ProjectionScanStats, SessionHandoffEntry,
 };
 use super::non_negative_ms;
-use super::scripts::{project_script_scopes, read_script_scope_file, scan_script_scopes_metadata};
 use super::targets::{
     MCP_LEGACY_SYNC_PREFIX, MCP_ZERO_FORK_SYNC_PREFIX, NAMED_JSON_TABLES, NATIVE_SETTINGS,
     NamedJsonTable, SETTINGS_SECTIONS, SyncTarget, parse_sync_target,
@@ -174,9 +174,8 @@ pub(super) fn project_selected_conn(
     project_chat_backups(conn, include_path, &mut files)?;
     project_settings_snapshots(conn, include_path, &mut files)?;
 
-    // 7. MCP servers, TavernHelper Scripts & Extension KV
+    // 7. MCP servers & Extension KV
     project_mcp_servers(conn, include_path, &mut files)?;
-    project_script_scopes(conn, include_path, &mut files)?;
     project_extension_kv(conn, include_path, &mut files)?;
 
     // 8. Chat-scoped Agent runs (session runs stay local per Sync.md)
@@ -658,33 +657,28 @@ fn project_extension_kv(
 /// Lightweight manifest metadata scan for SQLite-owned sync paths. Uses SQLite-side
 /// `LENGTH(CAST(... AS BLOB))`, single aggregate queries, AND the trigger-invalidated /
 /// fingerprint-verified `sync_projection_meta_cache` so steady-state Sync `Scanning` avoids
-/// double full-payload serialization across worlds, presets, scripts, chat states, and characters.
+/// double full-payload serialization across worlds, presets, chat states, and characters.
+pub(super) type MetadataScanOutput = (
+    Vec<SyncProjectedEntry>,
+    Vec<ProjectionCacheUpdate>,
+    ProjectionScanStats,
+    HashMap<String, SessionHandoffEntry>,
+    usize,
+);
+
 pub(super) fn scan_selected_metadata_conn(
     conn: &Connection,
     characters_dir: Option<&Path>,
     include_path: &(dyn Fn(&str) -> bool + Sync),
-) -> Result<
-    (
-        Vec<SyncProjectedEntry>,
-        Vec<ProjectionCacheUpdate>,
-        ProjectionScanStats,
-    ),
-    DomainError,
-> {
+) -> Result<MetadataScanOutput, DomainError> {
     let mut entries = Vec::<SyncProjectedEntry>::new();
     let mut cache = ProjectionScanCache::load(conn)?;
 
     for (section, rel) in SETTINGS_SECTIONS {
         let path = format!("default-user/{rel}");
         if section == "core" {
-            if include_path(&path)
-                && let Some((bytes, updated_at_ms)) = project_core_settings_for_sync(conn)?
-            {
-                entries.push(SyncProjectedEntry {
-                    relative_path: path,
-                    size_bytes: bytes.len() as u64,
-                    modified_ms: non_negative_ms(updated_at_ms),
-                });
+            if include_path(&path) {
+                scan_core_settings_metadata(conn, &path, &mut cache, &mut entries)?;
             }
             continue;
         }
@@ -722,7 +716,7 @@ pub(super) fn scan_selected_metadata_conn(
     )?;
 
     scan_characters_metadata(conn, characters_dir, include_path, &mut cache, &mut entries)?;
-    scan_chats_and_store_metadata(conn, include_path, &mut entries)?;
+    scan_chats_and_store_metadata(conn, include_path, &mut cache, &mut entries)?;
     scan_world_books_metadata(conn, include_path, &mut cache, &mut entries)?;
     scan_world_info_l1_overlays_metadata(conn, include_path, &mut cache, &mut entries)?;
     scan_presets_metadata(conn, include_path, &mut cache, &mut entries)?;
@@ -732,7 +726,6 @@ pub(super) fn scan_selected_metadata_conn(
     scan_chat_backups_metadata(conn, include_path, &mut entries)?;
     scan_settings_snapshots_metadata(conn, include_path, &mut entries)?;
     scan_mcp_servers_metadata(conn, include_path, &mut entries)?;
-    scan_script_scopes_metadata(conn, include_path, &mut cache, &mut entries)?;
     scan_extension_kv_metadata(conn, include_path, &mut entries)?;
 
     if any_agent_runs_included(include_path) {
@@ -745,8 +738,108 @@ pub(super) fn scan_selected_metadata_conn(
         scan_chat_state_versions_metadata(conn, include_path, &mut cache, &mut entries)?;
     }
 
-    let (updates, stats) = cache.into_parts();
-    Ok((entries, updates, stats))
+    let (updates, stats, handoff_entries, handoff_bytes) = cache.into_parts();
+    Ok((entries, updates, stats, handoff_entries, handoff_bytes))
+}
+
+/// Scans `default-user/settings.json` (`core` section + authoritative globals) through
+/// `sync_projection_meta_cache` so warm scans avoid parsing and re-serializing multi-megabyte
+/// `settings_sections.core` JSON just to measure byte length. SQLite triggers on
+/// `settings_sections` (`section = 'core'`) and `native_settings` (`global_variables_v1`,
+/// `template_global_vars`) invalidate the cache row on any mutation.
+fn scan_core_settings_metadata(
+    conn: &Connection,
+    relative_path: &str,
+    cache: &mut ProjectionScanCache,
+    entries: &mut Vec<SyncProjectedEntry>,
+) -> Result<(), DomainError> {
+    let core_ts: Option<i64> = query_optional(
+        conn,
+        "SELECT updated_at_ms FROM settings_sections WHERE section = 'core'",
+        [],
+        |r| r.get(0),
+        "Scan settings_section core timestamp",
+    )?;
+    let v1_ts: Option<i64> = query_optional(
+        conn,
+        "SELECT updated_at_ms FROM native_settings WHERE key = 'global_variables_v1'",
+        [],
+        |r| r.get(0),
+        "Scan native_settings global_variables_v1 timestamp",
+    )?;
+    let legacy_ts: Option<i64> = query_optional(
+        conn,
+        "SELECT updated_at_ms FROM native_settings WHERE key = 'template_global_vars'",
+        [],
+        |r| r.get(0),
+        "Scan native_settings template_global_vars timestamp",
+    )?;
+    if core_ts.is_none() && v1_ts.is_none() && legacy_ts.is_none() {
+        return Ok(());
+    }
+    // When `global_variables_v1` is absent while both `core` and legacy `template_global_vars`
+    // exist, `read_authoritative_global_variables_on_conn`'s timestamp depends on whether
+    // `core`'s embedded `extension_settings.variables.global` map is non-empty; compute directly
+    // in that rare legacy transition state so `modified_ms` is always 100% exact.
+    if v1_ts.is_none() && legacy_ts.is_some() && core_ts.is_some() {
+        if let Some((bytes, updated_at_ms)) = project_core_settings_for_sync(conn)? {
+            entries.push(SyncProjectedEntry {
+                relative_path: relative_path.to_owned(),
+                size_bytes: bytes.len() as u64,
+                modified_ms: non_negative_ms(updated_at_ms),
+            });
+        }
+        return Ok(());
+    }
+    let effective_globals_ts = v1_ts.or(legacy_ts);
+    let expected_ts = match (core_ts, effective_globals_ts) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return Ok(()),
+    };
+    let fingerprint = format!(
+        "settings_core:v1:{}:{}:{}",
+        core_ts.map_or(-1, |v| v),
+        v1_ts.map_or(-1, |v| v),
+        legacy_ts.map_or(-1, |v| v)
+    );
+    if let Some(hit) = cache.lookup(relative_path, &fingerprint) {
+        if !hit.is_omitted {
+            entries.push(SyncProjectedEntry {
+                relative_path: relative_path.to_owned(),
+                size_bytes: hit.projected_size,
+                modified_ms: non_negative_ms(expected_ts),
+            });
+        }
+        return Ok(());
+    }
+    if let Some((bytes, updated_at_ms)) = project_core_settings_for_sync(conn)? {
+        let len = bytes.len() as u64;
+        let modified_ms = non_negative_ms(updated_at_ms);
+        cache.record_computed_with_handoff(
+            relative_path.to_owned(),
+            DOMAIN_SETTINGS_CORE,
+            "core".to_owned(),
+            fingerprint,
+            bytes,
+            modified_ms,
+            None,
+        );
+        entries.push(SyncProjectedEntry {
+            relative_path: relative_path.to_owned(),
+            size_bytes: len,
+            modified_ms,
+        });
+    } else {
+        cache.record_omitted(
+            relative_path.to_owned(),
+            DOMAIN_SETTINGS_CORE,
+            "core".to_owned(),
+            fingerprint,
+        );
+    }
+    Ok(())
 }
 
 fn scan_single_json_meta(
@@ -834,9 +927,10 @@ fn scan_presets_metadata(
         return Ok(());
     }
 
+    // Uses covering index `idx_presets_sync_meta` so warm scans never read `raw_json` overflow pages.
     let mut meta_stmt = conn
         .prepare(
-            "SELECT name, revision, sha256, updated_at_ms, LENGTH(CAST(raw_json AS BLOB))
+            "SELECT name, revision, sha256, updated_at_ms
              FROM presets
              WHERE preset_type = ?1
              ORDER BY name ASC",
@@ -857,12 +951,11 @@ fn scan_presets_metadata(
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
                     ))
                 })
                 .map_err(|e| map_sqlite_error("Query scan presets metadata", e))?;
             for row in rows {
-                let (name, revision, sha256, updated_at_ms, raw_len) =
+                let (name, revision, sha256, updated_at_ms) =
                     row.map_err(|e| map_sqlite_error("Read scan preset metadata row", e))?;
                 if let Err(error) = validate_preset_name(&name) {
                     tracing::warn!(
@@ -879,9 +972,9 @@ fn scan_presets_metadata(
                 if !include_path(&rel_path) {
                     continue;
                 }
-                let fingerprint = format!(
-                    "preset:v1:{type_key}:{name}:{revision}:{sha256}:{updated_at_ms}:{raw_len}"
-                );
+                let fingerprint =
+                    format!("preset:v2:{type_key}:{name}:{revision}:{sha256}:{updated_at_ms}");
+                let modified_ms = non_negative_ms(updated_at_ms);
                 let byte_len = if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
                     hit.projected_size
                 } else {
@@ -890,19 +983,21 @@ fn scan_presets_metadata(
                         .map_err(|e| map_sqlite_error("Read preset raw_json on cache miss", e))?;
                     let bytes = normalize_preset_sync_bytes(&name, raw_json);
                     let len = bytes.len() as u64;
-                    cache.record_computed(
+                    cache.record_computed_with_handoff(
                         rel_path.clone(),
                         DOMAIN_PRESET,
                         name,
                         fingerprint,
-                        &bytes,
+                        bytes,
+                        modified_ms,
+                        None,
                     );
                     len
                 };
                 entries.push(SyncProjectedEntry {
                     relative_path: rel_path,
                     size_bytes: byte_len,
-                    modified_ms: non_negative_ms(updated_at_ms),
+                    modified_ms,
                 });
             }
         }
@@ -913,6 +1008,7 @@ fn scan_presets_metadata(
 fn scan_chats_and_store_metadata(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
+    cache: &mut ProjectionScanCache,
     entries: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
     let include_char_chats = include_path("default-user/chats/_probe/_probe.jsonl");
@@ -921,33 +1017,44 @@ fn scan_chats_and_store_metadata(
         return Ok(());
     }
 
+    // Uses covering index `idx_chats_sync_meta` + `sync_projection_meta_cache` (auto-invalidated
+    // by `chats` and `chat_messages` triggers) so warm scans avoid reading `chat_messages.raw_json`
+    // overflow pages across the entire chat history.
     let mut chat_stmt = conn
         .prepare(
-            "SELECT c.kind, c.owner_key, c.file_name, c.updated_at_ms,
-                    LENGTH(CAST(c.header_raw AS BLOB)) + 1 + COALESCE(m.msgs_bytes, 0)
-             FROM chats c
-             LEFT JOIN (
-                 SELECT chat_id, SUM(LENGTH(CAST(raw_json AS BLOB)) + 1) AS msgs_bytes
-                 FROM chat_messages
-                 GROUP BY chat_id
-             ) m ON m.chat_id = c.id
-             ORDER BY c.kind ASC, c.owner_key ASC, c.file_name ASC",
+            "SELECT id, kind, owner_key, file_name, revision, message_count, updated_at_ms
+             FROM chats
+             ORDER BY kind ASC, owner_key ASC, file_name ASC",
         )
         .map_err(|e| map_sqlite_error("Prepare scan chats metadata", e))?;
+    let mut chat_size_stmt = conn
+        .prepare(
+            "SELECT LENGTH(CAST(c.header_raw AS BLOB)) + 1 + COALESCE(
+                 (SELECT SUM(LENGTH(CAST(raw_json AS BLOB)) + 1)
+                  FROM chat_messages
+                  WHERE chat_id = c.id),
+                 0
+             )
+             FROM chats c
+             WHERE c.id = ?1",
+        )
+        .map_err(|e| map_sqlite_error("Prepare scan single chat byte size", e))?;
     let chat_rows = chat_stmt
         .query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
+                r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })
         .map_err(|e| map_sqlite_error("Query scan chats metadata", e))?;
 
     for row in chat_rows {
-        let (kind, owner_key, file_name, updated_at_ms, size_bytes) =
+        let (chat_id, kind, owner_key, file_name, revision, message_count, updated_at_ms) =
             row.map_err(|e| map_sqlite_error("Read scan chat metadata row", e))?;
         let jsonl_name = if file_name.ends_with(".jsonl") {
             file_name
@@ -959,7 +1066,31 @@ fn scan_chats_and_store_metadata(
         } else {
             format!("default-user/chats/{owner_key}/{jsonl_name}")
         };
-        push_meta_if_included(entries, include_path, rel_path, size_bytes, updated_at_ms);
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let fingerprint = format!("chat:v1:{chat_id}:{revision}:{message_count}:{updated_at_ms}");
+        let size_bytes = if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
+            hit.projected_size
+        } else {
+            let computed_size: i64 = chat_size_stmt
+                .query_row([chat_id], |r| r.get(0))
+                .map_err(|e| map_sqlite_error("Query single chat projected byte size", e))?;
+            let size_u64 = computed_size.max(0) as u64;
+            cache.record_computed_size_only(
+                rel_path.clone(),
+                DOMAIN_CHAT,
+                chat_id.to_string(),
+                fingerprint,
+                size_u64,
+            );
+            size_u64
+        };
+        entries.push(SyncProjectedEntry {
+            relative_path: rel_path,
+            size_bytes,
+            modified_ms: non_negative_ms(updated_at_ms),
+        });
     }
 
     let mut kv_stmt = conn
@@ -1365,10 +1496,6 @@ pub(super) fn read_projected_file_conn(
             bytes: raw.into_bytes(),
             modified_ms: non_negative_ms(mtime),
         })),
-        SyncTarget::ScriptScope {
-            scope_kind,
-            owner_hash,
-        } => read_script_scope_file(conn, scope_kind, owner_hash),
         SyncTarget::ExtensionKv {
             namespace,
             table_name,

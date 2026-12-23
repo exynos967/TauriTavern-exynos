@@ -40,12 +40,14 @@ pub fn decode_world_book_meta_row(row: &Row<'_>) -> rusqlite::Result<WorldBookMe
     let order_json: String = row.get(3)?;
     let entry_key_order: Vec<String> = serde_json::from_str(&order_json).unwrap_or_default();
     let entry_count = row.get::<_, i64>(4)?.max(0) as usize;
+    let constant_tokens = row.get::<_, i64>(7)?.max(0) as usize;
     Ok(WorldBookMeta {
         name: row.get(0)?,
         display_name: row.get(1)?,
         book_meta_raw: row.get(2)?,
         entry_key_order,
         entry_count,
+        constant_tokens,
         revision: row.get(5)?,
         updated_at_ms: row.get(6)?,
     })
@@ -117,8 +119,16 @@ pub fn read_world_book_meta(
 ) -> Result<Option<WorldBookMeta>, DomainError> {
     query_optional(
         conn,
-        "SELECT name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms
-         FROM world_books WHERE name = ?1",
+        "SELECT wb.name, wb.display_name, wb.book_meta_raw, wb.entry_key_order_json,
+                wb.entry_count, wb.revision, wb.updated_at_ms,
+                COALESCE(
+                    (SELECT SUM(MAX(we.token_count, 0))
+                     FROM world_entries we
+                     WHERE we.book_name = wb.name AND we.disabled = 0 AND we.constant = 1),
+                    0
+                ) AS constant_tokens
+         FROM world_books wb
+         WHERE wb.name = ?1",
         [book_name],
         decode_world_book_meta_row,
         "Read world_book metadata",
@@ -128,8 +138,17 @@ pub fn read_world_book_meta(
 pub fn list_world_books_meta_conn(conn: &Connection) -> Result<Vec<WorldBookMeta>, DomainError> {
     query_vec(
         conn,
-        "SELECT name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms
-         FROM world_books ORDER BY name ASC",
+        "SELECT wb.name, wb.display_name, wb.book_meta_raw, wb.entry_key_order_json,
+                wb.entry_count, wb.revision, wb.updated_at_ms,
+                COALESCE(ct.constant_tokens, 0) AS constant_tokens
+         FROM world_books wb
+         LEFT JOIN (
+             SELECT book_name, SUM(MAX(token_count, 0)) AS constant_tokens
+             FROM world_entries
+             WHERE disabled = 0 AND constant = 1
+             GROUP BY book_name
+         ) ct ON ct.book_name = wb.name
+         ORDER BY wb.name ASC",
         [],
         decode_world_book_meta_row,
         [
@@ -158,6 +177,61 @@ pub fn read_world_entries_for_book(
             "Read world_entry row",
         ],
     )
+}
+
+/// Minimal sync-projection payload for a single world book: reads ONLY `book_meta_raw`,
+/// `entry_key_order`, `updated_at_ms`, and `(entry_key, extra_raw_json)` pairs, skipping the
+/// `SUM(token_count)` subquery, 45 unused entry columns, and per-entry JSON field decoding.
+pub struct RawWorldBookSyncRecord {
+    pub book_meta_raw: String,
+    pub entry_key_order: Vec<String>,
+    pub updated_at_ms: i64,
+    pub entries: Vec<(String, String)>,
+}
+
+pub fn read_world_book_raw_for_sync(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Option<RawWorldBookSyncRecord>, DomainError> {
+    let Some((book_meta_raw, order_json, updated_at_ms)) = query_optional(
+        conn,
+        "SELECT book_meta_raw, entry_key_order_json, updated_at_ms
+         FROM world_books
+         WHERE name = ?1",
+        [book_name],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+        "Read raw world_book metadata for sync",
+    )?
+    else {
+        return Ok(None);
+    };
+    let entry_key_order: Vec<String> = serde_json::from_str(&order_json).unwrap_or_default();
+    let entries = query_vec(
+        conn,
+        "SELECT entry_key, extra_raw_json
+         FROM world_entries
+         WHERE book_name = ?1
+         ORDER BY id ASC",
+        [book_name],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        [
+            "Prepare read raw world_entries for sync",
+            "Query read raw world_entries for sync",
+            "Read raw world_entry row for sync",
+        ],
+    )?;
+    Ok(Some(RawWorldBookSyncRecord {
+        book_meta_raw,
+        entry_key_order,
+        updated_at_ms,
+        entries,
+    }))
 }
 
 pub fn read_world_entry_by_uid(
@@ -194,33 +268,35 @@ pub fn read_world_entry_by_key(
     )
 }
 
-struct ExistingEntryL1 {
+struct ExistingEntryPreserved {
     content_sha256: String,
     l1_card: String,
     l1_source: String,
     l1_content_sha256: String,
+    extra_raw_json: String,
 }
 
-fn read_existing_entry_l1(
+fn read_existing_entry_preserved(
     tx: &Transaction<'_>,
     book_name: &str,
     entry_key: &str,
-) -> Result<Option<ExistingEntryL1>, DomainError> {
+) -> Result<Option<ExistingEntryPreserved>, DomainError> {
     tx.query_row(
-        "SELECT content_sha256, l1_card, l1_source, l1_content_sha256
+        "SELECT content_sha256, l1_card, l1_source, l1_content_sha256, extra_raw_json
          FROM world_entries WHERE book_name = ?1 AND entry_key = ?2",
         params![book_name, entry_key],
         |r| {
-            Ok(ExistingEntryL1 {
+            Ok(ExistingEntryPreserved {
                 content_sha256: r.get(0)?,
                 l1_card: r.get(1)?,
                 l1_source: r.get(2)?,
                 l1_content_sha256: r.get(3)?,
+                extra_raw_json: r.get(4)?,
             })
         },
     )
     .optional()
-    .map_err(|e| map_sqlite_error("Read existing world_entry L1", e))
+    .map_err(|e| map_sqlite_error("Read existing world_entry preserved fields", e))
 }
 
 fn json_id_as_string(value: &Value) -> Option<String> {
@@ -914,6 +990,7 @@ pub fn upsert_single_entries_with_revision_in_tx(
                 book_meta_raw: "{}".to_owned(),
                 entry_key_order: Vec::new(),
                 entry_count: 0,
+                constant_tokens: 0,
                 revision: 0,
                 updated_at_ms,
             }
@@ -930,20 +1007,27 @@ pub fn upsert_single_entries_with_revision_in_tx(
             entry.entry_key = entry.uid.to_string();
         }
         entry.updated_at_ms = updated_at_ms;
-        // Preserve existing user/LLM-authored L1 card whenever L2 content hash is unchanged
-        // and the caller did not explicitly provide an authored L1 summary.
+        // Preserve existing user/LLM-authored L1 card when content is unchanged, and backfill
+        // `extra_raw_json` when an IPC roundtrip omitted it so unknown ST fields stay lossless.
         let caller_explicit_l1 =
             entry.l1_source != WorldEntryL1Source::Auto && !entry.l1_card.trim().is_empty();
-        if !caller_explicit_l1
-            && had_existing_book
-            && let Some(prev) = read_existing_entry_l1(tx, book_name, &entry.entry_key)?
-            && prev.content_sha256 == sha256_hex(&entry.content)
-            && prev.l1_source != "auto"
-            && !prev.l1_card.trim().is_empty()
+        let needs_extra_raw_backfill = entry.extra_raw_json.trim().is_empty();
+        if had_existing_book
+            && (!caller_explicit_l1 || needs_extra_raw_backfill)
+            && let Some(prev) = read_existing_entry_preserved(tx, book_name, &entry.entry_key)?
         {
-            entry.l1_card = prev.l1_card;
-            entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
-            entry.l1_content_sha256 = prev.l1_content_sha256;
+            if needs_extra_raw_backfill && !prev.extra_raw_json.trim().is_empty() {
+                entry.extra_raw_json = prev.extra_raw_json;
+            }
+            if !caller_explicit_l1
+                && prev.content_sha256 == sha256_hex(&entry.content)
+                && prev.l1_source != "auto"
+                && !prev.l1_card.trim().is_empty()
+            {
+                entry.l1_card = prev.l1_card;
+                entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
+                entry.l1_content_sha256 = prev.l1_content_sha256;
+            }
         }
         refresh_entry_derived_fields(&mut entry, true);
         sync_entry_fields_into_extra_raw(&mut entry)?;
@@ -1044,6 +1128,7 @@ pub fn upsert_raw_entries_with_revision_in_tx(
                 book_meta_raw: "{}".to_owned(),
                 entry_key_order: Vec::new(),
                 entry_count: 0,
+                constant_tokens: 0,
                 revision: 0,
                 updated_at_ms,
             }
@@ -1060,7 +1145,7 @@ pub fn upsert_raw_entries_with_revision_in_tx(
 
     for mut entry in parsed_entries {
         if had_existing_book
-            && let Some(prev) = read_existing_entry_l1(tx, book_name, &entry.entry_key)?
+            && let Some(prev) = read_existing_entry_preserved(tx, book_name, &entry.entry_key)?
             && prev.content_sha256 == entry.content_sha256
             && prev.l1_source != "auto"
             && !prev.l1_card.trim().is_empty()

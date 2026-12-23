@@ -12,6 +12,7 @@ import {
     getCommittedSettingsGlobalVariables,
     isSettingsConflictError,
     mergeGlobalVariablesThreeWay,
+    reconcileExternalSettingsWrite,
     reconcileNativeSettingsWrite,
     registerGlobalVariablesFlusher,
     saveSettingsSnapshot,
@@ -19,6 +20,8 @@ import {
 import {
     SETTINGS_SECTION_KEYS,
     diffDirtySections,
+    digestCanonicalJsonValue,
+    digestSettingsSections,
     partitionSettingsIntoSections,
 } from '../src/scripts/tauri/setting/settings-sections.js';
 import { exportUserBackupArchive, startExportDataArchive } from '../src/scripts/tauri/ipc/archive-export-ipc.js';
@@ -510,14 +513,8 @@ test('C2: partitionSettingsIntoSections mirrors settings_fields.rs and strips pe
     assert.equal(sections.core.power_user.personas, undefined);
     assert.equal(sections.core.power_user.persona_descriptions, undefined);
 
-    const { dirtySections } = diffDirtySections(sections, {
-        appearance: JSON.stringify(sections.appearance),
-        presets: JSON.stringify(sections.presets),
-        layout: JSON.stringify(sections.layout),
-        persona_state: JSON.stringify(sections.persona_state),
-        core: JSON.stringify(sections.core),
-    });
-    assert.deepEqual(dirtySections, {});
+    const { dirtyKeys } = diffDirtySections(sections, digestSettingsSections(sections));
+    assert.deepEqual(dirtyKeys, []);
 });
 
 test('C2: editing a single appearance field sends ONLY appearance, unchanged save is 0-IPC no-op, concurrent layout never conflicts, and stale appearance yields 409', async () => {
@@ -1876,4 +1873,297 @@ test('P1-01: main_api normalization to openai persists cleanly without being rev
     delete postSyncPayload.power_user.enableZenSliders;
     await saveSettingsSnapshot(postSyncPayload, {});
     assert.equal(refreshedHost.sectionRequests.length, 2, 'newly committed value must stay aligned without spurious diff');
+});
+
+test('streaming canonical JSON digest matches JSON.stringify semantics and sectionHint skips untouched sections', async () => {
+    // 1. Key-order insensitivity, compact 32-char hex format, and JSON.stringify normalization.
+    const d1 = digestCanonicalJsonValue({ b: { y: 2, x: 1 }, a: [1, true, 'hi', null] });
+    const d2 = digestCanonicalJsonValue({ a: [1, true, 'hi', null], b: { x: 1, y: 2 } });
+    assert.match(d1, /^[0-9a-f]{32}$/);
+    assert.equal(d1, d2);
+
+    assert.equal(digestCanonicalJsonValue(-0), digestCanonicalJsonValue(0));
+    assert.equal(digestCanonicalJsonValue(NaN), digestCanonicalJsonValue(null));
+    assert.equal(digestCanonicalJsonValue(Infinity), digestCanonicalJsonValue(null));
+    assert.equal(digestCanonicalJsonValue(-Infinity), digestCanonicalJsonValue(null));
+    assert.equal(
+        digestCanonicalJsonValue({
+            a: undefined,
+            fn() {},
+            sym: Symbol('s'),
+            omittedToJson: { toJSON() { return undefined; } },
+            keep: 1,
+        }),
+        digestCanonicalJsonValue({ keep: 1 }),
+    );
+    assert.equal(
+        digestCanonicalJsonValue([undefined, () => {}, Symbol('s'), { toJSON() { return undefined; } }]),
+        digestCanonicalJsonValue([null, null, null, null]),
+    );
+    assert.equal(
+        digestCanonicalJsonValue({
+            n: new Number(42),
+            s: new String('ok'),
+            b: new Boolean(false),
+            d: new Date(0),
+            custom: { toJSON(k) { return `k:${k}`; } },
+        }),
+        digestCanonicalJsonValue({
+            n: 42,
+            s: 'ok',
+            b: false,
+            d: '1970-01-01T00:00:00.000Z',
+            custom: 'k:custom',
+        }),
+    );
+
+    // 2. Structural non-collision across distinct JSON shapes.
+    assert.notEqual(digestCanonicalJsonValue(['a', 'b']), digestCanonicalJsonValue(['a,b']));
+    assert.notEqual(digestCanonicalJsonValue(1), digestCanonicalJsonValue('1'));
+    assert.notEqual(digestCanonicalJsonValue({ a: 'b:c' }), digestCanonicalJsonValue({ 'a:b': 'c' }));
+    assert.notEqual(digestCanonicalJsonValue([]), digestCanonicalJsonValue({}));
+
+    // 3. Shared DAG references succeed; BigInt and circular references throw TypeError.
+    const shared = { v: 7 };
+    assert.equal(
+        digestCanonicalJsonValue({ p: shared, q: shared }),
+        digestCanonicalJsonValue({ p: { v: 7 }, q: { v: 7 } }),
+    );
+    assert.throws(() => digestCanonicalJsonValue(1n), TypeError);
+    assert.throws(() => digestCanonicalJsonValue({ n: 1n }), TypeError);
+    const circularObj = /** @type {any} */ ({});
+    circularObj.self = circularObj;
+    assert.throws(() => digestCanonicalJsonValue(circularObj), TypeError);
+    const circularArr = /** @type {any[]} */ ([]);
+    circularArr.push(circularArr);
+    assert.throws(() => digestCanonicalJsonValue(circularArr), TypeError);
+
+    // 4. diffDirtySections with sectionHint skips non-hinted sections and carries forward baseline digests.
+    const initialSections = {
+        appearance: { power_user: { theme: 'Default' } },
+        presets: {},
+        layout: {},
+        persona_state: {},
+        core: { heavy: 'payload' },
+    };
+    const baselineDigests = digestSettingsSections(initialSections);
+    let coreReadCount = 0;
+    const trappedSections = {
+        appearance: { power_user: { theme: 'Aurora' } },
+        presets: {},
+        layout: {},
+        persona_state: {},
+        core: Object.defineProperty({}, 'heavy', {
+            enumerable: true,
+            get() {
+                coreReadCount += 1;
+                throw new Error('core must not be read when sectionHint targets appearance');
+            },
+        }),
+    };
+    const diff = diffDirtySections(trappedSections, baselineDigests, 'appearance');
+    assert.deepEqual(diff.dirtyKeys, ['appearance']);
+    assert.equal(diff.nextDigests.core, baselineDigests.core);
+    assert.equal(coreReadCount, 0);
+
+    // 5. End-to-end saveSettingsSnapshot with sectionHint never traverses nested core objects.
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    let trapArmed = false;
+    const heavyCore = Object.defineProperty({}, 'blob', {
+        enumerable: true,
+        get() {
+            if (trapArmed) throw new Error('core must not be traversed during hinted appearance save');
+            return '9mb-core-blob';
+        },
+    });
+    const settings = {
+        power_user: { theme: 'Default', personas: {}, persona_descriptions: {} },
+        extension_settings: { heavyCore },
+    };
+    captureSettingsSaveState(settings, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: initialHashes,
+    });
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    trapArmed = true;
+    settings.power_user.theme = 'Midnight';
+    await saveSettingsSnapshot(settings, {}, { sectionHint: 'appearance' });
+    assert.equal(host.sectionRequests.length, 1);
+    assert.deepEqual(Object.keys(host.sectionRequests[0].sections), ['appearance']);
+    // Subsequent clean hinted save is 0-IPC and still never touches core.
+    await saveSettingsSnapshot(settings, {}, { sectionHint: 'appearance' });
+    assert.equal(host.sectionRequests.length, 1);
+
+    // 6. ECMA-262 brand checks (cross-realm boxed primitives, Object.create(Number.prototype), Proxy,
+    //    sparse arrays, null-prototype objects, NUL chars & surrogate pairs) and fail-safe sectionHint.
+    const vm = await import('node:vm');
+    assert.equal(
+        digestCanonicalJsonValue(vm.runInNewContext('new Number(42)')),
+        digestCanonicalJsonValue(42),
+    );
+    assert.equal(
+        digestCanonicalJsonValue(vm.runInNewContext('new Boolean(true)')),
+        digestCanonicalJsonValue(true),
+    );
+    assert.equal(
+        digestCanonicalJsonValue(vm.runInNewContext('new String("hi")')),
+        digestCanonicalJsonValue('hi'),
+    );
+    assert.equal(
+        digestCanonicalJsonValue(Object.create(Number.prototype)),
+        digestCanonicalJsonValue({}),
+    );
+    assert.equal(
+        digestCanonicalJsonValue(new Proxy(new Number(42), {})),
+        digestCanonicalJsonValue({}),
+    );
+    const sparse = [];
+    sparse[2] = 'x';
+    assert.equal(digestCanonicalJsonValue(sparse), digestCanonicalJsonValue([null, null, 'x']));
+    assert.equal(
+        digestCanonicalJsonValue(Object.assign(Object.create(null), { b: 2, a: 1 })),
+        digestCanonicalJsonValue({ a: 1, b: 2 }),
+    );
+    assert.notEqual(
+        digestCanonicalJsonValue('a\u0000b'),
+        digestCanonicalJsonValue('ab'),
+    );
+    assert.equal(
+        digestCanonicalJsonValue('😀'),
+        digestCanonicalJsonValue('\uD83D\uDE00'),
+    );
+    // Multi-element sectionHint containing an invalid key falls back to full scan instead of dropping it.
+    const invalidHintDiff = diffDirtySections(
+        { ...initialSections, presets: { main_api: 'claude' } },
+        baselineDigests,
+        ['appearance', 'presest'],
+    );
+    assert.deepEqual(invalidHintDiff.dirtyKeys, ['presets']);
+});
+
+test('P1-1 & P1-2: partial in-flight commit never resurrects invalidated baselines and section_hashes-less external writes clear stale sectionHashes', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const settings = {
+        power_user: { theme: 'Default', personas: {}, persona_descriptions: {} },
+        extension_settings: { flag: 'v1' },
+    };
+    captureSettingsSaveState(settings, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'rev-0',
+        section_hashes: initialHashes,
+    });
+
+    // 1. P1-1: While a partial `appearance` save is in-flight, an external write without
+    //    `persistedSettings` invalidates `sectionBaselineDigests`. Completing the partial
+    //    commit must NOT resurrect stale pre-external digests for uncommitted `core`.
+    const inflight = Promise.withResolvers();
+    let sectionCalls = 0;
+    const seenDirtyKeySets = [];
+    globalThis.window = /** @type {any} */ ({
+        __TAURI_INTERNALS__: {
+            invoke: async (cmd, args) => {
+                if (cmd === 'commit_settings_sections') {
+                    sectionCalls += 1;
+                    seenDirtyKeySets.push(Object.keys(args.request.sections).sort());
+                    if (sectionCalls === 1) {
+                        await inflight.promise;
+                        return {
+                            tauritavern_settings_revision: {
+                                hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+                                settings_hash: 'rev-1',
+                                section_hashes: { ...initialHashes, appearance: 'app-1', core: 'cor-ext' },
+                            },
+                            persona_errors: {},
+                        };
+                    }
+                    return {
+                        tauritavern_settings_revision: {
+                            hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+                            settings_hash: 'rev-2',
+                            section_hashes: { ...initialHashes, appearance: 'app-1', core: 'cor-2' },
+                        },
+                        persona_errors: {},
+                    };
+                }
+                throw new Error(`Unexpected IPC command: ${cmd}`);
+            },
+        },
+    });
+
+    settings.power_user.theme = 'Midnight';
+    const partialSave = saveSettingsSnapshot(settings, {});
+    // External write lands while partial save is in-flight without `persistedSettings`.
+    reconcileExternalSettingsWrite(
+        {
+            hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+            settings_hash: 'rev-ext',
+            section_hashes: { ...initialHashes, core: 'cor-ext' },
+        },
+        null,
+        null,
+    );
+    inflight.resolve(undefined);
+    await partialSave;
+
+    // Subsequent save with unchanged in-memory `core` MUST still send IPC (baseline stayed null).
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(sectionCalls, 2);
+    assert.ok(seenDirtyKeySets[1].includes('core'));
+
+    // 2. P1-2: External write carrying only composite revision (no `section_hashes`) clears
+    //    stale `sectionHashes`, so the next save falls back cleanly to composite-revision CAS
+    //    instead of sending stale `expectedSectionHashes`.
+    let chunkedCommits = 0;
+    let sectionCommitsAfterClear = 0;
+    const chunkHandlers = createByteCommitHandlers('settings', ({ metadata }) => {
+        chunkedCommits += 1;
+        assert.equal(metadata.expectedRevision.settings_hash, 'rev-composite-only');
+        return {
+            tauritavern_settings_revision: {
+                hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+                settings_hash: 'rev-after-fallback',
+                section_hashes: { ...initialHashes, appearance: 'app-3' },
+            },
+            persona_errors: {},
+        };
+    });
+    globalThis.window = /** @type {any} */ ({
+        __TAURI_INTERNALS__: {
+            invoke: async (cmd, args, opts) => {
+                if (cmd === 'commit_settings_sections') {
+                    sectionCommitsAfterClear += 1;
+                    throw new Error('Must not send stale section hashes');
+                }
+                if (Object.prototype.hasOwnProperty.call(chunkHandlers, cmd)) {
+                    return chunkHandlers[cmd](args, opts);
+                }
+                throw new Error(`Unexpected IPC command: ${cmd}`);
+            },
+        },
+    });
+
+    reconcileExternalSettingsWrite(
+        { hash_algorithm: 'tt-user-settings-sections-sha256-v2', settings_hash: 'rev-composite-only' },
+        null,
+        null,
+    );
+    settings.power_user.theme = 'Dawn';
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(sectionCommitsAfterClear, 0);
+    assert.equal(chunkedCommits, 1);
 });

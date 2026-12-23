@@ -269,8 +269,6 @@ export function createRspackConfigs(mode = 'production') {
         'world-info-engine': './src/scripts/tauri/setting/world-info-engine-app/WorldInfoEngineApp.tsx',
         sync: './src/scripts/tauri/setting/sync-app/index.ts',
         'web-storage': './src/scripts/tauri/setting/web-storage-app/WebStorageApp.tsx',
-        'script-manager': './src/scripts/tauri/setting/script-manager-app/ScriptManagerApp.tsx',
-        'script-action-bar': './src/scripts/tauri/ui/tavern-helper/mountScriptActionBar.tsx',
       },
       outDir: 'src/scripts/tauri/setting/dist',
     }),

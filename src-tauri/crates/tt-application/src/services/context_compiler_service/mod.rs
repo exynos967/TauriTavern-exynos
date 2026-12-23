@@ -21,12 +21,11 @@ use crate::services::llm_connection_service::LlmConnectionService;
 use crate::services::prompt_template_service::{
     HostVariableScopeCoordinator, PromptTemplateService, merge_persistent_injects,
 };
-use crate::services::regex_service::RegexService;
+use crate::services::regex_service::{RegexQuery, RegexService};
 use crate::services::tokenization_service::TokenizationService;
 use crate::services::world_info_engine_service::WorldInfoEngineService;
 use tt_contracts::context_compiler::ExtensionPromptDto;
 use tt_contracts::observability::PromptProvenanceDto;
-use tt_contracts::tavern_helper::TavernRegexQueryDto;
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::character::Character;
 use tt_domain::models::chat_state::{
@@ -256,7 +255,7 @@ impl ContextCompilerService {
             .list_effective_regexes(
                 character_storage_stem.as_deref(),
                 Some(preset_name.as_str()),
-                &TavernRegexQueryDto::default(),
+                &RegexQuery::default(),
             )
             .await?
             .into_iter()

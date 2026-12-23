@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
-import * as gate from '../src/tauri/main/services/tavern-helper/host-runtime-gate.js';
 
 const resourceUrl = (extension, path) => `/scripts/extensions/${extension}/${path}`;
 
@@ -37,7 +36,6 @@ async function loadExtensionsHarness({
         toggleClass() { return this; },
     });
     const dependencies = {
-        '../tauri/main/services/tavern-helper/host-runtime-gate.js': gate,
         '../lib.js': { getHljs: noop, Popper: { createPopper: noop } },
         '../script.js': {
             saveSettings: async () => true,
@@ -348,13 +346,13 @@ test('JS-Slash-Runner renderer capability follows its code block setting', async
 
     extensions.extension_settings.tavern_helper = { render: { enabled: false } };
     assert.equal(extensions.getEnabledChatSurfaceRendererCapabilities().length, 1);
-    assert.equal(extensions.isScopedScriptRuntimeDelegatedToThirdParty(), true);
     assert.equal(extensions.isCodeRenderDelegatedToThirdPartyRenderer(), false);
     extensions.extension_settings.disabledExtensions.push(name);
-    assert.equal(extensions.isScopedScriptRuntimeDelegatedToThirdParty(), false);
+    assert.equal(extensions.getEnabledChatSurfaceRendererCapabilities().length, 0);
+    assert.equal(extensions.isCodeRenderDelegatedToThirdPartyRenderer(), false);
 });
 
-test('runner activation and enable hooks wait for teardown; completed disable allows takeover', async () => {
+test('runner activation loads script and enable/disable hooks run in order', async () => {
     const name = 'third-party/JS-Slash-Runner';
     const order = [];
     const ext = await loadExtensionsHarness({
@@ -377,18 +375,14 @@ test('runner activation and enable hooks wait for teardown; completed disable al
             },
         },
     });
-    const unregister = gate.registerScopedScriptRuntimeReconciler(async () => {
-        await Promise.resolve();
-        order.push(ext.isScopedScriptRuntimeDelegatedToThirdParty() ? 'delegated' : 'native');
-    });
-    try {
-        await ext.activateOfflineExtensions();
-        assert.deepEqual(order.slice(0, 2), ['delegated', 'load']);
-        order.length = 0;
-        await ext.disableExtension(name, false);
-        await ext.enableExtension(name, false);
-        assert.deepEqual(order, ['disable', 'native', 'delegated', 'enable']);
-    } finally { unregister(); }
+    await ext.activateOfflineExtensions();
+    assert.deepEqual(order, ['load']);
+    order.length = 0;
+    await ext.disableExtension(name, false);
+    assert.equal(ext.extension_settings.disabledExtensions.includes(name), true);
+    await ext.enableExtension(name, false);
+    assert.equal(ext.extension_settings.disabledExtensions.includes(name), false);
+    assert.deepEqual(order, ['disable', 'enable']);
 });
 
 test('ST-Prompt-Template delegation requires active extension and follows explicit internal disable', async () => {
@@ -481,7 +475,6 @@ test('hot-installed ChatSurface extension stays deferred until reload, keeps nat
     assert.deepEqual(activated, [codeRender]);
     assert.equal(ext.getEnabledChatSurfaceRendererCapabilities().length, 0);
     assert.equal(ext.isCodeRenderDelegatedToThirdPartyRenderer(), false);
-    assert.equal(ext.isScopedScriptRuntimeDelegatedToThirdParty(), false);
 
     // Sticky clickable reload toast must be surfaced for standalone install.
     const stickyToast = infoToasts.find(item => item.options?.timeOut === 0 && item.options?.extendedTimeOut === 0);
@@ -496,7 +489,6 @@ test('hot-installed ChatSurface extension stays deferred until reload, keeps nat
     await ext.activateDeferredThirdPartyExtensions();
     assert.deepEqual(activated, [codeRender, helper]);
     assert.equal(ext.isCodeRenderDelegatedToThirdPartyRenderer(), false);
-    assert.equal(ext.isScopedScriptRuntimeDelegatedToThirdParty(), false);
 });
 
 test('activateOfflineExtensions enforces single ChatSurface code-block renderer conflict check', async () => {
@@ -611,8 +603,7 @@ test('enableExtension and disableExtension roll back only their own entry on con
     assert.deepEqual([...ext.extension_settings.disabledExtensions], [extA]);
     assert.equal(reloads, 0);
 
-    // disableExtension with saveSettings() === false must roll back disabledExtensions & runnerAwaitingReload and NOT reload.
-    assert.equal(ext.isScopedScriptRuntimeDelegatedToThirdParty(), true);
+    // disableExtension with saveSettings() === false must roll back disabledExtensions and NOT reload.
     saveShouldFail = true;
     await assert.rejects(ext.disableExtension(runner, true), /Failed to save extension settings/);
     assert.equal(ext.extension_settings.disabledExtensions.includes(runner), false);
@@ -622,8 +613,6 @@ test('enableExtension and disableExtension roll back only their own entry on con
     saveShouldFail = false;
     await ext.disableExtension(runner, false);
     assert.equal(ext.extension_settings.disabledExtensions.includes(runner), true);
-    // Since runner had no disable hook, runnerAwaitingReload is true until reload.
-    assert.equal(ext.isScopedScriptRuntimeDelegatedToThirdParty(), true);
 });
 
 test('showExtensionsDetails cancelled close skips bulk toggle commit and does not reload', async () => {

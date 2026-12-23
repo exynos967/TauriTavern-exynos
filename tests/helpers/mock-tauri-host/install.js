@@ -70,51 +70,6 @@ export function installMockTauriHost({ identity, backend, store }) {
             if (request?.action === 'append_frontend_logs') return undefined;
             return unsupported(`devlog_handle:${request?.action}`);
         },
-        tavern_helper_handle: ({ request }) => {
-            switch (request?.action) {
-                case 'get_context_snapshot':
-                    return {
-                        revision: 0,
-                        chat: [],
-                        characters: [],
-                        chatMetadata: {},
-                        variables: {},
-                        globalVariables: {},
-                        presetVariables: {},
-                        characterVariables: {},
-                        messageVariables: {},
-                        latestMessageVariables: {},
-                        worldbookNames: [],
-                        globalWorldbookNames: [],
-                        charWorldbooks: { primary: null, additional: [] },
-                        chatWorldbookName: null,
-                    };
-                case 'list_scope_scripts':
-                case 'list_active_scripts':
-                case 'get_lorebook_names':
-                case 'get_global_worldbook_names':
-                case 'get_lorebook_entries':
-                case 'get_chat_messages':
-                case 'get_tavern_regexes':
-                case 'export_scope_scripts':
-                    return [];
-                case 'get_char_lorebooks':
-                    return { primary: null, additional: [] };
-                case 'get_chat_worldbook_name':
-                    return null;
-                case 'get_last_message_id':
-                    return { lastMessageId: -1 };
-                case 'get_variables':
-                    return {
-                        scope: request?.option?.scope ?? 'chat',
-                        scopeKey: '',
-                        revision: 0,
-                        variables: {},
-                    };
-                default:
-                    return unsupported(`tavern_helper_handle:${request?.action}`);
-            }
-        },
         chat_state_handle: ({ request }) => {
             const handled = handleChatStateGlobalVariables(st, request);
             if (handled !== undefined) return handled;

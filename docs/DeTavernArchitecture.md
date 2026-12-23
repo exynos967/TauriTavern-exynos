@@ -6,6 +6,8 @@
 > - 推进节奏：按 **Phase 0 → Phase 1 → Phase 2 → Phase 3 → Phase 4** 顺序稳健推进；
 > - 第三方工具/生图（含 ComfyUI）：**不依赖也不继续维护内置 `stable-diffusion` 插件**，统一由 MCP Server（如 ComfyUI MCP）或受控本地端点（`UserEndpointAccess`）+ 脚本生态自由对接。
 
+> **架构演进状态（原生 TavernHelper 退役）**：主干保留轻量原生 Rust `PromptTemplateService`（QuickJS 异步 EJS）与内置 `code-render`（`tt-sandbox` 隔离代码块预览）；原生 TavernHelper（`TavernHelperService`）、`ScriptService`、`Scoped Script Runtime` 与内置脚本管理器已退役，用户脚本、MVU 与酒馆助手扩展 API 统一交由第三方 `JS-Slash-Runner` 扩展承载。下文 2.3 节及路线图中相关设计保留作为历史记录。
+
 ---
 
 ## 1. 架构目标与硬性边界（60/95 原则）
@@ -105,6 +107,8 @@ flowchart TB
    - **语义规则**：点路径寻址（支持数组下标）；递归忽略所有 `$` 开头的元数据键（如 MVU `$meta`）；`get_*` 对裸字符串值直接返回不带引号的原始字符串（对齐 `JS-Slash-Runner >= 3.3.1`），对对象/数组/数值/布尔等非字符串值输出单行 `JSON.stringify`；`format_*` 输出 `YAML.stringify(...).trimEnd()`。
 
 ### 2.3 套件三：楼层沙箱与后台脚本运行时（原生替代 `JS-Slash-Runner`）
+
+> **状态说明（已退役）**：本节描述的原生 `TavernHelperService`、`ScriptService`、`Scoped Script Runtime`、同步热镜像与内置脚本管理器均已退役，全局/预设/角色脚本与 MVU 统一改由第三方 `JS-Slash-Runner` 扩展运行；主干仅保留面向内置 `code-render` 的轻量 `tt-sandbox` 隔离代码块预览。
 
 #### 核心机制：Local Sync Mirror（同步热镜像 + 乐观写 + 异步提交）
 
@@ -210,3 +214,4 @@ flowchart LR
 - **最终落地决策（独立分叉「留皮换骨」路线：保留完整 TauriTavern 前端壳 + 全量 Rust 后端与 React 岛屿升级）**：
   - 鉴于 TauriTavern 既有前端包含更完整的多抽屉能力（人设管理、群聊、高级格式化、主题/壁纸、扩展、TT-Sync v2 / LAN 同步、Agent / MCP、移动与 OLED 适配等），主干工作区保留完整 TauriTavern 前端（唯一入口 `src/index.html`），同时完整交付 **Phase 0–2 全部 Rust 原生后端升级**（SQLite v8 统一存储、`CanonicalMessage` IR、Rust 原生 Prompt 编译器、QuickJS 异步 EJS、隔离楼层沙箱、`vectors-v2.redb`、4 路混合世界书召回）与 **Phase 4 后端安全强化**（单 SQLite 事务原子保存 LLM 连接与密钥、`create_only` 冲突保护、角色导入契约测试与重命名回滚确定性测试）。
   - 在 Phase A 已按「留皮换骨」路线彻底退役双壳残余 `native-shell`（移除 `src/native.html`、`src/scripts/tauri/ui/native-shell/` 与对应 `native_shell` Rust 命令/契约测试；历史切壳参考仍保留于 Git 提交 `a613a0e5`），并将脚本管理器迁入第一方 React 岛屿 `src/scripts/tauri/setting/script-manager-app/`（由 `tauritavern-settings` 统一构建为 `script-manager.bundle.js`）。
+  - 后续收敛决策进一步退役原生 TavernHelper（`TavernHelperService`）、`ScriptService`、`Scoped Script Runtime` 与内置 `script-manager-app` / `ScriptActionBar`，避免与第三方 `JS-Slash-Runner` 长期并行维护；保留内置 `code-render`（`tt-sandbox` 隔离代码块预览）与轻量原生 Rust `PromptTemplateService`。

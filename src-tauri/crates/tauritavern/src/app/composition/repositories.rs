@@ -23,8 +23,8 @@ use tt_adapter_storage_core::{
     DataDirectory, FileAssetRepository, FileGrantRepository, SqliteChatRepository,
     SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
     SqliteMcpServerRepository, SqlitePresetRepository, SqlitePromptCacheRepository,
-    SqliteQuickReplyRepository, SqliteScriptRepository, SqliteSecretRepository,
-    SqliteSettingsRepository, SqliteThemeRepository,
+    SqliteQuickReplyRepository, SqliteSecretRepository, SqliteSettingsRepository,
+    SqliteThemeRepository,
 };
 use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_progress;
 use tt_adapter_storage_userdata::{
@@ -61,7 +61,6 @@ use tt_ports::repositories::preset_repository::PresetRepository;
 use tt_ports::repositories::prompt_cache_repository::PromptCacheRepository;
 use tt_ports::repositories::provider_metadata_repository::ProviderMetadataRepository;
 use tt_ports::repositories::quick_reply_repository::QuickReplyRepository;
-use tt_ports::repositories::script_repository::ScriptRepository;
 use tt_ports::repositories::searxng_search_repository::SearxngSearchRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::settings_repository::SettingsRepository;
@@ -104,7 +103,6 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) theme_repository: Arc<dyn ThemeRepository>,
     pub(in crate::app::composition) preset_repository: Arc<dyn PresetRepository>,
     pub(in crate::app::composition) quick_reply_repository: Arc<dyn QuickReplyRepository>,
-    pub(in crate::app::composition) script_repository: Arc<dyn ScriptRepository>,
     pub(in crate::app::composition) agent_profile_repository: Arc<dyn AgentProfileRepository>,
     pub(in crate::app::composition) agent_run_repository: Arc<dyn AgentRunRepository>,
     pub(in crate::app::composition) agent_session_repository: Arc<dyn AgentSessionRepository>,
@@ -383,8 +381,6 @@ pub(super) async fn build(
     let preset_repository: Arc<dyn PresetRepository> = sqlite_preset_repository;
     let quick_reply_repository: Arc<dyn QuickReplyRepository> =
         Arc::new(SqliteQuickReplyRepository::new(Arc::clone(&sqlite_library)));
-    let script_repository: Arc<dyn ScriptRepository> =
-        Arc::new(SqliteScriptRepository::new(Arc::clone(&sqlite_library)));
 
     let agent_profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
         SqliteAgentProfileRepository::new(Arc::clone(&sqlite_library)),
@@ -526,7 +522,6 @@ pub(super) async fn build(
         theme_repository,
         preset_repository,
         quick_reply_repository,
-        script_repository,
         agent_profile_repository,
         agent_run_repository,
         agent_session_repository,

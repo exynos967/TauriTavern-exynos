@@ -50,19 +50,10 @@ pub async fn read_generation_stream(
 #[tauri::command]
 pub async fn close_generation_stream(
     stream_id: String,
-    discard_pending: Option<bool>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<bool, CommandError> {
     let stream_id = normalize_request_id(&stream_id)?;
     log_command(format!("close_generation_stream {}", stream_id));
-
-    if discard_pending.unwrap_or(true) {
-        app_state
-            .services
-            .runtime
-            .tavern_helper_service
-            .unregister_external_stream(&stream_id);
-    }
 
     let closed = app_state
         .services

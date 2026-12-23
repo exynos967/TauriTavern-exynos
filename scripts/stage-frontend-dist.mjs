@@ -67,8 +67,6 @@ export const REQUIRED_RUNTIME_PATHS = [
     "scripts/tauri/startup/oled-boot.js",
     "css/oled-boot.css",
     "css/fontawesome.min.css",
-    "scripts/tauri/setting/dist/script-manager.bundle.js",
-    "scripts/tauri/setting/dist/script-action-bar.bundle.js",
 ];
 
 function isExcludedWebfont(relativePosixPath) {

@@ -10,9 +10,6 @@ use tt_application::services::prompt_template_service::TemplateSessionInit;
 use tt_contracts::prompt_template::{
     OutputSideEffectRequestDto, PromptTemplatePreviewRequestDto, TemplateEvalMode,
 };
-use tt_contracts::tavern_helper::{
-    TavernChatContextDto, TavernVariableOptionDto, TavernVariableScopeDto,
-};
 use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::chat::ChatMessage;
 use tt_domain::models::chat_state::{ChatStateVersion, SceneWorkingSet, set_message_vars};
@@ -1138,7 +1135,6 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
 async fn output_side_effects_group_chat_commits_active_character_idempotently() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // P1-R2-08 & P1-R2-12 & P1-R2-13: Group chat output side-effect resolves active_character_id,
     // emits committed_scopes, updates shared revision registry, and idempotent replay does NOT
@@ -1207,23 +1203,15 @@ async fn output_side_effects_group_chat_commits_active_character_idempotently() 
     assert!(!group_res_2.applied);
     assert!(group_res_2.committed_scopes.is_empty());
 
-    let char_ctx = TavernChatContextDto {
-        character_id: Some(char_name.to_string()),
-        character_name: Some(char_name.to_string()),
-        ..Default::default()
-    };
-    let char_vars_after = th
-        .get_variables(
-            &char_ctx,
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Character,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(char_vars_after.variables.get("bond"), Some(&json!(1)));
-    assert_eq!(char_vars_after.revision, char_scope_rev);
+    let char_vars_after =
+        read_character_tavern_vars(&fixture.character_repository, char_name).await;
+    assert_eq!(char_vars_after.get("bond"), Some(&json!(1)));
+    assert_eq!(
+        fixture
+            .host_scope_coordinator
+            .current_scope_revision(&format!("character:{char_name}")),
+        char_scope_rev
+    );
 }
 
 #[tokio::test]
@@ -1296,7 +1284,6 @@ async fn output_side_effects_historical_and_unactivated_swipe_broadcast_floor_sc
 async fn output_side_effects_blank_stable_chat_id_resolves_to_header_integrity() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // P1-R6-04: Blank/whitespace `stableChatId` resolves ONCE to authoritative `chat_metadata.integrity`.
     let ws_char = "R6WhitespaceHero";
@@ -1339,25 +1326,25 @@ async fn output_side_effects_blank_stable_chat_id_resolves_to_header_integrity()
         "committed scope key must use authoritative integrity-r6-ws"
     );
 
-    let read_back_ws = th
-        .get_variables(
-            &TavernChatContextDto {
-                chat_ref: Some(AgentChatRef::Character {
-                    character_id: ws_char.to_string(),
-                    file_name: ws_file.to_string(),
-                }),
-                stable_chat_id: Some("integrity-r6-ws".to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Chat,
-                ..Default::default()
-            },
-        )
+    let loaded_ws_chat = fixture
+        .chat_repository
+        .get_chat(ws_char, ws_file)
         .await
-        .unwrap();
+        .expect("load ws chat");
+    let raw_ws_messages: Vec<Value> = loaded_ws_chat
+        .messages
+        .iter()
+        .map(|m| serde_json::to_value(m).expect("serialize msg"))
+        .collect();
+    let workspace_key =
+        tt_domain::models::chat_state::chat_workspace_key("character", "integrity-r6-ws");
+    let effective_ws = fixture
+        .chat_state_service
+        .resolve_effective_state(&workspace_key, &raw_ws_messages, Some(1), None)
+        .await
+        .expect("resolve effective state for integrity-r6-ws");
     assert_eq!(
-        read_back_ws.variables.get("ws_key"),
+        effective_ws.variables.get("ws_key"),
         Some(&json!("unified"))
     );
 }
@@ -1366,7 +1353,6 @@ async fn output_side_effects_blank_stable_chat_id_resolves_to_header_integrity()
 async fn output_side_effects_character_registry_lookup_failure_propagates_fail_fast() {
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = agent_runtime_fixture(temp.path());
-    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
 
     // R9-10 (P1-R8-05): Output side-effect character registry lookup failure MUST propagate
     // fail-fast instead of swallowing via `.ok().flatten()` and locking the wrong owner.
@@ -1436,18 +1422,6 @@ async fn output_side_effects_character_registry_lookup_failure_propagates_fail_f
         .await
         .expect("retry after transient failure resolves real_stem and commits");
     assert!(reg_ok.applied);
-    let char_vars = th
-        .get_variables(
-            &TavernChatContextDto {
-                character_id: Some(real_stem.to_string()),
-                ..Default::default()
-            },
-            &TavernVariableOptionDto {
-                scope: TavernVariableScopeDto::Character,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(char_vars.variables.get("c_r9_10"), Some(&json!(123)));
+    let char_vars = read_character_tavern_vars(&fixture.character_repository, real_stem).await;
+    assert_eq!(char_vars.get("c_r9_10"), Some(&json!(123)));
 }

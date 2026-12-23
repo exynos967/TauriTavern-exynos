@@ -36,7 +36,6 @@ import {
     getActiveChatRevision,
     captureActiveChatRevisionSession,
     isActiveChatRevisionSession,
-    isSameRevisionTarget,
     clearActiveChatRevision,
     acceptColdChatPayload,
     discardColdChatPayload,
@@ -444,7 +443,6 @@ import {
     extractBranchStateIdFromExtra,
     syncBranchStateProjectionForActiveSwipe,
     resolveFrozenTurnSpeakerAndPreset,
-    broadcastCommittedScopesToTavernHelper,
     syncAuthoritativeGlobalWorldbooks,
     applyNativeOutputSideEffects,
 } from './scripts/core/variable-projection.js';
@@ -4272,9 +4270,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         if (!dryRun && chatRef && compiled?.chatRevision != null) {
             advanceActiveChatRevision(chatRef, compiled.chatRevision);
         }
-        if (!dryRun && Array.isArray(compiled?.committedScopes)) {
-            broadcastCommittedScopesToTavernHelper(compiled.committedScopes);
-        }
         if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
             unblockGeneration(type);
             return false;
@@ -6484,42 +6479,6 @@ function tryResolveActiveChatTarget() {
     } catch {
         return null;
     }
-}
-
-/**
- * Synchronizes `chat_metadata.world_info` after a native Rust chat-worldbook write
- * (`rebind_chat_worldbook` / `get_or_create_chat_worldbook`) before advancing the
- * active chat revision so subsequent JS saves cannot silently revert the binding.
- *
- * @param {object | null | undefined} target
- * @param {string | null | undefined} worldbookName
- * @param {unknown} chatRevision
- * @returns {boolean}
- */
-export function syncActiveChatWorldbookBinding(target, worldbookName, chatRevision) {
-    if (!Number.isSafeInteger(chatRevision) || chatRevision < 1) {
-        return false;
-    }
-    const activeTarget = tryResolveActiveChatTarget();
-    if (!activeTarget || !isSameRevisionTarget(activeTarget.target, target)) {
-        return false;
-    }
-    const currentRevision = getActiveChatRevision(activeTarget.target);
-    if (Number.isSafeInteger(currentRevision) && chatRevision <= currentRevision) {
-        return false;
-    }
-    const wasClean = trackedChatMetadataSnapshotJson !== null
-        && serializePersistedChatMetadataSnapshot(persistedChatMetadata()) === trackedChatMetadataSnapshotJson;
-    const normalized = typeof worldbookName === 'string' ? worldbookName.trim() : '';
-    if (normalized) {
-        chat_metadata[METADATA_KEY] = normalized;
-    } else {
-        delete chat_metadata[METADATA_KEY];
-    }
-    if (wasClean) {
-        trackedChatMetadataSnapshotJson = serializePersistedChatMetadataSnapshot(persistedChatMetadata());
-    }
-    return advanceActiveChatRevision(target, chatRevision);
 }
 
 function canUseGranularChatCommit(activeTarget, { allowedPendingKind = null } = {}) {
@@ -9437,12 +9396,6 @@ function initCharacterSearch() {
     eventSource.on(event_types.APP_READY, () => {
         const isVisible = accountStorage.getItem(storageKey) === 'true';
         showSearchForm(isVisible);
-        const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
-        if (typeof helperApi?.subscribeEvents === 'function') {
-            const onWorldInfoUpdated = () => { void syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride: true }); };
-            helperApi.subscribeEvents('WORLDINFO_UPDATED', onWorldInfoUpdated);
-            helperApi.subscribeEvents('worldinfo_updated', onWorldInfoUpdated);
-        }
     });
 }
 

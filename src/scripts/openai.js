@@ -6662,15 +6662,7 @@ async function onExportPresetClick() {
     }
 
     await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, preset);
-    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
-    let exportPreset = preset;
-    if (typeof helperApi?.sanitizePresetForExport === 'function') {
-        const sanitized = await helperApi.sanitizePresetForExport(oai_settings.preset_settings_openai, preset);
-        if (sanitized && typeof sanitized === 'object') {
-            exportPreset = sanitized;
-        }
-    }
-    const presetJsonString = JSON.stringify(exportPreset, null, 4);
+    const presetJsonString = JSON.stringify(preset, null, 4);
     const presetFileName = `${oai_settings.preset_settings_openai}.json`;
     download(presetJsonString, presetFileName, 'application/json');
 }

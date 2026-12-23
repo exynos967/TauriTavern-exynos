@@ -50,14 +50,12 @@ use tt_application::services::prompt_template_service::{
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::regex_service::RegexService;
-use tt_application::services::script_service::ScriptService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::{HttpClientPoolRuntime, SettingsService};
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
-use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::theme_service::ThemeService;
 use tt_application::services::tokenization_service::TokenizationService;
 use tt_application::services::translate_service::TranslateService;
@@ -131,18 +129,7 @@ pub(super) async fn build(
         repositories.image_metadata_repository.clone(),
     ));
     let theme_service = Arc::new(ThemeService::new(repositories.theme_repository.clone()));
-    let script_service = Arc::new(
-        ScriptService::new(
-            repositories.script_repository.clone(),
-            repositories.character_repository.clone(),
-            repositories.preset_repository.clone(),
-        )
-        .with_host_scope_coordinator(host_scope_coordinator.clone()),
-    );
-    let preset_service = Arc::new(
-        PresetService::new(repositories.preset_repository.clone())
-            .with_script_service(script_service.clone()),
-    );
+    let preset_service = Arc::new(PresetService::new(repositories.preset_repository.clone()));
     let quick_reply_service = Arc::new(QuickReplyService::new(
         repositories.quick_reply_repository.clone(),
     ));
@@ -282,7 +269,7 @@ pub(super) async fn build(
         world_info_engine_service.clone(),
         chat_state_service.clone(),
         prompt_template_service.clone(),
-        regex_service.clone(),
+        regex_service,
         repositories.character_repository.clone(),
         repositories.chat_repository.clone(),
         repositories.group_chat_repository.clone(),
@@ -341,27 +328,6 @@ pub(super) async fn build(
         )
         .with_host_scope_coordinator(host_scope_coordinator.clone()),
     );
-    let tavern_helper_service = Arc::new(
-        TavernHelperService::new(
-            chat_state_service.clone(),
-            world_info_engine_service.clone(),
-            repositories.world_info_repository.clone(),
-            repositories.chat_repository.clone(),
-            repositories.group_chat_repository.clone(),
-            chat_commit_service.clone(),
-            repositories.character_repository.clone(),
-            repositories.preset_repository.clone(),
-            repositories.script_repository.clone(),
-            repositories.settings_repository.clone(),
-            regex_service,
-            context_compiler_service.clone(),
-            chat_completion_service.clone(),
-            generation_runtime.clone(),
-            llm_connection_service.clone(),
-        )
-        .with_host_scope_coordinator(host_scope_coordinator.clone())
-        .with_compiled_turn_coordinator(compiled_turn_coordinator.clone()),
-    );
 
     let group_service = Arc::new(GroupService::new(
         repositories.group_repository.clone(),
@@ -376,7 +342,6 @@ pub(super) async fn build(
             agent_services.agent_workspace_lifecycle_service.clone(),
             chat_history_coordinator.clone(),
         )
-        .with_script_service(script_service.clone())
         .with_host_scope_coordinator(host_scope_coordinator.clone()),
     );
     let chat_service = Arc::new(ChatService::new(
@@ -447,7 +412,6 @@ pub(super) async fn build(
             preset_service,
             quick_reply_service,
             world_info_service,
-            script_service,
         },
         runtime: RuntimeServices {
             agent_profile_service: agent_services.agent_profile_service,
@@ -462,7 +426,6 @@ pub(super) async fn build(
             prompt_template_service,
             host_scope_coordinator,
             compiled_turn_coordinator,
-            tavern_helper_service,
             world_info_engine_service,
             generation_runtime,
             mcp_service,

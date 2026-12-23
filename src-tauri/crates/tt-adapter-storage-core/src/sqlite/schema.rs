@@ -146,39 +146,6 @@ CREATE INDEX IF NOT EXISTS idx_chat_output_side_effects_state
     ON chat_output_side_effects(workspace_key, state_id);
 "#;
 
-const SCRIPTS_V7_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS scripts (
-    scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
-    owner_id          TEXT NOT NULL DEFAULT '',
-    id                TEXT NOT NULL,
-    parent_id         TEXT,
-    is_folder         INTEGER NOT NULL DEFAULT 0,
-    name              TEXT NOT NULL DEFAULT '',
-    enabled           INTEGER NOT NULL DEFAULT 1,
-    content           TEXT NOT NULL DEFAULT '',
-    content_sha256    TEXT NOT NULL DEFAULT '',
-    approved_sha256   TEXT,
-    info              TEXT NOT NULL DEFAULT '',
-    button_enabled    INTEGER NOT NULL DEFAULT 1,
-    buttons_json      TEXT NOT NULL DEFAULT '[]',
-    data_json         TEXT NOT NULL DEFAULT '{}',
-    export_with_json  TEXT NOT NULL DEFAULT '{"data":true,"button":true}',
-    display_order     INTEGER NOT NULL DEFAULT 0,
-    updated_at_ms     INTEGER NOT NULL,
-    PRIMARY KEY (scope_kind, owner_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_scripts_scope_owner
-    ON scripts(scope_kind, owner_id, display_order ASC);
-
-CREATE TABLE IF NOT EXISTS script_scope_seed_state (
-    scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
-    owner_id          TEXT NOT NULL DEFAULT '',
-    seeded_at_ms      INTEGER NOT NULL,
-    PRIMARY KEY (scope_kind, owner_id)
-);
-"#;
-
 const PRESETS_AND_WORLD_EDGES_V8_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS presets (
     preset_type   TEXT NOT NULL,
@@ -246,7 +213,44 @@ CREATE INDEX IF NOT EXISTS idx_sync_projection_meta_cache_domain_scope
     ON sync_projection_meta_cache(domain, scope_key);
 "#;
 
-const SYNC_CACHE_TRIGGER_SETS: [(&str, &[&str], [&str; 3], &str); 7] = [
+/// Covering / partial indexes that let warm `SqliteSyncProjection::scan_selected_metadata`
+/// resolve metadata strictly from compact index B-trees without reading table leaf pages or
+/// large JSON overflow chains (`full_card_json`, `content`, `extra_raw_json`, `raw_json`).
+const SYNC_SCAN_INDEX_SETS: [(&str, &str, &str); 5] = [
+    (
+        "world_entries",
+        "idx_world_entries_l1_custom",
+        "CREATE INDEX IF NOT EXISTS idx_world_entries_l1_custom
+         ON world_entries(book_name, entry_key)
+         WHERE l1_source IN ('manual', 'llm');",
+    ),
+    (
+        "characters",
+        "idx_characters_sync_meta",
+        "CREATE INDEX IF NOT EXISTS idx_characters_sync_meta
+         ON characters(avatar, revision, png_size, png_mtime_ms, updated_at_ms);",
+    ),
+    (
+        "world_books",
+        "idx_world_books_sync_meta",
+        "CREATE INDEX IF NOT EXISTS idx_world_books_sync_meta
+         ON world_books(name, revision, entry_count, updated_at_ms);",
+    ),
+    (
+        "chats",
+        "idx_chats_sync_meta",
+        "CREATE INDEX IF NOT EXISTS idx_chats_sync_meta
+         ON chats(kind, owner_key, file_name, id, revision, message_count, updated_at_ms);",
+    ),
+    (
+        "presets",
+        "idx_presets_sync_meta",
+        "CREATE INDEX IF NOT EXISTS idx_presets_sync_meta
+         ON presets(preset_type, name, revision, sha256, updated_at_ms);",
+    ),
+];
+
+const SYNC_CACHE_TRIGGER_SETS: [(&str, &[&str], [&str; 3], &str); 9] = [
     (
         "world_books",
         &["world_book", "world_l1"],
@@ -317,52 +321,6 @@ END;
 "#,
     ),
     (
-        "scripts",
-        &["script_scope"],
-        [
-            "trg_sync_cache_scripts_ai",
-            "trg_sync_cache_scripts_au",
-            "trg_sync_cache_scripts_ad",
-        ],
-        r#"
-CREATE TRIGGER IF NOT EXISTS trg_sync_cache_scripts_ai AFTER INSERT ON scripts BEGIN
-    DELETE FROM sync_projection_meta_cache
-    WHERE domain = 'script_scope' AND scope_key = new.scope_kind;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_sync_cache_scripts_au AFTER UPDATE ON scripts BEGIN
-    DELETE FROM sync_projection_meta_cache
-    WHERE domain = 'script_scope' AND scope_key IN (old.scope_kind, new.scope_kind);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_sync_cache_scripts_ad AFTER DELETE ON scripts BEGIN
-    DELETE FROM sync_projection_meta_cache
-    WHERE domain = 'script_scope' AND scope_key = old.scope_kind;
-END;
-"#,
-    ),
-    (
-        "script_scope_seed_state",
-        &["script_scope"],
-        [
-            "trg_sync_cache_script_seed_ai",
-            "trg_sync_cache_script_seed_au",
-            "trg_sync_cache_script_seed_ad",
-        ],
-        r#"
-CREATE TRIGGER IF NOT EXISTS trg_sync_cache_script_seed_ai AFTER INSERT ON script_scope_seed_state BEGIN
-    DELETE FROM sync_projection_meta_cache
-    WHERE domain = 'script_scope' AND scope_key = new.scope_kind;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_sync_cache_script_seed_au AFTER UPDATE ON script_scope_seed_state BEGIN
-    DELETE FROM sync_projection_meta_cache
-    WHERE domain = 'script_scope' AND scope_key IN (old.scope_kind, new.scope_kind);
-END;
-CREATE TRIGGER IF NOT EXISTS trg_sync_cache_script_seed_ad AFTER DELETE ON script_scope_seed_state BEGIN
-    DELETE FROM sync_projection_meta_cache
-    WHERE domain = 'script_scope' AND scope_key = old.scope_kind;
-END;
-"#,
-    ),
-    (
         "chat_state_versions",
         &["chat_state"],
         [
@@ -406,6 +364,105 @@ END;
 CREATE TRIGGER IF NOT EXISTS trg_sync_cache_characters_ad AFTER DELETE ON characters BEGIN
     DELETE FROM sync_projection_meta_cache
     WHERE domain = 'character' AND scope_key = old.avatar;
+END;
+"#,
+    ),
+    (
+        "chats",
+        &["chat"],
+        [
+            "trg_sync_cache_chats_ai",
+            "trg_sync_cache_chats_au",
+            "trg_sync_cache_chats_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chats_ai AFTER INSERT ON chats BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat' AND scope_key = CAST(new.id AS TEXT);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chats_au AFTER UPDATE ON chats BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat' AND scope_key IN (CAST(old.id AS TEXT), CAST(new.id AS TEXT));
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chats_ad AFTER DELETE ON chats BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat' AND scope_key = CAST(old.id AS TEXT);
+END;
+"#,
+    ),
+    (
+        "chat_messages",
+        &["chat"],
+        [
+            "trg_sync_cache_chat_messages_ai",
+            "trg_sync_cache_chat_messages_au",
+            "trg_sync_cache_chat_messages_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chat_messages_ai AFTER INSERT ON chat_messages BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat' AND scope_key = CAST(new.chat_id AS TEXT);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chat_messages_au AFTER UPDATE ON chat_messages BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat' AND scope_key IN (CAST(old.chat_id AS TEXT), CAST(new.chat_id AS TEXT));
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_chat_messages_ad AFTER DELETE ON chat_messages BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'chat' AND scope_key = CAST(old.chat_id AS TEXT);
+END;
+"#,
+    ),
+    (
+        "settings_sections",
+        &["settings_core"],
+        [
+            "trg_sync_cache_settings_sections_ai",
+            "trg_sync_cache_settings_sections_au",
+            "trg_sync_cache_settings_sections_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_settings_sections_ai AFTER INSERT ON settings_sections
+WHEN new.section = 'core' BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'settings_core' AND scope_key = 'core';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_settings_sections_au AFTER UPDATE ON settings_sections
+WHEN old.section = 'core' OR new.section = 'core' BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'settings_core' AND scope_key = 'core';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_settings_sections_ad AFTER DELETE ON settings_sections
+WHEN old.section = 'core' BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'settings_core' AND scope_key = 'core';
+END;
+"#,
+    ),
+    (
+        "native_settings",
+        &["settings_core"],
+        [
+            "trg_sync_cache_native_settings_ai",
+            "trg_sync_cache_native_settings_au",
+            "trg_sync_cache_native_settings_ad",
+        ],
+        r#"
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_native_settings_ai AFTER INSERT ON native_settings
+WHEN new.key IN ('global_variables_v1', 'template_global_vars') BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'settings_core' AND scope_key = 'core';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_native_settings_au AFTER UPDATE ON native_settings
+WHEN old.key IN ('global_variables_v1', 'template_global_vars')
+  OR new.key IN ('global_variables_v1', 'template_global_vars') BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'settings_core' AND scope_key = 'core';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_sync_cache_native_settings_ad AFTER DELETE ON native_settings
+WHEN old.key IN ('global_variables_v1', 'template_global_vars') BEGIN
+    DELETE FROM sync_projection_meta_cache
+    WHERE domain = 'settings_core' AND scope_key = 'core';
 END;
 "#,
     ),
@@ -738,10 +795,10 @@ pub(super) fn apply_migrations(
     }
 
     if current_version == SCHEMA_VERSION {
-        ensure_v7_scripts_composite_pk(conn)?;
+        ensure_v7_output_side_effects_schema(conn)?;
         ensure_v9_schema(conn)?;
-        ensure_v10_sync_projection_cache(conn)?;
-        return Ok(false);
+        let dropped_retired = ensure_v10_sync_projection_cache(conn)?;
+        return Ok(dropped_retired);
     }
 
     let migration_started = std::time::Instant::now();
@@ -772,14 +829,12 @@ pub(super) fn apply_migrations(
             .map_err(|error| {
                 map_sqlite_error("Failed to apply v6 chat_output_side_effects schema", error)
             })?;
-        tx.execute_batch(SCRIPTS_V7_DDL)
-            .map_err(|error| map_sqlite_error("Failed to apply v7 scripts schema", error))?;
         tx.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
             .map_err(|error| {
                 map_sqlite_error("Failed to apply v8 presets/world_edges schema", error)
             })?;
         ensure_v9_schema_in_tx(&tx)?;
-        ensure_v10_sync_projection_cache_in_tx(&tx)?;
+        let _ = ensure_v10_sync_projection_cache_in_tx(&tx)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -851,13 +906,8 @@ pub(super) fn apply_migrations(
                     error,
                 )
             })?;
-    }
-
-    if (1..7).contains(&current_version) {
-        tx.execute_batch(SCRIPTS_V7_DDL)
-            .map_err(|error| map_sqlite_error("Failed to apply v7 scripts migration", error))?;
-    } else if current_version == 7 {
-        ensure_v7_scripts_composite_pk_in_tx(&tx)?;
+    } else if (6..10).contains(&current_version) {
+        ensure_v7_output_side_effects_schema_in_tx(&tx)?;
     }
 
     if (1..8).contains(&current_version) {
@@ -869,7 +919,7 @@ pub(super) fn apply_migrations(
 
     if (1..10).contains(&current_version) {
         ensure_v9_schema_in_tx(&tx)?;
-        ensure_v10_sync_projection_cache_in_tx(&tx)?;
+        dropped_legacy_tables |= ensure_v10_sync_projection_cache_in_tx(&tx)?;
     }
 
     tx.execute(
@@ -1003,11 +1053,95 @@ fn ensure_v9_schema(conn: &mut Connection) -> Result<(), DomainError> {
     Ok(())
 }
 
+const RETIRED_SCRIPT_TABLES: &[&str] = &["scripts", "script_scope_seed_state"];
+const RETIRED_SCRIPT_TRIGGERS: &[&str] = &[
+    "trg_sync_cache_scripts_ai",
+    "trg_sync_cache_scripts_au",
+    "trg_sync_cache_scripts_ad",
+    "trg_sync_cache_script_seed_ai",
+    "trg_sync_cache_script_seed_au",
+    "trg_sync_cache_script_seed_ad",
+];
+
+fn has_retired_scripts_artifacts(conn: &Connection) -> Result<bool, DomainError> {
+    for table in RETIRED_SCRIPT_TABLES {
+        if sqlite_object_exists(conn, "table", table)? {
+            return Ok(true);
+        }
+    }
+    for trigger in RETIRED_SCRIPT_TRIGGERS {
+        if sqlite_object_exists(conn, "trigger", trigger)? {
+            return Ok(true);
+        }
+    }
+    let has_dead_cache_rows: bool = conn
+        .query_row(
+            "SELECT 1 FROM sync_projection_meta_cache WHERE domain = 'script_scope' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| {
+            map_sqlite_error(
+                "Check retired script_scope sync_projection_meta_cache rows",
+                e,
+            )
+        })?
+        .unwrap_or(false);
+    Ok(has_dead_cache_rows)
+}
+
+/// Idempotently drops retired Native TavernHelper script tables/triggers and purges dead
+/// `script_scope` rows from `sync_projection_meta_cache`. Returns `Ok(true)` when at least
+/// one retired table was dropped (signaling optional post-migration compaction).
+fn cleanup_retired_scripts_schema_in_tx(conn: &Connection) -> Result<bool, DomainError> {
+    let mut dropped_table = false;
+    for table in RETIRED_SCRIPT_TABLES {
+        if sqlite_object_exists(conn, "table", table)? {
+            dropped_table = true;
+            break;
+        }
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS trg_sync_cache_scripts_ai;
+         DROP TRIGGER IF EXISTS trg_sync_cache_scripts_au;
+         DROP TRIGGER IF EXISTS trg_sync_cache_scripts_ad;
+         DROP TRIGGER IF EXISTS trg_sync_cache_script_seed_ai;
+         DROP TRIGGER IF EXISTS trg_sync_cache_script_seed_au;
+         DROP TRIGGER IF EXISTS trg_sync_cache_script_seed_ad;
+         DROP TABLE IF EXISTS scripts;
+         DROP TABLE IF EXISTS script_scope_seed_state;",
+    )
+    .map_err(|e| map_sqlite_error("Drop retired scripts tables and triggers", e))?;
+    conn.execute(
+        "DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope'",
+        [],
+    )
+    .map_err(|e| {
+        map_sqlite_error(
+            "Purge retired script_scope rows from sync_projection_meta_cache",
+            e,
+        )
+    })?;
+    Ok(dropped_table)
+}
+
 fn v10_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
     if !sqlite_object_exists(conn, "table", "sync_projection_meta_cache")?
         || !sqlite_object_exists(conn, "index", "idx_sync_projection_meta_cache_domain_scope")?
     {
         return Ok(false);
+    }
+    if has_retired_scripts_artifacts(conn)? {
+        return Ok(false);
+    }
+    for (table, index_name, _) in SYNC_SCAN_INDEX_SETS {
+        if !sqlite_object_exists(conn, "table", table)? {
+            continue;
+        }
+        if !sqlite_object_exists(conn, "index", index_name)? {
+            return Ok(false);
+        }
     }
     for (table, _, trigger_names, _) in SYNC_CACHE_TRIGGER_SETS {
         if !sqlite_object_exists(conn, "table", table)? {
@@ -1023,17 +1157,32 @@ fn v10_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
 }
 
 /// Applies v10 `sync_projection_meta_cache` table, index, and per-table auto-invalidation
-/// triggers (guarded on parent table existence for minimal legacy test schemas).
+/// triggers (guarded on parent table existence for minimal legacy test schemas), and cleans up
+/// retired Native TavernHelper script schema artifacts.
 ///
 /// Whenever one or more invalidation triggers for a table are missing and have to be
 /// recreated during self-heal (P2-01), all historical cache rows belonging to the affected
 /// domains are purged inside the same transaction so edits that occurred while the trigger
 /// was absent can never hit stale cached metadata.
-fn ensure_v10_sync_projection_cache_in_tx(conn: &Connection) -> Result<(), DomainError> {
+fn ensure_v10_sync_projection_cache_in_tx(conn: &Connection) -> Result<bool, DomainError> {
     conn.execute_batch(SYNC_PROJECTION_META_CACHE_V10_DDL)
         .map_err(|e| {
             map_sqlite_error("Failed to ensure v10 sync_projection_meta_cache table", e)
         })?;
+    let dropped_retired_tables = cleanup_retired_scripts_schema_in_tx(conn)?;
+    for (table, index_name, index_sql) in SYNC_SCAN_INDEX_SETS {
+        if !sqlite_object_exists(conn, "table", table)? {
+            continue;
+        }
+        if !sqlite_object_exists(conn, "index", index_name)? {
+            conn.execute_batch(index_sql).map_err(|e| {
+                map_sqlite_error(
+                    &format!("Failed to create sync scan index {index_name} on {table}"),
+                    e,
+                )
+            })?;
+        }
+    }
     let mut domains_to_purge = BTreeSet::<&'static str>::new();
     for (table, affected_domains, trigger_names, trigger_sql) in SYNC_CACHE_TRIGGER_SETS {
         if !sqlite_object_exists(conn, "table", table)? {
@@ -1068,180 +1217,67 @@ fn ensure_v10_sync_projection_cache_in_tx(conn: &Connection) -> Result<(), Domai
             )
         })?;
     }
-    Ok(())
+    Ok(dropped_retired_tables)
 }
 
-fn ensure_v10_sync_projection_cache(conn: &mut Connection) -> Result<(), DomainError> {
+fn ensure_v10_sync_projection_cache(conn: &mut Connection) -> Result<bool, DomainError> {
     if v10_schema_healthy(conn)? {
-        return Ok(());
+        return Ok(false);
     }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_error("Begin v10 sync_projection_meta_cache self-heal tx", e))?;
-    ensure_v10_sync_projection_cache_in_tx(&tx)?;
+    let dropped_retired_tables = ensure_v10_sync_projection_cache_in_tx(&tx)?;
     tx.commit()
         .map_err(|e| map_sqlite_error("Commit v10 sync_projection_meta_cache self-heal tx", e))?;
-    Ok(())
+    Ok(dropped_retired_tables)
 }
 
-/// Self-heals early development v7 databases created before `scripts` was upgraded to
-/// composite `PRIMARY KEY (scope_kind, owner_id, id)` and `script_scope_seed_state`.
-fn ensure_v7_scripts_composite_pk(conn: &mut Connection) -> Result<(), DomainError> {
-    if v7_scripts_schema_healthy(conn)? {
+/// Self-heals early development v6/v7 databases created before `chat_output_side_effects`
+/// added the `pending_aux_json` column. Takes zero write locks when the schema is already healthy.
+fn ensure_v7_output_side_effects_schema(conn: &mut Connection) -> Result<(), DomainError> {
+    if v7_output_side_effects_schema_healthy(conn)? {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| map_sqlite_error("Begin v7 scripts composite PK self-heal tx", e))?;
-    ensure_v7_scripts_composite_pk_in_tx(&tx)?;
+        .map_err(|e| map_sqlite_error("Begin chat_output_side_effects self-heal tx", e))?;
+    ensure_v7_output_side_effects_schema_in_tx(&tx)?;
     tx.commit()
-        .map_err(|e| map_sqlite_error("Commit v7 scripts composite PK self-heal tx", e))?;
+        .map_err(|e| map_sqlite_error("Commit chat_output_side_effects self-heal tx", e))?;
     Ok(())
 }
 
-fn v7_scripts_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
-    let pk_cols: i64 = conn
+fn v7_output_side_effects_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    if !sqlite_object_exists(conn, "table", "chat_output_side_effects")? {
+        return Ok(true);
+    }
+    let has_pending_aux_col: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('scripts') WHERE pk > 0",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| map_sqlite_error("Inspect scripts primary key columns", e))?;
-    let has_seed_table: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'script_scope_seed_state' LIMIT 1",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Inspect script_scope_seed_state table", e))?
-        .unwrap_or(false);
-    let has_side_effects_table: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_output_side_effects' LIMIT 1",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects table", e))?
-        .unwrap_or(false);
-    let has_pending_aux_col: bool = if has_side_effects_table {
-        conn.query_row(
             "SELECT 1 FROM pragma_table_info('chat_output_side_effects') WHERE name = 'pending_aux_json' LIMIT 1",
             [],
             |_| Ok(true),
         )
         .optional()
-        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects pending_aux_json column", e))?
-        .unwrap_or(false)
-    } else {
-        true
-    };
-    Ok(pk_cols >= 3 && has_seed_table && has_pending_aux_col)
+        .map_err(|e| {
+            map_sqlite_error(
+                "Inspect chat_output_side_effects pending_aux_json column",
+                e,
+            )
+        })?
+        .unwrap_or(false);
+    Ok(has_pending_aux_col)
 }
 
-fn ensure_v7_scripts_composite_pk_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
-    let pk_cols: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('scripts') WHERE pk > 0",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| map_sqlite_error("Inspect scripts primary key columns", e))?;
-    let has_seed_table: bool = tx
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'script_scope_seed_state' LIMIT 1",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Inspect script_scope_seed_state table", e))?
-        .unwrap_or(false);
-    let has_side_effects_table: bool = tx
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_output_side_effects' LIMIT 1",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects table", e))?
-        .unwrap_or(false);
-    let has_pending_aux_col: bool = if has_side_effects_table {
-        tx.query_row(
-            "SELECT 1 FROM pragma_table_info('chat_output_side_effects') WHERE name = 'pending_aux_json' LIMIT 1",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects pending_aux_json column", e))?
-        .unwrap_or(false)
-    } else {
-        true
-    };
-    if pk_cols >= 3 && has_seed_table && has_pending_aux_col {
+fn ensure_v7_output_side_effects_schema_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
+    if v7_output_side_effects_schema_healthy(tx)? {
         return Ok(());
     }
-    if pk_cols > 0 && pk_cols < 3 {
-        tx.execute_batch(
-            "CREATE TABLE scripts_v7_composite (
-                scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
-                owner_id          TEXT NOT NULL DEFAULT '',
-                id                TEXT NOT NULL,
-                parent_id         TEXT,
-                is_folder         INTEGER NOT NULL DEFAULT 0,
-                name              TEXT NOT NULL DEFAULT '',
-                enabled           INTEGER NOT NULL DEFAULT 1,
-                content           TEXT NOT NULL DEFAULT '',
-                content_sha256    TEXT NOT NULL DEFAULT '',
-                approved_sha256   TEXT,
-                info              TEXT NOT NULL DEFAULT '',
-                button_enabled    INTEGER NOT NULL DEFAULT 1,
-                buttons_json      TEXT NOT NULL DEFAULT '[]',
-                data_json         TEXT NOT NULL DEFAULT '{}',
-                export_with_json  TEXT NOT NULL DEFAULT '{\"data\":true,\"button\":true}',
-                display_order     INTEGER NOT NULL DEFAULT 0,
-                updated_at_ms     INTEGER NOT NULL,
-                PRIMARY KEY (scope_kind, owner_id, id)
-             );
-             INSERT OR REPLACE INTO scripts_v7_composite (
-                scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
-                content, content_sha256, approved_sha256, info, button_enabled,
-                buttons_json, data_json, export_with_json, display_order, updated_at_ms
-             )
-             SELECT scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
-                content, content_sha256, approved_sha256, info, button_enabled,
-                buttons_json, data_json, export_with_json, display_order, updated_at_ms
-             FROM scripts;
-             DROP TABLE scripts;
-             ALTER TABLE scripts_v7_composite RENAME TO scripts;
-             CREATE INDEX IF NOT EXISTS idx_scripts_scope_owner
-                ON scripts(scope_kind, owner_id, display_order ASC);",
-        )
-        .map_err(|e| map_sqlite_error("Rebuild scripts table with composite primary key", e))?;
-    } else if pk_cols == 0 {
-        tx.execute_batch(SCRIPTS_V7_DDL)
-            .map_err(|e| map_sqlite_error("Create missing v7 scripts schema", e))?;
-    }
-    if !has_seed_table {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS script_scope_seed_state (
-                scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
-                owner_id          TEXT NOT NULL DEFAULT '',
-                seeded_at_ms      INTEGER NOT NULL,
-                PRIMARY KEY (scope_kind, owner_id)
-            );",
-        )
-        .map_err(|e| map_sqlite_error("Create script_scope_seed_state table", e))?;
-    }
-    if has_side_effects_table && !has_pending_aux_col {
-        tx.execute(
-            "ALTER TABLE chat_output_side_effects ADD COLUMN pending_aux_json TEXT",
-            [],
-        )
-        .map_err(|e| {
-            map_sqlite_error("Add pending_aux_json column to chat_output_side_effects", e)
-        })?;
-    }
+    tx.execute(
+        "ALTER TABLE chat_output_side_effects ADD COLUMN pending_aux_json TEXT",
+        [],
+    )
+    .map_err(|e| map_sqlite_error("Add pending_aux_json column to chat_output_side_effects", e))?;
     Ok(())
 }
 
@@ -1973,7 +2009,6 @@ mod tests {
                 .expect("apply v5");
             conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
                 .expect("apply v6");
-            conn.execute_batch(SCRIPTS_V7_DDL).expect("apply v7");
             conn.execute_batch(
                 "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
                  INSERT INTO world_books (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
@@ -2151,14 +2186,13 @@ mod tests {
                     .map_err(|e| map_sqlite_error("verify v6 chat_output_side_effects", e))?;
                 assert_eq!(side_effect_aux.as_deref(), Some(r#"{"queued":true}"#));
 
-                // All newly added v7 + v8 + v9 tables exist and accept writes.
+                // All newly added v8 + v9 + v10 tables exist and accept writes.
                 for table in [
-                    "scripts",
-                    "script_scope_seed_state",
                     "presets",
                     "world_edges",
                     "moving_ui_presets",
                     "pending_character_avatar_ops",
+                    "sync_projection_meta_cache",
                 ] {
                     let exists: Option<i64> = tx
                         .query_row(
@@ -2168,43 +2202,28 @@ mod tests {
                         )
                         .optional()
                         .map_err(|e| map_sqlite_error("check migrated table", e))?;
-                    assert!(exists.is_some(), "expected table `{table}` after v6->v9 upgrade");
+                    assert!(exists.is_some(), "expected table `{table}` after v6->v10 upgrade");
                 }
 
-                // Composite PK on `scripts` allows duplicate external IDs across distinct owners.
-                for owner in ["HeroA", "HeroB"] {
-                    tx.execute(
-                        "INSERT INTO scripts (scope_kind, owner_id, id, updated_at_ms)
-                         VALUES ('character', ?1, 'shared-script', 4000)",
-                        [owner],
-                    )
-                    .map_err(|e| map_sqlite_error("insert script post v6->v8", e))?;
-                }
-                tx.execute(
-                    "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-                     VALUES ('character', 'HeroA', 4000)",
-                    [],
-                )
-                .map_err(|e| map_sqlite_error("insert seed_state post v6->v8", e))?;
                 tx.execute(
                     "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
                      VALUES ('OpenAI Settings', 'Creative', '{\"name\":\"Creative\"}', 'h1', 1, 4000)",
                     [],
                 )
-                .map_err(|e| map_sqlite_error("insert preset post v6->v8", e))?;
+                .map_err(|e| map_sqlite_error("insert preset post v6->v10", e))?;
                 tx.execute(
                     "INSERT INTO world_edges (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
                      VALUES ('LoreV6', 0, 'LoreV6', 0, 'related', 1.0, 4000)",
                     [],
                 )
-                .map_err(|e| map_sqlite_error("insert world_edge post v6->v8", e))?;
+                .map_err(|e| map_sqlite_error("insert world_edge post v6->v10", e))?;
                 Ok(())
             })
-            .expect("verify v6 -> v8 upgrade");
+            .expect("verify v6 -> v10 upgrade");
     }
 
     #[test]
-    fn heals_early_dev_v7_single_pk_scripts_and_missing_schema_artifacts_on_v8_upgrade() {
+    fn heals_early_dev_v7_missing_pending_aux_json_on_upgrade() {
         let temp = tempfile::tempdir().expect("tempdir");
         let db_path = library_db_path(temp.path());
         fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
@@ -2214,8 +2233,7 @@ mod tests {
             conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
             conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
                 .expect("apply v5");
-            // Early dev v6/v7 `chat_output_side_effects` lacked `pending_aux_json`,
-            // `scripts` had single-column `PRIMARY KEY (id)`, and `script_scope_seed_state` was absent.
+            // Early dev v6/v7 `chat_output_side_effects` lacked `pending_aux_json`.
             conn.execute_batch(
                 "CREATE TABLE chat_output_side_effects (
                     workspace_key    TEXT NOT NULL,
@@ -2224,34 +2242,9 @@ mod tests {
                     created_at_ms    INTEGER NOT NULL,
                     PRIMARY KEY (workspace_key, idempotency_key)
                 );
-                CREATE TABLE scripts (
-                    scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
-                    owner_id          TEXT NOT NULL DEFAULT '',
-                    id                TEXT PRIMARY KEY,
-                    parent_id         TEXT,
-                    is_folder         INTEGER NOT NULL DEFAULT 0,
-                    name              TEXT NOT NULL DEFAULT '',
-                    enabled           INTEGER NOT NULL DEFAULT 1,
-                    content           TEXT NOT NULL DEFAULT '',
-                    content_sha256    TEXT NOT NULL DEFAULT '',
-                    approved_sha256   TEXT,
-                    info              TEXT NOT NULL DEFAULT '',
-                    button_enabled    INTEGER NOT NULL DEFAULT 1,
-                    buttons_json      TEXT NOT NULL DEFAULT '[]',
-                    data_json         TEXT NOT NULL DEFAULT '{}',
-                    export_with_json  TEXT NOT NULL DEFAULT '{\"data\":true,\"button\":true}',
-                    display_order     INTEGER NOT NULL DEFAULT 0,
-                    updated_at_ms     INTEGER NOT NULL
-                );
                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
                 INSERT INTO chat_output_side_effects (workspace_key, idempotency_key, state_id, created_at_ms)
                 VALUES ('ws-dev', 'idem-dev', 'state-dev', 1200);
-                INSERT INTO scripts (
-                    scope_kind, owner_id, id, name, content, content_sha256,
-                    approved_sha256, data_json, display_order, updated_at_ms
-                ) VALUES
-                    ('global', '', 's-global', 'Global Dev', 'runGlobal();', 'sha-g', 'sha-g', '{\"v\":1}', 0, 1000),
-                    ('character', 'HeroA', 'mvu-core', 'HeroA Script', 'runA();', 'sha-a', 'sha-a', '{\"owner\":\"A\"}', 1, 1100);
                 PRAGMA user_version = 7;",
             )
             .expect("seed early dev v7 state");
@@ -2271,68 +2264,6 @@ mod tests {
                     .map_err(|e| map_sqlite_error("read healed user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
 
-                // `scripts` must now have composite PK `(scope_kind, owner_id, id)`.
-                let mut pk_cols = Vec::<(i64, String)>::new();
-                {
-                    let mut stmt = tx
-                        .prepare("SELECT pk, name FROM pragma_table_info('scripts') WHERE pk > 0 ORDER BY pk ASC")
-                        .map_err(|e| map_sqlite_error("prepare inspect scripts pk", e))?;
-                    for row in stmt
-                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                        .map_err(|e| map_sqlite_error("query inspect scripts pk", e))?
-                    {
-                        pk_cols.push(row.map_err(|e| map_sqlite_error("read scripts pk", e))?);
-                    }
-                }
-                assert_eq!(
-                    pk_cols,
-                    vec![
-                        (1, "scope_kind".to_string()),
-                        (2, "owner_id".to_string()),
-                        (3, "id".to_string()),
-                    ]
-                );
-
-                // Preexisting rows survived with exact content, approvals, and data.
-                let hero_a: (String, Option<String>, String) = tx
-                    .query_row(
-                        "SELECT content, approved_sha256, data_json
-                         FROM scripts
-                         WHERE scope_kind = 'character' AND owner_id = 'HeroA' AND id = 'mvu-core'",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .map_err(|e| map_sqlite_error("read preserved HeroA script", e))?;
-                assert_eq!(
-                    hero_a,
-                    (
-                        "runA();".to_string(),
-                        Some("sha-a".to_string()),
-                        r#"{"owner":"A"}"#.to_string(),
-                    )
-                );
-
-                // Same `id = 'mvu-core'` under HeroB must now succeed without PK conflict!
-                tx.execute(
-                    "INSERT INTO scripts (scope_kind, owner_id, id, content, updated_at_ms)
-                     VALUES ('character', 'HeroB', 'mvu-core', 'runB();', 2000)",
-                    [],
-                )
-                .map_err(|e| map_sqlite_error("insert duplicate id under HeroB", e))?;
-
-                let total_scripts: i64 = tx
-                    .query_row("SELECT COUNT(*) FROM scripts", [], |r| r.get(0))
-                    .map_err(|e| map_sqlite_error("count healed scripts", e))?;
-                assert_eq!(total_scripts, 3);
-
-                // `script_scope_seed_state` was created and accepts writes.
-                tx.execute(
-                    "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
-                     VALUES ('character', 'HeroA', 2100)",
-                    [],
-                )
-                .map_err(|e| map_sqlite_error("insert healed script_scope_seed_state", e))?;
-
                 // `chat_output_side_effects.pending_aux_json` column was added while preserving rows.
                 let preexisting_aux: Option<String> = tx
                     .query_row(
@@ -2351,7 +2282,7 @@ mod tests {
                 .map_err(|e| map_sqlite_error("update healed pending_aux_json", e))?;
                 Ok(())
             })
-            .expect("verify early dev v7 healing on v8 upgrade");
+            .expect("verify early dev v7 healing on upgrade");
     }
 
     #[test]
@@ -2367,7 +2298,6 @@ mod tests {
                 .expect("apply v5");
             conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
                 .expect("apply v6");
-            conn.execute_batch(SCRIPTS_V7_DDL).expect("apply v7");
             conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
                 .expect("apply v8");
             conn.execute_batch(
@@ -2465,18 +2395,6 @@ mod tests {
                      'EarlyHero.png', 'EarlyHero', NULL, '{}', '{\"name\":\"EarlyHero\"}',
                      100, 1000, 1000, 1000
                  );
-                 CREATE TABLE scripts (
-                     scope_kind TEXT NOT NULL,
-                     owner_id TEXT NOT NULL DEFAULT '',
-                     id TEXT NOT NULL,
-                     PRIMARY KEY (scope_kind, owner_id, id)
-                 );
-                 CREATE TABLE script_scope_seed_state (
-                     scope_kind TEXT NOT NULL,
-                     owner_id TEXT NOT NULL DEFAULT '',
-                     seeded_at_ms INTEGER NOT NULL,
-                     PRIMARY KEY (scope_kind, owner_id)
-                 );
                  CREATE TABLE moving_ui_presets (
                      name TEXT PRIMARY KEY,
                      raw_json TEXT NOT NULL,
@@ -2571,7 +2489,6 @@ mod tests {
                 .expect("apply v5");
             conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
                 .expect("apply v6");
-            conn.execute_batch(SCRIPTS_V7_DDL).expect("apply v7");
             conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
                 .expect("apply v8");
             ensure_v9_schema_in_tx(&conn).expect("apply v9");
@@ -2673,5 +2590,90 @@ mod tests {
                 Ok(())
             })
             .expect("verify trigger self-heal and affected-domain cache purge");
+    }
+
+    #[test]
+    fn self_heals_retired_script_tables_triggers_and_cache_rows_on_v10_open() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Seed a v10 database that still carries legacy Native TavernHelper script tables,
+        // triggers, and `script_scope` projection cache rows alongside an active `preset` row.
+        {
+            let library = SqliteLibrary::open(temp.path()).expect("open fresh v10");
+            library
+                .with_tx(|tx| {
+                    tx.execute_batch(
+                        "CREATE TABLE scripts (
+                             scope_kind TEXT NOT NULL,
+                             owner_id TEXT NOT NULL,
+                             id TEXT NOT NULL,
+                             data_json TEXT NOT NULL,
+                             PRIMARY KEY (scope_kind, owner_id, id)
+                         );
+                         CREATE TABLE script_scope_seed_state (
+                             scope_kind TEXT NOT NULL,
+                             owner_id TEXT NOT NULL,
+                             seeded_at_ms INTEGER NOT NULL,
+                             PRIMARY KEY (scope_kind, owner_id)
+                         );
+                         CREATE TRIGGER trg_sync_cache_scripts_ai AFTER INSERT ON scripts BEGIN
+                             DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope';
+                         END;
+                         CREATE TRIGGER trg_sync_cache_scripts_au AFTER UPDATE ON scripts BEGIN
+                             DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope';
+                         END;
+                         CREATE TRIGGER trg_sync_cache_scripts_ad AFTER DELETE ON scripts BEGIN
+                             DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope';
+                         END;
+                         CREATE TRIGGER trg_sync_cache_script_seed_ai AFTER INSERT ON script_scope_seed_state BEGIN
+                             DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope';
+                         END;
+                         CREATE TRIGGER trg_sync_cache_script_seed_au AFTER UPDATE ON script_scope_seed_state BEGIN
+                             DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope';
+                         END;
+                         CREATE TRIGGER trg_sync_cache_script_seed_ad AFTER DELETE ON script_scope_seed_state BEGIN
+                             DELETE FROM sync_projection_meta_cache WHERE domain = 'script_scope';
+                         END;
+                         INSERT INTO scripts VALUES ('global', '', 's1', '{\"name\":\"legacy\"}');
+                         INSERT INTO sync_projection_meta_cache
+                            (relative_path, domain, scope_key, source_fingerprint, projected_size, projected_sha256, is_omitted, updated_at_ms)
+                         VALUES
+                            ('_tauritavern/extension-store/.tauritavern/scripts/global.json', 'script_scope', 'global', 'fp-s1', 20, 'sha-s1', 0, 1000),
+                            ('default-user/OpenAI Settings/P1.json', 'preset', 'P1', 'fp-p1', 80, 'sha-p1', 0, 1000);",
+                    )
+                    .map_err(|e| map_sqlite_error("seed retired script artifacts", e))?;
+                    Ok(())
+                })
+                .expect("prepare legacy v10 script artifacts");
+        }
+
+        // Reopening MUST drop both retired tables, all 6 triggers, and `script_scope` cache rows
+        // without bumping user_version or touching active `preset` cache rows.
+        let reopened = SqliteLibrary::open(temp.path()).expect("reopen and clean retired scripts");
+        reopened
+            .with_read(|conn| {
+                let version: i64 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, SCHEMA_VERSION);
+                assert!(v10_schema_healthy(conn)?);
+                for table in RETIRED_SCRIPT_TABLES {
+                    assert!(!sqlite_object_exists(conn, "table", table)?);
+                }
+                for trigger in RETIRED_SCRIPT_TRIGGERS {
+                    assert!(!sqlite_object_exists(conn, "trigger", trigger)?);
+                }
+                let mut stmt = conn
+                    .prepare("SELECT domain FROM sync_projection_meta_cache ORDER BY domain ASC")
+                    .map_err(|e| map_sqlite_error("read cache domains", e))?;
+                let domains: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("query cache domains", e))?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| map_sqlite_error("collect cache domains", e))?;
+                assert_eq!(domains, vec!["preset".to_string()]);
+                Ok(())
+            })
+            .expect("verify retired script artifacts cleaned");
     }
 }

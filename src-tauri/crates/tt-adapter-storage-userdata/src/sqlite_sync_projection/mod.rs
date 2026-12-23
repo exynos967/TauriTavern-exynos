@@ -3,7 +3,6 @@ mod apply;
 mod characters;
 mod meta_cache;
 mod project;
-mod scripts;
 mod targets;
 mod world_info;
 
@@ -11,9 +10,9 @@ mod world_info;
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 #[cfg(test)]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::repositories::character_avatar_outbox::{
     reconcile_pending_character_avatars_blocking, with_consistent_character_avatars_blocking,
@@ -33,8 +32,11 @@ use tt_ports::sync::{
 pub struct SqliteSyncProjection {
     library: Arc<SqliteLibrary>,
     characters_dir: Option<PathBuf>,
+    session_handoff: Mutex<meta_cache::SessionHandoffCache>,
     #[cfg(test)]
     last_scan_stats: Mutex<meta_cache::ProjectionScanStats>,
+    #[cfg(test)]
+    handoff_hits: AtomicUsize,
 }
 
 impl SqliteSyncProjection {
@@ -42,8 +44,11 @@ impl SqliteSyncProjection {
         Self {
             library,
             characters_dir: None,
+            session_handoff: Mutex::new(meta_cache::SessionHandoffCache::default()),
             #[cfg(test)]
             last_scan_stats: Mutex::new(meta_cache::ProjectionScanStats::default()),
+            #[cfg(test)]
+            handoff_hits: AtomicUsize::new(0),
         }
     }
 
@@ -59,6 +64,11 @@ impl SqliteSyncProjection {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         (stats.hits, stats.misses)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_handoff_hits(&self) -> usize {
+        self.handoff_hits.swap(0, Ordering::AcqRel)
     }
 }
 
@@ -101,18 +111,28 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         let _read_lease =
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
         let characters_dir = self.characters_dir.as_deref();
-        let expected_mutation_epoch = self.library.mutation_epoch();
-        let (entries, cache_updates, scan_stats) = match characters_dir {
+        // Sample `expected_mutation_epoch` AFTER outbox reconciliation so draining pending
+        // avatar ops before `with_read` never causes the scan to abandon cache backfill.
+        let (
+            expected_mutation_epoch,
+            (entries, cache_updates, scan_stats, handoff_entries, handoff_bytes),
+        ) = match characters_dir {
             Some(dir) => {
                 with_consistent_character_avatars_blocking(&self.library, dir, None, || {
-                    self.library.with_read(|conn| {
+                    let epoch = self.library.mutation_epoch();
+                    let scan = self.library.with_read(|conn| {
                         project::scan_selected_metadata_conn(conn, characters_dir, include_path)
-                    })
+                    })?;
+                    Ok((epoch, scan))
                 })?
             }
-            None => self
-                .library
-                .with_read(|conn| project::scan_selected_metadata_conn(conn, None, include_path))?,
+            None => {
+                let epoch = self.library.mutation_epoch();
+                let scan = self.library.with_read(|conn| {
+                    project::scan_selected_metadata_conn(conn, None, include_path)
+                })?;
+                (epoch, scan)
+            }
         };
         #[cfg(test)]
         {
@@ -123,11 +143,28 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         }
         #[cfg(not(test))]
         let _ = scan_stats;
-        meta_cache::persist_projection_cache_updates(
+        let post_epoch = meta_cache::persist_projection_cache_updates(
             &self.library,
             expected_mutation_epoch,
             &cache_updates,
         );
+        // Publish bounded scan-to-upload handoff bytes stamped with `post_epoch` (which accounts
+        // for our own cache backfill write incrementing `mutation_epoch` by 1) strictly when no
+        // external SQLite mutation occurred since the read snapshot started.
+        {
+            let mut guard = self
+                .session_handoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(post_epoch) = post_epoch
+                && !handoff_entries.is_empty()
+                && self.library.mutation_epoch() == post_epoch
+            {
+                guard.replace_for_epoch(post_epoch, handoff_entries, handoff_bytes);
+            } else {
+                guard.clear();
+            }
+        }
         Ok(entries)
     }
 
@@ -138,19 +175,52 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
     ) -> Result<Option<SyncProjectedFile>, DomainError> {
         let _read_lease =
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
-        let characters_dir = self.characters_dir.as_deref();
-        match characters_dir {
-            Some(dir) => {
-                with_consistent_character_avatars_blocking(&self.library, dir, None, || {
-                    self.library.with_read(|conn| {
-                        project::read_projected_file_conn(conn, characters_dir, relative_path)
-                    })
+        let target = targets::parse_sync_target(relative_path);
+        if let Some(targets::SyncTarget::Character { stem }) = target {
+            let Some(dir) = self.characters_dir.as_deref() else {
+                return Ok(None);
+            };
+            return with_consistent_character_avatars_blocking(&self.library, dir, None, || {
+                // Fail-closed on symlinks/non-regular avatar paths identically to metadata scans.
+                let disk_sig = characters::disk_avatar_stat_fingerprint(dir, stem)?;
+                let current_epoch = self.library.mutation_epoch();
+                let cached = self
+                    .session_handoff
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take_if_valid(current_epoch, relative_path, Some(disk_sig.as_str()));
+                if let Some(entry) = cached {
+                    #[cfg(test)]
+                    self.handoff_hits.fetch_add(1, Ordering::AcqRel);
+                    return Ok(Some(SyncProjectedFile {
+                        relative_path: relative_path.to_owned(),
+                        bytes: entry.bytes,
+                        modified_ms: entry.modified_ms,
+                    }));
+                }
+                self.library.with_read(|conn| {
+                    project::read_projected_file_conn(conn, Some(dir), relative_path)
                 })
-            }
-            None => self
-                .library
-                .with_read(|conn| project::read_projected_file_conn(conn, None, relative_path)),
+            });
         }
+        let current_epoch = self.library.mutation_epoch();
+        if let Some(entry) = self
+            .session_handoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if_valid(current_epoch, relative_path, None)
+        {
+            #[cfg(test)]
+            self.handoff_hits.fetch_add(1, Ordering::AcqRel);
+            return Ok(Some(SyncProjectedFile {
+                relative_path: relative_path.to_owned(),
+                bytes: entry.bytes,
+                modified_ms: entry.modified_ms,
+            }));
+        }
+        self.library.with_read(|conn| {
+            project::read_projected_file_conn(conn, self.characters_dir.as_deref(), relative_path)
+        })
     }
 
     fn apply_mutations(
@@ -223,7 +293,15 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 "Failed to passively checkpoint SQLite WAL after selective sync commit: {error}"
             );
         }
+        self.finish_sync_session();
         Ok(())
+    }
+
+    fn finish_sync_session(&self) {
+        self.session_handoff
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 

@@ -27,8 +27,8 @@ struct HostRevisionTable {
 pub type ChatProjectionRevisionObserver = Arc<dyn Fn(AgentChatRef, i64) + Send + Sync>;
 
 /// Instance-scoped coordinator owning per-scope async mutexes and the monotonic host variable
-/// revision clock across `PromptTemplateService`, `ContextCompilerService`, `TavernHelperService`,
-/// `CharacterService`, `ScriptService`, and `ChatCommitService`.
+/// revision clock across `PromptTemplateService`, `ContextCompilerService`, `CharacterService`,
+/// and `ChatCommitService`.
 ///
 /// Replaces process-global static lock/revision state so distinct runtimes and parallel test
 /// harnesses maintain completely isolated lock tables and revision clocks.
@@ -87,8 +87,8 @@ impl HostVariableScopeCoordinator {
     }
 
     /// Acquires the reclaimable per-scope async mutex for a single variable scope key,
-    /// serializing cross-service read-modify-write commits across `TavernHelperService`,
-    /// `PromptTemplateService`, and `ContextCompilerService` (P1-R3-04, P1-R4-06).
+    /// serializing cross-service read-modify-write commits across `PromptTemplateService`,
+    /// `ContextCompilerService`, and `CompiledTurnCoordinator`.
     pub async fn lock_scope(&self, scope_key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = {
             let mut map = self
@@ -187,9 +187,9 @@ impl HostVariableScopeCoordinator {
 }
 
 /// Canonical lock keys ordered strictly
-/// `0_chat < 1_global < 2_character < 3_preset < 4_script < 5_extension < chat_locator`
-/// so multi-scope acquisitions across `TavernHelperService`, `PromptTemplateService`,
-/// `ContextCompilerService`, and `CompiledTurnCoordinator` are globally deadlock-free (P1-R4-06).
+/// `0_chat < 1_global < 2_character < 3_preset < chat_locator`
+/// so multi-scope acquisitions across `PromptTemplateService`, `ContextCompilerService`,
+/// and `CompiledTurnCoordinator` are globally deadlock-free.
 pub fn chat_scope_lock_key(chat_key: &str) -> String {
     format!("0_chat:{}", chat_key.trim())
 }
@@ -204,14 +204,6 @@ pub fn character_scope_lock_key(stem: &str) -> String {
 
 pub fn preset_scope_lock_key(preset: &str) -> String {
     format!("3_preset:{}", preset.trim())
-}
-
-pub fn script_scope_lock_key(instance_key: &str) -> String {
-    format!("4_script:{}", instance_key.trim())
-}
-
-pub fn extension_scope_lock_key(extension_id: &str) -> String {
-    format!("5_extension:{}", extension_id.trim())
 }
 
 pub fn chat_locator_lock_key(character_id: &str, file_name: &str) -> String {
@@ -470,8 +462,6 @@ mod tests {
                 let keys = if i % 2 == 0 {
                     vec![
                         chat_locator_lock_key("Alice", "chat.jsonl"),
-                        extension_scope_lock_key("ext-1"),
-                        script_scope_lock_key("global::s1"),
                         preset_scope_lock_key("Default"),
                         character_scope_lock_key("Alice"),
                         global_scope_lock_key(),
@@ -483,8 +473,6 @@ mod tests {
                         global_scope_lock_key(),
                         character_scope_lock_key("Alice"),
                         preset_scope_lock_key("Default"),
-                        script_scope_lock_key("global::s1"),
-                        extension_scope_lock_key("ext-1"),
                         chat_locator_lock_key("Alice", "chat.jsonl"),
                     ]
                 };

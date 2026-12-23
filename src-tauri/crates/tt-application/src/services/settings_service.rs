@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Persona, Personas, insert_personas, take_personas};
 use tt_ports::repositories::avatar_repository::AvatarRepository;
@@ -24,10 +26,38 @@ use tt_ports::repositories::settings_repository::{
 };
 pub use tt_ports::settings::{ChatBackupRuntime, ChatBackupStorageStats, HttpClientPoolRuntime};
 
+const DEFAULT_SETTINGS_AGGREGATE_CACHE_TTL: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 struct SettingsAggregateCacheEntry {
     signature: SettingsAggregateSignature,
     response: SettingsJsonDto,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct SettingsAggregateCacheState {
+    entry: Option<SettingsAggregateCacheEntry>,
+    generation: u64,
+    expiry_task: Option<AbortHandle>,
+}
+
+impl SettingsAggregateCacheState {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+        if let Some(handle) = self.expiry_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SettingsAggregateCacheState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.expiry_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub struct SettingsService {
@@ -36,7 +66,8 @@ pub struct SettingsService {
     request_proxy_runtime: Arc<dyn HttpClientPoolRuntime>,
     chat_backup_runtime: Arc<dyn ChatBackupRuntime>,
     generation_runtime: Arc<GenerationRuntime>,
-    sillytavern_settings_cache: Mutex<Option<SettingsAggregateCacheEntry>>,
+    sillytavern_settings_cache: Arc<Mutex<SettingsAggregateCacheState>>,
+    sillytavern_settings_cache_ttl: Duration,
     user_settings_save_lock: Mutex<()>,
     /// Held from load to save, so one write cannot restore a field another write just changed.
     tauritavern_settings_write_lock: Mutex<()>,
@@ -50,20 +81,41 @@ impl SettingsService {
         chat_backup_runtime: Arc<dyn ChatBackupRuntime>,
         generation_runtime: Arc<GenerationRuntime>,
     ) -> Self {
+        Self::with_settings_cache_ttl(
+            avatars,
+            settings_repository,
+            request_proxy_runtime,
+            chat_backup_runtime,
+            generation_runtime,
+            DEFAULT_SETTINGS_AGGREGATE_CACHE_TTL,
+        )
+    }
+
+    fn with_settings_cache_ttl(
+        avatars: Arc<dyn AvatarRepository>,
+        settings_repository: Arc<dyn SettingsRepository>,
+        request_proxy_runtime: Arc<dyn HttpClientPoolRuntime>,
+        chat_backup_runtime: Arc<dyn ChatBackupRuntime>,
+        generation_runtime: Arc<GenerationRuntime>,
+        sillytavern_settings_cache_ttl: Duration,
+    ) -> Self {
         Self {
             avatars,
             settings_repository,
             request_proxy_runtime,
             chat_backup_runtime,
             generation_runtime,
-            sillytavern_settings_cache: Mutex::new(None),
+            sillytavern_settings_cache: Arc::new(
+                Mutex::new(SettingsAggregateCacheState::default()),
+            ),
+            sillytavern_settings_cache_ttl,
             user_settings_save_lock: Mutex::new(()),
             tauritavern_settings_write_lock: Mutex::new(()),
         }
     }
 
     async fn clear_sillytavern_settings_cache(&self) {
-        *self.sillytavern_settings_cache.lock().await = None;
+        self.sillytavern_settings_cache.lock().await.clear();
     }
 
     pub async fn reload(&self) -> Result<(), tt_domain::errors::DomainError> {
@@ -506,15 +558,18 @@ impl SettingsService {
             .settings_repository
             .get_sillytavern_settings_signature()
             .await?;
-        {
-            let cache = self.sillytavern_settings_cache.lock().await;
-            if let Some(entry) = cache.as_ref()
-                && entry.signature == signature
-            {
-                tracing::debug!("Using cached SillyTavern settings aggregate");
-                return Ok(entry.response.clone());
+        let start_generation = {
+            let mut state = self.sillytavern_settings_cache.lock().await;
+            if let Some(entry) = state.entry.as_ref() {
+                if Instant::now() >= entry.expires_at {
+                    state.clear();
+                } else if entry.signature == signature {
+                    tracing::debug!("Using cached SillyTavern settings aggregate");
+                    return Ok(entry.response.clone());
+                }
             }
-        }
+            state.generation
+        };
 
         let response = self.build_sillytavern_settings_response().await?;
         let bytes = tokio::task::spawn_blocking(move || serde_json::to_vec(&response))
@@ -528,10 +583,35 @@ impl SettingsService {
         let response = SettingsJsonDto {
             bytes: bytes.into(),
         };
-        *self.sillytavern_settings_cache.lock().await = Some(SettingsAggregateCacheEntry {
-            signature,
-            response: response.clone(),
-        });
+        if !self.sillytavern_settings_cache_ttl.is_zero() {
+            let mut state = self.sillytavern_settings_cache.lock().await;
+            if state.generation == start_generation {
+                state.clear();
+                let generation = state.generation;
+                let expires_at = Instant::now() + self.sillytavern_settings_cache_ttl;
+                state.entry = Some(SettingsAggregateCacheEntry {
+                    signature,
+                    response: response.clone(),
+                    expires_at,
+                });
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let cache_weak = Arc::downgrade(&self.sillytavern_settings_cache);
+                    let abort_handle = handle
+                        .spawn(async move {
+                            tokio::time::sleep_until(expires_at).await;
+                            if let Some(cache) = cache_weak.upgrade() {
+                                let mut guard = cache.lock().await;
+                                if guard.generation == generation {
+                                    guard.entry = None;
+                                    guard.expiry_task = None;
+                                }
+                            }
+                        })
+                        .abort_handle();
+                    state.expiry_task = Some(abort_handle);
+                }
+            }
+        }
 
         Ok(response)
     }
@@ -968,12 +1048,156 @@ mod tests {
         .expect("background cleanup was scheduled");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sillytavern_settings_cache_expires_after_idle_ttl() {
+        let repository = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::with_settings_cache_ttl(
+            Arc::new(TestAvatars),
+            repository.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+            Duration::from_secs(30),
+        );
+
+        let _ = service
+            .get_sillytavern_settings()
+            .await
+            .expect("initial load populates cache");
+        assert_eq!(
+            repository.load_user_settings_calls.load(Ordering::Acquire),
+            1
+        );
+
+        let _ = service
+            .get_sillytavern_settings()
+            .await
+            .expect("second call within TTL hits cache");
+        assert_eq!(
+            repository.load_user_settings_calls.load(Ordering::Acquire),
+            1
+        );
+
+        // Advance paused Tokio clock past TTL so the background eviction task drops the blob.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..8 {
+            if service
+                .sillytavern_settings_cache
+                .lock()
+                .await
+                .entry
+                .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            service
+                .sillytavern_settings_cache
+                .lock()
+                .await
+                .entry
+                .is_none(),
+            "idle expiry task must release cached aggregate bytes without another caller"
+        );
+
+        let _ = service
+            .get_sillytavern_settings()
+            .await
+            .expect("call after TTL rebuilds aggregate");
+        assert_eq!(
+            repository.load_user_settings_calls.load(Ordering::Acquire),
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_cache_clear_prevents_stale_backfill_and_preserves_ttl_eviction() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let repository = Arc::new(TestSettingsRepository {
+            load_user_settings_gate: Some((entered.clone(), release.clone())),
+            ..Default::default()
+        });
+        let service = Arc::new(SettingsService::with_settings_cache_ttl(
+            Arc::new(TestAvatars),
+            repository.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+            Duration::from_secs(30),
+        ));
+
+        let inflight = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.get_sillytavern_settings().await })
+        };
+
+        entered.notified().await;
+        // Clear cache while the first build is still in flight.
+        service.clear_sillytavern_settings_cache().await;
+        release.notify_one();
+
+        let _ = inflight
+            .await
+            .expect("inflight join")
+            .expect("inflight settings load succeeds");
+        assert!(
+            service
+                .sillytavern_settings_cache
+                .lock()
+                .await
+                .entry
+                .is_none(),
+            "stale in-flight build must not backfill cache after concurrent clear"
+        );
+
+        // Next call populates fresh cache and still expires cleanly after TTL.
+        release.notify_one();
+        let _ = service
+            .get_sillytavern_settings()
+            .await
+            .expect("fresh load populates cache");
+        assert!(
+            service
+                .sillytavern_settings_cache
+                .lock()
+                .await
+                .entry
+                .is_some()
+        );
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..8 {
+            if service
+                .sillytavern_settings_cache
+                .lock()
+                .await
+                .entry
+                .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            service
+                .sillytavern_settings_cache
+                .lock()
+                .await
+                .entry
+                .is_none(),
+            "fresh cache entry must still expire after TTL"
+        );
+    }
+
     struct TestAvatars;
 
     #[async_trait::async_trait]
     impl AvatarRepository for TestAvatars {
         async fn get_personas(&self) -> Result<Personas, DomainError> {
-            unreachable!()
+            Ok(Personas::default())
         }
         async fn save_persona(
             &self,
@@ -1004,6 +1228,8 @@ mod tests {
     #[derive(Default)]
     struct TestSettingsRepository {
         settings: Mutex<TauriTavernSettings>,
+        load_user_settings_calls: AtomicUsize,
+        load_user_settings_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
     #[async_trait]
@@ -1039,6 +1265,11 @@ mod tests {
         }
 
         async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+            self.load_user_settings_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some((entered, release)) = &self.load_user_settings_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(StoredUserSettings {
                 settings: JsonDocument::default(),
                 revision: tt_domain::models::settings::revision::UserSettingsRevision {
@@ -1098,7 +1329,7 @@ mod tests {
         async fn get_sillytavern_settings_signature(
             &self,
         ) -> Result<SettingsAggregateSignature, DomainError> {
-            unreachable!()
+            Ok(SettingsAggregateSignature::default())
         }
 
         async fn get_themes(&self) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {

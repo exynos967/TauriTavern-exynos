@@ -28,9 +28,8 @@ interface Window {
 
     // TauriTavern host contract (public globals)
     __TAURITAVERN__?: TauriTavernHostAbi;
-    __tauritavernTavernHelper?: TauriTavernHelperApi;
-    __tauritavernScopedScriptRuntime?: TauriTavernScopedScriptRuntime;
     __tauritavernSettingsPersistence?: {
+        captureGlobalVariablesSnapshot?: () => TauriTavernGlobalVariablesSnapshot;
         advanceSettingsRevisionAfterNativeGlobalWrite: (
             transition: TauriTavernSettingsRevisionTransition | null | undefined,
             reconciledGlobals?: Record<string, unknown> | null,
@@ -38,6 +37,7 @@ interface Window {
         reconcileNativeSettingsWrite?: (
             transition: TauriTavernSettingsRevisionTransition | null | undefined,
             reconciledGlobals?: Record<string, unknown> | null,
+            preIpcSnapshot?: TauriTavernGlobalVariablesSnapshot | null,
         ) => unknown;
     };
 
@@ -1303,6 +1303,7 @@ type TauriTavernWorldInfoBook = {
     name: string;
     displayName: string;
     entryCount: number;
+    constantTokens: number;
     revision: number;
     updatedAtMs: number;
 };
@@ -1619,7 +1620,6 @@ type TauriTavernHostApi = {
     worldInfo?: TauriTavernWorldInfoApi;
     extension?: TauriTavernExtensionApi;
     promptTemplate?: TauriTavernPromptTemplateApi;
-    tavernHelper?: TauriTavernHelperApi;
 };
 
 type TauriTavernHostAbi = {
@@ -1629,9 +1629,6 @@ type TauriTavernHostAbi = {
     invoke: TauriTavernHostInvokeApi;
     assets: TauriTavernHostAssetsApi;
     api: TauriTavernHostApi;
-    services?: {
-        scopedScriptRuntime?: TauriTavernScopedScriptRuntime;
-    };
 };
 
 type TauriTavernHostUnsubscribe = () => void | Promise<void>;
@@ -1960,9 +1957,13 @@ type TauriTavernPromptTemplateApi = {
         committedScopes?: TauriTavernCommittedScopeUpdate[];
         nextGlobalVariables?: Record<string, unknown> | null;
         settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-        settingsRevisionTransitions?: TauriTavernSettingsRevisionTransition[];
         chatRevision?: number | null;
     }>;
+};
+
+type TauriTavernGlobalVariablesSnapshot = {
+    preIpcGlobalEpoch: number;
+    preIpcGlobalVars: Record<string, unknown>;
 };
 
 type TauriTavernSettingsRevision = {
@@ -1978,30 +1979,8 @@ type TauriTavernSettingsRevisionTransition = {
 type TauriTavernSettingsRevisionSyncHandler = (
     transition: TauriTavernSettingsRevisionTransition | null | undefined,
     reconciledGlobals?: Record<string, unknown> | null,
+    preIpcSnapshot?: TauriTavernGlobalVariablesSnapshot | null,
 ) => unknown;
-
-type TauriTavernGlobalWorldbooksRebindResult = {
-    worldbooks?: string[];
-    names?: string[];
-    settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-};
-
-type TauriTavernSlashExecuteResult = {
-    pipe: string;
-    echoes: string[];
-    mutatedChat: boolean;
-    mutatedVariables: boolean;
-    mutatedWorldInfo: boolean;
-    triggerRequested: boolean;
-    generatedText?: string | null;
-    chatVariables?: Record<string, unknown> | null;
-    globalVariables?: Record<string, unknown> | null;
-    committedScopes?: TauriTavernCommittedScopeUpdate[];
-    settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-    settingsRevisionTransitions?: TauriTavernSettingsRevisionTransition[];
-    revision?: number;
-    chatRevision?: number | null;
-};
 
 type TauriTavernCommittedScopeUpdate = {
     scope: string;
@@ -2010,40 +1989,6 @@ type TauriTavernCommittedScopeUpdate = {
     variables: Record<string, unknown>;
     resolvedMessageId?: number | null;
     resolvedSwipeId?: number | null;
-};
-
-type TauriTavernScriptScopeKind = 'global' | 'preset' | 'character';
-
-type TauriTavernScriptKey = {
-    scope: TauriTavernScriptScopeKind;
-    ownerId: string;
-    id: string;
-};
-
-type TauriTavernScriptButton = {
-    name: string;
-    visible: boolean;
-};
-
-type TauriTavernScriptRecord = {
-    id: string;
-    scopeKind: TauriTavernScriptScopeKind;
-    ownerId: string;
-    parentId?: string | null;
-    isFolder: boolean;
-    name: string;
-    enabled: boolean;
-    effectiveEnabled?: boolean;
-    content: string;
-    contentSha256: string;
-    approvedSha256?: string | null;
-    info: string;
-    buttonEnabled: boolean;
-    buttons: TauriTavernScriptButton[];
-    data: Record<string, unknown>;
-    exportWith: { data: boolean; button: boolean };
-    displayOrder: number;
-    updatedAtMs: number;
 };
 
 type TauriTavernCompileChatContextRequestDto = {
@@ -2082,326 +2027,6 @@ type TauriTavernCompileChatContextResultDto = {
     chatRevision?: number | null;
     nextSceneWorkingSet: unknown;
     committedScopes?: TauriTavernCommittedScopeUpdate[];
-};
-
-type TauriTavernHelperVariableScope =
-    | 'global'
-    | 'preset'
-    | 'character'
-    | 'chat'
-    | 'message'
-    | 'script'
-    | 'extension';
-
-type TauriTavernHelperVariableOption = {
-    scope?: TauriTavernHelperVariableScope;
-    type?: TauriTavernHelperVariableScope;
-    messageId?: number | 'latest';
-    message_id?: number | 'latest';
-    swipeId?: number;
-    swipe_id?: number;
-    scriptScopeKind?: TauriTavernScriptScopeKind;
-    script_scope_kind?: TauriTavernScriptScopeKind;
-    scriptOwnerId?: string;
-    script_owner_id?: string;
-    scriptId?: string;
-    script_id?: string;
-    extensionId?: string;
-    extension_id?: string;
-    expectedRevision?: number;
-    expected_revision?: number;
-};
-
-type TauriTavernHelperChatContext = {
-    chatRef?: TauriTavernChatRef;
-    stableChatId?: string;
-    characterId?: string;
-    characterName?: string;
-    userName?: string;
-    presetName?: string;
-    messageId?: number | 'latest';
-    swipeId?: number;
-    scriptScopeKind?: TauriTavernScriptScopeKind;
-    scriptOwnerId?: string;
-    scriptId?: string;
-    extensionId?: string;
-    characterRegexesEnabled?: boolean;
-    contextEpoch?: number;
-};
-
-type TauriTavernScopedScriptRuntime = {
-    syncContext: (
-        nextContext: TauriTavernHelperChatContext,
-        mirrorSnapshot?: Record<string, unknown> | null,
-        options?: { epoch?: number; contextEpoch?: number; resetOnSwitch?: boolean },
-    ) => Promise<import('./tauri/main/services/tavern-helper/scoped-script-runtime.js').ScopedScriptRuntimeSnapshot>;
-    reconcileScope: (
-        scope: TauriTavernScriptScopeKind,
-        ownerId?: string,
-    ) => Promise<import('./tauri/main/services/tavern-helper/scoped-script-runtime.js').ScopedScriptRuntimeSnapshot>;
-    refreshMirror: (nextMirror: Record<string, unknown> | null, epoch?: number) => boolean;
-    getSnapshot: () => import('./tauri/main/services/tavern-helper/scoped-script-runtime.js').ScopedScriptRuntimeSnapshot;
-    subscribe?: (
-        listener: (
-            snapshot: import('./tauri/main/services/tavern-helper/scoped-script-runtime.js').ScopedScriptRuntimeSnapshot,
-        ) => void,
-    ) => () => void;
-    approveScript: (
-        target: TauriTavernScriptKey & { expectedSha256: string },
-    ) => Promise<import('./tauri/main/services/tavern-helper/scoped-script-runtime.js').ScopedScriptRuntimeSnapshot>;
-    revokeScriptApproval: (
-        target: TauriTavernScriptKey,
-    ) => Promise<import('./tauri/main/services/tavern-helper/scoped-script-runtime.js').ScopedScriptRuntimeSnapshot>;
-    triggerButton: (target: TauriTavernScriptKey | string, buttonName: string) => boolean | void;
-    syncMirror: (
-        mirrorPatch: Record<string, unknown>,
-        options?: number | { epoch?: number; contextEpoch?: number; reset?: boolean; revision?: number; dataRevision?: number },
-    ) => void;
-    clearViolations: () => void;
-    dispose: () => void;
-};
-
-type TauriTavernHelperEventType =
-    | 'MESSAGE_RECEIVED'
-    | 'MESSAGE_UPDATED'
-    | 'MESSAGE_DELETED'
-    | 'MESSAGE_SWIPED'
-    | 'CHAT_CHANGED'
-    | 'GENERATION_STARTED'
-    | 'STREAM_TOKEN_RECEIVED'
-    | 'GENERATION_ENDED'
-    | 'VARIABLES_UPDATED'
-    | 'WORLDINFO_UPDATED'
-    | (string & {});
-
-type TauriTavernHelperApi = {
-    getVariables: (
-        context: TauriTavernHelperChatContext,
-        option?: TauriTavernHelperVariableOption,
-    ) => Promise<{ scope: string; variables: Record<string, unknown>; stateId?: string | null }>;
-    replaceVariables: (
-        context: TauriTavernHelperChatContext,
-        variables: Record<string, unknown>,
-        option?: TauriTavernHelperVariableOption,
-    ) => Promise<{
-        scope: string;
-        scopeKey?: string;
-        revision?: number;
-        chatRevision?: number | null;
-        variables: Record<string, unknown>;
-        stateId?: string | null;
-        settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-    }>;
-    insertOrAssignVariables: (
-        context: TauriTavernHelperChatContext,
-        variables: Record<string, unknown>,
-        option?: TauriTavernHelperVariableOption,
-    ) => Promise<{
-        scope: string;
-        scopeKey?: string;
-        revision?: number;
-        chatRevision?: number | null;
-        variables: Record<string, unknown>;
-        stateId?: string | null;
-        settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-    }>;
-    insertVariables?: (
-        context: TauriTavernHelperChatContext,
-        variables: Record<string, unknown>,
-        option?: TauriTavernHelperVariableOption,
-    ) => Promise<{
-        scope: string;
-        scopeKey?: string;
-        revision?: number;
-        chatRevision?: number | null;
-        variables: Record<string, unknown>;
-        stateId?: string | null;
-        settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-    }>;
-    deleteVariable: (
-        context: TauriTavernHelperChatContext,
-        path: string,
-        option?: TauriTavernHelperVariableOption,
-    ) => Promise<{
-        scope: string;
-        scopeKey?: string;
-        revision?: number;
-        chatRevision?: number | null;
-        variables: Record<string, unknown>;
-        stateId?: string | null;
-        settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-    }>;
-    getLorebookNames: () => Promise<string[]>;
-    getWorldbookNames?: () => Promise<string[]>;
-    getGlobalWorldbookNames?: () => Promise<string[]>;
-    rebindGlobalWorldbooks?: (names: string[]) => Promise<string[] | TauriTavernGlobalWorldbooksRebindResult>;
-    getCharLorebooks: (characterName: string) => Promise<{ primary: string | null; additional: string[] }>;
-    getCharWorldbookNames?: (characterName: string) => Promise<{ primary: string | null; additional: string[] }>;
-    rebindCharWorldbooks?: (
-        characterName: string,
-        primary: string | null,
-        additional?: string[],
-    ) => Promise<{ primary: string | null; additional: string[] }>;
-    getCurrentCharPrimaryLorebook: (characterName: string) => Promise<string | null>;
-    getChatWorldbookName?: (context: TauriTavernHelperChatContext) => Promise<string | null>;
-    rebindChatWorldbook?: (
-        context: TauriTavernHelperChatContext,
-        worldbookName: string | null,
-    ) => Promise<string | null>;
-    getOrCreateChatWorldbook?: (
-        context: TauriTavernHelperChatContext,
-        worldbookName?: string | null,
-    ) => Promise<string>;
-    createWorldbook?: (book: string, entries?: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-    createOrReplaceWorldbook?: (book: string, entries?: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-    deleteWorldbook?: (book: string) => Promise<{ deleted: boolean }>;
-    getWorldbook?: (book: string, filter?: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
-    replaceWorldbook?: (book: string, entries?: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-    getLorebookEntries: (book: string, filter?: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
-    setLorebookEntries: (book: string, entries: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-    createLorebookEntries: (book: string, entries: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-    createWorldbookEntries?: (book: string, entries: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-    deleteLorebookEntries: (book: string, uids: number[]) => Promise<{ deleted: number }>;
-    deleteWorldbookEntries?: (book: string, uids: number[]) => Promise<{ deleted: number }>;
-    getPreset?: (context: TauriTavernHelperChatContext, presetName?: string | null) => Promise<Record<string, unknown>>;
-    replacePreset?: (
-        context: TauriTavernHelperChatContext,
-        preset: Record<string, unknown>,
-        presetName?: string | null,
-    ) => Promise<Record<string, unknown>>;
-    getCharacter?: (context: TauriTavernHelperChatContext, characterName?: string | null) => Promise<Record<string, unknown>>;
-    replaceCharacter?: (
-        context: TauriTavernHelperChatContext,
-        character: Record<string, unknown>,
-        characterName?: string | null,
-    ) => Promise<Record<string, unknown>>;
-    replaceScriptButtons?: (scriptId: string, buttons: Array<Record<string, unknown>>) => Promise<unknown>;
-    getScriptTrees?: (context: TauriTavernHelperChatContext) => Promise<unknown>;
-    replaceScriptTrees?: (
-        context: TauriTavernHelperChatContext & {
-            scope?: TauriTavernScriptScopeKind;
-            ownerId?: string;
-            scripts?: TauriTavernScriptRecord[];
-            trees?: TauriTavernScriptRecord[];
-            preserveForeignDataExceptScriptId?: string;
-        },
-        trees?: unknown,
-        options?: { preserveForeignDataExceptScriptId?: string },
-    ) => Promise<unknown>;
-    listActiveScripts?: (context: TauriTavernHelperChatContext) => Promise<TauriTavernScriptRecord[]>;
-    listScopeScripts?: (scope: TauriTavernScriptScopeKind, ownerId?: string) => Promise<TauriTavernScriptRecord[]>;
-    upsertScript?: (script: TauriTavernScriptRecord) => Promise<TauriTavernScriptRecord>;
-    replaceScopeScripts?: (
-        scope: TauriTavernScriptScopeKind,
-        ownerId: string,
-        scripts: TauriTavernScriptRecord[],
-        options?: { preserveForeignDataExceptScriptId?: string },
-    ) => Promise<TauriTavernScriptRecord[]>;
-    deleteScript?: (key: TauriTavernScriptKey) => Promise<{ deleted: boolean }>;
-    approveScript?: (key: TauriTavernScriptKey & { expectedSha256: string; locale?: string }) => Promise<TauriTavernScriptRecord>;
-    revokeScriptApproval?: (key: TauriTavernScriptKey) => Promise<TauriTavernScriptRecord>;
-    updateScriptButtons?: (key: TauriTavernScriptKey & { buttons: TauriTavernScriptButton[] }) => Promise<TauriTavernScriptRecord>;
-    exportScopeScripts?: (scope: TauriTavernScriptScopeKind, ownerId?: string) => Promise<unknown>;
-    sanitizePresetForExport?: (
-        presetName: string,
-        preset: Record<string, unknown>,
-    ) => Promise<Record<string, unknown>>;
-    getChatMessages: (
-        context: TauriTavernHelperChatContext,
-        range?: string | number,
-        options?: { includeSwipes?: boolean; role?: string; hideState?: string },
-    ) => Promise<Record<string, unknown>[]>;
-    setChatMessages: (
-        context: TauriTavernHelperChatContext,
-        messages: Record<string, unknown>[],
-    ) => Promise<Record<string, unknown>[]>;
-    createChatMessages: (
-        context: TauriTavernHelperChatContext,
-        messages: Record<string, unknown>[],
-    ) => Promise<Record<string, unknown>[]>;
-    deleteChatMessages: (context: TauriTavernHelperChatContext, ids: number[]) => Promise<{ deleted: number }>;
-    getLastMessageId: (context: TauriTavernHelperChatContext) => Promise<number>;
-    getTavernRegexes: (
-        context: TauriTavernHelperChatContext,
-        query?: { scope?: 'global' | 'preset' | 'scoped'; enableState?: string },
-    ) => Promise<Record<string, unknown>[]>;
-    replaceTavernRegexes: (
-        context: TauriTavernHelperChatContext,
-        scope: 'global' | 'preset' | 'scoped',
-        regexes: Record<string, unknown>[],
-    ) => Promise<Record<string, unknown>[]>;
-    formatAsTavernRegexedString: (
-        context: TauriTavernHelperChatContext,
-        request: {
-            text: string;
-            placement: number;
-            isMarkdown?: boolean;
-            isPrompt?: boolean;
-            isEdit?: boolean;
-            depth?: number;
-        },
-    ) => Promise<string>;
-    generate: (
-        context: TauriTavernHelperChatContext,
-        config?: Record<string, unknown>,
-        onStreamToken?: (chunk: { generationId: string; token: string; fullText: string }) => void,
-    ) => Promise<{
-        generationId: string;
-        text: string;
-        committedScopes?: TauriTavernCommittedScopeUpdate[];
-        settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-        settingsRevisionTransitions?: TauriTavernSettingsRevisionTransition[];
-    }>;
-    generateRaw: (
-        context: TauriTavernHelperChatContext,
-        config?: Record<string, unknown>,
-        onStreamToken?: (chunk: { generationId: string; token: string; fullText: string }) => void,
-    ) => Promise<{
-        generationId: string;
-        text: string;
-        committedScopes?: TauriTavernCommittedScopeUpdate[];
-        settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
-        settingsRevisionTransitions?: TauriTavernSettingsRevisionTransition[];
-    }>;
-    stopGenerationById: (generationId: string) => Promise<{ stoppedIds: string[] }>;
-    stopAllGeneration: () => Promise<{ stoppedIds: string[] }>;
-    getContextSnapshot: (context: TauriTavernHelperChatContext) => Promise<
-        Record<string, unknown> & {
-            chat?: Array<Record<string, unknown>>;
-            chatId?: string | null;
-            chatMetadata?: Record<string, unknown>;
-            characterId?: number | string | null;
-            characters?: Array<Record<string, unknown>>;
-            groupId?: string | null;
-            name1?: string;
-            name2?: string;
-            presetName?: string | null;
-            characterRegexesEnabled?: boolean;
-            lastMessageId?: number;
-            latestSwipeId?: number;
-            messageVariables?: Record<string, unknown>;
-            latestMessageVariables?: Record<string, unknown>;
-            contextEpoch?: number;
-        }
-    >;
-    saveChat?: (context: TauriTavernHelperChatContext) => Promise<void>;
-    saveMetadata?: (context: TauriTavernHelperChatContext) => Promise<void>;
-    substituteParams: (context: TauriTavernHelperChatContext, text: string) => Promise<string>;
-    triggerSlash: (
-        context: TauriTavernHelperChatContext,
-        command: string,
-    ) => Promise<TauriTavernSlashExecuteResult>;
-    subscribeEvents: (
-        type: TauriTavernHelperEventType | '*',
-        handler: (event: { type: TauriTavernHelperEventType; args: unknown[] }) => void,
-    ) => () => void;
-    emitEvent: (type: TauriTavernHelperEventType, ...args: unknown[]) => void;
-    onMirrorSync?: (listener: (payload: Record<string, unknown>) => void) => () => void;
-    emitMirrorSync?: (payload: Record<string, unknown>) => void;
-    onScriptScopeChanged?: (
-        listener: (event: { scope: TauriTavernScriptScopeKind; ownerId: string }) => void,
-    ) => () => void;
-    setSettingsRevisionSyncHandler?: (handler: TauriTavernSettingsRevisionSyncHandler | null) => void;
 };
 
 type TauriTavernWorldInfoEntryRef = {

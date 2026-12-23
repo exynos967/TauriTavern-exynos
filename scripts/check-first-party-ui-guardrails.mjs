@@ -18,7 +18,6 @@ const COMPILER_OWNED_ROOTS = [
     'src/scripts/tauri/setting/settings-app',
     'src/scripts/tauri/setting/dev-logs-app',
     'src/scripts/tauri/setting/request-inspector-app',
-    'src/scripts/tauri/setting/script-manager-app',
     'src/scripts/tauri/setting/sync-app',
     'src/scripts/tauri/setting/web-storage-app',
     'src/scripts/tauri/setting/world-info-engine-app',

@@ -5,8 +5,8 @@ const { createHtmlCodePreviewParticipant, isInteractiveHtmlSnippet } = await imp
 
 test('floor approval follows executable content, not visible text, and revokes across active previews', async () => {
     const { hashFloorScripts, revokeFloorScript, isFloorScriptTrusted } =
-        await importFrontend('tauri/main/services/tavern-helper/floor-script-trust.js');
-    const card = '<button onclick="go()">A</button><script>function go(){return 1} try { TavernHelper.getParentDocument() } catch {}</script>';
+        await importFrontend('tauri/main/services/code-preview/floor-script-trust.js');
+    const card = '<button onclick="go()">A</button><script>function go(){return 1}</script>';
     const hash = await hashFloorScripts(card);
     expect(hash).toMatch(/^[a-f0-9]{64}$/);
     expect(await hashFloorScripts('<div>text only</div>')).toBeNull();
@@ -33,18 +33,18 @@ test('floor approval follows executable content, not visible text, and revokes a
         }
         const tiers = () => cards.map(({ message }) => message.querySelector('iframe')?.sandbox.contains('allow-same-origin'));
         await expect.poll(tiers).toEqual([false, false]);
-        const bannerButton = () => cards[0].message.querySelector('.tt-th-violation-banner button');
-        await expect.poll(() => Boolean(bannerButton())).toBe(true);
+        const trustButton = () => cards[0].message.querySelector('.mes-code-preview-trust');
+        await expect.poll(() => Boolean(trustButton())).toBe(true);
         let prompt;
         window.confirm = text => { prompt = text; return false; };
-        bannerButton().click();
+        trustButton().click();
         expect(prompt).toContain(hash.slice(0, 12));
         expect(tiers()).toEqual([false, false]);
         window.confirm = () => true;
-        cards[0].message.querySelector('.mes-code-preview-trust').click();
+        trustButton().click();
         expect(isFloorScriptTrusted(changed)).toBe(false);
         await expect.poll(tiers).toEqual([true, true]);
-        cards[0].message.querySelector('.mes-code-preview-trust').click();
+        trustButton().click();
         await expect.poll(tiers).toEqual([false, false]);
         expect(isFloorScriptTrusted(hash)).toBe(false);
     } finally {
@@ -177,7 +177,7 @@ test('prepareContent claims styled HTML cards and skips explicit CSS or plaintex
 
 test('hashFloorScripts fails closed on <noscript> and detects base/object/embed/meta-refresh/SMIL/dangerous protocols', async () => {
     const { hashFloorScripts } =
-        await importFrontend('tauri/main/services/tavern-helper/floor-script-trust.js');
+        await importFrontend('tauri/main/services/code-preview/floor-script-trust.js');
 
     // <noscript> parsing divergence bypass fails closed by hashing normalized raw HTML.
     const noscriptSmuggle = '<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>';
@@ -221,20 +221,20 @@ test('hashFloorScripts fails closed on <noscript> and detects base/object/embed/
     expect(await hashFloorScripts('<img src="data:image/png;base64,iVBORw0KGgo=">')).toBeNull();
 });
 
-test('buildTavernHelperSrcdoc preserves MathML and <head><noscript> losslessly and falls back to location.href when origin is null', async () => {
-    const { buildTavernHelperSrcdoc, resolveTrustedBaseOrigin } =
-        await importFrontend('tauri/main/services/tavern-helper/sandbox-prelude.js');
+test('buildCodePreviewSrcdoc preserves MathML and <head><noscript> losslessly and falls back to location.href when origin is null', async () => {
+    const { buildCodePreviewSrcdoc, resolveTrustedBaseOrigin } =
+        await importFrontend('tauri/main/services/code-preview/code-preview-document.js');
 
     // Lossless preservation: no DOMParser -> outerHTML re-serialization mutating MathML or <head><noscript>.
     const mathMxss = '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;"></mglyph></table></mtext></math>';
-    const mathSrcdoc = buildTavernHelperSrcdoc({ html: mathMxss, sessionNonce: 'nonce-math', trustTier: 'isolated' });
+    const mathSrcdoc = buildCodePreviewSrcdoc({ html: mathMxss, sessionNonce: 'nonce-math', trustTier: 'isolated' });
     expect(mathSrcdoc).toContain(mathMxss);
     expect(mathSrcdoc).not.toContain('<img src=1 onerror=alert(1)>');
 
     const validNoscriptHead = '<html><head><noscript><div>ok</div></noscript></head><body>hi</body></html>';
-    const noscriptSrcdoc = buildTavernHelperSrcdoc({ html: validNoscriptHead, sessionNonce: 'nonce-ns', trustTier: 'isolated' });
+    const noscriptSrcdoc = buildCodePreviewSrcdoc({ html: validNoscriptHead, sessionNonce: 'nonce-ns', trustTier: 'isolated' });
     expect(noscriptSrcdoc).toContain('<noscript><div>ok</div></noscript>');
-    expect(noscriptSrcdoc.indexOf('id="tt-th-prelude"')).toBeLessThan(noscriptSrcdoc.indexOf('<noscript><div>ok</div></noscript>'));
+    expect(noscriptSrcdoc.indexOf('id="tt-code-preview-prelude"')).toBeLessThan(noscriptSrcdoc.indexOf('<noscript><div>ok</div></noscript>'));
 
     // Fallback to location.href when location.origin === 'null' (e.g. custom scheme WebViews).
     expect(resolveTrustedBaseOrigin('trusted', {
@@ -252,44 +252,4 @@ test('buildTavernHelperSrcdoc preserves MathML and <head><noscript> losslessly a
     expect(resolveTrustedBaseOrigin('isolated', {
         origin: 'https://tauri.localhost',
     })).toBeNull();
-});
-
-test('html-code-preview claim activation uses latest mesid instead of stale prepareContent mesid', async () => {
-    const participant = createHtmlCodePreviewParticipant({
-        decorateCodeBlocks() {},
-        releaseCodeBlocks() {},
-        isEnabled: () => true,
-        isSuppressed: () => false,
-        shouldReplaceLastMessageByDefault: () => false,
-    });
-    const prevBridge = window.__tauritavernTavernHelper;
-    const seenMesIds = [];
-    window.__tauritavernTavernHelper = {
-        getContextSnapshot: async (ctx) => {
-            seenMesIds.push(ctx.messageId);
-            return null;
-        },
-    };
-    const item = createMessageWithFrontendCode('<style>.x{color:red}</style><div class="x">hi</div>');
-    document.body.append(item.message);
-    let dispose;
-    try {
-        const candidates = [];
-        participant.prepareContent(
-            { mesid: 0, content: item.content },
-            { claim: (source, activate) => candidates.push({ source, activate }) },
-        );
-        dispose = candidates[0].activate({
-            source: candidates[0].source,
-            mesid: 7,
-            element: item.message,
-            content: item.content,
-            signal: new AbortController().signal,
-        });
-        await expect.poll(() => seenMesIds.slice()).toEqual([7]);
-    } finally {
-        dispose?.();
-        item.message.remove();
-        window.__tauritavernTavernHelper = prevBridge;
-    }
 });

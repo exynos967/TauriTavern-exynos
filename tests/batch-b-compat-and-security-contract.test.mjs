@@ -4,12 +4,7 @@ import test from 'node:test';
 
 import { installHostIdentity } from './helpers/host-identity.mjs';
 import { createByteCommitHandlers } from './helpers/ipc-commit-stub.mjs';
-import { buildTavernHelperSrcdoc } from '../src/tauri/main/services/tavern-helper/sandbox-prelude.js';
-import {
-    createTavernHelperHostRuntimeController,
-    resolveScopedScriptRuntimeGateState,
-    SCOPED_SCRIPT_RUNTIME_GATE_STATE,
-} from '../src/tauri/main/services/tavern-helper/host-runtime-gate.js';
+import { buildCodePreviewSrcdoc } from '../src/tauri/main/services/code-preview/code-preview-document.js';
 import { installCompatHttp } from '../src/tauri/main/routes/install-compat-http.js';
 import { stripJsonl } from '../src/tauri/main/kernel/chat-utils.js';
 import {
@@ -33,7 +28,7 @@ import { createInterceptors } from '../src/tauri/main/interceptors.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
 
-test('buildTavernHelperSrcdoc Node fallback avoids comments, quoted >, early scripts, foreign base, and null origin', (t) => {
+test('buildCodePreviewSrcdoc Node fallback avoids comments, quoted >, early scripts, foreign base, and null origin', (t) => {
     const prevWin = globalThis.window;
     t.after(() => {
         if (prevWin === undefined) delete globalThis.window;
@@ -43,86 +38,35 @@ test('buildTavernHelperSrcdoc Node fallback avoids comments, quoted >, early scr
     // Invalid/opaque origins must NEVER emit <base href="null/">.
     for (const badOrigin of ['null', 'about:blank', 'javascript:alert(1)', 'file://']) {
         globalThis.window = /** @type {any} */ ({ location: { origin: badOrigin } });
-        const out = buildTavernHelperSrcdoc({ html: '<div>hi</div>', sessionNonce: 'n1', trustTier: 'trusted' });
+        const out = buildCodePreviewSrcdoc({ html: '<div>hi</div>', sessionNonce: 'n1', trustTier: 'trusted' });
         assert.equal(out.includes('<base '), false, `must not emit <base> for ${badOrigin}`);
     }
 
     // Valid schemes (https:, tauri:, app:) emit <base>.
     for (const goodOrigin of ['https://tauri.localhost', 'tauri://localhost', 'app://localhost']) {
         globalThis.window = /** @type {any} */ ({ location: { origin: goodOrigin } });
-        const out = buildTavernHelperSrcdoc({ html: '<div>hi</div>', sessionNonce: 'n2', trustTier: 'trusted' });
+        const out = buildCodePreviewSrcdoc({ html: '<div>hi</div>', sessionNonce: 'n2', trustTier: 'trusted' });
         assert.ok(out.includes(`<base href="${goodOrigin}/">`), `expected <base> for ${goodOrigin}`);
     }
 
     // Fallback to location.href when location.origin is missing or 'null'.
     globalThis.window = /** @type {any} */ ({ location: { origin: 'null', href: 'tauri://localhost/chat/index.html' } });
-    const fromHref = buildTavernHelperSrcdoc({ html: '<div>hi</div>', sessionNonce: 'n2b', trustTier: 'trusted' });
+    const fromHref = buildCodePreviewSrcdoc({ html: '<div>hi</div>', sessionNonce: 'n2b', trustTier: 'trusted' });
     assert.ok(fromHref.includes('<base href="tauri://localhost/">'));
 
     // Comment <head>, quoted > in <head data-x=">">, early <script>, foreign <base>, and doctype without <head>.
     globalThis.window = /** @type {any} */ ({ location: { origin: 'https://tauri.localhost' } });
     const tricky = '<!-- <head> --><!DOCTYPE html><base href="https://evil.test/"><script>early()</script><head data-x=">"><title>X</title></head><body>ok</body>';
-    const built = buildTavernHelperSrcdoc({ html: tricky, sessionNonce: 'n3', trustTier: 'trusted' });
+    const built = buildCodePreviewSrcdoc({ html: tricky, sessionNonce: 'n3', trustTier: 'trusted' });
     assert.ok(built.startsWith('<!DOCTYPE html>\n'), 'must start with <!DOCTYPE html> to avoid Quirks Mode');
     assert.equal(built.includes('https://evil.test/'), false, 'trusted mode must strip foreign <base>');
-    assert.ok(built.indexOf('id="tt-th-prelude"') < built.indexOf('early()'), 'prelude must precede early card script');
+    assert.ok(built.indexOf('id="tt-code-preview-prelude"') < built.indexOf('early()'), 'prelude must precede early card script');
     assert.equal(built.includes('<!-- <head>\n'), false, 'injection must not land inside comment');
 
     const doctypeNoHead = '<!DOCTYPE html><div>no head</div>';
-    const builtNoHead = buildTavernHelperSrcdoc({ html: doctypeNoHead, sessionNonce: 'n4', trustTier: 'isolated' });
+    const builtNoHead = buildCodePreviewSrcdoc({ html: doctypeNoHead, sessionNonce: 'n4', trustTier: 'isolated' });
     assert.ok(builtNoHead.startsWith('<!DOCTYPE html>\n'));
-    assert.ok(builtNoHead.includes('id="tt-th-prelude"'));
-});
-
-test('host-runtime-gate resolves immediately to NATIVE when extensions are disabled or first-boot settings are absent', async () => {
-    const baseExt = {
-        extensionNames: [],
-        extension_settings: {},
-        isOfflineExtensionsDiscoveryReady: () => false,
-        isScopedScriptRuntimeDelegatedToThirdParty: () => false,
-    };
-
-    const viaSnapshot = await resolveScopedScriptRuntimeGateState({
-        loadExtensions: async () => baseExt,
-        loadSettingsSnapshot: async () => ({ enable_extensions: false }),
-    });
-    assert.equal(viaSnapshot, SCOPED_SCRIPT_RUNTIME_GATE_STATE.NATIVE);
-
-    const viaFirstBootNotFound = await resolveScopedScriptRuntimeGateState({
-        loadExtensions: async () => baseExt,
-        loadSettingsSnapshot: async () => ({ enable_extensions: true, result: 'file not find' }),
-    });
-    assert.equal(viaFirstBootNotFound, SCOPED_SCRIPT_RUNTIME_GATE_STATE.NATIVE);
-
-    const viaEmptySettings = await resolveScopedScriptRuntimeGateState({
-        loadExtensions: async () => baseExt,
-        loadSettingsSnapshot: async () => ({ enable_extensions: true, settings: '' }),
-    });
-    assert.equal(viaEmptySettings, SCOPED_SCRIPT_RUNTIME_GATE_STATE.NATIVE);
-
-    const stillUnknown = await resolveScopedScriptRuntimeGateState({
-        loadExtensions: async () => baseExt,
-        loadSettingsSnapshot: async () => ({ enable_extensions: true, settings: '{}' }),
-    });
-    assert.equal(stillUnknown, SCOPED_SCRIPT_RUNTIME_GATE_STATE.UNKNOWN);
-
-    let mounted = 0;
-    const ctrl = createTavernHelperHostRuntimeController({
-        eventSource: { on() {}, removeListener() {} },
-        eventTypes: {},
-        mountNativeRuntime: () => { mounted += 1; return { dispose() {} }; },
-        resolveGateState: () => resolveScopedScriptRuntimeGateState({
-            loadExtensions: async () => baseExt,
-            loadSettingsSnapshot: async () => ({ enable_extensions: false }),
-        }),
-        registerReconciler: () => () => {},
-    });
-    ctrl.install();
-    await ctrl.reconcile();
-    assert.equal(ctrl.getState(), SCOPED_SCRIPT_RUNTIME_GATE_STATE.NATIVE);
-    assert.equal(ctrl.isMounted(), true);
-    assert.equal(mounted, 1);
-    ctrl.dispose();
+    assert.ok(builtNoHead.includes('id="tt-code-preview-prelude"'));
 });
 
 test('compat routes reconcile settings, worldinfo, and chat state machines to avoid 409', async (t) => {
@@ -221,7 +165,7 @@ test('compat routes reconcile settings, worldinfo, and chat state machines to av
     reconcileExternalSettingsWrite(rev2, null, null);
     sectionCommitCalls = 0;
     await saveSettingsSnapshot({ main_api: 'openai', extension_settings: { x: 1 } }, {});
-    assert.equal(sectionCommitCalls, 1, 'missing persistedSettings must invalidate sectionBaselineSerialized');
+    assert.equal(sectionCommitCalls, 1, 'missing persistedSettings must invalidate sectionBaselineDigests');
 
     const restoreRes = await targetWin.fetch('/api/settings/restore-snapshot', {
         method: 'POST',

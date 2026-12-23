@@ -12,12 +12,11 @@ use tt_adapter_storage_core::file_system::{
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params};
 use tt_adapter_storage_core::sqlite::{
-    SqliteLibrary, character_replace_quarantine_key, exec, map_sqlite_error,
-    next_monotonic_revision_in_tx, query_optional, raise_revision_watermark_in_tx,
+    SqliteLibrary, exec, next_monotonic_revision_in_tx, query_optional,
+    raise_revision_watermark_in_tx,
 };
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
-use tt_domain::models::script::{ScriptScopeKind, normalize_script_owner};
 
 const CHARACTER_AVATAR_OUTBOX_SEQ_KEY: &str = "character_avatar_outbox_seq";
 const CHARACTER_ROW_REVISION_KEY: &str = "character_row_revision_seq";
@@ -241,41 +240,6 @@ pub(crate) fn list_character_png_files_ci_blocking(
     }
 
     Ok(by_canonical.into_values().collect())
-}
-
-/// Shared transactional ownership cleanup for character replacement, deletion, Sync
-/// overwrite/delete, and Archive overlay overwrite (P1-01): atomically wipes character-scoped
-/// scripts, device-local `approved_sha256`, `script_scope_seed_state`, and any legacy
-/// `character_replace_in_progress:*` quarantine markers for both raw `stem` and normalized
-/// `normalize_script_owner(Character, stem)`.
-pub(crate) fn wipe_character_ownership_in_tx(
-    tx: &Transaction<'_>,
-    stem: &str,
-) -> Result<(), DomainError> {
-    let canonical_owner = normalize_script_owner(ScriptScopeKind::Character, stem);
-    tx.execute(
-        "DELETE FROM scripts
-         WHERE scope_kind = 'character'
-           AND (owner_id = ?1 OR owner_id = ?2)",
-        params![stem, &canonical_owner],
-    )
-    .map_err(|e| map_sqlite_error("Wipe character scripts ownership", e))?;
-    tx.execute(
-        "DELETE FROM script_scope_seed_state
-         WHERE scope_kind = 'character'
-           AND (owner_id = ?1 OR owner_id = ?2)",
-        params![stem, &canonical_owner],
-    )
-    .map_err(|e| map_sqlite_error("Wipe character script seed state ownership", e))?;
-    tx.execute(
-        "DELETE FROM schema_meta WHERE key = ?1 OR key = ?2",
-        params![
-            character_replace_quarantine_key(stem),
-            character_replace_quarantine_key(&canonical_owner),
-        ],
-    )
-    .map_err(|e| map_sqlite_error("Clear character replace quarantine marker", e))?;
-    Ok(())
 }
 
 /// Records a durable pending pure-avatar write in SQLite inside the SAME transaction as the
@@ -2213,7 +2177,7 @@ mod tests {
     use crate::png_card_metadata::write_character_data_to_png;
     use crate::repositories::character_card_codec::PLACEHOLDER_AVATAR_PNG;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tt_adapter_storage_core::sqlite::SqliteLibrary;
+    use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
     use tt_ports::sync::SyncPrimaryStorageProjection;
 
     fn make_png(w: u32, h: u32, seed: u8) -> Vec<u8> {

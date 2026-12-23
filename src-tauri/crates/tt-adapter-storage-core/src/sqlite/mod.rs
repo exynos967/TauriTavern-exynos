@@ -20,21 +20,14 @@ use tt_ports::database::{
 };
 
 pub const LIBRARY_DB_RELATIVE_PATH: &str = "_tauritavern/library.db";
-/// Durable `schema_meta` quarantine key prefix written BEFORE disk PNG replacement so a crash
-/// or double failure between disk write and SQLite commit can NEVER activate stale script
-/// approvals on a replaced character card (P1-R7-10).
-pub const CHARACTER_REPLACE_QUARANTINE_PREFIX: &str = "character_replace_in_progress:";
 /// Monotonic revision watermark key in `schema_meta` for `world_books`.
 pub const WORLD_BOOKS_REVISION_WATERMARK_KEY: &str = "world_books_revision_watermark";
 /// Monotonic revision watermark key in `schema_meta` for `presets`.
 pub const PRESETS_REVISION_WATERMARK_KEY: &str = "presets_revision_watermark";
-
-pub fn character_replace_quarantine_key(stem: &str) -> String {
-    format!("{CHARACTER_REPLACE_QUARANTINE_PREFIX}{}", stem.trim())
-}
-const MAX_READ_POOL: usize = 8;
+const MAX_READ_POOL: usize = 4;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
-const DEFAULT_CACHE_SIZE_KIB: i64 = -16_384;
+const DEFAULT_CACHE_SIZE_KIB: i64 = -8_192;
+const READER_CACHE_SIZE_KIB: i64 = -2_048;
 const BULK_MIGRATION_CACHE_SIZE_KIB: i64 = -65_536;
 const DEFAULT_WAL_AUTOCHECKPOINT: i64 = 4_000;
 
@@ -254,7 +247,7 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), DomainError> {
          PRAGMA foreign_keys = ON;
          PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};"
+         PRAGMA cache_size = {READER_CACHE_SIZE_KIB};"
     ))
     .map_err(|error| map_sqlite_error("Failed to configure SQLite reader PRAGMAs", error))
 }
@@ -312,7 +305,7 @@ fn open_writer_connection_with_progress(
                 "PRAGMA temp_store = FILE; PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB}; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
             ));
             let restore_result = conn.execute_batch(&format!(
-                "PRAGMA temp_store = MEMORY; PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};"
+                "PRAGMA temp_store = MEMORY; PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB}; PRAGMA shrink_memory;"
             ));
             match vacuum_result {
                 Ok(()) => tracing::info!(
@@ -957,7 +950,8 @@ impl SqliteLibrary {
             })();
             let _ = conn.execute_batch(&format!(
                 "PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};
-                 PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT};"
+                 PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT};
+                 PRAGMA shrink_memory;"
             ));
             result
         })
@@ -1653,6 +1647,16 @@ mod tests {
                 Ok(())
             })
             .expect("verify v5");
+
+        library
+            .with_read(|conn| {
+                let reader_cache_size: i64 = conn
+                    .pragma_query_value(None, "cache_size", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("reader cache_size", e))?;
+                assert_eq!(reader_cache_size, READER_CACHE_SIZE_KIB);
+                Ok(())
+            })
+            .expect("verify reader pragmas");
     }
 
     #[test]

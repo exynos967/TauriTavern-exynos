@@ -116,6 +116,8 @@ pub struct WorldBookMeta {
     /// Ordered list of original `entries` keys for lossless export.
     pub entry_key_order: Vec<String>,
     pub entry_count: usize,
+    #[serde(default)]
+    pub constant_tokens: usize,
     pub revision: i64,
     pub updated_at_ms: i64,
 }
@@ -182,6 +184,7 @@ pub struct WorldEntry {
     pub decorators: Vec<String>,
     pub match_sources_mask: u32,
     /// Original raw JSON object of this entry for lossless ST roundtrip.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extra_raw_json: String,
     pub updated_at_ms: i64,
 }

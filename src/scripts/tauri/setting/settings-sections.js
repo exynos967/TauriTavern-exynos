@@ -170,61 +170,398 @@ export function partitionSettingsIntoSections(payload) {
     return sections;
 }
 
+const MURMUR_C1 = 0x239b961b | 0;
+const MURMUR_C2 = 0xab0e9789 | 0;
+const MURMUR_C3 = 0x38b34ae5 | 0;
+const MURMUR_C4 = 0xa1e38b93 | 0;
+
+const TAG_NULL = 1;
+const TAG_FALSE = 2;
+const TAG_TRUE = 3;
+const TAG_NUMBER = 4;
+const TAG_STRING = 5;
+const TAG_ARRAY_START = 6;
+const TAG_ARRAY_END = 7;
+const TAG_OBJECT_START = 8;
+const TAG_OBJECT_END = 9;
+const TAG_KEY = 10;
+
+const FLOAT64_VIEW = new DataView(new ArrayBuffer(8));
+
+/** @param {number} x @param {number} r @returns {number} */
+function rotl32(x, r) {
+    return (x << r) | (x >>> (32 - r));
+}
+
+/** @param {number} h @returns {number} */
+function fmix32(h) {
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 16;
+    return h | 0;
+}
+
+/** @param {number} n @returns {string} */
+function hex32(n) {
+    return (n >>> 0).toString(16).padStart(8, '0');
+}
+
 /**
- * Serialize each partitioned section deterministically for dirty-checking.
+ * Zero-allocation streaming 128-bit MurmurHash3-x86-128 accumulator over 32-bit words.
+ */
+class CanonicalJsonHasher {
+    constructor() {
+        this.h1 = 0x6a09e667 | 0;
+        this.h2 = 0xbb67ae85 | 0;
+        this.h3 = 0x3c6ef372 | 0;
+        this.h4 = 0xa54ff53a | 0;
+        this.w0 = 0;
+        this.w1 = 0;
+        this.w2 = 0;
+        this.pos = 0;
+        this.totalWords = 0;
+    }
+
+    /** @param {number} word */
+    pushWord(word) {
+        const w = word | 0;
+        this.totalWords += 1;
+        if (this.pos === 0) {
+            this.w0 = w;
+            this.pos = 1;
+        } else if (this.pos === 1) {
+            this.w1 = w;
+            this.pos = 2;
+        } else if (this.pos === 2) {
+            this.w2 = w;
+            this.pos = 3;
+        } else {
+            this.mixBlock(this.w0, this.w1, this.w2, w);
+            this.pos = 0;
+        }
+    }
+
+    /** @param {string} str */
+    pushString(str) {
+        const len = str.length;
+        this.pushWord(len);
+        let i = 0;
+        for (; i + 1 < len; i += 2) {
+            this.pushWord(str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16));
+        }
+        if (i < len) {
+            this.pushWord(str.charCodeAt(i));
+        }
+    }
+
+    /** @param {number} k1 @param {number} k2 @param {number} k3 @param {number} k4 */
+    mixBlock(k1, k2, k3, k4) {
+        let { h1, h2, h3, h4 } = this;
+
+        k1 = Math.imul(k1, MURMUR_C1);
+        k1 = rotl32(k1, 15);
+        k1 = Math.imul(k1, MURMUR_C2);
+        h1 ^= k1;
+        h1 = rotl32(h1, 19);
+        h1 = (h1 + h2) | 0;
+        h1 = (Math.imul(h1, 5) + 0x561ccd1b) | 0;
+
+        k2 = Math.imul(k2, MURMUR_C2);
+        k2 = rotl32(k2, 16);
+        k2 = Math.imul(k2, MURMUR_C3);
+        h2 ^= k2;
+        h2 = rotl32(h2, 17);
+        h2 = (h2 + h3) | 0;
+        h2 = (Math.imul(h2, 5) + 0x0bcaa747) | 0;
+
+        k3 = Math.imul(k3, MURMUR_C3);
+        k3 = rotl32(k3, 17);
+        k3 = Math.imul(k3, MURMUR_C4);
+        h3 ^= k3;
+        h3 = rotl32(h3, 15);
+        h3 = (h3 + h4) | 0;
+        h3 = (Math.imul(h3, 5) + 0x96cd1c35) | 0;
+
+        k4 = Math.imul(k4, MURMUR_C4);
+        k4 = rotl32(k4, 18);
+        k4 = Math.imul(k4, MURMUR_C1);
+        h4 ^= k4;
+        h4 = rotl32(h4, 13);
+        h4 = (h4 + h1) | 0;
+        h4 = (Math.imul(h4, 5) + 0x32ac3b17) | 0;
+
+        this.h1 = h1;
+        this.h2 = h2;
+        this.h3 = h3;
+        this.h4 = h4;
+    }
+
+    /** @returns {string} */
+    finish() {
+        let { h1, h2, h3, h4 } = this;
+
+        if (this.pos >= 3) {
+            let k3 = Math.imul(this.w2, MURMUR_C3);
+            k3 = rotl32(k3, 17);
+            k3 = Math.imul(k3, MURMUR_C4);
+            h3 ^= k3;
+        }
+        if (this.pos >= 2) {
+            let k2 = Math.imul(this.w1, MURMUR_C2);
+            k2 = rotl32(k2, 16);
+            k2 = Math.imul(k2, MURMUR_C3);
+            h2 ^= k2;
+        }
+        if (this.pos >= 1) {
+            let k1 = Math.imul(this.w0, MURMUR_C1);
+            k1 = rotl32(k1, 15);
+            k1 = Math.imul(k1, MURMUR_C2);
+            h1 ^= k1;
+        }
+
+        const lenLo = this.totalWords | 0;
+        const lenHi = Math.floor(this.totalWords / 0x100000000) | 0;
+        h1 ^= lenLo;
+        h2 ^= lenLo ^ lenHi;
+        h3 ^= lenLo;
+        h4 ^= lenLo ^ lenHi;
+
+        h1 = (h1 + h2) | 0;
+        h1 = (h1 + h3) | 0;
+        h1 = (h1 + h4) | 0;
+        h2 = (h2 + h1) | 0;
+        h3 = (h3 + h1) | 0;
+        h4 = (h4 + h1) | 0;
+
+        h1 = fmix32(h1);
+        h2 = fmix32(h2);
+        h3 = fmix32(h3);
+        h4 = fmix32(h4);
+
+        h1 = (h1 + h2) | 0;
+        h1 = (h1 + h3) | 0;
+        h1 = (h1 + h4) | 0;
+        h2 = (h2 + h1) | 0;
+        h3 = (h3 + h1) | 0;
+        h4 = (h4 + h1) | 0;
+
+        return hex32(h1) + hex32(h2) + hex32(h3) + hex32(h4);
+    }
+}
+
+/** @param {unknown} value @returns {boolean} */
+function isOmittedJsonValue(value) {
+    const type = typeof value;
+    return type === 'undefined' || type === 'function' || type === 'symbol';
+}
+
+const OBJECT_TO_STRING = Object.prototype.toString;
+
+/**
+ * Apply JSON.stringify's `.toJSON(key)` hook and boxed-primitive unwrapping once.
+ * Uses internal-slot brand checks matching ECMA-262 `SerializeJSONProperty`, so
+ * cross-realm boxed primitives unwrap while `Object.create(Number.prototype)` and
+ * Proxy wrappers serialize as objects without throwing.
+ * @param {any} value
+ * @param {string | number} key
+ * @returns {any}
+ */
+function resolveJsonValue(value, key) {
+    if (value != null && (typeof value === 'object' || typeof value === 'bigint')) {
+        const toJson = value.toJSON;
+        if (typeof toJson === 'function') {
+            value = toJson.call(value, typeof key === 'string' ? key : String(key));
+        }
+    }
+    if (value !== null && typeof value === 'object') {
+        const tag = OBJECT_TO_STRING.call(value);
+        if (tag === '[object Number]') {
+            try {
+                Number.prototype.valueOf.call(value);
+                return Number(value);
+            } catch {
+                // Not a real boxed Number (e.g. Object.create(Number.prototype) or Proxy).
+            }
+        } else if (tag === '[object String]') {
+            try {
+                String.prototype.valueOf.call(value);
+                return String(value);
+            } catch {
+                // Not a real boxed String.
+            }
+        } else if (tag === '[object Boolean]') {
+            try {
+                return Boolean.prototype.valueOf.call(value);
+            } catch {
+                // Not a real boxed Boolean.
+            }
+        } else if (tag === '[object BigInt]') {
+            try {
+                return BigInt.prototype.valueOf.call(value);
+            } catch {
+                // Not a real boxed BigInt.
+            }
+        }
+    }
+    return value;
+}
+
+/**
+ * Stream a resolved JSON value into `hasher` using prefix-free type tags and length prefixes.
+ * @param {CanonicalJsonHasher} hasher
+ * @param {any} value
+ * @param {Set<object>} ancestors
+ */
+function writeCanonicalJsonValue(hasher, value, ancestors) {
+    if (value === null) {
+        hasher.pushWord(TAG_NULL);
+        return;
+    }
+    const type = typeof value;
+    if (type === 'boolean') {
+        hasher.pushWord(value ? TAG_TRUE : TAG_FALSE);
+        return;
+    }
+    if (type === 'number') {
+        if (!Number.isFinite(value)) {
+            hasher.pushWord(TAG_NULL);
+            return;
+        }
+        FLOAT64_VIEW.setFloat64(0, value === 0 ? 0 : value, true);
+        hasher.pushWord(TAG_NUMBER);
+        hasher.pushWord(FLOAT64_VIEW.getUint32(0, true));
+        hasher.pushWord(FLOAT64_VIEW.getUint32(4, true));
+        return;
+    }
+    if (type === 'string') {
+        hasher.pushWord(TAG_STRING);
+        hasher.pushString(value);
+        return;
+    }
+    if (type === 'bigint') {
+        throw new TypeError('Do not know how to serialize a BigInt');
+    }
+    if (type !== 'object') {
+        throw new TypeError('Value is not JSON serializable');
+    }
+
+    if (ancestors.has(value)) {
+        throw new TypeError('Converting circular structure to JSON');
+    }
+    ancestors.add(value);
+
+    if (Array.isArray(value)) {
+        const len = value.length;
+        hasher.pushWord(TAG_ARRAY_START);
+        hasher.pushWord(len);
+        for (let i = 0; i < len; i += 1) {
+            const elem = resolveJsonValue(value[i], i);
+            if (isOmittedJsonValue(elem)) {
+                hasher.pushWord(TAG_NULL);
+            } else {
+                writeCanonicalJsonValue(hasher, elem, ancestors);
+            }
+        }
+        hasher.pushWord(TAG_ARRAY_END);
+    } else {
+        const keys = Object.keys(value).sort();
+        hasher.pushWord(TAG_OBJECT_START);
+        let emittedCount = 0;
+        for (const propKey of keys) {
+            const propVal = resolveJsonValue(value[propKey], propKey);
+            if (isOmittedJsonValue(propVal)) continue;
+            emittedCount += 1;
+            hasher.pushWord(TAG_KEY);
+            hasher.pushString(propKey);
+            writeCanonicalJsonValue(hasher, propVal, ancestors);
+        }
+        hasher.pushWord(TAG_OBJECT_END);
+        hasher.pushWord(emittedCount);
+    }
+
+    ancestors.delete(value);
+}
+
+/**
+ * Compute a deterministic, key-order-insensitive 128-bit streaming canonical JSON digest
+ * (32 lowercase hex chars) without cloning or materializing serialized JSON strings.
+ * @param {any} value
+ * @returns {string}
+ */
+export function digestCanonicalJsonValue(value) {
+    const hasher = new CanonicalJsonHasher();
+    const resolved = resolveJsonValue(value, '');
+    writeCanonicalJsonValue(hasher, resolved, new Set());
+    return hasher.finish();
+}
+
+/**
+ * Compute deterministic, key-order-insensitive 128-bit digests for each partitioned section.
  * @param {Record<SettingsSectionKey, Record<string, any>>} sections
  * @returns {Record<SettingsSectionKey, string>}
  */
-export function serializeSettingsSections(sections) {
+export function digestSettingsSections(sections) {
     /** @type {Record<string, string>} */
-    const serialized = {};
+    const digests = {};
     for (const key of SETTINGS_SECTION_KEYS) {
-        const text = JSON.stringify(sections[key] ?? {});
-        if (typeof text !== 'string') throw new Error(`Settings section '${key}' is not JSON serializable`);
-        serialized[key] = text;
+        digests[key] = digestCanonicalJsonValue(sections[key] ?? {});
     }
-    return /** @type {Record<SettingsSectionKey, string>} */ (serialized);
+    return /** @type {Record<SettingsSectionKey, string>} */ (digests);
 }
 
 /** @param {string | Iterable<string> | null | undefined} sectionHint @returns {SettingsSectionKey[] | null} */
 function normalizeSectionHint(sectionHint) {
     if (!sectionHint) return null;
     const rawList = typeof sectionHint === 'string' ? [sectionHint] : Array.from(sectionHint);
+    if (rawList.length === 0) return null;
     /** @type {SettingsSectionKey[]} */
     const valid = [];
     for (const item of rawList) {
         const key = /** @type {SettingsSectionKey} */ (item);
-        if (SETTINGS_SECTION_KEYS.includes(key) && !valid.includes(key)) valid.push(key);
+        // Fail-safe: any unknown key falls back to full-section inspection so a typo never skips a dirty section.
+        if (!SETTINGS_SECTION_KEYS.includes(key)) return null;
+        if (!valid.includes(key)) valid.push(key);
     }
-    return valid.length > 0 ? valid : null;
+    return valid;
 }
 
 /**
- * Compare partitioned sections against the last serialized baseline, returning detached
- * JSON snapshots for ONLY the dirty sections and the updated serialized map.
+ * Compare partitioned sections against the last baseline digests, returning ONLY the dirty
+ * section keys and the updated digest map without allocating serialized copies.
+ * When `sectionHint` is provided and `baselineDigests` is complete, non-hinted sections
+ * are never traversed and their baseline digests are carried forward verbatim.
  * @param {Record<SettingsSectionKey, Record<string, any>>} nextSections
- * @param {Partial<Record<SettingsSectionKey, string>> | null | undefined} baselineSerialized
+ * @param {Partial<Record<SettingsSectionKey, string>> | null | undefined} baselineDigests
  * @param {string | Iterable<string> | null} [sectionHint]
- * @returns {{ dirtySections: Record<string, Record<string, any>>; nextSerialized: Record<string, string> }}
+ * @returns {{ dirtyKeys: SettingsSectionKey[]; nextDigests: Record<SettingsSectionKey, string> }}
  */
-export function diffDirtySections(nextSections, baselineSerialized, sectionHint = null) {
+export function diffDirtySections(nextSections, baselineDigests, sectionHint = null) {
     const hinted = normalizeSectionHint(sectionHint);
     const hasCompleteBaseline = Boolean(
-        baselineSerialized && SETTINGS_SECTION_KEYS.every(key => typeof baselineSerialized[key] === 'string'),
+        baselineDigests && SETTINGS_SECTION_KEYS.every(key => typeof baselineDigests[key] === 'string'),
     );
     const keysToInspect = hinted && hasCompleteBaseline ? hinted : SETTINGS_SECTION_KEYS;
-    /** @type {Record<string, Record<string, any>>} */
-    const dirtySections = {};
+    /** @type {SettingsSectionKey[]} */
+    const dirtyKeys = [];
     /** @type {Record<string, string>} */
-    const nextSerialized = hasCompleteBaseline ? { ...baselineSerialized } : {};
-
-    for (const key of keysToInspect) {
-        const serialized = JSON.stringify(nextSections[key] ?? {});
-        if (typeof serialized !== 'string') throw new Error(`Settings section '${key}' is not JSON serializable`);
-        nextSerialized[key] = serialized;
-        if (!baselineSerialized || baselineSerialized[key] !== serialized) {
-            dirtySections[key] = JSON.parse(serialized);
+    const nextDigests = {};
+    if (hasCompleteBaseline && baselineDigests) {
+        for (const key of SETTINGS_SECTION_KEYS) {
+            nextDigests[key] = /** @type {string} */ (baselineDigests[key]);
         }
     }
-    return { dirtySections, nextSerialized };
+
+    for (const key of keysToInspect) {
+        const digest = digestCanonicalJsonValue(nextSections[key] ?? {});
+        nextDigests[key] = digest;
+        if (!baselineDigests || baselineDigests[key] !== digest) {
+            dirtyKeys.push(key);
+        }
+    }
+    return {
+        dirtyKeys,
+        nextDigests: /** @type {Record<SettingsSectionKey, string>} */ (nextDigests),
+    };
 }

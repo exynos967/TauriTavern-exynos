@@ -23,7 +23,6 @@ pub mod preset;
 pub mod quick_reply;
 pub mod regex_script;
 pub mod safe_mode;
-pub mod script;
 pub mod secret;
 pub mod settings;
 pub mod siliconflow;

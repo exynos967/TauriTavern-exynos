@@ -45,15 +45,6 @@ const SHORTCUTS = [
         },
     },
     {
-        id: 'script-manager',
-        label: 'Script Manager',
-        icon: 'fa-scroll',
-        open: async () => {
-            const { openScriptManagerPanel } = await import('./script-manager.js');
-            await openScriptManagerPanel();
-        },
-    },
-    {
         id: 'reload-frontend',
         label: 'Reload Frontend',
         icon: 'fa-arrows-rotate',
@@ -62,6 +53,7 @@ const SHORTCUTS = [
 ];
 
 const SHORTCUT_IDS = new Set(SHORTCUTS.map(shortcut => shortcut.id));
+const RETIRED_SHORTCUT_IDS = new Set(['script-manager']);
 
 /** @param {unknown} value */
 function normalizeShortcutIds(value) {
@@ -81,7 +73,14 @@ function normalizeShortcutIds(value) {
 
 export function getExtensionMenuShortcutIds() {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw === null ? [...DEFAULT_SHORTCUT_IDS] : normalizeShortcutIds(JSON.parse(raw));
+    if (raw === null) {
+        return [...DEFAULT_SHORTCUT_IDS];
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+        return normalizeShortcutIds(parsed);
+    }
+    return normalizeShortcutIds(parsed.filter(id => !RETIRED_SHORTCUT_IDS.has(id)));
 }
 
 /** @param {unknown} value */

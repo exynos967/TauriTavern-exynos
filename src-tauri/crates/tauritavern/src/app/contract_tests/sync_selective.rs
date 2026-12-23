@@ -1136,9 +1136,7 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
 }
 
 #[tokio::test]
-async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_servers() {
-    use tt_domain::models::script::compute_script_sha256;
-
+async fn tt_sync_zero_fork_extensions_store_syncs_mcp_servers_and_extension_kv() {
     let temp = tempfile::tempdir().expect("tempdir");
     let server_root = temp.path().join("tt-server");
     let device_a_root = temp.path().join("device-a");
@@ -1151,21 +1149,8 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
     let lib_a = SqliteLibrary::open(&device_a_root).expect("open A");
     let lib_b = SqliteLibrary::open(&device_b_root).expect("open B");
 
-    let script_code = "eventOn('message_sent', () => {});";
-    let script_sha = compute_script_sha256(script_code);
     lib_a
         .with_tx(|tx| {
-            tx.execute(
-                "INSERT INTO scripts (
-                    scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
-                    content, content_sha256, approved_sha256, info, button_enabled,
-                    buttons_json, data_json, export_with_json, display_order, updated_at_ms
-                 ) VALUES
-                    ('global', '', 'th-global', NULL, 0, 'Global Helper', 1, ?1, ?2, ?2, 'desc', 1, '[]', '{\"flag\":true}', '{\"data\":true,\"button\":true}', 0, 5000),
-                    ('character', 'Seraphina', 'th-char', NULL, 0, 'Char Helper', 1, ?1, ?2, ?2, '', 1, '[{\"name\":\"Act\",\"visible\":true}]', '{}', '{\"data\":true,\"button\":true}', 0, 5100)",
-                params![script_code, script_sha],
-            )
-            .map_err(|e| map_sqlite_error("seed scripts on A", e))?;
             tx.execute(
                 "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
                  VALUES ('mcp-prod', '{\"id\":\"mcp-prod\",\"name\":\"Prod MCP\"}', '{\"tools\":[\"fetch\"]}', 5200)",
@@ -1243,38 +1228,9 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
     assert_eq!(lib_a.reopen_epoch(), epoch_a_before);
     assert_eq!(lib_b.reopen_epoch(), epoch_b_before);
 
-    // Verify scripts (with device-local approved_sha256 stripped), MCP server+catalog, and extension_kv all arrived on B.
+    // Verify MCP server+catalog and extension_kv all arrived on B.
     lib_b
         .with_read(|conn| {
-            let scripts: Vec<(String, String, String, Option<String>)> = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT scope_kind, owner_id, id, approved_sha256
-                         FROM scripts ORDER BY scope_kind ASC, owner_id ASC, id ASC",
-                    )
-                    .map_err(|e| map_sqlite_error("prepare B scripts", e))?;
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .map_err(|e| map_sqlite_error("query B scripts", e))?
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| map_sqlite_error("collect B scripts", e))?
-            };
-            assert_eq!(
-                scripts,
-                vec![
-                    (
-                        "character".to_string(),
-                        "Seraphina".to_string(),
-                        "th-char".to_string(),
-                        None,
-                    ),
-                    (
-                        "global".to_string(),
-                        "".to_string(),
-                        "th-global".to_string(),
-                        None,
-                    ),
-                ]
-            );
             let mcp: (String, Option<String>) = conn
                 .query_row(
                     "SELECT raw_json, catalog_json FROM mcp_servers WHERE id = 'mcp-prod'",

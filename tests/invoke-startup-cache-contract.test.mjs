@@ -273,13 +273,22 @@ test('C2 incremental settings, global-variable, and chat mutation commands inval
         [],
     );
 
-    // 2. chat_state_handle:set_global_variables invalidates get_sillytavern_settings; reads do not.
+    // 2. chat_state_handle:set_global_variables and prompt_template_handle:apply_output_side_effects
+    // invalidate get_sillytavern_settings; read-only actions do not.
     assert.deepEqual(
         getInvalidatedCacheCommands('chat_state_handle', { request: { action: 'set_global_variables', variables: {} } }),
         ['get_sillytavern_settings'],
     );
     assert.deepEqual(
         getInvalidatedCacheCommands('chat_state_handle', { request: { action: 'get_state' } }),
+        [],
+    );
+    assert.deepEqual(
+        getInvalidatedCacheCommands('prompt_template_handle', { request: { action: 'apply_output_side_effects' } }),
+        ['get_sillytavern_settings'],
+    );
+    assert.deepEqual(
+        getInvalidatedCacheCommands('prompt_template_handle', { request: { action: 'preview_template' } }),
         [],
     );
 
@@ -340,4 +349,79 @@ test('C2 incremental settings, global-variable, and chat mutation commands inval
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;
     }
+});
+
+test('InvokeBroker actively evicts expired TTL cache entries without waiting for another read', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    let clock = Date.now();
+    let calls = 0;
+    const broker = createInvokeBroker({
+        now: () => clock,
+        policies: {
+            get_sillytavern_settings: {
+                kind: 'dedupe',
+                key: () => 'singleton',
+                cacheTtlMs: 50,
+                cacheLimit: 1,
+            },
+        },
+        transport: async () => ({ rev: ++calls }),
+    });
+
+    assert.equal((await broker.invoke('get_sillytavern_settings')).rev, 1);
+    assert.equal((await broker.invoke('get_sillytavern_settings')).rev, 1);
+
+    // Advance past TTL so the scheduled sweep timer fires and actively removes the entry.
+    clock += 60;
+    t.mock.timers.tick(60);
+
+    // Rewind clock before original expiresAt: lazy-only eviction would still hit rev 1;
+    // active eviction has already deleted the cached value, so this must re-fetch rev 2.
+    clock -= 40;
+    assert.equal((await broker.invoke('get_sillytavern_settings')).rev, 2);
+});
+
+test('InvokeBroker does not spin or evict prematurely when an injected test clock stays frozen', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const frozenClock = 10_000;
+    let calls = 0;
+    const broker = createInvokeBroker({
+        now: () => frozenClock,
+        policies: {
+            get_extensions: {
+                kind: 'dedupe',
+                key: () => 'singleton',
+                cacheTtlMs: 50,
+                cacheLimit: 1,
+            },
+        },
+        transport: async () => ({ rev: ++calls }),
+    });
+
+    assert.equal((await broker.invoke('get_extensions')).rev, 1);
+    t.mock.timers.tick(200);
+    assert.equal((await broker.invoke('get_extensions')).rev, 1);
+    assert.equal(calls, 1);
+});
+
+test('InvokeBroker stops re-arming under half-mocked setTimeout-only timers without spinning', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let calls = 0;
+    const broker = createInvokeBroker({
+        policies: {
+            get_extensions: {
+                kind: 'dedupe',
+                key: () => 'singleton',
+                cacheTtlMs: 50,
+                cacheLimit: 1,
+            },
+        },
+        transport: async () => ({ rev: ++calls }),
+    });
+
+    assert.equal((await broker.invoke('get_extensions')).rev, 1);
+    // Ticking 10 seconds with unmocked Date.now() must terminate cleanly without infinite re-arming.
+    t.mock.timers.tick(10_000);
+    assert.equal((await broker.invoke('get_extensions')).rev, 1);
+    assert.equal(calls, 1);
 });

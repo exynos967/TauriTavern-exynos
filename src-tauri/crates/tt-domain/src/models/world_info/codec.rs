@@ -101,12 +101,19 @@ pub fn parse_world_book_json(
         entries.push(parsed);
     }
 
+    let constant_tokens = entries
+        .iter()
+        .filter(|e| !e.disabled && e.constant)
+        .map(|e| e.token_count)
+        .sum();
+
     let meta = WorldBookMeta {
         name: book_name.to_owned(),
         display_name,
         book_meta_raw,
         entry_key_order,
         entry_count: entries.len(),
+        constant_tokens,
         revision: 1,
         updated_at_ms,
     };
@@ -596,37 +603,105 @@ fn is_default_omissible(key: &str, value: &Value) -> bool {
     }
 }
 
-/// Losslessly reconstructs a full SillyTavern WorldInfo JSON document from `WorldBookMeta`
-/// and `WorldEntry` rows, preserving top-level unknown keys, `extensions`, `originalData`,
-/// entry key order, and per-entry raw JSON.
-pub fn serialize_world_book_json(
-    meta: &WorldBookMeta,
-    entries: &[WorldEntry],
+/// Losslessly reconstructs a full SillyTavern WorldInfo JSON document directly from raw
+/// `book_meta_raw`, `entry_key_order`, and `(entry_key, extra_raw_json)` pairs without decoding
+/// structured entry columns or building intermediate `JsonDocument` maps when the top-level
+/// `"entries"` value span can be spliced directly. Output is byte-for-byte identical to
+/// `serialize_world_book_json`.
+pub fn serialize_world_book_raw_json<S1: AsRef<str>, S2: AsRef<str>>(
+    book_name: &str,
+    book_meta_raw: &str,
+    entry_key_order: &[String],
+    entries: &[(S1, S2)],
 ) -> Result<Vec<u8>, DomainError> {
-    let base_raw = if meta.book_meta_raw.trim().is_empty() {
+    let base_raw = if book_meta_raw.trim().is_empty() {
         "{}"
     } else {
-        meta.book_meta_raw.as_str()
+        book_meta_raw
     };
+
+    let by_key: HashMap<&str, &str> = entries
+        .iter()
+        .map(|(k, raw)| (k.as_ref(), raw.as_ref()))
+        .collect();
+
+    if let Some((val_start, val_end)) = find_top_level_field_value_span(base_raw, "entries") {
+        // Still validate base_raw as a JSON object just like `JsonDocument::parse`.
+        let _ = JsonDocument::parse(base_raw.as_bytes()).map_err(|error| {
+            DomainError::InvalidData(format!(
+                "World book '{}' metadata is invalid JSON: {error}",
+                book_name
+            ))
+        })?;
+
+        let raw_entries_bytes: usize = entries
+            .iter()
+            .map(|(k, raw)| k.as_ref().len() + raw.as_ref().len() + 6)
+            .sum();
+        let mut out = Vec::with_capacity(
+            base_raw.len().saturating_sub(val_end - val_start) + raw_entries_bytes + 2,
+        );
+        out.extend_from_slice(&base_raw.as_bytes()[..val_start]);
+        out.push(b'{');
+
+        let mut emitted = std::collections::HashSet::<&str>::with_capacity(entries.len());
+        let mut first = true;
+        let mut write_pair = |key: &str, raw_json: &str| -> Result<(), DomainError> {
+            let raw: &RawValue = serde_json::from_str(raw_json).map_err(|error| {
+                DomainError::InvalidData(format!(
+                    "World entry '{}' raw JSON is invalid: {error}",
+                    key
+                ))
+            })?;
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            serde_json::to_writer(&mut out, key).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to encode world entry key '{key}': {error}"
+                ))
+            })?;
+            out.push(b':');
+            out.extend_from_slice(raw.get().as_bytes());
+            Ok(())
+        };
+
+        for key in entry_key_order {
+            if let Some(&raw_json) = by_key.get(key.as_str())
+                && emitted.insert(key.as_str())
+            {
+                write_pair(key.as_str(), raw_json)?;
+            }
+        }
+        for (key, raw_json) in entries {
+            let key = key.as_ref();
+            if emitted.insert(key) {
+                write_pair(key, raw_json.as_ref())?;
+            }
+        }
+
+        out.push(b'}');
+        out.extend_from_slice(&base_raw.as_bytes()[val_end..]);
+        return Ok(out);
+    }
+
     let mut root = JsonDocument::parse(base_raw.as_bytes()).map_err(|error| {
         DomainError::InvalidData(format!(
             "World book '{}' metadata is invalid JSON: {error}",
-            meta.name
+            book_name
         ))
     })?;
-
-    let by_key: HashMap<&str, &WorldEntry> =
-        entries.iter().map(|e| (e.entry_key.as_str(), e)).collect();
 
     let mut entries_doc = JsonDocument::default();
     let mut emitted = std::collections::HashSet::<&str>::with_capacity(entries.len());
 
-    for key in &meta.entry_key_order {
-        if let Some(entry) = by_key.get(key.as_str()) {
-            let raw = RawValue::from_string(entry.extra_raw_json.clone()).map_err(|error| {
+    for key in entry_key_order {
+        if let Some(&raw_json) = by_key.get(key.as_str()) {
+            let raw = RawValue::from_string(raw_json.to_owned()).map_err(|error| {
                 DomainError::InvalidData(format!(
                     "World entry '{}' raw JSON is invalid: {error}",
-                    entry.entry_key
+                    key
                 ))
             })?;
             entries_doc.set(key, raw);
@@ -634,31 +709,40 @@ pub fn serialize_world_book_json(
         }
     }
 
-    for entry in entries {
-        if emitted.insert(entry.entry_key.as_str()) {
-            let raw = RawValue::from_string(entry.extra_raw_json.clone()).map_err(|error| {
+    for (key, raw_json) in entries {
+        let key = key.as_ref();
+        if emitted.insert(key) {
+            let raw = RawValue::from_string(raw_json.as_ref().to_owned()).map_err(|error| {
                 DomainError::InvalidData(format!(
                     "World entry '{}' raw JSON is invalid: {error}",
-                    entry.entry_key
+                    key
                 ))
             })?;
-            entries_doc.set(&entry.entry_key, raw);
+            entries_doc.set(key, raw);
         }
-    }
-
-    if let Some((val_start, val_end)) = find_top_level_field_value_span(base_raw, "entries") {
-        let entries_json = entries_doc.to_string();
-        let mut out = Vec::with_capacity(
-            base_raw.len().saturating_sub(val_end - val_start) + entries_json.len(),
-        );
-        out.extend_from_slice(&base_raw.as_bytes()[..val_start]);
-        out.extend_from_slice(entries_json.as_bytes());
-        out.extend_from_slice(&base_raw.as_bytes()[val_end..]);
-        return Ok(out);
     }
 
     root.set("entries", entries_doc);
     Ok(root.to_vec())
+}
+
+/// Losslessly reconstructs a full SillyTavern WorldInfo JSON document from `WorldBookMeta`
+/// and `WorldEntry` rows, preserving top-level unknown keys, `extensions`, `originalData`,
+/// entry key order, and per-entry raw JSON.
+pub fn serialize_world_book_json(
+    meta: &WorldBookMeta,
+    entries: &[WorldEntry],
+) -> Result<Vec<u8>, DomainError> {
+    let raw_pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.entry_key.as_str(), e.extra_raw_json.as_str()))
+        .collect();
+    serialize_world_book_raw_json(
+        &meta.name,
+        &meta.book_meta_raw,
+        &meta.entry_key_order,
+        &raw_pairs,
+    )
 }
 
 /// Finds the exact `(start, end)` UTF-8 byte span of the JSON value belonging to a top-level
@@ -730,9 +814,10 @@ fn find_top_level_field_value_span(json_str: &str, target_key: &str) -> Option<(
         return None;
     }
     i = skip_ws(i + 1);
+    let mut found: Option<(usize, usize)> = None;
     while i < len {
         if bytes[i] == b'}' {
-            return None;
+            return found;
         }
         let key_start = i;
         let key_end = skip_string(i)?;
@@ -745,13 +830,19 @@ fn find_top_level_field_value_span(json_str: &str, target_key: &str) -> Option<(
         let val_start = skip_ws(i + 1);
         let val_end = skip_value(val_start)?;
         if decoded_key == target_key {
-            return Some((val_start, val_end));
+            if found.is_some() {
+                // Duplicate top-level key: fall back to `JsonDocument` deduplication.
+                return None;
+            }
+            found = Some((val_start, val_end));
         }
         i = skip_ws(val_end);
         if i < len && bytes[i] == b',' {
             i = skip_ws(i + 1);
+        } else if i < len && bytes[i] == b'}' {
+            return found;
         } else {
-            break;
+            return None;
         }
     }
     None
@@ -1459,5 +1550,34 @@ mod tests {
         assert!(text.contains(r#""content":"Reforged mithril blade.""#));
         // Entry key order preserved: custom_z precedes "0".
         assert!(text.find(r#""custom_z""#).unwrap() < text.find(r#""0":{"#).unwrap());
+    }
+
+    #[test]
+    fn serialize_world_book_raw_json_trims_entry_ws_and_handles_duplicate_entries_keys() {
+        let entries = vec![("0", "  {\"uid\":0,\"content\":\"hi\"} \n")];
+
+        // 1. Fast splice path trims surrounding entry whitespace identically to RawValue::from_string.
+        let fast = serialize_world_book_raw_json(
+            "TrimBook",
+            r#"{"name":"TrimBook","entries":null}"#,
+            &["0".to_string()],
+            &entries,
+        )
+        .expect("fast path");
+        assert_eq!(
+            String::from_utf8(fast).unwrap(),
+            r#"{"name":"TrimBook","entries":{"0":{"uid":0,"content":"hi"}}}"#
+        );
+
+        // 2. Duplicate top-level "entries" keys fall back to JsonDocument deduplication so no stale
+        // trailing "entries" member survives to shadow the updated entries object.
+        let dup_meta = r#"{"entries":{"stale":1},"name":"DupBook","entries":null}"#;
+        assert_eq!(find_top_level_field_value_span(dup_meta, "entries"), None);
+        let deduped =
+            serialize_world_book_raw_json("DupBook", dup_meta, &["0".to_string()], &entries)
+                .expect("duplicate entries fallback");
+        let parsed: Value = serde_json::from_slice(&deduped).expect("valid deduplicated JSON");
+        assert_eq!(parsed["entries"]["0"]["content"], "hi");
+        assert!(parsed["entries"].get("stale").is_none());
     }
 }

@@ -28,6 +28,8 @@ pub struct WorldBookSummaryDto {
     pub name: String,
     pub display_name: String,
     pub entry_count: usize,
+    #[serde(default)]
+    pub constant_tokens: usize,
     pub revision: i64,
     pub updated_at_ms: i64,
 }

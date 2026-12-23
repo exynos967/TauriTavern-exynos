@@ -1,17 +1,15 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params};
-use tt_adapter_storage_core::sqlite::world_info_sql::{
-    list_world_books_meta_conn, read_world_book_meta, read_world_entries_for_book,
-};
+use tt_adapter_storage_core::sqlite::world_info_sql::read_world_book_raw_for_sync;
 use tt_adapter_storage_core::sqlite::{
     WORLD_BOOKS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, query_optional,
     raise_revision_watermark_in_tx,
 };
 use tt_domain::errors::DomainError;
-use tt_domain::models::world_info::codec::serialize_world_book_json;
+use tt_domain::models::world_info::codec::serialize_world_book_raw_json;
 use tt_domain::models::world_info::distill::build_l1_card;
 use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
@@ -54,18 +52,32 @@ pub(super) fn project_world_books(
     if !include_path(&format!("{WORLD_INFO_SYNC_DIR}/_probe.json")) {
         return Ok(());
     }
-    let books = list_world_books_meta_conn(conn)?;
-    for meta in books {
-        let rel_path = format!("{WORLD_INFO_SYNC_DIR}/{}.json", meta.name);
+    let mut stmt = conn
+        .prepare("SELECT name FROM world_books ORDER BY name ASC")
+        .map_err(|e| map_sqlite_error("Prepare project world_books names", e))?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(|e| map_sqlite_error("Query project world_books names", e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| map_sqlite_error("Read project world_book name", e))?;
+    for name in names {
+        let rel_path = format!("{WORLD_INFO_SYNC_DIR}/{name}.json");
         if !include_path(&rel_path) {
             continue;
         }
-        let entries = read_world_entries_for_book(conn, &meta.name)?;
-        let bytes = serialize_world_book_json(&meta, &entries)?;
+        let Some(raw) = read_world_book_raw_for_sync(conn, &name)? else {
+            continue;
+        };
+        let bytes = serialize_world_book_raw_json(
+            &name,
+            &raw.book_meta_raw,
+            &raw.entry_key_order,
+            &raw.entries,
+        )?;
         files.push(SyncProjectedFile {
             relative_path: rel_path,
             bytes,
-            modified_ms: meta.updated_at_ms.max(0) as u64,
+            modified_ms: non_negative_ms(raw.updated_at_ms),
         });
     }
     Ok(())
@@ -81,107 +93,13 @@ pub(super) fn scan_world_books_metadata(
         return Ok(());
     }
 
-    // Streaming lightweight metadata + content_sha256 digest pass over `world_entries` without
-    // loading large `content` or `extra_raw_json` payloads on cache hits (P2-01: hashes actual
-    // `content_sha256` digests rather than only lengths so same-length content edits cannot alias).
-    let mut entry_meta_stmt = conn
-        .prepare(
-            "SELECT book_name,
-                    entry_key,
-                    content_sha256,
-                    updated_at_ms,
-                    LENGTH(CAST(content AS BLOB)),
-                    LENGTH(CAST(extra_raw_json AS BLOB)),
-                    LENGTH(CAST(comment AS BLOB))
-                        + LENGTH(CAST(keys_json AS BLOB))
-                        + LENGTH(CAST(secondary_keys_json AS BLOB))
-                        + LENGTH(CAST(decorators_json AS BLOB))
-                        + LENGTH(CAST(triggers_json AS BLOB))
-                        + LENGTH(CAST(COALESCE(character_filter_json, '') AS BLOB))
-                        + LENGTH(CAST(outlet_name AS BLOB))
-                        + LENGTH(CAST(inclusion_group AS BLOB)),
-                    uid
-                        + display_order * 3
-                        + disabled * 5
-                        + constant * 7
-                        + vectorized * 11
-                        + selective * 13
-                        + selective_logic * 17
-                        + position * 19
-                        + depth * 23
-                        + role * 29
-                        + probability * 31
-                        + use_probability * 37
-                        + ignore_budget * 41
-                        + COALESCE(scan_depth, -1) * 43
-                        + COALESCE(case_sensitive, -1) * 47
-                        + COALESCE(match_whole_words, -1) * 53
-                        + exclude_recursion * 59
-                        + prevent_recursion * 61
-                        + delay_until_recursion * 67
-                        + COALESCE(sticky, -1) * 71
-                        + COALESCE(cooldown, -1) * 73
-                        + COALESCE(delay, -1) * 79
-                        + group_override * 83
-                        + group_weight * 89
-                        + COALESCE(use_group_scoring, -1) * 97
-                        + match_sources_mask * 101
-             FROM world_entries
-             ORDER BY book_name ASC, entry_key ASC",
-        )
-        .map_err(|e| map_sqlite_error("Prepare scan world_entries digest metadata", e))?;
-    let entry_rows = entry_meta_stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query scan world_entries digest metadata", e))?;
-    let mut entry_hashers = HashMap::<String, (Sha256, i64)>::new();
-    for row in entry_rows {
-        let (
-            book_name,
-            entry_key,
-            content_sha256,
-            updated_at_ms,
-            content_len,
-            extra_len,
-            meta_len,
-            scalar_sig,
-        ) = row.map_err(|e| map_sqlite_error("Read scan world_entries digest row", e))?;
-        let (hasher, count) = entry_hashers
-            .entry(book_name)
-            .or_insert_with(|| (Sha256::new(), 0));
-        *count += 1;
-        hasher.update(entry_key.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(content_sha256.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(updated_at_ms.to_le_bytes());
-        hasher.update(content_len.to_le_bytes());
-        hasher.update(extra_len.to_le_bytes());
-        hasher.update(meta_len.to_le_bytes());
-        hasher.update(scalar_sig.to_le_bytes());
-    }
-    let entry_digests: HashMap<String, (i64, String)> = entry_hashers
-        .into_iter()
-        .map(|(book_name, (hasher, count))| {
-            (book_name, (count, encode_lower_hex(&hasher.finalize())))
-        })
-        .collect();
-
+    // Uses covering index `idx_world_books_sync_meta` so warm scans NEVER touch `world_entries`
+    // or overflow JSON pages. SQLite triggers on both `world_books` and `world_entries` purge
+    // `sync_projection_meta_cache` immediately on any insert/update/delete, and `v10_schema_healthy`
+    // purges the entire `world_book` domain if any trigger was missing.
     let mut book_stmt = conn
         .prepare(
-            "SELECT name, revision, entry_count, updated_at_ms,
-                    LENGTH(CAST(book_meta_raw AS BLOB)),
-                    LENGTH(CAST(entry_key_order_json AS BLOB))
+            "SELECT name, revision, entry_count, updated_at_ms
              FROM world_books
              ORDER BY name ASC",
         )
@@ -193,48 +111,47 @@ pub(super) fn scan_world_books_metadata(
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
             ))
         })
         .map_err(|e| map_sqlite_error("Query scan world_books metadata", e))?;
 
     for row in book_rows {
-        let (name, revision, entry_count, updated_at_ms, meta_len, order_len) =
+        let (name, revision, entry_count, updated_at_ms) =
             row.map_err(|e| map_sqlite_error("Read scan world_books metadata row", e))?;
         let rel_path = format!("{WORLD_INFO_SYNC_DIR}/{name}.json");
         if !include_path(&rel_path) {
             continue;
         }
-        let (e_cnt, e_digest) = entry_digests
-            .get(&name)
-            .map(|(c, d)| (*c, d.as_str()))
-            .unwrap_or((0, "empty"));
-        let fingerprint = format!(
-            "wb:v3:{name}:{revision}:{entry_count}:{updated_at_ms}:{meta_len}:{order_len}:{e_cnt}:{e_digest}"
-        );
+        let fingerprint = format!("wb:v4:{name}:{revision}:{entry_count}:{updated_at_ms}");
+        let modified_ms = non_negative_ms(updated_at_ms);
         let size_bytes = if let Some(hit) = cache.lookup(&rel_path, &fingerprint) {
             hit.projected_size
         } else {
-            let Some(meta) = read_world_book_meta(conn, &name)? else {
+            let Some(raw) = read_world_book_raw_for_sync(conn, &name)? else {
                 continue;
             };
-            let entries = read_world_entries_for_book(conn, &meta.name)?;
-            let bytes = serialize_world_book_json(&meta, &entries)?;
+            let bytes = serialize_world_book_raw_json(
+                &name,
+                &raw.book_meta_raw,
+                &raw.entry_key_order,
+                &raw.entries,
+            )?;
             let len = bytes.len() as u64;
-            cache.record_computed(
+            cache.record_computed_with_handoff(
                 rel_path.clone(),
                 DOMAIN_WORLD_BOOK,
                 name,
                 fingerprint,
-                &bytes,
+                bytes,
+                modified_ms,
+                None,
             );
             len
         };
         entries_out.push(SyncProjectedEntry {
             relative_path: rel_path,
             size_bytes,
-            modified_ms: non_negative_ms(updated_at_ms),
+            modified_ms,
         });
     }
     Ok(())
@@ -244,15 +161,19 @@ pub(super) fn read_world_book_file(
     conn: &Connection,
     name: &str,
 ) -> Result<Option<SyncProjectedFile>, DomainError> {
-    let Some(meta) = read_world_book_meta(conn, name)? else {
+    let Some(raw) = read_world_book_raw_for_sync(conn, name)? else {
         return Ok(None);
     };
-    let entries = read_world_entries_for_book(conn, &meta.name)?;
-    let bytes = serialize_world_book_json(&meta, &entries)?;
+    let bytes = serialize_world_book_raw_json(
+        name,
+        &raw.book_meta_raw,
+        &raw.entry_key_order,
+        &raw.entries,
+    )?;
     Ok(Some(SyncProjectedFile {
-        relative_path: format!("{WORLD_INFO_SYNC_DIR}/{}.json", meta.name),
+        relative_path: format!("{WORLD_INFO_SYNC_DIR}/{name}.json"),
         bytes,
-        modified_ms: meta.updated_at_ms.max(0) as u64,
+        modified_ms: non_negative_ms(raw.updated_at_ms),
     }))
 }
 

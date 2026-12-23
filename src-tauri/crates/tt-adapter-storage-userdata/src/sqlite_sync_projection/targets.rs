@@ -5,10 +5,8 @@ use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
-use tt_domain::models::script::ScriptScopeKind;
 use tt_ports::sync::SyncProjectedMutation;
 
-use super::scripts::{SCRIPTS_SYNC_PREFIX, is_valid_owner_hash};
 use crate::repositories::character_avatar_outbox::strip_png_extension_ci;
 
 pub(super) const MCP_ZERO_FORK_SYNC_PREFIX: &str = "_tauritavern/extension-store/.tauritavern/mcp";
@@ -116,10 +114,6 @@ pub(super) enum SyncTarget<'a> {
     },
     McpCatalog {
         id: &'a str,
-    },
-    ScriptScope {
-        scope_kind: ScriptScopeKind,
-        owner_hash: Option<&'a str>,
     },
     ExtensionKv {
         namespace: &'a str,
@@ -323,32 +317,6 @@ pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         }
     }
 
-    if let Some(rest) = relative_path.strip_prefix(&format!("{SCRIPTS_SYNC_PREFIX}/")) {
-        if rest == "global.json" {
-            return Some(SyncTarget::ScriptScope {
-                scope_kind: ScriptScopeKind::Global,
-                owner_hash: None,
-            });
-        }
-        if let Some(hash) = json_stem_under(rest, "preset/")
-            && is_valid_owner_hash(hash)
-        {
-            return Some(SyncTarget::ScriptScope {
-                scope_kind: ScriptScopeKind::Preset,
-                owner_hash: Some(hash),
-            });
-        }
-        if let Some(hash) = json_stem_under(rest, "character/")
-            && is_valid_owner_hash(hash)
-        {
-            return Some(SyncTarget::ScriptScope {
-                scope_kind: ScriptScopeKind::Character,
-                owner_hash: Some(hash),
-            });
-        }
-        return None;
-    }
-
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/extension-store/") {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 4
@@ -509,9 +477,7 @@ pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Ve
     }
 
     // Apply parent rows (`characters`, `agent_runs/run.json`, `world_books`, `mcp_servers`
-    // registrations) before child/overlay rows (notably `ScriptScope` so a same-batch
-    // character upsert wipes prior ownership FIRST and then imports fresh synced scripts
-    // without inheriting old device-local approvals), then deletes.
+    // registrations) before child/overlay rows, then deletes.
     selected.sort_by_key(|&idx| {
         let priority = match &mutations[idx] {
             SyncProjectedMutation::Upsert { relative_path, .. }

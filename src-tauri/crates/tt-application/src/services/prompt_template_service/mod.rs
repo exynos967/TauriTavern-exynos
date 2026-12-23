@@ -39,9 +39,9 @@ use session_executor::{
 pub use output_side_effects::compute_output_idempotency_key;
 pub use scope_coordinator::{
     HostVariableScopeCoordinator, character_scope_lock_key, chat_locator_lock_key,
-    chat_scope_lock_key, extension_scope_lock_key, global_scope_lock_key, preset_scope_lock_key,
+    chat_scope_lock_key, global_scope_lock_key, preset_scope_lock_key,
     resolve_authoritative_chat_scope_key, resolve_canonical_openai_preset_name,
-    resolve_registered_character_stem, script_scope_lock_key,
+    resolve_registered_character_stem,
 };
 pub use session_executor::{
     FinalizedTemplateSession, TemplateSession, TemplateSessionCheckpoint, TemplateSessionInit,
@@ -385,7 +385,7 @@ mod tests {
     use tt_domain::models::character::Character;
 
     use super::*;
-    use crate::services::tavern_helper_service::NoopDeps;
+    use crate::services::noop_deps_test_support::NoopDeps;
 
     #[tokio::test]
     async fn begin_session_syncs_materialized_initvar_into_macro_engine_immediately() {

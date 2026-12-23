@@ -3,8 +3,5 @@ mod context_compiler;
 mod gateway_wire_parity;
 mod outbox_recovery;
 mod prompt_template;
-mod script_lifecycle;
 mod support;
-mod tavern_helper_generation;
-mod tavern_helper_vars;
 mod worldinfo_graph;

@@ -1533,68 +1533,39 @@ test('R9 P0-1 & P1-4: advanceActiveChatRevision isolates pre-captured queued han
     }
 });
 
-test('R9 P0-1, P0-3, P2-2: TavernHelper & PromptTemplate revision sync gates unsynced message writes, syncs worldbooks, captures targets pre-await, and defaults unwrapping', async () => {
-    const { installTavernHelperApi } = await import('../src/tauri/main/api/tavern-helper.js');
-    const { createTavernHelperWorldbookAndScriptApi } = await import('../src/tauri/main/api/tavern-helper-worldbook-scripts.js');
+test('R9 P0-3: PromptTemplate applyOutputSideEffects advances active chat revision, respects explicit targets, and guards chat-switch races', async () => {
+    const { installPromptTemplateApi } = await import('../src/tauri/main/api/prompt-template.js');
 
     const chatA = { kind: 'character', characterId: 'Hero', fileName: 'Chapter1' };
     const chatB = { kind: 'character', characterId: 'Hero', fileName: 'Chapter2' };
+    const groupChat = { kind: 'group', chatId: 'GroupAlpha' };
+    const prevWin = globalThis.window;
     clearActiveChatRevision();
 
     try {
+        globalThis.window = /** @type {any} */ ({
+            ...(prevWin && typeof prevWin === 'object' ? prevWin : {}),
+            __tauritavernChatPersistence: { advanceActiveChatRevision },
+        });
+
         const payloadA = [{ chat_metadata: { integrity: 'int-a' } }];
         attachPayloadRevision(payloadA, chatA, 8);
         acceptActiveChatRevision(chatA, payloadA);
 
         let currentRef = chatA;
-        let slashMutatedChat = false;
-        const worldbookSyncCalls = [];
-        let activeLoadScript = async () => ({
-            saveChatConditional: async () => {},
-            saveMetadata: async () => {},
-            syncActiveChatWorldbookBinding: (target, worldbookName, chatRevision) => {
-                worldbookSyncCalls.push({ target, worldbookName, chatRevision });
-                return advanceActiveChatRevision(target, chatRevision);
-            },
-        });
-
-        const responses = {
-            apply_output_side_effects: { applied: true, chatRevision: 10, nextVariables: { a: 1 }, committedScopes: [] },
-            replace_variables: { scope: 'chat', scopeKey: 'chat:int-a', revision: 1, variables: { a: 2 }, chatRevision: 11 },
-            insert_or_assign_variables: { scope: 'chat', scopeKey: 'chat:int-a', revision: 2, variables: { a: 3 }, chatRevision: 12 },
-            insert_variables: { scope: 'chat', scopeKey: 'chat:int-a', revision: 3, variables: { a: 4 }, chatRevision: 13 },
-            delete_variable: { scope: 'chat', scopeKey: 'chat:int-a', revision: 4, variables: {}, chatRevision: 14 },
-            set_chat_messages: [{ message_id: 0, message: 'edited' }],
-            create_chat_messages: [{ message_id: 1, message: 'added' }],
-            delete_chat_messages: { deleted: 1, chatRevision: 99 },
-            rebind_chat_worldbook: { name: 'LoreA', chatRevision: 15 },
-            get_or_create_chat_worldbook: { name: 'LoreB', chatRevision: 16 },
-            generate: { generationId: 'g1', streaming: false, text: 'ok', chatRevision: 17 },
-        };
-
+        let nextChatRevision = 10;
         const api = {
             chat: { current: { ref: () => currentRef } },
         };
-        installTavernHelperApi(api, {
-            safeInvoke: async (_cmd, { request }) => {
-                if (request.action === 'trigger_slash') {
-                    return {
-                        pipe: 'ok',
-                        echoes: [],
-                        mutatedChat: slashMutatedChat,
-                        mutatedVariables: !slashMutatedChat,
-                        mutatedWorldInfo: false,
-                        triggerRequested: false,
-                        chatRevision: slashMutatedChat ? 98 : 18,
-                    };
-                }
-                return responses[request.action];
+        installPromptTemplateApi(api, {
+            safeInvoke: async (cmd, { request }) => {
+                assert.equal(cmd, 'prompt_template_handle');
+                assert.equal(request.action, 'apply_output_side_effects');
+                return { applied: true, chatRevision: nextChatRevision, nextVariables: { a: 1 }, committedScopes: [] };
             },
-            loadScript: () => activeLoadScript(),
         });
-        const ctxA = { chatRef: chatA, stableChatId: 'int-a' };
 
-        // 1. Variable writes + applyOutputSideEffects + generate + non-chat triggerSlash advance revision.
+        // 1. Active character chat target advances revision.
         await api.promptTemplate.applyOutputSideEffects({
             characterName: 'Hero.png',
             chatFile: 'Chapter1.jsonl',
@@ -1605,98 +1576,50 @@ test('R9 P0-1, P0-3, P2-2: TavernHelper & PromptTemplate revision sync gates uns
         });
         assert.equal(getActiveChatRevision(chatA), 10);
 
-        await api.tavernHelper.replaceVariables(ctxA, { a: 2 }, { type: 'chat' });
-        assert.equal(getActiveChatRevision(chatA), 11);
-        await api.tavernHelper.insertOrAssignVariables(ctxA, { a: 3 }, { type: 'chat' });
-        assert.equal(getActiveChatRevision(chatA), 12);
-        await api.tavernHelper.insertVariables(ctxA, { a: 4 }, { type: 'chat' });
-        assert.equal(getActiveChatRevision(chatA), 13);
-        await api.tavernHelper.deleteVariable(ctxA, 'a', { type: 'chat' });
-        assert.equal(getActiveChatRevision(chatA), 14);
-
-        // 2. P0-1 unsynced message writes MUST NOT advance activeChatSession.revision.
-        const setRes = await api.tavernHelper.setChatMessages(ctxA, [{ message_id: 0, message: 'edited' }]);
-        assert.deepEqual(setRes, [{ message_id: 0, message: 'edited' }]);
-        assert.equal(getActiveChatRevision(chatA), 14);
-
-        const createRes = await api.tavernHelper.createChatMessages(ctxA, [{ role: 'user', message: 'added' }]);
-        assert.deepEqual(createRes, [{ message_id: 1, message: 'added' }]);
-        assert.equal(getActiveChatRevision(chatA), 14);
-
-        const delRes = await api.tavernHelper.deleteChatMessages(ctxA, [1]);
-        assert.equal(delRes.deleted, 1);
-        assert.equal(getActiveChatRevision(chatA), 14);
-
-        slashMutatedChat = true;
-        await api.tavernHelper.triggerSlash(ctxA, '/send hi');
-        assert.equal(getActiveChatRevision(chatA), 14);
-
-        // 3. P0-1 worldbook sync: calls loadScript().syncActiveChatWorldbookBinding and advances only when synced.
-        const rebound = await api.tavernHelper.rebindChatWorldbook(ctxA, 'LoreA');
-        assert.equal(rebound, 'LoreA');
-        assert.equal(getActiveChatRevision(chatA), 15);
-        assert.deepEqual(worldbookSyncCalls.at(-1), { target: chatA, worldbookName: 'LoreA', chatRevision: 15 });
-
-        const ensured = await api.tavernHelper.getOrCreateChatWorldbook(ctxA, 'LoreB');
-        assert.equal(ensured, 'LoreB');
-        assert.equal(getActiveChatRevision(chatA), 16);
-        assert.deepEqual(worldbookSyncCalls.at(-1), { target: chatA, worldbookName: 'LoreB', chatRevision: 16 });
-
-        // When loadScript lacks syncActiveChatWorldbookBinding or throws, name still unwraps and revision stays armed.
-        activeLoadScript = async () => ({ saveChatConditional: async () => {}, saveMetadata: async () => {} });
-        responses.rebind_chat_worldbook = { name: null, chatRevision: 25 };
-        assert.equal(await api.tavernHelper.rebindChatWorldbook(ctxA, null), null);
-        assert.equal(getActiveChatRevision(chatA), 16);
-
-        activeLoadScript = async () => { throw new Error('script unavailable'); };
-        responses.get_or_create_chat_worldbook = { name: 'LoreC', chatRevision: 26 };
-        assert.equal(await api.tavernHelper.getOrCreateChatWorldbook(ctxA, 'LoreC'), 'LoreC');
-        assert.equal(getActiveChatRevision(chatA), 16);
-
-        // generate + triggerSlash(mutatedChat: false) advance revision.
-        await api.tavernHelper.generate(ctxA, {});
-        assert.equal(getActiveChatRevision(chatA), 17);
-        slashMutatedChat = false;
-        await api.tavernHelper.triggerSlash(ctxA, '/setvar key=x 1');
-        assert.equal(getActiveChatRevision(chatA), 18);
-
-        // 4. P2-2: createTavernHelperWorldbookAndScriptApi without reconcileChatWorldbookResult STILL unwraps envelope.
-        const standaloneWb = createTavernHelperWorldbookAndScriptApi({
-            safeInvoke: async (_cmd, { request }) => (
-                request.action === 'rebind_chat_worldbook'
-                    ? { name: null, chatRevision: 50 }
-                    : { name: 'StandaloneLore', chatRevision: 51 }
-            ),
-            emitEvent: () => {},
+        // 2. Explicit non-active target (Chat B) does NOT advance active Chat A.
+        nextChatRevision = 40;
+        await api.promptTemplate.applyOutputSideEffects({
+            characterName: 'Hero.png',
+            chatFile: 'Chapter2.jsonl',
+            stableChatId: 'int-b',
+            messageIndex: 0,
+            swipeId: 0,
+            content: 'other-chat',
         });
-        assert.equal(await standaloneWb.rebindChatWorldbook(ctxA, null), null);
-        assert.equal(await standaloneWb.getOrCreateChatWorldbook(ctxA, 'StandaloneLore'), 'StandaloneLore');
-        assert.equal(getActiveChatRevision(chatA), 18);
+        assert.equal(getActiveChatRevision(chatA), 10);
 
-        // 5. P0-3: snake_case chat_ref for non-active Chat B does NOT advance active Chat A.
-        responses.replace_variables = { scope: 'chat', scopeKey: 'chat:int-b', revision: 1, variables: {}, chatRevision: 40 };
-        await api.tavernHelper.replaceVariables({ chat_ref: chatB, stableChatId: 'int-b' }, { b: 1 }, { type: 'chat' });
-        assert.equal(getActiveChatRevision(chatA), 18);
+        // 3. Non-active group target does NOT advance active character Chat A.
+        nextChatRevision = 45;
+        await api.promptTemplate.applyOutputSideEffects({
+            groupId: 'GroupAlpha',
+            chatFile: 'GroupAlpha.jsonl',
+            stableChatId: 'int-g',
+            messageIndex: 0,
+            swipeId: 0,
+            content: 'other-group',
+        });
+        assert.equal(getActiveChatRevision(chatA), 10);
 
-        // Explicit chatRef: null never falls back to active Chat A.
-        await api.tavernHelper.replaceVariables({ chatRef: null, stableChatId: 'int-b' }, { b: 2 }, { type: 'chat' });
-        assert.equal(getActiveChatRevision(chatA), 18);
-
-        // 6. P0-3: omitting chatRef and switching active chat A -> B mid-await NEVER pollutes Chat B!
+        // 4. Omitting explicit target and switching active chat A -> B mid-await NEVER pollutes Chat B!
         const gate = Promise.withResolvers();
         const started = Promise.withResolvers();
         const raceApi = {
             chat: { current: { ref: () => currentRef } },
         };
-        installTavernHelperApi(raceApi, {
+        installPromptTemplateApi(raceApi, {
             safeInvoke: async () => {
                 started.resolve();
                 await gate.promise;
-                return { scope: 'chat', scopeKey: 'chat:int-a', revision: 5, variables: {}, chatRevision: 30 };
+                return { applied: true, chatRevision: 30, nextVariables: {}, committedScopes: [] };
             },
         });
         currentRef = chatA;
-        const pendingVarWrite = raceApi.tavernHelper.replaceVariables({ stableChatId: 'int-a' }, { a: 9 }, { type: 'chat' });
+        const pendingApply = raceApi.promptTemplate.applyOutputSideEffects({
+            stableChatId: 'int-a',
+            messageIndex: 0,
+            swipeId: 0,
+            content: 'in-flight',
+        });
         await started.promise;
 
         // Switch active chat to Chat B (rev 2) before IPC resolves.
@@ -1707,10 +1630,26 @@ test('R9 P0-1, P0-3, P2-2: TavernHelper & PromptTemplate revision sync gates uns
         assert.equal(getActiveChatRevision(chatB), 2);
 
         gate.resolve();
-        await pendingVarWrite;
+        await pendingApply;
         assert.equal(getActiveChatRevision(chatB), 2);
 
-        // 7. P0-3: api.chat.current.ref() throwing when no active chat exists must NOT reject.
+        // 5. Active group chat advances when targeted via groupId.
+        const payloadG = [{ chat_metadata: { integrity: 'int-g' } }];
+        attachPayloadRevision(payloadG, groupChat, 3);
+        acceptActiveChatRevision(groupChat, payloadG);
+        currentRef = groupChat;
+        nextChatRevision = 5;
+        await api.promptTemplate.applyOutputSideEffects({
+            groupId: 'GroupAlpha',
+            chatFile: 'GroupAlpha.jsonl',
+            stableChatId: 'int-g',
+            messageIndex: 0,
+            swipeId: 0,
+            content: 'active-group',
+        });
+        assert.equal(getActiveChatRevision(groupChat), 5);
+
+        // 6. api.chat.current.ref() throwing when no active chat exists must NOT reject.
         const throwingApi = {
             chat: {
                 current: {
@@ -1718,14 +1657,21 @@ test('R9 P0-1, P0-3, P2-2: TavernHelper & PromptTemplate revision sync gates uns
                 },
             },
         };
-        installTavernHelperApi(throwingApi, {
-            safeInvoke: async () => ({ scope: 'global', scopeKey: 'global', revision: 1, variables: { ok: true }, chatRevision: 99 }),
+        installPromptTemplateApi(throwingApi, {
+            safeInvoke: async () => ({ applied: true, chatRevision: 99 }),
         });
-        const resNoChat = await throwingApi.tavernHelper.replaceVariables({}, { ok: true }, { type: 'global' });
-        assert.deepEqual(resNoChat.variables, { ok: true });
-        assert.equal(getActiveChatRevision(chatB), 2);
+        const resNoChat = await throwingApi.promptTemplate.applyOutputSideEffects({
+            stableChatId: 'c-none',
+            messageIndex: 0,
+            swipeId: 0,
+            content: 'no-active-chat',
+        });
+        assert.equal(resNoChat.applied, true);
+        assert.equal(getActiveChatRevision(groupChat), 5);
     } finally {
         clearActiveChatRevision();
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
     }
 });
 
@@ -1778,93 +1724,6 @@ test('R9 P0-2: attachHostCommitBridge advances active chat revision on output_si
             payload: { chatRef: otherTarget, chatRevision: 99 },
         });
         assert.equal(getActiveChatRevision(activeTarget), 6);
-    } finally {
-        clearActiveChatRevision();
-    }
-});
-
-test('R9 P0-1: syncActiveChatWorldbookBinding syncs chat_metadata.world_info, preserves dirty state, and enforces active target match', () => {
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const scriptSrc = fs.readFileSync(path.join(repoRoot, 'src/script.js'), 'utf8');
-    const extractBetween = (source, startMarker, endMarker) => {
-        const start = source.indexOf(startMarker);
-        assert.ok(start >= 0, `Missing marker: ${startMarker}`);
-        const end = source.indexOf(endMarker, start);
-        assert.ok(end > start, `Missing end marker: ${endMarker}`);
-        return source.slice(start, end).replace(/\bexport\s+/g, '');
-    };
-    const baselineBlock = extractBetween(
-        scriptSrc,
-        'let trackedChatMetadataSnapshotJson = null;',
-        'function buildCommittedMetadataBaseline(',
-    );
-    const syncBlock = extractBetween(
-        scriptSrc,
-        'export function syncActiveChatWorldbookBinding(',
-        'function canUseGranularChatCommit(',
-    );
-
-    const targetA = { kind: 'character', characterId: 'Alice', fileName: 'LoreStory' };
-    const targetB = { kind: 'character', characterId: 'Bob', fileName: 'OtherStory' };
-    let currentTarget = targetA;
-    clearActiveChatRevision();
-
-    try {
-        const payloadA = [{ chat_metadata: { integrity: 'wb-1' } }];
-        attachPayloadRevision(payloadA, targetA, 4);
-        acceptActiveChatRevision(targetA, payloadA);
-
-        const sandbox = {
-            METADATA_KEY: 'world_info',
-            chat_metadata: { integrity: 'wb-1' },
-            persistedChatMetadata: () => {
-                const m = { ...sandbox.chat_metadata };
-                delete m.lastInContextMessageId;
-                return m;
-            },
-            tryResolveActiveChatTarget: () => ({ target: currentTarget }),
-            isSameRevisionTarget,
-            getActiveChatRevision,
-            advanceActiveChatRevision,
-            JSON,
-        };
-        vm.runInNewContext(
-            `${baselineBlock}\n${syncBlock}\nglobalThis.__readTracked = () => trackedChatMetadataSnapshotJson;`,
-            sandbox,
-        );
-        sandbox.captureTrackedChatMetadataBaseline();
-
-        // 1. Clean baseline: sets world_info, keeps baseline clean, and advances revision.
-        assert.equal(
-            sandbox.syncActiveChatWorldbookBinding(
-                { kind: 'character', characterId: 'Alice.png', fileName: 'LoreStory.jsonl' },
-                '  LoreAlpha  ',
-                5,
-            ),
-            true,
-        );
-        assert.equal(sandbox.chat_metadata.world_info, 'LoreAlpha');
-        assert.equal(getActiveChatRevision(targetA), 5);
-        assert.equal(sandbox.__readTracked(), JSON.stringify({ integrity: 'wb-1', world_info: 'LoreAlpha' }));
-
-        // 1b. Out-of-order stale revision (<= current 5) MUST NOT revert world_info.
-        assert.equal(sandbox.syncActiveChatWorldbookBinding(targetA, 'OlderLore', 5), false);
-        assert.equal(sandbox.syncActiveChatWorldbookBinding(targetA, 'OlderLore', 4), false);
-        assert.equal(sandbox.chat_metadata.world_info, 'LoreAlpha');
-        assert.equal(getActiveChatRevision(targetA), 5);
-
-        // 2. Dirty baseline: unbinds world_info, advances revision, and preserves dirty tracking for local note.
-        sandbox.chat_metadata.note = 'unsaved-local-edit';
-        assert.equal(sandbox.syncActiveChatWorldbookBinding(targetA, null, 6), true);
-        assert.equal(Object.hasOwn(sandbox.chat_metadata, 'world_info'), false);
-        assert.equal(getActiveChatRevision(targetA), 6);
-        assert.notEqual(sandbox.__readTracked(), JSON.stringify(sandbox.persistedChatMetadata()));
-
-        // 3. Mismatched active target (chat switched before loadScript resolved): returns false and mutates nothing.
-        currentTarget = targetB;
-        assert.equal(sandbox.syncActiveChatWorldbookBinding(targetA, 'StaleLore', 7), false);
-        assert.equal(Object.hasOwn(sandbox.chat_metadata, 'world_info'), false);
-        assert.equal(getActiveChatRevision(targetA), 6);
     } finally {
         clearActiveChatRevision();
     }

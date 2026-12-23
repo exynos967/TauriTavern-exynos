@@ -19,7 +19,6 @@ import { createExtensionAssetLoader } from './extensions/runtime/asset-loader.js
 import { getExtensionResourceUrl, isThirdPartyExtension } from './extensions/runtime/resource-paths.js';
 import { ensureJQueryUiLoaded, ensureSelect2Loaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 import { ensureAllDrawersHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
-import { awaitScopedScriptRuntimeReconcile } from '../tauri/main/services/tavern-helper/host-runtime-gate.js';
 import { getChatSurfaceParticipantRegistry } from '../tauri/main/services/chat-surface/runtime.js';
 import { hostInvoke } from './tauri/host-invoke.js';
 import { mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
@@ -805,7 +804,6 @@ export async function enableExtension(name, reload = true) {
         extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(x => x !== name);
     }
     try {
-        await awaitScopedScriptRuntimeReconcile();
         await callExtensionHook(name, 'enable');
         const saved = await saveSettings();
         if (saved === false) {
@@ -814,11 +812,6 @@ export async function enableExtension(name, reload = true) {
     } catch (error) {
         if (wasDisabled && !extension_settings.disabledExtensions.includes(name)) {
             extension_settings.disabledExtensions.push(name);
-        }
-        try {
-            await awaitScopedScriptRuntimeReconcile();
-        } catch (reconcileError) {
-            console.error(`Failed to reconcile runtime after rollback for ${name}:`, reconcileError);
         }
         throw error;
     }
@@ -837,19 +830,11 @@ export async function enableExtension(name, reload = true) {
  */
 export async function disableExtension(name, reload = true) {
     const wasDisabled = extension_settings.disabledExtensions.includes(name);
-    const prevRunnerAwaitingReload = runnerAwaitingReload;
-    let updatedRunnerAwaitingReload = false;
-    const stopped = await callExtensionHook(name, 'disable');
-    // A loaded module without a completed shutdown hook lives until the existing page reload.
-    if (activeExtensions.has(name) && findExtension('JS-Slash-Runner')?.name === name) {
-        runnerAwaitingReload = !stopped;
-        updatedRunnerAwaitingReload = true;
-    }
+    await callExtensionHook(name, 'disable');
     if (!wasDisabled && !extension_settings.disabledExtensions.includes(name)) {
         extension_settings.disabledExtensions.push(name);
     }
     try {
-        await awaitScopedScriptRuntimeReconcile();
         const saved = await saveSettings();
         if (saved === false) {
             throw new Error('Failed to save extension settings');
@@ -857,14 +842,6 @@ export async function disableExtension(name, reload = true) {
     } catch (error) {
         if (!wasDisabled) {
             extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(x => x !== name);
-        }
-        if (updatedRunnerAwaitingReload) {
-            runnerAwaitingReload = prevRunnerAwaitingReload;
-        }
-        try {
-            await awaitScopedScriptRuntimeReconcile();
-        } catch (reconcileError) {
-            console.error(`Failed to reconcile runtime after rollback for ${name}:`, reconcileError);
         }
         throw error;
     }
@@ -916,16 +893,6 @@ export function getEnabledChatSurfaceRendererCapabilities() {
                 : null;
         })
         .filter(Boolean);
-}
-
-let runnerAwaitingReload = false;
-
-export function isScopedScriptRuntimeDelegatedToThirdParty() {
-    if (runnerAwaitingReload) {
-        return true;
-    }
-    const runner = findExtension('JS-Slash-Runner');
-    return runner?.enabled === true && !isDeferredUntilReload(runner.name);
 }
 
 export function isPromptTemplateDelegatedToThirdParty() {
@@ -1202,7 +1169,6 @@ async function activateExtensions({ parallelism = 1, includeExtension = () => tr
         }
     };
 
-    await awaitScopedScriptRuntimeReconcile();
     let currentGroup = [];
     let currentOrder = null;
 

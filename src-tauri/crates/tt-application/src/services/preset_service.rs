@@ -2,29 +2,17 @@ use std::sync::Arc;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::preset::PresetType;
-use tt_domain::models::script::ScriptScopeKind;
 use tt_ports::repositories::preset_repository::PresetRepository;
-
-use crate::services::script_service::ScriptService;
 
 /// Service for managing presets
 pub struct PresetService {
     preset_repository: Arc<dyn PresetRepository>,
-    script_service: Option<Arc<ScriptService>>,
 }
 
 impl PresetService {
     /// Create a new PresetService
     pub fn new(preset_repository: Arc<dyn PresetRepository>) -> Self {
-        Self {
-            preset_repository,
-            script_service: None,
-        }
-    }
-
-    pub fn with_script_service(mut self, script_service: Arc<ScriptService>) -> Self {
-        self.script_service = Some(script_service);
-        self
+        Self { preset_repository }
     }
 
     pub async fn save_preset(
@@ -101,21 +89,6 @@ impl PresetService {
             .await?
         {
             return Err(DomainError::NotFound(format!("Preset not found: {}", name)));
-        }
-
-        // Delete preset scripts first so a SQLite script-cleanup error fails fast without
-        // leaving orphaned scripts behind a deleted preset (P1-R3-09).
-        if *preset_type == PresetType::OpenAI
-            && let Some(script_service) = &self.script_service
-        {
-            script_service
-                .delete_scope_exact(ScriptScopeKind::Preset, name)
-                .await
-                .map_err(|err| {
-                    DomainError::InternalError(format!(
-                        "Failed to clean up preset `{name}` scripts before deletion: {err}"
-                    ))
-                })?;
         }
 
         // Delete the preset

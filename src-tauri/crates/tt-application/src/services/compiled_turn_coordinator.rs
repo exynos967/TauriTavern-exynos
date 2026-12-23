@@ -489,9 +489,9 @@ mod tests {
     use crate::services::context_compiler_service::ContextLimits;
     use crate::services::embedding_service::EmbeddingService;
     use crate::services::llm_connection_service::LlmConnectionService;
+    use crate::services::noop_deps_test_support::NoopDeps;
     use crate::services::prompt_template_service::PromptTemplateService;
     use crate::services::regex_service::RegexService;
-    use crate::services::tavern_helper_service::NoopDeps;
     use crate::services::tokenization_service::TokenizationService;
     use crate::services::world_info_engine_service::{
         WorldInfoActivationResult, WorldInfoEngineService,

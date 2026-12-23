@@ -40,7 +40,6 @@ use tt_application::services::prompt_template_service::{
 };
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
-use tt_application::services::script_service::ScriptService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::SettingsService;
@@ -48,7 +47,6 @@ use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_application::services::sync_automation_service::SyncAutomationService;
-use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::theme_service::ThemeService;
 use tt_application::services::tokenization_service::TokenizationService;
 use tt_application::services::translate_service::TranslateService;
@@ -95,7 +93,7 @@ pub(crate) struct AppServices {
     pub(crate) platform: PlatformServices,
 }
 
-/// Core user library, assets, settings, scripts, presets, chats, and worlds.
+/// Core user library, assets, settings, presets, chats, and worlds.
 pub(crate) struct LibraryServices {
     pub(crate) character_service: Arc<CharacterService>,
     pub(crate) chat_service: Arc<ChatService>,
@@ -118,10 +116,9 @@ pub(crate) struct LibraryServices {
     pub(crate) preset_service: Arc<PresetService>,
     pub(crate) quick_reply_service: Arc<QuickReplyService>,
     pub(crate) world_info_service: Arc<WorldInfoService>,
-    pub(crate) script_service: Arc<ScriptService>,
 }
 
-/// Native Agent runtime, Context Compiler, Prompt Template, TavernHelper, MCP, and Vector/Token engines.
+/// Native Agent runtime, Context Compiler, Prompt Template, MCP, and Vector/Token engines.
 pub(crate) struct RuntimeServices {
     pub(crate) agent_profile_service: Arc<AgentProfileService>,
     pub(crate) agent_profile_diagnostic_service: Arc<AgentProfileDiagnosticService>,
@@ -135,7 +132,6 @@ pub(crate) struct RuntimeServices {
     #[allow(dead_code)]
     pub(crate) host_scope_coordinator: Arc<HostVariableScopeCoordinator>,
     pub(crate) compiled_turn_coordinator: Arc<CompiledTurnCoordinator>,
-    pub(crate) tavern_helper_service: Arc<TavernHelperService>,
     pub(crate) world_info_engine_service: Arc<WorldInfoEngineService>,
     pub(crate) generation_runtime: Arc<GenerationRuntime>,
     pub(crate) mcp_service: Arc<McpService>,

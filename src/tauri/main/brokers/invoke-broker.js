@@ -67,7 +67,9 @@ function createConcurrencyLimiter(maxConcurrent) {
     return { run, stats };
 }
 
-function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent = 0 } = {}, now) {
+const defaultNow = () => Date.now();
+
+function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent = 0 } = {}, now, isRealClock = true) {
     const inFlight = new Map();
     const cache = new Map();
     const epochs = new Map();
@@ -77,6 +79,69 @@ function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent 
     const limit = Math.max(0, Math.floor(cacheLimit || 0));
 
     const keyFn = typeof key === 'function' ? key : () => '';
+
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let sweepTimer = null;
+    /** @type {number | null} */
+    let sweepScheduledAt = null;
+    let consecutiveZeroAdvance = 0;
+
+    const clearSweepTimer = () => {
+        if (sweepTimer !== null) {
+            clearTimeout(sweepTimer);
+            sweepTimer = null;
+            sweepScheduledAt = null;
+        }
+    };
+
+    const scheduleSweep = () => {
+        clearSweepTimer();
+        if (ttl <= 0 || cache.size === 0) {
+            return;
+        }
+        const current = now();
+        let earliestExpiresAt = Infinity;
+        for (const [entryKey, entry] of cache.entries()) {
+            if (entry.expiresAt <= current) {
+                cache.delete(entryKey);
+            } else if (entry.expiresAt < earliestExpiresAt) {
+                earliestExpiresAt = entry.expiresAt;
+            }
+        }
+        if (cache.size === 0 || !Number.isFinite(earliestExpiresAt)) {
+            return;
+        }
+        const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(1, earliestExpiresAt - current));
+        sweepScheduledAt = current;
+        sweepTimer = setTimeout(() => {
+            const firedAt = now();
+            const armedAt = sweepScheduledAt;
+            sweepTimer = null;
+            sweepScheduledAt = null;
+            let remaining = 0;
+            for (const [entryKey, entry] of cache.entries()) {
+                if (entry.expiresAt <= firedAt) {
+                    cache.delete(entryKey);
+                } else {
+                    remaining += 1;
+                }
+            }
+            const clockAdvanced = armedAt !== null && firedAt > armedAt;
+            if (clockAdvanced) {
+                consecutiveZeroAdvance = 0;
+            } else {
+                consecutiveZeroAdvance += 1;
+            }
+            // Re-arm when clock advanced, or up to 2 bounded retries under real wall clock for sub-ms timer jitter.
+            if (remaining > 0 && (clockAdvanced || (isRealClock && consecutiveZeroAdvance <= 2))) {
+                scheduleSweep();
+            }
+        }, delayMs);
+        if (typeof sweepTimer === 'object' && sweepTimer !== null && typeof sweepTimer.unref === 'function') {
+            sweepTimer.unref();
+        }
+    };
 
     const bumpEpoch = (k) => {
         epochs.set(k, (epochs.get(k) || 0) + 1);
@@ -94,6 +159,9 @@ function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent 
         }
         if (entry.expiresAt <= now()) {
             cache.delete(k);
+            if (cache.size === 0) {
+                clearSweepTimer();
+            }
             return null;
         }
         cache.delete(k);
@@ -108,20 +176,31 @@ function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent 
         if (getEpoch(k) !== epoch) {
             return;
         }
+        cache.delete(k);
         cache.set(k, { value, expiresAt: now() + ttl });
-        if (limit > 0 && cache.size > limit) {
+        while (limit > 0 && cache.size > limit) {
             const oldestKey = cache.keys().next().value;
             cache.delete(oldestKey);
         }
+        consecutiveZeroAdvance = 0;
+        scheduleSweep();
     };
 
     const invalidate = (k) => {
         bumpEpoch(k);
         cache.delete(k);
         inFlight.delete(k);
+        consecutiveZeroAdvance = 0;
+        if (cache.size === 0) {
+            clearSweepTimer();
+        } else {
+            scheduleSweep();
+        }
     };
 
     const invalidateAll = () => {
+        clearSweepTimer();
+        consecutiveZeroAdvance = 0;
         const keys = new Set([...cache.keys(), ...inFlight.keys()]);
         for (const k of keys) {
             bumpEpoch(k);
@@ -162,10 +241,11 @@ function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent 
  *   now?: (() => number) | undefined;
  * }} options
  */
-export function createInvokeBroker({ transport, policies = {}, now = () => Date.now() } = {}) {
+export function createInvokeBroker({ transport, policies = {}, now = defaultNow } = {}) {
     if (typeof transport !== 'function') {
         throw new Error('InvokeBroker requires a transport(command, args) function');
     }
+    const isRealClock = now === defaultNow;
 
     const policyByCommand = new Map(Object.entries(policies).map(([command, policy]) => [
         normalizeCommand(command),
@@ -204,7 +284,7 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
             return existing;
         }
 
-        const state = policy?.kind === 'dedupe' ? createDedupeState(policy, now) : null;
+        const state = policy?.kind === 'dedupe' ? createDedupeState(policy, now, isRealClock) : null;
 
         stateByCommand.set(key, state);
         return state;

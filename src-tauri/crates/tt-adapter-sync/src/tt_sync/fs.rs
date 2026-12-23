@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use ttsync_contract::manifest::{ManifestEntryV2, ManifestV2};
@@ -7,18 +8,39 @@ use ttsync_core::dataset::ResolvedDatasetPolicy;
 
 use tt_domain::errors::DomainError;
 
+pub type SkipSyncPathFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub async fn scan_manifest_with_policy(
     sync_root: PathBuf,
     policy: ResolvedDatasetPolicy,
 ) -> Result<ManifestV2, DomainError> {
-    tokio::task::spawn_blocking(move || scan_manifest_sync(&sync_root, &policy))
-        .await
-        .map_err(|error| DomainError::InternalError(error.to_string()))?
+    scan_manifest_with_policy_skipping(sync_root, policy, None).await
 }
 
+pub async fn scan_manifest_with_policy_skipping(
+    sync_root: PathBuf,
+    policy: ResolvedDatasetPolicy,
+    skip_file: Option<SkipSyncPathFn>,
+) -> Result<ManifestV2, DomainError> {
+    tokio::task::spawn_blocking(move || {
+        scan_manifest_sync_with_skip(&sync_root, &policy, skip_file.as_deref())
+    })
+    .await
+    .map_err(|error| DomainError::InternalError(error.to_string()))?
+}
+
+#[cfg(test)]
 fn scan_manifest_sync(
     sync_root: &Path,
     policy: &ResolvedDatasetPolicy,
+) -> Result<ManifestV2, DomainError> {
+    scan_manifest_sync_with_skip(sync_root, policy, None)
+}
+
+fn scan_manifest_sync_with_skip(
+    sync_root: &Path,
+    policy: &ResolvedDatasetPolicy,
+    skip_file: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
 ) -> Result<ManifestV2, DomainError> {
     let mut entries = Vec::new();
 
@@ -34,11 +56,11 @@ fn scan_manifest_sync(
             )));
         }
 
-        scan_dir_recursive(sync_root, &root, policy, &mut entries)?;
+        scan_dir_recursive(sync_root, &root, policy, skip_file, &mut entries)?;
     }
 
     for file in policy.files() {
-        if !policy.contains_path(file) {
+        if !policy.contains_path(file) || skip_file.is_some_and(|skip| skip(file)) {
             continue;
         }
 
@@ -64,6 +86,7 @@ fn scan_dir_recursive(
     sync_root: &Path,
     dir: &Path,
     policy: &ResolvedDatasetPolicy,
+    skip_file: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
     entries: &mut Vec<ManifestEntryV2>,
 ) -> Result<(), DomainError> {
     for entry in std::fs::read_dir(dir).map_err(|error| {
@@ -103,7 +126,10 @@ fn scan_dir_recursive(
             .map_err(|error| DomainError::InternalError(error.to_string()))?;
         let relative = normalize_relative_path(relative)?;
 
-        if is_tauritavern_runtime_cache(&relative) || ttsync_core::dataset::is_excluded(&relative) {
+        if is_tauritavern_runtime_cache(&relative)
+            || is_retired_sync_path(&relative)
+            || ttsync_core::dataset::is_excluded(&relative)
+        {
             continue;
         }
 
@@ -112,16 +138,27 @@ fn scan_dir_recursive(
                 continue;
             }
 
-            scan_dir_recursive(sync_root, &entry_path, policy, entries)?;
+            scan_dir_recursive(sync_root, &entry_path, policy, skip_file, entries)?;
             continue;
         }
 
-        if file_type.is_file() && policy.contains_path(&relative) {
+        if file_type.is_file()
+            && policy.contains_path(&relative)
+            && !skip_file.is_some_and(|skip| skip(&relative))
+        {
             entries.push(make_entry(sync_root, &entry_path)?);
         }
     }
 
     Ok(())
+}
+
+/// Virtual paths retired alongside Native TavernHelper that older peers/servers may still carry
+/// in `extensions.store` manifests. Ignored during scan and drained on pull so they never turn
+/// into loose flat files on disk.
+pub(crate) fn is_retired_sync_path(relative: &str) -> bool {
+    relative == "_tauritavern/extension-store/.tauritavern/scripts"
+        || relative.starts_with("_tauritavern/extension-store/.tauritavern/scripts/")
 }
 
 fn is_tauritavern_runtime_cache(relative: &str) -> bool {

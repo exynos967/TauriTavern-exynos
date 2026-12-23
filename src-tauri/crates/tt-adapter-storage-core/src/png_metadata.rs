@@ -205,12 +205,20 @@ pub fn write_chunk(output: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
 }
 
 pub fn write_text_chunk(output: &mut Vec<u8>, keyword: &str, text: &str) {
-    let mut data = Vec::with_capacity(keyword.len() + 1 + text.len());
-    data.extend_from_slice(keyword.as_bytes());
-    data.push(0);
-    data.extend_from_slice(text.as_bytes());
+    let data_len = keyword.len() + 1 + text.len();
+    output.reserve(12 + data_len);
+    output.extend_from_slice(&(data_len as u32).to_be_bytes());
+    output.extend_from_slice(&CHUNK_TYPE_TEXT);
+    output.extend_from_slice(keyword.as_bytes());
+    output.push(0);
+    output.extend_from_slice(text.as_bytes());
 
-    write_chunk(output, CHUNK_TYPE_TEXT, &data);
+    let mut hasher = Hasher::new();
+    hasher.update(&CHUNK_TYPE_TEXT);
+    hasher.update(keyword.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(text.as_bytes());
+    output.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
 pub fn text_chunk_keyword(chunk_type: [u8; 4], data: &[u8]) -> Result<Option<&[u8]>, DomainError> {
@@ -327,13 +335,26 @@ pub fn replace_text_chunks(
     keywords: &[&str],
     replacement: &[u8],
 ) -> Result<Vec<u8>, DomainError> {
+    replace_text_chunks_with(image, keywords, replacement.len(), |output| {
+        output.extend_from_slice(replacement);
+    })
+}
+
+/// Streaming variant of [`replace_text_chunks`] that writes replacement chunks directly into
+/// the output PNG buffer without an intermediate chunk `Vec<u8>` allocation/copy.
+pub fn replace_text_chunks_with(
+    image: &[u8],
+    keywords: &[&str],
+    replacement_len_hint: usize,
+    write_replacement: impl FnOnce(&mut Vec<u8>),
+) -> Result<Vec<u8>, DomainError> {
     ensure_png_signature(image)?;
-    let mut output = Vec::with_capacity(image.len() + replacement.len());
+    let mut output = Vec::with_capacity(image.len().saturating_add(replacement_len_hint));
     output.extend_from_slice(&PNG_SIGNATURE);
     let mut offset = PNG_SIGNATURE.len();
     while let Some(chunk) = read_next_png_chunk(image, &mut offset)? {
         if chunk.chunk_type == CHUNK_TYPE_IEND {
-            output.extend_from_slice(replacement);
+            write_replacement(&mut output);
             output.extend_from_slice(chunk.raw);
             return Ok(output);
         }

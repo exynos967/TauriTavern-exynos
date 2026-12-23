@@ -1,8 +1,5 @@
 use std::sync::Arc;
 
-use serde_json::Value;
-use tt_contracts::tavern_helper::{TavernRegexQueryDto, TavernScopedRegexDto};
-use tt_domain::json_document::JsonDocument;
 use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::preset::PresetType;
 use tt_domain::models::regex_script::{
@@ -16,6 +13,18 @@ use crate::errors::ApplicationError;
 
 /// Key in `native_settings` storing native Global regex scripts.
 pub const TAVERN_REGEX_GLOBAL_NATIVE_KEY: &str = "tavern_regex_global";
+
+#[derive(Debug, Clone, Default)]
+pub struct RegexQuery {
+    pub scope: Option<RegexScriptScope>,
+    pub enable_state: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopedRegex {
+    pub scope: RegexScriptScope,
+    pub script: RegexScript,
+}
 
 /// Native 3-layer Regex service (Global -> Preset -> Character Scoped) backed by Rust repositories.
 pub struct RegexService {
@@ -98,21 +107,6 @@ impl RegexService {
         Ok(scripts)
     }
 
-    pub async fn replace_global_regexes(
-        &self,
-        scripts: Vec<RegexScript>,
-    ) -> Result<Vec<RegexScript>, ApplicationError> {
-        let raw = serde_json::to_string(&scripts).map_err(|err| {
-            ApplicationError::InternalError(format!(
-                "Failed to serialize global regex scripts: {err}"
-            ))
-        })?;
-        self.settings_repository
-            .save_native_json(TAVERN_REGEX_GLOBAL_NATIVE_KEY, &raw)
-            .await?;
-        Ok(scripts)
-    }
-
     pub async fn get_preset_regexes(
         &self,
         preset_name: &str,
@@ -147,45 +141,6 @@ impl RegexService {
         Ok(scripts)
     }
 
-    pub async fn replace_preset_regexes(
-        &self,
-        preset_name: &str,
-        scripts: Vec<RegexScript>,
-    ) -> Result<Vec<RegexScript>, ApplicationError> {
-        let name = preset_name.trim();
-        if name.is_empty() {
-            return Err(ApplicationError::ValidationError(
-                "presetName is required to replace preset-scoped regexes".to_string(),
-            ));
-        }
-        let mut doc = match self
-            .preset_repository
-            .get_preset(name, &PresetType::OpenAI)
-            .await?
-        {
-            Some(doc) => doc,
-            None => self
-                .preset_repository
-                .get_default_preset(name, &PresetType::OpenAI)
-                .await?
-                .ok_or_else(|| ApplicationError::NotFound(format!("Preset `{name}` not found")))?,
-        };
-        let encoded = serde_json::to_value(&scripts).map_err(|err| {
-            ApplicationError::InternalError(format!(
-                "Failed to serialize preset regex scripts: {err}"
-            ))
-        })?;
-        doc.object_entry(&["extensions"])
-            .map_err(|err| {
-                ApplicationError::InternalError(format!("Invalid preset extensions object: {err}"))
-            })?
-            .set("regex_scripts", &encoded);
-        self.preset_repository
-            .save_preset(name, &PresetType::OpenAI, doc)
-            .await?;
-        Ok(scripts)
-    }
-
     pub async fn get_character_regexes(
         &self,
         character_name: &str,
@@ -215,57 +170,19 @@ impl RegexService {
         })
     }
 
-    pub async fn replace_character_regexes(
-        &self,
-        character_name: &str,
-        scripts: Vec<RegexScript>,
-    ) -> Result<Vec<RegexScript>, ApplicationError> {
-        let name = character_name.trim();
-        if name.is_empty() {
-            return Err(ApplicationError::ValidationError(
-                "characterName is required to replace character-scoped regexes".to_string(),
-            ));
-        }
-        let raw_card = self
-            .character_repository
-            .read_character_card_json(name)
-            .await?;
-        let mut doc = JsonDocument::parse(raw_card.as_bytes()).map_err(|err| {
-            ApplicationError::InternalError(format!(
-                "Failed to parse character card `{name}`: {err}"
-            ))
-        })?;
-        let encoded: Value = serde_json::to_value(&scripts).map_err(|err| {
-            ApplicationError::InternalError(format!(
-                "Failed to serialize character regex scripts: {err}"
-            ))
-        })?;
-        doc.object_entry(&["data", "extensions"])
-            .map_err(|err| {
-                ApplicationError::InternalError(format!(
-                    "Failed to update character extensions object: {err}"
-                ))
-            })?
-            .set("regex_scripts", &encoded);
-        self.character_repository
-            .write_character_card_json(name, &doc.to_string(), None, None)
-            .await?;
-        Ok(scripts)
-    }
-
     /// Loads effective regex scripts across Global -> Preset -> Character Scoped in exact ST order.
     pub async fn list_effective_regexes(
         &self,
         character_name: Option<&str>,
         preset_name: Option<&str>,
-        query: &TavernRegexQueryDto,
-    ) -> Result<Vec<TavernScopedRegexDto>, ApplicationError> {
+        query: &RegexQuery,
+    ) -> Result<Vec<ScopedRegex>, ApplicationError> {
         let mut out = Vec::new();
         let wants = |scope: RegexScriptScope| query.scope.is_none() || query.scope == Some(scope);
 
         if wants(RegexScriptScope::Global) {
             for script in self.get_global_regexes().await? {
-                out.push(TavernScopedRegexDto {
+                out.push(ScopedRegex {
                     scope: RegexScriptScope::Global,
                     script,
                 });
@@ -275,7 +192,7 @@ impl RegexService {
             && let Some(preset) = preset_name.filter(|s| !s.trim().is_empty())
         {
             for script in self.get_preset_regexes(preset).await? {
-                out.push(TavernScopedRegexDto {
+                out.push(ScopedRegex {
                     scope: RegexScriptScope::Preset,
                     script,
                 });
@@ -285,7 +202,7 @@ impl RegexService {
             && let Some(ch) = character_name.filter(|s| !s.trim().is_empty())
         {
             for script in self.get_character_regexes(ch).await? {
-                out.push(TavernScopedRegexDto {
+                out.push(ScopedRegex {
                     scope: RegexScriptScope::Scoped,
                     script,
                 });
@@ -301,53 +218,6 @@ impl RegexService {
         }
 
         Ok(out)
-    }
-
-    pub async fn replace_regexes_for_scope(
-        &self,
-        scope: RegexScriptScope,
-        scripts: Vec<RegexScript>,
-        character_name: Option<&str>,
-        preset_name: Option<&str>,
-    ) -> Result<Vec<RegexScript>, ApplicationError> {
-        match scope {
-            RegexScriptScope::Global => self.replace_global_regexes(scripts).await,
-            RegexScriptScope::Preset => {
-                let preset = preset_name.ok_or_else(|| {
-                    ApplicationError::ValidationError(
-                        "presetName is required for preset regex scope".to_string(),
-                    )
-                })?;
-                self.replace_preset_regexes(preset, scripts).await
-            }
-            RegexScriptScope::Scoped => {
-                let character = character_name.ok_or_else(|| {
-                    ApplicationError::ValidationError(
-                        "characterName is required for character-scoped regex scope".to_string(),
-                    )
-                })?;
-                self.replace_character_regexes(character, scripts).await
-            }
-        }
-    }
-
-    /// Formats `text` using all effective scripts across Global -> Preset -> Scoped layers.
-    pub async fn format_string(
-        &self,
-        text: &str,
-        options: RegexExecutionOptions,
-        character_name: Option<&str>,
-        preset_name: Option<&str>,
-        macros: Option<&MacroEngine>,
-    ) -> Result<String, ApplicationError> {
-        let scoped = self
-            .list_effective_regexes(character_name, preset_name, &TavernRegexQueryDto::default())
-            .await?;
-        if scoped.is_empty() {
-            return Ok(text.to_string());
-        }
-        let scripts: Vec<RegexScript> = scoped.into_iter().map(|s| s.script).collect();
-        Self::apply_preloaded_scripts(&scripts, text, options, macros)
     }
 
     /// Fast synchronous entry for `ContextCompilerService` using scripts loaded once per compile.
