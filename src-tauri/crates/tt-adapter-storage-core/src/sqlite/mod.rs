@@ -34,9 +34,9 @@ pub fn character_replace_quarantine_key(stem: &str) -> String {
 }
 const MAX_READ_POOL: usize = 8;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
-const DEFAULT_CACHE_SIZE_KIB: i64 = -4_096;
+const DEFAULT_CACHE_SIZE_KIB: i64 = -16_384;
 const BULK_MIGRATION_CACHE_SIZE_KIB: i64 = -65_536;
-const DEFAULT_WAL_AUTOCHECKPOINT: i64 = 1_000;
+const DEFAULT_WAL_AUTOCHECKPOINT: i64 = 4_000;
 
 pub fn map_sqlite_error(context: &str, error: rusqlite::Error) -> DomainError {
     DomainError::InternalError(format!("{}: {}", context, error))

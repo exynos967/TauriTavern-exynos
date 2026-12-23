@@ -13,8 +13,8 @@ use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::get_path_value;
 
-use super::TavernHelperService;
 use super::messages::parse_message_range;
+use super::{TavernHelperService, require_chat_ref};
 
 impl TavernHelperService {
     // =========================================================================
@@ -56,6 +56,12 @@ impl TavernHelperService {
         let mut global_variables: Option<Map<String, Value>> = None;
         let mut committed_scopes: Vec<CommittedScopeUpdateDto> = Vec::new();
         let mut settings_revision_transitions: Vec<SettingsRevisionTransition> = Vec::new();
+        let mut latest_chat_revision: Option<i64> = None;
+        let record_chat_revision = |slot: &mut Option<i64>, rev: Option<i64>| {
+            if let Some(next) = rev {
+                *slot = Some(slot.map_or(next, |prev| prev.max(next)));
+            }
+        };
         let push_scope_update = |list: &mut Vec<CommittedScopeUpdateDto>,
                                  res: &TavernVariablesResultDto| {
             let scope_str = match res.scope {
@@ -78,385 +84,412 @@ impl TavernHelperService {
             });
         };
 
-        for stage in pipeline.stages {
-            let arg = substitute_pipe(&stage.unnamed_arg, &pipe);
-            let named = |k: &str| stage.named_args.get(k).map(|v| substitute_pipe(v, &pipe));
+        let stage_result: Result<(), ApplicationError> = async {
+            for stage in pipeline.stages {
+                let arg = substitute_pipe(&stage.unnamed_arg, &pipe);
+                let named = |k: &str| stage.named_args.get(k).map(|v| substitute_pipe(v, &pipe));
 
-            match stage.kind {
-                SlashCommandKind::Pass => {
-                    pipe = arg;
-                }
-                SlashCommandKind::Return => {
-                    pipe = arg;
-                    break;
-                }
-                SlashCommandKind::Echo => {
-                    echoes.push(arg.clone());
-                    pipe = arg;
-                }
-                SlashCommandKind::Send => {
-                    let created = self
-                        .create_chat_messages(
-                            ctx,
-                            vec![TavernCreateChatMessageDto {
-                                role: "user".to_string(),
-                                name: named("name"),
-                                message: arg.clone(),
-                                is_hidden: false,
-                                insert_at: named("at").and_then(|s| s.parse::<usize>().ok()),
-                                extra: None,
-                            }],
-                        )
-                        .await?;
-                    mutated_chat = true;
-                    pipe = created
-                        .first()
-                        .map(|m| m.message_id.to_string())
-                        .unwrap_or_default();
-                }
-                SlashCommandKind::SendAs => {
-                    let created = self
-                        .create_chat_messages(
-                            ctx,
-                            vec![TavernCreateChatMessageDto {
-                                role: "assistant".to_string(),
-                                name: named("name"),
-                                message: arg.clone(),
-                                is_hidden: false,
-                                insert_at: named("at").and_then(|s| s.parse::<usize>().ok()),
-                                extra: None,
-                            }],
-                        )
-                        .await?;
-                    mutated_chat = true;
-                    pipe = created
-                        .first()
-                        .map(|m| m.message_id.to_string())
-                        .unwrap_or_default();
-                }
-                SlashCommandKind::Sys => {
-                    let created = self
-                        .create_chat_messages(
-                            ctx,
-                            vec![TavernCreateChatMessageDto {
-                                role: "system".to_string(),
-                                name: named("name"),
-                                message: arg.clone(),
-                                is_hidden: false,
-                                insert_at: named("at").and_then(|s| s.parse::<usize>().ok()),
-                                extra: None,
-                            }],
-                        )
-                        .await?;
-                    mutated_chat = true;
-                    pipe = created
-                        .first()
-                        .map(|m| m.message_id.to_string())
-                        .unwrap_or_default();
-                }
-                SlashCommandKind::Hide | SlashCommandKind::Unhide => {
-                    let hide = stage.kind == SlashCommandKind::Hide;
-                    let range = if arg.trim().is_empty() {
-                        "last"
-                    } else {
-                        arg.trim()
-                    };
-                    let (_h, msgs) = self.load_raw_chat_records(ctx).await?;
-                    let indices = parse_message_range(range, msgs.len())?;
-                    let patches = indices
-                        .into_iter()
-                        .map(|id| TavernChatMessagePatchDto {
-                            message_id: id,
-                            message: None,
-                            name: None,
-                            role: None,
-                            is_hidden: Some(hide),
-                            swipe_id: None,
-                            swipes: None,
-                            extra: None,
-                        })
-                        .collect();
-                    self.set_chat_messages(ctx, patches).await?;
-                    mutated_chat = true;
-                    pipe = String::new();
-                }
-                SlashCommandKind::Del => {
-                    let (_h, msgs) = self.load_raw_chat_records(ctx).await?;
-                    let count = arg.trim().parse::<usize>().unwrap_or(1);
-                    let start = msgs.len().saturating_sub(count);
-                    let ids: Vec<usize> = (start..msgs.len()).collect();
-                    let removed = self.delete_chat_messages(ctx, ids).await?;
-                    mutated_chat |= removed > 0;
-                    pipe = removed.to_string();
-                }
-                SlashCommandKind::Trigger => {
-                    trigger_requested = true;
-                    pipe = arg;
-                }
-                SlashCommandKind::Abort => {
-                    let res = self.stop_all_generation().await?;
-                    pipe = res.stopped_ids.join(",");
-                }
-                SlashCommandKind::Gen => {
-                    let prepared = self
-                        .prepare_generate(
-                            ctx,
-                            TavernGenerateConfigDto {
-                                user_input: (!arg.trim().is_empty()).then_some(arg),
-                                should_stream: false,
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    authorize_generate(prepared.request_dto.clone()).await?;
-                    let res = self
-                        .commit_and_execute_prepared_generation(prepared)
-                        .await?;
-                    if !res.committed_scopes.is_empty() {
-                        mutated_variables = true;
-                        for sc in res.committed_scopes {
-                            committed_scopes.retain(|existing| existing.scope_key != sc.scope_key);
-                            committed_scopes.push(sc);
-                        }
+                match stage.kind {
+                    SlashCommandKind::Pass => {
+                        pipe = arg;
                     }
-                    if let Some(tr) = res.settings_revision_transition {
-                        settings_revision_transitions.push(tr);
+                    SlashCommandKind::Return => {
+                        pipe = arg;
+                        break;
                     }
-                    let text = res.text.unwrap_or_default();
-                    generated_text = Some(text.clone());
-                    pipe = text;
-                }
-                SlashCommandKind::GenRaw => {
-                    let (gen_id, should_stream, dto) = self
-                        .prepare_generate_raw(
-                            ctx,
-                            TavernGenerateRawConfigDto {
-                                user_input: (!arg.trim().is_empty()).then_some(arg),
-                                should_stream: false,
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    authorize_generate(dto.clone()).await?;
-                    let res = self
-                        .execute_prepared_generation(gen_id, should_stream, dto)
-                        .await?;
-                    let text = res.text.unwrap_or_default();
-                    generated_text = Some(text.clone());
-                    pipe = text;
-                }
-                SlashCommandKind::SetVar | SlashCommandKind::SetGlobalVar => {
-                    let scope = if stage.kind == SlashCommandKind::SetGlobalVar {
-                        TavernVariableScopeDto::Global
-                    } else {
-                        TavernVariableScopeDto::Chat
-                    };
-                    let key = named("key").ok_or_else(|| {
-                        ApplicationError::ValidationError(format!(
-                            "/{} requires key=<name>",
-                            stage.raw_name
-                        ))
-                    })?;
-                    let val = parse_slash_scalar_or_json(&arg);
-                    let res = self
-                        .mutate_variables(
-                            ctx,
-                            &TavernVariableOptionDto {
-                                scope,
-                                ..Default::default()
-                            },
-                            move |mut vars| {
-                                try_set_dot_path_value(&mut vars, &key, val)?;
-                                Ok((vars, None))
-                            },
-                        )
-                        .await?;
-                    mutated_variables = true;
-                    push_scope_update(&mut committed_scopes, &res);
-                    if let Some(tr) = res.settings_revision_transition {
-                        settings_revision_transitions.push(tr);
+                    SlashCommandKind::Echo => {
+                        echoes.push(arg.clone());
+                        pipe = arg;
                     }
-                    match scope {
-                        TavernVariableScopeDto::Chat => chat_variables = Some(res.variables),
-                        TavernVariableScopeDto::Global => global_variables = Some(res.variables),
-                        _ => {}
-                    }
-                    pipe = arg;
-                }
-                SlashCommandKind::GetVar | SlashCommandKind::GetGlobalVar => {
-                    let scope = if stage.kind == SlashCommandKind::GetGlobalVar {
-                        TavernVariableScopeDto::Global
-                    } else {
-                        TavernVariableScopeDto::Chat
-                    };
-                    let key = named("key")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| arg.trim().to_string());
-                    let res = self
-                        .get_variables(
-                            ctx,
-                            &TavernVariableOptionDto {
-                                scope,
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    pipe = get_path_value(&res.variables, &key)
-                        .map(json_to_slash_string)
-                        .unwrap_or_default();
-                }
-                SlashCommandKind::AddVar => {
-                    let key = named("key").ok_or_else(|| {
-                        ApplicationError::ValidationError("/addvar requires key=<name>".to_string())
-                    })?;
-                    let delta = parse_slash_scalar_or_json(&arg);
-                    let key_for_write = key.clone();
-                    let res = self
-                        .mutate_variables(
-                            ctx,
-                            &TavernVariableOptionDto {
-                                scope: TavernVariableScopeDto::Chat,
-                                ..Default::default()
-                            },
-                            move |mut vars| {
-                                let cur = get_path_value(&vars, &key_for_write).cloned();
-                                let next = add_json_values(cur, delta);
-                                try_set_dot_path_value(&mut vars, &key_for_write, next)?;
-                                Ok((vars, None))
-                            },
-                        )
-                        .await?;
-                    mutated_variables = true;
-                    push_scope_update(&mut committed_scopes, &res);
-                    pipe = get_path_value(&res.variables, &key)
-                        .map(json_to_slash_string)
-                        .unwrap_or_default();
-                    chat_variables = Some(res.variables);
-                }
-                SlashCommandKind::IncVar | SlashCommandKind::DecVar => {
-                    let key = named("key")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| arg.trim().to_string());
-                    let step = if stage.kind == SlashCommandKind::IncVar {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    let key_for_write = key.clone();
-                    let res = self
-                        .mutate_variables(
-                            ctx,
-                            &TavernVariableOptionDto {
-                                scope: TavernVariableScopeDto::Chat,
-                                ..Default::default()
-                            },
-                            move |mut vars| {
-                                let cur = get_path_value(&vars, &key_for_write)
-                                    .and_then(json_as_f64)
-                                    .unwrap_or(0.0);
-                                let next_num = cur + step;
-                                let next_val = if next_num.fract() == 0.0 {
-                                    Value::from(next_num as i64)
-                                } else {
-                                    Value::from(next_num)
-                                };
-                                try_set_dot_path_value(&mut vars, &key_for_write, next_val)?;
-                                Ok((vars, None))
-                            },
-                        )
-                        .await?;
-                    mutated_variables = true;
-                    push_scope_update(&mut committed_scopes, &res);
-                    pipe = get_path_value(&res.variables, &key)
-                        .map(json_to_slash_string)
-                        .unwrap_or_default();
-                    chat_variables = Some(res.variables);
-                }
-                SlashCommandKind::FlushVar => {
-                    let key = named("key")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| arg.trim().to_string());
-                    let res = self
-                        .delete_variable(
-                            ctx,
-                            &key,
-                            &TavernVariableOptionDto {
-                                scope: TavernVariableScopeDto::Chat,
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    mutated_variables = true;
-                    push_scope_update(&mut committed_scopes, &res);
-                    chat_variables = Some(res.variables);
-                    pipe = String::new();
-                }
-                SlashCommandKind::GetWi => {
-                    let book = named("file").or_else(|| named("book")).ok_or_else(|| {
-                        ApplicationError::ValidationError(
-                            "/getwi requires file=<lorebook>".to_string(),
-                        )
-                    })?;
-                    let field = named("field").unwrap_or_else(|| "content".to_string());
-                    let entries = self.world_info_engine.list_entries(&book).await?;
-                    let uid_target = arg.trim().parse::<i64>().ok();
-                    let found = entries.into_iter().find(|e| {
-                        uid_target.is_some_and(|u| e.uid == u)
-                            || e.comment.eq_ignore_ascii_case(arg.trim())
-                            || e.keys.iter().any(|k| k.eq_ignore_ascii_case(arg.trim()))
-                    });
-                    pipe = found
-                        .map(|e| read_world_entry_field(&e, &field))
-                        .unwrap_or_default();
-                }
-                SlashCommandKind::SetWi => {
-                    let book = named("file").or_else(|| named("book")).ok_or_else(|| {
-                        ApplicationError::ValidationError(
-                            "/setwi requires file=<lorebook>".to_string(),
-                        )
-                    })?;
-                    let uid = named("uid")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .ok_or_else(|| {
-                            ApplicationError::ValidationError(
-                                "/setwi requires uid=<number>".to_string(),
+                    SlashCommandKind::Send => {
+                        let created = self
+                            .create_chat_messages(
+                                ctx,
+                                vec![TavernCreateChatMessageDto {
+                                    role: "user".to_string(),
+                                    name: named("name"),
+                                    message: arg.clone(),
+                                    is_hidden: false,
+                                    insert_at: named("at").and_then(|s| s.parse::<usize>().ok()),
+                                    extra: None,
+                                }],
                             )
-                        })?;
-                    let field = named("field").unwrap_or_else(|| "content".to_string());
-                    let mut entry = self
-                        .world_info_engine
-                        .get_entry(&book, uid)
-                        .await?
-                        .ok_or_else(|| {
-                            ApplicationError::NotFound(format!(
-                                "WorldInfo entry `{book}#{uid}` not found"
+                            .await?;
+                        mutated_chat = true;
+                        pipe = created
+                            .first()
+                            .map(|m| m.message_id.to_string())
+                            .unwrap_or_default();
+                    }
+                    SlashCommandKind::SendAs => {
+                        let created = self
+                            .create_chat_messages(
+                                ctx,
+                                vec![TavernCreateChatMessageDto {
+                                    role: "assistant".to_string(),
+                                    name: named("name"),
+                                    message: arg.clone(),
+                                    is_hidden: false,
+                                    insert_at: named("at").and_then(|s| s.parse::<usize>().ok()),
+                                    extra: None,
+                                }],
+                            )
+                            .await?;
+                        mutated_chat = true;
+                        pipe = created
+                            .first()
+                            .map(|m| m.message_id.to_string())
+                            .unwrap_or_default();
+                    }
+                    SlashCommandKind::Sys => {
+                        let created = self
+                            .create_chat_messages(
+                                ctx,
+                                vec![TavernCreateChatMessageDto {
+                                    role: "system".to_string(),
+                                    name: named("name"),
+                                    message: arg.clone(),
+                                    is_hidden: false,
+                                    insert_at: named("at").and_then(|s| s.parse::<usize>().ok()),
+                                    extra: None,
+                                }],
+                            )
+                            .await?;
+                        mutated_chat = true;
+                        pipe = created
+                            .first()
+                            .map(|m| m.message_id.to_string())
+                            .unwrap_or_default();
+                    }
+                    SlashCommandKind::Hide | SlashCommandKind::Unhide => {
+                        let hide = stage.kind == SlashCommandKind::Hide;
+                        let range = if arg.trim().is_empty() {
+                            "last"
+                        } else {
+                            arg.trim()
+                        };
+                        let (_h, msgs) = self.load_raw_chat_records(ctx).await?;
+                        let indices = parse_message_range(range, msgs.len())?;
+                        let patches = indices
+                            .into_iter()
+                            .map(|id| TavernChatMessagePatchDto {
+                                message_id: id,
+                                message: None,
+                                name: None,
+                                role: None,
+                                is_hidden: Some(hide),
+                                swipe_id: None,
+                                swipes: None,
+                                extra: None,
+                            })
+                            .collect();
+                        let _ = self.set_chat_messages(ctx, patches).await?;
+                        mutated_chat = true;
+                        pipe = String::new();
+                    }
+                    SlashCommandKind::Del => {
+                        let (_h, msgs) = self.load_raw_chat_records(ctx).await?;
+                        let count = arg.trim().parse::<usize>().unwrap_or(1);
+                        let start = msgs.len().saturating_sub(count);
+                        let ids: Vec<usize> = (start..msgs.len()).collect();
+                        let removed = self.delete_chat_messages(ctx, ids).await?;
+                        mutated_chat |= removed > 0;
+                        pipe = removed.to_string();
+                    }
+                    SlashCommandKind::Trigger => {
+                        trigger_requested = true;
+                        pipe = arg;
+                    }
+                    SlashCommandKind::Abort => {
+                        let res = self.stop_all_generation().await?;
+                        pipe = res.stopped_ids.join(",");
+                    }
+                    SlashCommandKind::Gen => {
+                        let prepared = self
+                            .prepare_generate(
+                                ctx,
+                                TavernGenerateConfigDto {
+                                    user_input: (!arg.trim().is_empty()).then_some(arg),
+                                    should_stream: false,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        authorize_generate(prepared.request_dto.clone()).await?;
+                        let res = self
+                            .commit_and_execute_prepared_generation_with_notify(
+                                prepared,
+                                !mutated_chat,
+                            )
+                            .await?;
+                        if !res.committed_scopes.is_empty() {
+                            mutated_variables = true;
+                            for sc in res.committed_scopes {
+                                committed_scopes
+                                    .retain(|existing| existing.scope_key != sc.scope_key);
+                                committed_scopes.push(sc);
+                            }
+                        }
+                        if let Some(tr) = res.settings_revision_transition {
+                            settings_revision_transitions.push(tr);
+                        }
+                        record_chat_revision(&mut latest_chat_revision, res.chat_revision);
+                        let text = res.text.unwrap_or_default();
+                        generated_text = Some(text.clone());
+                        pipe = text;
+                    }
+                    SlashCommandKind::GenRaw => {
+                        let (gen_id, should_stream, dto) = self
+                            .prepare_generate_raw(
+                                ctx,
+                                TavernGenerateRawConfigDto {
+                                    user_input: (!arg.trim().is_empty()).then_some(arg),
+                                    should_stream: false,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        authorize_generate(dto.clone()).await?;
+                        let res = self
+                            .execute_prepared_generation(gen_id, should_stream, dto)
+                            .await?;
+                        let text = res.text.unwrap_or_default();
+                        generated_text = Some(text.clone());
+                        pipe = text;
+                    }
+                    SlashCommandKind::SetVar | SlashCommandKind::SetGlobalVar => {
+                        let scope = if stage.kind == SlashCommandKind::SetGlobalVar {
+                            TavernVariableScopeDto::Global
+                        } else {
+                            TavernVariableScopeDto::Chat
+                        };
+                        let key = named("key").ok_or_else(|| {
+                            ApplicationError::ValidationError(format!(
+                                "/{} requires key=<name>",
+                                stage.raw_name
                             ))
                         })?;
-                    apply_world_entry_field(&mut entry, &field, &arg)?;
-                    self.world_info_engine.upsert_entry(&book, entry).await?;
-                    mutated_world_info = true;
-                    pipe = arg;
-                }
-                SlashCommandKind::FindEntry => {
-                    let book = named("file").or_else(|| named("book")).ok_or_else(|| {
-                        ApplicationError::ValidationError(
-                            "/findentry requires file=<lorebook>".to_string(),
-                        )
-                    })?;
-                    let field = named("field").unwrap_or_else(|| "key".to_string());
-                    let needle = arg.trim().to_ascii_lowercase();
-                    let entries = self.world_info_engine.list_entries(&book).await?;
-                    let found = entries.into_iter().find(|e| match field.as_str() {
-                        "comment" => e.comment.to_ascii_lowercase().contains(&needle),
-                        "content" => e.content.to_ascii_lowercase().contains(&needle),
-                        _ => e
-                            .keys
-                            .iter()
-                            .any(|k| k.to_ascii_lowercase().contains(&needle)),
-                    });
-                    pipe = found.map(|e| e.uid.to_string()).unwrap_or_default();
+                        let val = parse_slash_scalar_or_json(&arg);
+                        let res = self
+                            .mutate_variables(
+                                ctx,
+                                &TavernVariableOptionDto {
+                                    scope,
+                                    ..Default::default()
+                                },
+                                move |mut vars| {
+                                    try_set_dot_path_value(&mut vars, &key, val)?;
+                                    Ok((vars, None))
+                                },
+                            )
+                            .await?;
+                        mutated_variables = true;
+                        push_scope_update(&mut committed_scopes, &res);
+                        record_chat_revision(&mut latest_chat_revision, res.chat_revision);
+                        if let Some(tr) = res.settings_revision_transition {
+                            settings_revision_transitions.push(tr);
+                        }
+                        match scope {
+                            TavernVariableScopeDto::Chat => chat_variables = Some(res.variables),
+                            TavernVariableScopeDto::Global => {
+                                global_variables = Some(res.variables)
+                            }
+                            _ => {}
+                        }
+                        pipe = arg;
+                    }
+                    SlashCommandKind::GetVar | SlashCommandKind::GetGlobalVar => {
+                        let scope = if stage.kind == SlashCommandKind::GetGlobalVar {
+                            TavernVariableScopeDto::Global
+                        } else {
+                            TavernVariableScopeDto::Chat
+                        };
+                        let key = named("key")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| arg.trim().to_string());
+                        let res = self
+                            .get_variables(
+                                ctx,
+                                &TavernVariableOptionDto {
+                                    scope,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        pipe = get_path_value(&res.variables, &key)
+                            .map(json_to_slash_string)
+                            .unwrap_or_default();
+                    }
+                    SlashCommandKind::AddVar => {
+                        let key = named("key").ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "/addvar requires key=<name>".to_string(),
+                            )
+                        })?;
+                        let delta = parse_slash_scalar_or_json(&arg);
+                        let key_for_write = key.clone();
+                        let res = self
+                            .mutate_variables(
+                                ctx,
+                                &TavernVariableOptionDto {
+                                    scope: TavernVariableScopeDto::Chat,
+                                    ..Default::default()
+                                },
+                                move |mut vars| {
+                                    let cur = get_path_value(&vars, &key_for_write).cloned();
+                                    let next = add_json_values(cur, delta);
+                                    try_set_dot_path_value(&mut vars, &key_for_write, next)?;
+                                    Ok((vars, None))
+                                },
+                            )
+                            .await?;
+                        mutated_variables = true;
+                        push_scope_update(&mut committed_scopes, &res);
+                        record_chat_revision(&mut latest_chat_revision, res.chat_revision);
+                        pipe = get_path_value(&res.variables, &key)
+                            .map(json_to_slash_string)
+                            .unwrap_or_default();
+                        chat_variables = Some(res.variables);
+                    }
+                    SlashCommandKind::IncVar | SlashCommandKind::DecVar => {
+                        let key = named("key")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| arg.trim().to_string());
+                        let step = if stage.kind == SlashCommandKind::IncVar {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let key_for_write = key.clone();
+                        let res = self
+                            .mutate_variables(
+                                ctx,
+                                &TavernVariableOptionDto {
+                                    scope: TavernVariableScopeDto::Chat,
+                                    ..Default::default()
+                                },
+                                move |mut vars| {
+                                    let cur = get_path_value(&vars, &key_for_write)
+                                        .and_then(json_as_f64)
+                                        .unwrap_or(0.0);
+                                    let next_num = cur + step;
+                                    let next_val = if next_num.fract() == 0.0 {
+                                        Value::from(next_num as i64)
+                                    } else {
+                                        Value::from(next_num)
+                                    };
+                                    try_set_dot_path_value(&mut vars, &key_for_write, next_val)?;
+                                    Ok((vars, None))
+                                },
+                            )
+                            .await?;
+                        mutated_variables = true;
+                        push_scope_update(&mut committed_scopes, &res);
+                        record_chat_revision(&mut latest_chat_revision, res.chat_revision);
+                        pipe = get_path_value(&res.variables, &key)
+                            .map(json_to_slash_string)
+                            .unwrap_or_default();
+                        chat_variables = Some(res.variables);
+                    }
+                    SlashCommandKind::FlushVar => {
+                        let key = named("key")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| arg.trim().to_string());
+                        let res = self
+                            .delete_variable(
+                                ctx,
+                                &key,
+                                &TavernVariableOptionDto {
+                                    scope: TavernVariableScopeDto::Chat,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        mutated_variables = true;
+                        push_scope_update(&mut committed_scopes, &res);
+                        record_chat_revision(&mut latest_chat_revision, res.chat_revision);
+                        chat_variables = Some(res.variables);
+                        pipe = String::new();
+                    }
+                    SlashCommandKind::GetWi => {
+                        let book = named("file").or_else(|| named("book")).ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "/getwi requires file=<lorebook>".to_string(),
+                            )
+                        })?;
+                        let field = named("field").unwrap_or_else(|| "content".to_string());
+                        let entries = self.world_info_engine.list_entries(&book).await?;
+                        let uid_target = arg.trim().parse::<i64>().ok();
+                        let found = entries.into_iter().find(|e| {
+                            uid_target.is_some_and(|u| e.uid == u)
+                                || e.comment.eq_ignore_ascii_case(arg.trim())
+                                || e.keys.iter().any(|k| k.eq_ignore_ascii_case(arg.trim()))
+                        });
+                        pipe = found
+                            .map(|e| read_world_entry_field(&e, &field))
+                            .unwrap_or_default();
+                    }
+                    SlashCommandKind::SetWi => {
+                        let book = named("file").or_else(|| named("book")).ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "/setwi requires file=<lorebook>".to_string(),
+                            )
+                        })?;
+                        let uid = named("uid")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .ok_or_else(|| {
+                                ApplicationError::ValidationError(
+                                    "/setwi requires uid=<number>".to_string(),
+                                )
+                            })?;
+                        let field = named("field").unwrap_or_else(|| "content".to_string());
+                        let mut entry = self
+                            .world_info_engine
+                            .get_entry(&book, uid)
+                            .await?
+                            .ok_or_else(|| {
+                                ApplicationError::NotFound(format!(
+                                    "WorldInfo entry `{book}#{uid}` not found"
+                                ))
+                            })?;
+                        apply_world_entry_field(&mut entry, &field, &arg)?;
+                        self.world_info_engine.upsert_entry(&book, entry).await?;
+                        mutated_world_info = true;
+                        pipe = arg;
+                    }
+                    SlashCommandKind::FindEntry => {
+                        let book = named("file").or_else(|| named("book")).ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "/findentry requires file=<lorebook>".to_string(),
+                            )
+                        })?;
+                        let field = named("field").unwrap_or_else(|| "key".to_string());
+                        let needle = arg.trim().to_ascii_lowercase();
+                        let entries = self.world_info_engine.list_entries(&book).await?;
+                        let found = entries.into_iter().find(|e| match field.as_str() {
+                            "comment" => e.comment.to_ascii_lowercase().contains(&needle),
+                            "content" => e.content.to_ascii_lowercase().contains(&needle),
+                            _ => e
+                                .keys
+                                .iter()
+                                .any(|k| k.to_ascii_lowercase().contains(&needle)),
+                        });
+                        pipe = found.map(|e| e.uid.to_string()).unwrap_or_default();
+                    }
                 }
             }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = stage_result {
+            if !mutated_chat
+                && let Some(rev) = latest_chat_revision
+                && let Ok(chat_ref) = require_chat_ref(ctx)
+            {
+                self.host_scope_coordinator
+                    .notify_chat_projection_revision(&chat_ref, rev);
+            }
+            return Err(err);
         }
 
         // Compose contiguous settings revision transitions (`A->B`, `B->C` => `A->C`) AND
@@ -499,6 +532,7 @@ impl TavernHelperService {
             committed_scopes,
             settings_revision_transition,
             settings_revision_transitions,
+            chat_revision: (!mutated_chat).then_some(latest_chat_revision).flatten(),
         })
     }
 }

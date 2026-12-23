@@ -32,9 +32,11 @@ import {
     initializeColdSwipes,
     coldSwipesEnabled,
     acceptActiveChatRevision,
+    advanceActiveChatRevision,
     getActiveChatRevision,
     captureActiveChatRevisionSession,
     isActiveChatRevisionSession,
+    isSameRevisionTarget,
     clearActiveChatRevision,
     acceptColdChatPayload,
     discardColdChatPayload,
@@ -134,6 +136,7 @@ import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isM
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
 
 import {
+    METADATA_KEY,
     world_info,
     snapshotForcedWorldInfoRefs,
     acknowledgeForcedWorldInfoRefs,
@@ -2532,6 +2535,161 @@ export function getEntitiesList({ doFilter = false, doSort = true } = {}) {
     return entities;
 }
 
+const MAX_UNSHALLOWED_CHARACTERS = 4;
+/** @type {string[]} */
+const unshallowedCharacterAvatars = [];
+
+/**
+ * Projects a hydrated character back to the lightweight shallow shape matching
+ * `tt-domain::models::character::Character::into_shallow()`, dropping heavy card payloads
+ * (`json_data`, prompts, greetings, embedded lorebook, and extension blobs) from `characters[]`.
+ * @param {Character} character
+ * @returns {Character}
+ */
+export function projectCharacterToShallow(character) {
+    const pickNonEmpty = (primary, fallback) => {
+        if (typeof primary === 'string' && primary.trim().length > 0) {
+            return primary;
+        }
+        return typeof fallback === 'string' ? fallback : '';
+    };
+    const isFavFlag = (value) => value === true || value === 'true';
+
+    const name = pickNonEmpty(character.name, character.data?.name);
+    const creator = pickNonEmpty(character.creator, character.data?.creator);
+    const creator_notes = pickNonEmpty(
+        character.creator_notes,
+        pickNonEmpty(character.data?.creator_notes, character.creatorcomment),
+    );
+    const creatorcomment = pickNonEmpty(character.creatorcomment, creator_notes);
+    const character_version = pickNonEmpty(character.character_version, character.data?.character_version);
+    const tags = Array.isArray(character.tags) && character.tags.length > 0
+        ? [...character.tags]
+        : (Array.isArray(character.data?.tags) ? [...character.data.tags] : []);
+    const primaryTalkativeness = character.talkativeness;
+    const talkativeness = (
+        primaryTalkativeness !== undefined
+        && primaryTalkativeness !== null
+        && primaryTalkativeness !== ''
+        && Number(primaryTalkativeness) !== 0
+    )
+        ? primaryTalkativeness
+        : (character.data?.extensions?.talkativeness ?? primaryTalkativeness ?? 0);
+    const fav = isFavFlag(character.fav) || isFavFlag(character.data?.extensions?.fav);
+    const world = character.data?.extensions?.world;
+    const shallowExtensions = {
+        talkativeness,
+        fav,
+        ...(world !== undefined ? { world } : {}),
+    };
+
+    return {
+        avatar: character.avatar,
+        chat: character.chat,
+        create_date: character.create_date,
+        date_added: character.date_added,
+        date_last_chat: character.date_last_chat,
+        chat_size: character.chat_size,
+        data_size: character.data_size,
+        name,
+        description: '',
+        personality: '',
+        scenario: '',
+        first_mes: '',
+        mes_example: '',
+        creator,
+        creator_notes,
+        creatorcomment,
+        character_version,
+        tags,
+        talkativeness,
+        fav,
+        data: {
+            name,
+            description: '',
+            personality: '',
+            scenario: '',
+            first_mes: '',
+            mes_example: '',
+            creator,
+            creator_notes,
+            character_version,
+            tags: [...tags],
+            system_prompt: '',
+            post_history_instructions: '',
+            alternate_greetings: [],
+            group_only_greetings: [],
+            character_book: null,
+            extensions: shallowExtensions,
+        },
+        shallow: true,
+    };
+}
+
+function isProtectedFromReShallow(character) {
+    if (!character || !character.avatar) {
+        return true;
+    }
+    if (this_chid !== undefined && characters[this_chid]?.avatar === character.avatar) {
+        return true;
+    }
+    if (selected_group && Array.isArray(groups)) {
+        const activeGroup = groups.find(g => g.id == selected_group);
+        if (activeGroup?.members?.includes(character.avatar)) {
+            return true;
+        }
+    }
+    if (typeof $ === 'function') {
+        const editorAvatar = String($('#avatar_url_pole').val() || '');
+        if (editorAvatar !== '' && editorAvatar === character.avatar) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function recordUnshallowedCharacterAndTrim(avatarUrl) {
+    if (!avatarUrl) {
+        return;
+    }
+
+    const existingIdx = unshallowedCharacterAvatars.indexOf(avatarUrl);
+    if (existingIdx !== -1) {
+        unshallowedCharacterAvatars.splice(existingIdx, 1);
+    }
+    unshallowedCharacterAvatars.push(avatarUrl);
+
+    for (let i = unshallowedCharacterAvatars.length - 1; i >= 0; i--) {
+        const candidate = characters.find(c => c?.avatar === unshallowedCharacterAvatars[i]);
+        if (!candidate || candidate.shallow) {
+            unshallowedCharacterAvatars.splice(i, 1);
+        }
+    }
+
+    while (unshallowedCharacterAvatars.length > MAX_UNSHALLOWED_CHARACTERS) {
+        let evicted = false;
+        for (let i = 0; i < unshallowedCharacterAvatars.length; i++) {
+            const candidateAvatar = unshallowedCharacterAvatars[i];
+            const charIdx = characters.findIndex(c => c?.avatar === candidateAvatar);
+            if (charIdx === -1 || characters[charIdx].shallow) {
+                unshallowedCharacterAvatars.splice(i, 1);
+                evicted = true;
+                break;
+            }
+            if (isProtectedFromReShallow(characters[charIdx])) {
+                continue;
+            }
+            characters[charIdx] = projectCharacterToShallow(characters[charIdx]);
+            unshallowedCharacterAvatars.splice(i, 1);
+            evicted = true;
+            break;
+        }
+        if (!evicted) {
+            break;
+        }
+    }
+}
+
 export async function getOneCharacter(avatarUrl) {
     let getData = null;
     try {
@@ -2554,6 +2712,7 @@ export async function getOneCharacter(avatarUrl) {
 
     if (indexOf !== -1) {
         characters[indexOf] = getData;
+        recordUnshallowedCharacterAndTrim(avatarUrl);
     } else {
         toastr.error(t`Character ${avatarUrl} not found in the list`, t`Error`, { timeOut: 5000, preventDuplicates: true });
     }
@@ -2609,6 +2768,7 @@ export function getCharacterSource(chId = this_chid) {
 async function applyCharactersSnapshot(getData) {
     const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;
     characters.splice(0, characters.length);
+    unshallowedCharacterAvatars.length = 0;
 
     for (let i = 0; i < getData.length; i++) {
         characters[i] = getData[i];
@@ -4108,6 +4268,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 nextGlobalVariables: compiled.nextGlobalVariables,
                 settingsRevisionTransition: compiled.settingsRevisionTransition,
             });
+        }
+        if (!dryRun && chatRef && compiled?.chatRevision != null) {
+            advanceActiveChatRevision(chatRef, compiled.chatRevision);
         }
         if (!dryRun && Array.isArray(compiled?.committedScopes)) {
             broadcastCommittedScopesToTavernHelper(compiled.committedScopes);
@@ -6323,6 +6486,42 @@ function tryResolveActiveChatTarget() {
     }
 }
 
+/**
+ * Synchronizes `chat_metadata.world_info` after a native Rust chat-worldbook write
+ * (`rebind_chat_worldbook` / `get_or_create_chat_worldbook`) before advancing the
+ * active chat revision so subsequent JS saves cannot silently revert the binding.
+ *
+ * @param {object | null | undefined} target
+ * @param {string | null | undefined} worldbookName
+ * @param {unknown} chatRevision
+ * @returns {boolean}
+ */
+export function syncActiveChatWorldbookBinding(target, worldbookName, chatRevision) {
+    if (!Number.isSafeInteger(chatRevision) || chatRevision < 1) {
+        return false;
+    }
+    const activeTarget = tryResolveActiveChatTarget();
+    if (!activeTarget || !isSameRevisionTarget(activeTarget.target, target)) {
+        return false;
+    }
+    const currentRevision = getActiveChatRevision(activeTarget.target);
+    if (Number.isSafeInteger(currentRevision) && chatRevision <= currentRevision) {
+        return false;
+    }
+    const wasClean = trackedChatMetadataSnapshotJson !== null
+        && serializePersistedChatMetadataSnapshot(persistedChatMetadata()) === trackedChatMetadataSnapshotJson;
+    const normalized = typeof worldbookName === 'string' ? worldbookName.trim() : '';
+    if (normalized) {
+        chat_metadata[METADATA_KEY] = normalized;
+    } else {
+        delete chat_metadata[METADATA_KEY];
+    }
+    if (wasClean) {
+        trackedChatMetadataSnapshotJson = serializePersistedChatMetadataSnapshot(persistedChatMetadata());
+    }
+    return advanceActiveChatRevision(target, chatRevision);
+}
+
 function canUseGranularChatCommit(activeTarget, { allowedPendingKind = null } = {}) {
     if (!activeTarget) {
         return false;
@@ -7050,6 +7249,9 @@ export async function unshallowCharacter(characterId) {
 
     // Character is not shallow
     if (!character.shallow) {
+        if (character.avatar) {
+            recordUnshallowedCharacterAndTrim(character.avatar);
+        }
         return;
     }
 

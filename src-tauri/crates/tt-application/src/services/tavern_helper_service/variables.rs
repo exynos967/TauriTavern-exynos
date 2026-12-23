@@ -55,6 +55,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Preset => {
@@ -74,6 +75,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Character => {
@@ -93,6 +95,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Chat => {
@@ -130,6 +133,7 @@ impl TavernHelperService {
                     resolved_message_id: resolved_msg,
                     resolved_swipe_id: resolved_sw,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Message => {
@@ -158,6 +162,7 @@ impl TavernHelperService {
                     resolved_message_id: Some(idx),
                     resolved_swipe_id: Some(swipe_id),
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Script => {
@@ -177,6 +182,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Extension => {
@@ -196,6 +202,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
         }
@@ -295,6 +302,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Preset => {
@@ -320,6 +328,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Character => {
@@ -346,6 +355,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Chat => {
@@ -429,6 +439,7 @@ impl TavernHelperService {
                     resolved_message_id: resolved_msg,
                     resolved_swipe_id: resolved_sw,
                     settings_revision_transition: None,
+                    chat_revision: outcome.chat_revision,
                 })
             }
             TavernVariableScopeDto::Message => {
@@ -482,6 +493,7 @@ impl TavernHelperService {
                     resolved_message_id: Some(idx),
                     resolved_swipe_id: Some(swipe_id),
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Script => {
@@ -534,6 +546,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
             TavernVariableScopeDto::Extension => {
@@ -559,6 +572,7 @@ impl TavernHelperService {
                     resolved_message_id: None,
                     resolved_swipe_id: None,
                     settings_revision_transition: None,
+                    chat_revision: None,
                 })
             }
         }

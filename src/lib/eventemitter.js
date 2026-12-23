@@ -204,6 +204,15 @@ EventEmitter.prototype.removeListener = function (event, listener) {
     }
 };
 
+/**
+ * Returns the number of registered listeners for an event.
+ * @param {string} event Event name
+ * @returns {number}
+ */
+EventEmitter.prototype.listenerCount = function (event) {
+    return Array.isArray(this.events[event]) ? this.events[event].length : 0;
+};
+
 function traceEmit(event, args) {
     if (localStorage.getItem('eventTracing') === 'true') {
         console.trace('Event emitted: ' + event, args);

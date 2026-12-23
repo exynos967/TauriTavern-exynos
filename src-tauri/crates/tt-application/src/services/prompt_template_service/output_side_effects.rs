@@ -55,6 +55,8 @@ pub(super) struct PendingOutputAuxVariables {
     pub(super) settings_revision_transition: Option<SettingsRevisionTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) global_variables: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) chat_revision: Option<i64>,
 }
 
 impl PendingOutputAuxVariables {
@@ -89,6 +91,7 @@ pub(super) struct DrainedOutputAux {
     pub(super) committed_scopes: Vec<CommittedScopeUpdateDto>,
     pub(super) settings_revision_transition: Option<SettingsRevisionTransition>,
     pub(super) global_variables: Option<Map<String, Value>>,
+    pub(super) chat_revision: Option<i64>,
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -207,11 +210,17 @@ impl PromptTemplateService {
                     committed_scopes: Vec::new(),
                     settings_revision_transition: None,
                     global_variables: None,
+                    chat_revision: None,
                 }
             };
+            let applied = !drained.committed_scopes.is_empty();
+            if !applied && let Some(rev) = drained.chat_revision {
+                self.host_scope_coordinator
+                    .notify_chat_projection_revision(&chat_ref, rev);
+            }
             let existing_state = existing_record.state;
             return Ok(OutputSideEffectResultDto {
-                applied: !drained.committed_scopes.is_empty(),
+                applied,
                 idempotency_key,
                 rendered_text: request.content,
                 state_id: existing_state
@@ -226,6 +235,7 @@ impl PromptTemplateService {
                 committed_scopes: drained.committed_scopes,
                 next_global_variables: drained.global_variables,
                 settings_revision_transition: drained.settings_revision_transition,
+                chat_revision: drained.chat_revision,
             });
         }
 
@@ -528,6 +538,7 @@ impl PromptTemplateService {
             None
         };
 
+        let chat_ref_for_notify = chat_ref.clone();
         match self
             .chat_state_service
             .commit_output_side_effect_atomic(
@@ -557,6 +568,7 @@ impl PromptTemplateService {
                 state: committed,
                 settings_revision_transition,
                 global_variables,
+                chat_revision,
                 pending_aux_json: stored_pending_aux,
             } => {
                 let mut committed_scopes = Vec::new();
@@ -599,17 +611,27 @@ impl PromptTemplateService {
                 }
 
                 // Drain auxiliary character/preset outbox using the SQLite-persisted enriched JSON
-                // (preserving embedded `settingsRevisionTransition` + `globalVariables` even when
-                // character succeeds and preset fails mid-drain, P1-R3-10, P1-R5-06).
+                // (preserving embedded `settingsRevisionTransition` + `globalVariables` + `chatRevision`
+                // even when character succeeds and preset fails mid-drain, P1-R3-10, P1-R5-06).
                 if let Some(pending_raw) = stored_pending_aux.as_deref() {
-                    let drained = self
+                    let drained = match self
                         .drain_pending_output_aux_locked(
                             &workspace_key,
                             &idempotency_key,
                             pending_raw,
                             false,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(drained) => drained,
+                        Err(err) => {
+                            if let Some(rev) = chat_revision {
+                                self.host_scope_coordinator
+                                    .notify_chat_projection_revision(&chat_ref_for_notify, rev);
+                            }
+                            return Err(err);
+                        }
+                    };
                     committed_scopes.extend(drained.committed_scopes);
                 }
 
@@ -626,6 +648,7 @@ impl PromptTemplateService {
                     committed_scopes,
                     next_global_variables: global_variables,
                     settings_revision_transition,
+                    chat_revision,
                 })
             }
             AtomicOutputSideEffectOutcome::AlreadyApplied {
@@ -645,8 +668,14 @@ impl PromptTemplateService {
                         committed_scopes: Vec::new(),
                         settings_revision_transition: None,
                         global_variables: None,
+                        chat_revision: None,
                     }
                 };
+                let applied = !drained.committed_scopes.is_empty();
+                if !applied && let Some(rev) = drained.chat_revision {
+                    self.host_scope_coordinator
+                        .notify_chat_projection_revision(&chat_ref_for_notify, rev);
+                }
                 let (state_id, next_variables) = match existing_state {
                     Some(st) => (
                         (!st.state_id.is_empty()).then_some(st.state_id),
@@ -655,7 +684,7 @@ impl PromptTemplateService {
                     None => (None, Map::new()),
                 };
                 Ok(OutputSideEffectResultDto {
-                    applied: !drained.committed_scopes.is_empty(),
+                    applied,
                     idempotency_key,
                     rendered_text: request.content,
                     state_id,
@@ -667,6 +696,7 @@ impl PromptTemplateService {
                     committed_scopes: drained.committed_scopes,
                     next_global_variables: drained.global_variables,
                     settings_revision_transition: drained.settings_revision_transition,
+                    chat_revision: drained.chat_revision,
                 })
             }
         }

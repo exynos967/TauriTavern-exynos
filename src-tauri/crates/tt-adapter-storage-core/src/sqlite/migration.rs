@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -13,6 +13,9 @@ use uuid::Uuid;
 use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use crate::chat_jsonl::{
     HeaderMetadata, RecordPrefix, parse_header_integrity, parse_header_metadata,
+};
+use crate::file_system::{
+    NoOverwritePublishOutcome, publish_file_no_overwrite_with_fallback_hook_blocking,
 };
 use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
@@ -2053,12 +2056,23 @@ fn write_claim_metadata_durable(meta_path: &Path, relative_path: &str) -> Result
     Ok(())
 }
 
+fn write_synced_copying_marker(path: &Path) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    if let Err(error) = file.write_all(b"restore").and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Restores a claimed file back to `target_path` WITHOUT ever overwriting an existing
-/// entry at `target_path`. Returns `Ok(true)` if restored (and `claim_path` removed),
+/// entry at `target_path`. Returns `Ok(true)` if restored (and `claim_path` + marker removed),
 /// or `Ok(false)` if `target_path` already exists (leaving both files untouched).
 fn restore_claimed_file_no_overwrite(
     claim_path: &Path,
     target_path: &Path,
+    copying_marker_path: &Path,
 ) -> Result<bool, DomainError> {
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -2068,84 +2082,80 @@ fn restore_claimed_file_no_overwrite(
             ))
         })?;
     }
-    match fs::hard_link(claim_path, target_path) {
-        Ok(()) => {
+    let mut wrote_marker = false;
+    match publish_file_no_overwrite_with_fallback_hook_blocking(claim_path, target_path, || {
+        write_synced_copying_marker(copying_marker_path)?;
+        wrote_marker = true;
+        Ok(())
+    }) {
+        Ok(NoOverwritePublishOutcome::Published) => {
+            remove_file_if_exists(
+                copying_marker_path,
+                "Failed to remove cleanup restore copying marker",
+            )?;
             remove_file_if_exists(claim_path, "Failed to remove restored cleanup claim")?;
             Ok(true)
         }
-        Err(error)
-            if error.kind() == ErrorKind::AlreadyExists
-                || (error.kind() == ErrorKind::PermissionDenied
-                    && target_path.symlink_metadata().is_ok()) =>
-        {
+        Ok(NoOverwritePublishOutcome::AlreadyExists) => {
+            if wrote_marker {
+                remove_file_if_exists(
+                    copying_marker_path,
+                    "Failed to remove unused cleanup restore copying marker",
+                )?;
+            }
             Ok(false)
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::Unsupported | ErrorKind::CrossesDevices
-            ) =>
-        {
-            let mut dst = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target_path)
+        Err(error) => {
+            if wrote_marker
+                && matches!(
+                    fs::symlink_metadata(target_path),
+                    Err(ref e) if e.kind() == ErrorKind::NotFound
+                )
             {
-                Ok(file) => file,
-                Err(open_err)
-                    if open_err.kind() == ErrorKind::AlreadyExists
-                        || (open_err.kind() == ErrorKind::PermissionDenied
-                            && target_path.symlink_metadata().is_ok()) =>
-                {
-                    return Ok(false);
-                }
-                Err(open_err) => {
-                    return Err(DomainError::InternalError(format!(
-                        "Failed to restore claimed file {} to {}: {open_err}",
-                        claim_path.display(),
-                        target_path.display()
-                    )));
-                }
-            };
-            let mut src = File::open(claim_path).map_err(|open_err| {
-                let _ = fs::remove_file(target_path);
-                DomainError::InternalError(format!(
-                    "Failed to open claimed file {} for restore: {open_err}",
-                    claim_path.display()
-                ))
-            })?;
-            if let Err(copy_err) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
-                drop(src);
-                drop(dst);
-                let _ = fs::remove_file(target_path);
-                return Err(DomainError::InternalError(format!(
-                    "Failed to copy claimed file {} back to {}: {copy_err}",
-                    claim_path.display(),
-                    target_path.display()
-                )));
+                let _ = fs::remove_file(copying_marker_path);
             }
-            drop(src);
-            drop(dst);
-            remove_file_if_exists(claim_path, "Failed to remove restored cleanup claim")?;
-            Ok(true)
+            Err(DomainError::InternalError(format!(
+                "Failed to restore claimed file {} to {}: {error}",
+                claim_path.display(),
+                target_path.display()
+            )))
         }
-        Err(error) => Err(DomainError::InternalError(format!(
-            "Failed to restore claimed file {} to {}: {error}",
-            claim_path.display(),
-            target_path.display()
-        ))),
     }
 }
 
-fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
+pub(crate) fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
     let (Ok(meta_a), Ok(meta_b)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
         return false;
     };
-    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+    if !meta_a.file_type().is_file()
+        || !meta_b.file_type().is_file()
+        || meta_a.len() != meta_b.len()
+    {
         return false;
     }
     match (fs::read(a), fs::read(b)) {
         (Ok(bytes_a), Ok(bytes_b)) => bytes_a == bytes_b,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_strict_file_prefix(partial_path: &Path, full_path: &Path) -> bool {
+    let (Ok(meta_partial), Ok(meta_full)) = (
+        fs::symlink_metadata(partial_path),
+        fs::symlink_metadata(full_path),
+    ) else {
+        return false;
+    };
+    if !meta_partial.file_type().is_file()
+        || !meta_full.file_type().is_file()
+        || meta_partial.len() >= meta_full.len()
+    {
+        return false;
+    }
+    match (fs::read(partial_path), fs::read(full_path)) {
+        (Ok(partial_bytes), Ok(full_bytes)) => {
+            partial_bytes.len() < full_bytes.len() && full_bytes.starts_with(&partial_bytes)
+        }
         _ => false,
     }
 }
@@ -2164,6 +2174,7 @@ fn recover_interrupted_cleanup_claims(
     }
     let mut meta_files = BTreeMap::<String, PathBuf>::new();
     let mut claim_files = BTreeMap::<String, PathBuf>::new();
+    let mut copying_files = BTreeSet::<String>::new();
     for entry in read_dir_entries_sorted(claims_dir)? {
         let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
             conflicts.push(format!(
@@ -2176,6 +2187,8 @@ fn recover_interrupted_cleanup_claims(
             meta_files.insert(id.to_string(), entry);
         } else if let Some(id) = name.strip_suffix(".claim") {
             claim_files.insert(id.to_string(), entry);
+        } else if let Some(id) = name.strip_suffix(".copying") {
+            copying_files.insert(id.to_string());
         } else {
             conflicts.push(format!(
                 "unexpected cleanup claim entry retained at {}",
@@ -2185,8 +2198,16 @@ fn recover_interrupted_cleanup_claims(
     }
 
     for (id, meta_path) in meta_files {
+        let copying_path = claims_dir.join(format!("{id}.copying"));
+        let had_copying_marker = copying_files.remove(&id);
         let Some(claim_path) = claim_files.remove(&id) else {
             // Crash occurred either before `rename(target, claim)` or after `remove_file(claim)`.
+            if had_copying_marker {
+                remove_file_if_exists(
+                    &copying_path,
+                    "Failed to remove orphaned cleanup restore copying marker",
+                )?;
+            }
             remove_file_if_exists(
                 &meta_path,
                 "Failed to remove orphaned cleanup claim metadata",
@@ -2217,13 +2238,17 @@ fn recover_interrupted_cleanup_claims(
             continue;
         };
         let target = data_root.join(&safe_rel);
-        if restore_claimed_file_no_overwrite(&claim_path, &target)? {
+        if restore_claimed_file_no_overwrite(&claim_path, &target, &copying_path)? {
             remove_file_if_exists(
                 &meta_path,
                 "Failed to remove recovered cleanup claim metadata",
             )?;
         } else if files_have_identical_bytes(&claim_path, &target) {
-            // Handles a crash between `hard_link(claim, target)` and `remove_file(claim)`.
+            // Handles a crash between publishing `claim` to `target` and `remove_file(claim)`.
+            remove_file_if_exists(
+                &copying_path,
+                "Failed to remove recovered cleanup restore copying marker",
+            )?;
             remove_file_if_exists(
                 &claim_path,
                 "Failed to remove duplicate restored cleanup claim",
@@ -2232,6 +2257,30 @@ fn recover_interrupted_cleanup_claims(
                 &meta_path,
                 "Failed to remove recovered cleanup claim metadata",
             )?;
+        } else if had_copying_marker
+            && copying_path.exists()
+            && is_strict_file_prefix(&target, &claim_path)
+        {
+            // Handles a crash mid-copy on filesystems without hard links (e.g. Android FUSE):
+            // `target` is provably our own truncated fallback copy, never an external file.
+            remove_file_if_exists(&target, "Failed to remove truncated restored cleanup file")?;
+            remove_file_if_exists(
+                &copying_path,
+                "Failed to remove stale cleanup restore copying marker",
+            )?;
+            if restore_claimed_file_no_overwrite(&claim_path, &target, &copying_path)? {
+                remove_file_if_exists(
+                    &meta_path,
+                    "Failed to remove recovered cleanup claim metadata",
+                )?;
+            } else {
+                conflicted_rels.insert(meta.relative_path.clone());
+                conflicts.push(format!(
+                    "{} (interrupted cleanup claim retained at {}; concurrent entry appeared at original path during recovery)",
+                    meta.relative_path,
+                    claim_path.display()
+                ));
+            }
         } else {
             conflicted_rels.insert(meta.relative_path.clone());
             conflicts.push(format!(
@@ -2239,6 +2288,15 @@ fn recover_interrupted_cleanup_claims(
                 meta.relative_path,
                 claim_path.display()
             ));
+        }
+    }
+
+    for id in copying_files {
+        if !claim_files.contains_key(&id) {
+            remove_file_if_exists(
+                &claims_dir.join(format!("{id}.copying")),
+                "Failed to remove orphaned cleanup restore copying marker",
+            )?;
         }
     }
 
@@ -2367,6 +2425,7 @@ pub fn cleanup_migrated_files_strict(
         let claim_id = Uuid::new_v4().simple().to_string();
         let claim_path = claims_dir.join(format!("{claim_id}.claim"));
         let meta_path = claims_dir.join(format!("{claim_id}.json"));
+        let copying_path = claims_dir.join(format!("{claim_id}.copying"));
         write_claim_metadata_durable(&meta_path, rel)?;
 
         match fs::rename(&target, &claim_path) {
@@ -2389,7 +2448,7 @@ pub fn cleanup_migrated_files_strict(
             Ok(bytes) => bytes,
             Err(error) => {
                 if matches!(
-                    restore_claimed_file_no_overwrite(&claim_path, &target),
+                    restore_claimed_file_no_overwrite(&claim_path, &target, &copying_path),
                     Ok(true)
                 ) {
                     let _ = fs::remove_file(&meta_path);
@@ -2419,7 +2478,7 @@ pub fn cleanup_migrated_files_strict(
                 candidate_dirs.insert(dir.to_path_buf());
                 current = dir.parent();
             }
-        } else if restore_claimed_file_no_overwrite(&claim_path, &target)? {
+        } else if restore_claimed_file_no_overwrite(&claim_path, &target, &copying_path)? {
             remove_file_if_exists(
                 &meta_path,
                 "Failed to remove restored cleanup claim metadata",
@@ -3325,5 +3384,82 @@ mod tests {
             fs::read(claims_dir.join("id5.claim")).unwrap(),
             b"orphan-payload"
         );
+    }
+
+    #[test]
+    fn cleanup_recovers_interrupted_copying_prefix_and_preserves_external_non_prefix() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let claims_dir = root.join("_tauritavern").join(SQLITE_CLEANUP_CLAIMS_DIR);
+        let alice_dir = root.join("default-user/chats/Alice");
+        fs::create_dir_all(&claims_dir).unwrap();
+        fs::create_dir_all(&alice_dir).unwrap();
+
+        let full_bytes = b"full-migrated-chat-contents-for-fuse-recovery";
+
+        // 1. Truncated prefix + `.copying` marker -> recovers full file and removes claim artifacts.
+        let trunc_target = alice_dir.join("trunc.jsonl");
+        fs::write(&trunc_target, &full_bytes[..12]).unwrap();
+        fs::write(claims_dir.join("trunc.claim"), full_bytes).unwrap();
+        write_claim_metadata_durable(
+            &claims_dir.join("trunc.json"),
+            "default-user/chats/Alice/trunc.jsonl",
+        )
+        .unwrap();
+        write_synced_copying_marker(&claims_dir.join("trunc.copying")).unwrap();
+
+        // 2. Zero-byte target + `.copying` marker -> recovers full file cleanly.
+        let empty_target = alice_dir.join("empty.jsonl");
+        fs::write(&empty_target, b"").unwrap();
+        fs::write(claims_dir.join("empty.claim"), full_bytes).unwrap();
+        write_claim_metadata_durable(
+            &claims_dir.join("empty.json"),
+            "default-user/chats/Alice/empty.jsonl",
+        )
+        .unwrap();
+        write_synced_copying_marker(&claims_dir.join("empty.copying")).unwrap();
+
+        // 3. External shorter non-prefix file + `.copying` marker -> MUST conflict & preserve untouched!
+        let ext_claim_bytes = b"original-claimed-bytes-longer-payload";
+        let ext_new_bytes = b"external-new!";
+        let ext_target = alice_dir.join("ext.jsonl");
+        fs::write(&ext_target, ext_new_bytes).unwrap();
+        fs::write(claims_dir.join("ext.claim"), ext_claim_bytes).unwrap();
+        write_claim_metadata_durable(
+            &claims_dir.join("ext.json"),
+            "default-user/chats/Alice/ext.jsonl",
+        )
+        .unwrap();
+        write_synced_copying_marker(&claims_dir.join("ext.copying")).unwrap();
+
+        // 4. Orphan `.copying` without `.claim` or `.json` -> cleaned up without conflict.
+        write_synced_copying_marker(&claims_dir.join("orphan.copying")).unwrap();
+
+        let err = cleanup_migrated_files_strict(root, &[])
+            .expect_err("external non-prefix target must still surface conflict");
+        let msg = err.to_string();
+        assert!(msg.contains("default-user/chats/Alice/ext.jsonl"), "{msg}");
+        assert!(!msg.contains("trunc.jsonl"), "{msg}");
+        assert!(!msg.contains("empty.jsonl"), "{msg}");
+        assert!(!msg.contains("orphan.copying"), "{msg}");
+
+        assert_eq!(fs::read(&trunc_target).unwrap(), full_bytes);
+        assert!(!claims_dir.join("trunc.claim").exists());
+        assert!(!claims_dir.join("trunc.json").exists());
+        assert!(!claims_dir.join("trunc.copying").exists());
+
+        assert_eq!(fs::read(&empty_target).unwrap(), full_bytes);
+        assert!(!claims_dir.join("empty.claim").exists());
+        assert!(!claims_dir.join("empty.json").exists());
+        assert!(!claims_dir.join("empty.copying").exists());
+
+        assert!(!claims_dir.join("orphan.copying").exists());
+
+        assert_eq!(fs::read(&ext_target).unwrap(), ext_new_bytes);
+        assert_eq!(
+            fs::read(claims_dir.join("ext.claim")).unwrap(),
+            ext_claim_bytes
+        );
+        assert!(claims_dir.join("ext.json").exists());
     }
 }

@@ -626,14 +626,15 @@ impl ContextCompilerService {
     /// Commits updated timed WorldInfo state (`sticky`/`cooldown`) produced by a standalone
     /// scan back to the chat's authoritative state version tree.
     ///
-    /// Returns `Ok(false)` without touching SQLite when `next_timed_state` is unchanged.
+    /// Returns `Ok((false, None))` without touching SQLite when `next_timed_state` is unchanged;
+    /// otherwise returns `Ok((committed, chat_revision))`.
     pub async fn commit_standalone_timed_world_info(
         &self,
         ctx: &StandaloneTimedWorldInfoContext,
         next_timed_state: TimedWorldInfoState,
-    ) -> Result<bool, ApplicationError> {
+    ) -> Result<(bool, Option<i64>), ApplicationError> {
         if next_timed_state == ctx.effective_state.scene_working_set.timed_world_info {
-            return Ok(false);
+            return Ok((false, None));
         }
         let mut next_scene_working_set = ctx.effective_state.scene_working_set.clone();
         next_scene_working_set.timed_world_info = next_timed_state;
@@ -647,7 +648,7 @@ impl ContextCompilerService {
                 None,
             )
             .await?;
-        Ok(outcome.state.is_some())
+        Ok((outcome.state.is_some(), outcome.chat_revision))
     }
 
     async fn load_chat_character(

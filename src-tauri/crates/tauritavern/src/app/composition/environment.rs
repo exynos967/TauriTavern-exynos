@@ -25,4 +25,6 @@ pub(crate) struct HostEnvironment {
     pub(crate) pairing_approval: Arc<dyn PairingApproval>,
     pub(crate) local_model_download_events: Arc<dyn LocalModelDownloadEventPublisher>,
     pub(crate) startup_status: Arc<dyn Fn(&str) + Send + Sync>,
+    pub(crate) chat_projection_revision_observer:
+        Arc<dyn Fn(tt_domain::models::agent::AgentChatRef, i64) + Send + Sync>,
 }

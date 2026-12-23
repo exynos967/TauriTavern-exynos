@@ -270,7 +270,26 @@ async fn agent_workspace_commit_ejs_side_effects_survive_workspace_finish_with_a
     };
 
     // === Verify Run 1 (no persist/ edits, 2 commits) ===
-    let (_run1_id, meta1) = run_and_resolve("run1", s0.state_id.clone(), 1).await;
+    let (run1_id, meta1) = run_and_resolve("run1", s0.state_id.clone(), 1).await;
+    let run1_events = read_agent_events(&fixture.agent_repository, &run1_id).await;
+    let side_effect_events: Vec<_> = run1_events
+        .iter()
+        .filter(|e| e.event_type == "output_side_effects_applied")
+        .collect();
+    assert_eq!(side_effect_events.len(), 2);
+    let expected_chat_ref = serde_json::to_value(&chat_ref).expect("chat_ref json");
+    for ev in side_effect_events {
+        assert_eq!(
+            ev.payload["chatRef"], expected_chat_ref,
+            "output_side_effects_applied must carry chatRef: {:?}",
+            ev.payload
+        );
+        assert!(
+            ev.payload["chatRevision"].as_i64().is_some_and(|r| r >= 2),
+            "output_side_effects_applied must carry updated chatRevision >= 2: {:?}",
+            ev.payload
+        );
+    }
     let state1_id = meta1["stateId"].as_str().expect("run1 stateId").to_string();
     assert_eq!(meta1["changeCount"], json!(0));
     assert_eq!(meta1["messageVars"]["tag"], json!("step1"));
@@ -1209,5 +1228,582 @@ async fn character_delete_sql_failure_leaves_row_and_avatar_png_untouched() {
             .await
             .is_ok(),
         "SQLite character row must remain intact after rolled-back delete"
+    );
+}
+
+#[tokio::test]
+async fn native_chat_mutations_return_authoritative_chat_revision_preventing_false_conflicts() {
+    use tt_application::services::context_compiler_service::CompileChatContextInput;
+    use tt_contracts::chat::{AppendChatMessageRequest, ChatTarget, UpdateChatMessageRequest};
+    use tt_contracts::tavern_helper::{
+        TavernChatMessagePatchDto, TavernCreateChatMessageDto, TavernVariableOptionDto,
+        TavernVariableScopeDto,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()));
+
+    let char_name = "RevSyncHero";
+    let chat_file = "rev_sync_story";
+    let stable_id = "rev-sync-integrity-1";
+    save_test_character(&fixture.character_repository, char_name, "", json!({})).await;
+
+    let chat_ref = AgentChatRef::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let target = ChatTarget::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let commit_target = ChatCommitTarget::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+
+    // Seed initial chat via SqliteChatRepository (rev 1).
+    let initial_jsonl = format!(
+        "{}\n{}",
+        json!({
+            "user_name": "User",
+            "character_name": char_name,
+            "chat_metadata": { "integrity": stable_id }
+        }),
+        json!({
+            "name": "User",
+            "is_user": true,
+            "is_system": false,
+            "mes": "Hello",
+            "swipes": ["Hello"],
+            "swipe_id": 0,
+            "extra": {}
+        })
+    );
+    let begin = fixture
+        .chat_repository
+        .begin(
+            commit_target,
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+        )
+        .await
+        .expect("begin seed chat");
+    fixture
+        .chat_repository
+        .append(&begin.session_id, 0, initial_jsonl.as_bytes())
+        .await
+        .expect("append seed chat");
+    let (_target, _projection, mut tracked_rev) = fixture
+        .chat_repository
+        .finish_with_revision(&begin.session_id, initial_jsonl.len() as u64)
+        .await
+        .expect("finish seed chat");
+    assert_eq!(tracked_rev, 1);
+
+    // 1. Native compile_chat_context mutating a chat variable via EJS bumps chats.revision.
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            chat_ref: Some(chat_ref.clone()),
+            stable_chat_id: stable_id.to_string(),
+            inline_preset: Some(json!({
+                "openai_max_context": 8192,
+                "prompts": [{ "identifier": "main", "content": "<% setvar('turn_flag', 'compiled') %>System" }]
+            })),
+            evaluate_ejs: true,
+            include_world_info: false,
+            ..Default::default()
+        })
+        .await
+        .expect("compile chat context");
+    let compile_commit = fixture
+        .compiled_turn_coordinator
+        .commit_compiled_context_state_and_scopes(stable_id, false, &compiled)
+        .await
+        .expect("commit compiled state");
+    let rev_after_compile = compile_commit
+        .state_commit
+        .chat_revision
+        .expect("compile commit must return updated chats.revision");
+    assert_eq!(rev_after_compile, tracked_rev + 1);
+
+    // Stale pre-compile revision fails fast with Conflict; reconciled revision succeeds cleanly.
+    let reply_json = json!({
+        "name": char_name,
+        "is_user": false,
+        "is_system": false,
+        "mes": "Reply 1",
+        "swipes": ["Reply 1"],
+        "swipe_id": 0,
+        "extra": {}
+    })
+    .to_string();
+    let stale_err = fixture
+        .chat_repository
+        .append_chat_message(AppendChatMessageRequest {
+            target: target.clone(),
+            message_json: reply_json.clone(),
+            metadata_json: None,
+            expected_revision: tracked_rev,
+        })
+        .await
+        .expect_err("stale revision before compile reconciliation must conflict");
+    assert!(matches!(stale_err, DomainError::Conflict(_)));
+
+    tracked_rev = rev_after_compile;
+    let appended = fixture
+        .chat_repository
+        .append_chat_message(AppendChatMessageRequest {
+            target: target.clone(),
+            message_json: reply_json,
+            metadata_json: None,
+            expected_revision: tracked_rev,
+        })
+        .await
+        .expect("append with reconciled revision after compile succeeds");
+    assert_eq!(appended.revision, tracked_rev + 1);
+    tracked_rev = appended.revision;
+
+    // 2. Output side effects on tail message bump chats.revision and return it.
+    let side = fixture
+        .prompt_template_service
+        .apply_output_side_effects(OutputSideEffectRequestDto {
+            character_name: Some(char_name.to_string()),
+            active_character_id: None,
+            active_character_name: None,
+            chat_file: Some(chat_file.to_string()),
+            group_id: None,
+            stable_chat_id: stable_id.to_string(),
+            message_index: 1,
+            swipe_id: 0,
+            content: "<% setvar('after_reply', 1) %>Reply 1".to_string(),
+            parent_state_id: compile_commit.state_commit.state.map(|s| s.state_id),
+            run_id: None,
+            user_name: Some("User".to_string()),
+            preset_name: None,
+            active_world_books: vec![],
+            base_message_vars: None,
+        })
+        .await
+        .expect("apply output side effects");
+    let rev_after_side = side
+        .chat_revision
+        .expect("apply_output_side_effects must return updated chats.revision");
+    assert_eq!(rev_after_side, tracked_rev + 1);
+    tracked_rev = rev_after_side;
+
+    // 3. Backend-owned TavernHelper projection mutations (variables, chat worldbook, variable-only
+    //    slash) all return updated chats.revision so frontend optimistic locking stays in sync.
+    let ctx = TavernChatContextDto {
+        chat_ref: Some(chat_ref.clone()),
+        stable_chat_id: Some(stable_id.to_string()),
+        character_id: Some(char_name.to_string()),
+        character_name: Some(char_name.to_string()),
+        ..Default::default()
+    };
+
+    let mut var_map = Map::new();
+    var_map.insert("th_var".to_string(), json!("ok"));
+    let var_res = th
+        .replace_variables(
+            &ctx,
+            var_map,
+            &TavernVariableOptionDto {
+                scope: TavernVariableScopeDto::Chat,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tavern_helper replace_variables");
+    assert_eq!(var_res.chat_revision, Some(tracked_rev + 1));
+    tracked_rev = var_res.chat_revision.unwrap();
+
+    let ensure_res = th
+        .get_or_create_chat_worldbook(&ctx, Some("CreatedLore".to_string()))
+        .await
+        .expect("tavern_helper get_or_create_chat_worldbook");
+    assert_eq!(ensure_res.name, "CreatedLore");
+    assert_eq!(ensure_res.chat_revision, Some(tracked_rev + 1));
+    tracked_rev = ensure_res.chat_revision.unwrap();
+
+    let ensure_noop = th
+        .get_or_create_chat_worldbook(&ctx, Some("IgnoredLore".to_string()))
+        .await
+        .expect("tavern_helper get_or_create_chat_worldbook idempotent");
+    assert_eq!(ensure_noop.name, "CreatedLore");
+    assert_eq!(ensure_noop.chat_revision, None);
+
+    let rebind_res = th
+        .rebind_chat_worldbook(&ctx, Some("BoundLore".to_string()))
+        .await
+        .expect("tavern_helper rebind_chat_worldbook");
+    assert_eq!(rebind_res.chat_revision, Some(tracked_rev + 1));
+    tracked_rev = rebind_res.chat_revision.unwrap();
+
+    let slash_var_res = th
+        .trigger_slash(&ctx, "/setvar key=slash_var 42")
+        .await
+        .expect("tavern_helper trigger_slash /setvar");
+    assert!(!slash_var_res.mutated_chat);
+    assert_eq!(slash_var_res.chat_revision, Some(tracked_rev + 1));
+    tracked_rev = slash_var_res.chat_revision.unwrap();
+
+    // Granular update with the reconciled `tracked_rev` succeeds with zero 409 Conflict!
+    let final_update = fixture
+        .chat_repository
+        .update_chat_message(UpdateChatMessageRequest {
+            target: target.clone(),
+            msg_idx: 1,
+            message_json: json!({
+                "name": char_name,
+                "is_user": false,
+                "is_system": false,
+                "mes": "Final reconciled edit",
+                "swipes": ["Final reconciled edit"],
+                "swipe_id": 0,
+                "extra": {}
+            })
+            .to_string(),
+            metadata_json: None,
+            expected_revision: tracked_rev,
+        })
+        .await
+        .expect("granular update with reconciled revision succeeds");
+    assert!(final_update.revision > tracked_rev);
+    tracked_rev = final_update.revision;
+
+    // 4. Unsynced chat_messages CRUD and `mutated_chat == true` slash pipelines intentionally omit
+    //    `chat_revision` so stale frontend writers fail fast with Conflict rather than clobbering
+    //    script-written messages.
+    let updated_msgs = th
+        .set_chat_messages(
+            &ctx,
+            vec![TavernChatMessagePatchDto {
+                message_id: 1,
+                message: Some("Edited via TH".to_string()),
+                name: None,
+                role: None,
+                is_hidden: None,
+                swipe_id: None,
+                swipes: None,
+                extra: None,
+            }],
+        )
+        .await
+        .expect("tavern_helper set_chat_messages");
+    assert_eq!(updated_msgs.len(), 1);
+    assert_eq!(updated_msgs[0].message, "Edited via TH");
+
+    let created_msgs = th
+        .create_chat_messages(
+            &ctx,
+            vec![TavernCreateChatMessageDto {
+                role: "user".to_string(),
+                name: Some("User".to_string()),
+                message: "Created via TH".to_string(),
+                is_hidden: false,
+                insert_at: None,
+                extra: None,
+            }],
+        )
+        .await
+        .expect("tavern_helper create_chat_messages");
+    assert_eq!(created_msgs.len(), 1);
+    assert_eq!(created_msgs[0].message, "Created via TH");
+
+    let deleted_count = th
+        .delete_chat_messages(&ctx, vec![2])
+        .await
+        .expect("tavern_helper delete_chat_messages");
+    assert_eq!(deleted_count, 1);
+
+    let slash_send_res = th
+        .trigger_slash(&ctx, "/setvar key=mixed_var 1 | /send SlashMsg")
+        .await
+        .expect("tavern_helper trigger_slash /send");
+    assert!(slash_send_res.mutated_chat);
+    assert_eq!(
+        slash_send_res.chat_revision, None,
+        "trigger_slash with mutated_chat == true must suppress chat_revision"
+    );
+
+    let unsynced_conflict = fixture
+        .chat_repository
+        .update_chat_message(UpdateChatMessageRequest {
+            target,
+            msg_idx: 1,
+            message_json: json!({
+                "name": char_name,
+                "is_user": false,
+                "is_system": false,
+                "mes": "Stale overwrite attempt",
+                "swipes": ["Stale overwrite attempt"],
+                "swipe_id": 0,
+                "extra": {}
+            })
+            .to_string(),
+            metadata_json: None,
+            expected_revision: tracked_rev,
+        })
+        .await
+        .expect_err("stale revision after unsynced message CRUD must fail fast with Conflict");
+    assert!(matches!(unsynced_conflict, DomainError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn chat_projection_revision_observer_and_outbox_retry_handle_partial_failures_safely() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    let char_name = "PartialRevHero";
+    let chat_file = "partial_rev.jsonl";
+    let stable_id = "stable-partial-rev";
+    save_test_character(&fixture.character_repository, char_name, "", json!({})).await;
+    save_test_chat_with_integrity(
+        &fixture.chat_repository,
+        char_name,
+        chat_file,
+        stable_id,
+        vec![
+            ChatMessage::user("User", "Turn 0"),
+            ChatMessage::character(char_name, "Turn 1"),
+        ],
+    )
+    .await;
+
+    let chat_ref = AgentChatRef::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let commit_target = ChatCommitTarget::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let (_reader, initial_rev) = fixture
+        .chat_repository
+        .open_payload_jsonl_with_revision(commit_target)
+        .await
+        .expect("read initial chat revision");
+
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<(AgentChatRef, i64)>::new()));
+    let observed_for_cb = Arc::clone(&observed);
+    let observed_coordinator = Arc::new(
+        HostVariableScopeCoordinator::new().with_chat_projection_revision_observer(Arc::new(
+            move |target_ref, rev| {
+                observed_for_cb.lock().unwrap().push((target_ref, rev));
+            },
+        )),
+    );
+
+    // 1. `apply_output_side_effects` partial auxiliary failure notifies observer immediately,
+    //    and `AlreadyApplied` outbox retry recovers the committed `chat_revision`.
+    let flaky_char_repo = Arc::new(
+        FaultInjectingCharacterRepo::new(fixture.character_repository.clone())
+            .with_fail_write_card(1, "Simulated transient character card I/O failure"),
+    );
+    let flaky_tpl_svc = build_test_prompt_template_service(
+        &fixture,
+        fixture.world_info_repository.clone(),
+        flaky_char_repo,
+        fixture.preset_repository.clone(),
+    )
+    .with_host_scope_coordinator(observed_coordinator.clone());
+
+    let outbox_req = default_output_side_effect_request(
+        char_name,
+        chat_file,
+        stable_id,
+        1,
+        "<% setvar('chat_p1', 1); setvar('char_p1', 2, { scope: 'character' }); %>Recovered",
+    );
+
+    let err_attempt1 = flaky_tpl_svc
+        .apply_output_side_effects(outbox_req.clone())
+        .await
+        .expect_err("attempt 1 must fail on character card write after SQLite commit");
+    assert!(err_attempt1.to_string().contains("Simulated transient"));
+    let expected_rev_after_side = initial_rev + 1;
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(chat_ref.clone(), expected_rev_after_side)],
+        "partial aux failure must notify chat_projection_revision_observer with committed revision"
+    );
+
+    observed.lock().unwrap().clear();
+    let recovered = flaky_tpl_svc
+        .apply_output_side_effects(outbox_req.clone())
+        .await
+        .expect("AlreadyApplied retry drains pending character outbox");
+    assert!(recovered.applied);
+    assert_eq!(
+        recovered.chat_revision,
+        Some(expected_rev_after_side),
+        "AlreadyApplied outbox retry must recover committed chat_revision"
+    );
+
+    let replayed = flaky_tpl_svc
+        .apply_output_side_effects(outbox_req)
+        .await
+        .expect("third call after outbox drain is pure idempotent no-op");
+    assert!(!replayed.applied);
+    assert_eq!(replayed.chat_revision, None);
+
+    // 2. `trigger_slash` partial failure after `/setvar` (backend projection only) notifies observer.
+    let th = build_test_tavern_helper(&fixture, Arc::new(RecordingChatCompletionRepo::new()))
+        .with_host_scope_coordinator(observed_coordinator);
+    let ctx = TavernChatContextDto {
+        chat_ref: Some(chat_ref.clone()),
+        stable_chat_id: Some(stable_id.to_string()),
+        character_id: Some(char_name.to_string()),
+        character_name: Some(char_name.to_string()),
+        ..Default::default()
+    };
+
+    observed.lock().unwrap().clear();
+    let partial_slash_err = th
+        .trigger_slash(&ctx, "/setvar key=partial 1 | /getwi")
+        .await
+        .expect_err("/getwi without file= must fail validation");
+    assert!(
+        matches!(partial_slash_err, ApplicationError::ValidationError(_)),
+        "expected ValidationError, got: {partial_slash_err:?}"
+    );
+    let expected_rev_after_slash = expected_rev_after_side + 1;
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(chat_ref.clone(), expected_rev_after_slash)],
+        "trigger_slash partial failure after /setvar must notify observer with committed revision"
+    );
+
+    // 3. `trigger_slash` partial failure AFTER `/send` (`mutated_chat == true`) must NOT notify
+    //    `chat_projection_revision_observer` regardless of stage order.
+    observed.lock().unwrap().clear();
+    let send_then_fail = th
+        .trigger_slash(
+            &ctx,
+            "/setvar key=before_send 1 | /send UnsyncedMsg | /getwi",
+        )
+        .await
+        .expect_err("partial failure after /send must return error");
+    assert!(matches!(
+        send_then_fail,
+        ApplicationError::ValidationError(_)
+    ));
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "partial failure after /send must NOT notify chat_projection_revision_observer"
+    );
+
+    let send_var_then_fail = th
+        .trigger_slash(
+            &ctx,
+            "/send UnsyncedMsg2 | /setvar key=after_send 1 | /getwi",
+        )
+        .await
+        .expect_err("partial failure after /send + /setvar must return error");
+    assert!(matches!(
+        send_var_then_fail,
+        ApplicationError::ValidationError(_)
+    ));
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "partial failure with mutated_chat == true must NEVER notify chat_projection_revision_observer"
+    );
+
+    // 4. R10-P0: `/send ... | /gen` when `/gen` fails AFTER primary SQLite commit (missing API
+    //    key -> Unauthorized during execute_prepared_generation) MUST suppress the observer, while
+    //    standalone `/gen` (without `mutated_chat`) notifies the observer cleanly.
+    let gen_preset = "SlashGenPartialPreset";
+    let gen_preset_doc = JsonDocument::from_serialize(&json!({
+        "prompts": [
+            {
+                "identifier": "main",
+                "role": "system",
+                "content": "<% setvar('gen_bump', String(Number(getvar('gen_bump') || 0) + 1)) %>Gen system",
+                "enabled": true
+            },
+            { "identifier": "chatHistory", "marker": true, "enabled": true }
+        ],
+        "prompt_order": [{
+            "character_id": 100001,
+            "order": [
+                { "identifier": "main", "enabled": true },
+                { "identifier": "chatHistory", "enabled": true }
+            ]
+        }]
+    }))
+    .expect("gen preset doc");
+    fixture
+        .preset_repository
+        .save_preset(gen_preset, &PresetType::OpenAI, gen_preset_doc)
+        .await
+        .expect("save gen preset");
+
+    let gen_ctx = TavernChatContextDto {
+        preset_name: Some(gen_preset.to_string()),
+        ..ctx.clone()
+    };
+
+    // 4a. `/send ... | /gen` fails in execute_prepared_generation -> ZERO observer notifications!
+    observed.lock().unwrap().clear();
+    let (_r, rev_before_send_gen) = fixture
+        .chat_repository
+        .open_payload_jsonl_with_revision(ChatCommitTarget::Character {
+            character_id: char_name.to_string(),
+            file_name: chat_file.to_string(),
+        })
+        .await
+        .expect("read rev before /send | /gen");
+    let send_gen_err = th
+        .trigger_slash(&gen_ctx, "/send UnsyncedBeforeGen | /gen")
+        .await
+        .expect_err("/gen without OpenAI key must fail after primary state commit");
+    assert!(
+        matches!(send_gen_err, ApplicationError::ValidationError(_)),
+        "expected ValidationError from missing API key, got: {send_gen_err:?}"
+    );
+    let (_r, rev_after_send_gen) = fixture
+        .chat_repository
+        .open_payload_jsonl_with_revision(ChatCommitTarget::Character {
+            character_id: char_name.to_string(),
+            file_name: chat_file.to_string(),
+        })
+        .await
+        .expect("read rev after /send | /gen");
+    assert!(
+        rev_after_send_gen >= rev_before_send_gen + 2,
+        "both /send and /gen primary state commit must have bumped SQLite revision"
+    );
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "R10-P0: /send | /gen failure MUST NOT bypass !mutated_chat gate via observer"
+    );
+
+    // 4b. Standalone `/gen` (mutated_chat == false) failing after primary commit notifies observer.
+    observed.lock().unwrap().clear();
+    let standalone_gen_err = th
+        .trigger_slash(&gen_ctx, "/gen")
+        .await
+        .expect_err("standalone /gen without OpenAI key must fail after primary state commit");
+    assert!(
+        matches!(standalone_gen_err, ApplicationError::ValidationError(_)),
+        "expected ValidationError from missing API key, got: {standalone_gen_err:?}"
+    );
+    let (_r, rev_after_standalone_gen) = fixture
+        .chat_repository
+        .open_payload_jsonl_with_revision(ChatCommitTarget::Character {
+            character_id: char_name.to_string(),
+            file_name: chat_file.to_string(),
+        })
+        .await
+        .expect("read rev after standalone /gen");
+    assert_eq!(rev_after_standalone_gen, rev_after_send_gen + 1);
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(chat_ref, rev_after_standalone_gen)],
+        "standalone /gen failure after primary commit must notify observer"
     );
 }

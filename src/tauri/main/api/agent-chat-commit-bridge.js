@@ -29,6 +29,7 @@ import {
     trackCommitReasoningEvent,
 } from './agent-chat-commit-reasoning.js';
 import { CHAT_COMMIT_REASON } from '../../../scripts/chat-payload-transport.js';
+import { advanceActiveChatRevision } from '../../../scripts/tauri/chat/commit.js';
 import { finishHostPresentation } from './agent-chat-presentation-checkpoint.js';
 import {
     applyLiveProjectionUpdate,
@@ -180,6 +181,14 @@ export function attachHostCommitBridge({
     };
     const stop = subscribe(normalizedRunId, (event) => {
         trackCommitReasoningEvent(state.reasoning, event);
+        if (event?.type === 'output_side_effects_applied') {
+            const payload = asPayloadRecord(event?.payload);
+            const target = payload.chatRef ?? state.chatRef;
+            if (target && typeof target === 'object' && payload.chatRevision != null) {
+                advanceActiveChatRevision(target, payload.chatRevision);
+            }
+            return;
+        }
         if (event?.type === 'chat_commit_requested') {
             state.pendingMutation = handleChatCommitRequested({
                 state,

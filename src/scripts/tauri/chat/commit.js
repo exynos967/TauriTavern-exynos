@@ -39,15 +39,38 @@ function isValidRevision(revision) {
     return Number.isSafeInteger(revision) && revision >= 0;
 }
 
+function normalizeRevisionCharacterId(value) {
+    return String(value ?? '').trim().replace(/\.png$/i, '');
+}
+
+function normalizeRevisionStem(value) {
+    return stripJsonl(String(value ?? '').trim());
+}
+
 function revisionKeyForTarget(target) {
     if (!target || typeof target !== 'object') return null;
     if (target.kind === 'group') {
-        return JSON.stringify(['group', stripJsonl(target.chatId)]);
+        const chatId = normalizeRevisionStem(target.chatId);
+        return chatId ? JSON.stringify(['group', chatId]) : null;
     }
     if (target.kind === 'character') {
-        return JSON.stringify(['character', String(target.characterId ?? ''), stripJsonl(target.fileName)]);
+        const characterId = normalizeRevisionCharacterId(target.characterId);
+        const fileName = normalizeRevisionStem(target.fileName);
+        return characterId && fileName ? JSON.stringify(['character', characterId, fileName]) : null;
     }
     return null;
+}
+
+/**
+ * Returns true when `a` and `b` identify the same canonical chat revision target.
+ * @param {object | null | undefined} a
+ * @param {object | null | undefined} b
+ * @returns {boolean}
+ */
+export function isSameRevisionTarget(a, b) {
+    const keyA = revisionKeyForTarget(a);
+    const keyB = revisionKeyForTarget(b);
+    return Boolean(keyA && keyB && keyA === keyB);
 }
 
 /**
@@ -62,7 +85,25 @@ function createRevisionSessionHandle(sessionState) {
         targetKey: sessionState.targetKey,
         getExpectedRevision: () => sessionState.revision,
         advanceRevision: (nextRevision) => {
-            sessionState.revision = isValidRevision(nextRevision) ? nextRevision : undefined;
+            const validNext = isValidRevision(nextRevision) ? nextRevision : undefined;
+            sessionState.revision = validNext;
+            // If an explicit overwrite recovery succeeded on a handle detached by
+            // `advanceActiveChatRevision`, advance the active baseline without
+            // mutating any intermediate queued handle's closed-over state object.
+            if (
+                validNext !== undefined
+                && activeChatSession
+                && activeChatSession !== sessionState
+                && activeChatSession.sessionToken === sessionState.sessionToken
+                && activeChatSession.targetKey === sessionState.targetKey
+                && (activeChatSession.revision === undefined || validNext > activeChatSession.revision)
+            ) {
+                activeChatSession = {
+                    targetKey: activeChatSession.targetKey,
+                    revision: validNext,
+                    sessionToken: activeChatSession.sessionToken,
+                };
+            }
         },
     });
 }
@@ -206,6 +247,33 @@ export function reconcileActiveChatRevision(target, nextRevision) {
     const key = revisionKeyForTarget(target);
     if (!key || activeChatSession.targetKey !== key) return false;
     activeChatSession.revision = isValidRevision(nextRevision) ? nextRevision : undefined;
+    return true;
+}
+
+/**
+ * Monotonically advances `activeChatSession.revision` after an in-process native Rust
+ * write (`compile_chat_context`, `apply_output_side_effects`, `world_info_engine_handle`,
+ * `tavern_helper_handle`) bumps `chats.revision` in SQLite. Ignores missing/non-positive
+ * revisions and never regresses a newer tracked revision.
+ * @param {object | null | undefined} target
+ * @param {unknown} nextRevision
+ * @returns {boolean}
+ */
+export function advanceActiveChatRevision(target, nextRevision) {
+    if (!activeChatSession || !isValidRevision(nextRevision) || nextRevision < 1) return false;
+    const key = revisionKeyForTarget(target);
+    if (!key || activeChatSession.targetKey !== key) return false;
+    if (activeChatSession.revision === undefined || nextRevision > activeChatSession.revision) {
+        // Replace `activeChatSession` instead of mutating in place so pre-captured
+        // queued `revisionSession` handles stay pinned to their pre-write revision
+        // (cannot penetrate SQLite CAS), while preserving `sessionToken` so a 409
+        // still routes to conflict recovery for the active chat.
+        activeChatSession = {
+            targetKey: activeChatSession.targetKey,
+            revision: nextRevision,
+            sessionToken: activeChatSession.sessionToken,
+        };
+    }
     return true;
 }
 

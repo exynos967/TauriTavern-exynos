@@ -428,7 +428,11 @@ impl AgentRuntimeService {
                                 "stateId": outcome.state_id,
                                 "idempotencyKey": outcome.idempotency_key,
                                 "mutationCount": outcome.mutations.len(),
+                                "chatRef": &chat_target.chat_ref,
                             });
+                            if let Some(chat_revision) = outcome.chat_revision {
+                                payload["chatRevision"] = json!(chat_revision);
+                            }
                             if message_vars_mutated {
                                 payload["messageVars"] =
                                     serde_json::Value::Object(outcome.next_message_vars);

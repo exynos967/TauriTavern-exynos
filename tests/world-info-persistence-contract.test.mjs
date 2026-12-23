@@ -1154,3 +1154,187 @@ test('reconcileExternalWorldInfoWrite invalidates cache, clears conflict, and ad
         persistence.discardWorldInfoDocument(bookName);
     }
 });
+
+test('P1 worldInfoCache clean LRU bounds idle books, protects dirty/conflicted/prefetch entries, and detaches post-commit cache snapshots', async () => {
+    const allNames = [];
+    const remote = new Map();
+    const readCounts = new Map();
+    const fullCommits = [];
+
+    const registerBook = (name, extraEntries = {}) => {
+        allNames.push(name);
+        remote.set(name, {
+            revision: 1,
+            data: {
+                entries: {
+                    0: { uid: 0, key: [name], content: `${name}-v1` },
+                    ...extraEntries,
+                },
+            },
+        });
+    };
+
+    for (let i = 1; i <= 20; i++) {
+        registerBook(`LruBook_${String(i).padStart(2, '0')}`);
+    }
+    registerBook('DirtyProtectedBook');
+    registerBook('ConflictedProtectedBook');
+    registerBook('LazyBaselineBook', {
+        1: { uid: 1, key: ['sibling'], content: 'sibling-v1' },
+    });
+    for (let i = 1; i <= 20; i++) {
+        registerBook(`PrefetchBook_${String(i).padStart(2, '0')}`);
+    }
+
+    installInvokeMock({
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            readCounts.set(dto.name, (readCounts.get(dto.name) ?? 0) + 1);
+            const state = remote.get(dto.name);
+            return state ? { bytes: encodeJson(state.data), revision: state.revision } : null;
+        }),
+        ...createByteCommitHandlers('world_info', ({ metadata, text }) => {
+            const { name, data } = JSON.parse(text);
+            fullCommits.push({ name, expectedRevision: metadata?.expectedRevision, data: structuredClone(data) });
+            const state = remote.get(name);
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== state.revision) {
+                throw { Conflict: `Conflict on ${name}: expected ${metadata.expectedRevision}, current ${state.revision}` };
+            }
+            state.data = structuredClone(data);
+            state.revision += 1;
+            return { revision: state.revision };
+        }),
+        world_info_engine_handle: ({ request }) => {
+            throw { Unsupported: `Legacy host fallback for ${request.action}` };
+        },
+    });
+
+    try {
+        // 1. Clean LRU caps clean entries at 16, refreshes recency on hit, and transparently re-reads evicted books.
+        for (let i = 1; i <= 16; i++) {
+            await persistence.loadWorldInfo(`LruBook_${String(i).padStart(2, '0')}`);
+        }
+        assert.equal(persistence.worldInfoCache.size, 16);
+
+        // Touch LruBook_01 so LruBook_02 becomes the oldest clean entry.
+        const touched = await persistence.loadWorldInfo('LruBook_01');
+        assert.equal(touched.entries[0].content, 'LruBook_01-v1');
+        assert.equal(readCounts.get('LruBook_01'), 1);
+
+        // Loading 4 more books evicts LruBook_02..LruBook_05 while keeping LruBook_01 resident.
+        for (let i = 17; i <= 20; i++) {
+            await persistence.loadWorldInfo(`LruBook_${String(i).padStart(2, '0')}`);
+        }
+        assert.equal(persistence.worldInfoCache.size, 16);
+        assert.equal(persistence.worldInfoCache.has('LruBook_01'), true);
+        assert.equal(persistence.worldInfoCache.has('LruBook_02'), false);
+        assert.equal(persistence.worldInfoCache.has('LruBook_05'), false);
+        assert.equal(persistence.worldInfoCache.has('LruBook_06'), true);
+        assert.equal(persistence.worldInfoCache.has('LruBook_20'), true);
+
+        // Re-loading an evicted book transparently re-reads from IPC.
+        const reloaded = await persistence.loadWorldInfo('LruBook_02');
+        assert.equal(reloaded.entries[0].content, 'LruBook_02-v1');
+        assert.equal(readCounts.get('LruBook_02'), 2);
+        assert.equal(persistence.worldInfoCache.size, 16);
+
+        // 2. Dirty (pending) and conflicted books are NEVER evicted by clean LRU pressure.
+        const dirtyDoc = await persistence.loadWorldInfo('DirtyProtectedBook');
+        dirtyDoc.entries[0].content = 'dirty-unsaved';
+        await persistence.saveWorldInfo('DirtyProtectedBook', dirtyDoc, false);
+
+        await persistence.loadWorldInfo('ConflictedProtectedBook');
+        remote.get('ConflictedProtectedBook').revision = 9;
+        await assert.rejects(
+            () => persistence.saveWorldInfo(
+                'ConflictedProtectedBook',
+                { entries: { 0: { uid: 0, content: 'stale-conflict' } } },
+                true,
+            ),
+            (err) => persistence.isWorldInfoConflictError(err),
+        );
+        assert.equal(persistence.hasWorldInfoConflict('ConflictedProtectedBook'), true);
+
+        for (let i = 1; i <= 20; i++) {
+            await persistence.loadWorldInfo(`LruBook_${String(i).padStart(2, '0')}`);
+        }
+        assert.equal(persistence.worldInfoCache.has('DirtyProtectedBook'), true);
+        assert.equal(persistence.worldInfoCache.has('ConflictedProtectedBook'), true);
+        assert.equal(persistence.worldInfoCache.get('DirtyProtectedBook').entries[0].content, 'dirty-unsaved');
+        assert.equal(persistence.worldInfoCache.size, 18);
+
+        // 3. prefetchWorldInfos with >16 books keeps the entire batch resident while evicting older clean books.
+        const prefetchBatch = Array.from({ length: 20 }, (_, idx) => `PrefetchBook_${String(idx + 1).padStart(2, '0')}`);
+        await persistence.prefetchWorldInfos(prefetchBatch);
+        for (const name of prefetchBatch) {
+            assert.equal(persistence.worldInfoCache.has(name), true, `${name} must remain resident during prefetch batch`);
+        }
+        assert.equal(persistence.worldInfoCache.has('DirtyProtectedBook'), true);
+        assert.equal(persistence.worldInfoCache.has('ConflictedProtectedBook'), true);
+        assert.equal(persistence.worldInfoCache.has('LruBook_01'), false);
+
+        // 4. Lazy baseline + clean post-commit cache detachment:
+        //    - Idle loadWorldInfo + in-place mutation of two entries, saving only entry 0 via fallback,
+        //      must reconstruct from the lazily captured pre-mutation baseline (never leaking sibling edits).
+        //    - After clean drain, mutating the caller's object in place must NOT corrupt worldInfoCache.
+        const doc = await persistence.loadWorldInfo('LazyBaselineBook');
+        doc.entries[0].content = 'entry0-v2';
+        doc.entries[1].content = 'uncommitted-sibling-edit';
+        await persistence.saveWorldInfoEntry('LazyBaselineBook', doc, 0, true);
+
+        const firstFallback = fullCommits.filter((c) => c.name === 'LazyBaselineBook');
+        assert.equal(firstFallback.length, 1);
+        assert.equal(firstFallback[0].data.entries[0].content, 'entry0-v2');
+        assert.equal(firstFallback[0].data.entries[1].content, 'sibling-v1');
+
+        // Mutating the caller's object AFTER clean save drain must NOT mutate the cached committed snapshot.
+        doc.entries[0].content = 'caller-mutated-after-save';
+        const cachedAfterDrain = await persistence.loadWorldInfo('LazyBaselineBook');
+        assert.equal(cachedAfterDrain.entries[0].content, 'entry0-v2');
+        assert.equal(cachedAfterDrain.entries[1].content, 'sibling-v1');
+    } finally {
+        for (const name of allNames) {
+            persistence.discardWorldInfoDocument(name);
+        }
+    }
+});
+
+test('EventEmitter.listenerCount tracks on, once, makeFirst, makeLast, and removeListener accurately', async () => {
+    const { EventEmitter } = await import('../src/lib/eventemitter.js');
+    const previousLocalStorage = globalThis.localStorage;
+    globalThis.localStorage = { getItem: () => null };
+    try {
+        const emitter = new EventEmitter();
+        assert.equal(emitter.listenerCount('unregistered'), 0);
+
+        const a = () => {};
+        const b = () => {};
+        let onceFired = 0;
+
+        emitter.on('evt', a);
+        assert.equal(emitter.listenerCount('evt'), 1);
+
+        emitter.once('evt', () => {
+            onceFired += 1;
+        });
+        assert.equal(emitter.listenerCount('evt'), 2);
+
+        emitter.makeFirst('evt', b);
+        assert.equal(emitter.listenerCount('evt'), 3);
+
+        emitter.makeLast('evt', b);
+        assert.equal(emitter.listenerCount('evt'), 3);
+
+        await emitter.emit('evt');
+        assert.equal(onceFired, 1);
+        assert.equal(emitter.listenerCount('evt'), 2);
+
+        emitter.removeListener('evt', a);
+        assert.equal(emitter.listenerCount('evt'), 1);
+
+        emitter.removeListener('evt', b);
+        assert.equal(emitter.listenerCount('evt'), 0);
+    } finally {
+        if (previousLocalStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = previousLocalStorage;
+    }
+});

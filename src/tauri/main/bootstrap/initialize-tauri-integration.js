@@ -1,6 +1,7 @@
 // @ts-check
 
 import { getTauriTavernSettings, invoke, listen } from '../../../tauri-bridge.js';
+import { advanceActiveChatRevision } from '../../../scripts/tauri/chat/commit.js';
 import { initializeChatVirtualization } from '../services/chat-surface/chat-virtualization-state.js';
 import { installBackendErrorBridge } from './backend-error-bridge.js';
 import { installSyncAppliedBridge } from './sync-applied-bridge.js';
@@ -8,6 +9,7 @@ import { installSyncAppliedBridge } from './sync-applied-bridge.js';
 const TAURI_STARTUP_STATUS_EVENT = 'tauritavern-startup-status';
 const FRONTEND_STARTUP_STATUS_EVENT = 'tauritavern:startup-status';
 const STARTUP_BACKEND_STAGE_KEY = '__TAURITAVERN_STARTUP_BACKEND_STAGE__';
+const TAURI_CHAT_PROJECTION_REVISION_EVENT = 'chat:projection-revision-advanced';
 
 /**
  * @typedef {Window & {
@@ -55,6 +57,16 @@ export async function initializeTauriIntegration(
     if (perfEnabled) {
         safePerfMark('tt:tauri:init:sync-applied-bridge-ready');
     }
+
+    await listen(
+        TAURI_CHAT_PROJECTION_REVISION_EVENT,
+        (/** @type {{ payload?: { target?: unknown; chatRevision?: unknown } } | null | undefined} */ event) => {
+            const payload = event?.payload;
+            if (payload?.target && typeof payload.target === 'object' && payload.chatRevision != null) {
+                advanceActiveChatRevision(payload.target, payload.chatRevision);
+            }
+        },
+    );
 
     const startupWindow = /** @type {StartupStatusWindow} */ (window);
     const unlistenStartupStatus = await listen(

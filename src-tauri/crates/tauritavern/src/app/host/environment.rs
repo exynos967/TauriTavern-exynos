@@ -12,6 +12,9 @@ use crate::infrastructure::{sync_host, vector_host};
 use tt_adapter_http::HttpClientPool;
 use tt_adapter_storage_core::commit_stage::PageGeneration;
 
+pub(crate) const CHAT_PROJECTION_REVISION_ADVANCED_EVENT: &str =
+    "chat:projection-revision-advanced";
+
 pub(crate) fn host_environment(app_handle: &AppHandle) -> HostEnvironment {
     HostEnvironment {
         http_client_pool: app_handle.state::<Arc<HttpClientPool>>().inner().clone(),
@@ -33,6 +36,15 @@ pub(crate) fn host_environment(app_handle: &AppHandle) -> HostEnvironment {
             Arc::new(move |stage: &str| {
                 readiness.set_stage(stage);
                 let _ = app_handle.emit(STARTUP_STATUS_EVENT, stage);
+            })
+        },
+        chat_projection_revision_observer: {
+            let app_handle = app_handle.clone();
+            Arc::new(move |chat_ref, rev| {
+                let _ = app_handle.emit(
+                    CHAT_PROJECTION_REVISION_ADVANCED_EVENT,
+                    serde_json::json!({ "target": chat_ref, "chatRevision": rev }),
+                );
             })
         },
     }

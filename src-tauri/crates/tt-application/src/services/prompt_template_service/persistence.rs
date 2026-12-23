@@ -311,6 +311,9 @@ impl PromptTemplateService {
             })?;
         let recovered_transition = pending.settings_revision_transition.clone();
         let need_global_recovery = include_stored_global && pending.has_global_recovery();
+        let recovered_chat_revision = include_stored_global
+            .then_some(pending.chat_revision)
+            .flatten();
         let mut committed = Vec::new();
         let mut mutated_pending = false;
 
@@ -381,7 +384,7 @@ impl PromptTemplateService {
             pending.character_ops = None;
             pending.character = None;
             mutated_pending = true;
-            if pending.has_preset() || need_global_recovery {
+            if pending.has_preset() || need_global_recovery || recovered_chat_revision.is_some() {
                 let remaining = serde_json::to_string(&pending)
                     .map_err(|e| ApplicationError::InternalError(e.to_string()))?;
                 self.chat_state_service
@@ -448,7 +451,7 @@ impl PromptTemplateService {
             pending.preset_ops = None;
             pending.preset = None;
             mutated_pending = true;
-            if need_global_recovery {
+            if need_global_recovery || recovered_chat_revision.is_some() {
                 let remaining = serde_json::to_string(&pending)
                     .map_err(|e| ApplicationError::InternalError(e.to_string()))?;
                 self.chat_state_service
@@ -524,6 +527,7 @@ impl PromptTemplateService {
         // AND authoritative global recovery succeeded (P1-R6-07, P1-R7-07).
         if mutated_pending
             || need_global_recovery
+            || recovered_chat_revision.is_some()
             || !pending.completed_scopes.is_empty()
             || (!pending.has_character() && !pending.has_preset())
         {
@@ -535,6 +539,7 @@ impl PromptTemplateService {
             committed_scopes: committed,
             settings_revision_transition: effective_transition,
             global_variables: effective_globals,
+            chat_revision: recovered_chat_revision,
         })
     }
 }

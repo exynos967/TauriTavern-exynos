@@ -106,6 +106,7 @@ pub(super) async fn start_backend(app: &App<MockRuntime>, root: &Path) -> Result
         pairing_approval: Arc::new(Detached),
         local_model_download_events: Arc::new(Detached),
         startup_status: Arc::new(|_| {}),
+        chat_projection_revision_observer: Arc::new(|_, _| {}),
     };
     let state = AppState::new(environment, runtime_paths, startup_profile, sqlite_library)
         .await

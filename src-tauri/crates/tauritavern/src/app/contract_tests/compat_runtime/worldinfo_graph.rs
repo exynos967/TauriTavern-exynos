@@ -721,8 +721,8 @@ async fn worldbook_create_rejects_duplicate_and_concurrent_get_or_create_preserv
         th.get_or_create_chat_worldbook(&ctx, Some("ExistingChatLore".to_string())),
         th.get_or_create_chat_worldbook(&ctx, Some("ExistingChatLore".to_string())),
     );
-    assert_eq!(wb_a.unwrap(), "ExistingChatLore");
-    assert_eq!(wb_b.unwrap(), "ExistingChatLore");
+    assert_eq!(wb_a.unwrap().name, "ExistingChatLore");
+    assert_eq!(wb_b.unwrap().name, "ExistingChatLore");
     let preserved = th
         .get_lorebook_entries("ExistingChatLore", None)
         .await

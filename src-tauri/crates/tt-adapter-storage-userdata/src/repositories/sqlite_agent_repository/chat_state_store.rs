@@ -121,15 +121,17 @@ impl ChatStateRepository for SqliteAgentRepository {
                     }
                     None => (None, None),
                 };
-                let state = match prepared {
+                let (state, chat_revision) = match prepared {
                     Some(prepared) => {
                         let state = commit_version_in_tx(tx, prepared, false)?;
-                        if let Some(binding) = binding {
+                        let chat_revision = if let Some(binding) = binding {
                             tt_adapter_storage_core::SqliteChatRepository::bind_chat_state(
                                 tx, binding, &state,
-                            )?;
-                        }
-                        Some(state)
+                            )?
+                        } else {
+                            None
+                        };
+                        (Some(state), chat_revision)
                     }
                     None => {
                         if let Some(binding) = binding {
@@ -137,13 +139,14 @@ impl ChatStateRepository for SqliteAgentRepository {
                                 tx, binding,
                             )?;
                         }
-                        None
+                        (None, None)
                     }
                 };
                 Ok(ChatStateCommitOutcome {
                     state,
                     settings_revision_transition,
                     global_variables,
+                    chat_revision,
                 })
             })
             .await
@@ -303,11 +306,13 @@ impl ChatStateRepository for SqliteAgentRepository {
                 };
                 let committed = commit_version_in_tx(tx, prepared, true)?;
 
-                if let Some(binding) = commit.binding {
+                let chat_revision = if let Some(binding) = commit.binding {
                     tt_adapter_storage_core::SqliteChatRepository::bind_chat_state(
                         tx, binding, &committed,
-                    )?;
-                }
+                    )?
+                } else {
+                    None
+                };
 
                 // 4. Register the unique `(workspace_key, idempotency_key)` guard + optional
                 // recoverable auxiliary outbox payload (embedding any committed global transition
@@ -335,6 +340,12 @@ impl ChatStateRepository for SqliteAgentRepository {
                                     serde_json::Value::Object(globals.clone()),
                                 );
                             }
+                            if let Some(rev) = chat_revision {
+                                obj.insert(
+                                    "chatRevision".to_string(),
+                                    serde_json::Value::from(rev),
+                                );
+                            }
                         }
                         Some(val.to_string())
                     }
@@ -358,6 +369,7 @@ impl ChatStateRepository for SqliteAgentRepository {
                     state: committed,
                     settings_revision_transition,
                     global_variables,
+                    chat_revision,
                     pending_aux_json: stored_pending_aux,
                 })
             })

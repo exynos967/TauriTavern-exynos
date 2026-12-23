@@ -2,6 +2,7 @@
 
 import { consumeGenerationStream } from '../services/ai/generation-stream.js';
 import { TAVERN_HELPER_EVENTS, normalizeVariableOptionForIpc, resolveCanonicalScopeKey } from '../services/tavern-helper/protocol.js';
+import { createTavernHelperRevisionSync, extractNextGlobalsFromResponse } from './tavern-helper-revision-sync.js';
 import { createTavernHelperWorldbookAndScriptApi } from './tavern-helper-worldbook-scripts.js';
 
 /** @param {string} jsonPayload */
@@ -47,64 +48,22 @@ function extractDeltaTextFromSseLine(sseChunk) {
  * directly backed by Rust `prompt_template_handle` and `tavern_helper_handle` commands.
  *
  * @param {TauriTavernHostApi} api
- * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'> & { loadScript?: () => Promise<{ saveChatConditional: () => Promise<unknown>; saveMetadata: () => Promise<unknown> }> }} context
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'> & { loadScript?: () => Promise<{ saveChatConditional: () => Promise<unknown>; saveMetadata: () => Promise<unknown>; syncActiveChatWorldbookBinding?: (target: object | null | undefined, worldbookName: string | null, chatRevision: unknown) => boolean }> }} context
  */
 export function installTavernHelperApi(api, { safeInvoke, loadScript = () => import('../../../script.js') }) {
     /** @type {Map<string, Set<(evt: { type: TauriTavernHelperEventType; args: unknown[] }) => void>>} */
     const subscribers = new Map();
     /** @type {Set<(payload: Record<string, unknown>) => void>} */
     const mirrorSyncListeners = new Set();
-    /** @type {TauriTavernSettingsRevisionSyncHandler | null} */
-    let settingsRevisionSyncHandler = null;
-
-    /** @param {TauriTavernSettingsRevisionSyncHandler | null | undefined} fn */
-    function setSettingsRevisionSyncHandler(fn) {
-        settingsRevisionSyncHandler = typeof fn === 'function' ? fn : null;
-    }
-
-    /** @param {unknown} transition @param {Record<string, unknown> | null} [nextGlobals] */
-    function notifySettingsRevisionTransition(transition, nextGlobals = null) {
-        if (!transition || typeof transition !== 'object' || typeof settingsRevisionSyncHandler !== 'function') return;
-        try {
-            settingsRevisionSyncHandler(/** @type {TauriTavernSettingsRevisionTransition} */ (transition), nextGlobals);
-        } catch (err) {
-            console.error('[TavernHelperApi] settingsRevisionSyncHandler error:', err);
-        }
-    }
-
-    /** @param {Record<string, any> | null | undefined} res @param {Record<string, unknown> | null} [reconciledGlobals] */
-    function syncSettingsRevision(res, reconciledGlobals = null) {
-        if (!res || typeof res !== 'object' || typeof settingsRevisionSyncHandler !== 'function') return;
-        const list = Array.isArray(res.settingsRevisionTransitions) ? res.settingsRevisionTransitions : [];
-        if (list.length > 0) {
-            for (let i = 0; i < list.length; i += 1) {
-                notifySettingsRevisionTransition(list[i], i === list.length - 1 ? reconciledGlobals : null);
-            }
-            return;
-        }
-        if (res.settingsRevisionTransition) {
-            notifySettingsRevisionTransition(res.settingsRevisionTransition, reconciledGlobals);
-        }
-    }
-
-    /** @param {Record<string, any> | null | undefined} res @returns {Record<string, unknown> | null} */
-    function extractNextGlobalsFromResponse(res) {
-        if (!res || typeof res !== 'object') return null;
-        if (res.nextGlobalVariables && typeof res.nextGlobalVariables === 'object' && !Array.isArray(res.nextGlobalVariables)) {
-            return res.nextGlobalVariables;
-        }
-        if (Array.isArray(res.committedScopes)) {
-            const globalEntry = res.committedScopes.find((e) => e && typeof e === 'object' && e.scope === 'global' && e.variables && typeof e.variables === 'object' && !Array.isArray(e.variables));
-            if (globalEntry) return globalEntry.variables;
-        }
-        if (res.scope === 'global' && res.variables && typeof res.variables === 'object' && !Array.isArray(res.variables)) {
-            return res.variables;
-        }
-        if (res.globalVariables && typeof res.globalVariables === 'object' && !Array.isArray(res.globalVariables)) {
-            return res.globalVariables;
-        }
-        return null;
-    }
+    const {
+        setSettingsRevisionSyncHandler,
+        notifySettingsRevisionTransition,
+        syncSettingsRevision,
+        captureChatRevisionTarget,
+        captureOutputSideEffectTarget,
+        syncActiveChatRevision,
+        reconcileChatWorldbookResult,
+    } = createTavernHelperRevisionSync(api);
 
     /** @param {Record<string, unknown>} payload */
     function emitMirrorSync(payload) {
@@ -129,8 +88,9 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
      * @param {TauriTavernHelperChatContext | undefined} chatContext
      * @param {Record<string, unknown> | undefined} option
      * @param {Record<string, any>} res
+     * @param {unknown} [revisionTarget]
      */
-    function notifyVariableMutation(chatContext, option, res) {
+    function notifyVariableMutation(chatContext, option, res, revisionTarget) {
         const result = res && typeof res === 'object' ? res : {};
         const scope = typeof result.scope === 'string' && result.scope
             ? result.scope
@@ -144,6 +104,7 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         /** @type {Record<string, unknown>} */
         const variables = result.variables && typeof result.variables === 'object' ? result.variables : {};
         syncSettingsRevision(result, scope === 'global' ? variables : extractNextGlobalsFromResponse(result));
+        syncActiveChatRevision(revisionTarget, result.chatRevision);
         if (scopeKey && !(scope === 'chat' && scopeKey === 'chat:')) {
             /** @type {Record<string, unknown>} */
             const syncPayload = {
@@ -188,9 +149,10 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         return emitted;
     }
 
-    /** @param {Record<string, any> | undefined} request @param {Record<string, any> | undefined} res */
-    function notifyOutputSideEffects(request, res) {
+    /** @param {Record<string, any> | undefined} request @param {Record<string, any> | undefined} res @param {unknown} revisionTarget */
+    function notifyOutputSideEffects(request, res, revisionTarget) {
         syncSettingsRevision(res, extractNextGlobalsFromResponse(res));
+        syncActiveChatRevision(revisionTarget, res?.chatRevision);
         if (!res?.applied) return;
         if (Array.isArray(res.committedScopes) && res.committedScopes.length > 0) {
             emitCommittedScopes(res.committedScopes);
@@ -205,11 +167,6 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
                 ...(typeof req.characterName === 'string' ? { characterId: req.characterName, characterName: req.characterName } : {}),
                 ...(typeof req.messageIndex === 'number' ? { messageId: req.messageIndex } : {}),
                 ...(typeof req.swipeId === 'number' ? { swipeId: req.swipeId } : {}),
-                ...(typeof req.groupId === 'string' && req.groupId
-                    ? { chatRef: { kind: 'group', chatId: req.groupId } }
-                    : (typeof req.characterName === 'string' && req.characterName && typeof req.chatFile === 'string' && req.chatFile
-                        ? { chatRef: { kind: 'character', characterId: req.characterName, fileName: req.chatFile } }
-                        : {})),
             };
         const resolvedKey = typeof res.scopeKey === 'string' && res.scopeKey.trim()
             ? res.scopeKey.trim()
@@ -268,6 +225,7 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
      * @param {(chunk: { generationId: string; token: string; fullText: string }) => void} [onStreamToken]
      */
     async function runGeneration(action, chatContext, config = {}, onStreamToken) {
+        const revisionTarget = captureChatRevisionTarget(chatContext);
         const locale = globalThis.navigator?.language || 'en-US';
         const effectiveConfig = action === 'generate'
             && config?.evaluateEjs === undefined
@@ -282,6 +240,7 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         });
         emitCommittedScopes(started?.committedScopes);
         syncSettingsRevision(started, extractNextGlobalsFromResponse(started));
+        syncActiveChatRevision(revisionTarget, started?.chatRevision);
         const generationId = String(started.generationId);
         emitEvent(TAVERN_HELPER_EVENTS.GENERATION_STARTED, generationId);
 
@@ -364,15 +323,22 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             });
         },
         async applyOutputSideEffects(request) {
+            const revisionTarget = captureOutputSideEffectTarget(request);
             const res = await safeInvoke('prompt_template_handle', {
                 request: { action: 'apply_output_side_effects', request },
             });
-            notifyOutputSideEffects(request, res);
+            notifyOutputSideEffects(request, res, revisionTarget);
             return res;
         },
     });
 
-    const worldbookAndScriptApi = createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent, notifySettingsRevisionTransition });
+    const worldbookAndScriptApi = createTavernHelperWorldbookAndScriptApi({
+        safeInvoke,
+        emitEvent,
+        notifySettingsRevisionTransition,
+        captureChatRevisionTarget,
+        reconcileChatWorldbookResult: (target, res, nullable) => reconcileChatWorldbookResult(target, res, nullable, loadScript),
+    });
     /** @type {TauriTavernHelperApi} */
     const tavernHelper = {
         async getVariables(chatContext, option = {}) {
@@ -382,32 +348,36 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             });
         },
         async replaceVariables(chatContext, variables, option = {}) {
+            const revisionTarget = captureChatRevisionTarget(chatContext);
             const opt = normalizeVariableOptionForIpc(option);
             const res = await safeInvoke('tavern_helper_handle', {
                 request: { action: 'replace_variables', context: chatContext ?? {}, variables, option: opt },
             });
-            return notifyVariableMutation(chatContext, opt, res);
+            return notifyVariableMutation(chatContext, opt, res, revisionTarget);
         },
         async insertOrAssignVariables(chatContext, variables, option = {}) {
+            const revisionTarget = captureChatRevisionTarget(chatContext);
             const opt = normalizeVariableOptionForIpc(option);
             const res = await safeInvoke('tavern_helper_handle', {
                 request: { action: 'insert_or_assign_variables', context: chatContext ?? {}, variables, option: opt },
             });
-            return notifyVariableMutation(chatContext, opt, res);
+            return notifyVariableMutation(chatContext, opt, res, revisionTarget);
         },
         async insertVariables(chatContext, variables, option = {}) {
+            const revisionTarget = captureChatRevisionTarget(chatContext);
             const opt = normalizeVariableOptionForIpc(option);
             const res = await safeInvoke('tavern_helper_handle', {
                 request: { action: 'insert_variables', context: chatContext ?? {}, variables, option: opt },
             });
-            return notifyVariableMutation(chatContext, opt, res);
+            return notifyVariableMutation(chatContext, opt, res, revisionTarget);
         },
         async deleteVariable(chatContext, path, option = {}) {
+            const revisionTarget = captureChatRevisionTarget(chatContext);
             const opt = normalizeVariableOptionForIpc(option);
             const res = await safeInvoke('tavern_helper_handle', {
                 request: { action: 'delete_variable', context: chatContext ?? {}, path, option: opt },
             });
-            return notifyVariableMutation(chatContext, opt, res);
+            return notifyVariableMutation(chatContext, opt, res, revisionTarget);
         },
         ...worldbookAndScriptApi,
         createOrReplaceWorldbook: (book, entries) => worldbookAndScriptApi.createOrReplaceWorldbook(book, /** @type {Record<string, unknown>[]} */ (entries)),
@@ -419,14 +389,14 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             });
         },
         async setChatMessages(chatContext, messages) {
-            const res = await safeInvoke('tavern_helper_handle', { request: { action: 'set_chat_messages', context: chatContext ?? {}, messages } });
-            emitEvent(TAVERN_HELPER_EVENTS.MESSAGE_UPDATED, res);
-            return res;
+            const updated = await safeInvoke('tavern_helper_handle', { request: { action: 'set_chat_messages', context: chatContext ?? {}, messages } });
+            emitEvent(TAVERN_HELPER_EVENTS.MESSAGE_UPDATED, updated);
+            return updated;
         },
         async createChatMessages(chatContext, messages) {
-            const res = await safeInvoke('tavern_helper_handle', { request: { action: 'create_chat_messages', context: chatContext ?? {}, messages } });
-            emitEvent(TAVERN_HELPER_EVENTS.MESSAGE_RECEIVED, res);
-            return res;
+            const created = await safeInvoke('tavern_helper_handle', { request: { action: 'create_chat_messages', context: chatContext ?? {}, messages } });
+            emitEvent(TAVERN_HELPER_EVENTS.MESSAGE_RECEIVED, created);
+            return created;
         },
         async deleteChatMessages(chatContext, ids) {
             const res = await safeInvoke('tavern_helper_handle', { request: { action: 'delete_chat_messages', context: chatContext ?? {}, ids } });
@@ -471,12 +441,16 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             await script.saveMetadata();
         },
         async triggerSlash(chatContext, command) {
+            const revisionTarget = captureChatRevisionTarget(chatContext);
             const locale = globalThis.navigator?.language || 'en-US';
             const res = await safeInvoke('tavern_helper_handle', {
                 request: { action: 'trigger_slash', context: chatContext ?? {}, command, locale },
             });
             emitCommittedScopes(res?.committedScopes);
             syncSettingsRevision(res, extractNextGlobalsFromResponse(res));
+            if (!res?.mutatedChat) {
+                syncActiveChatRevision(revisionTarget, res?.chatRevision);
+            }
             if (res?.mutatedWorldInfo) {
                 emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED);
             }

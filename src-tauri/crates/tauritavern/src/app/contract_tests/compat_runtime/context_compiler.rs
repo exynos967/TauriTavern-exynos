@@ -3473,6 +3473,7 @@ async fn build_contract_test_app_state(
         pairing_approval: Arc::clone(&host) as Arc<dyn PairingApproval>,
         local_model_download_events: Arc::clone(&host) as Arc<dyn LocalModelDownloadEventPublisher>,
         startup_status: Arc::new(|_| {}),
+        chat_projection_revision_observer: Arc::new(|_, _| {}),
     };
     let app_state = AppState::new(environment, runtime_paths, startup_profile, sqlite_library)
         .await
@@ -4149,13 +4150,14 @@ async fn p2_03_standalone_timed_world_info_state_load_and_commit() {
         TimedWorldInfoState::default()
     );
 
-    // Unchanged timed state -> returns Ok(false) with zero SQLite commits.
-    let no_op = fixture
+    // Unchanged timed state -> returns Ok((false, None)) with zero SQLite commits.
+    let (no_op, no_op_rev) = fixture
         .context_compiler
         .commit_standalone_timed_world_info(&initial_ctx, TimedWorldInfoState::default())
         .await
         .expect("no-op commit");
     assert!(!no_op);
+    assert!(no_op_rev.is_none());
     assert!(
         fixture
             .chat_state_service
@@ -4169,12 +4171,16 @@ async fn p2_03_standalone_timed_world_info_state_load_and_commit() {
     let mut updated = TimedWorldInfoState::default();
     updated.sticky.insert("Lore#1".to_string(), 3);
     updated.cooldown.insert("Lore#2".to_string(), 2);
-    let committed = fixture
+    let (committed, committed_rev) = fixture
         .context_compiler
         .commit_standalone_timed_world_info(&initial_ctx, updated.clone())
         .await
         .expect("commit updated timed WI state");
     assert!(committed);
+    assert!(
+        committed_rev.is_some_and(|r| r >= 2),
+        "committing timed WI state must return updated chats.revision, got {committed_rev:?}"
+    );
 
     let reloaded = fixture
         .context_compiler

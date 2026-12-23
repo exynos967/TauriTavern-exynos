@@ -22,12 +22,15 @@ import {
 } from './tauri/world-info/revision.js';
 
 export const WORLD_INFO_CONFLICT_CODE = 'world_info_conflict';
+const MAX_CLEAN_WORLD_INFO_CACHE_BOOKS = 16;
 
 /** Working documents, including edits awaiting persistence. API reads still read disk. */
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
-/** Last loaded or persisted full-document baseline per book, isolating incremental fallback commits. */
+/** Lazily captured pre-mutation full-document baseline per book while saves/conflicts are active. */
 const committedDocs = new Map();
 const reads = new Map();
+/** Refcounts of book names currently pinned by active `prefetchWorldInfos` batches. */
+const activePrefetchPins = new Map();
 /** Per-book FIFO queue of pending (and currently in-flight at head) save mutations. */
 const pendingQueues = new Map();
 /**
@@ -210,16 +213,78 @@ function resolveExpectedRevisionForEntry(name, entry) {
     return getTrackedWorldInfoRevision(name);
 }
 
-export async function loadWorldInfo(name) {
-    name = String(name ?? '');
-    if (name === '') return;
-    if (worldInfoCache.has(name)) {
-        await yieldIfNeeded();
-        if (worldInfoCache.has(name)) {
-            return worldInfoCache.get(name);
+function touchWorldInfoCacheKey(name) {
+    if (!worldInfoCache.has(name)) return;
+    const raw = Map.prototype.get.call(worldInfoCache, name);
+    Map.prototype.delete.call(worldInfoCache, name);
+    Map.prototype.set.call(worldInfoCache, name, raw);
+}
+
+function setWorldInfoCacheEntry(name, value) {
+    worldInfoCache.delete(name);
+    worldInfoCache.set(name, value);
+}
+
+function ensureCommittedDocBaseline(name) {
+    if (!committedDocs.has(name) && !pendingQueues.has(name) && !conflictedBooks.has(name) && worldInfoCache.has(name)) {
+        committedDocs.set(name, worldInfoCache.get(name));
+    }
+}
+
+function pinPrefetchBooks(names) {
+    for (const name of names) {
+        activePrefetchPins.set(name, (activePrefetchPins.get(name) ?? 0) + 1);
+    }
+}
+
+function unpinPrefetchBooks(names) {
+    for (const name of names) {
+        const next = (activePrefetchPins.get(name) ?? 0) - 1;
+        if (next <= 0) {
+            activePrefetchPins.delete(name);
+        } else {
+            activePrefetchPins.set(name, next);
         }
     }
-    if (reads.has(name)) return reads.get(name);
+}
+
+function isWorldInfoCacheDirtyOrInFlight(name) {
+    return pendingQueues.has(name) || conflictedBooks.has(name) || reads.has(name);
+}
+
+function isWorldInfoCacheEntryProtected(name) {
+    return isWorldInfoCacheDirtyOrInFlight(name) || activePrefetchPins.has(name);
+}
+
+function evictCleanWorldInfoCacheIfNeeded() {
+    if (worldInfoCache.size <= MAX_CLEAN_WORLD_INFO_CACHE_BOOKS) {
+        return;
+    }
+    let cleanCount = 0;
+    for (const key of worldInfoCache.keys()) {
+        if (!isWorldInfoCacheDirtyOrInFlight(key)) {
+            cleanCount++;
+        }
+    }
+    if (cleanCount <= MAX_CLEAN_WORLD_INFO_CACHE_BOOKS) {
+        return;
+    }
+    for (const key of worldInfoCache.keys()) {
+        if (cleanCount <= MAX_CLEAN_WORLD_INFO_CACHE_BOOKS) {
+            break;
+        }
+        if (isWorldInfoCacheEntryProtected(key)) {
+            continue;
+        }
+        worldInfoCache.delete(key);
+        committedDocs.delete(key);
+        cleanCount--;
+    }
+}
+
+async function ensureWorldInfoCached(name) {
+    const existingRead = reads.get(name);
+    if (existingRead) return existingRead;
 
     const pending = (async () => {
         let data;
@@ -228,11 +293,13 @@ export async function loadWorldInfo(name) {
         } catch (error) {
             throw worldInfoOperationError(error, name, 'read');
         }
-        if (reads.get(name) === pending) {
-            worldInfoCache.set(name, data);
-            committedDocs.set(name, structuredClone(data));
+        const stillCurrent = reads.get(name) === pending;
+        if (stillCurrent) {
+            reads.delete(name);
+            setWorldInfoCacheEntry(name, data);
+            evictCleanWorldInfoCacheIfNeeded();
         }
-        return data;
+        return { data, cached: stillCurrent };
     })();
     reads.set(name, pending);
     try {
@@ -242,17 +309,47 @@ export async function loadWorldInfo(name) {
     }
 }
 
-/** Preload uncached books concurrently without duplicating in-flight reads. */
-export async function prefetchWorldInfos(names) {
-    const uniqueNames = new Set();
-    for (const rawName of names) {
-        const name = String(rawName ?? '');
-        if (name !== '' && !worldInfoCache.has(name)) {
-            uniqueNames.add(name);
+export async function loadWorldInfo(name) {
+    name = String(name ?? '');
+    if (name === '') return;
+    if (worldInfoCache.has(name)) {
+        await yieldIfNeeded();
+        if (worldInfoCache.has(name)) {
+            touchWorldInfoCacheKey(name);
+            return worldInfoCache.get(name);
         }
     }
-    if (uniqueNames.size === 0) return;
-    await Promise.all([...uniqueNames].map((name) => loadWorldInfo(name)));
+    const { data, cached } = await ensureWorldInfoCached(name);
+    if (cached && worldInfoCache.has(name)) {
+        touchWorldInfoCacheKey(name);
+        return worldInfoCache.get(name);
+    }
+    return structuredClone(data);
+}
+
+/** Preload uncached books concurrently without duplicating in-flight reads. */
+export async function prefetchWorldInfos(names) {
+    const batchNames = new Set();
+    const uncachedNames = [];
+    for (const rawName of names) {
+        const name = String(rawName ?? '');
+        if (name === '' || batchNames.has(name)) {
+            continue;
+        }
+        batchNames.add(name);
+        if (worldInfoCache.has(name)) {
+            touchWorldInfoCacheKey(name);
+        } else {
+            uncachedNames.push(name);
+        }
+    }
+    if (uncachedNames.length === 0) return;
+    pinPrefetchBooks(batchNames);
+    try {
+        await Promise.all(uncachedNames.map((name) => ensureWorldInfoCached(name)));
+    } finally {
+        unpinPrefetchBooks(batchNames);
+    }
 }
 
 function resolveLatestLocalDataForConflict(name, entry) {
@@ -693,12 +790,9 @@ async function persist(name, entry) {
     } else {
         clearTrackedWorldInfoRevision(name);
     }
-    committedDocs.set(
-        name,
-        entry.mode === 'incremental'
-            ? materializeFullDataForFallback(name, entry)
-            : structuredClone(entry.data),
-    );
+    const committedSnapshot = entry.mode === 'incremental'
+        ? materializeFullDataForFallback(name, entry)
+        : structuredClone(entry.data);
 
     const currentConflict = conflictedBooks.get(name);
     const capturedConflictVersion = entry.capturedConflictVersion ?? 0;
@@ -731,9 +825,17 @@ async function persist(name, entry) {
                 inFlight: false,
                 snapshotFrozen: true,
             });
-            worldInfoCache.set(name, structuredClone(followUpData));
+            setWorldInfoCacheEntry(name, structuredClone(followUpData));
             saveDebounced();
         }
+    }
+
+    if (pendingQueues.has(name) || conflictedBooks.has(name)) {
+        committedDocs.set(name, committedSnapshot);
+    } else {
+        setWorldInfoCacheEntry(name, committedSnapshot);
+        committedDocs.delete(name);
+        evictCleanWorldInfoCacheIfNeeded();
     }
     return entry.data;
 }
@@ -839,7 +941,8 @@ async function queueWorldInfoMutation(name, data, mutation, immediately = false,
         : undefined;
 
     reads.delete(name);
-    worldInfoCache.set(name, data);
+    ensureCommittedDocBaseline(name);
+    setWorldInfoCacheEntry(name, data);
 
     const existingConflict = conflictedBooks.get(name);
     if (existingConflict && !force) {

@@ -288,6 +288,7 @@ const worldInfoHook = registerHooks({
                     export const isDrawerHydrated = () => false;
                     export const onDrawerHydrated = () => {};
                     export const ensureJQueryUiLoaded = async () => {};
+                    export const advanceActiveChatRevision = () => false;
                 `,
             };
         }

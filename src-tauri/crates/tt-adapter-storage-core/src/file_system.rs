@@ -495,6 +495,115 @@ pub fn replace_file_blocking(temp_path: &Path, target_path: &Path) -> Result<(),
     })
 }
 
+/// Outcome of publishing a file to a target path without overwriting an existing entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoOverwritePublishOutcome {
+    /// The target path was created with the source file's contents.
+    Published,
+    /// An entry already existed at the target path and was left untouched.
+    AlreadyExists,
+}
+
+/// Publish `source_path` to `target_path` without overwriting an existing entry.
+///
+/// Tries `std::fs::hard_link` first for zero-copy atomic creation. When the
+/// filesystem disallows hard links on an absent target (for example Android
+/// external storage FUSE/sdcardfs returning `EACCES`, FAT32/exFAT returning
+/// `Unsupported`, or cross-device mounts), falls back to kernel-enforced
+/// `OpenOptions::create_new` copy + `sync_all`. Does not remove `source_path`.
+pub fn publish_file_no_overwrite_blocking(
+    source_path: &Path,
+    target_path: &Path,
+) -> io::Result<NoOverwritePublishOutcome> {
+    publish_file_no_overwrite_with_fallback_hook_blocking(source_path, target_path, || Ok(()))
+}
+
+/// Publish `source_path` to `target_path` without overwriting an existing entry,
+/// invoking `on_before_create_new` immediately before creating `target_path` ONLY
+/// when falling back from `hard_link` to non-atomic `create_new` copy.
+///
+/// When `std::fs::hard_link` succeeds, `on_before_create_new` is never called.
+/// In the fallback path, `source_path` is opened before invoking
+/// `on_before_create_new` or creating `target_path`, so a missing or unreadable
+/// source fails without running the hook or touching `target_path`.
+pub fn publish_file_no_overwrite_with_fallback_hook_blocking<F>(
+    source_path: &Path,
+    target_path: &Path,
+    on_before_create_new: F,
+) -> io::Result<NoOverwritePublishOutcome>
+where
+    F: FnOnce() -> io::Result<()>,
+{
+    match std::fs::hard_link(source_path, target_path) {
+        Ok(()) => Ok(NoOverwritePublishOutcome::Published),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(NoOverwritePublishOutcome::AlreadyExists)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::CrossesDevices
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            match std::fs::symlink_metadata(target_path) {
+                Ok(_) => Ok(NoOverwritePublishOutcome::AlreadyExists),
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                    publish_file_via_create_new_blocking(
+                        source_path,
+                        target_path,
+                        on_before_create_new,
+                    )
+                }
+                Err(meta_err) => Err(meta_err),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn publish_file_via_create_new_blocking<F>(
+    source_path: &Path,
+    target_path: &Path,
+    on_before_create_new: F,
+) -> io::Result<NoOverwritePublishOutcome>
+where
+    F: FnOnce() -> io::Result<()>,
+{
+    let mut src = std::fs::File::open(source_path)?;
+    on_before_create_new()?;
+
+    let mut dst = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target_path)
+    {
+        Ok(file) => file,
+        Err(open_err)
+            if open_err.kind() == io::ErrorKind::AlreadyExists
+                || (open_err.kind() == io::ErrorKind::PermissionDenied
+                    && std::fs::symlink_metadata(target_path).is_ok()) =>
+        {
+            return Ok(NoOverwritePublishOutcome::AlreadyExists);
+        }
+        Err(open_err) => return Err(open_err),
+    };
+
+    let copy_result = (|| -> io::Result<()> {
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()
+    })();
+
+    if let Err(error) = copy_result {
+        drop(dst);
+        let _ = std::fs::remove_file(target_path);
+        return Err(error);
+    }
+
+    Ok(NoOverwritePublishOutcome::Published)
+}
+
 /// Sync a completed temporary file before atomically publishing it.
 /// Pass the original writing handle, after flushing any buffered writer. Reopening
 /// the path can miss earlier writeback errors on Linux. Sync failures leave the target intact.
@@ -993,5 +1102,120 @@ mod tests {
 
         let after: Value = read_json_file(&path).await.expect("read json after error");
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn publish_file_via_create_new_enforces_no_overwrite_and_cleans_up_on_missing_source() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let root = temp.path();
+
+        let source = root.join("source.bin");
+        let target = root.join("target.bin");
+        std::fs::write(&source, b"published-bytes").expect("write source");
+
+        let mut hook_called = false;
+        let outcome = publish_file_via_create_new_blocking(&source, &target, || {
+            assert!(
+                std::fs::symlink_metadata(&target).is_err(),
+                "fallback hook must run BEFORE target_path is created"
+            );
+            hook_called = true;
+            Ok(())
+        })
+        .expect("publish into absent target");
+        assert_eq!(outcome, NoOverwritePublishOutcome::Published);
+        assert!(hook_called, "fallback hook must be invoked before copy");
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"published-bytes"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("read source"),
+            b"published-bytes"
+        );
+
+        let replacement = root.join("replacement.bin");
+        std::fs::write(&replacement, b"must-not-overwrite").expect("write replacement");
+
+        let outcome = publish_file_via_create_new_blocking(&replacement, &target, || Ok(()))
+            .expect("existing target must return AlreadyExists");
+        assert_eq!(outcome, NoOverwritePublishOutcome::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"published-bytes"
+        );
+
+        // Missing source fails BEFORE invoking hook or creating target_path.
+        let missing_source = root.join("missing.bin");
+        let fresh_target = root.join("fresh-target.bin");
+        let mut missing_hook_called = false;
+        let error = publish_file_via_create_new_blocking(&missing_source, &fresh_target, || {
+            missing_hook_called = true;
+            Ok(())
+        })
+        .expect_err("missing source must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !missing_hook_called,
+            "missing source must fail before invoking fallback hook"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fresh_target).is_err(),
+            "missing source must never create target_path"
+        );
+
+        // Hook error aborts cleanly BEFORE creating target_path.
+        let aborted_target = root.join("aborted-target.bin");
+        let hook_err = publish_file_via_create_new_blocking(&source, &aborted_target, || {
+            Err(io::Error::other("injected hook failure"))
+        })
+        .expect_err("hook failure must abort publish");
+        assert_eq!(hook_err.kind(), io::ErrorKind::Other);
+        assert!(
+            std::fs::symlink_metadata(&aborted_target).is_err(),
+            "aborted hook must never create target_path"
+        );
+
+        // Existing directory at target returns AlreadyExists and stays intact.
+        let existing_dir = root.join("existing-dir");
+        std::fs::create_dir(&existing_dir).expect("create existing dir");
+        std::fs::write(existing_dir.join("keep.txt"), b"keep").expect("write marker in dir");
+        let dir_outcome = publish_file_via_create_new_blocking(&source, &existing_dir, || Ok(()))
+            .expect("existing directory must return AlreadyExists");
+        assert_eq!(dir_outcome, NoOverwritePublishOutcome::AlreadyExists);
+        assert!(existing_dir.is_dir());
+        assert_eq!(
+            std::fs::read(existing_dir.join("keep.txt")).expect("read dir marker"),
+            b"keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_file_via_create_new_leaves_dangling_symlink_untouched() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let root = temp.path();
+
+        let source = root.join("source.bin");
+        std::fs::write(&source, b"source-bytes").expect("write source");
+
+        let dangling = root.join("dangling.bin");
+        let nonexistent = root.join("does-not-exist.bin");
+        std::os::unix::fs::symlink(&nonexistent, &dangling).expect("create dangling symlink");
+
+        let outcome = publish_file_via_create_new_blocking(&source, &dangling, || Ok(()))
+            .expect("dangling symlink must return AlreadyExists");
+        assert_eq!(outcome, NoOverwritePublishOutcome::AlreadyExists);
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .expect("dangling symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must remain intact"
+        );
+        assert!(
+            std::fs::symlink_metadata(&nonexistent).is_err(),
+            "dangling symlink target must not be created"
+        );
     }
 }

@@ -51,6 +51,7 @@ import { LorebookAdoptionConflictError } from '../tauri/main/api/character-cards
 import { prepareWorldInfoEntries } from './world-info-entry-prepare.js';
 import { yieldIfNeeded } from './util/main-thread-yield.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
+import { advanceActiveChatRevision } from './chat-payload-transport.js';
 import { createWorldInfoVirtualList } from './tauri/world-info/virtual-entry-list.js';
 import { importWorldInfoFile, normalizeWorldInfoName } from './tauri/ipc/world-info-import-ipc.js';
 import { getSillyTavernSettingsSnapshot } from './tauri/ipc/settings-ipc.js';
@@ -883,6 +884,9 @@ export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanD
 
     const sameChatAfterInvoke = isSameActiveChatIdentity(chatIdentitySnapshot);
     if (!effectiveDryRun && books.length > 0) {
+        if (response?.chatRevision != null && chatIdentitySnapshot.chatRef) {
+            advanceActiveChatRevision(chatIdentitySnapshot.chatRef, response.chatRevision);
+        }
         acknowledgeForcedWorldInfoRefs(forcedSnapshot);
         if (response?.timedStateCommitted && response?.nextTimedState && chat_metadata && sameChatAfterInvoke) {
             projectTimedWorldInfoToMetadata(chat_metadata, response.nextTimedState);
@@ -1051,8 +1055,11 @@ export function setWorldInfoSettings(settings, data) {
         eventSource.on(event_types.CHAT_CHANGED, async () => {
             const hasWorldInfo = !!chat_metadata[METADATA_KEY] && world_names.includes(chat_metadata[METADATA_KEY]);
             $('.chat_lorebook_button').toggleClass('world_set', hasWorldInfo);
-            // Pre-cache the world info data for the chat for quicker first prompt generation
-            await preloadWorldInfoEntries();
+            // ContextCompilerService compiles World Info natively in Rust from SQLite; only
+            // preload books into JS heap on CHAT_CHANGED when a listener observes WORLDINFO_ENTRIES_LOADED.
+            if (eventSource.listenerCount(event_types.WORLDINFO_ENTRIES_LOADED) > 0) {
+                await preloadWorldInfoEntries();
+            }
         });
     }
 

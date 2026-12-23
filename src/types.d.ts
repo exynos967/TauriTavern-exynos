@@ -1771,6 +1771,7 @@ type TauriTavernPromptTemplateApi = {
         nextGlobalVariables?: Record<string, unknown> | null;
         settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
         settingsRevisionTransitions?: TauriTavernSettingsRevisionTransition[];
+        chatRevision?: number | null;
     }>;
 };
 
@@ -1809,6 +1810,7 @@ type TauriTavernSlashExecuteResult = {
     settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
     settingsRevisionTransitions?: TauriTavernSettingsRevisionTransition[];
     revision?: number;
+    chatRevision?: number | null;
 };
 
 type TauriTavernCommittedScopeUpdate = {
@@ -1887,6 +1889,7 @@ type TauriTavernCompileChatContextResultDto = {
     nextVariables: Record<string, unknown>;
     nextGlobalVariables?: Record<string, unknown> | null;
     settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
+    chatRevision?: number | null;
     nextSceneWorkingSet: unknown;
     committedScopes?: TauriTavernCommittedScopeUpdate[];
 };
@@ -1994,6 +1997,7 @@ type TauriTavernHelperApi = {
         scope: string;
         scopeKey?: string;
         revision?: number;
+        chatRevision?: number | null;
         variables: Record<string, unknown>;
         stateId?: string | null;
         settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
@@ -2006,6 +2010,7 @@ type TauriTavernHelperApi = {
         scope: string;
         scopeKey?: string;
         revision?: number;
+        chatRevision?: number | null;
         variables: Record<string, unknown>;
         stateId?: string | null;
         settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
@@ -2018,6 +2023,7 @@ type TauriTavernHelperApi = {
         scope: string;
         scopeKey?: string;
         revision?: number;
+        chatRevision?: number | null;
         variables: Record<string, unknown>;
         stateId?: string | null;
         settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;
@@ -2030,6 +2036,7 @@ type TauriTavernHelperApi = {
         scope: string;
         scopeKey?: string;
         revision?: number;
+        chatRevision?: number | null;
         variables: Record<string, unknown>;
         stateId?: string | null;
         settingsRevisionTransition?: TauriTavernSettingsRevisionTransition | null;

@@ -352,7 +352,7 @@ impl TavernHelperService {
         &self,
         chat_ref: &AgentChatRef,
         metadata: &Value,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<i64, ApplicationError> {
         let bytes = serde_json::to_vec(metadata).map_err(|err| {
             ApplicationError::InternalError(format!("Failed to serialize chat metadata: {err}"))
         })?;
@@ -376,10 +376,11 @@ impl TavernHelperService {
         self.chat_commit_service
             .append(&begin.session_id, 0, &bytes)
             .await?;
-        self.chat_commit_service
-            .finish(&begin.session_id, total, CurrentCommitReason::Mutation)
+        let committed = self
+            .chat_commit_service
+            .finish_with_revision(&begin.session_id, total, CurrentCommitReason::Mutation)
             .await?;
-        Ok(())
+        Ok(committed.revision)
     }
 }
 

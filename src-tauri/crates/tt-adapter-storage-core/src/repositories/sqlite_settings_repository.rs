@@ -182,24 +182,37 @@ impl SqliteSettingsRepository {
         SECTION_KEYS.iter().position(|&key| key == name)
     }
 
-    fn compute_revision(texts: &[Vec<u8>; 5]) -> UserSettingsRevision {
-        let mut digests = [0u8; 32 * 5];
-        let (slots, _) = digests.as_chunks_mut::<32>();
-        for (slot, text) in slots.iter_mut().zip(texts) {
-            slot.copy_from_slice(&Sha256::digest(text));
+    fn digests_from_texts(texts: &[Vec<u8>; 5]) -> [[u8; 32]; 5] {
+        std::array::from_fn(|idx| Sha256::digest(&texts[idx]).into())
+    }
+
+    fn compute_revision_from_digests(digests: &[[u8; 32]; 5]) -> UserSettingsRevision {
+        let mut hasher = Sha256::new();
+        for digest in digests {
+            hasher.update(digest);
         }
         UserSettingsRevision {
             hash_algorithm: REVISION_ALGORITHM.into(),
-            settings_hash: sha256_hex(&digests),
+            settings_hash: finalize_sha256_hex(hasher),
         }
     }
 
-    fn compute_section_hashes(texts: &[Vec<u8>; 5]) -> BTreeMap<String, String> {
+    fn compute_section_hashes_from_digests(digests: &[[u8; 32]; 5]) -> BTreeMap<String, String> {
         SECTION_KEYS
             .iter()
-            .zip(texts)
-            .map(|(key, text)| ((*key).to_string(), sha256_hex(text)))
+            .zip(digests)
+            .map(|(key, digest)| ((*key).to_string(), encode_sha256_hex(digest)))
             .collect()
+    }
+
+    #[cfg(test)]
+    fn compute_revision(texts: &[Vec<u8>; 5]) -> UserSettingsRevision {
+        Self::compute_revision_from_digests(&Self::digests_from_texts(texts))
+    }
+
+    #[cfg(test)]
+    fn compute_section_hashes(texts: &[Vec<u8>; 5]) -> BTreeMap<String, String> {
+        Self::compute_section_hashes_from_digests(&Self::digests_from_texts(texts))
     }
 
     /// Removes `extension_settings.variables.global` from `doc` without perturbing unrelated
@@ -377,23 +390,78 @@ impl SqliteSettingsRepository {
         Ok(texts)
     }
 
+    fn read_stored_section_digests(
+        conn: &rusqlite::Connection,
+    ) -> Result<[[u8; 32]; 5], DomainError> {
+        let empty_digest: [u8; 32] = Sha256::digest(b"").into();
+        let mut digests = [empty_digest; 5];
+        let mut fallback_sections = Vec::<(usize, String)>::new();
+        {
+            let mut stmt = conn
+                .prepare_cached("SELECT section, sha256 FROM settings_sections")
+                .map_err(|e| map_sqlite_error("Prepare read settings_sections digests", e))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| map_sqlite_error("Query settings_sections digests", e))?;
+            for row in rows {
+                let (section, stored_sha) =
+                    row.map_err(|e| map_sqlite_error("Read settings_section digest row", e))?;
+                let Some(idx) = Self::section_index(&section) else {
+                    continue;
+                };
+                if let Some(parsed) = decode_sha256_hex(&stored_sha) {
+                    digests[idx] = parsed;
+                } else {
+                    fallback_sections.push((idx, section));
+                }
+            }
+        }
+        for (idx, section) in fallback_sections {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT raw_json FROM settings_sections WHERE section = ?1",
+                    [&section],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| map_sqlite_error("Fallback read settings_section raw_json", e))?;
+            if let Some(raw) = raw {
+                digests[idx] = Sha256::digest(raw.as_bytes()).into();
+            }
+        }
+        Ok(digests)
+    }
+
+    fn persist_section_with_digest_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        section_key: &str,
+        bytes: &[u8],
+        digest: &[u8; 32],
+        now: i64,
+    ) -> Result<(), DomainError> {
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            DomainError::InvalidData(format!("Settings section invalid UTF-8: {e}"))
+        })?;
+        let digest_hex = encode_sha256_hex(digest);
+        tx.execute(
+            "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![section_key, text, digest_hex, now],
+        )
+        .map_err(|e| map_sqlite_error("Persist settings_section", e))?;
+        Ok(())
+    }
+
     fn persist_section_in_tx(
         tx: &rusqlite::Transaction<'_>,
         section_key: &str,
         bytes: &[u8],
         now: i64,
     ) -> Result<(), DomainError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| {
-            DomainError::InvalidData(format!("Settings section invalid UTF-8: {e}"))
-        })?;
-        let digest = sha256_hex(bytes);
-        tx.execute(
-            "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![section_key, text, digest, now],
-        )
-        .map_err(|e| map_sqlite_error("Persist settings_section", e))?;
-        Ok(())
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        Self::persist_section_with_digest_in_tx(tx, section_key, bytes, &digest, now)
     }
 
     pub fn write_global_variables_in_tx(
@@ -401,8 +469,8 @@ impl SqliteSettingsRepository {
         update: GlobalVariablesUpdate,
         now: i64,
     ) -> Result<GlobalVariablesWriteResult, DomainError> {
-        let texts = Self::read_stored_texts(tx)?;
-        let revision = Self::compute_revision(&texts);
+        let digests = Self::read_stored_section_digests(tx)?;
+        let revision = Self::compute_revision_from_digests(&digests);
         let merged_globals = match update {
             GlobalVariablesUpdate::ReplaceAll(vars) => vars,
             GlobalVariablesUpdate::Patch(ops) => {
@@ -440,6 +508,90 @@ impl SqliteSettingsRepository {
         Ok(())
     }
 
+    fn has_legacy_template_globals(conn: &rusqlite::Connection) -> Result<bool, DomainError> {
+        conn.query_row(
+            "SELECT 1 FROM native_settings WHERE key = ?1",
+            [LEGACY_TEMPLATE_GLOBAL_VARS_KEY],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Check legacy global variables", e))
+        .map(|row| row.is_some())
+    }
+
+    fn core_has_global_variables_key(core: &mut JsonDocument) -> Result<bool, DomainError> {
+        if !core
+            .get_raw("extension_settings")
+            .is_some_and(|raw| raw.get().contains("\"variables\""))
+        {
+            return Ok(false);
+        }
+        Ok(core
+            .object_mut(&["extension_settings", "variables"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid variable settings: {e}")))?
+            .is_some_and(|vars| vars.get_raw("global").is_some()))
+    }
+
+    fn assemble_stored_user_settings(
+        texts: &[Vec<u8>; 5],
+        split_sections: [JsonDocument; 5],
+        authoritative_globals: Option<&GlobalVariablesMap>,
+    ) -> Result<StoredUserSettings, DomainError> {
+        let digests = Self::digests_from_texts(texts);
+        let revision = Self::compute_revision_from_digests(&digests);
+        let section_hashes = Self::compute_section_hashes_from_digests(&digests);
+        let mut merged = UserSettingsSections::from_files(split_sections)
+            .into_settings()
+            .map_err(|e| DomainError::InvalidData(format!("Invalid settings merge: {e}")))?;
+        if let Some(vars) = authoritative_globals {
+            Self::merge_global_variables_into_doc(&mut merged, vars)?;
+        }
+        let report = repair_prompt_manager_settings(&mut merged);
+        if report.changed() {
+            tracing::warn!("Repaired SillyTavern PromptManager settings: {report}");
+        }
+        Ok(StoredUserSettings {
+            settings: merged,
+            revision,
+            section_hashes,
+        })
+    }
+
+    fn try_load_user_settings_read_only(
+        conn: &rusqlite::Connection,
+    ) -> Result<Option<StoredUserSettings>, DomainError> {
+        let stored = Self::read_stored_texts(conn)?;
+        if stored.iter().any(Vec::is_empty) {
+            return Ok(None);
+        }
+        let Ok(core_doc) = JsonDocument::parse(&stored[CORE_INDEX]) else {
+            return Ok(None);
+        };
+        let mut split_sections = UserSettingsSections::split(core_doc)
+            .map_err(|e| DomainError::InvalidData(format!("Invalid settings core: {e}")))?
+            .into_files();
+        for idx in 0..CORE_INDEX {
+            if !split_sections[idx].is_empty() {
+                return Ok(None);
+            }
+            let Ok(doc) = JsonDocument::parse(&stored[idx]) else {
+                return Ok(None);
+            };
+            split_sections[idx] = doc;
+        }
+
+        let decoupled_globals =
+            Self::read_global_variables_entry_on_conn(conn)?.map(|(vars, _)| vars);
+        if Self::has_legacy_template_globals(conn)?
+            || Self::core_has_global_variables_key(&mut split_sections[CORE_INDEX])?
+        {
+            return Ok(None);
+        }
+
+        Self::assemble_stored_user_settings(&stored, split_sections, decoupled_globals.as_ref())
+            .map(Some)
+    }
+
     fn load_or_init_section(
         tx: &rusqlite::Transaction<'_>,
         index: usize,
@@ -463,9 +615,9 @@ impl SqliteSettingsRepository {
         expected: Option<&UserSettingsRevision>,
         persist_globals_to_native: bool,
     ) -> Result<SettingsCommitResult, DomainError> {
-        let mut current_texts = Self::read_stored_texts(tx)?;
+        let mut current_digests = Self::read_stored_section_digests(tx)?;
         if let Some(expected_rev) = expected {
-            let current_rev = Self::compute_revision(&current_texts);
+            let current_rev = Self::compute_revision_from_digests(&current_digests);
             if current_rev != *expected_rev {
                 return Err(DomainError::Conflict(
                     "Settings changed since they were loaded".to_string(),
@@ -488,15 +640,22 @@ impl SqliteSettingsRepository {
         }
         for (idx, doc) in split.iter().enumerate() {
             let next_bytes = doc.to_vec();
-            if next_bytes != current_texts[idx] {
-                Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &next_bytes, now)?;
-                current_texts[idx] = next_bytes;
+            let next_digest: [u8; 32] = Sha256::digest(&next_bytes).into();
+            if next_digest != current_digests[idx] {
+                Self::persist_section_with_digest_in_tx(
+                    tx,
+                    SECTION_KEYS[idx],
+                    &next_bytes,
+                    &next_digest,
+                    now,
+                )?;
+                current_digests[idx] = next_digest;
             }
         }
 
         Ok(SettingsCommitResult {
-            revision: Self::compute_revision(&current_texts),
-            section_hashes: Self::compute_section_hashes(&current_texts),
+            revision: Self::compute_revision_from_digests(&current_digests),
+            section_hashes: Self::compute_section_hashes_from_digests(&current_digests),
             personas,
         })
     }
@@ -524,9 +683,9 @@ impl SqliteSettingsRepository {
             }
         }
 
-        let mut current_texts = Self::read_stored_texts(tx)?;
-        let current_section_hashes = Self::compute_section_hashes(&current_texts);
-        let current_revision = Self::compute_revision(&current_texts);
+        let mut current_digests = Self::read_stored_section_digests(tx)?;
+        let current_section_hashes = Self::compute_section_hashes_from_digests(&current_digests);
+        let current_revision = Self::compute_revision_from_digests(&current_digests);
 
         for section_name in sections.keys() {
             let expected_hash = expected_section_hashes
@@ -576,15 +735,22 @@ impl SqliteSettingsRepository {
 
         let now = now_epoch_ms();
         for (idx, next_bytes) in prepared {
-            if next_bytes != current_texts[idx] {
-                Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &next_bytes, now)?;
-                current_texts[idx] = next_bytes;
+            let next_digest: [u8; 32] = Sha256::digest(&next_bytes).into();
+            if next_digest != current_digests[idx] {
+                Self::persist_section_with_digest_in_tx(
+                    tx,
+                    SECTION_KEYS[idx],
+                    &next_bytes,
+                    &next_digest,
+                    now,
+                )?;
+                current_digests[idx] = next_digest;
             }
         }
 
         Ok(SettingsCommitResult {
-            revision: Self::compute_revision(&current_texts),
-            section_hashes: Self::compute_section_hashes(&current_texts),
+            revision: Self::compute_revision_from_digests(&current_digests),
+            section_hashes: Self::compute_section_hashes_from_digests(&current_digests),
             personas,
         })
     }
@@ -1334,6 +1500,14 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+        if let Some(loaded) = self
+            .library
+            .read_async(Self::try_load_user_settings_read_only)
+            .await?
+        {
+            return Ok(loaded);
+        }
+
         let defaults = Arc::clone(&self.default_sections);
         self.library
             .tx_async(move |tx| {
@@ -1378,27 +1552,10 @@ impl SettingsRepository for SqliteSettingsRepository {
                 let has_decoupled_row = Self::read_global_variables_entry_on_conn(tx)?.is_some();
                 let authoritative_globals =
                     Self::read_authoritative_global_variables_on_conn(tx)?.map(|(vars, _)| vars);
-                let has_legacy_template: bool = tx
-                    .query_row(
-                        "SELECT 1 FROM native_settings WHERE key = ?1",
-                        [LEGACY_TEMPLATE_GLOBAL_VARS_KEY],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check legacy global variables", e))?
-                    .is_some();
+                let has_legacy_template = Self::has_legacy_template_globals(tx)?;
 
                 let core = &mut split_sections[CORE_INDEX];
-                let core_had_global_key = core
-                    .get_raw("extension_settings")
-                    .is_some_and(|raw| raw.get().contains("\"variables\""))
-                    && core
-                        .object_mut(&["extension_settings", "variables"])
-                        .map_err(|e| {
-                            DomainError::InvalidData(format!("Invalid variable settings: {e}"))
-                        })?
-                        .is_some_and(|vars| vars.get_raw("global").is_some());
-                if core_had_global_key {
+                if Self::core_has_global_variables_key(core)? {
                     migrated = true;
                     let _ = Self::strip_global_variables_from_doc(core)?;
                 }
@@ -1419,26 +1576,11 @@ impl SettingsRepository for SqliteSettingsRepository {
                     texts[CORE_INDEX] = bytes;
                 }
 
-                let revision = Self::compute_revision(&texts);
-                let section_hashes = Self::compute_section_hashes(&texts);
-                let mut merged = UserSettingsSections::from_files(split_sections)
-                    .into_settings()
-                    .map_err(|e| {
-                        DomainError::InvalidData(format!("Invalid settings merge: {e}"))
-                    })?;
-                if let Some(vars) = authoritative_globals {
-                    Self::merge_global_variables_into_doc(&mut merged, &vars)?;
-                }
-                let report = repair_prompt_manager_settings(&mut merged);
-                if report.changed() {
-                    tracing::warn!("Repaired SillyTavern PromptManager settings: {report}");
-                }
-
-                Ok(StoredUserSettings {
-                    settings: merged,
-                    revision,
-                    section_hashes,
-                })
+                Self::assemble_stored_user_settings(
+                    &texts,
+                    split_sections,
+                    authoritative_globals.as_ref(),
+                )
             })
             .await
     }
@@ -1562,8 +1704,8 @@ impl SettingsRepository for SqliteSettingsRepository {
         self.library
             .read_async(|conn| {
                 let vars = Self::read_global_variables_on_conn(conn)?;
-                let texts = Self::read_stored_texts(conn)?;
-                Ok((vars, Self::compute_revision(&texts)))
+                let digests = Self::read_stored_section_digests(conn)?;
+                Ok((vars, Self::compute_revision_from_digests(&digests)))
             })
             .await
     }
@@ -2020,21 +2162,30 @@ impl SettingsRepository for SqliteSettingsRepository {
         let defaults = Arc::clone(&self.default_sections);
         self.library
             .tx_async(move |tx| {
-                let mut stored = Self::read_stored_texts(tx)?;
+                let mut digests = Self::read_stored_section_digests(tx)?;
+                let stored_core = query_optional(
+                    tx,
+                    "SELECT raw_json FROM settings_sections WHERE section = ?1",
+                    [SECTION_KEYS[CORE_INDEX]],
+                    |row| row.get::<_, String>(0),
+                    "Read core settings section",
+                )?
+                .map(String::into_bytes)
+                .unwrap_or_default();
                 let default_files = defaults.files()?;
                 let now = now_epoch_ms();
-                let mut baseline_texts = stored.clone();
+                let mut baseline_digests = digests;
                 let (core_bytes, mut core_doc) = Self::load_or_init_section(
                     tx,
                     CORE_INDEX,
-                    &stored[CORE_INDEX],
+                    &stored_core,
                     &default_files[CORE_INDEX],
                     now,
                 )?;
-                if baseline_texts[CORE_INDEX].is_empty() {
-                    baseline_texts[CORE_INDEX] = core_bytes.clone();
+                if stored_core.is_empty() {
+                    baseline_digests[CORE_INDEX] = Sha256::digest(&core_bytes).into();
                 }
-                let previous = Self::compute_revision(&baseline_texts);
+                let previous = Self::compute_revision_from_digests(&baseline_digests);
                 let value = Value::Array(names.iter().cloned().map(Value::String).collect());
                 core_doc
                     .object_entry(&["world_info_settings", "world_info"])
@@ -2050,15 +2201,54 @@ impl SettingsRepository for SqliteSettingsRepository {
                     flat_wi.remove("globalSelect");
                 }
                 let next_bytes = core_doc.to_vec();
+                let next_digest: [u8; 32] = Sha256::digest(&next_bytes).into();
                 if next_bytes != core_bytes {
-                    Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &next_bytes, now)?;
+                    Self::persist_section_with_digest_in_tx(
+                        tx,
+                        SECTION_KEYS[CORE_INDEX],
+                        &next_bytes,
+                        &next_digest,
+                        now,
+                    )?;
                 }
-                stored[CORE_INDEX] = next_bytes;
-                let current = Self::compute_revision(&stored);
+                digests[CORE_INDEX] = next_digest;
+                let current = Self::compute_revision_from_digests(&digests);
                 Ok((names, SettingsRevisionTransition { previous, current }))
             })
             .await
     }
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 pub fn list_sorted_world_names(
@@ -2948,5 +3138,186 @@ mod tests {
 
         let presets = settings_repo.get_moving_ui_presets().await.unwrap();
         assert_eq!(presets.len(), 1);
+    }
+
+    #[test]
+    fn stored_digest_revision_matches_raw_text_hash_and_falls_back_on_non_hex_sha() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        // 1. All 5 sections missing.
+        library
+            .with_read(|conn| {
+                let texts = SqliteSettingsRepository::read_stored_texts(conn)?;
+                let digests = SqliteSettingsRepository::read_stored_section_digests(conn)?;
+                assert_eq!(
+                    SqliteSettingsRepository::compute_revision_from_digests(&digests),
+                    SqliteSettingsRepository::compute_revision(&texts)
+                );
+                assert_eq!(
+                    SqliteSettingsRepository::compute_section_hashes_from_digests(&digests),
+                    SqliteSettingsRepository::compute_section_hashes(&texts)
+                );
+                Ok(())
+            })
+            .expect("empty sections check");
+
+        // 2. Mixed: some populated with valid lowercase/uppercase hex sha256, others missing.
+        let appearance_raw = r#"{"power_user":{"theme":"Night"}}"#;
+        let core_raw = r#"{"extension_settings":{"foo":"bar"}}"#;
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('appearance', ?1, ?2, 100), ('core', ?3, ?4, 100)",
+                    params![
+                        appearance_raw,
+                        sha256_hex(appearance_raw.as_bytes()),
+                        core_raw,
+                        sha256_hex(core_raw.as_bytes()).to_uppercase(),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("seed mixed sections", e))?;
+                Ok(())
+            })
+            .expect("seed mixed");
+
+        library
+            .with_read(|conn| {
+                let texts = SqliteSettingsRepository::read_stored_texts(conn)?;
+                let digests = SqliteSettingsRepository::read_stored_section_digests(conn)?;
+                assert_eq!(
+                    SqliteSettingsRepository::compute_revision_from_digests(&digests),
+                    SqliteSettingsRepository::compute_revision(&texts)
+                );
+                assert_eq!(
+                    SqliteSettingsRepository::compute_section_hashes_from_digests(&digests),
+                    SqliteSettingsRepository::compute_section_hashes(&texts)
+                );
+                Ok(())
+            })
+            .expect("mixed sections check");
+
+        // 3. All 5 populated, including corrupt / empty / wrong-length sha256 columns that
+        // must fall back to hashing raw_json for only those sections.
+        assert!(decode_sha256_hex("").is_none());
+        assert!(decode_sha256_hex("fixed-sha").is_none());
+        assert!(decode_sha256_hex(&"z".repeat(64)).is_none());
+
+        let presets_raw = r#"{"preset_settings_openai":"Default"}"#;
+        let layout_raw = r#"{"firstRun":false}"#;
+        let persona_raw = r#"{"persona_selected":"default.png"}"#;
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('presets', ?1, 'fixed-sha', 200),
+                            ('layout', ?2, '', 200),
+                            ('persona_state', ?3, ?4, 200)",
+                    params![
+                        presets_raw,
+                        layout_raw,
+                        persona_raw,
+                        sha256_hex(persona_raw.as_bytes()),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("seed fallback sections", e))?;
+                Ok(())
+            })
+            .expect("seed fallback");
+
+        library
+            .with_read(|conn| {
+                let texts = SqliteSettingsRepository::read_stored_texts(conn)?;
+                let digests = SqliteSettingsRepository::read_stored_section_digests(conn)?;
+                assert_eq!(
+                    SqliteSettingsRepository::compute_revision_from_digests(&digests),
+                    SqliteSettingsRepository::compute_revision(&texts)
+                );
+                assert_eq!(
+                    SqliteSettingsRepository::compute_section_hashes_from_digests(&digests),
+                    SqliteSettingsRepository::compute_section_hashes(&texts)
+                );
+                Ok(())
+            })
+            .expect("fallback sections check");
+    }
+
+    #[tokio::test]
+    async fn load_user_settings_uses_lock_free_read_fast_path_when_already_migrated() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let default_doc = JsonDocument::parse(
+            br#"{"power_user":{"theme":"Default"},"extension_settings":{"disabledExtensions":[]}}"#,
+        )
+        .unwrap();
+        let repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            temp.path().join("default-user"),
+            default_doc,
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        // First load initializes missing sections via the write transaction path.
+        let initial = repo.load_user_settings().await.expect("initial load");
+        let epoch_after_init = library.mutation_epoch();
+
+        // Second load with no decoupled global_variables_v1 row must take the lock-free read
+        // fast-path (no writer acquisition, mutation_epoch unchanged) and return identical output.
+        let second = repo
+            .load_user_settings()
+            .await
+            .expect("steady-state load without globals");
+        assert_eq!(library.mutation_epoch(), epoch_after_init);
+        assert_eq!(second.revision, initial.revision);
+        assert_eq!(second.section_hashes, initial.section_hashes);
+        assert_eq!(second.settings.to_vec(), initial.settings.to_vec());
+
+        // Persist decoupled global variables and verify steady-state load with globals uses
+        // lock-free read_async even when writes are quarantined.
+        let mut globals = serde_json::Map::new();
+        globals.insert("day".to_string(), serde_json::json!(7));
+        let gv_result = library
+            .with_tx(|tx| {
+                SqliteSettingsRepository::write_global_variables_in_tx(
+                    tx,
+                    GlobalVariablesUpdate::ReplaceAll(globals),
+                    1234,
+                )
+            })
+            .expect("write global variables");
+        assert_eq!(gv_result.transition.previous, initial.revision);
+        assert_eq!(gv_result.transition.current, initial.revision);
+
+        let epoch_before_quarantine = library.mutation_epoch();
+        let expected_with_globals = repo
+            .load_user_settings()
+            .await
+            .expect("load with decoupled globals");
+        assert_eq!(library.mutation_epoch(), epoch_before_quarantine);
+
+        library.quarantine_writes("verify-lock-free-read-fast-path");
+        let loaded_quarantined = repo
+            .load_user_settings()
+            .await
+            .expect("already-migrated load_user_settings must bypass writer lock");
+        assert_eq!(loaded_quarantined.revision, expected_with_globals.revision);
+        assert_eq!(
+            loaded_quarantined.section_hashes,
+            expected_with_globals.section_hashes
+        );
+        assert_eq!(
+            loaded_quarantined.settings.to_vec(),
+            expected_with_globals.settings.to_vec()
+        );
+        assert_eq!(
+            loaded_quarantined
+                .settings
+                .get::<i64>(&["extension_settings", "variables", "global", "day"])
+                .unwrap(),
+            Some(7)
+        );
     }
 }

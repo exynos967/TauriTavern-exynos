@@ -25,6 +25,9 @@ pub struct ChatStateCommitOutcome {
     pub state: Option<ChatStateVersion>,
     pub settings_revision_transition: Option<SettingsRevisionTransition>,
     pub global_variables: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Authoritative SQLite `chats.revision` when this commit updated the chat's persisted
+    /// metadata projection, so frontend optimistic-locking state stays synchronized.
+    pub chat_revision: Option<i64>,
 }
 
 /// Atomic commit request for AI output template/macro side effects.
@@ -59,6 +62,9 @@ pub enum AtomicOutputSideEffectOutcome {
         state: ChatStateVersion,
         settings_revision_transition: Option<SettingsRevisionTransition>,
         global_variables: Option<serde_json::Map<String, serde_json::Value>>,
+        /// Authoritative SQLite `chats.revision` when this commit updated the chat's persisted
+        /// metadata projection.
+        chat_revision: Option<i64>,
         /// Exact `pending_aux_json` persisted inside the SQLite transaction (including any
         /// embedded `settingsRevisionTransition` and `globalVariables`, P1-R5-06).
         pending_aux_json: Option<String>,

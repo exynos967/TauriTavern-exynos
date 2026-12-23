@@ -280,6 +280,22 @@ impl CompiledTurnCoordinator {
         preview: bool,
         compiled: &CompiledContext,
     ) -> Result<CompiledTurnCommitOutcome, ApplicationError> {
+        self.commit_compiled_context_state_and_scopes_with_notify(
+            stable_chat_id,
+            preview,
+            compiled,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn commit_compiled_context_state_and_scopes_with_notify(
+        &self,
+        stable_chat_id: &str,
+        preview: bool,
+        compiled: &CompiledContext,
+        notify_projection_revision_on_failure: bool,
+    ) -> Result<CompiledTurnCommitOutcome, ApplicationError> {
         let effective_preview = preview || compiled.read_only_preview;
         if effective_preview {
             return Ok(CompiledTurnCommitOutcome::default());
@@ -354,6 +370,13 @@ impl CompiledTurnCoordinator {
             .persist_auxiliary_variable_mutations(compiled)
             .await
             .map_err(|err| {
+                if notify_projection_revision_on_failure
+                    && let (Some(rev), Some(binding)) =
+                        (state_commit.chat_revision, compiled.state_binding.as_ref())
+                {
+                    self.host_scope_coordinator
+                        .notify_chat_projection_revision(&binding.chat_ref, rev);
+                }
                 if primary_committed {
                     ApplicationError::InternalError(format!(
                         "generation_commit.partial_state_committed: auxiliary variable commit failed after primary state commit: {err}"

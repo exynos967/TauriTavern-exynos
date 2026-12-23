@@ -110,7 +110,11 @@ pub(super) async fn build(
         external_import_downloader.clone(),
     ));
     let local_mutation_gate = Arc::new(Semaphore::new(1));
-    let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
+    let host_scope_coordinator = Arc::new(
+        HostVariableScopeCoordinator::new().with_chat_projection_revision_observer(
+            environment.chat_projection_revision_observer.clone(),
+        ),
+    );
     let extension_service = Arc::new(ExtensionService::new(
         repositories.extension_repository.clone(),
         local_mutation_gate.clone(),

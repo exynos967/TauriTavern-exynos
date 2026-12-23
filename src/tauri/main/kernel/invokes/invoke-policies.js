@@ -66,6 +66,16 @@ const TAURITAVERN_SETTINGS_WRITE_COMMANDS = new Set([
 const SECRET_WRITE_ACTIONS = new Set(['write', 'delete', 'rotate', 'rename']);
 
 /** @type {ReadonlySet<string>} */
+const TAVERN_HELPER_SETTINGS_INVALIDATION_ACTIONS = new Set([
+    'create_worldbook',
+    'create_or_replace_worldbook',
+    'delete_worldbook',
+    'get_or_create_chat_worldbook',
+    'rebind_global_worldbooks',
+    'replace_preset',
+]);
+
+/** @type {ReadonlySet<string>} */
 const PROVIDER_CREDITS_SECRET_KEYS = new Set(['api_key_openrouter', 'api_key_nanogpt']);
 
 /** @type {ReadonlySet<string>} */
@@ -243,6 +253,13 @@ export function getInvalidatedCacheCommands(command, args) {
         }
     }
 
+    if (normalized === 'tavern_helper_handle') {
+        const action = typeof args?.request?.action === 'string' ? args.request.action.trim() : '';
+        if (TAVERN_HELPER_SETTINGS_INVALIDATION_ACTIONS.has(action)) {
+            targets.push('get_sillytavern_settings');
+        }
+    }
+
     if (TAURITAVERN_SETTINGS_WRITE_COMMANDS.has(normalized)) {
         targets.push('get_tauritavern_settings');
     }
@@ -322,7 +339,7 @@ export function createHostInvokePolicies() {
         get_sillytavern_settings: {
             kind: 'dedupe',
             key: () => 'singleton',
-            cacheTtlMs: 3_000,
+            cacheTtlMs: 15_000,
             cacheLimit: 1,
         },
         secret_handle: {

@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use tt_contracts::tavern_helper::{
-    TavernCharLorebooksDto, TavernChatContextDto, TavernGlobalWorldbooksRebindResultDto,
+    TavernCharLorebooksDto, TavernChatContextDto, TavernChatWorldbookEnsureResultDto,
+    TavernChatWorldbookRebindResultDto, TavernGlobalWorldbooksRebindResultDto,
     TavernLorebookEntryFilterDto, TavernLorebookEntryInputDto,
 };
 use tt_domain::json_document::JsonDocument;
@@ -312,7 +313,7 @@ impl TavernHelperService {
         &self,
         ctx: &TavernChatContextDto,
         worldbook_name: Option<String>,
-    ) -> Result<Option<String>, ApplicationError> {
+    ) -> Result<TavernChatWorldbookRebindResultDto, ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
         let chat_key = self.resolve_authoritative_chat_key(ctx).await?;
         let _guard = self
@@ -342,15 +343,18 @@ impl TavernHelperService {
             }
         }
         // Update ONLY chat metadata via `ChatCommitOperation::Metadata` (never clobbering messages!).
-        self.commit_chat_metadata_only(&chat_ref, &meta).await?;
-        Ok(normalized)
+        let chat_revision = self.commit_chat_metadata_only(&chat_ref, &meta).await?;
+        Ok(TavernChatWorldbookRebindResultDto {
+            name: normalized,
+            chat_revision: Some(chat_revision),
+        })
     }
 
     pub async fn get_or_create_chat_worldbook(
         &self,
         ctx: &TavernChatContextDto,
         preferred_name: Option<String>,
-    ) -> Result<String, ApplicationError> {
+    ) -> Result<TavernChatWorldbookEnsureResultDto, ApplicationError> {
         let ensure_book_create_only = |book_name: String| async move {
             match self
                 .world_info_engine
@@ -363,7 +367,10 @@ impl TavernHelperService {
         };
         if let Some(existing) = self.get_chat_worldbook_name(ctx).await? {
             ensure_book_create_only(existing.clone()).await?;
-            return Ok(existing);
+            return Ok(TavernChatWorldbookEnsureResultDto {
+                name: existing,
+                chat_revision: None,
+            });
         }
         let target_name = preferred_name
             .as_deref()
@@ -383,9 +390,13 @@ impl TavernHelperService {
             });
         // Atomic `CreateOnly` creation prevents concurrent empty overwrite (P1-R3-12).
         ensure_book_create_only(target_name.clone()).await?;
-        self.rebind_chat_worldbook(ctx, Some(target_name.clone()))
+        let rebound = self
+            .rebind_chat_worldbook(ctx, Some(target_name.clone()))
             .await?;
-        Ok(target_name)
+        Ok(TavernChatWorldbookEnsureResultDto {
+            name: target_name,
+            chat_revision: rebound.chat_revision,
+        })
     }
 
     pub async fn create_worldbook(

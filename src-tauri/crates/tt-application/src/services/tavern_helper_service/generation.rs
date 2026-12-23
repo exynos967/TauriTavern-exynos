@@ -166,6 +166,15 @@ impl TavernHelperService {
         &self,
         prepared: PreparedTavernGeneration,
     ) -> Result<TavernGenerateResultDto, ApplicationError> {
+        self.commit_and_execute_prepared_generation_with_notify(prepared, true)
+            .await
+    }
+
+    pub(super) async fn commit_and_execute_prepared_generation_with_notify(
+        &self,
+        prepared: PreparedTavernGeneration,
+        notify_projection_revision_on_failure: bool,
+    ) -> Result<TavernGenerateResultDto, ApplicationError> {
         let _scope_guards = self
             .compiled_turn_coordinator
             .lock_prepared_commit_scopes_and_check_conflicts(
@@ -176,23 +185,40 @@ impl TavernHelperService {
             .await?;
         let commit = self
             .compiled_turn_coordinator
-            .commit_compiled_context_state_and_scopes(
+            .commit_compiled_context_state_and_scopes_with_notify(
                 &prepared.stable_chat_id,
                 false,
                 &prepared.compiled,
+                notify_projection_revision_on_failure,
             )
             .await?;
         drop(_scope_guards);
 
-        let mut result = self
+        let mut result = match self
             .execute_prepared_generation(
                 prepared.generation_id,
                 prepared.should_stream,
                 prepared.request_dto,
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if notify_projection_revision_on_failure
+                    && let (Some(rev), Some(binding)) = (
+                        commit.state_commit.chat_revision,
+                        prepared.compiled.state_binding.as_ref(),
+                    )
+                {
+                    self.host_scope_coordinator
+                        .notify_chat_projection_revision(&binding.chat_ref, rev);
+                }
+                return Err(err);
+            }
+        };
         result.committed_scopes = commit.committed_scopes;
         result.settings_revision_transition = commit.state_commit.settings_revision_transition;
+        result.chat_revision = commit.state_commit.chat_revision;
         Ok(result)
     }
 
@@ -327,6 +353,7 @@ impl TavernHelperService {
                 text: None,
                 committed_scopes: Vec::new(),
                 settings_revision_transition: None,
+                chat_revision: None,
             });
         }
 
@@ -351,6 +378,7 @@ impl TavernHelperService {
             text: Some(text),
             committed_scopes: Vec::new(),
             settings_revision_transition: None,
+            chat_revision: None,
         })
     }
 

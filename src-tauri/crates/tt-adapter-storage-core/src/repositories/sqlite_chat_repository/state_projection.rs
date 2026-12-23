@@ -76,7 +76,7 @@ impl SqliteChatRepository {
         stem: &str,
         meta: &mut Value,
         state: &ChatStateVersion,
-    ) -> Result<(), DomainError> {
+    ) -> Result<i64, DomainError> {
         if !meta.is_object()
             || ["extensions", "extensions/tauritavern"].iter().any(|key| {
                 meta.pointer(&format!("/{key}"))
@@ -112,15 +112,14 @@ impl SqliteChatRepository {
             meta.to_string().as_bytes(),
             None,
             None,
-        )?;
-        Ok(())
+        )
     }
 
     pub fn bind_chat_state(
         tx: &Transaction<'_>,
         binding: ChatStateBinding,
         state: &ChatStateVersion,
-    ) -> Result<(), DomainError> {
+    ) -> Result<Option<i64>, DomainError> {
         let target = match binding.chat_ref {
             AgentChatRef::Character {
                 character_id,
@@ -171,14 +170,18 @@ impl SqliteChatRepository {
             },
             state,
         )?;
-        if binding.bind_chat_state_pointer
+        let chat_revision = if binding.bind_chat_state_pointer
             && binding.message_index + 1 == count as usize
             && message["swipe_id"].as_u64().unwrap_or(0) as usize == binding.swipe_id
         {
             let mut meta = parse(metadata.as_deref().unwrap_or("{}"))?;
-            Self::write_projection(tx, kind, &owner, &stem, &mut meta, state)?;
-        }
-        Ok(())
+            Some(Self::write_projection(
+                tx, kind, &owner, &stem, &mut meta, state,
+            )?)
+        } else {
+            None
+        };
+        Ok(chat_revision)
     }
 
     /// Atomically updates only a single message swipe's `variables` slot inside the caller's

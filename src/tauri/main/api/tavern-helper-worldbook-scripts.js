@@ -1,6 +1,7 @@
 // @ts-check
 
 import { TAVERN_HELPER_EVENTS, deriveCharacterKey } from '../services/tavern-helper/protocol.js';
+import { extractChatWorldbookName } from './tavern-helper-revision-sync.js';
 
 /**
  * Normalizes composite script key arguments (`{ scope, ownerId, id }` or `(scope, ownerId, id)`).
@@ -75,9 +76,11 @@ function normalizeScriptScopeTarget(target) {
  *   safeInvoke: import('../context/types.js').TauriMainContext['safeInvoke'];
  *   emitEvent: (type: TauriTavernHelperEventType, ...args: unknown[]) => void;
  *   notifySettingsRevisionTransition?: (transition: unknown, nextGlobals?: Record<string, unknown> | null) => void;
+ *   captureChatRevisionTarget?: (chatContext: TauriTavernHelperChatContext | undefined) => unknown;
+ *   reconcileChatWorldbookResult?: (target: unknown, res: any, nullable: boolean) => Promise<any>;
  * }} deps
  */
-export function createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent, notifySettingsRevisionTransition }) {
+export function createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent, notifySettingsRevisionTransition, captureChatRevisionTarget, reconcileChatWorldbookResult }) {
     /** @type {Set<(payload: { scope: TauriTavernScriptScopeKind; ownerId: string }) => void>} */
     const scriptScopeListeners = new Set();
 
@@ -184,27 +187,21 @@ export function createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent,
                 request: { action: 'get_chat_worldbook_name', context: chatContext ?? {} },
             });
         },
-        /**
-         * @param {TauriTavernHelperChatContext} chatContext
-         * @param {string | null} worldbookName
-         */
+        /** @param {TauriTavernHelperChatContext} chatContext @param {string | null} worldbookName */
         async rebindChatWorldbook(chatContext, worldbookName) {
-            const res = await safeInvoke('tavern_helper_handle', {
-                request: { action: 'rebind_chat_worldbook', context: chatContext ?? {}, worldbookName },
-            });
-            emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED, res);
-            return res;
+            const revisionTarget = captureChatRevisionTarget ? captureChatRevisionTarget(chatContext) : null;
+            const res = await safeInvoke('tavern_helper_handle', { request: { action: 'rebind_chat_worldbook', context: chatContext ?? {}, worldbookName } });
+            const name = reconcileChatWorldbookResult ? await reconcileChatWorldbookResult(revisionTarget, res, true) : extractChatWorldbookName(res, true);
+            emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED, name);
+            return name;
         },
-        /**
-         * @param {TauriTavernHelperChatContext} chatContext
-         * @param {string | null} [worldbookName]
-         */
+        /** @param {TauriTavernHelperChatContext} chatContext @param {string | null} [worldbookName] */
         async getOrCreateChatWorldbook(chatContext, worldbookName = null) {
-            const res = await safeInvoke('tavern_helper_handle', {
-                request: { action: 'get_or_create_chat_worldbook', context: chatContext ?? {}, worldbookName },
-            });
-            emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED, res);
-            return res;
+            const revisionTarget = captureChatRevisionTarget ? captureChatRevisionTarget(chatContext) : null;
+            const res = await safeInvoke('tavern_helper_handle', { request: { action: 'get_or_create_chat_worldbook', context: chatContext ?? {}, worldbookName } });
+            const name = reconcileChatWorldbookResult ? await reconcileChatWorldbookResult(revisionTarget, res, false) : extractChatWorldbookName(res, false);
+            emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED, name);
+            return name;
         },
         /**
          * @param {string} book

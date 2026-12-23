@@ -721,7 +721,7 @@ async fn execute_world_info_activate(
         .await
         .map_err(map_command_error("Failed to activate world info"))?;
 
-    let timed_state_committed = if allow_timed_commit
+    let (timed_state_committed, chat_revision) = if allow_timed_commit
         && let (Some(compiler), Some(ctx)) = (compiler, standalone_ctx.as_ref())
     {
         compiler
@@ -731,7 +731,7 @@ async fn execute_world_info_activate(
                 "Failed to commit standalone timed world info state",
             ))?
     } else {
-        false
+        (false, None)
     };
 
     let mut all_items: Vec<_> = activated
@@ -830,6 +830,7 @@ async fn execute_world_info_activate(
         "entries": entries_json,
         "nextTimedState": activated.next_timed_state,
         "timedStateCommitted": timed_state_committed,
+        "chatRevision": chat_revision,
     }))
 }
 

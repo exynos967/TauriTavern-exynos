@@ -1,13 +1,16 @@
 pub mod chat_state;
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use tt_domain::errors::DomainError;
 use tt_ports::byte_reader::ByteReader;
 
-use crate::sqlite::migration::sha256_hex;
+use crate::file_system::{
+    NoOverwritePublishOutcome, publish_file_no_overwrite_with_fallback_hook_blocking,
+};
+use crate::sqlite::migration::{files_have_identical_bytes, is_strict_file_prefix, sha256_hex};
 
 mod file_asset_repository;
 mod file_grant_repository;
@@ -143,23 +146,56 @@ pub(crate) fn is_verified_contained_regular_file(
     canon_parent.starts_with(canon_root)
 }
 
-fn restore_legacy_claim_no_overwrite(claim_path: &Path, target: &Path) -> std::io::Result<bool> {
+fn write_synced_legacy_copying_marker(path: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    if let Err(error) = file.write_all(b"restore").and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn restore_legacy_claim_no_overwrite(
+    claim_path: &Path,
+    target: &Path,
+    copying_marker_path: &Path,
+) -> std::io::Result<bool> {
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Strictly require atomic non-clobber hard-link semantics; NEVER fall back to plain
-    // `std::fs::rename` which could silently overwrite a concurrently created target file.
-    match std::fs::hard_link(claim_path, target) {
-        Ok(()) => {
+    let mut wrote_marker = false;
+    // Publish without clobbering any concurrently created target (atomic `hard_link`, or
+    // kernel-enforced `O_CREAT | O_EXCL` copy when the filesystem disallows hard links).
+    match publish_file_no_overwrite_with_fallback_hook_blocking(claim_path, target, || {
+        write_synced_legacy_copying_marker(copying_marker_path)?;
+        wrote_marker = true;
+        Ok(())
+    }) {
+        Ok(NoOverwritePublishOutcome::Published) => {
+            let _ = std::fs::remove_file(copying_marker_path);
             let _ = std::fs::remove_file(claim_path);
             Ok(true)
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Ok(NoOverwritePublishOutcome::AlreadyExists) => {
+            if wrote_marker {
+                let _ = std::fs::remove_file(copying_marker_path);
+            }
+            Ok(false)
+        }
         Err(error) => {
+            if wrote_marker
+                && matches!(
+                    std::fs::symlink_metadata(target),
+                    Err(ref e) if e.kind() == ErrorKind::NotFound
+                )
+            {
+                let _ = std::fs::remove_file(copying_marker_path);
+            }
             tracing::warn!(
                 claim = %claim_path.display(),
                 target = %target.display(),
-                "Cannot atomically restore legacy claim without risk of overwriting target; retaining claim intact: {error}"
+                "Cannot restore legacy claim without risk of overwriting target; retaining claim intact: {error}"
             );
             Ok(false)
         }
@@ -230,15 +266,28 @@ fn recover_interrupted_legacy_claims(protected_root: &Path, canon_root: &Path, c
     let Ok(entries) = std::fs::read_dir(claims_dir) else {
         return;
     };
+    let mut meta_entries = Vec::new();
+    let mut copying_stems = BTreeSet::<String>::new();
     for entry in entries.flatten() {
-        let meta_path = entry.path();
-        if meta_path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+        let path = entry.path();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => meta_entries.push(path),
+            Some("copying") => {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    copying_stems.insert(stem.to_owned());
+                }
+            }
+            _ => {}
         }
+    }
+
+    for meta_path in meta_entries {
         let Some(stem) = meta_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         let claim_path = claims_dir.join(format!("{stem}.claim"));
+        let copying_path = claims_dir.join(format!("{stem}.copying"));
+        let had_copying_marker = copying_stems.remove(stem);
         let Ok(raw_meta) = std::fs::read_to_string(&meta_path) else {
             continue;
         };
@@ -288,13 +337,41 @@ fn recover_interrupted_legacy_claims(protected_root: &Path, canon_root: &Path, c
         }
         if claim_path.exists() {
             if matches!(
-                restore_legacy_claim_no_overwrite(&claim_path, &target),
+                restore_legacy_claim_no_overwrite(&claim_path, &target, &copying_path),
                 Ok(true)
             ) {
                 let _ = std::fs::remove_file(&meta_path);
+            } else if files_have_identical_bytes(&claim_path, &target) {
+                // Handles a crash between publishing `claim` to `target` and `remove_file(claim)`.
+                let _ = std::fs::remove_file(&copying_path);
+                let _ = std::fs::remove_file(&claim_path);
+                let _ = std::fs::remove_file(&meta_path);
+            } else if had_copying_marker
+                && copying_path.exists()
+                && is_verified_contained_regular_file(protected_root, canon_root, &target)
+                && is_strict_file_prefix(&target, &claim_path)
+            {
+                // Handles a crash mid-copy on filesystems without hard links (e.g. Android FUSE):
+                // `target` is provably our own truncated fallback copy, never an external file.
+                if std::fs::remove_file(&target).is_ok() {
+                    let _ = std::fs::remove_file(&copying_path);
+                    if matches!(
+                        restore_legacy_claim_no_overwrite(&claim_path, &target, &copying_path),
+                        Ok(true)
+                    ) {
+                        let _ = std::fs::remove_file(&meta_path);
+                    }
+                }
             }
         } else {
+            let _ = std::fs::remove_file(&copying_path);
             let _ = std::fs::remove_file(&meta_path);
+        }
+    }
+
+    for stem in copying_stems {
+        if !claims_dir.join(format!("{stem}.claim")).exists() {
+            let _ = std::fs::remove_file(claims_dir.join(format!("{stem}.copying")));
         }
     }
 }
@@ -425,6 +502,7 @@ async fn cleanup_verified_legacy_json_files_blocking_hook(
             let claim_id = uuid::Uuid::new_v4().simple().to_string();
             let claim_path = claims_dir.join(format!("{claim_id}.claim"));
             let meta_path = claims_dir.join(format!("{claim_id}.json"));
+            let copying_path = claims_dir.join(format!("{claim_id}.copying"));
             let Ok(meta_json) = serde_json::to_vec(&LegacyCleanupClaimMeta {
                 relative_path: rel_str,
             }) else {
@@ -458,7 +536,10 @@ async fn cleanup_verified_legacy_json_files_blocking_hook(
             let claimed_bytes = match std::fs::read(&claim_path) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    if matches!(restore_legacy_claim_no_overwrite(&claim_path, &path), Ok(true)) {
+                    if matches!(
+                        restore_legacy_claim_no_overwrite(&claim_path, &path, &copying_path),
+                        Ok(true)
+                    ) {
                         let _ = std::fs::remove_file(&meta_path);
                     }
                     tracing::warn!(
@@ -497,7 +578,10 @@ async fn cleanup_verified_legacy_json_files_blocking_hook(
                     path = %path.display(),
                     "Refused to delete legacy file replaced between hash check and claim; restoring without overwrite"
                 );
-                if matches!(restore_legacy_claim_no_overwrite(&claim_path, &path), Ok(true)) {
+                if matches!(
+                    restore_legacy_claim_no_overwrite(&claim_path, &path, &copying_path),
+                    Ok(true)
+                ) {
                     let _ = std::fs::remove_file(&meta_path);
                 }
             }
@@ -676,5 +760,93 @@ mod legacy_cleanup_safety_tests {
                 .is_none(),
             "no claim metadata or files may be written into symlinked external directory"
         );
+    }
+
+    #[tokio::test]
+    async fn recovers_duplicate_restored_and_interrupted_copying_claims_while_preserving_external()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("default-user");
+        let moving_dir = root.join("movingUI");
+        let claims_dir = root.join(LEGACY_CLEANUP_CLAIMS_DIR);
+        std::fs::create_dir_all(&moving_dir).expect("create movingUI");
+        std::fs::create_dir_all(&claims_dir).expect("create claims dir");
+
+        // 1. Crash between publish and `remove_file(claim)` -> identical bytes at target.
+        let identical_payload = br#"{"layout":"already-restored"}"#;
+        let identical_target = moving_dir.join("Identical.json");
+        std::fs::write(&identical_target, identical_payload).unwrap();
+        std::fs::write(claims_dir.join("same.claim"), identical_payload).unwrap();
+        std::fs::write(
+            claims_dir.join("same.json"),
+            serde_json::to_vec(&LegacyCleanupClaimMeta {
+                relative_path: "movingUI/Identical.json".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Interrupted fallback copy -> `.copying` marker + truncated prefix at target.
+        let trunc_payload = br#"{"layout":"full-restored-payload-from-fuse"}"#;
+        let trunc_target = moving_dir.join("Truncated.json");
+        std::fs::write(&trunc_target, &trunc_payload[..10]).unwrap();
+        std::fs::write(claims_dir.join("trunc.claim"), trunc_payload).unwrap();
+        std::fs::write(
+            claims_dir.join("trunc.json"),
+            serde_json::to_vec(&LegacyCleanupClaimMeta {
+                relative_path: "movingUI/Truncated.json".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        write_synced_legacy_copying_marker(&claims_dir.join("trunc.copying")).unwrap();
+
+        // 3. External non-prefix replacement with `.copying` marker -> MUST be preserved untouched!
+        let ext_claim_payload = br#"{"layout":"old-claimed-file-payload"}"#;
+        let ext_new_payload = br#"{"new":1}"#;
+        let ext_target = moving_dir.join("External.json");
+        std::fs::write(&ext_target, ext_new_payload).unwrap();
+        std::fs::write(claims_dir.join("ext.claim"), ext_claim_payload).unwrap();
+        std::fs::write(
+            claims_dir.join("ext.json"),
+            serde_json::to_vec(&LegacyCleanupClaimMeta {
+                relative_path: "movingUI/External.json".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        write_synced_legacy_copying_marker(&claims_dir.join("ext.copying")).unwrap();
+
+        // 4. Orphan metadata + copying without claim -> cleaned up.
+        std::fs::write(
+            claims_dir.join("orphan.json"),
+            serde_json::to_vec(&LegacyCleanupClaimMeta {
+                relative_path: "movingUI/Gone.json".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        write_synced_legacy_copying_marker(&claims_dir.join("orphan.copying")).unwrap();
+
+        recover_interrupted_legacy_json_claims(root.clone()).await;
+
+        assert_eq!(std::fs::read(&identical_target).unwrap(), identical_payload);
+        assert!(!claims_dir.join("same.claim").exists());
+        assert!(!claims_dir.join("same.json").exists());
+
+        assert_eq!(std::fs::read(&trunc_target).unwrap(), trunc_payload);
+        assert!(!claims_dir.join("trunc.claim").exists());
+        assert!(!claims_dir.join("trunc.json").exists());
+        assert!(!claims_dir.join("trunc.copying").exists());
+
+        assert!(!claims_dir.join("orphan.json").exists());
+        assert!(!claims_dir.join("orphan.copying").exists());
+
+        assert_eq!(std::fs::read(&ext_target).unwrap(), ext_new_payload);
+        assert_eq!(
+            std::fs::read(claims_dir.join("ext.claim")).unwrap(),
+            ext_claim_payload
+        );
+        assert!(claims_dir.join("ext.json").exists());
     }
 }

@@ -21,16 +21,34 @@ struct HostRevisionTable {
     scopes: HashMap<String, u64>,
 }
 
+/// Observer notified when a backend-owned chat projection write advances SQLite `chats.revision`
+/// inside a multi-phase operation whose later phase fails (or on idempotent recovery paths where
+/// the primary RPC result does not otherwise surface the revision).
+pub type ChatProjectionRevisionObserver = Arc<dyn Fn(AgentChatRef, i64) + Send + Sync>;
+
 /// Instance-scoped coordinator owning per-scope async mutexes and the monotonic host variable
 /// revision clock across `PromptTemplateService`, `ContextCompilerService`, `TavernHelperService`,
 /// `CharacterService`, `ScriptService`, and `ChatCommitService`.
 ///
 /// Replaces process-global static lock/revision state so distinct runtimes and parallel test
 /// harnesses maintain completely isolated lock tables and revision clocks.
-#[derive(Debug)]
 pub struct HostVariableScopeCoordinator {
     revision_table: Mutex<HostRevisionTable>,
     scope_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    chat_projection_revision_observer: Option<ChatProjectionRevisionObserver>,
+}
+
+impl std::fmt::Debug for HostVariableScopeCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostVariableScopeCoordinator")
+            .field("revision_table", &self.revision_table)
+            .field("scope_locks", &self.scope_locks)
+            .field(
+                "has_chat_projection_revision_observer",
+                &self.chat_projection_revision_observer.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl Default for HostVariableScopeCoordinator {
@@ -48,6 +66,23 @@ impl HostVariableScopeCoordinator {
                 scopes: HashMap::new(),
             }),
             scope_locks: Mutex::new(HashMap::new()),
+            chat_projection_revision_observer: None,
+        }
+    }
+
+    pub fn with_chat_projection_revision_observer(
+        mut self,
+        observer: ChatProjectionRevisionObserver,
+    ) -> Self {
+        self.chat_projection_revision_observer = Some(observer);
+        self
+    }
+
+    pub fn notify_chat_projection_revision(&self, chat_ref: &AgentChatRef, chat_revision: i64) {
+        if chat_revision >= 1
+            && let Some(observer) = &self.chat_projection_revision_observer
+        {
+            observer(chat_ref.clone(), chat_revision);
         }
     }
 

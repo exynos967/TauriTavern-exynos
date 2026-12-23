@@ -149,4 +149,6 @@ pub struct OutputSideEffectResultDto {
     pub next_global_variables: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_revision_transition: Option<SettingsRevisionTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_revision: Option<i64>,
 }

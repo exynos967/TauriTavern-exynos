@@ -181,6 +181,26 @@ pub struct TavernVariablesResultDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_revision_transition:
         Option<tt_domain::models::settings::revision::SettingsRevisionTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_revision: Option<i64>,
+}
+
+/// Result of rebinding a chat's bound worldbook via TavernHelper.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TavernChatWorldbookRebindResultDto {
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_revision: Option<i64>,
+}
+
+/// Result of ensuring/binding a chat worldbook via TavernHelper.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TavernChatWorldbookEnsureResultDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_revision: Option<i64>,
 }
 
 /// Result of atomically rebinding global worldbooks inside SQLite settings storage.
@@ -924,6 +944,8 @@ pub struct TavernGenerateResultDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_revision_transition:
         Option<tt_domain::models::settings::revision::SettingsRevisionTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -955,6 +977,8 @@ pub struct TavernSlashExecuteResultDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings_revision_transitions:
         Vec<tt_domain::models::settings::revision::SettingsRevisionTransition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_revision: Option<i64>,
 }
 
 /// Read-only data snapshot backing the thin `window.SillyTavern.getContext()` proxy

@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tt_adapter_storage_core::file_system::{
-    persist_bytes_file_blocking, replace_file_blocking, unique_temp_path,
+    NoOverwritePublishOutcome, persist_bytes_file_blocking,
+    publish_file_no_overwrite_with_fallback_hook_blocking, replace_file_blocking, unique_temp_path,
 };
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params};
@@ -36,15 +37,34 @@ struct MigrationAvatarClaimMeta {
 struct MigrationClaimCleanup {
     claim_path: PathBuf,
     meta_path: PathBuf,
+    copying_path: PathBuf,
     claims_dir: PathBuf,
 }
 
 impl MigrationClaimCleanup {
     fn cleanup(self) {
-        let _ = std::fs::remove_file(&self.claim_path);
-        let _ = std::fs::remove_file(&self.meta_path);
+        remove_claim_artifacts(&self.claim_path, &self.meta_path, &self.copying_path);
         let _ = std::fs::remove_dir(&self.claims_dir);
     }
+}
+
+fn remove_claim_artifacts(claim_path: &Path, meta_path: &Path, copying_path: &Path) {
+    let _ = std::fs::remove_file(copying_path);
+    let _ = std::fs::remove_file(claim_path);
+    let _ = std::fs::remove_file(meta_path);
+}
+
+fn write_synced_copying_marker(path: &Path, mode: &str) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    if let Err(error) = file
+        .write_all(mode.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Allocates a strictly monotonic internal `characters.revision` inside the caller's `IMMEDIATE`
@@ -656,7 +676,7 @@ fn list_exact_dir_entry_names_blocking(
 ///
 /// Explicitly distinguishes all three post-crash disk states for `(original_source, canonical)`:
 /// 1. Neither `original_source` nor `canonical` exists on disk (crashed after claim, before
-///    publish): atomically restores `claim` back to `original_source` via `hard_link` and removes
+///    publish): restores `claim` back to `original_source` without overwrite and removes
 ///    claim metadata so the outbox cleanly replays the strip.
 /// 2. `canonical` exists AND is cryptographically proven to be our exact published pure avatar
 ///    (`sha256(canonical) == meta.expected_published_sha256`, `sha256(claim) ==
@@ -688,6 +708,9 @@ fn recover_interrupted_migration_claims_blocking(
     };
 
     let mut exact_entries = list_exact_dir_entry_names_blocking(characters_dir)?;
+    let mut meta_entries = Vec::new();
+    let mut claim_ids = HashSet::<String>::new();
+    let mut copying_ids = HashSet::<String>::new();
 
     for entry in entries {
         let entry = entry.map_err(|error| {
@@ -696,14 +719,23 @@ fn recover_interrupted_migration_claims_blocking(
                 claims_dir.display()
             ))
         })?;
-        let meta_path = entry.path();
-        let Some(file_name) = meta_path.file_name().and_then(|n| n.to_str()) else {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(claim_id) = file_name.strip_suffix(".meta.json") else {
-            continue;
-        };
+        if let Some(claim_id) = file_name.strip_suffix(".meta.json") {
+            meta_entries.push((claim_id.to_owned(), path));
+        } else if let Some(claim_id) = file_name.strip_suffix(".claim") {
+            claim_ids.insert(claim_id.to_owned());
+        } else if let Some(claim_id) = file_name.strip_suffix(".copying") {
+            copying_ids.insert(claim_id.to_owned());
+        }
+    }
+
+    for (claim_id, meta_path) in meta_entries {
+        copying_ids.remove(&claim_id);
         let claim_path = claims_dir.join(format!("{claim_id}.claim"));
+        let copying_path = claims_dir.join(format!("{claim_id}.copying"));
         let Ok(raw_meta) = std::fs::read_to_string(&meta_path) else {
             continue;
         };
@@ -726,7 +758,8 @@ fn recover_interrupted_migration_claims_blocking(
             Ok(m) => m,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 // Process crashed before `rename(source, claim)` or after SQLite outbox deletion
-                // and `remove_file(claim_path)`: safe to remove orphan meta.
+                // and `remove_file(claim_path)`: safe to remove orphan meta and copying marker.
+                let _ = std::fs::remove_file(&copying_path);
                 let _ = std::fs::remove_file(&meta_path);
                 continue;
             }
@@ -736,14 +769,22 @@ fn recover_interrupted_migration_claims_blocking(
             continue;
         }
 
+        let copying_mode = match std::fs::symlink_metadata(&copying_path) {
+            Ok(m) if m.file_type().is_file() => std::fs::read_to_string(&copying_path)
+                .ok()
+                .map(|s| s.trim().to_string()),
+            _ => None,
+        };
+
         let original_source_path = characters_dir.join(&meta.source_file_name);
         let canonical_target_path = characters_dir.join(&meta.canonical_avatar);
         let canonical_exists_exact = exact_entries.contains(&meta.canonical_avatar);
         let original_exists_exact = exact_entries.contains(&meta.source_file_name);
 
         if canonical_exists_exact {
-            // Canonical path exists: ONLY complete recovery when BOTH `canonical_target_path` AND
-            // `claim_path` cryptographically prove this exact publish succeeded before crash.
+            // Canonical path exists: inspect both `canonical_target_path` and `claim_path` to
+            // distinguish complete publish, complete restore, interrupted fallback copy, and
+            // unprovable/external replacement conflicts.
             let target_meta = std::fs::symlink_metadata(&canonical_target_path).map_err(|error| {
                 DomainError::InternalError(format!(
                     "Failed to inspect canonical character avatar {} during claim recovery: {error}",
@@ -769,37 +810,39 @@ fn recover_interrupted_migration_claims_blocking(
                 ))
             })?;
 
-            let canonical_matches = sha256_hex(&canonical_bytes) == meta.expected_published_sha256;
+            let canonical_sha = sha256_hex(&canonical_bytes);
+            let canonical_matches = canonical_sha == meta.expected_published_sha256;
             let claim_matches = sha256_hex(&claim_bytes) == meta.expected_source_sha256;
 
             // Cross-check unconfirmed outbox row (if still present for this exact `(avatar, op_seq)`)
             // so claim metadata and SQLite outbox state strictly agree.
             let avatar_key = meta.canonical_avatar.clone();
             let op_seq = meta.op_seq;
-            let outbox_matches = library.with_read(|conn| {
-                let row: Option<(Option<Vec<u8>>, Option<String>)> = query_optional(
-                    conn,
-                    "SELECT avatar_bytes, expected_source_sha256
-                     FROM pending_character_avatar_ops
-                     WHERE avatar = ?1 AND op_seq = ?2",
-                    params![&avatar_key, op_seq],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                    "Verify pending avatar op during migration claim recovery",
-                )?;
-                Ok(match row {
-                    None => true,
-                    Some((Some(pending_bytes), Some(pending_expected_src))) => {
-                        sha256_hex(&pending_bytes) == meta.expected_published_sha256
-                            && pending_expected_src == meta.expected_source_sha256
-                    }
-                    Some(_) => false,
-                })
-            })?;
+            let (outbox_matches, pending_bytes): (bool, Option<Vec<u8>>) =
+                library.with_read(|conn| {
+                    let row: Option<(Option<Vec<u8>>, Option<String>)> = query_optional(
+                        conn,
+                        "SELECT avatar_bytes, expected_source_sha256
+                         FROM pending_character_avatar_ops
+                         WHERE avatar = ?1 AND op_seq = ?2",
+                        params![&avatar_key, op_seq],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        "Verify pending avatar op during migration claim recovery",
+                    )?;
+                    Ok(match row {
+                        None => (true, None),
+                        Some((Some(pending_bytes), Some(pending_expected_src))) => {
+                            let matches = sha256_hex(&pending_bytes)
+                                == meta.expected_published_sha256
+                                && pending_expected_src == meta.expected_source_sha256;
+                            (matches, Some(pending_bytes))
+                        }
+                        Some(_) => (false, None),
+                    })
+                })?;
 
+            // Subcase A1: complete publish before SQLite outbox deletion / claim cleanup.
             if canonical_matches && claim_matches && outbox_matches {
-                // Proven: our own `hard_link` already published the canonical pure avatar before
-                // crash! Finalize the exact `(avatar, op_seq)` outbox entry and drop the claim
-                // WITHOUT recreating `original_source_path` (`Alice.PNG`).
                 let avatar_del = meta.canonical_avatar.clone();
                 library.with_write(|conn| {
                     exec(
@@ -811,14 +854,77 @@ fn recover_interrupted_migration_claims_blocking(
                     )?;
                     Ok(())
                 })?;
-                let _ = std::fs::remove_file(&claim_path);
-                let _ = std::fs::remove_file(&meta_path);
+                remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
                 continue;
             }
 
-            // Cannot prove canonical file belongs to this publish (e.g. external process created a
-            // newer card at `Alice.png`, or claim held an unverified file): preserve BOTH the disk
-            // file AND the claim untouched and surface an explicit `Conflict`!
+            // Subcase A2 (P1-1 / R10-P1): claimed source (either original legacy card OR a newer
+            // externally replaced card rolled back after SHA mismatch) was already completely
+            // restored before `remove_file(claim_path)`. Leave the pending outbox row intact so
+            // the normal pass strips or reconciles SHA mismatch cleanly.
+            if meta.source_file_name == meta.canonical_avatar && canonical_bytes == claim_bytes {
+                remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
+                continue;
+            }
+
+            // Subcase A3 (P1-2): interrupted fallback publish copy (e.g. Android FUSE) left a
+            // strict prefix of our pending pure avatar at `canonical_target_path`.
+            if copying_mode.as_deref() == Some("publish")
+                && claim_matches
+                && outbox_matches
+                && let Some(expected_published) = pending_bytes.as_deref()
+                && canonical_bytes.len() < expected_published.len()
+                && expected_published.starts_with(&canonical_bytes)
+            {
+                std::fs::remove_file(&canonical_target_path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to remove partial published character avatar {} during claim recovery: {error}",
+                        canonical_target_path.display()
+                    ))
+                })?;
+                let _ = std::fs::remove_file(&copying_path);
+                exact_entries.remove(&meta.canonical_avatar);
+                finish_recovery_restore_blocking(
+                    &claim_path,
+                    &meta_path,
+                    &copying_path,
+                    &original_source_path,
+                    meta.source_file_name,
+                    &mut exact_entries,
+                )?;
+                continue;
+            }
+
+            // Subcase A4 (P1-2 / R10-P1): interrupted fallback restore copy for same-name source
+            // (including external-replacement mismatch rollbacks) left a strict prefix of
+            // `claim_bytes` at `canonical_target_path`.
+            if copying_mode.as_deref() == Some("restore")
+                && meta.source_file_name == meta.canonical_avatar
+                && canonical_bytes.len() < claim_bytes.len()
+                && claim_bytes.starts_with(&canonical_bytes)
+            {
+                std::fs::remove_file(&canonical_target_path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to remove partial restored character avatar {} during claim recovery: {error}",
+                        canonical_target_path.display()
+                    ))
+                })?;
+                let _ = std::fs::remove_file(&copying_path);
+                exact_entries.remove(&meta.canonical_avatar);
+                finish_recovery_restore_blocking(
+                    &claim_path,
+                    &meta_path,
+                    &copying_path,
+                    &original_source_path,
+                    meta.source_file_name,
+                    &mut exact_entries,
+                )?;
+                continue;
+            }
+
+            // Cannot prove canonical file belongs to this publish or restore (e.g. external
+            // process created a newer card at `Alice.png`, or claim held an unverified file):
+            // preserve BOTH the disk file AND the claim untouched and surface an explicit Conflict!
             tracing::warn!(
                 claim = %claim_path.display(),
                 canonical = %canonical_target_path.display(),
@@ -832,8 +938,64 @@ fn recover_interrupted_migration_claims_blocking(
         }
 
         if original_exists_exact {
-            // `original_source_path` (e.g. `Alice.PNG`) already exists on disk while canonical is
-            // absent: preserve BOTH the disk file AND the claim untouched and report Conflict!
+            // `original_source_path` (e.g. `Alice.PNG`, distinct from `canonical_avatar`) exists
+            // on disk while canonical is absent: check whether it is a complete restore (P1-1) or
+            // provably our own interrupted fallback restore copy (P1-2).
+            let orig_meta = std::fs::symlink_metadata(&original_source_path).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to inspect original character avatar {} during claim recovery: {error}",
+                    original_source_path.display()
+                ))
+            })?;
+            if orig_meta.file_type().is_file() {
+                let original_bytes = std::fs::read(&original_source_path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to read original character avatar {} during claim recovery: {error}",
+                        original_source_path.display()
+                    ))
+                })?;
+                let claim_bytes = std::fs::read(&claim_path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to read migration claim {} during recovery: {error}",
+                        claim_path.display()
+                    ))
+                })?;
+
+                // Subcase B1 (P1-1 / R10-P1): complete restore before `remove_file(claim_path)`
+                // (covers both legacy sources and external-replacement mismatch rollbacks).
+                if original_bytes == claim_bytes {
+                    remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
+                    continue;
+                }
+
+                // Subcase B2 (P1-2 / R10-P1): interrupted fallback restore copy left a strict
+                // prefix of `claim_bytes` at `original_source_path`.
+                if copying_mode.as_deref() == Some("restore")
+                    && original_bytes.len() < claim_bytes.len()
+                    && claim_bytes.starts_with(&original_bytes)
+                {
+                    std::fs::remove_file(&original_source_path).map_err(|error| {
+                        DomainError::InternalError(format!(
+                            "Failed to remove partial restored character avatar {} during claim recovery: {error}",
+                            original_source_path.display()
+                        ))
+                    })?;
+                    let _ = std::fs::remove_file(&copying_path);
+                    exact_entries.remove(&meta.source_file_name);
+                    finish_recovery_restore_blocking(
+                        &claim_path,
+                        &meta_path,
+                        &copying_path,
+                        &original_source_path,
+                        meta.source_file_name,
+                        &mut exact_entries,
+                    )?;
+                    continue;
+                }
+            }
+
+            // Unprovable or conflicting contents at `original_source_path`: preserve BOTH untouched
+            // and report Conflict!
             tracing::warn!(
                 claim = %claim_path.display(),
                 target = %original_source_path.display(),
@@ -848,40 +1010,111 @@ fn recover_interrupted_migration_claims_blocking(
 
         // Neither `original_source_path` nor `canonical_target_path` exists on disk (crashed after
         // atomic claim and BEFORE publish): safely restore `claim_path` back to
-        // `original_source_path` via atomic no-overwrite `hard_link`.
-        match std::fs::hard_link(&claim_path, &original_source_path) {
-            Ok(()) => {
-                exact_entries.insert(meta.source_file_name);
-                let _ = std::fs::remove_file(&claim_path);
-                let _ = std::fs::remove_file(&meta_path);
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                tracing::warn!(
-                    claim = %claim_path.display(),
-                    target = %original_source_path.display(),
-                    "Interrupted character migration claim could not restore without overwrite; preserving both untouched"
-                );
-                return Err(DomainError::Conflict(format!(
-                    "Interrupted character migration claim {} conflicts with concurrently created {} (preserving both untouched)",
-                    claim_path.display(),
-                    original_source_path.display()
-                )));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    claim = %claim_path.display(),
-                    target = %original_source_path.display(),
-                    "Cannot atomically restore interrupted character migration claim; preserving claim intact: {error}"
-                );
-                return Err(DomainError::InternalError(format!(
-                    "Failed to atomically restore interrupted character migration claim {}: {error}",
-                    claim_path.display()
-                )));
-            }
+        // `original_source_path` without overwriting any concurrently created entry.
+        finish_recovery_restore_blocking(
+            &claim_path,
+            &meta_path,
+            &copying_path,
+            &original_source_path,
+            meta.source_file_name,
+            &mut exact_entries,
+        )?;
+    }
+    // Remove orphaned `.copying` markers whose `.meta.json` and `.claim` are both gone so empty
+    // `claims_dir` can be pruned cleanly (R10-P2-4).
+    for orphan_id in copying_ids {
+        if !claim_ids.contains(&orphan_id) {
+            let _ = std::fs::remove_file(claims_dir.join(format!("{orphan_id}.copying")));
         }
     }
     let _ = std::fs::remove_dir(&claims_dir);
     Ok(())
+}
+
+fn finish_recovery_restore_blocking(
+    claim_path: &Path,
+    meta_path: &Path,
+    copying_path: &Path,
+    original_source_path: &Path,
+    source_file_name: String,
+    exact_entries: &mut HashSet<String>,
+) -> Result<(), DomainError> {
+    match restore_claim_to_source_with_marker(claim_path, original_source_path, copying_path) {
+        Ok(NoOverwritePublishOutcome::Published) => {
+            exact_entries.insert(source_file_name);
+            remove_claim_artifacts(claim_path, meta_path, copying_path);
+            Ok(())
+        }
+        Ok(NoOverwritePublishOutcome::AlreadyExists) => {
+            tracing::warn!(
+                claim = %claim_path.display(),
+                target = %original_source_path.display(),
+                "Interrupted character migration claim could not restore without overwrite; preserving both untouched"
+            );
+            Err(DomainError::Conflict(format!(
+                "Interrupted character migration claim {} conflicts with concurrently created {} (preserving both untouched)",
+                claim_path.display(),
+                original_source_path.display()
+            )))
+        }
+        Err(error) => {
+            tracing::warn!(
+                claim = %claim_path.display(),
+                target = %original_source_path.display(),
+                "Cannot restore interrupted character migration claim without overwrite; preserving claim intact: {error}"
+            );
+            Err(DomainError::InternalError(format!(
+                "Failed to restore interrupted character migration claim {}: {error}",
+                claim_path.display()
+            )))
+        }
+    }
+}
+
+fn restore_claim_to_source_with_marker(
+    claim_path: &Path,
+    source_path: &Path,
+    copying_path: &Path,
+) -> std::io::Result<NoOverwritePublishOutcome> {
+    let mut wrote_marker = false;
+    let result =
+        publish_file_no_overwrite_with_fallback_hook_blocking(claim_path, source_path, || {
+            write_synced_copying_marker(copying_path, "restore")?;
+            wrote_marker = true;
+            Ok(())
+        });
+    match &result {
+        Ok(NoOverwritePublishOutcome::Published) => {
+            let _ = std::fs::remove_file(copying_path);
+        }
+        Ok(NoOverwritePublishOutcome::AlreadyExists) => {
+            if wrote_marker {
+                let _ = std::fs::remove_file(copying_path);
+            }
+        }
+        Err(_) => {
+            if wrote_marker
+                && matches!(
+                    std::fs::symlink_metadata(source_path),
+                    Err(ref e) if e.kind() == ErrorKind::NotFound
+                )
+            {
+                let _ = std::fs::remove_file(copying_path);
+            }
+        }
+    }
+    result
+}
+
+fn try_restore_claim_to_source_with_marker(
+    claim_path: &Path,
+    source_path: &Path,
+    copying_path: &Path,
+) -> bool {
+    matches!(
+        restore_claim_to_source_with_marker(claim_path, source_path, copying_path),
+        Ok(NoOverwritePublishOutcome::Published)
+    )
 }
 
 /// Atomically strips a legacy migration source PNG to `pure_bytes` with ZERO external-process
@@ -892,11 +1125,14 @@ fn recover_interrupted_migration_claims_blocking(
 ///    claims `source_path` via `rename` into a verified non-symlink `.tauritavern-migration-claims/`
 ///    directory so the claimed inode is frozen.
 /// 3. Verifies `symlink_metadata(claim_path).is_file()` AND `sha256(claim_path) == expected_sha`.
-///    On mismatch, restores `claim_path` back to `source_path` via atomic no-overwrite `hard_link`
-///    and returns `DomainError::Conflict`.
-/// 4. Atomically publishes `staged_pure_path` to `target_path` via `std::fs::hard_link`, which
-///    fails at the kernel level with `AlreadyExists` if an external process created a newer card
-///    at `target_path` after claim — NEVER overwriting an unmigrated newer file!
+///    On mismatch, restores `claim_path` back to `source_path` without overwrite and returns
+///    `DomainError::Conflict`.
+/// 4. Publishes `staged_pure_path` to `target_path` via
+///    `publish_file_no_overwrite_with_fallback_hook_blocking`, which tries `hard_link` first and
+///    falls back to kernel-enforced `O_CREAT | O_EXCL` copy (recording a synced `"publish"` marker
+///    first) when the filesystem disallows hard links, returning `AlreadyExists` if an external
+///    process created a newer card at `target_path` after claim — NEVER overwriting an unmigrated
+///    newer file!
 /// 5. Returns `MigrationClaimCleanup` so the caller deletes `claim_path` and `meta_path` STRICTLY
 ///    AFTER SQLite deletes the confirmed `pending_character_avatar_ops` row, making every post-
 ///    publish crash state provably recoverable without recreating old extension variants.
@@ -997,6 +1233,7 @@ fn publish_migration_strip_blocking(
     );
     let meta_path = claims_dir.join(format!("{claim_id}.meta.json"));
     let claim_path = claims_dir.join(format!("{claim_id}.claim"));
+    let copying_path = claims_dir.join(format!("{claim_id}.copying"));
     let claim_meta = MigrationAvatarClaimMeta {
         source_file_name,
         canonical_avatar: canonical_avatar.to_owned(),
@@ -1044,9 +1281,8 @@ fn publish_migration_strip_blocking(
     };
     if !claimed_meta.file_type().is_file() {
         let _ = std::fs::remove_file(&staged_pure_path);
-        if std::fs::hard_link(&claim_path, &source_path).is_ok() {
-            let _ = std::fs::remove_file(&claim_path);
-            let _ = std::fs::remove_file(&meta_path);
+        if try_restore_claim_to_source_with_marker(&claim_path, &source_path, &copying_path) {
+            remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
             let _ = std::fs::remove_dir(&claims_dir);
         }
         return Err(DomainError::InvalidData(format!(
@@ -1059,9 +1295,8 @@ fn publish_migration_strip_blocking(
         Ok(bytes) => bytes,
         Err(error) => {
             let _ = std::fs::remove_file(&staged_pure_path);
-            if std::fs::hard_link(&claim_path, &source_path).is_ok() {
-                let _ = std::fs::remove_file(&claim_path);
-                let _ = std::fs::remove_file(&meta_path);
+            if try_restore_claim_to_source_with_marker(&claim_path, &source_path, &copying_path) {
+                remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
                 let _ = std::fs::remove_dir(&claims_dir);
             }
             return Err(DomainError::InternalError(format!(
@@ -1071,14 +1306,20 @@ fn publish_migration_strip_blocking(
         }
     };
     if sha256_hex(&claimed_bytes) != expected_source_sha256 {
-        // External process replaced `source_path` BEFORE our atomic claim: restore it back via
-        // atomic no-overwrite `hard_link` so the newer file is preserved intact.
+        // External process replaced `source_path` BEFORE our atomic claim: restore it back without
+        // overwriting any newer entry so the newer file is preserved intact.
         let _ = std::fs::remove_file(&staged_pure_path);
-        match std::fs::hard_link(&claim_path, &source_path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&claim_path);
-                let _ = std::fs::remove_file(&meta_path);
+        match restore_claim_to_source_with_marker(&claim_path, &source_path, &copying_path) {
+            Ok(NoOverwritePublishOutcome::Published) => {
+                remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
                 let _ = std::fs::remove_dir(&claims_dir);
+            }
+            Ok(NoOverwritePublishOutcome::AlreadyExists) => {
+                tracing::warn!(
+                    claim = %claim_path.display(),
+                    target = %source_path.display(),
+                    "External replacement detected on claimed migration PNG; retaining claim intact because target already exists"
+                );
             }
             Err(error) => {
                 tracing::warn!(
@@ -1105,8 +1346,7 @@ fn publish_migration_strip_blocking(
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Ok(_) => {
                 let _ = std::fs::remove_file(&staged_pure_path);
-                let _ = std::fs::remove_file(&claim_path);
-                let _ = std::fs::remove_file(&meta_path);
+                remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
                 let _ = std::fs::remove_dir(&claims_dir);
                 return Err(DomainError::Conflict(format!(
                     "Refusing to strip character PNG {}: a newer file appeared at {} after claim (preserving newer file untouched)",
@@ -1116,9 +1356,9 @@ fn publish_migration_strip_blocking(
             }
             Err(error) => {
                 let _ = std::fs::remove_file(&staged_pure_path);
-                if std::fs::hard_link(&claim_path, &source_path).is_ok() {
-                    let _ = std::fs::remove_file(&claim_path);
-                    let _ = std::fs::remove_file(&meta_path);
+                if try_restore_claim_to_source_with_marker(&claim_path, &source_path, &copying_path)
+                {
+                    remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
                     let _ = std::fs::remove_dir(&claims_dir);
                 }
                 return Err(DomainError::InternalError(format!(
@@ -1129,12 +1369,19 @@ fn publish_migration_strip_blocking(
         }
     }
 
-    // 5. Atomic no-overwrite publish via kernel `hard_link(staged_pure_path, target_path)`.
+    // 5. No-overwrite publish via `publish_file_no_overwrite_with_fallback_hook_blocking`.
+    //    Uses `hard_link` first and falls back to kernel-enforced `O_CREAT | O_EXCL` copy when
+    //    the filesystem disallows hard links (e.g. Android external storage FUSE/sdcardfs), first
+    //    persisting a synced `"publish"` marker so any crash mid-copy is provably recoverable.
     //    If ANY external process created a brand-new file at `target_path` between step 3 and
-    //    step 5, the kernel rejects `hard_link` with `ErrorKind::AlreadyExists`, preserving the
-    //    unmigrated newer file 100% untouched with ZERO race window!
-    match std::fs::hard_link(&staged_pure_path, &target_path) {
-        Ok(()) => {
+    //    step 5, it returns `AlreadyExists`, preserving the unmigrated newer file 100% untouched!
+    match publish_file_no_overwrite_with_fallback_hook_blocking(
+        &staged_pure_path,
+        &target_path,
+        || write_synced_copying_marker(&copying_path, "publish"),
+    ) {
+        Ok(NoOverwritePublishOutcome::Published) => {
+            let _ = std::fs::remove_file(&copying_path);
             let _ = std::fs::remove_file(&staged_pure_path);
             // Defer deleting `claim_path` & `meta_path` until AFTER SQLite confirms deletion of
             // `pending_character_avatar_ops` so any crash in between remains provably recoverable
@@ -1142,15 +1389,15 @@ fn publish_migration_strip_blocking(
             Ok(MigrationClaimCleanup {
                 claim_path,
                 meta_path,
+                copying_path,
                 claims_dir,
             })
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+        Ok(NoOverwritePublishOutcome::AlreadyExists) => {
             let _ = std::fs::remove_file(&staged_pure_path);
             // `claim_path` was already verified to be the old legacy card persisted in SQLite,
             // while `target_path` now holds a newer externally created file.
-            let _ = std::fs::remove_file(&claim_path);
-            let _ = std::fs::remove_file(&meta_path);
+            remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
             let _ = std::fs::remove_dir(&claims_dir);
             Err(DomainError::Conflict(format!(
                 "Refusing to overwrite concurrently created character PNG {} during migration strip (preserving newer file untouched)",
@@ -1159,13 +1406,22 @@ fn publish_migration_strip_blocking(
         }
         Err(error) => {
             let _ = std::fs::remove_file(&staged_pure_path);
-            if std::fs::hard_link(&claim_path, &source_path).is_ok() {
-                let _ = std::fs::remove_file(&claim_path);
-                let _ = std::fs::remove_file(&meta_path);
-                let _ = std::fs::remove_dir(&claims_dir);
+            // Only restore if target is confirmed absent; if removing a partial fallback copy
+            // itself failed or metadata inspection errored transiently, leave the `"publish"`
+            // marker + claim intact for startup recovery (R10-P2-2).
+            if matches!(
+                std::fs::symlink_metadata(&target_path),
+                Err(ref e) if e.kind() == ErrorKind::NotFound
+            ) {
+                let _ = std::fs::remove_file(&copying_path);
+                if try_restore_claim_to_source_with_marker(&claim_path, &source_path, &copying_path)
+                {
+                    remove_claim_artifacts(&claim_path, &meta_path, &copying_path);
+                    let _ = std::fs::remove_dir(&claims_dir);
+                }
             }
             Err(DomainError::InternalError(format!(
-                "Failed to atomically publish stripped character avatar {}: {error}",
+                "Failed to publish stripped character avatar {} without overwrite: {error}",
                 target_path.display()
             )))
         }
@@ -1861,9 +2117,9 @@ pub(crate) mod test_hooks {
         )))
     }
 
-    /// Injects a simulated crash strictly AFTER `hard_link` publishes the canonical pure avatar
-    /// and BEFORE SQLite clears `pending_character_avatar_ops` or removes the migration claim
-    /// files (D3-R6-01).
+    /// Injects a simulated crash strictly AFTER `publish_file_no_overwrite_blocking` publishes the
+    /// canonical pure avatar and BEFORE SQLite clears `pending_character_avatar_ops` or removes the
+    /// migration claim files (D3-R6-01).
     pub(crate) struct ScopedPostPublishCrashHook {
         path: PathBuf,
     }
@@ -2397,5 +2653,393 @@ mod tests {
             original,
             "external symlink target must remain untouched"
         );
+    }
+
+    fn make_migration_card_pair(name: &str, seed: u8) -> (Vec<u8>, Vec<u8>) {
+        let pure_png = make_png(12, 12, seed);
+        let card_json = serde_json::json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "name": name,
+            "data": { "name": name, "description": "Migration crash recovery test card" }
+        })
+        .to_string();
+        let source_card_png =
+            write_character_data_to_png(&pure_png, &card_json).expect("embed card metadata");
+        assert_ne!(source_card_png, pure_png);
+        (pure_png, source_card_png)
+    }
+
+    #[test]
+    fn recovery_completes_when_same_name_restore_crashed_before_removing_claim() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+        std::fs::create_dir_all(&claims_dir).unwrap();
+
+        let (pure_png, source_card_png) = make_migration_card_pair("Alice", 31);
+        let source_sha = sha256_hex(&source_card_png);
+        let op_seq = lib
+            .with_tx(|tx| {
+                enqueue_pending_avatar_write_verified_in_tx(
+                    tx,
+                    "Alice.png",
+                    &pure_png,
+                    Some(&source_sha),
+                    1_000,
+                )
+            })
+            .unwrap();
+
+        // Simulate crash AFTER restoring `Alice.png` back to the full source card and BEFORE
+        // deleting `.claim` + `.meta.json`.
+        std::fs::write(chars_dir.join("Alice.png"), &source_card_png).unwrap();
+        std::fs::write(claims_dir.join("c1.claim"), &source_card_png).unwrap();
+        write_synced_claim_meta_file(
+            &claims_dir.join("c1.meta.json"),
+            &MigrationAvatarClaimMeta {
+                source_file_name: "Alice.png".to_string(),
+                canonical_avatar: "Alice.png".to_string(),
+                expected_source_sha256: source_sha,
+                expected_published_sha256: sha256_hex(&pure_png),
+                op_seq,
+            },
+        )
+        .unwrap();
+
+        let published = reconcile_pending_character_avatars_blocking(&lib, &chars_dir, None)
+            .expect("P1-1 same-name complete restore must recover cleanly and strip");
+        assert_eq!(published, 1);
+        assert_eq!(
+            std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+            pure_png
+        );
+        assert!(!claims_dir.exists());
+        assert!(!lib.with_read(has_pending_character_avatar_ops).unwrap());
+    }
+
+    #[test]
+    fn recovery_completes_when_case_variant_restore_crashed_before_removing_claim() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+        std::fs::create_dir_all(&claims_dir).unwrap();
+
+        let (pure_png, source_card_png) = make_migration_card_pair("Alice", 41);
+        let source_sha = sha256_hex(&source_card_png);
+        let op_seq = lib
+            .with_tx(|tx| {
+                enqueue_pending_avatar_write_verified_in_tx(
+                    tx,
+                    "Alice.png",
+                    &pure_png,
+                    Some(&source_sha),
+                    1_000,
+                )
+            })
+            .unwrap();
+
+        // Simulate crash AFTER restoring `Alice.PNG` back to the full source card and BEFORE
+        // deleting `.claim` + `.meta.json`.
+        std::fs::write(chars_dir.join("Alice.PNG"), &source_card_png).unwrap();
+        std::fs::write(claims_dir.join("c2.claim"), &source_card_png).unwrap();
+        write_synced_claim_meta_file(
+            &claims_dir.join("c2.meta.json"),
+            &MigrationAvatarClaimMeta {
+                source_file_name: "Alice.PNG".to_string(),
+                canonical_avatar: "Alice.png".to_string(),
+                expected_source_sha256: source_sha,
+                expected_published_sha256: sha256_hex(&pure_png),
+                op_seq,
+            },
+        )
+        .unwrap();
+
+        let published = reconcile_pending_character_avatars_blocking(&lib, &chars_dir, None)
+            .expect("P1-1 case-variant complete restore must recover cleanly and strip");
+        assert_eq!(published, 1);
+        assert_eq!(
+            std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+            pure_png
+        );
+        assert!(
+            !list_exact_dir_entry_names_blocking(&chars_dir)
+                .unwrap()
+                .contains("Alice.PNG")
+        );
+        assert!(!claims_dir.exists());
+        assert!(!lib.with_read(has_pending_character_avatar_ops).unwrap());
+    }
+
+    #[test]
+    fn recovery_cleans_up_interrupted_publish_copy_prefix_and_zero_byte_target() {
+        for partial_len in [0usize, 24usize] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+            let chars_dir = temp.path().join("default-user").join("characters");
+            let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+            std::fs::create_dir_all(&claims_dir).unwrap();
+
+            let (pure_png, source_card_png) = make_migration_card_pair("Alice", 55);
+            let source_sha = sha256_hex(&source_card_png);
+            let op_seq = lib
+                .with_tx(|tx| {
+                    enqueue_pending_avatar_write_verified_in_tx(
+                        tx,
+                        "Alice.png",
+                        &pure_png,
+                        Some(&source_sha),
+                        1_000,
+                    )
+                })
+                .unwrap();
+
+            std::fs::write(chars_dir.join("Alice.png"), &pure_png[..partial_len]).unwrap();
+            std::fs::write(claims_dir.join("c3.claim"), &source_card_png).unwrap();
+            write_synced_claim_meta_file(
+                &claims_dir.join("c3.meta.json"),
+                &MigrationAvatarClaimMeta {
+                    source_file_name: "Alice.png".to_string(),
+                    canonical_avatar: "Alice.png".to_string(),
+                    expected_source_sha256: source_sha,
+                    expected_published_sha256: sha256_hex(&pure_png),
+                    op_seq,
+                },
+            )
+            .unwrap();
+            write_synced_copying_marker(&claims_dir.join("c3.copying"), "publish").unwrap();
+
+            let published = reconcile_pending_character_avatars_blocking(&lib, &chars_dir, None)
+                .expect("P1-2 interrupted publish copy must recover and complete strip");
+            assert_eq!(published, 1);
+            assert_eq!(
+                std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+                pure_png
+            );
+            assert!(!claims_dir.exists());
+            assert!(!lib.with_read(has_pending_character_avatar_ops).unwrap());
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_external_replacement_even_with_publish_copying_marker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user").join("characters");
+        let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+        std::fs::create_dir_all(&claims_dir).unwrap();
+
+        let (pure_png, source_card_png) = make_migration_card_pair("Alice", 67);
+        // Intentionally shorter than `pure_png` to prove prefix check rejects non-prefix bytes.
+        let external_png = make_png(2, 2, 200);
+        assert!(external_png.len() < pure_png.len());
+        assert!(!pure_png.starts_with(&external_png));
+
+        let source_sha = sha256_hex(&source_card_png);
+        let op_seq = lib
+            .with_tx(|tx| {
+                enqueue_pending_avatar_write_verified_in_tx(
+                    tx,
+                    "Alice.png",
+                    &pure_png,
+                    Some(&source_sha),
+                    1_000,
+                )
+            })
+            .unwrap();
+
+        std::fs::write(chars_dir.join("Alice.png"), &external_png).unwrap();
+        std::fs::write(claims_dir.join("c4.claim"), &source_card_png).unwrap();
+        write_synced_claim_meta_file(
+            &claims_dir.join("c4.meta.json"),
+            &MigrationAvatarClaimMeta {
+                source_file_name: "Alice.png".to_string(),
+                canonical_avatar: "Alice.png".to_string(),
+                expected_source_sha256: source_sha,
+                expected_published_sha256: sha256_hex(&pure_png),
+                op_seq,
+            },
+        )
+        .unwrap();
+        write_synced_copying_marker(&claims_dir.join("c4.copying"), "publish").unwrap();
+
+        let err = reconcile_pending_character_avatars_blocking(&lib, &chars_dir, None)
+            .expect_err("external replacement must still surface Conflict");
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+        assert_eq!(
+            std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+            external_png,
+            "external replacement PNG must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(claims_dir.join("c4.claim")).unwrap(),
+            source_card_png
+        );
+        assert!(claims_dir.join("c4.meta.json").exists());
+        assert!(claims_dir.join("c4.copying").exists());
+    }
+
+    #[test]
+    fn recovery_cleans_up_interrupted_restore_copy_for_case_variant_and_same_name() {
+        for source_name in ["Alice.PNG", "Alice.png"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+            let chars_dir = temp.path().join("default-user").join("characters");
+            let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+            std::fs::create_dir_all(&claims_dir).unwrap();
+
+            let (pure_png, source_card_png) = make_migration_card_pair("Alice", 79);
+            let source_sha = sha256_hex(&source_card_png);
+            let op_seq = lib
+                .with_tx(|tx| {
+                    enqueue_pending_avatar_write_verified_in_tx(
+                        tx,
+                        "Alice.png",
+                        &pure_png,
+                        Some(&source_sha),
+                        1_000,
+                    )
+                })
+                .unwrap();
+
+            std::fs::write(chars_dir.join(source_name), &source_card_png[..32]).unwrap();
+            std::fs::write(claims_dir.join("c5.claim"), &source_card_png).unwrap();
+            write_synced_claim_meta_file(
+                &claims_dir.join("c5.meta.json"),
+                &MigrationAvatarClaimMeta {
+                    source_file_name: source_name.to_string(),
+                    canonical_avatar: "Alice.png".to_string(),
+                    expected_source_sha256: source_sha,
+                    expected_published_sha256: sha256_hex(&pure_png),
+                    op_seq,
+                },
+            )
+            .unwrap();
+            write_synced_copying_marker(&claims_dir.join("c5.copying"), "restore").unwrap();
+
+            // First verify claim recovery alone restores the full original source and drops claim files.
+            recover_interrupted_migration_claims_blocking(&lib, &chars_dir)
+                .expect("P1-2 interrupted restore copy must recover full original");
+            assert_eq!(
+                std::fs::read(chars_dir.join(source_name)).unwrap(),
+                source_card_png
+            );
+            assert!(!claims_dir.exists());
+
+            // Subsequent reconciliation strips the restored original into canonical `Alice.png`.
+            let published = reconcile_pending_character_avatars_blocking(&lib, &chars_dir, None)
+                .expect("subsequent strip completes cleanly");
+            assert_eq!(published, 1);
+            assert_eq!(
+                std::fs::read(chars_dir.join("Alice.png")).unwrap(),
+                pure_png
+            );
+            assert!(!lib.with_read(has_pending_character_avatar_ops).unwrap());
+        }
+    }
+
+    #[test]
+    fn recovery_completes_external_mismatch_rollback_and_prunes_orphan_copying() {
+        for source_name in ["Alice.png", "Alice.PNG"] {
+            // Window A (complete mismatch rollback before `.claim` delete) + orphan `.copying`.
+            {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+                let chars_dir = temp.path().join("default-user").join("characters");
+                let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+                std::fs::create_dir_all(&claims_dir).unwrap();
+
+                let (pure_png, old_source_png) = make_migration_card_pair("Alice", 81);
+                let (_new_pure, newer_external_png) = make_migration_card_pair("AliceNew", 82);
+                let old_source_sha = sha256_hex(&old_source_png);
+                let op_seq = lib
+                    .with_tx(|tx| {
+                        enqueue_pending_avatar_write_verified_in_tx(
+                            tx,
+                            "Alice.png",
+                            &pure_png,
+                            Some(&old_source_sha),
+                            1_000,
+                        )
+                    })
+                    .unwrap();
+
+                // Both disk and `.claim` hold `newer_external_png` (SHA != `old_source_sha`).
+                std::fs::write(chars_dir.join(source_name), &newer_external_png).unwrap();
+                std::fs::write(claims_dir.join("m1.claim"), &newer_external_png).unwrap();
+                write_synced_claim_meta_file(
+                    &claims_dir.join("m1.meta.json"),
+                    &MigrationAvatarClaimMeta {
+                        source_file_name: source_name.to_string(),
+                        canonical_avatar: "Alice.png".to_string(),
+                        expected_source_sha256: old_source_sha,
+                        expected_published_sha256: sha256_hex(&pure_png),
+                        op_seq,
+                    },
+                )
+                .unwrap();
+                write_synced_copying_marker(&claims_dir.join("orphan.copying"), "restore").unwrap();
+
+                recover_interrupted_migration_claims_blocking(&lib, &chars_dir)
+                    .expect("R10-P1 complete mismatch rollback must recover without Conflict");
+                assert_eq!(
+                    std::fs::read(chars_dir.join(source_name)).unwrap(),
+                    newer_external_png
+                );
+                assert!(
+                    !claims_dir.exists(),
+                    "orphan .copying and claim artifacts must be pruned cleanly"
+                );
+            }
+
+            // Window B (Android FUSE truncated rollback of newer external card).
+            {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+                let chars_dir = temp.path().join("default-user").join("characters");
+                let claims_dir = chars_dir.join(MIGRATION_CLAIMS_DIR);
+                std::fs::create_dir_all(&claims_dir).unwrap();
+
+                let (pure_png, old_source_png) = make_migration_card_pair("Alice", 83);
+                let (_new_pure, newer_external_png) = make_migration_card_pair("AliceNew2", 84);
+                let old_source_sha = sha256_hex(&old_source_png);
+                let op_seq = lib
+                    .with_tx(|tx| {
+                        enqueue_pending_avatar_write_verified_in_tx(
+                            tx,
+                            "Alice.png",
+                            &pure_png,
+                            Some(&old_source_sha),
+                            1_000,
+                        )
+                    })
+                    .unwrap();
+
+                std::fs::write(chars_dir.join(source_name), &newer_external_png[..24]).unwrap();
+                std::fs::write(claims_dir.join("m2.claim"), &newer_external_png).unwrap();
+                write_synced_claim_meta_file(
+                    &claims_dir.join("m2.meta.json"),
+                    &MigrationAvatarClaimMeta {
+                        source_file_name: source_name.to_string(),
+                        canonical_avatar: "Alice.png".to_string(),
+                        expected_source_sha256: old_source_sha,
+                        expected_published_sha256: sha256_hex(&pure_png),
+                        op_seq,
+                    },
+                )
+                .unwrap();
+                write_synced_copying_marker(&claims_dir.join("m2.copying"), "restore").unwrap();
+
+                recover_interrupted_migration_claims_blocking(&lib, &chars_dir)
+                    .expect("R10-P1 truncated mismatch rollback must restore full newer card");
+                assert_eq!(
+                    std::fs::read(chars_dir.join(source_name)).unwrap(),
+                    newer_external_png
+                );
+                assert!(!claims_dir.exists());
+            }
+        }
     }
 }

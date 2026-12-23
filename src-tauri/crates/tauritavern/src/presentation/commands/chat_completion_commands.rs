@@ -225,6 +225,7 @@ pub async fn compile_chat_context(
             .global_variables
             .or(compiled.next_global_variables),
         settings_revision_transition: committed.settings_revision_transition,
+        chat_revision: committed.chat_revision,
         next_scene_working_set: serde_json::to_value(compiled.next_scene_working_set)
             .map_err(|e| tt_application::errors::ApplicationError::InternalError(e.to_string()))?,
         committed_scopes,
