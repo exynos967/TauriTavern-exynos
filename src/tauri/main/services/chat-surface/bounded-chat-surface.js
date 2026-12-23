@@ -1,6 +1,11 @@
 // @ts-check
 
-import { createBoundedProjectionLayout } from '../../kernel/chat-surface/projection-layout.js';
+import {
+    captureMeasurementAnchor,
+    createBoundedProjectionLayout,
+    createRuntimeDemand,
+    hasSameDomLayout,
+} from '../../kernel/chat-surface/projection-layout.js';
 import {
     CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS,
     computeInitialMaterializationCandidates,
@@ -46,6 +51,7 @@ export function createBoundedChatSurface({
     let committing = false;
     let projectionHeld = false;
     let projectionDeferred = false;
+    let runtimeSuspended = false;
     let measurementRefreshPending = false;
     let followingTail = false;
     /** @type {number[]} */
@@ -114,61 +120,19 @@ export function createBoundedChatSurface({
         return computeInitialMaterializationCandidates(messageCount, domAdapter.root.clientHeight);
     }
 
-    /** @param {any} current @param {any} next */
-    function hasSameDomLayout(current, next) {
-        return Boolean(current)
-            && current.projection.indices.length === next.projection.indices.length
-            && current.projection.indices.every(
-                /** @param {number} messageId @param {number} index */
-                (messageId, index) => messageId === next.projection.indices[index],
-            )
-            && current.topSpacer.present === next.topSpacer.present
-            && current.topSpacer.height === next.topSpacer.height
-            && current.middleSpacer.present === next.middleSpacer.present
-            && current.middleSpacer.height === next.middleSpacer.height;
-    }
-
-    /** @param {ReturnType<typeof virtual.geometry>} geometry */
-    function createRuntimeDemand(geometry) {
-        const visible = geometry.visibleMessageIds.slice();
-        const itemsByMessageId = new Map(geometry.viewportItems.map(item => [item.index, item]));
-        const viewportCenter = geometry.scrollOffset + (domAdapter.root.clientHeight / 2);
-        const distanceFromCenter = (/** @type {number} */ messageId) => {
-            const item = itemsByMessageId.get(messageId);
-            if (!item) {
-                throw new Error(`ChatSurface runtime demand cannot resolve visible message ${messageId}`);
-            }
-            return Math.abs(((item.start + item.end) / 2) - viewportCenter);
-        };
-        visible.sort((left, right) => distanceFromCenter(left) - distanceFromCenter(right));
-        const ordered = [
-            ...visible,
-            ...geometry.viewportItems.map(/** @param {any} item */ item => item.index),
-        ];
-        return [...new Set(ordered)];
-    }
-
-    /** @param {ReturnType<typeof virtual.geometry>} geometry */
-    function captureMeasurementAnchor(geometry) {
-        if (geometry.count === 0) {
-            return null;
-        }
-        if (followingTail) {
-            return Object.freeze({ messageId: geometry.count - 1, offset: 0, atEnd: true });
-        }
-        const messageId = geometry.visibleMessageIds[0] ?? geometry.viewportItems[0]?.index;
-        if (messageId === undefined) {
-            throw new Error('ChatSurface cannot preserve measurement position without a visible anchor');
-        }
-        const item = geometry.viewportItems.find(candidate => candidate.index === messageId);
-        if (!item) {
-            throw new Error('ChatSurface cannot preserve measurement position without a visible anchor');
-        }
-        return Object.freeze({
-            messageId,
-            offset: Math.max(0, geometry.scrollOffset - item.start),
-            atEnd: false,
+    /** @param {boolean} [extraSuspended] */
+    function applyRuntimeDemand(extraSuspended = false) {
+        controller.setRuntimeDemand({
+            messageIds: runtimeDemand,
+            suspended: Boolean(extraSuspended || runtimeSuspended || projectionHeld),
         });
+    }
+
+    function reconcileRuntimeDemand() {
+        if (state === 'inactive' || state === 'disposed' || state === 'faulted' || committing || controller.getFault()) {
+            return;
+        }
+        applyRuntimeDemand(state === 'gesture-scrolling');
     }
 
     /** @param {any} nextLayout @param {ReturnType<typeof virtual.geometry>} geometry @param {boolean} suspended @param {boolean} [onlyUnmeasured] */
@@ -177,8 +141,11 @@ export function createBoundedChatSurface({
         layout = nextLayout;
         onProjectionCommitted(nextLayout.projection.indices);
         const measuredGeometry = virtual.measure(domAdapter.directMessages(), { onlyUnmeasured });
-        runtimeDemand = createRuntimeDemand(measuredGeometry.count === geometry.count ? measuredGeometry : geometry);
-        controller.setRuntimeDemand({ messageIds: runtimeDemand, suspended });
+        runtimeDemand = createRuntimeDemand(
+            measuredGeometry.count === geometry.count ? measuredGeometry : geometry,
+            domAdapter.root.clientHeight,
+        );
+        applyRuntimeDemand(suspended);
     }
 
     /** @param {{ replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any>; skipUnchanged?: boolean; onlyUnmeasured?: boolean }} [options] */
@@ -189,8 +156,8 @@ export function createBoundedChatSurface({
         const nextLayout = layoutFromGeometry(geometry);
         if (skipUnchanged && hasSameDomLayout(layout, nextLayout)) {
             layout = nextLayout;
-            runtimeDemand = createRuntimeDemand(geometry);
-            controller.setRuntimeDemand({ messageIds: runtimeDemand, suspended: false });
+            runtimeDemand = createRuntimeDemand(geometry, domAdapter.root.clientHeight);
+            applyRuntimeDemand(false);
             return nextLayout;
         }
         controller.project({
@@ -232,7 +199,7 @@ export function createBoundedChatSurface({
     }
 
     function commitMeasurementRefresh() {
-        const anchor = captureMeasurementAnchor(virtual.geometry());
+        const anchor = captureMeasurementAnchor(virtual.geometry(), followingTail);
         virtual.invalidateMeasurements();
         if (!anchor) {
             commitCurrentGeometry();
@@ -271,12 +238,12 @@ export function createBoundedChatSurface({
             }
             try {
                 if (change.scrolling && (state === 'gesture-scrolling' || !change.programmatic)) {
-                    controller.setRuntimeDemand({ messageIds: runtimeDemand, suspended: true });
+                    applyRuntimeDemand(true);
                     return;
                 }
                 if (projectionHeld) {
                     projectionDeferred = true;
-                    controller.setRuntimeDemand({ messageIds: runtimeDemand, suspended: true });
+                    applyRuntimeDemand(true);
                     return;
                 }
                 committing = true;
@@ -451,12 +418,33 @@ export function createBoundedChatSurface({
     /** @param {boolean} held */
     function setProjectionHeld(held) {
         assertOperational();
-        projectionHeld = Boolean(held);
+        const next = Boolean(held);
+        if (projectionHeld === next) {
+            return;
+        }
+        projectionHeld = next;
         if (!projectionHeld && projectionDeferred) {
             projectionDeferred = false;
             pendingGeometry = Object.freeze({ scrolling: false, programmatic: false });
             scheduleGeometryCommit();
+            return;
         }
+        reconcileRuntimeDemand();
+    }
+
+    /**
+     * Holds managed runtime admission across startup and chat-open lifecycles
+     * until `APP_READY` / `CHAT_CHANGED` / `CHAT_LOADED` have settled.
+     * Kept orthogonal to `resetEpoch()` so nested redirects preserve the hold.
+     * @param {boolean} suspended
+     */
+    function setRuntimeAdmissionSuspended(suspended) {
+        const next = Boolean(suspended);
+        if (runtimeSuspended === next) {
+            return;
+        }
+        runtimeSuspended = next;
+        reconcileRuntimeDemand();
     }
 
     function snapshot() {
@@ -465,6 +453,7 @@ export function createBoundedChatSurface({
             layout,
             geometry: state === 'inactive' || state === 'disposed' ? null : virtual.geometry(),
             runtimeDemand: Object.freeze(runtimeDemand.slice()),
+            runtimeSuspended,
             followingTail,
             projectionHeld,
             projectionDeferred,
@@ -476,6 +465,7 @@ export function createBoundedChatSurface({
         if (state === 'disposed') {
             return;
         }
+        runtimeSuspended = false;
         if (state !== 'inactive') {
             resetEpoch();
         }
@@ -492,6 +482,7 @@ export function createBoundedChatSurface({
         resetEpoch,
         refreshLayoutMetrics,
         setProjectionHeld,
+        setRuntimeAdmissionSuspended,
         snapshot,
         dispose,
     });

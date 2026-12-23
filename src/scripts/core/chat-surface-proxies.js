@@ -6,6 +6,7 @@ import { getScriptRuntime } from './script-runtime.js';
 /** @type {{ firstMessage: any; firstMessageMounted: boolean } | null} */
 let stylePinProjectionState = null;
 let chatSurfaceStructureMutationDepth = 0;
+let chatSurfaceRuntimeSuspensionDepth = 0;
 
 export function updateViewMessageIds() {
     const rt = getScriptRuntime();
@@ -148,6 +149,28 @@ export async function withChatSurfaceStructureMutation(callback) {
     } finally {
         chatSurfaceStructureMutationDepth--;
         syncChatSurfaceProjectionHold();
+    }
+}
+
+/**
+ * Defers managed ChatSurface runtime activation across a chat-open lifecycle so
+ * `CHAT_CHANGED` and `CHAT_LOADED` run before message runtimes mount.
+ * @template T
+ * @param {() => Promise<T>} callback
+ * @returns {Promise<T>}
+ */
+export async function withChatSurfaceRuntimeAdmissionSuspended(callback) {
+    if (typeof callback !== 'function') {
+        throw new TypeError('ChatSurface runtime admission suspension requires a callback');
+    }
+    const rt = getScriptRuntime();
+    chatSurfaceRuntimeSuspensionDepth++;
+    rt.chatSurface.setRuntimeAdmissionSuspended(true);
+    try {
+        return await callback();
+    } finally {
+        chatSurfaceRuntimeSuspensionDepth = Math.max(0, chatSurfaceRuntimeSuspensionDepth - 1);
+        rt.chatSurface.setRuntimeAdmissionSuspended(chatSurfaceRuntimeSuspensionDepth > 0);
     }
 }
 

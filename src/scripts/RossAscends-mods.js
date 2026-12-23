@@ -297,8 +297,9 @@ export function getPendingAutoloadLastChat() {
  * The function first tries to find a character with a specific ID from the global settings.
  * If it doesn't exist, it tries to find a group with a specific grid from the global settings.
  * The character or group is selected (clicked) if it is found.
+ * @param {{ waitFor?: Promise<unknown> }} [options] Optional startup barrier to await before loading the chat while still marking auto-load as pending.
  */
-export function autoloadLastChat() {
+export function autoloadLastChat({ waitFor } = {}) {
     if (!power_user.auto_load_chat) {
         return Promise.resolve();
     }
@@ -310,6 +311,12 @@ export function autoloadLastChat() {
     }
 
     const promise = (async () => {
+        if (waitFor) {
+            const shouldLoad = await waitFor;
+            if (shouldLoad === false) {
+                return;
+            }
+        }
         // active character is the name, we should look it up in the character list and get the id
         if (active_character !== null && active_character !== undefined) {
             const active_character_id = characters.findIndex(x => getTagKeyForEntity(x) === active_character);

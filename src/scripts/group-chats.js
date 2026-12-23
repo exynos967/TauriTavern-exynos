@@ -93,6 +93,7 @@ import {
     ensureMessageMediaIsArray,
     resetChatSurfaceView,
     withChatSurfaceStructureMutation,
+    withChatSurfaceRuntimeAdmissionSuspended,
 } from '../script.js';
 import { getListThumbnailUrl } from './tauri/list-thumbnails.js';
 import { deleteGroupChatFile, getGroupChatInfo, importGroupChatFromForm, searchCharacterChats } from './tauri/ipc/chat-ops-ipc.js';
@@ -328,73 +329,78 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
 
         updateChatMetadata(metadata, true);
         const chatTarget = String(chat_id || '').trim() ? buildGroupChatTarget(chat_id) : undefined;
-        if (group && Array.isArray(group.members) && freshChat) {
-            replaceChatContents(data, { chatTarget });
-            resetChatSurfaceView();
-            // Greeting hooks may save metadata; establish the chat and its identity first.
-            await saveGroupChat(groupId, false, false, CHAT_COMMIT_REASON.MAINTENANCE);
-            for (let member of group.members) {
+        await withChatSurfaceRuntimeAdmissionSuspended(async () => {
+            if (group && Array.isArray(group.members) && freshChat) {
+                replaceChatContents(data, { chatTarget });
+                resetChatSurfaceView();
+                // Greeting hooks may save metadata; establish the chat and its identity first.
+                await saveGroupChat(groupId, false, false, CHAT_COMMIT_REASON.MAINTENANCE);
+                for (let member of group.members) {
+                    if (!isStillActive()) {
+                        return;
+                    }
+                    const character = characters.find(x => x.avatar === member || x.name === member);
+                    if (!character) {
+                        continue;
+                    }
+
+                    const mes = await getFirstCharacterMessage(character);
+                    if (!isStillActive()) {
+                        return;
+                    }
+
+                    // No first message
+                    if (!(mes?.mes)) {
+                        continue;
+                    }
+
+                    const messageId = chat.length;
+                    await withChatSurfaceStructureMutation(async () => {
+                        chat.push(mes);
+                        await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'first_message');
+                        addOneMessage(mes);
+                    });
+                    await finalizeMessageContent(messageId, event_types.CHARACTER_MESSAGE_RENDERED, 'first_message');
+                }
+                await saveGroupChat(groupId, false, false, CHAT_COMMIT_REASON.MAINTENANCE);
+            } else {
                 if (!isStillActive()) {
                     return;
                 }
-                const character = characters.find(x => x.avatar === member || x.name === member);
-                if (!character) {
-                    continue;
-                }
-
-                const mes = await getFirstCharacterMessage(character);
+                replaceChatContents(data, { chatTarget });
+                chat.forEach(ensureMessageMediaIsArray);
+                resetChatSurfaceView();
+                await printMessages();
                 if (!isStillActive()) {
                     return;
                 }
 
-                // No first message
-                if (!(mes?.mes)) {
-                    continue;
-                }
+            }
 
-                const messageId = chat.length;
-                await withChatSurfaceStructureMutation(async () => {
-                    chat.push(mes);
-                    await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'first_message');
-                    addOneMessage(mes);
+            if (!isStillActive()) {
+                return;
+            }
+
+            if (groupChanged) {
+                await editGroup(groupId, true, false).catch(error => {
+                    console.error('Group chat loaded, but group settings could not be saved:', error);
+                    toastr.warning(error.message, t`Chat opened, but group settings could not be saved.`);
                 });
-                await finalizeMessageContent(messageId, event_types.CHARACTER_MESSAGE_RENDERED, 'first_message');
+                if (!isStillActive()) {
+                    return;
+                }
             }
-            await saveGroupChat(groupId, false, false, CHAT_COMMIT_REASON.MAINTENANCE);
-        } else {
+
+            if (reload) {
+                select_group_chats(groupId, true);
+            }
+
+            await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
             if (!isStillActive()) {
                 return;
             }
-            replaceChatContents(data, { chatTarget });
-            chat.forEach(ensureMessageMediaIsArray);
-            resetChatSurfaceView();
-            await printMessages();
-            if (!isStillActive()) {
-                return;
-            }
-
-        }
-
-        if (!isStillActive()) {
-            return;
-        }
-
-        if (groupChanged) {
-            await editGroup(groupId, true, false).catch(error => {
-                console.error('Group chat loaded, but group settings could not be saved:', error);
-                toastr.warning(error.message, t`Chat opened, but group settings could not be saved.`);
-            });
-            if (!isStillActive()) {
-                return;
-            }
-        }
-
-        if (reload) {
-            select_group_chats(groupId, true);
-        }
-
-        await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
-        if (freshChat) await eventSource.emit(event_types.GROUP_CHAT_CREATED);
+            if (freshChat) await eventSource.emit(event_types.GROUP_CHAT_CREATED);
+        });
     } finally {
         discardColdChatPayload(data);
     }
@@ -1519,13 +1525,15 @@ async function deleteGroup(id) {
         selected_group = null;
         delete tag_map[id];
         resetChatState();
-        await printMessages();
-        await getCharacters();
+        await withChatSurfaceRuntimeAdmissionSuspended(async () => {
+            await printMessages();
+            await getCharacters();
 
-        select_rm_info('group_delete', id);
+            select_rm_info('group_delete', id);
 
-        setSelectedCharacterName('');
-        await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+            setSelectedCharacterName('');
+            await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+        });
     }
 }
 

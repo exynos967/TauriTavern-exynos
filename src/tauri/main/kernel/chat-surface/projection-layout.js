@@ -140,3 +140,60 @@ export function createBoundedProjectionLayout({
         middleSpacer: spacer(tail.start - lastViewport.end - (2 * rowGap), tailSeparated),
     });
 }
+
+/** @param {any} current @param {any} next */
+export function hasSameDomLayout(current, next) {
+    return Boolean(current)
+        && current.projection.indices.length === next.projection.indices.length
+        && current.projection.indices.every(
+            /** @param {number} messageId @param {number} index */
+            (messageId, index) => messageId === next.projection.indices[index],
+        )
+        && current.topSpacer.present === next.topSpacer.present
+        && current.topSpacer.height === next.topSpacer.height
+        && current.middleSpacer.present === next.middleSpacer.present
+        && current.middleSpacer.height === next.middleSpacer.height;
+}
+
+/** @param {any} geometry @param {number} viewportHeight */
+export function createRuntimeDemand(geometry, viewportHeight) {
+    const visible = geometry.visibleMessageIds.slice();
+    const itemsByMessageId = new Map(geometry.viewportItems.map(/** @param {any} item */ item => [item.index, item]));
+    const viewportCenter = geometry.scrollOffset + (viewportHeight / 2);
+    const distanceFromCenter = (/** @type {number} */ messageId) => {
+        const item = itemsByMessageId.get(messageId);
+        if (!item) {
+            throw new Error(`ChatSurface runtime demand cannot resolve visible message ${messageId}`);
+        }
+        return Math.abs(((item.start + item.end) / 2) - viewportCenter);
+    };
+    visible.sort((/** @type {number} */ left, /** @type {number} */ right) => distanceFromCenter(left) - distanceFromCenter(right));
+    const ordered = [
+        ...visible,
+        ...geometry.viewportItems.map(/** @param {any} item */ item => item.index),
+    ];
+    return [...new Set(ordered)];
+}
+
+/** @param {any} geometry @param {boolean} followingTail */
+export function captureMeasurementAnchor(geometry, followingTail) {
+    if (geometry.count === 0) {
+        return null;
+    }
+    if (followingTail) {
+        return Object.freeze({ messageId: geometry.count - 1, offset: 0, atEnd: true });
+    }
+    const messageId = geometry.visibleMessageIds[0] ?? geometry.viewportItems[0]?.index;
+    if (messageId === undefined) {
+        throw new Error('ChatSurface cannot preserve measurement position without a visible anchor');
+    }
+    const item = geometry.viewportItems.find(/** @param {any} candidate */ candidate => candidate.index === messageId);
+    if (!item) {
+        throw new Error('ChatSurface cannot preserve measurement position without a visible anchor');
+    }
+    return Object.freeze({
+        messageId,
+        offset: Math.max(0, geometry.scrollOffset - item.start),
+        atEnd: false,
+    });
+}

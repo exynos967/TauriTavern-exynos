@@ -301,6 +301,13 @@ export function installChatSurfaceRuntime({
         }
     }
 
+    /** @param {boolean} suspended */
+    function setRuntimeAdmissionSuspended(suspended) {
+        if (isChatVirtualizationEnabled()) {
+            bounded.setRuntimeAdmissionSuspended(suspended);
+        }
+    }
+
     return Object.freeze({
         enableMutationGuard: () => activeController.setMutationGuardEnabled(true),
         captureEpoch: activeController.captureEpoch,
@@ -316,5 +323,6 @@ export function installChatSurfaceRuntime({
         resetEpoch,
         scroll: activeController.scroll,
         setProjectionHeld,
+        setRuntimeAdmissionSuspended,
     });
 }

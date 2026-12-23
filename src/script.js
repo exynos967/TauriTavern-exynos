@@ -458,6 +458,7 @@ import {
     jumpBoundedChatSurfaceToMessage,
     syncChatSurfaceProjectionHold,
     withChatSurfaceStructureMutation,
+    withChatSurfaceRuntimeAdmissionSuspended,
     getChatScrollTop,
     getChatScrollHeight,
     setChatScrollTop,
@@ -551,6 +552,7 @@ export {
     jumpBoundedChatSurfaceToMessage,
     syncChatSurfaceProjectionHold,
     withChatSurfaceStructureMutation,
+    withChatSurfaceRuntimeAdmissionSuspended,
     getChatScrollTop,
     getChatScrollHeight,
     setChatScrollTop,
@@ -1942,12 +1944,29 @@ async function firstLoadInit() {
             }
         }
 
-        const initialChatLoad = autoloadLastChat().catch((error) => {
+        // Register pending auto-load synchronously so APP_READY welcome-screen checks
+        // know a chat open is queued, hold managed runtime admission across the full
+        // APP_INITIALIZED -> APP_READY lifecycle (covering chats opened by startup
+        // listeners such as QuickReply auto-execute), and only release auto-load once
+        // startup events complete without throwing.
+        let settleAppReady;
+        const appReadyBarrier = new Promise((resolve) => {
+            settleAppReady = resolve;
+        });
+        const initialChatLoad = autoloadLastChat({ waitFor: appReadyBarrier }).catch((error) => {
             console.error('Failed to auto-load the last chat:', error);
             toastr.error(t`Failed to auto-load the last chat. Check the console for details.`);
         });
-        await eventSource.emit(event_types.APP_INITIALIZED);
-        await eventSource.emit(event_types.APP_READY);
+        let appReadySucceeded = false;
+        try {
+            await withChatSurfaceRuntimeAdmissionSuspended(async () => {
+                await eventSource.emit(event_types.APP_INITIALIZED);
+                await eventSource.emit(event_types.APP_READY);
+            });
+            appReadySucceeded = true;
+        } finally {
+            settleAppReady(appReadySucceeded);
+        }
 
         startupStatus.remove();
         perfMark('tt:startup:ready');
@@ -3225,8 +3244,10 @@ export async function reloadCurrentChatUnsafe() {
         resetChatState();
         restoreNeutralChat();
         await getCharacters();
-        await printMessages();
-        await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+        await withChatSurfaceRuntimeAdmissionSuspended(async () => {
+            await printMessages();
+            await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+        });
     }
 
     refreshSwipeButtons();
@@ -7265,9 +7286,11 @@ export async function getChat({ allowNewChat = false } = {}) {
         if (!chat_metadata.integrity) {
             chat_metadata.integrity = uuidv4();
         }
-        await getChatResult(allowNewChat, isStillSelected);
-        if (!isStillSelected()) return;
-        eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
+        await withChatSurfaceRuntimeAdmissionSuspended(async () => {
+            await getChatResult(allowNewChat, isStillSelected);
+            if (!isStillSelected()) return;
+            await eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
+        });
 
     } catch (error) {
         if (!isStillSelected()) return;
@@ -9198,9 +9221,11 @@ async function removeCharacterFromUI() {
     setSelectedCharacterName('');
     restoreNeutralChat();
     await getCharacters();
-    await printMessages();
-    saveSettingsDebounced();
-    await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+    await withChatSurfaceRuntimeAdmissionSuspended(async () => {
+        await printMessages();
+        saveSettingsDebounced();
+        await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+    });
 }
 
 /**

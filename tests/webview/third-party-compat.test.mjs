@@ -57,9 +57,10 @@ test('real startup initializes globals, ABI v2, real event order, chat switch, a
         failed,
     ]);
 
-    // 1. Real startup lifecycle ordering
+    // 1. Real startup lifecycle ordering (APP_READY must precede initial chat load)
     expect(lifecycleOrder.indexOf('APP_INITIALIZED')).toBeGreaterThanOrEqual(0);
     expect(lifecycleOrder.indexOf('APP_READY')).toBeGreaterThan(lifecycleOrder.indexOf('APP_INITIALIZED'));
+    expect(lifecycleOrder.findIndex(entry => entry.startsWith('CHAT_CHANGED:'))).toBeGreaterThan(lifecycleOrder.indexOf('APP_READY'));
     expect(lifecycleOrder.indexOf('EXTENSION_SETTINGS_LOADED')).toBeGreaterThanOrEqual(0);
 
     // 2. Host ABI v2 + real startup global library shims (without manual initLibraryShims)
@@ -770,4 +771,154 @@ test('retired Text Completion stubs fail fast and lib.js exports yaml', async ()
     expect(typeof lib.yaml?.stringify).toBe('function');
     const serialized = lib.yaml.stringify({ prompt: 'hello', tags: ['a', 'b'] });
     expect(lib.yaml.parse(serialized)).toEqual({ prompt: 'hello', tags: ['a', 'b'] });
+});
+
+test('managed ChatSurface defers runtime activation until after APP_READY, CHAT_CHANGED, and CHAT_LOADED', async () => {
+    const { window, fixture, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+
+    const runtimeChat = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity: 'runtime-order-integrity' } },
+        { name: 'Review', is_user: false, is_system: false, mes: '```html\n<div>initial-runtime</div>\n```', send_date: '2026-01-01T12:00:00Z', extra: {} },
+    ];
+    const secondRuntimeChat = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity: 'runtime-order-second-integrity' } },
+        { name: 'Review', is_user: false, is_system: false, mes: '```html\n<div>second-runtime</div>\n```', send_date: '2026-01-02T12:00:00Z', extra: {} },
+    ];
+    for (const [file_name, chat] of [['review-chat', runtimeChat], ['second-runtime-chat', secondRuntimeChat]]) {
+        fixture.backend.handle({
+            method: 'POST',
+            url: '/api/chats/save',
+            headers: {},
+            body: JSON.stringify({ file_name, chat, force: true }),
+        });
+    }
+
+    const { errors, failed } = captureBrowserErrors(window);
+    await startHost();
+    await load('script.js');
+
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const timeline = [];
+    let activatedResolve = null;
+    const waitForActivation = () => new Promise(resolve => { activatedResolve = resolve; });
+
+    window.__TAURITAVERN__.api.chatSurface.registerParticipant({
+        id: 'test/chat-open-runtime-order',
+        protocolVersion: 1,
+        prepareContent({ content }, claims) {
+            const source = content.querySelector('pre');
+            if (source) {
+                claims.claim(source, () => {
+                    const label = source.textContent?.includes('second-runtime') ? 'second' : 'initial';
+                    timeline.push(`RUNTIME_ACTIVATE:${label}`);
+                    activatedResolve?.(label);
+                    return () => {};
+                });
+            }
+        },
+    });
+
+    eventSource.on(event_types.APP_READY, () => { timeline.push('APP_READY'); });
+    eventSource.on(event_types.CHAT_CHANGED, async (chatId) => {
+        // Yield across two animation frames while CHAT_CHANGED is in flight to prove
+        // managed runtime admission stays suspended even across frames until CHAT_LOADED.
+        await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+        timeline.push(`CHAT_CHANGED:${chatId}`);
+    });
+    eventSource.on(event_types.CHAT_LOADED, async () => {
+        await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+        timeline.push('CHAT_LOADED');
+    });
+
+    const firstActivated = waitForActivation();
+    window.jQuery.holdReady(false);
+    await Promise.race([firstActivated, failed]);
+
+    const appReadyIdx = timeline.indexOf('APP_READY');
+    const firstChangedIdx = timeline.indexOf('CHAT_CHANGED:review-chat');
+    const firstLoadedIdx = timeline.indexOf('CHAT_LOADED');
+    const firstRuntimeIdx = timeline.indexOf('RUNTIME_ACTIVATE:initial');
+    expect(appReadyIdx).toBeGreaterThanOrEqual(0);
+    expect(firstChangedIdx).toBeGreaterThan(appReadyIdx);
+    expect(firstLoadedIdx).toBeGreaterThan(firstChangedIdx);
+    expect(firstRuntimeIdx).toBeGreaterThan(firstLoadedIdx);
+
+    const secondActivated = waitForActivation();
+    const { openCharacterChat } = await load('script.js');
+    await openCharacterChat('second-runtime-chat');
+    await Promise.race([secondActivated, failed]);
+
+    const secondChangedIdx = timeline.indexOf('CHAT_CHANGED:second-runtime-chat');
+    const secondLoadedIdx = timeline.lastIndexOf('CHAT_LOADED');
+    const secondRuntimeIdx = timeline.indexOf('RUNTIME_ACTIVATE:second');
+    expect(secondChangedIdx).toBeGreaterThan(firstRuntimeIdx);
+    expect(secondLoadedIdx).toBeGreaterThan(secondChangedIdx);
+    expect(secondRuntimeIdx).toBeGreaterThan(secondLoadedIdx);
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    expect(errors).toEqual([]);
+});
+
+test('managed ChatSurface keeps runtime admission suspended until all APP_READY listeners finish when a startup listener opens a chat', async () => {
+    const { window, fixture, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+
+    const startupOpenedChat = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity: 'startup-listener-chat' } },
+        { name: 'Review', is_user: false, is_system: false, mes: '```html\n<div>startup-listener-runtime</div>\n```', send_date: '2026-01-03T12:00:00Z', extra: {} },
+    ];
+    fixture.backend.handle({
+        method: 'POST',
+        url: '/api/chats/save',
+        headers: {},
+        body: JSON.stringify({ file_name: 'startup-listener-chat', chat: startupOpenedChat, force: true }),
+    });
+
+    const { errors, failed } = captureBrowserErrors(window);
+    await startHost();
+    const { selectCharacterById } = await load('script.js');
+    const { eventSource, event_types } = await load('scripts/events.js');
+
+    const timeline = [];
+    let activatedResolve = null;
+    const activated = new Promise(resolve => { activatedResolve = resolve; });
+
+    window.__TAURITAVERN__.api.chatSurface.registerParticipant({
+        id: 'test/startup-listener-chat-open',
+        protocolVersion: 1,
+        prepareContent({ content }, claims) {
+            const source = content.querySelector('pre');
+            if (source && source.textContent?.includes('startup-listener-runtime')) {
+                claims.claim(source, () => {
+                    timeline.push('RUNTIME_ACTIVATE:startup-listener');
+                    activatedResolve?.();
+                    return () => {};
+                });
+            }
+        },
+    });
+
+    // Simulate an extension (e.g. QuickReply executeOnStartup) opening a chat inside APP_READY
+    // while a subsequent APP_READY listener still spans multiple animation frames.
+    eventSource.on(event_types.APP_READY, async () => {
+        timeline.push('APP_READY:open-chat:start');
+        await selectCharacterById(0, { chatFile: 'startup-listener-chat' });
+        timeline.push('APP_READY:open-chat:done');
+    });
+    eventSource.on(event_types.APP_READY, async () => {
+        await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+        timeline.push('APP_READY:late-listener:done');
+    });
+
+    window.jQuery.holdReady(false);
+    await Promise.race([activated, failed]);
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+
+    const openDoneIdx = timeline.indexOf('APP_READY:open-chat:done');
+    const lateListenerIdx = timeline.indexOf('APP_READY:late-listener:done');
+    const runtimeIdx = timeline.indexOf('RUNTIME_ACTIVATE:startup-listener');
+    expect(openDoneIdx).toBeGreaterThanOrEqual(0);
+    expect(lateListenerIdx).toBeGreaterThan(openDoneIdx);
+    expect(runtimeIdx).toBeGreaterThan(lateListenerIdx);
+    expect(errors).toEqual([]);
 });
