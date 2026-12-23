@@ -14,7 +14,7 @@ import {
     emptyRow,
     indexProvenancePieces,
 } from './outline-message';
-import { formatProvenancePieceName, segmentLabel } from './source-names';
+import { formatProvenancePieceName, segmentLabel, summarizeWorldInfoTrace } from './source-names';
 
 export type Tone = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -31,6 +31,7 @@ export type RowBody =
     | { kind: 'table'; entries: TableEntry[] }
     | { kind: 'tool'; description: string; schema: unknown }
     | { kind: 'rows'; rows: OutlineRow[] }
+    | { kind: 'worldinfo_trace'; trace: WorldInfoRetrievalTrace }
     | { kind: 'diff'; lines: DiffLine[] };
 
 /** Offsets into the row's `lead`: the mark holds only while that lead does. */
@@ -165,9 +166,9 @@ function provenanceRow(provenance: PromptProvenance, tr: Translate): OutlineRow 
         return null;
     }
     const lead = [
-        `${segmentLabel('staticPrefix', tr)} ${formatCount(provenance.staticPrefixTokens)}`,
+        `${segmentLabel('static_prefix', tr)} ${formatCount(provenance.staticPrefixTokens)}`,
         `${segmentLabel('history', tr)} ${formatCount(provenance.historyTokens)}`,
-        `${segmentLabel('ephemeralTail', tr)} ${formatCount(provenance.ephemeralTailTokens)}`,
+        `${segmentLabel('ephemeral_tail', tr)} ${formatCount(provenance.ephemeralTailTokens)}`,
     ].join(' · ');
 
     const rows: OutlineRow[] = provenance.pieces.map((piece, index) => {
@@ -205,46 +206,71 @@ function provenanceRow(provenance: PromptProvenance, tr: Translate): OutlineRow 
 }
 
 function worldInfoTraceRow(trace: WorldInfoRetrievalTrace, tr: Translate): OutlineRow | null {
-    if (trace.entries.length === 0 && trace.l0CatalogTokens === 0) {
+    const entries = trace.entries ?? [];
+    const hasEntries = entries.length > 0;
+    const hasDiagnostics = (trace.diagnostics?.length ?? 0) > 0;
+    const hasPools = trace.pools != null && (
+        trace.pools.localConstantTokens > 0
+        || trace.pools.globalConstantTokens > 0
+        || trace.pools.volatileConstantTokens > 0
+        || trace.pools.localDynamicTokens > 0
+        || trace.pools.globalDynamicTokens > 0
+        || trace.pools.outletTokens > 0
+    );
+    if (!hasEntries && trace.l0Tokens === 0 && trace.usedTokens === 0 && !hasDiagnostics && !hasPools) {
         return null;
     }
-    const rows: OutlineRow[] = trace.entries.map((entry, index) => ({
-        ...emptyRow(`worldinfo.${index}`, null),
-        name: entry.comment || `${entry.book}#${entry.uid}`,
-        note: `${entry.book}#${entry.uid} · ${entry.sources.join(' + ')}`,
-        lead: entry.dropReason
-            ? `${entry.injectedLevel.toUpperCase()} · ${entry.dropReason}`
-            : `${entry.injectedLevel.toUpperCase()} · score ${entry.score.toFixed(3)}`,
-        tokens: entry.tokens,
-        tags: [entry.injectedLevel.toUpperCase(), ...entry.sources],
-        body: {
-            kind: 'table',
-            entries: [
-                { key: tr('Book'), value: entry.book, change: null },
-                { key: tr('UID'), value: entry.uid, change: null },
-                { key: tr('Recall sources'), value: entry.sources.join(', '), change: null },
-                { key: tr('Score'), value: Number(entry.score.toFixed(4)), change: null },
-                { key: tr('Injected level'), value: entry.injectedLevel, change: null },
-                { key: tr('Tokens'), value: entry.tokens, change: null },
-                ...(entry.dropReason ? [{ key: tr('Drop reason'), value: entry.dropReason, change: null }] : []),
-            ],
-        },
-    }));
+
+    const summary = summarizeWorldInfoTrace(trace);
+    const leadParts = [
+        fill(tr('{used} / {budget} tokens'), {
+            used: formatCount(trace.usedTokens),
+            budget: formatCount(trace.effectiveTokenBudget),
+        }),
+        ...(hasEntries || summary.admittedCount > 0
+            ? [fill(tr('{count} injected'), { count: formatCount(summary.admittedCount) })]
+            : []),
+        ...(summary.droppedCount > 0
+            ? [fill(tr('{count} dropped'), { count: formatCount(summary.droppedCount) })]
+            : []),
+        ...(summary.volatileCount > 0
+            ? [fill(tr('{count} KV isolated'), { count: formatCount(summary.volatileCount) })]
+            : []),
+        ...(summary.ejsRollbackCount > 0
+            ? [fill(tr('{count} EJS rolled back'), { count: formatCount(summary.ejsRollbackCount) })]
+            : []),
+        ...(trace.l0Tokens > 0
+            ? [fill(tr('L0 {count}'), { count: formatCount(trace.l0Tokens) })]
+            : []),
+    ];
+    const tags = [
+        ...(summary.droppedCount > 0
+            ? [fill(tr('{count} dropped'), { count: formatCount(summary.droppedCount) })]
+            : []),
+        ...(summary.ejsRollbackCount > 0
+            ? [fill(tr('{count} EJS rolled back'), { count: formatCount(summary.ejsRollbackCount) })]
+            : []),
+    ];
 
     return {
         ...emptyRow('worldinfo_trace', null),
-        name: fill(tr('WorldInfo retrieval {count}'), { count: trace.entries.length }),
-        lead: `${formatCount(trace.usedTokens)} / ${formatCount(trace.effectiveBudgetTokens)} tokens · L0 ${formatCount(trace.l0CatalogTokens)}`,
+        name: hasEntries
+            ? fill(tr('WorldInfo retrieval {count}'), { count: entries.length })
+            : tr('WorldInfo retrieval'),
+        lead: leadParts.join(' · '),
         tokens: trace.usedTokens,
-        body: { kind: 'rows', rows },
+        tags,
+        body: { kind: 'worldinfo_trace', trace },
     };
 }
 
 function templateTraceRow(trace: TemplateExecutionTrace, tr: Translate): OutlineRow | null {
-    if (trace.mutations.length === 0 && trace.errors.length === 0 && trace.durationMs === 0) {
+    const mutations = trace.mutations ?? [];
+    const errors = trace.errors ?? [];
+    if (mutations.length === 0 && errors.length === 0 && trace.durationMs === 0) {
         return null;
     }
-    const mutationRows: OutlineRow[] = trace.mutations.map((mutation, index) => {
+    const mutationRows: OutlineRow[] = mutations.map((mutation, index) => {
         const before = mutation.previousValue === undefined ? '∅' : JSON.stringify(mutation.previousValue);
         const after = mutation.nextValue === undefined ? '∅' : JSON.stringify(mutation.nextValue);
         return {
@@ -265,7 +291,7 @@ function templateTraceRow(trace: TemplateExecutionTrace, tr: Translate): Outline
             },
         };
     });
-    const errorRows: OutlineRow[] = trace.errors.map((message, index) => ({
+    const errorRows: OutlineRow[] = errors.map((message, index) => ({
         ...emptyRow(`template.error.${index}`, null),
         name: tr('Template error'),
         lead: firstLine(message),
@@ -279,10 +305,10 @@ function templateTraceRow(trace: TemplateExecutionTrace, tr: Translate): Outline
         name: tr('Template execution'),
         lead: [
             `${formatCount(trace.durationMs)} ms`,
-            fill(tr('{count} variable mutations'), { count: trace.mutations.length }),
-            ...(trace.errors.length > 0 ? [fill(tr('{count} errors'), { count: trace.errors.length })] : []),
+            fill(tr('{count} variable mutations'), { count: mutations.length }),
+            ...(errors.length > 0 ? [fill(tr('{count} errors'), { count: errors.length })] : []),
         ].join(' · '),
-        tags: trace.errors.length > 0 ? [tr('Error')] : [],
+        tags: errors.length > 0 ? [tr('Error')] : [],
         body: rows.length > 0 ? { kind: 'rows', rows } : null,
     };
 }

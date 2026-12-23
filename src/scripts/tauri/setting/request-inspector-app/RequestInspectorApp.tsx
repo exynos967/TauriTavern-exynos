@@ -206,6 +206,17 @@ function RequestInspectorApp({ options }: { options: RequestInspectorMountOption
                         needle={needle}
                         onCopy={text => void actions.copyText(text)}
                         onViewText={viewer => void actions.openTextViewer(viewer)}
+                        onOpenWorldInfoEntry={actions.openWorldInfoEntry
+                            ? (ref) => {
+                                void (async () => {
+                                    try {
+                                        await actions.openWorldInfoEntry?.(ref);
+                                    } catch (error) {
+                                        actions.reportError(error);
+                                    }
+                                })();
+                            }
+                            : null}
                         tr={tr}
                     />
                 )}

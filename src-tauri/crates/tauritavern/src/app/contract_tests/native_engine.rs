@@ -1775,3 +1775,593 @@ async fn staged_worldinfo_preserves_preset_var_order_outlets_and_budget_strategy
         even_res.trace
     );
 }
+
+#[tokio::test]
+async fn worldinfo_trace_enrichment_accounts_all_pools_rollbacks_and_empty_session() {
+    use tt_application::services::context_compiler_service::CompileChatContextInput;
+    use tt_contracts::observability::{WorldInfoTraceScope, WorldInfoTraceStrategy};
+    use tt_ports::repositories::settings_repository::SettingsRepository as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    // Configure CharacterFirst explicitly so global_constant_ceiling & global_dynamic_cap apply.
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(serde_json::json!({
+            "world_info_settings": {
+                "world_info_budget": 25,
+                "world_info_budget_cap": 200,
+                "world_info_depth": 4,
+                "world_info_recursive": false,
+                "world_info_match_whole_words": false,
+                "world_info_character_strategy": 1
+            }
+        })))
+        .await
+        .expect("save CharacterFirst settings");
+
+    let char_book = "TraceCharBook";
+    let global_book = "TraceGlobalBook";
+
+    // 1. Named outlet (position == 7) -> outlet_tokens
+    let mut c_outlet = make_entry(
+        char_book,
+        1,
+        "Banner Outlet",
+        &[],
+        "OUTLET_BANNER_VALUE",
+        true,
+        "",
+    );
+    c_outlet.position = 7;
+    c_outlet.outlet_name = "trace_banner".to_string();
+
+    // 2. Static local constant -> local_constant_tokens
+    let mut c_static = make_entry(
+        char_book,
+        2,
+        "Local Static Const",
+        &[],
+        "LOCAL_STATIC_LAW: The clocktower chimes at dusk.",
+        true,
+        "",
+    );
+    c_static.display_order = 100;
+
+    // 3. Volatile local constant reading live var -> volatile_constant_tokens + volatile_isolated
+    let mut c_volatile = make_entry(
+        char_book,
+        3,
+        "Local Volatile Const",
+        &[],
+        "LOCAL_VOLATILE_HP=<%- getvar('hp') %>",
+        true,
+        "",
+    );
+    c_volatile.display_order = 90;
+
+    // 4. Local dynamic (admitted) -> local_dynamic_tokens
+    let mut c_dyn_ok = make_entry(
+        char_book,
+        4,
+        "Local Dynamic Hit",
+        &["spire"],
+        "LOCAL_DYN: Spire wardens patrol the upper ring.",
+        false,
+        "",
+    );
+    c_dyn_ok.display_order = 80;
+
+    // 5. Local dynamic (dropped by budget, mutates variable via EJS) -> ejs_rolled_back == true
+    let mut c_dyn_drop_ejs = make_entry(
+        char_book,
+        5,
+        "Local Dynamic Dropped EJS",
+        &["spire"],
+        &format!(
+            "<% setvar('leaked_trace_var', 'should_rollback'); %>EJS_OVERFLOW: {}",
+            "token ".repeat(300)
+        ),
+        false,
+        "",
+    );
+    c_dyn_drop_ejs.display_order = 40;
+
+    // 6. Local dynamic (dropped by budget, plain text without side effects) -> ejs_rolled_back == false
+    let mut c_dyn_drop_plain = make_entry(
+        char_book,
+        6,
+        "Local Dynamic Dropped Plain",
+        &["spire"],
+        &format!("PLAIN_OVERFLOW: {}", "word ".repeat(300)),
+        false,
+        "",
+    );
+    c_dyn_drop_plain.display_order = 30;
+
+    // 7. Static global constant -> global_constant_tokens
+    let mut g_static = make_entry(
+        global_book,
+        10,
+        "Global Static Const",
+        &[],
+        "GLOBAL_STATIC_RULE: Silver neutralizes shadow mist.",
+        true,
+        "",
+    );
+    g_static.display_order = 100;
+
+    // 8. Global dynamic (admitted) -> global_dynamic_tokens
+    let mut g_dyn_ok = make_entry(
+        global_book,
+        11,
+        "Global Dynamic Hit",
+        &["spire"],
+        "GLOBAL_DYN: Distant spire trade routes remain open.",
+        false,
+        "",
+    );
+    g_dyn_ok.display_order = 80;
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(
+            char_book,
+            vec![
+                c_outlet,
+                c_static,
+                c_volatile,
+                c_dyn_ok,
+                c_dyn_drop_ejs,
+                c_dyn_drop_plain,
+            ],
+        )
+        .await
+        .expect("seed char trace book");
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(global_book, vec![g_static, g_dyn_ok])
+        .await
+        .expect("seed global trace book");
+
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "trace-enrichment-standard".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{ "identifier": "main", "content": "Banner={{outlet::trace_banner}}" }]
+            })),
+            inline_header_meta: Some(serde_json::json!({
+                "variables": { "hp": 88 }
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Tell me about the spire."
+            })]),
+            extra_world_books: vec![
+                (WorldBookScope::Character, char_book.to_string()),
+                (WorldBookScope::Global, global_book.to_string()),
+            ],
+            compilation_mode: CompilationMode::Standard,
+            world_info_hard_token_cap: Some(200),
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: true,
+            ..Default::default()
+        })
+        .await
+        .expect("compile trace enrichment");
+
+    let trace = compiled
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .expect("world_info_trace present");
+    assert_eq!(trace.safety_ceiling, 8_192);
+    assert_eq!(trace.strategy, Some(WorldInfoTraceStrategy::CharacterFirst));
+
+    let pools = trace.pools.as_ref().expect("pools breakdown present");
+    assert!(pools.outlet_tokens > 0, "expected outlet_tokens > 0");
+    assert!(
+        pools.local_constant_tokens > 0,
+        "expected local_constant_tokens > 0"
+    );
+    assert!(
+        pools.volatile_constant_tokens > 0,
+        "expected volatile_constant_tokens > 0"
+    );
+    assert!(
+        pools.global_constant_tokens > 0,
+        "expected global_constant_tokens > 0"
+    );
+    assert!(
+        pools.local_dynamic_tokens > 0,
+        "expected local_dynamic_tokens > 0"
+    );
+    assert!(
+        pools.global_dynamic_tokens > 0,
+        "expected global_dynamic_tokens > 0"
+    );
+    assert_eq!(
+        pools.local_constant_tokens
+            + pools.global_constant_tokens
+            + pools.volatile_constant_tokens
+            + pools.local_dynamic_tokens
+            + pools.global_dynamic_tokens
+            + pools.outlet_tokens,
+        trace.used_tokens,
+        "all 6 pool token counters must sum exactly to used_tokens"
+    );
+    assert!(pools.global_constant_ceiling.is_some());
+    assert!(pools.global_dynamic_cap.is_some());
+    assert_eq!(pools.admitted_count, 6);
+    assert_eq!(pools.dropped_count, 2);
+    assert_eq!(pools.ejs_rollback_count, 1);
+
+    let find_entry = |book: &str, uid: i64| {
+        trace
+            .entries
+            .iter()
+            .find(|e| e.book == book && e.uid == uid)
+            .unwrap_or_else(|| panic!("missing trace entry {book}#{uid}"))
+    };
+
+    let t_outlet = find_entry(char_book, 1);
+    assert_eq!(t_outlet.scope, Some(WorldInfoTraceScope::Character));
+    assert!(!t_outlet.volatile_isolated);
+    assert!(!t_outlet.ejs_rolled_back);
+
+    let t_volatile = find_entry(char_book, 3);
+    assert_eq!(t_volatile.scope, Some(WorldInfoTraceScope::Character));
+    assert!(t_volatile.volatile_isolated);
+    assert!(!t_volatile.ejs_rolled_back);
+
+    let t_global_const = find_entry(global_book, 10);
+    assert_eq!(t_global_const.scope, Some(WorldInfoTraceScope::Global));
+    assert!(!t_global_const.volatile_isolated);
+
+    let t_drop_ejs = find_entry(char_book, 5);
+    assert_eq!(t_drop_ejs.injected_level, WorldInfoInjectedLevel::Dropped);
+    assert_eq!(t_drop_ejs.scope, Some(WorldInfoTraceScope::Character));
+    assert_eq!(
+        t_drop_ejs.dropped_reason.as_deref(),
+        Some("budget_exceeded")
+    );
+    assert!(
+        t_drop_ejs.ejs_rolled_back,
+        "dropped EJS entry with setvar side effects must report ejs_rolled_back = true"
+    );
+    assert_eq!(
+        compiled.next_variables.get("leaked_trace_var"),
+        None,
+        "rolled-back EJS variable must not leak into next_variables"
+    );
+
+    let t_drop_plain = find_entry(char_book, 6);
+    assert_eq!(t_drop_plain.injected_level, WorldInfoInjectedLevel::Dropped);
+    assert_eq!(t_drop_plain.scope, Some(WorldInfoTraceScope::Character));
+    assert_eq!(
+        t_drop_plain.dropped_reason.as_deref(),
+        Some("budget_exceeded")
+    );
+    assert!(
+        !t_drop_plain.ejs_rolled_back,
+        "plain dropped entry without EJS/macro side effects must report ejs_rolled_back = false"
+    );
+
+    // Agent mode L2 rollback -> L1 admission: rolling back L2's EJS mutation before admitting L1
+    // must keep `ejs_rolled_back = true` and `pools.ejs_rollback_count == 1`.
+    let agent_book = "TraceAgentRollbackBook";
+    let agent_long = make_entry(
+        agent_book,
+        20,
+        "Long Mutating Entry",
+        &["vault"],
+        &format!(
+            "LONG_L2_BODY: {}<% setvar('agent_l2_leak', 'bad'); %>",
+            "archive ".repeat(400)
+        ),
+        false,
+        "",
+    );
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(agent_book, vec![agent_long])
+        .await
+        .expect("seed agent rollback book");
+
+    let agent_compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "trace-enrichment-agent".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{ "identifier": "main", "content": "Base" }]
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Open the vault."
+            })]),
+            extra_world_books: vec![(WorldBookScope::Character, agent_book.to_string())],
+            compilation_mode: CompilationMode::Agent,
+            world_info_hard_token_cap: Some(300),
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: true,
+            ..Default::default()
+        })
+        .await
+        .expect("compile agent rollback trace");
+
+    let agent_trace = agent_compiled
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .expect("agent trace");
+    let agent_pools = agent_trace.pools.as_ref().expect("agent pools");
+    assert_eq!(agent_pools.admitted_count, 1);
+    assert_eq!(agent_pools.dropped_count, 0);
+    assert_eq!(agent_pools.ejs_rollback_count, 1);
+    assert_eq!(
+        agent_pools.local_dynamic_tokens, agent_trace.used_tokens,
+        "Agent L1 admission must account cleanly into local_dynamic_tokens"
+    );
+    let t_agent = agent_trace
+        .entries
+        .iter()
+        .find(|e| e.book == agent_book && e.uid == 20)
+        .expect("agent entry trace");
+    assert_eq!(t_agent.injected_level, WorldInfoInjectedLevel::L1);
+    assert!(t_agent.ejs_rolled_back);
+    assert_eq!(agent_compiled.next_variables.get("agent_l2_leak"), None);
+
+    // Empty activation session must keep default empty trace (`pools: None`, `strategy: None`, `safety_ceiling: 0`).
+    let empty_activation = fixture
+        .world_info_engine
+        .activate_for_context(
+            &WorldInfoActivationRequest {
+                scoped_books: Vec::new(),
+                ..Default::default()
+            },
+            &MacroEngine::default(),
+        )
+        .await
+        .expect("empty activation");
+    assert_eq!(empty_activation.trace.safety_ceiling, 0);
+    assert_eq!(empty_activation.trace.strategy, None);
+    assert_eq!(empty_activation.trace.pools, None);
+}
+
+#[tokio::test]
+async fn global_dynamic_outlet_does_not_starve_global_pool_and_trace_semantics_hold() {
+    use tt_application::services::context_compiler_service::CompileChatContextInput;
+    use tt_ports::repositories::settings_repository::SettingsRepository as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    // Enforce CharacterFirst so `global_dynamic_pool_cap` (40% of 250 = 100 tokens) applies.
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(serde_json::json!({
+            "world_info_settings": {
+                "world_info_budget": 25,
+                "world_info_budget_cap": 250,
+                "world_info_depth": 4,
+                "world_info_recursive": false,
+                "world_info_match_whole_words": false,
+                "world_info_character_strategy": 1
+            }
+        })))
+        .await
+        .expect("save CharacterFirst settings");
+
+    let local_book = "OutletPoolLocalBook";
+    let global_book = "OutletPoolGlobalBook";
+
+    // Local constant keeps `has_local_books == true` so global_dynamic_pool_cap is active.
+    let local_const = make_entry(
+        local_book,
+        1,
+        "Local Anchor",
+        &[],
+        "LOCAL_ANCHOR: Brief character note.",
+        true,
+        "",
+    );
+
+    // 1. P2-1a: Volatile constant named Outlet reads live variable `hp`; since named outlets
+    // belong to BudgetPool::Outlet (not EphemeralTail), `volatile_isolated` and `tier` must agree.
+    let mut volatile_const_outlet = make_entry(
+        local_book,
+        2,
+        "Volatile Const Outlet",
+        &[],
+        "HP_BANNER=<%- getvar('hp') %>",
+        true,
+        "",
+    );
+    volatile_const_outlet.position = 7;
+    volatile_const_outlet.outlet_name = "hp_banner".to_string();
+
+    // 2. P1-2: Global dynamic named Outlet (>100 tokens, exceeding global_dynamic_pool_cap on its
+    // own) must be billed strictly to BudgetPool::Outlet and NEVER starve ordinary Global dynamic.
+    let mut global_dyn_outlet = make_entry(
+        global_book,
+        10,
+        "Global Dynamic Outlet",
+        &["signal"],
+        &format!("GLOBAL_OUTLET_BODY {}", "beacon ".repeat(105)),
+        false,
+        "",
+    );
+    global_dyn_outlet.position = 7;
+    global_dyn_outlet.outlet_name = "global_dyn_banner".to_string();
+
+    // Ordinary Global dynamic entry (~30 tokens) that must survive under global_dynamic_pool_cap.
+    let global_dyn_regular = make_entry(
+        global_book,
+        11,
+        "Global Dynamic Regular",
+        &["signal"],
+        "GLOBAL_REGULAR_SURVIVED: Regular global dynamic lore fits well within the 100-token global dynamic cap.",
+        false,
+        "",
+    );
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(local_book, vec![local_const, volatile_const_outlet])
+        .await
+        .expect("seed local book");
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(global_book, vec![global_dyn_outlet, global_dyn_regular])
+        .await
+        .expect("seed global book");
+
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "global-outlet-pool-check".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{
+                    "identifier": "main",
+                    "content": "Status={{outlet::hp_banner}} Signal={{outlet::global_dyn_banner}}"
+                }]
+            })),
+            inline_header_meta: Some(serde_json::json!({
+                "variables": { "hp": 77 }
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Check the signal now."
+            })]),
+            extra_world_books: vec![
+                (WorldBookScope::Character, local_book.to_string()),
+                (WorldBookScope::Global, global_book.to_string()),
+            ],
+            compilation_mode: CompilationMode::Standard,
+            world_info_hard_token_cap: Some(250),
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: true,
+            ..Default::default()
+        })
+        .await
+        .expect("compile global dynamic outlet test");
+
+    let trace = compiled
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .expect("wi trace present");
+    let pools = trace.pools.as_ref().expect("pools breakdown present");
+    let global_cap = pools
+        .global_dynamic_cap
+        .expect("global_dynamic_cap active under CharacterFirst");
+    assert_eq!(global_cap, 100);
+    assert!(
+        pools.outlet_tokens > global_cap,
+        "global dynamic named outlet should consume >100 outlet_tokens (got {})",
+        pools.outlet_tokens
+    );
+
+    let t_global_regular = trace
+        .entries
+        .iter()
+        .find(|e| e.book == global_book && e.uid == 11)
+        .expect("ordinary global dynamic entry trace");
+    assert_eq!(
+        t_global_regular.injected_level,
+        WorldInfoInjectedLevel::L2,
+        "global dynamic named outlet must NOT starve ordinary global dynamic entry: {:?}",
+        t_global_regular
+    );
+    assert!(
+        pools.global_dynamic_tokens > 0 && pools.global_dynamic_tokens <= global_cap,
+        "ordinary global dynamic tokens ({}) must be billed within cap ({})",
+        pools.global_dynamic_tokens,
+        global_cap
+    );
+
+    let t_volatile_outlet = trace
+        .entries
+        .iter()
+        .find(|e| e.book == local_book && e.uid == 2)
+        .expect("volatile const outlet trace");
+    assert!(
+        !t_volatile_outlet.volatile_isolated,
+        "constant named outlet must not report volatile_isolated=true"
+    );
+    assert_eq!(
+        t_volatile_outlet.tier, "tier_a_constant",
+        "constant named outlet tier must agree with volatile_isolated=false"
+    );
+
+    // 3. P2-1b: Agent mode L1 fallback reusing identical `entry.content` re-commits its EJS
+    // mutations when admitted, so `ejs_rolled_back` must be `false`.
+    let fallback_book = "AgentL1ContentFallbackBook";
+    let fallback_entry = make_entry(
+        fallback_book,
+        30,
+        "Expanding EJS Entry",
+        &["expand"],
+        "<% setvar('fallback_kept', 'yes'); %>EXPANDED_BODY: <%= 'lore '.repeat(270) %>",
+        false,
+        "",
+    );
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(fallback_book, vec![fallback_entry])
+        .await
+        .expect("seed fallback book");
+
+    let agent_fallback = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextInput {
+            stable_chat_id: "agent-l1-content-fallback".to_string(),
+            inline_preset: Some(serde_json::json!({
+                "openai_max_context": 16_384,
+                "prompts": [{ "identifier": "main", "content": "Base" }]
+            })),
+            inline_messages: Some(vec![serde_json::json!({
+                "is_user": true,
+                "mes": "Please expand the archive."
+            })]),
+            extra_world_books: vec![(WorldBookScope::Character, fallback_book.to_string())],
+            compilation_mode: CompilationMode::Agent,
+            world_info_hard_token_cap: Some(450),
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: true,
+            ..Default::default()
+        })
+        .await
+        .expect("compile agent fallback test");
+
+    let fb_trace = agent_fallback
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .expect("agent fallback trace");
+    let fb_pools = fb_trace.pools.as_ref().expect("agent fallback pools");
+    let t_fb = fb_trace
+        .entries
+        .iter()
+        .find(|e| e.book == fallback_book && e.uid == 30)
+        .expect("fallback entry trace");
+    assert_eq!(t_fb.injected_level, WorldInfoInjectedLevel::L1);
+    assert!(
+        !t_fb.ejs_rolled_back,
+        "Agent L1 admitted from identical entry.content fallback must report ejs_rolled_back=false"
+    );
+    assert_eq!(fb_pools.ejs_rollback_count, 0);
+    assert_eq!(
+        agent_fallback.next_variables.get("fallback_kept"),
+        Some(&serde_json::json!("yes"))
+    );
+}

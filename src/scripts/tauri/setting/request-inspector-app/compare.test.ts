@@ -21,7 +21,7 @@ function request(entries: Entry[], withProvenance: boolean): Comparable {
         parameters: [],
     };
     const pieces: ProvenancePiece[] = entries.map((entry, messageIndex) => ({
-        segment: entry.chat !== undefined ? 'history' : (entry.tail ? 'ephemeralTail' : 'staticPrefix'),
+        segment: entry.chat !== undefined ? 'history' : (entry.tail ? 'ephemeral_tail' : 'static_prefix'),
         sourceKind: entry.chat !== undefined ? 'chat' : 'preset',
         identifier: entry.chat !== undefined ? `chat:${entry.chat}` : (entry.name ?? `p${messageIndex}`),
         label: entry.chat !== undefined ? `Message #${entry.chat}` : (entry.name ?? ''),
@@ -33,9 +33,9 @@ function request(entries: Entry[], withProvenance: boolean): Comparable {
         staticPrefixEndIndex: entries.filter(e => e.chat === undefined && !e.tail).length,
         historyEndIndex: entries.filter(e => !e.tail).length,
         totalTokens: pieces.length,
-        staticPrefixTokens: pieces.filter(p => p.segment === 'staticPrefix').length,
+        staticPrefixTokens: pieces.filter(p => p.segment === 'static_prefix').length,
         historyTokens: pieces.filter(p => p.segment === 'history').length,
-        ephemeralTailTokens: pieces.filter(p => p.segment === 'ephemeralTail').length,
+        ephemeralTailTokens: pieces.filter(p => p.segment === 'ephemeral_tail').length,
         pieces,
     };
     return {
@@ -83,4 +83,34 @@ test('ephemeral tail edits highlight word-level changes while StaticPrefix stays
     const rows = requestMessages(outline).flatMap(message => message.rows).filter(row => row.change);
     expect(rows.map(row => row.change)).toEqual([{ kind: 'changed', added: 1, removed: 1, mark: { op: 'added', start: 8, end: 12 } }]);
     expect(rows[0]?.lead.slice(8, 12)).toBe('very');
+});
+
+test('WorldInfo retrieval trace in outline head reports changes only when the trace differs', () => {
+    const withTrace = (usedTokens: number, dropped: boolean): Comparable => {
+        const base = request([prompt('main', 'You are a narrator.'), chat(0)], true);
+        return {
+            ...base,
+            provenance: {
+                ...base.provenance!,
+                worldInfoTrace: {
+                    effectiveTokenBudget: 1024, usedTokens, l0Tokens: 0,
+                    entries: [{
+                        book: 'Lore', uid: 1, comment: 'Entry', tier: 'tier_a',
+                        sources: ['green_light'], rawScore: 1, fusedScore: 1,
+                        injectedLevel: dropped ? 'dropped' : 'l2', tokens: usedTokens,
+                        ...(dropped ? { droppedReason: 'budget_exceeded' } : {}),
+                    }],
+                },
+            },
+        };
+    };
+
+    const same = compareRequests(withTrace(120, false), withTrace(120, false), tr);
+    expect(same.outline.head.find(row => row.id === 'worldinfo_trace')?.change).toBeNull();
+
+    const diff = compareRequests(withTrace(120, false), withTrace(60, true), tr);
+    const traceRow = diff.outline.head.find(row => row.id === 'worldinfo_trace');
+    expect(traceRow?.change?.kind).toBe('changed');
+    expect(traceRow?.lead).toContain('120 → 60 tokens');
+    expect(traceRow?.lead).toContain('Dropped 0 → 1');
 });

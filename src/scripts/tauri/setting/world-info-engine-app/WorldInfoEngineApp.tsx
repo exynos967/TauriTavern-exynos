@@ -1,18 +1,208 @@
-import { useState } from 'react';
-import { createRoot } from 'react-dom/client';
-import { validateWorldInfoEngineBoundary, type EngineOptions } from './WorldInfoEngineContract';
-import { WorldInfoTab } from './WorldInfoTab';
-import { ChatStateTab } from './ChatStateTab';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
-export function WorldInfoEngineApp({ options }: { options: EngineOptions }) {
-    const [tab, setTab] = useState<'world' | 'state'>('world');
-    return <main className="tt-wie"><nav><button onClick={() => setTab('world')}>World Info Engine</button><button onClick={() => setTab('state')}>Branch State</button></nav>{tab === 'world' ? <WorldInfoTab {...options} /> : <ChatStateTab {...options} />}</main>;
+import { assertMountElement, mountStrictRoot } from '../../ui/mount';
+
+import { ChatStateTab } from './ChatStateTab';
+import { HealthCheckTab, type HealthCheckPersistedState } from './HealthCheckTab';
+import { LoadoutsTab } from './LoadoutsTab';
+import {
+    validateWorldInfoEngineBoundary,
+    type WorldInfoBook,
+    type WorldInfoEngineHandle,
+    type WorldInfoEngineOptions,
+} from './WorldInfoEngineContract';
+import { WorldInfoTab, type EntriesTarget } from './WorldInfoTab';
+
+type TabId = 'loadouts' | 'health' | 'entries' | 'state';
+
+const TAB_ORDER: readonly TabId[] = ['loadouts', 'health', 'entries', 'state'];
+
+export function WorldInfoEngineApp({ options }: { options: WorldInfoEngineOptions }) {
+    const { engine, state, loadouts, actions, tr, initialBook } = options;
+    const trimmedInitialBook = initialBook?.trim() ?? '';
+
+    const [activeTab, setActiveTab] = useState<TabId>(() => (
+        trimmedInitialBook ? 'entries' : 'loadouts'
+    ));
+    const [books, setBooks] = useState<WorldInfoBook[]>([]);
+    const [booksLoaded, setBooksLoaded] = useState(false);
+    const [booksError, setBooksError] = useState('');
+    const [activeBooks, setActiveBooks] = useState<string[]>(() => loadouts.getActiveBooks());
+    const [entriesTarget, setEntriesTarget] = useState<EntriesTarget>(() => ({
+        book: trimmedInitialBook,
+        uid: null,
+        nonce: 0,
+    }));
+    const [healthState, setHealthState] = useState<HealthCheckPersistedState>(() => ({
+        scope: trimmedInitialBook ? 'single' : activeBooks.length > 0 ? 'active' : 'single',
+        pickedBook: trimmedInitialBook,
+        report: null,
+        failedBooks: [],
+        severityFilter: 'all',
+    }));
+
+    const booksEpochRef = useRef(0);
+
+    useEffect(() => {
+        const epoch = ++booksEpochRef.current;
+        void engine.listBooks().then(
+            (rows) => {
+                if (epoch !== booksEpochRef.current) {
+                    return;
+                }
+                setBooks(rows);
+                setBooksLoaded(true);
+                setBooksError('');
+            },
+            (reason: unknown) => {
+                if (epoch !== booksEpochRef.current) {
+                    return;
+                }
+                setBooksLoaded(false);
+                setBooksError(actions.errorText(reason) || tr('Failed to load worldbooks.'));
+            },
+        );
+        return () => {
+            booksEpochRef.current += 1;
+        };
+    }, [actions, engine, tr]);
+
+    const jumpToEntry = (book: string, uid: number | null) => {
+        setEntriesTarget(prev => ({ book, uid, nonce: prev.nonce + 1 }));
+        setActiveTab('entries');
+    };
+
+    const tabs: readonly { id: TabId; icon: string; label: string }[] = [
+        { id: 'loadouts', icon: 'fa-layer-group', label: tr('Loadouts') },
+        { id: 'health', icon: 'fa-heart-pulse', label: tr('Health Check') },
+        { id: 'entries', icon: 'fa-book-open', label: tr('Entries') },
+        { id: 'state', icon: 'fa-code-branch', label: tr('Branch State') },
+    ];
+
+    const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+        const currentIndex = TAB_ORDER.indexOf(activeTab);
+        if (currentIndex < 0) {
+            return;
+        }
+        let nextIndex = -1;
+        if (event.key === 'ArrowRight') {
+            nextIndex = (currentIndex + 1) % TAB_ORDER.length;
+        } else if (event.key === 'ArrowLeft') {
+            nextIndex = (currentIndex - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+        } else if (event.key === 'Home') {
+            nextIndex = 0;
+        } else if (event.key === 'End') {
+            nextIndex = TAB_ORDER.length - 1;
+        }
+        if (nextIndex >= 0) {
+            const nextId = TAB_ORDER[nextIndex];
+            if (nextId) {
+                event.preventDefault();
+                setActiveTab(nextId);
+                document.getElementById(`tt-wie-tab-${nextId}`)?.focus();
+            }
+        }
+    };
+
+    return (
+        <div className="tt-wie-root">
+            <header className="tt-wie-header">
+                <div className="tt-wie-title-row">
+                    <h2 className="tt-wie-heading">{tr('World Info Engine')}</h2>
+                    <div
+                        className="tt-wie-tabs"
+                        role="tablist"
+                        aria-label={tr('World Info Engine sections')}
+                    >
+                        {tabs.map((tab) => {
+                            const isActive = activeTab === tab.id;
+                            return (
+                                <button
+                                    key={tab.id}
+                                    id={`tt-wie-tab-${tab.id}`}
+                                    type="button"
+                                    role="tab"
+                                    className="tt-wie-tab"
+                                    aria-selected={isActive}
+                                    aria-controls={isActive ? `tt-wie-panel-${tab.id}` : undefined}
+                                    tabIndex={isActive ? 0 : -1}
+                                    onKeyDown={handleTabKeyDown}
+                                    onClick={() => setActiveTab(tab.id)}
+                                >
+                                    <i className={`fa-solid ${tab.icon}`} aria-hidden="true" />
+                                    <span>{tab.label}</span>
+                                </button>
+                            );
+                        })}
+                    </div>
+                </div>
+                {booksError && (
+                    <output className="tt-wie-banner tt-wie-banner-error" role="alert">
+                        {booksError}
+                    </output>
+                )}
+            </header>
+
+            <div
+                className="tt-wie-scroll"
+                role="tabpanel"
+                id={`tt-wie-panel-${activeTab}`}
+                aria-labelledby={`tt-wie-tab-${activeTab}`}
+            >
+                {activeTab === 'loadouts' && (
+                    <LoadoutsTab
+                        books={books}
+                        booksLoaded={booksLoaded}
+                        activeBooks={activeBooks}
+                        engine={engine}
+                        loadouts={loadouts}
+                        actions={actions}
+                        tr={tr}
+                        onActiveBooksChange={setActiveBooks}
+                        onOpenBook={(book) => jumpToEntry(book, null)}
+                    />
+                )}
+                {activeTab === 'health' && (
+                    <HealthCheckTab
+                        books={books}
+                        booksLoaded={booksLoaded}
+                        activeBooks={activeBooks}
+                        state={healthState}
+                        onStateChange={setHealthState}
+                        engine={engine}
+                        actions={actions}
+                        tr={tr}
+                        onInspectEntry={jumpToEntry}
+                    />
+                )}
+                {activeTab === 'entries' && (
+                    <WorldInfoTab
+                        key={entriesTarget.nonce}
+                        books={books}
+                        target={entriesTarget}
+                        engine={engine}
+                        actions={actions}
+                        tr={tr}
+                    />
+                )}
+                {activeTab === 'state' && (
+                    <ChatStateTab
+                        state={state}
+                        actions={actions}
+                        tr={tr}
+                    />
+                )}
+            </div>
+        </div>
+    );
 }
 
-export function mountTauriTavernWorldInfoEngineApp(mount: unknown, options: unknown) {
-    if (!(mount instanceof HTMLElement)) throw new Error('World Info Engine mount element is required');
+export function mountTauriTavernWorldInfoEngineApp(
+    mount: unknown,
+    options: unknown,
+): WorldInfoEngineHandle {
+    const element = assertMountElement(mount, 'World Info Engine mount element is required');
     validateWorldInfoEngineBoundary(options);
-    const root = createRoot(mount);
-    root.render(<WorldInfoEngineApp options={options} />);
-    return { unmount: () => root.unmount() };
+    const { unmount } = mountStrictRoot(element, <WorldInfoEngineApp options={options} />);
+    return { unmount };
 }

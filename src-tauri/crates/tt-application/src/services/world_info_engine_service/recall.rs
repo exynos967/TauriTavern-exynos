@@ -5,8 +5,8 @@ use crate::services::prompt_template_service::TemplateSessionCheckpoint;
 use crate::services::regex_service::RegexService;
 use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::observability::{
-    WorldInfoInjectedLevel, WorldInfoRecallSource, WorldInfoRetrievalEntryTraceDto,
-    WorldInfoRetrievalTraceDto,
+    WorldInfoInjectedLevel, WorldInfoPoolBudgetBreakdownDto, WorldInfoRecallSource,
+    WorldInfoRetrievalEntryTraceDto, WorldInfoRetrievalTraceDto,
 };
 use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::chat_state::TimedWorldInfoState;
@@ -20,9 +20,10 @@ use tt_domain::models::world_info::{WorldEntry, WorldInfoInsertionStrategy};
 
 use super::WorldInfoEngineService;
 use super::helpers::{
-    build_l0_catalog, build_recent_query_text, build_trace_entry, entry_budget_cap, is_local_scope,
-    push_unique_source, record_outlet, render_entry_text_tracked, scope_priority,
-    sort_ephemeral_dynamic_entries, sort_static_constant_entries,
+    TraceEntryInput, build_l0_catalog, build_recent_query_text, build_trace_entry,
+    entry_budget_cap, is_local_scope, map_trace_strategy, push_unique_source, record_outlet,
+    render_entry_text_tracked, scope_priority, sort_ephemeral_dynamic_entries,
+    sort_static_constant_entries,
 };
 use super::types::{
     AGENT_LONG_L2_MAX_ENTRIES, DYNAMIC_FLOOR_SHARE_PCT, GLOBAL_DYNAMIC_SHARE_PCT,
@@ -44,10 +45,31 @@ struct RenderedCandidate {
     pre_rendered: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BudgetPool {
+    LocalConstant,
+    GlobalConstant,
+    VolatileConstant,
+    LocalDynamic,
+    GlobalDynamic,
+    Outlet,
+}
+
+#[derive(Default)]
 struct BudgetLedger {
     effective_budget: usize,
     safety_ceiling: usize,
     used_tokens: usize,
+    local_constant_tokens: usize,
+    global_constant_tokens: usize,
+    volatile_constant_tokens: usize,
+    local_dynamic_tokens: usize,
+    global_dynamic_tokens: usize,
+    outlet_tokens: usize,
+    global_constant_ceiling: Option<usize>,
+    admitted_count: usize,
+    dropped_count: usize,
+    ejs_rollback_count: usize,
     global_dynamic_used: usize,
     agent_l2_quota: usize,
     agent_long_l2_used: usize,
@@ -57,6 +79,31 @@ struct BudgetLedger {
     outlets: HashMap<String, String>,
     activated_refs: HashSet<String>,
     trace_entries: Vec<WorldInfoRetrievalEntryTraceDto>,
+}
+
+impl BudgetLedger {
+    fn record_admitted_tokens(&mut self, pool: BudgetPool, tokens: usize) {
+        self.used_tokens += tokens;
+        self.admitted_count += 1;
+        match pool {
+            BudgetPool::LocalConstant => self.local_constant_tokens += tokens,
+            BudgetPool::GlobalConstant => self.global_constant_tokens += tokens,
+            BudgetPool::VolatileConstant => self.volatile_constant_tokens += tokens,
+            BudgetPool::LocalDynamic => self.local_dynamic_tokens += tokens,
+            BudgetPool::GlobalDynamic => self.global_dynamic_tokens += tokens,
+            BudgetPool::Outlet => self.outlet_tokens += tokens,
+        }
+    }
+
+    fn push_trace_entry(&mut self, entry: WorldInfoRetrievalEntryTraceDto) {
+        if entry.injected_level == WorldInfoInjectedLevel::Dropped {
+            self.dropped_count += 1;
+        }
+        if entry.ejs_rolled_back {
+            self.ejs_rollback_count += 1;
+        }
+        self.trace_entries.push(entry);
+    }
 }
 
 /// Staged WorldInfo compilation session unifying `activate_for_context` and `ContextCompilerService`:
@@ -119,20 +166,7 @@ impl WorldInfoActivationSession {
             l0_catalog_text: String::new(),
             l0_catalog_tokens: 0,
             diagnostics: Vec::new(),
-            ledger: BudgetLedger {
-                effective_budget: 0,
-                safety_ceiling: 0,
-                used_tokens: 0,
-                global_dynamic_used: 0,
-                agent_l2_quota: 0,
-                agent_long_l2_used: 0,
-                agent_long_l2_count: 0,
-                static_constant_entries: Vec::new(),
-                ephemeral_dynamic_entries: Vec::new(),
-                outlets: HashMap::new(),
-                activated_refs: HashSet::new(),
-                trace_entries: Vec::new(),
-            },
+            ledger: BudgetLedger::default(),
             static_admitted: true,
             dynamic_admitted: true,
         }
@@ -166,6 +200,33 @@ impl WorldInfoActivationSession {
             )
         };
 
+        let trace = if self.candidates.is_empty() {
+            WorldInfoRetrievalTraceDto::default()
+        } else {
+            WorldInfoRetrievalTraceDto {
+                effective_token_budget: self.ledger.effective_budget,
+                used_tokens: self.ledger.used_tokens,
+                l0_tokens: self.l0_catalog_tokens,
+                safety_ceiling: self.ledger.safety_ceiling,
+                strategy: Some(map_trace_strategy(self.strategy)),
+                pools: Some(WorldInfoPoolBudgetBreakdownDto {
+                    local_constant_tokens: self.ledger.local_constant_tokens,
+                    global_constant_tokens: self.ledger.global_constant_tokens,
+                    volatile_constant_tokens: self.ledger.volatile_constant_tokens,
+                    local_dynamic_tokens: self.ledger.local_dynamic_tokens,
+                    global_dynamic_tokens: self.ledger.global_dynamic_tokens,
+                    outlet_tokens: self.ledger.outlet_tokens,
+                    global_constant_ceiling: self.ledger.global_constant_ceiling,
+                    global_dynamic_cap: self.global_dynamic_pool_cap,
+                    admitted_count: self.ledger.admitted_count,
+                    dropped_count: self.ledger.dropped_count,
+                    ejs_rollback_count: self.ledger.ejs_rollback_count,
+                }),
+                entries: self.ledger.trace_entries,
+                diagnostics: self.diagnostics,
+            }
+        };
+
         WorldInfoActivationResult {
             l0_catalog_text: self.l0_catalog_text,
             l0_catalog_tokens: self.l0_catalog_tokens,
@@ -174,13 +235,7 @@ impl WorldInfoActivationSession {
             outlets: self.ledger.outlets,
             activated_refs: self.ledger.activated_refs,
             next_timed_state,
-            trace: WorldInfoRetrievalTraceDto {
-                effective_token_budget: self.ledger.effective_budget,
-                used_tokens: self.ledger.used_tokens,
-                l0_tokens: self.l0_catalog_tokens,
-                entries: self.ledger.trace_entries,
-                diagnostics: self.diagnostics,
-            },
+            trace,
         }
     }
 }
@@ -673,16 +728,8 @@ impl WorldInfoEngineService {
             ledger: BudgetLedger {
                 effective_budget,
                 safety_ceiling,
-                used_tokens: 0,
-                global_dynamic_used: 0,
                 agent_l2_quota: (effective_budget * 40) / 100,
-                agent_long_l2_used: 0,
-                agent_long_l2_count: 0,
-                static_constant_entries: Vec::new(),
-                ephemeral_dynamic_entries: Vec::new(),
-                outlets: HashMap::new(),
-                activated_refs: HashSet::new(),
-                trace_entries: Vec::new(),
+                ..BudgetLedger::default()
             },
             static_admitted: false,
             dynamic_admitted: false,
@@ -790,6 +837,7 @@ impl WorldInfoEngineService {
                     session.global_dynamic_pool_cap,
                     true,
                 );
+                session.ledger.global_constant_ceiling = global_const_total_ceiling;
                 self.admit_constant_indices(
                     &global_consts,
                     &session.candidates,
@@ -813,6 +861,7 @@ impl WorldInfoEngineService {
                     session.global_dynamic_pool_cap,
                     false,
                 );
+                session.ledger.global_constant_ceiling = global_const_total_ceiling;
                 self.admit_constant_indices(
                     &evenly_consts,
                     &session.candidates,
@@ -988,9 +1037,11 @@ impl WorldInfoEngineService {
     fn rollback_candidate(
         renderer: Option<&WorldInfoRenderContext<'_>>,
         checkpoint: Option<TemplateSessionCheckpoint>,
-    ) {
+    ) -> bool {
         if let (Some(ctx), Some(cp)) = (renderer, checkpoint) {
-            ctx.template_session.rollback(cp);
+            ctx.template_session.rollback(cp)
+        } else {
+            false
         }
     }
 
@@ -1028,16 +1079,19 @@ impl WorldInfoEngineService {
                 .render_candidate_text(&entry.content, entry, macros, renderer)
                 .await?;
             if rendered.rendered.trim().is_empty() {
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    "tier_a_constant",
-                    vec![WorldInfoRecallSource::Constant],
-                    1.0,
-                    100.0,
-                    WorldInfoInjectedLevel::Dropped,
-                    0,
-                    Some("empty_after_render"),
-                ));
+                    scope: cand.scope,
+                    tier: "tier_a_constant",
+                    sources: vec![WorldInfoRecallSource::Constant],
+                    raw_score: 1.0,
+                    fused_score: 100.0,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
+                    tokens: 0,
+                    dropped_reason: Some("empty_after_render"),
+                    volatile_isolated: false,
+                    ejs_rolled_back: false,
+                }));
                 continue;
             }
 
@@ -1062,7 +1116,19 @@ impl WorldInfoEngineService {
             }
 
             if within_total && within_reserved {
-                ledger.used_tokens += tokens;
+                let is_outlet = is_named_outlet(entry);
+                let is_volatile = rendered.accessed_volatile_state;
+                let volatile_isolated = !is_outlet && is_volatile;
+                let pool = if is_outlet {
+                    BudgetPool::Outlet
+                } else if is_volatile {
+                    BudgetPool::VolatileConstant
+                } else if is_local_scope(cand.scope) {
+                    BudgetPool::LocalConstant
+                } else {
+                    BudgetPool::GlobalConstant
+                };
+                ledger.record_admitted_tokens(pool, tokens);
                 Self::register_outlet_immediately(
                     &mut ledger.outlets,
                     renderer,
@@ -1070,8 +1136,7 @@ impl WorldInfoEngineService {
                     &rendered.rendered,
                 );
                 ledger.activated_refs.insert(entry.canonical_ref());
-                let is_volatile = rendered.accessed_volatile_state;
-                let tier = if is_volatile {
+                let tier = if volatile_isolated {
                     "tier_a_constant_dynamic"
                 } else {
                     "tier_a_constant"
@@ -1088,33 +1153,39 @@ impl WorldInfoEngineService {
                     pre_rendered: rendered.pre_rendered,
                     accessed_volatile_state: is_volatile,
                 };
-                if is_volatile {
+                if volatile_isolated {
                     ledger.ephemeral_dynamic_entries.push(injected);
                 } else {
                     ledger.static_constant_entries.push(injected);
                 }
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
+                    scope: cand.scope,
                     tier,
-                    vec![WorldInfoRecallSource::Constant],
-                    1.0,
-                    100.0,
-                    WorldInfoInjectedLevel::L2,
+                    sources: vec![WorldInfoRecallSource::Constant],
+                    raw_score: 1.0,
+                    fused_score: 100.0,
+                    injected_level: WorldInfoInjectedLevel::L2,
                     tokens,
-                    None,
-                ));
+                    dropped_reason: None,
+                    volatile_isolated,
+                    ejs_rolled_back: false,
+                }));
             } else {
-                Self::rollback_candidate(renderer, rendered.checkpoint);
-                ledger.trace_entries.push(build_trace_entry(
+                let ejs_rolled_back = Self::rollback_candidate(renderer, rendered.checkpoint);
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    "tier_a_constant",
-                    vec![WorldInfoRecallSource::Constant],
-                    1.0,
-                    100.0,
-                    WorldInfoInjectedLevel::Dropped,
+                    scope: cand.scope,
+                    tier: "tier_a_constant",
+                    sources: vec![WorldInfoRecallSource::Constant],
+                    raw_score: 1.0,
+                    fused_score: 100.0,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
                     tokens,
-                    Some(drop_reason),
-                ));
+                    dropped_reason: Some(drop_reason),
+                    volatile_isolated: false,
+                    ejs_rolled_back,
+                }));
             }
         }
         Ok(())
@@ -1137,7 +1208,13 @@ impl WorldInfoEngineService {
         for item in items {
             let cand = &candidates[item.idx];
             let entry = &cand.entry;
-            let is_global_entry = !is_local_scope(cand.scope);
+            let pool = if is_named_outlet(entry) {
+                BudgetPool::Outlet
+            } else if is_local_scope(cand.scope) {
+                BudgetPool::LocalDynamic
+            } else {
+                BudgetPool::GlobalDynamic
+            };
             let sources = sources_by_idx.remove(&item.idx).unwrap_or_default();
             let raw_score = raw_score_by_idx.get(&item.idx).copied().unwrap_or(0.0);
 
@@ -1145,16 +1222,19 @@ impl WorldInfoEngineService {
                 .render_candidate_text(&entry.content, entry, macros, renderer)
                 .await?;
             if l2_rendered.rendered.trim().is_empty() {
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    item.tier,
+                    scope: cand.scope,
+                    tier: item.tier,
                     sources,
                     raw_score,
-                    item.fused_score,
-                    WorldInfoInjectedLevel::Dropped,
-                    0,
-                    Some("empty_after_render"),
-                ));
+                    fused_score: item.fused_score,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
+                    tokens: 0,
+                    dropped_reason: Some("empty_after_render"),
+                    volatile_isolated: false,
+                    ejs_rolled_back: false,
+                }));
                 continue;
             }
 
@@ -1181,7 +1261,7 @@ impl WorldInfoEngineService {
             };
 
             let fits_total = ledger.used_tokens + l2_tokens <= max_budget;
-            let fits_pool = if entry.ignore_budget || !is_global_entry {
+            let fits_pool = if entry.ignore_budget || !matches!(pool, BudgetPool::GlobalDynamic) {
                 true
             } else {
                 global_pool_cap.is_none_or(|cap| ledger.global_dynamic_used + l2_tokens <= cap)
@@ -1191,8 +1271,8 @@ impl WorldInfoEngineService {
             }
 
             if prefer_l2 && fits_total && fits_pool {
-                ledger.used_tokens += l2_tokens;
-                if is_global_entry && !entry.ignore_budget {
+                ledger.record_admitted_tokens(pool, l2_tokens);
+                if matches!(pool, BudgetPool::GlobalDynamic) && !entry.ignore_budget {
                     ledger.global_dynamic_used += l2_tokens;
                 }
                 if l2_tokens > SHORT_ENTRY_TOKEN_THRESHOLD {
@@ -1218,36 +1298,44 @@ impl WorldInfoEngineService {
                     pre_rendered: l2_rendered.pre_rendered,
                     accessed_volatile_state: l2_rendered.accessed_volatile_state,
                 });
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    item.tier,
+                    scope: cand.scope,
+                    tier: item.tier,
                     sources,
                     raw_score,
-                    item.fused_score,
-                    WorldInfoInjectedLevel::L2,
-                    l2_tokens,
-                    None,
-                ));
+                    fused_score: item.fused_score,
+                    injected_level: WorldInfoInjectedLevel::L2,
+                    tokens: l2_tokens,
+                    dropped_reason: None,
+                    volatile_isolated: false,
+                    ejs_rolled_back: false,
+                }));
                 continue;
             }
 
-            Self::rollback_candidate(renderer, l2_rendered.checkpoint);
+            let l2_rolled_back = Self::rollback_candidate(renderer, l2_rendered.checkpoint);
 
             if compilation_mode == CompilationMode::Standard {
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    item.tier,
+                    scope: cand.scope,
+                    tier: item.tier,
                     sources,
                     raw_score,
-                    item.fused_score,
-                    WorldInfoInjectedLevel::Dropped,
-                    l2_tokens,
-                    Some(drop_reason),
-                ));
+                    fused_score: item.fused_score,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
+                    tokens: l2_tokens,
+                    dropped_reason: Some(drop_reason),
+                    volatile_isolated: false,
+                    ejs_rolled_back: l2_rolled_back,
+                }));
                 continue;
             }
 
             // Agent mode: L1 summary card with canonical ref hint for `worldinfo_read_entry`.
+            let l1_reuses_content =
+                entry.l1_card.trim().is_empty() || entry.l1_card == entry.content;
             let l1_base = if entry.l1_card.trim().is_empty() {
                 &entry.content
             } else {
@@ -1257,16 +1345,19 @@ impl WorldInfoEngineService {
                 .render_candidate_text(l1_base, entry, macros, renderer)
                 .await?;
             if l1_eval.rendered.trim().is_empty() {
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    item.tier,
+                    scope: cand.scope,
+                    tier: item.tier,
                     sources,
                     raw_score,
-                    item.fused_score,
-                    WorldInfoInjectedLevel::Dropped,
-                    0,
-                    Some("empty_after_render"),
-                ));
+                    fused_score: item.fused_score,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
+                    tokens: 0,
+                    dropped_reason: Some("empty_after_render"),
+                    volatile_isolated: false,
+                    ejs_rolled_back: l2_rolled_back,
+                }));
                 continue;
             }
             let l1_rendered = format!(
@@ -1277,7 +1368,8 @@ impl WorldInfoEngineService {
             );
             let l1_tokens = self.count_tokens_exact(tokenizer_model, &l1_rendered).await;
             let l1_fits_total = ledger.used_tokens + l1_tokens <= max_budget;
-            let l1_fits_pool = if entry.ignore_budget || !is_global_entry {
+            let l1_fits_pool = if entry.ignore_budget || !matches!(pool, BudgetPool::GlobalDynamic)
+            {
                 true
             } else {
                 global_pool_cap.is_none_or(|cap| ledger.global_dynamic_used + l1_tokens <= cap)
@@ -1289,8 +1381,8 @@ impl WorldInfoEngineService {
             };
 
             if l1_fits_total && l1_fits_pool {
-                ledger.used_tokens += l1_tokens;
-                if is_global_entry && !entry.ignore_budget {
+                ledger.record_admitted_tokens(pool, l1_tokens);
+                if matches!(pool, BudgetPool::GlobalDynamic) && !entry.ignore_budget {
                     ledger.global_dynamic_used += l1_tokens;
                 }
                 Self::register_outlet_immediately(
@@ -1312,28 +1404,34 @@ impl WorldInfoEngineService {
                     pre_rendered: l1_eval.pre_rendered,
                     accessed_volatile_state: l1_eval.accessed_volatile_state,
                 });
-                ledger.trace_entries.push(build_trace_entry(
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    item.tier,
+                    scope: cand.scope,
+                    tier: item.tier,
                     sources,
                     raw_score,
-                    item.fused_score,
-                    WorldInfoInjectedLevel::L1,
-                    l1_tokens,
-                    None,
-                ));
+                    fused_score: item.fused_score,
+                    injected_level: WorldInfoInjectedLevel::L1,
+                    tokens: l1_tokens,
+                    dropped_reason: None,
+                    volatile_isolated: false,
+                    ejs_rolled_back: l2_rolled_back && !l1_reuses_content,
+                }));
             } else {
-                Self::rollback_candidate(renderer, l1_eval.checkpoint);
-                ledger.trace_entries.push(build_trace_entry(
+                let l1_rolled_back = Self::rollback_candidate(renderer, l1_eval.checkpoint);
+                ledger.push_trace_entry(build_trace_entry(TraceEntryInput {
                     entry,
-                    item.tier,
+                    scope: cand.scope,
+                    tier: item.tier,
                     sources,
                     raw_score,
-                    item.fused_score,
-                    WorldInfoInjectedLevel::Dropped,
-                    l1_tokens.min(l2_tokens),
-                    Some(l1_drop_reason),
-                ));
+                    fused_score: item.fused_score,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
+                    tokens: l1_tokens.min(l2_tokens),
+                    dropped_reason: Some(l1_drop_reason),
+                    volatile_isolated: false,
+                    ejs_rolled_back: l2_rolled_back || l1_rolled_back,
+                }));
             }
         }
         Ok(())

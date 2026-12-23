@@ -164,13 +164,19 @@ impl TemplateSession {
 
     /// Restores the transaction overlay to a previously captured checkpoint, completely reverting
     /// variable maps, dirty flags, mutations, injects, errors, timing, macro state, and volatile reads.
-    pub fn rollback(&self, checkpoint: TemplateSessionCheckpoint) {
+    ///
+    /// Returns `true` iff rolling back reverted at least one observable state change since the
+    /// checkpoint (variable overlay/dirty flags, mutations, pending injects, errors, or macro
+    /// engine state such as outlets/variables). Pure timing or read-only evaluations return `false`.
+    pub fn rollback(&self, checkpoint: TemplateSessionCheckpoint) -> bool {
         let mut guard = self
             .state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let had_side_effects = guard.has_observable_state_diff(&checkpoint.0);
         *guard = checkpoint.0;
+        had_side_effects
     }
 
     /// Evaluates one text segment: EJS (`<% ... %>` / `@INJECT`) followed by `MacroEngine` expansion,
@@ -412,6 +418,25 @@ pub(super) struct TransactionOverlay {
 }
 
 impl TransactionOverlay {
+    fn has_observable_state_diff(&self, other: &Self) -> bool {
+        self.global != other.global
+            || self.preset != other.preset
+            || self.character != other.character
+            || self.local != other.local
+            || self.message != other.message
+            || self.cache != other.cache
+            || self.initial != other.initial
+            || self.global_dirty != other.global_dirty
+            || self.preset_dirty != other.preset_dirty
+            || self.character_dirty != other.character_dirty
+            || self.local_dirty != other.local_dirty
+            || self.message_dirty != other.message_dirty
+            || self.mutations != other.mutations
+            || self.injects != other.injects
+            || self.errors != other.errors
+            || self.macro_engine != other.macro_engine
+    }
+
     fn record_volatile_access(&mut self) {
         self.volatile_read_count = self.volatile_read_count.saturating_add(1);
     }
@@ -497,7 +522,8 @@ impl TemplateTransactionState {
             candidate_engine.render_mut_tracked(text, MAX_EXPANDED_TEXT_BYTES)?;
 
         let new_mutations = candidate_engine.mutations()[before_mutations..].to_vec();
-        if !new_mutations.is_empty() {
+        let has_new_mutations = !new_mutations.is_empty();
+        if has_new_mutations {
             macro_accessed_volatile = true;
         }
         guard.macro_engine = candidate_engine;
@@ -532,6 +558,9 @@ impl TemplateTransactionState {
                 next_value: m.next_value,
                 source: Some(source_label.to_string()),
             });
+        }
+        if has_new_mutations {
+            Self::sync_macro_vars_from_overlay(&mut guard);
         }
 
         if macro_accessed_volatile {
@@ -1285,6 +1314,23 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_and_rollback_restores_full_overlay_state() {
         let session = build_test_session();
+
+        // Plain text and read-only macro/EJS evaluations produce no observable state side effects,
+        // so rollback must return `false` while still restoring timing/read counters cleanly.
+        let readonly_cp = session.checkpoint();
+        let _ = session
+            .evaluate_segment_in_book_tracked("Plain lore for {{char}}", "wi:plain", None, None)
+            .await
+            .expect("plain macro segment succeeds");
+        let _ = session
+            .evaluate_segment_in_book_tracked("<%get_var_local%>", "wi:read_only", None, None)
+            .await
+            .expect("read-only ejs succeeds");
+        assert!(
+            !session.rollback(readonly_cp),
+            "rolling back read-only evaluation must report false"
+        );
+
         let checkpoint = session.checkpoint();
 
         let tracked = session
@@ -1316,7 +1362,10 @@ mod tests {
             assert!(guard.volatile_read_count > 0);
         }
 
-        session.rollback(checkpoint);
+        assert!(
+            session.rollback(checkpoint),
+            "rolling back mutated overlay must report true"
+        );
 
         {
             let guard = session.state.inner.lock().unwrap();
@@ -1545,5 +1594,41 @@ mod tests {
         assert_eq!(finalized.errors.len(), 2);
         assert!(finalized.errors[0].contains("boom after mutation"));
         assert!(finalized.errors[1].contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn macro_dotted_setvar_stays_synced_so_subsequent_readonly_rollback_returns_false() {
+        let session = build_test_session();
+
+        let set_res = session
+            .evaluate_segment_in_book_tracked(
+                "{{setvar::stats.hp::50}}",
+                "wi:set_dotted",
+                None,
+                None,
+            )
+            .await
+            .expect("dotted setvar segment succeeds");
+        assert!(set_res.accessed_volatile_state);
+
+        let cp = session.checkpoint();
+        let read_res = session
+            .evaluate_segment_in_book_tracked("{{getvar::stats.hp}}", "wi:read_dotted", None, None)
+            .await
+            .expect("read-only dotted getvar segment succeeds");
+        assert!(read_res.accessed_volatile_state);
+        assert!(
+            !session.rollback(cp),
+            "rolling back read-only segment after prior dotted {{setvar}} must return false"
+        );
+
+        let finalized = session.finalize();
+        assert_eq!(
+            finalized
+                .local_variables
+                .get("stats")
+                .and_then(|v| v.get("hp")),
+            Some(&json!("50"))
+        );
     }
 }

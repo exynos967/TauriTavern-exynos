@@ -326,6 +326,10 @@ pub struct ProvenancePieceDto {
     pub message_index: Option<usize>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorldInfoRecallSource {
@@ -347,6 +351,41 @@ pub enum WorldInfoInjectedLevel {
     Dropped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldInfoTraceScope {
+    Chat,
+    Persona,
+    Character,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldInfoTraceStrategy {
+    Evenly,
+    CharacterFirst,
+    GlobalFirst,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldInfoPoolBudgetBreakdownDto {
+    pub local_constant_tokens: usize,
+    pub global_constant_tokens: usize,
+    pub volatile_constant_tokens: usize,
+    pub local_dynamic_tokens: usize,
+    pub global_dynamic_tokens: usize,
+    pub outlet_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_constant_ceiling: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_dynamic_cap: Option<usize>,
+    pub admitted_count: usize,
+    pub dropped_count: usize,
+    pub ejs_rollback_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorldInfoRetrievalEntryTraceDto {
@@ -361,6 +400,12 @@ pub struct WorldInfoRetrievalEntryTraceDto {
     pub tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<WorldInfoTraceScope>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub volatile_isolated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ejs_rolled_back: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -369,6 +414,12 @@ pub struct WorldInfoRetrievalTraceDto {
     pub effective_token_budget: usize,
     pub used_tokens: usize,
     pub l0_tokens: usize,
+    #[serde(default)]
+    pub safety_ceiling: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<WorldInfoTraceStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pools: Option<WorldInfoPoolBudgetBreakdownDto>,
     pub entries: Vec<WorldInfoRetrievalEntryTraceDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
@@ -411,4 +462,123 @@ pub struct PromptProvenanceDto {
     pub world_info_trace: Option<WorldInfoRetrievalTraceDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_trace: Option<TemplateExecutionTraceDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn world_info_retrieval_trace_preserves_legacy_json_compatibility_and_enriched_schema() {
+        let legacy_json = json!({
+            "effectiveTokenBudget": 4096,
+            "usedTokens": 120,
+            "l0Tokens": 0,
+            "entries": [
+                {
+                    "book": "LegacyBook",
+                    "uid": 7,
+                    "comment": "Old Entry",
+                    "tier": "tier_a_constant",
+                    "sources": ["constant"],
+                    "rawScore": 1.0,
+                    "fusedScore": 100.0,
+                    "injectedLevel": "l2",
+                    "tokens": 120
+                }
+            ]
+        });
+
+        let parsed: WorldInfoRetrievalTraceDto =
+            serde_json::from_value(legacy_json).expect("legacy trace json must deserialize");
+        assert_eq!(parsed.effective_token_budget, 4096);
+        assert_eq!(parsed.used_tokens, 120);
+        assert_eq!(parsed.safety_ceiling, 0);
+        assert_eq!(parsed.strategy, None);
+        assert_eq!(parsed.pools, None);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].scope, None);
+        assert!(!parsed.entries[0].volatile_isolated);
+        assert!(!parsed.entries[0].ejs_rolled_back);
+
+        let enriched = WorldInfoRetrievalTraceDto {
+            effective_token_budget: 2048,
+            used_tokens: 150,
+            l0_tokens: 40,
+            safety_ceiling: 8192,
+            strategy: Some(WorldInfoTraceStrategy::CharacterFirst),
+            pools: Some(WorldInfoPoolBudgetBreakdownDto {
+                local_constant_tokens: 20,
+                global_constant_tokens: 15,
+                volatile_constant_tokens: 25,
+                local_dynamic_tokens: 30,
+                global_dynamic_tokens: 40,
+                outlet_tokens: 20,
+                global_constant_ceiling: Some(1200),
+                global_dynamic_cap: Some(819),
+                admitted_count: 6,
+                dropped_count: 1,
+                ejs_rollback_count: 1,
+            }),
+            entries: vec![
+                WorldInfoRetrievalEntryTraceDto {
+                    book: "CharBook".to_string(),
+                    uid: 1,
+                    comment: "Volatile Const".to_string(),
+                    tier: "tier_a_constant_dynamic".to_string(),
+                    sources: vec![WorldInfoRecallSource::Constant],
+                    raw_score: 1.0,
+                    fused_score: 100.0,
+                    injected_level: WorldInfoInjectedLevel::L2,
+                    tokens: 25,
+                    dropped_reason: None,
+                    scope: Some(WorldInfoTraceScope::Character),
+                    volatile_isolated: true,
+                    ejs_rolled_back: false,
+                },
+                WorldInfoRetrievalEntryTraceDto {
+                    book: "GlobalBook".to_string(),
+                    uid: 2,
+                    comment: "Dropped EJS".to_string(),
+                    tier: "tier_b".to_string(),
+                    sources: vec![WorldInfoRecallSource::GreenLight],
+                    raw_score: 1.0,
+                    fused_score: 51.0,
+                    injected_level: WorldInfoInjectedLevel::Dropped,
+                    tokens: 300,
+                    dropped_reason: Some("budget_exceeded".to_string()),
+                    scope: Some(WorldInfoTraceScope::Global),
+                    volatile_isolated: false,
+                    ejs_rolled_back: true,
+                },
+            ],
+            diagnostics: Vec::new(),
+        };
+
+        let serialized = serde_json::to_value(&enriched).expect("serialize enriched trace");
+        assert_eq!(serialized["safetyCeiling"], 8192);
+        assert_eq!(serialized["strategy"], "character_first");
+        assert_eq!(serialized["pools"]["localConstantTokens"], 20);
+        assert_eq!(serialized["pools"]["globalConstantTokens"], 15);
+        assert_eq!(serialized["pools"]["volatileConstantTokens"], 25);
+        assert_eq!(serialized["pools"]["localDynamicTokens"], 30);
+        assert_eq!(serialized["pools"]["globalDynamicTokens"], 40);
+        assert_eq!(serialized["pools"]["outletTokens"], 20);
+        assert_eq!(serialized["pools"]["globalConstantCeiling"], 1200);
+        assert_eq!(serialized["pools"]["globalDynamicCap"], 819);
+        assert_eq!(serialized["pools"]["admittedCount"], 6);
+        assert_eq!(serialized["pools"]["droppedCount"], 1);
+        assert_eq!(serialized["pools"]["ejsRollbackCount"], 1);
+        assert_eq!(serialized["entries"][0]["scope"], "character");
+        assert_eq!(serialized["entries"][0]["volatileIsolated"], true);
+        assert!(serialized["entries"][0].get("ejsRolledBack").is_none());
+        assert_eq!(serialized["entries"][1]["scope"], "global");
+        assert!(serialized["entries"][1].get("volatileIsolated").is_none());
+        assert_eq!(serialized["entries"][1]["ejsRolledBack"], true);
+
+        let roundtripped: WorldInfoRetrievalTraceDto =
+            serde_json::from_value(serialized).expect("roundtrip enriched trace");
+        assert_eq!(roundtripped, enriched);
+    }
 }

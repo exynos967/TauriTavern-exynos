@@ -2,7 +2,15 @@ import { type ReactNode, useMemo, useState } from 'react';
 
 import { OutlineView } from './OutlineView';
 import { MatchCount, PayloadView, type RawPayload, type Reveal } from './PayloadView';
-import type { FetchRewriteTrace, LogView, PromptProvenance, RequestPreview, TextViewerOptions, Translate } from './RequestInspectorContract';
+import type {
+    FetchRewriteTrace,
+    LogView,
+    PromptProvenance,
+    RequestPreview,
+    TextViewerOptions,
+    Translate,
+    WorldInfoEntryRef,
+} from './RequestInspectorContract';
 import { IconButton, type Mode } from './Toolbar';
 import { type Comparable, type Comparison, compareRequests } from './compare';
 import { fill, formatCount } from './format';
@@ -88,7 +96,7 @@ function Notices({ provenance, tr }: { provenance: PromptProvenance | null; tr: 
     );
 }
 
-export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle, onCopy, onViewText, tr }: {
+export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle, onCopy, onViewText, onOpenWorldInfoEntry, tr }: {
     subject: Subject;
     base: LoadState<Comparable> | null;
     raw: LoadState<RawPayload>;
@@ -98,6 +106,7 @@ export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle
     needle: string;
     onCopy: (text: string) => void;
     onViewText: (options: TextViewerOptions) => void;
+    onOpenWorldInfoEntry: ((ref: WorldInfoEntryRef) => void) | null;
     tr: Translate;
 }) {
     const record = subject.kind === 'preview' ? subject.preview : subject.log;
@@ -111,7 +120,7 @@ export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle
         [mode, base, view, provenance, tr],
     );
     const listed = comparison?.outline ?? outline;
-    const found = useMemo(() => needle ? filterOutline(listed, needle) : null, [listed, needle]);
+    const found = useMemo(() => needle ? filterOutline(listed, needle, tr) : null, [listed, needle, tr]);
     const summaries = useMemo(() => payloadSummaries(outline), [outline]);
     const openable = useMemo(() => comparison ? changedRows(comparison.outline) : openableRows(outline), [comparison, outline]);
     const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => defaultOpenRows(outline));
@@ -165,6 +174,7 @@ export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle
                     onShowFull={id => setFull(previous => new Set(previous).add(id))}
                     onCopy={onCopy}
                     onReveal={(pointer, response) => onReveal({ target: response ? 'response' : 'request', pointer })}
+                    onOpenWorldInfoEntry={onOpenWorldInfoEntry}
                     tr={tr}
                 />
             </>

@@ -2,9 +2,10 @@ import { Fragment } from 'react';
 
 import { DiffBlock } from './DiffBlock';
 import { JsonTree } from './JsonTree';
-import type { Translate } from './RequestInspectorContract';
+import type { Translate, WorldInfoEntryRef } from './RequestInspectorContract';
 import { Highlight, TextBlock } from './TextBlock';
 import { ToolSchema } from './ToolSchema';
+import { WorldInfoTracePanel } from './WorldInfoTracePanel';
 import { formatCount, formatTokens, isScalar, prettyJson } from './format';
 import type { OutlineRow, RowChange, TableEntry } from './outline';
 import { diffLines } from './text-diff';
@@ -30,6 +31,8 @@ export type RowContext = {
     onCopy: (text: string) => void;
     /** Shows the part at a JSON Pointer in the payload view. */
     onReveal: ((path: string) => void) | null;
+    /** Opens a WorldInfo entry in the editor when supported by the host. */
+    onOpenWorldInfoEntry: ((ref: WorldInfoEntryRef) => void) | null;
     tr: Translate;
 };
 
@@ -229,6 +232,15 @@ function Body({ row, ctx }: { row: OutlineRow; ctx: RowContext }) {
             );
         case 'rows':
             return body.rows.map(child => <Row key={child.id} row={child} speaker="" messageNote="" ctx={ctx} />);
+        case 'worldinfo_trace':
+            return (
+                <WorldInfoTracePanel
+                    trace={body.trace}
+                    needle={needle}
+                    onOpenWorldInfoEntry={ctx.onOpenWorldInfoEntry}
+                    tr={tr}
+                />
+            );
         default:
             return null;
     }

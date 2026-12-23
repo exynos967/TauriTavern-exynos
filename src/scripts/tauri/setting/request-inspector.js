@@ -2,6 +2,7 @@ import { translate } from '../../i18n.js';
 import { toUserFacingErrorText } from '../../util/user-facing-error.js';
 import {
     createCopyTextAction,
+    createOpenWorldInfoEntryAction,
     ensureStylesheet,
     requireHostDevApi,
     showMountedPanelPopup,
@@ -48,13 +49,17 @@ export async function openRequestInspector({ select }) {
         dev.llmApiLogs.getKeep(),
     ]);
     const entries = await dev.llmApiLogs.index({ limit: keep });
+    const worldInfoApi = window.__TAURITAVERN__?.api?.worldInfo;
+    const openWorldInfoEntry = typeof worldInfoApi?.openEntry === 'function'
+        ? (ref) => worldInfoApi.openEntry(ref)
+        : undefined;
 
     // The island scrolls its own body under a fixed bar.
     await showMountedPanelPopup({
         mountClassName: 'tt-ri-mount',
         popupClassName: POPUP_CLASS,
         popupOptions: { allowVerticalScrolling: false },
-        mountApp: (mount) => bundle.mountTauriTavernRequestInspectorApp(mount, {
+        mountApp: (mount, { closePopup }) => bundle.mountTauriTavernRequestInspectorApp(mount, {
             keep,
             entries,
             select,
@@ -70,6 +75,9 @@ export async function openRequestInspector({ select }) {
             actions: {
                 copyText: createCopyTextAction({ toast: true }),
                 openTextViewer: (options) => runTaskOrPopup(() => openFullscreenTextViewer(options)),
+                ...(openWorldInfoEntry
+                    ? { openWorldInfoEntry: createOpenWorldInfoEntryAction(openWorldInfoEntry, closePopup) }
+                    : {}),
                 reportError: (error) => showErrorPopup(error),
                 errorText: toUserFacingErrorText,
             },

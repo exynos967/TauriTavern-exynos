@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::errors::ApplicationError;
 use tt_contracts::observability::{
     WorldInfoInjectedLevel, WorldInfoRecallSource, WorldInfoRetrievalEntryTraceDto,
+    WorldInfoTraceScope, WorldInfoTraceStrategy,
 };
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
 use tt_domain::models::world_info::distill::{estimate_tokens_fast, truncate_to_token_budget};
@@ -217,28 +218,52 @@ pub(super) fn record_outlet(outlets: &mut HashMap<String, String>, entry: &World
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_trace_entry(
-    entry: &WorldEntry,
-    tier: &str,
-    sources: Vec<WorldInfoRecallSource>,
-    raw_score: f32,
-    fused_score: f32,
-    injected_level: WorldInfoInjectedLevel,
-    tokens: usize,
-    dropped_reason: Option<&str>,
-) -> WorldInfoRetrievalEntryTraceDto {
+pub(super) fn map_trace_scope(scope: WorldBookScope) -> WorldInfoTraceScope {
+    match scope {
+        WorldBookScope::Chat => WorldInfoTraceScope::Chat,
+        WorldBookScope::Persona => WorldInfoTraceScope::Persona,
+        WorldBookScope::Character => WorldInfoTraceScope::Character,
+        WorldBookScope::Global => WorldInfoTraceScope::Global,
+    }
+}
+
+pub(super) fn map_trace_strategy(strategy: WorldInfoInsertionStrategy) -> WorldInfoTraceStrategy {
+    match strategy {
+        WorldInfoInsertionStrategy::Evenly => WorldInfoTraceStrategy::Evenly,
+        WorldInfoInsertionStrategy::CharacterFirst => WorldInfoTraceStrategy::CharacterFirst,
+        WorldInfoInsertionStrategy::GlobalFirst => WorldInfoTraceStrategy::GlobalFirst,
+    }
+}
+
+pub(super) struct TraceEntryInput<'a> {
+    pub entry: &'a WorldEntry,
+    pub scope: WorldBookScope,
+    pub tier: &'a str,
+    pub sources: Vec<WorldInfoRecallSource>,
+    pub raw_score: f32,
+    pub fused_score: f32,
+    pub injected_level: WorldInfoInjectedLevel,
+    pub tokens: usize,
+    pub dropped_reason: Option<&'a str>,
+    pub volatile_isolated: bool,
+    pub ejs_rolled_back: bool,
+}
+
+pub(super) fn build_trace_entry(input: TraceEntryInput<'_>) -> WorldInfoRetrievalEntryTraceDto {
     WorldInfoRetrievalEntryTraceDto {
-        book: entry.book_name.clone(),
-        uid: entry.uid,
-        comment: entry.comment.clone(),
-        tier: tier.to_string(),
-        sources,
-        raw_score,
-        fused_score,
-        injected_level,
-        tokens,
-        dropped_reason: dropped_reason.map(str::to_string),
+        book: input.entry.book_name.clone(),
+        uid: input.entry.uid,
+        comment: input.entry.comment.clone(),
+        tier: input.tier.to_string(),
+        sources: input.sources,
+        raw_score: input.raw_score,
+        fused_score: input.fused_score,
+        injected_level: input.injected_level,
+        tokens: input.tokens,
+        dropped_reason: input.dropped_reason.map(str::to_string),
+        scope: Some(map_trace_scope(input.scope)),
+        volatile_isolated: input.volatile_isolated,
+        ejs_rolled_back: input.ejs_rolled_back,
     }
 }
 

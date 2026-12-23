@@ -25,7 +25,7 @@
 
 - 预览与发送走同一套 Rust `ContextCompilerService`（冻结前缀 `StaticPrefix` + 追加历史 `AppendOnlyHistory` + 尾部易变参考区 `EphemeralTail`），不再依赖前端子串猜测或跨 WebView 折返组装。
 - 预览强制以 `TemplateExecutionMode::ReadOnlyPreview` 运行：不写聊天记录、不写变量/SQLite 脏状态、不推进世界书定时效果；变量读写与 `@INJECT` 指令全部在内存 overlay 上模拟并记入 `provenance.templateTrace`。
-- 编译产出的 `PromptProvenanceDto` 结构化记录每个编译段的区域（`StaticPrefix` / `AppendOnlyHistory` / `EphemeralTail`）、来源类型、token 估算、静态前缀指纹、世界书分级召回追踪（`worldInfoTrace`：L0/L1/L2 级别与召回来源）以及 EJS 模板追踪（`templateTrace`：求值段、耗时、变量模拟变更与注入指令）。
+- 编译产出的 `PromptProvenanceDto` 结构化记录每个编译段的区域（`StaticPrefix` / `AppendOnlyHistory` / `EphemeralTail`）、来源类型、token 估算、静态前缀指纹、世界书分级召回追踪（`worldInfoTrace`：有效预算、安全上限、插入策略、按池 token 分布 `pools`、L0/L1/L2/Dropped 级别、作用域、动态蓝灯 KV 缓存隔离标记、EJS 事务回滚标记与引擎诊断）以及 EJS 模板追踪（`templateTrace`：求值段、耗时、变量模拟变更与注入指令）。
 - 发送阶段由 `ChatCompletionService` 提取内部 `_tauritavern_provenance` 传递给日志装饰器并在发往上游前剥离；日志记录将其随 `meta.json` 持久化，供历史日志查看与对比复用。
 
 ## 3. 准备与预览
@@ -83,7 +83,7 @@
 
 - 三种看法出自同一份视图。结构是一份大纲，一段一行，点开才是正文；Payload 是请求行、请求头与请求体的树；对比见[第 8 节](#8-对比)。
 - 大纲的一行是一个文本段、一次工具调用、一个工具结果、一段思考、一个媒体或一个未识别的块，同一条消息的行共用一条角色色带。连续的对话消息超过 6 条时，除最后 2 条外折成一行。
-- 预览与原生编译日志的行直接展示后端给出的原生 `PromptProvenanceDto`（区域分组、出处标签、token 估算、静态前缀指纹、世界书 L0/L1/L2 召回轨迹与 EJS 模板求值/变量变更轨迹），不再做前端子串猜测；未附带 `provenance` 的历史旧日志仍按消息与内容块大纲正常展示。
+- 预览与原生编译日志的行直接展示后端给出的原生 `PromptProvenanceDto`（区域分组、出处标签、token 估算、静态前缀指纹、世界书按池预算占比条 / 淘汰原因 / 动态蓝灯 KV 隔离 / EJS 回滚轨迹与条目直达跳转，以及 EJS 模板求值/变量变更轨迹），不再做前端子串猜测；未附带 `provenance` 的历史旧日志仍按消息与内容块大纲正常展示。
 - 树上折叠节点的摘要取自大纲里同一路径的行；没有对应行的对象按通用规则，数组里的对象只列出与兄弟不同的标量。
 - 搜索是筛选：结构只留下命中的行，Payload 只留下通向命中的分支。
 - 页面上的内容不随请求变大：没有展开的部分不渲染，长正文先截断，子节点分批显示。

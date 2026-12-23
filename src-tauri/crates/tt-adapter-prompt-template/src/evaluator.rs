@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value as JsonValue};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tt_adapter_quickjs::rquickjs::{self, Ctx, Exception, Function, JsLifetime, Promise, Value};
 use tt_adapter_quickjs::{
     InterruptReason, QuickJsConcurrencyPool, QuickJsSandbox, SandboxInterrupt, SandboxLimits,
@@ -25,6 +25,14 @@ static TEMPLATE_EVAL_JOBS: QuickJsConcurrencyPool = QuickJsConcurrencyPool::new(
 
 /// Maximum nested recursion depth across `evalTemplate()` and recursive EJS `getwi()`.
 pub const MAX_TEMPLATE_RECURSION_DEPTH: usize = 8;
+
+/// Dedicated OS thread stack size for QuickJS prompt-template execution (4 MiB) so
+/// `TEMPLATE_JS_MAX_STACK_BYTES` always retains >= 2 MiB of native stack headroom across
+/// debug and release builds on Windows, macOS, and Linux.
+const TEMPLATE_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
+/// QuickJS call-stack limit allowing up to `MAX_TEMPLATE_RECURSION_DEPTH` (8) nested
+/// Rust<->QuickJS `evalTemplate` / `getwi` frames even in unoptimized MSVC debug builds.
+const TEMPLATE_JS_MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 const PRELUDE_JS: &str = r#"
 let __tt_volatile_js = false;
@@ -699,13 +707,23 @@ impl PromptTemplateEvaluator for QuickJsPromptTemplateEvaluator {
         let cache = Arc::clone(&self.cache);
         let permit = TEMPLATE_EVAL_JOBS.acquire().await?;
 
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            execute_compiled_ejs(&compiled, &request, host, cache, cancel)
-        })
-        .await
-        .map_err(|err| {
-            DomainError::InternalError(format!("Prompt template worker panicked: {err}"))
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("tt-prompt-template".to_string())
+            .stack_size(TEMPLATE_WORKER_STACK_BYTES)
+            .spawn(move || {
+                let _permit = permit;
+                let outcome = execute_compiled_ejs(&compiled, &request, host, cache, cancel);
+                let _ = tx.send(outcome);
+            })
+            .map_err(|err| {
+                DomainError::InternalError(format!(
+                    "Failed to spawn prompt template worker thread: {err}"
+                ))
+            })?;
+
+        let result = rx.await.map_err(|_| {
+            DomainError::InternalError("Prompt template worker panicked".to_string())
         })??;
 
         Ok(result)
@@ -722,8 +740,7 @@ fn execute_compiled_ejs(
     let started = Instant::now();
     let sandbox = QuickJsSandbox::new(
         SandboxLimits {
-            // Allow up to `MAX_TEMPLATE_RECURSION_DEPTH` (8) nested Rust<->QuickJS `evalTemplate` / `getwi` frames.
-            max_stack_size: 1024 * 1024,
+            max_stack_size: TEMPLATE_JS_MAX_STACK_BYTES,
             ..SandboxLimits::default()
         },
         SandboxInterrupt::new()
@@ -1528,6 +1545,31 @@ define('nest', function(n) {{
         assert!(
             err.to_string().contains("maximum recursion depth (8)"),
             "unexpected error: {err}"
+        );
+
+        // Verify QuickJS stack limit trips cleanly with a JS RangeError well before the
+        // dedicated 4 MiB OS worker thread stack is exhausted.
+        let js_overflow = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template:
+                        "<% function recurse(n) { return recurse(n + 1) + 1; } recurse(0); %>"
+                            .to_string(),
+                    source_label: "preset:js_stack".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                Arc::new(StubHost::default()),
+                watch::channel(false).1,
+            )
+            .await
+            .expect_err("unbounded JS recursion must fail with RangeError");
+        assert!(
+            js_overflow
+                .to_string()
+                .contains("Maximum call stack size exceeded"),
+            "unexpected JS stack overflow error: {js_overflow}"
         );
     }
 

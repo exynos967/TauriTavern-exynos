@@ -708,6 +708,206 @@ export function updateWorldInfoSettings(settings, activeWorldInfo) {
     saveSettingsDebounced();
 }
 
+/**
+ * Normalizes a list of worldbook names into unique non-empty strings.
+ * @param {unknown} names
+ * @returns {string[]}
+ */
+function normalizeGlobalWorldbookNames(names) {
+    if (!Array.isArray(names)) {
+        return [];
+    }
+    /** @type {string[]} */
+    const result = [];
+    const seen = new Set();
+    for (const item of names) {
+        if (typeof item !== 'string') {
+            continue;
+        }
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) {
+            continue;
+        }
+        seen.add(trimmed);
+        result.push(trimmed);
+    }
+    return result;
+}
+
+/**
+ * Normalizes raw loadout records into cloned canonical global worldbook loadouts.
+ * @param {unknown} rawLoadouts
+ * @returns {TauriTavernWorldInfoGlobalLoadout[]}
+ */
+function normalizeGlobalWorldbookLoadouts(rawLoadouts) {
+    if (!Array.isArray(rawLoadouts)) {
+        return [];
+    }
+    /** @type {TauriTavernWorldInfoGlobalLoadout[]} */
+    const result = [];
+    const seenIds = new Set();
+    for (const item of rawLoadouts) {
+        if (!item || typeof item !== 'object') {
+            continue;
+        }
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        const name = typeof item.name === 'string' ? item.name.trim() : '';
+        if (!id || !name || seenIds.has(id)) {
+            continue;
+        }
+        seenIds.add(id);
+        const books = normalizeGlobalWorldbookNames(item.books);
+        const updatedAtMs = Number.isFinite(item.updatedAtMs) && item.updatedAtMs > 0
+            ? Math.trunc(item.updatedAtMs)
+            : 0;
+        result.push({
+            id,
+            name,
+            books,
+            updatedAtMs,
+        });
+    }
+    return result;
+}
+
+/**
+ * Returns a cloned list of currently active global World Info book names.
+ * @returns {string[]}
+ */
+export function getSelectedGlobalWorldbooks() {
+    return Array.isArray(selected_world_info) ? [...selected_world_info] : [];
+}
+
+/**
+ * Reads and normalizes saved global World Info loadouts from `world_info.loadouts`.
+ * @returns {TauriTavernWorldInfoGlobalLoadout[]}
+ */
+export function getGlobalWorldbookLoadouts() {
+    return normalizeGlobalWorldbookLoadouts(world_info?.loadouts);
+}
+
+/**
+ * Validates, persists, and returns the saved global World Info loadouts.
+ * @param {unknown} loadouts
+ * @returns {Promise<TauriTavernWorldInfoGlobalLoadout[]>}
+ */
+export async function saveGlobalWorldbookLoadouts(loadouts) {
+    if (!Array.isArray(loadouts)) {
+        throw new Error('World Info loadouts must be an array');
+    }
+    const normalized = normalizeGlobalWorldbookLoadouts(loadouts);
+    if (!world_info || typeof world_info !== 'object') {
+        world_info = {};
+    }
+    const previousLoadouts = world_info.loadouts;
+    const hadPendingDebouncedSave = worldInfoSettingsSavePending;
+    const nextLoadouts = normalized.map(item => ({
+        id: item.id,
+        name: item.name,
+        books: [...item.books],
+        updatedAtMs: item.updatedAtMs,
+    }));
+    world_info.loadouts = nextLoadouts;
+    cancelPendingWorldInfoSettingsSave();
+    Object.assign(world_info, { globalSelect: selected_world_info });
+
+    const rollbackLoadouts = () => {
+        if (world_info && typeof world_info === 'object' && world_info.loadouts === nextLoadouts) {
+            if (previousLoadouts === undefined) {
+                delete world_info.loadouts;
+            } else {
+                world_info.loadouts = previousLoadouts;
+            }
+        }
+        if (hadPendingDebouncedSave) {
+            saveSettingsDebounced();
+        }
+    };
+
+    let saved = false;
+    try {
+        saved = Boolean(await saveSettings());
+    } catch (error) {
+        rollbackLoadouts();
+        throw error;
+    }
+    if (!saved) {
+        rollbackLoadouts();
+        throw new Error('Failed to save World Info loadouts');
+    }
+
+    return getGlobalWorldbookLoadouts();
+}
+
+/**
+ * Applies a set of global World Info books as the active global selection.
+ * @param {unknown} names
+ * @returns {Promise<{ applied: string[]; missing: string[] }>}
+ */
+export async function applyGlobalWorldbooks(names) {
+    const requested = normalizeGlobalWorldbookNames(names);
+    /** @type {string[]} */
+    let applied;
+    /** @type {string[]} */
+    let missing;
+
+    if (Array.isArray(world_names)) {
+        const available = new Set(world_names);
+        applied = [];
+        missing = [];
+        for (const name of requested) {
+            if (available.has(name)) {
+                applied.push(name);
+            } else {
+                missing.push(name);
+            }
+        }
+    } else {
+        applied = [...requested];
+        missing = [];
+    }
+
+    if (!world_info || typeof world_info !== 'object') {
+        world_info = {};
+    }
+    const previousSelected = Array.isArray(selected_world_info) ? [...selected_world_info] : [];
+    const hadPendingDebouncedSave = worldInfoSettingsSavePending;
+    const nextSelected = [...applied];
+
+    selected_world_info = nextSelected;
+    world_info.globalSelect = nextSelected;
+    cancelPendingWorldInfoSettingsSave();
+
+    const rollbackSelection = () => {
+        if (selected_world_info === nextSelected) {
+            selected_world_info = previousSelected;
+            if (world_info && typeof world_info === 'object') {
+                world_info.globalSelect = previousSelected;
+            }
+            syncWorldInfoSettingsDom();
+        }
+        if (hadPendingDebouncedSave) {
+            saveSettingsDebounced();
+        }
+    };
+
+    let saved = false;
+    try {
+        saved = Boolean(await saveSettings());
+    } catch (error) {
+        rollbackSelection();
+        throw error;
+    }
+    if (!saved) {
+        rollbackSelection();
+        throw new Error('Failed to save active global World Info books');
+    }
+
+    syncWorldInfoSettingsDom();
+    eventSource.emit(event_types.WORLDINFO_SETTINGS_UPDATED);
+    return { applied: [...applied], missing: [...missing] };
+}
+
 export const world_info_position = {
     before: 0,
     after: 1,
@@ -4530,6 +4730,19 @@ async function updateWorldInfoLinks(oldName, newName) {
             tempCharLore.push(newName);
             charLore.extraBooks = tempCharLore;
         });
+    }
+
+    if (Array.isArray(world_info?.loadouts)) {
+        const now = Date.now();
+        for (const loadout of world_info.loadouts) {
+            if (!loadout || !Array.isArray(loadout.books) || !loadout.books.includes(oldName)) {
+                continue;
+            }
+            loadout.books = normalizeGlobalWorldbookNames(
+                loadout.books.map(bookName => (bookName === oldName ? newName : bookName)),
+            );
+            loadout.updatedAtMs = now;
+        }
     }
 
     if (power_user.persona_description_lorebook === oldName) {

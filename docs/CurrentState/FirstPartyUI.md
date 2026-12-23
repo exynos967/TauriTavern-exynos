@@ -113,6 +113,7 @@ Settings 系列 bundle 通过 named export 暴露挂载函数：
 | `mountTauriTavernSyncProgressApp()` | `update()`、`unmount()` |
 | `mountTauriTavernSyncScopeApp()` | `getSelection()`、`unmount()` |
 | `mountTauriTavernWebStorageApp()` | `unmount()` |
+| `mountTauriTavernWorldInfoEngineApp()` | `unmount()` |
 
 挂载参数在 JS/TS 边界校验。外壳只通过这些 handle 与 island 交互；新增能力应优先扩展对应 feature contract，而不是读取 React DOM 或组件内部状态。
 

@@ -1,8 +1,9 @@
-import type { Translate } from './RequestInspectorContract';
+import type { Translate, WorldInfoRetrievalTrace } from './RequestInspectorContract';
 import { UNCHANGED_LABEL, addedRow, changedRow, content, removedRow } from './compare-row';
-import { fill, firstLine, isScalar } from './format';
+import { fill, firstLine, formatCount, isScalar } from './format';
 import type { OutlineRow, RowChange, TableEntry } from './outline';
 import { emptyRow } from './outline-message';
+import { summarizeWorldInfoTrace } from './source-names';
 import { diffLines } from './text-diff';
 
 function sameValue(before: unknown, after: unknown): boolean {
@@ -66,6 +67,27 @@ function compareTools(before: OutlineRow[], after: OutlineRow[], tr: Translate):
     };
 }
 
+function compareWorldInfoTrace(before: WorldInfoRetrievalTrace, after: WorldInfoRetrievalTrace, tr: Translate): string | null {
+    if (sameValue(before, after)) {
+        return null;
+    }
+    const prev = summarizeWorldInfoTrace(before);
+    const next = summarizeWorldInfoTrace(after);
+    const parts: string[] = [];
+    if (before.usedTokens !== after.usedTokens) {
+        parts.push(fill(tr('{count} tokens'), {
+            count: `${formatCount(before.usedTokens)} → ${formatCount(after.usedTokens)}`,
+        }));
+    }
+    if (prev.admittedCount !== next.admittedCount) {
+        parts.push(`${tr('Injected')} ${prev.admittedCount} → ${next.admittedCount}`);
+    }
+    if (prev.droppedCount !== next.droppedCount) {
+        parts.push(`${tr('Dropped')} ${prev.droppedCount} → ${next.droppedCount}`);
+    }
+    return parts.length > 0 ? firstLine(parts.join(' · ')) : '';
+}
+
 const CHANGED: RowChange = { kind: 'changed', added: 0, removed: 0, mark: null };
 
 export function compareHead(before: OutlineRow[], after: OutlineRow[], tr: Translate): OutlineRow[] {
@@ -84,6 +106,10 @@ export function compareHead(before: OutlineRow[], after: OutlineRow[], tr: Trans
             if (row.body?.kind === 'rows' && old.body?.kind === 'rows') {
                 const tools = compareTools(old.body.rows, row.body.rows, tr);
                 return tools ? { ...row, lead: tools.lead, body: { kind: 'rows' as const, rows: tools.rows }, change: CHANGED } : row;
+            }
+            if (row.body?.kind === 'worldinfo_trace' && old.body?.kind === 'worldinfo_trace') {
+                const diffLead = compareWorldInfoTrace(old.body.trace, row.body.trace, tr);
+                return diffLead !== null ? { ...row, lead: diffLead || row.lead, change: CHANGED } : row;
             }
             return row;
         }),

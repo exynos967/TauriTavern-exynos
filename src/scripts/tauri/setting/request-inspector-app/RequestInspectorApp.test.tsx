@@ -4,7 +4,7 @@ import { afterEach, expect, test } from '@rstest/core';
 import { mountTauriTavernRequestInspectorApp } from './RequestInspectorApp';
 import type {
     EarlierPreview, LogIndexEntry, LogView, PromptProvenance, RequestInspectorActions, RequestInspectorHandle,
-    RequestInspectorMountOptions, RequestPreview,
+    RequestInspectorMountOptions, RequestPreview, WorldInfoEntryRef,
 } from './RequestInspectorContract';
 
 declare global {
@@ -40,17 +40,25 @@ function logView(id: number): LogView {
     };
 }
 
-function createHarness(preview: RequestPreview | null = null, earlier: EarlierPreview | null = null) {
+function createHarness(
+    preview: RequestPreview | null = null,
+    earlier: EarlierPreview | null = null,
+    options: { withOpenEntry?: boolean } = {},
+) {
     let handler: ((entry: LogIndexEntry) => void) | null = null;
     let keepError: Error | null = null;
     const gatedViews = new Map<number, () => void>();
     let indexResolver: ((entries: LogIndexEntry[]) => void) | null = null;
     let indexRejecter: ((error: Error) => void) | null = null;
     const errors: Error[] = [];
+    const openedEntries: WorldInfoEntryRef[] = [];
 
     const actions: RequestInspectorActions = {
         copyText: () => Promise.resolve(),
         openTextViewer: () => Promise.resolve(),
+        ...(options.withOpenEntry ? {
+            openWorldInfoEntry: (ref: WorldInfoEntryRef) => { openedEntries.push(ref); return Promise.resolve({ opened: true }); },
+        } : {}),
         reportError: (error) => {
             if (!(error instanceof Error)) throw new TypeError('expected an Error');
             errors.push(error);
@@ -84,15 +92,10 @@ function createHarness(preview: RequestPreview | null = null, earlier: EarlierPr
     };
 
     return {
-        client,
-        actions,
-        errors,
+        client, actions, errors, openedEntries,
         emit: (entry: LogIndexEntry) => handler?.(entry),
         gateView: (id: number) => void gatedViews.set(id, () => {}),
-        releaseView: (id: number) => {
-            gatedViews.get(id)?.();
-            gatedViews.delete(id);
-        },
+        releaseView: (id: number) => { gatedViews.get(id)?.(); gatedViews.delete(id); },
         setKeepError: (error: Error | null) => { keepError = error; },
         resolveIndex: (entries: LogIndexEntry[]) => indexResolver?.(entries),
         rejectIndex: (error: Error) => indexRejecter?.(error),
@@ -265,65 +268,47 @@ test('a keep reload trusts the host snapshot, merges raced events and drops a la
 
 test('a preview is outlined by Rust-native provenance, WorldInfo retrieval trace, and EJS template trace', async () => {
     const provenance: PromptProvenance = {
-        staticPrefixEndIndex: 1,
-        historyEndIndex: 12,
-        totalTokens: 120,
-        staticPrefixTokens: 30,
-        historyTokens: 55,
-        ephemeralTailTokens: 35,
+        staticPrefixEndIndex: 1, historyEndIndex: 12,
+        totalTokens: 120, staticPrefixTokens: 30, historyTokens: 55, ephemeralTailTokens: 35,
         pieces: [
-            { segment: 'staticPrefix', sourceKind: 'preset', identifier: 'main', label: 'Main Prompt', tokens: 10, cachePinned: true, messageIndex: 0 },
-            { segment: 'staticPrefix', sourceKind: 'worldinfoL0', identifier: 'worldinfo_l0_catalog', label: 'WorldInfo L0 Catalog', tokens: 20, cachePinned: true, messageIndex: 0 },
+            { segment: 'static_prefix', sourceKind: 'preset', identifier: 'main', label: 'Main Prompt', tokens: 10, cachePinned: true, messageIndex: 0 },
+            { segment: 'static_prefix', sourceKind: 'worldinfo_l0', identifier: 'worldinfo_l0_catalog', label: 'WorldInfo L0 Catalog', tokens: 20, cachePinned: true, messageIndex: 0 },
             ...Array.from({ length: 9 }, (_, id) => ({
-                segment: 'history' as const,
-                sourceKind: 'chat' as const,
-                identifier: `chat:${id}`,
-                label: `Message #${id}`,
-                tokens: 5,
-                cachePinned: true,
-                messageIndex: id + 1,
+                segment: 'history' as const, sourceKind: 'chat' as const,
+                identifier: `chat:${id}`, label: `Message #${id}`, tokens: 5, cachePinned: true, messageIndex: id + 1,
             })),
             { segment: 'history', sourceKind: 'chat', identifier: 'chat:9', label: 'Message #9', tokens: 7, cachePinned: true, messageIndex: 10 },
             { segment: 'history', sourceKind: 'chat', identifier: 'chat:10', label: 'Message #10', tokens: 3, cachePinned: true, messageIndex: 11 },
-            { segment: 'ephemeralTail', sourceKind: 'worldinfoL1', identifier: 'worldinfo:Lore#42', label: 'Astral Compass', tokens: 20, cachePinned: false, messageIndex: 12 },
-            { segment: 'ephemeralTail', sourceKind: 'templateInject', identifier: 'boss_aura', label: 'Template @INJECT: boss_aura', tokens: 15, cachePinned: false, messageIndex: 12 },
+            { segment: 'ephemeral_tail', sourceKind: 'worldinfo_l1', identifier: 'worldinfo:Lore#42', label: 'Astral Compass', tokens: 20, cachePinned: false, messageIndex: 12 },
+            { segment: 'ephemeral_tail', sourceKind: 'template_inject', identifier: 'boss_aura', label: 'Template @INJECT: boss_aura', tokens: 15, cachePinned: false, messageIndex: 12 },
         ],
         worldInfoTrace: {
-            effectiveBudgetTokens: 2048,
-            usedTokens: 20,
-            l0CatalogTokens: 20,
-            entries: [{
-                book: 'Lore',
-                uid: 42,
-                comment: 'Astral Compass',
-                sources: ['greenLight', 'graph'],
-                score: 0.92,
-                injectedLevel: 'l1',
-                tokens: 20,
-            }],
+            effectiveTokenBudget: 2048, usedTokens: 480, l0Tokens: 20, safetyCeiling: 3072, strategy: 'character_first',
+            pools: {
+                localConstantTokens: 120, globalConstantTokens: 80, volatileConstantTokens: 60,
+                localDynamicTokens: 140, globalDynamicTokens: 80, outletTokens: 0,
+                globalConstantCeiling: 600, globalDynamicCap: 400,
+                admittedCount: 2, droppedCount: 1, ejsRollbackCount: 1,
+            },
+            entries: [
+                { book: 'Lore', uid: 42, comment: 'Astral Compass', tier: 'tier_a', sources: ['green_light', 'graph'], rawScore: 0.85, fusedScore: 0.92, injectedLevel: 'l1', tokens: 140, scope: 'character' },
+                { book: 'Lore', uid: 7, comment: 'Weather Clock', tier: 'tier_a_constant_dynamic', sources: ['constant'], rawScore: 100, fusedScore: 100, injectedLevel: 'l2', tokens: 60, scope: 'chat', volatileIsolated: true },
+                { book: 'GlobalLore', uid: 99, comment: 'Archival Ledger', tier: 'tier_b', sources: ['fts5'], rawScore: 0.41, fusedScore: 0.55, injectedLevel: 'dropped', tokens: 320, scope: 'global', droppedReason: 'global_dynamic_pool_exceeded', ejsRolledBack: true },
+            ],
+            diagnostics: ['global dynamic cap engaged at 400 tokens'],
         },
         templateTrace: {
             durationMs: 4,
-            mutations: [{
-                scope: 'local',
-                key: 'hero.hp',
-                previousValue: 100,
-                nextValue: 90,
-                source: 'preset:main',
-            }],
+            mutations: [{ scope: 'local', key: 'hero.hp', previousValue: 100, nextValue: 90, source: 'preset:main' }],
             errors: [],
         },
     };
     const preview: RequestPreview = {
-        source: 'custom',
-        model: 'model-x',
-        endpoint: 'https://api.example.com/v1/chat/completions',
-        requestRaw: '{}',
-        requestReadable: '',
+        source: 'custom', model: 'model-x', endpoint: 'https://api.example.com/v1/chat/completions',
+        requestRaw: '{}', requestReadable: '',
         view: {
             request: {
-                kind: 'chat',
-                system: [],
+                kind: 'chat', system: [], tools: [], parameters: [],
                 messages: [
                     { role: 'system', parts: [text('You are a narrator.\n<worldinfo_catalog>Lore#42</worldinfo_catalog>')] },
                     ...Array.from({ length: 9 }, (_, id) => ({ role: id % 2 ? 'assistant' : 'user', parts: [text(`line ${id}`)] })),
@@ -331,13 +316,11 @@ test('a preview is outlined by Rust-native provenance, WorldInfo retrieval trace
                     { role: 'tool', parts: [{ type: 'toolResult' as const, callId: 'call_1', parts: [text('{"hp":62}')] }] },
                     { role: 'system', parts: [text('<worldinfo_context>Astral Compass</worldinfo_context>\nBoss aura active')] },
                 ],
-                tools: [],
-                parameters: [],
             },
         },
         provenance,
     };
-    const harness = createHarness(preview);
+    const harness = createHarness(preview, null, { withOpenEntry: true });
     const container = mountApp(harness, [1], 'preview');
     const view = within(container);
     await flushAct();
@@ -349,10 +332,36 @@ test('a preview is outlined by Rust-native provenance, WorldInfo retrieval trace
     expect(container.textContent).toContain('Main Prompt');
     expect(container.textContent).toContain('Template @INJECT: boss_aura');
 
-    const wiButton = view.getByRole('button', { name: /WorldInfo retrieval 1/u });
+    const wiButton = view.getByRole('button', { name: /WorldInfo retrieval 3/u });
+    expect(wiButton.textContent).toContain('480 / 2,048 tokens');
+    expect(wiButton.textContent).toContain('1 dropped');
+    expect(wiButton.textContent).toContain('1 KV isolated');
+    expect(wiButton.textContent).toContain('1 EJS rolled back');
     fireEvent.click(wiButton);
-    expect(container.textContent).toContain('Lore#42');
-    expect(container.textContent).toContain('greenLight + graph');
+
+    // Pool budget overview, segmented bar, strategy, badges, diagnostics, and filtering.
+    const wiRoot = container.querySelector('.tt-ri-wi');
+    if (!(wiRoot instanceof HTMLElement)) throw new Error('expected WorldInfoTracePanel');
+    const wiPanel = within(wiRoot);
+    expect(wiPanel.getByRole('img', { name: /Local constant 120.*Volatile constant 60/u })).toBeTruthy();
+    expect(wiRoot.textContent).toContain('Character first');
+    expect(wiRoot.textContent).toContain('Global constant');
+    expect(wiRoot.textContent).toContain('Local dynamic');
+    expect(wiRoot.textContent).toContain('Lore#42');
+    expect(wiRoot.textContent).toContain('Green-light');
+    expect(wiRoot.textContent).toContain('Global dynamic pool cap');
+    expect(wiRoot.textContent).toContain('Engine diagnostics (1)');
+
+    fireEvent.click(wiPanel.getByRole('button', { name: 'Dropped (1)' }));
+    expect(wiPanel.queryByText('Astral Compass')).toBeNull();
+    expect(wiPanel.getByText('Archival Ledger')).toBeTruthy();
+    fireEvent.click(wiPanel.getByRole('button', { name: 'KV isolated (1)' }));
+    expect(wiPanel.getByText('Weather Clock')).toBeTruthy();
+    expect(wiPanel.queryByText('Archival Ledger')).toBeNull();
+    fireEvent.click(wiPanel.getByRole('button', { name: 'EJS rolled back (1)' }));
+    expect(wiPanel.getByText('Archival Ledger')).toBeTruthy();
+    fireEvent.click(wiPanel.getByRole('button', { name: /Open entry/u }));
+    expect(harness.openedEntries).toEqual([{ world: 'GlobalLore', uid: 99 }]);
 
     const tplButton = view.getByRole('button', { name: /Template execution/u });
     expect(tplButton.textContent).toContain('4 ms');
@@ -372,37 +381,87 @@ test('a preview is outlined by Rust-native provenance, WorldInfo retrieval trace
     expect(view.getByRole('button', { name: 'Preview request' }).getAttribute('aria-pressed')).toBe('true');
 });
 
+async function mountProvenanceLog(overrides: Partial<PromptProvenance>) {
+    const harness = createHarness();
+    harness.client.getLogView = id => Promise.resolve({
+        ...logView(id),
+        provenance: {
+            staticPrefixEndIndex: 0, historyEndIndex: 1, totalTokens: 0,
+            staticPrefixTokens: 0, historyTokens: 0, ephemeralTailTokens: 0, pieces: [], ...overrides,
+        },
+    });
+    const container = mountApp(harness, [1]);
+    await flushAct();
+    return container;
+}
+
+test('older log meta without WorldInfo pool breakdown renders cleanly without openEntry', async () => {
+    const container = await mountProvenanceLog({
+        totalTokens: 90, historyTokens: 90,
+        worldInfoTrace: {
+            effectiveTokenBudget: 1024, usedTokens: 90, l0Tokens: 0,
+            entries: [{
+                book: 'LegacyBook', uid: 3, comment: 'Old Entry', tier: 'tier_a',
+                sources: ['green_light'], rawScore: 1, fusedScore: 1, injectedLevel: 'l2', tokens: 90,
+            }],
+        },
+    });
+    const view = within(container);
+    fireEvent.click(view.getByRole('button', { name: /WorldInfo retrieval 1/u }));
+    expect(container.textContent).toContain('90 / 1,024 tokens');
+    expect(container.textContent).toContain('Old Entry');
+    expect(view.queryByRole('button', { name: /Open entry/u })).toBeNull();
+});
+
+test('template trace omitting errors (Rust skip_serializing_if wire JSON) renders cleanly', async () => {
+    const container = await mountProvenanceLog({ templateTrace: { durationMs: 4, mutations: [] } });
+    const row = within(container).getByText('Template execution').closest('.tt-ri-row');
+    expect(row?.textContent).toContain('4 ms');
+    expect(row?.textContent).toContain('0 variable mutations');
+    expect(container.querySelector('.tt-ri-notice.tt-ri-error')).toBeNull();
+});
+
+test('WorldInfo trace entries with non-finite or missing rawScore/fusedScore render cleanly', async () => {
+    const container = await mountProvenanceLog({
+        worldInfoTrace: {
+            effectiveTokenBudget: 1024, usedTokens: 90, l0Tokens: 0,
+            entries: [
+                { book: 'Lore', uid: 1, comment: 'NaN Raw', tier: 'tier_a', sources: ['fts5'], rawScore: Number.NaN, fusedScore: 1.5, injectedLevel: 'l1', tokens: 30 },
+                { book: 'Lore', uid: 2, comment: 'Missing Raw', tier: 'tier_a', sources: ['fts5'], rawScore: undefined as unknown as number, fusedScore: 1.5, injectedLevel: 'l1', tokens: 30 },
+                { book: 'Lore', uid: 3, comment: 'Missing Fused', tier: 'tier_a', sources: ['fts5'], rawScore: 0.75, fusedScore: null as unknown as number, injectedLevel: 'l2', tokens: 30 },
+            ],
+        },
+    });
+    fireEvent.click(within(container).getByRole('button', { name: /WorldInfo retrieval 3/u }));
+    expect(container.textContent).toContain('NaN Raw');
+    expect(container.textContent).toContain('Missing Raw');
+    expect(container.textContent).toContain('Score 1.50');
+    expect(container.textContent).toContain('Missing Fused');
+    expect(container.textContent).toContain('raw 0.75');
+});
+
 test('a comparison lists what differs from the request before, and the base can be changed', async () => {
     const previewOf = (style: string, temperature: number): RequestPreview => ({
-        source: 'custom',
-        model: 'model-x',
-        endpoint: 'https://api.example.com/v1/chat/completions',
-        requestRaw: '{}',
-        requestReadable: '',
+        source: 'custom', model: 'model-x', endpoint: 'https://api.example.com/v1/chat/completions',
+        requestRaw: '{}', requestReadable: '',
         view: {
             request: {
-                kind: 'chat',
-                system: [],
+                kind: 'chat', system: [], tools: [],
                 messages: [
                     { role: 'system', parts: [text('You are a narrator.')] },
                     { role: 'user', parts: [text('Open the door.')] },
                     { role: 'system', parts: [text(style)] },
                 ],
-                tools: [],
                 parameters: [{ key: 'temperature', path: '/temperature', value: temperature }],
             },
         },
         provenance: {
-            staticPrefixEndIndex: 1,
-            historyEndIndex: 2,
-            totalTokens: 22,
-            staticPrefixTokens: 10,
-            historyTokens: 4,
-            ephemeralTailTokens: 8,
+            staticPrefixEndIndex: 1, historyEndIndex: 2,
+            totalTokens: 22, staticPrefixTokens: 10, historyTokens: 4, ephemeralTailTokens: 8,
             pieces: [
-                { segment: 'staticPrefix', sourceKind: 'preset', identifier: 'main', label: 'Main Prompt', tokens: 10, cachePinned: true, messageIndex: 0 },
+                { segment: 'static_prefix', sourceKind: 'preset', identifier: 'main', label: 'Main Prompt', tokens: 10, cachePinned: true, messageIndex: 0 },
                 { segment: 'history', sourceKind: 'chat', identifier: 'chat:0', label: 'Message #0', tokens: 4, cachePinned: true, messageIndex: 1 },
-                { segment: 'ephemeralTail', sourceKind: 'preset', identifier: 'style', label: 'Style', tokens: 8, cachePinned: false, messageIndex: 2 },
+                { segment: 'ephemeral_tail', sourceKind: 'preset', identifier: 'style', label: 'Style', tokens: 8, cachePinned: false, messageIndex: 2 },
             ],
         },
     });

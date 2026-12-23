@@ -4,6 +4,7 @@
  * validates the JavaScript boundary.
  */
 
+import { isPlainObject } from '../../ui/host';
 import { requireMethods, requireTranslator } from '../shared/contract-utils';
 
 export type Translate = (key: string) => string;
@@ -23,6 +24,12 @@ export type PromptProvenance = TauriTavernPromptProvenance;
 export type ProvenancePiece = TauriTavernProvenancePiece;
 export type ProvenanceSegmentKind = TauriTavernProvenanceSegmentKind;
 export type ProvenanceSourceKind = TauriTavernProvenanceSourceKind;
+export type WorldInfoRecallSource = TauriTavernWorldInfoRecallSource;
+export type WorldInfoInjectedLevel = TauriTavernWorldInfoInjectedLevel;
+export type WorldInfoTraceScope = TauriTavernWorldInfoTraceScope;
+export type WorldInfoTraceStrategy = TauriTavernWorldInfoTraceStrategy;
+export type WorldInfoPoolBudgetBreakdown = TauriTavernWorldInfoPoolBudgetBreakdown;
+export type WorldInfoRetrievalEntryTrace = TauriTavernWorldInfoRetrievalEntryTrace;
 export type WorldInfoRetrievalTrace = TauriTavernWorldInfoRetrievalTrace;
 export type TemplateExecutionTrace = TauriTavernTemplateExecutionTrace;
 
@@ -59,9 +66,15 @@ export type TextViewerOptions = {
     wrap: 'soft' | 'off';
 };
 
+export type WorldInfoEntryRef = {
+    world: string;
+    uid: number;
+};
+
 export type RequestInspectorActions = {
     copyText: (text: string) => Promise<unknown>;
     openTextViewer: (options: TextViewerOptions) => Promise<unknown>;
+    openWorldInfoEntry?: (ref: WorldInfoEntryRef) => Promise<unknown>;
     reportError: (error: unknown) => void;
     /** A host error as the reader should see it. */
     errorText: (error: unknown) => string;
@@ -97,4 +110,11 @@ export function validateRequestInspectorBoundary(
     }
     requireMethods(options.client, CLIENT_METHODS, 'TauriTavern request inspector client method');
     requireMethods(options.actions, ACTIONS, 'TauriTavern request inspector action');
+    if (
+        isPlainObject(options.actions)
+        && options.actions.openWorldInfoEntry !== undefined
+        && typeof options.actions.openWorldInfoEntry !== 'function'
+    ) {
+        throw new Error('TauriTavern request inspector action is invalid: openWorldInfoEntry');
+    }
 }

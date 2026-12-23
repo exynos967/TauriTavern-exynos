@@ -102,7 +102,7 @@ type TauriTavernChatApi = {
     };
     state: {
         listStates: (workspaceKey: string) => Promise<TauriTavernChatStateVersion[]>;
-        getState: (workspaceKey: string, stateId: string) => Promise<TauriTavernChatStateVersion>;
+        getState: (workspaceKey: string, stateId: string) => Promise<TauriTavernChatStateVersion | null>;
         commitState: (options: Record<string, unknown>) => Promise<TauriTavernChatStateVersion>;
         pruneUnreachableStates: (options: { workspaceKey: string; retainedStateIds: string[] }) => Promise<number>;
         getGlobalVariables: () => Promise<Record<string, unknown>>;
@@ -112,7 +112,37 @@ type TauriTavernChatApi = {
     };
 };
 
-type TauriTavernChatStateVersion = { stateId: string; parentStateId: string | null; runId: string | null; contentDigest: string; createdAtMs: number; variables: Record<string, unknown>; sceneWorkingSet: Record<string, unknown>; persistManifestJson: string | null };
+type TauriTavernTimedWorldInfoState = {
+    sticky: Record<string, number>;
+    cooldown: Record<string, number>;
+};
+
+type TauriTavernPersistentInject = {
+    id: string;
+    content: string;
+    priority: number;
+    role: string;
+    staticPrefix: boolean;
+};
+
+type TauriTavernSceneWorkingSet = {
+    timedWorldInfo: TauriTavernTimedWorldInfoState;
+    activeAnchors: string[];
+    persistentInjects: TauriTavernPersistentInject[];
+    extra?: Record<string, unknown>;
+};
+
+type TauriTavernChatStateVersion = {
+    workspaceKey?: string;
+    stateId: string;
+    parentStateId?: string | null;
+    runId?: string | null;
+    contentDigest: string;
+    createdAtMs: number;
+    variables: Record<string, unknown>;
+    sceneWorkingSet: TauriTavernSceneWorkingSet;
+    persistManifestJson?: string | null;
+};
 
 type TauriTavernAgentRunStatus =
     | 'created'
@@ -1259,18 +1289,151 @@ type TauriTavernWorldInfoApi = {
     engine: {
         listBooks: () => Promise<TauriTavernWorldInfoBook[]>;
         listEntries: (bookName: string) => Promise<TauriTavernWorldInfoEntry[]>;
-        getEntry: (bookName: string, uid: number) => Promise<TauriTavernWorldInfoEntry>;
-        updateEntryL1: (options: { bookName: string; uid: number; l1Card: string; source?: 'auto' | 'manual' | 'llm' }) => Promise<unknown>;
-        syncBookVectors: (options: { bookName: string; model?: string }) => Promise<unknown>;
-        syncBookGraph: (bookName: string) => Promise<unknown>;
-        listCatalog: (options?: Record<string, unknown>) => Promise<unknown[]>;
-        search: (options: { query: string; books?: string[]; modes?: string[]; topK?: number; model?: string }) => Promise<unknown[]>;
-        readEntries: (entries: unknown[]) => Promise<unknown[]>;
+        getEntry: (bookName: string, uid: number) => Promise<TauriTavernWorldInfoEntry | null>;
+        updateEntryL1: (options: { bookName: string; uid: number; l1Card: string; source?: 'auto' | 'manual' | 'llm' }) => Promise<TauriTavernWorldInfoEntry>;
+        syncBookVectors: (options: { bookName: string; model?: string }) => Promise<number>;
+        syncBookGraph: (bookName: string) => Promise<number>;
+        listCatalog: (options?: Record<string, unknown>) => Promise<TauriTavernWorldInfoCatalogPage>;
+        search: (options: { query: string; books?: string[]; modes?: string[]; topK?: number; model?: string }) => Promise<TauriTavernWorldInfoSearchResult>;
+        readEntries: (entries: Array<{ ref: string; startLine?: number; lineCount?: number }>) => Promise<TauriTavernWorldInfoEntryReadResult[]>;
     };
 };
 
-type TauriTavernWorldInfoBook = { name: string; displayName: string; entryCount: number; revision: number; updatedAtMs: number };
-type TauriTavernWorldInfoEntry = { uid: number; l0?: string; l0Line?: string; l1Card?: string; l1Source?: 'auto' | 'manual' | 'llm'; l1Stale: boolean; tokenCount: number; l2?: string; content?: string };
+type TauriTavernWorldInfoBook = {
+    name: string;
+    displayName: string;
+    entryCount: number;
+    revision: number;
+    updatedAtMs: number;
+};
+
+type TauriTavernWorldInfoEntryCharacterFilter = {
+    isExclude: boolean;
+    names: string[];
+    tags: string[];
+};
+
+type TauriTavernWorldInfoEntry = {
+    id?: number | null;
+    bookName: string;
+    entryKey: string;
+    uid: number;
+    displayOrder: number;
+    comment: string;
+    content: string;
+    contentSha256: string;
+    tokenCount: number;
+    l0Line: string;
+    l1Card: string;
+    l1Source: 'auto' | 'manual' | 'llm';
+    l1ContentSha256: string;
+    disabled: boolean;
+    constant: boolean;
+    vectorized: boolean;
+    selective: boolean;
+    selectiveLogic: 'AndAny' | 'NotAll' | 'NotAny' | 'AndAll';
+    keys: string[];
+    keysText: string;
+    secondaryKeys: string[];
+    position: number;
+    depth: number;
+    role: number;
+    outletName: string;
+    probability: number;
+    useProbability: boolean;
+    ignoreBudget: boolean;
+    scanDepth?: number | null;
+    caseSensitive?: boolean | null;
+    matchWholeWords?: boolean | null;
+    excludeRecursion: boolean;
+    preventRecursion: boolean;
+    delayUntilRecursion: number;
+    sticky?: number | null;
+    cooldown?: number | null;
+    delay?: number | null;
+    inclusionGroup: string;
+    groupOverride: boolean;
+    groupWeight: number;
+    useGroupScoring?: boolean | null;
+    triggers: string[];
+    characterFilter?: TauriTavernWorldInfoEntryCharacterFilter | null;
+    decorators: string[];
+    matchSourcesMask: number;
+    extraRawJson?: string;
+    updatedAtMs: number;
+};
+
+type TauriTavernWorldInfoCatalogItem = {
+    ref: string;
+    book: string;
+    uid: number;
+    comment: string;
+    keys: string[];
+    constant: boolean;
+    disabled: boolean;
+    tokenCount: number;
+    lineCount: number;
+    l0Line: string;
+    l1Source: string;
+    l1Stale: boolean;
+    activatedInCurrentTurn: boolean;
+};
+
+type TauriTavernWorldInfoCatalogPage = {
+    total: number;
+    offset: number;
+    limit: number;
+    items: TauriTavernWorldInfoCatalogItem[];
+};
+
+type TauriTavernWorldInfoSearchHit = {
+    ref: string;
+    book: string;
+    uid: number;
+    comment: string;
+    keys: string[];
+    score: number;
+    sources: TauriTavernWorldInfoRecallSource[];
+    l1Card: string;
+    tokenCount: number;
+    lineCount: number;
+};
+
+type TauriTavernWorldInfoSearchResult = {
+    query: string;
+    hits: TauriTavernWorldInfoSearchHit[];
+    diagnostics?: string[];
+};
+
+type TauriTavernWorldInfoEntryReadResult = {
+    ref: string;
+    book: string;
+    uid: number;
+    comment: string;
+    keys: string[];
+    secondaryKeys: string[];
+    constant: boolean;
+    disabled: boolean;
+    displayOrder: number;
+    position: number;
+    depth: number;
+    role: number;
+    inclusionGroup: string;
+    tokenCount: number;
+    totalLines: number;
+    startLine: number;
+    endLine: number;
+    nextStartLine?: number | null;
+    truncated: boolean;
+    content: string;
+};
+
+type TauriTavernWorldInfoGlobalLoadout = {
+    id: string;
+    name: string;
+    books: string[];
+    updatedAtMs: number;
+};
 
 type TauriTavernExtensionStoreApi = {
     getJson: (options: { namespace: string; key: string; table?: string }) => Promise<any>;
@@ -1596,22 +1759,22 @@ type TauriTavernExchangeView = {
     response?: TauriTavernResponseView;
 };
 
-type TauriTavernProvenanceSegmentKind = 'staticPrefix' | 'history' | 'ephemeralTail';
+type TauriTavernProvenanceSegmentKind = 'static_prefix' | 'history' | 'ephemeral_tail';
 
 type TauriTavernProvenanceSourceKind =
     | 'preset'
     | 'character'
     | 'persona'
-    | 'worldinfoL0'
-    | 'worldinfoL1'
-    | 'worldinfoL2'
-    | 'templateInject'
-    | 'sceneState'
+    | 'worldinfo_l0'
+    | 'worldinfo_l1'
+    | 'worldinfo_l2'
+    | 'template_inject'
+    | 'scene_state'
     | 'chat'
-    | 'toolCatalog'
-    | 'skillCatalog'
-    | 'agentSystem'
-    | 'agentTask';
+    | 'tool_catalog'
+    | 'skill_catalog'
+    | 'agent_system'
+    | 'agent_task';
 
 type TauriTavernProvenancePiece = {
     segment: TauriTavernProvenanceSegmentKind;
@@ -1627,29 +1790,56 @@ type TauriTavernWorldInfoRecallSource =
     | 'constant'
     | 'sticky'
     | 'decorator'
-    | 'greenLight'
+    | 'green_light'
     | 'fts5'
     | 'vector'
     | 'graph';
 
 type TauriTavernWorldInfoInjectedLevel = 'l0' | 'l1' | 'l2' | 'dropped';
 
+type TauriTavernWorldInfoTraceScope = 'chat' | 'persona' | 'character' | 'global';
+
+type TauriTavernWorldInfoTraceStrategy = 'evenly' | 'character_first' | 'global_first';
+
+type TauriTavernWorldInfoPoolBudgetBreakdown = {
+    localConstantTokens: number;
+    globalConstantTokens: number;
+    volatileConstantTokens: number;
+    localDynamicTokens: number;
+    globalDynamicTokens: number;
+    outletTokens: number;
+    globalConstantCeiling?: number | null;
+    globalDynamicCap?: number | null;
+    admittedCount: number;
+    droppedCount: number;
+    ejsRollbackCount: number;
+};
+
 type TauriTavernWorldInfoRetrievalEntryTrace = {
     book: string;
     uid: number;
     comment: string;
+    tier: string;
     sources: TauriTavernWorldInfoRecallSource[];
-    score: number;
+    rawScore: number;
+    fusedScore: number;
     injectedLevel: TauriTavernWorldInfoInjectedLevel;
     tokens: number;
-    dropReason?: string | null;
+    droppedReason?: string | null;
+    scope?: TauriTavernWorldInfoTraceScope | null;
+    volatileIsolated?: boolean;
+    ejsRolledBack?: boolean;
 };
 
 type TauriTavernWorldInfoRetrievalTrace = {
-    effectiveBudgetTokens: number;
+    effectiveTokenBudget: number;
     usedTokens: number;
-    l0CatalogTokens: number;
+    l0Tokens: number;
+    safetyCeiling?: number;
+    strategy?: TauriTavernWorldInfoTraceStrategy | null;
+    pools?: TauriTavernWorldInfoPoolBudgetBreakdown | null;
     entries: TauriTavernWorldInfoRetrievalEntryTrace[];
+    diagnostics?: string[];
 };
 
 type TauriTavernVariableMutationPreview = {
@@ -1662,8 +1852,8 @@ type TauriTavernVariableMutationPreview = {
 
 type TauriTavernTemplateExecutionTrace = {
     durationMs: number;
-    mutations: TauriTavernVariableMutationPreview[];
-    errors: string[];
+    mutations?: TauriTavernVariableMutationPreview[];
+    errors?: string[];
 };
 
 type TauriTavernPromptProvenance = {

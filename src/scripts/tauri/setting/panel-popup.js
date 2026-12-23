@@ -22,6 +22,29 @@ export function createCopyTextAction({ toast = false } = {}) {
     });
 }
 
+/**
+ * Opens a World Info entry in the main editor drawer, surfacing an explicit
+ * warning when `{ opened: false }` and closing the enclosing modal popup once
+ * the target entry is opened so it is not hidden behind the `<dialog>`.
+ * @param {(ref: TauriTavernWorldInfoEntryRef) => Promise<{ opened?: boolean } | null | undefined>} openEntry
+ * @param {() => Promise<unknown>} [closePopup]
+ */
+export function createOpenWorldInfoEntryAction(openEntry, closePopup) {
+    return (ref) => runTaskOrPopup(async () => {
+        const result = await openEntry(ref);
+        if (!result?.opened) {
+            toastr.warning(
+                translate('Worldbook entry could not be opened — it may have been deleted.'),
+                '',
+                { timeOut: 3500 },
+            );
+            return { opened: false };
+        }
+        await closePopup?.();
+        return { opened: true };
+    });
+}
+
 export function ensureStylesheet(id, href) {
     if (document.getElementById(id)) {
         return;
@@ -56,17 +79,22 @@ export async function showMountedPanelPopup({
         mount.className = mountClassName;
     }
 
-    const appHandle = mountApp(mount);
+    /** @type {Popup | null} */
+    let activePopup = null;
+    const closePopup = () => (activePopup ? activePopup.completeAffirmative() : Promise.resolve());
+    const appHandle = mountApp(mount, { closePopup });
     try {
         const popup = createTauriTavernPanelPopup(mount, popupType, '', {
             okButton: translate('Close'),
             ...popupOptions,
         });
+        activePopup = popup;
         if (popupClassName) {
             popup.dlg.classList.add(popupClassName);
         }
         return await popup.show();
     } finally {
+        activePopup = null;
         appHandle.unmount();
     }
 }
