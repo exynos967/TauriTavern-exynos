@@ -210,35 +210,37 @@ function hex32(n) {
 
 /**
  * Zero-allocation streaming 128-bit MurmurHash3-x86-128 accumulator over 32-bit words.
+ * Uses a single Int32Array(7) to keep 32-bit state unboxed in V8 instead of overflowing 31-bit Smi properties.
  */
 class CanonicalJsonHasher {
     constructor() {
-        this.h1 = 0x6a09e667 | 0;
-        this.h2 = 0xbb67ae85 | 0;
-        this.h3 = 0x3c6ef372 | 0;
-        this.h4 = 0xa54ff53a | 0;
-        this.w0 = 0;
-        this.w1 = 0;
-        this.w2 = 0;
+        // [h1, h2, h3, h4, w0, w1, w2]
+        const s = new Int32Array(7);
+        s[0] = 0x6a09e667 | 0;
+        s[1] = 0xbb67ae85 | 0;
+        s[2] = 0x3c6ef372 | 0;
+        s[3] = 0xa54ff53a | 0;
+        this.state = s;
         this.pos = 0;
         this.totalWords = 0;
     }
 
     /** @param {number} word */
     pushWord(word) {
+        const s = this.state;
         const w = word | 0;
         this.totalWords += 1;
-        if (this.pos === 0) {
-            this.w0 = w;
-            this.pos = 1;
-        } else if (this.pos === 1) {
-            this.w1 = w;
-            this.pos = 2;
-        } else if (this.pos === 2) {
-            this.w2 = w;
-            this.pos = 3;
+        const pos = this.pos;
+        if (pos < 3) {
+            s[4 + pos] = w;
+            this.pos = pos + 1;
         } else {
-            this.mixBlock(this.w0, this.w1, this.w2, w);
+            this.mixBlock(
+                /** @type {number} */ (s[4]),
+                /** @type {number} */ (s[5]),
+                /** @type {number} */ (s[6]),
+                w,
+            );
             this.pos = 0;
         }
     }
@@ -248,6 +250,22 @@ class CanonicalJsonHasher {
         const len = str.length;
         this.pushWord(len);
         let i = 0;
+        // Fill any partial buffered block first so the bulk loop can mix 4 words directly.
+        while (this.pos !== 0 && i + 1 < len) {
+            this.pushWord(str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16));
+            i += 2;
+        }
+        if (this.pos === 0) {
+            while (i + 7 < len) {
+                const k1 = str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16);
+                const k2 = str.charCodeAt(i + 2) | (str.charCodeAt(i + 3) << 16);
+                const k3 = str.charCodeAt(i + 4) | (str.charCodeAt(i + 5) << 16);
+                const k4 = str.charCodeAt(i + 6) | (str.charCodeAt(i + 7) << 16);
+                this.mixBlock(k1, k2, k3, k4);
+                this.totalWords += 4;
+                i += 8;
+            }
+        }
         for (; i + 1 < len; i += 2) {
             this.pushWord(str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16));
         }
@@ -258,7 +276,11 @@ class CanonicalJsonHasher {
 
     /** @param {number} k1 @param {number} k2 @param {number} k3 @param {number} k4 */
     mixBlock(k1, k2, k3, k4) {
-        let { h1, h2, h3, h4 } = this;
+        const s = this.state;
+        let h1 = /** @type {number} */ (s[0]);
+        let h2 = /** @type {number} */ (s[1]);
+        let h3 = /** @type {number} */ (s[2]);
+        let h4 = /** @type {number} */ (s[3]);
 
         k1 = Math.imul(k1, MURMUR_C1);
         k1 = rotl32(k1, 15);
@@ -292,30 +314,34 @@ class CanonicalJsonHasher {
         h4 = (h4 + h1) | 0;
         h4 = (Math.imul(h4, 5) + 0x32ac3b17) | 0;
 
-        this.h1 = h1;
-        this.h2 = h2;
-        this.h3 = h3;
-        this.h4 = h4;
+        s[0] = h1;
+        s[1] = h2;
+        s[2] = h3;
+        s[3] = h4;
     }
 
     /** @returns {string} */
     finish() {
-        let { h1, h2, h3, h4 } = this;
+        const s = this.state;
+        let h1 = /** @type {number} */ (s[0]);
+        let h2 = /** @type {number} */ (s[1]);
+        let h3 = /** @type {number} */ (s[2]);
+        let h4 = /** @type {number} */ (s[3]);
 
         if (this.pos >= 3) {
-            let k3 = Math.imul(this.w2, MURMUR_C3);
+            let k3 = Math.imul(/** @type {number} */ (s[6]), MURMUR_C3);
             k3 = rotl32(k3, 17);
             k3 = Math.imul(k3, MURMUR_C4);
             h3 ^= k3;
         }
         if (this.pos >= 2) {
-            let k2 = Math.imul(this.w1, MURMUR_C2);
+            let k2 = Math.imul(/** @type {number} */ (s[5]), MURMUR_C2);
             k2 = rotl32(k2, 16);
             k2 = Math.imul(k2, MURMUR_C3);
             h2 ^= k2;
         }
         if (this.pos >= 1) {
-            let k1 = Math.imul(this.w0, MURMUR_C1);
+            let k1 = Math.imul(/** @type {number} */ (s[4]), MURMUR_C1);
             k1 = rotl32(k1, 15);
             k1 = Math.imul(k1, MURMUR_C2);
             h1 ^= k1;
