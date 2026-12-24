@@ -132,12 +132,17 @@ export function createTanStackVirtualAdapter({
 
     /** @type {typeof observeElementRect} */
     const trackingObserveElementRect = (instance, cb) => observeElementRect(instance, (rect) => {
-        if (lastObservedWidth !== -1 && rect.width !== lastObservedWidth) {
-            measuredElements = new WeakSet();
-        }
+        if (lastObservedWidth !== -1 && rect.width !== lastObservedWidth) measuredElements = new WeakSet();
         lastObservedWidth = rect.width;
         lastObservedHeight = rect.height;
         cb(rect);
+    });
+    /** @type {typeof observeElementOffset} */
+    const trackingObserveElementOffset = (instance, cb) => observeElementOffset(instance, (offset, isScrolling) => {
+        const pendingBefore = pendingProgrammaticOffset;
+        if (pendingBefore !== null && Math.abs(offset - pendingBefore) >= 1.5) pendingProgrammaticOffset = null;
+        cb(offset, isScrolling);
+        if (pendingBefore !== null && pendingProgrammaticOffset === pendingBefore) pendingProgrammaticOffset = null;
     });
 
     function computeAtEndFromVirtualState() {
@@ -230,16 +235,14 @@ export function createTanStackVirtualAdapter({
             useScrollendEvent: true,
             useAnimationFrameWithResizeObserver: false,
             observeElementRect: trackingObserveElementRect,
-            observeElementOffset,
+            observeElementOffset: trackingObserveElementOffset,
             scrollToFn: trackedScrollToFn,
             measureElement: measureMessage,
             onChange(/** @type {any} */ _instance, /** @type {boolean} */ sync) {
                 const matchedProgrammaticWrite = sync
                     && pendingProgrammaticOffset !== null
                     && Math.abs(root.scrollTop - pendingProgrammaticOffset) < 1.5;
-                if (sync) {
-                    pendingProgrammaticOffset = null;
-                }
+                if (sync) pendingProgrammaticOffset = null;
                 onGeometryChange(Object.freeze({
                     scrolling: _instance.isScrolling,
                     programmatic: matchedProgrammaticWrite || _instance.scrollState?.behavior === 'smooth',
