@@ -923,7 +923,7 @@ test('managed ChatSurface keeps runtime admission suspended until all APP_READY 
     expect(errors).toEqual([]);
 });
 
-test('getContext freezes shared static sub-objects against external mutation', async () => {
+test('getContext returns isolated shallow-copied static sub-objects while preserving shared method references', async () => {
     const frontend = await createFrontend();
     onTestFinished(frontend.close);
     await frontend.startHost();
@@ -931,21 +931,60 @@ test('getContext freezes shared static sub-objects against external mutation', a
 
     const first = getContext();
     const second = getContext();
-    expect(first.swipe).toBe(second.swipe);
-    expect(first.variables).toBe(second.variables);
-    expect(first.variables.local).toBe(second.variables.local);
-    expect(first.variables.global).toBe(second.variables.global);
-    expect(first.symbols).toBe(second.symbols);
-    expect(first.constants).toBe(second.constants);
+    expect(first.swipe).not.toBe(second.swipe);
+    expect(first.variables).not.toBe(second.variables);
+    expect(first.variables.local).not.toBe(second.variables.local);
+    expect(first.variables.global).not.toBe(second.variables.global);
+    expect(first.symbols).not.toBe(second.symbols);
+    expect(first.constants).not.toBe(second.constants);
 
-    for (const target of [first.swipe, first.variables, first.variables.local, first.variables.global, first.symbols, first.constants]) {
-        expect(Object.isFrozen(target)).toBe(true);
+    // Underlying bound functions and method references remain shared without per-call re-allocation.
+    expect(first.registerMacro).toBe(second.registerMacro);
+    expect(first.registerFunctionTool).toBe(second.registerFunctionTool);
+    expect(first.swipe.left).toBe(second.swipe.left);
+    expect(first.swipe.state).toBe(second.swipe.state);
+    expect(first.variables.local.get).toBe(second.variables.local.get);
+    expect(first.variables.local.has).toBe(second.variables.local.has);
+    expect(first.variables.global.set).toBe(second.variables.global.set);
+    expect(first.symbols.ignore).toBe(second.symbols.ignore);
+    expect(first.constants.unset).toBe(second.constants.unset);
+
+    // Strict-mode writes/extensions from third-party scripts must not throw TypeError or leak across callers.
+    const originalSwipeLeft = second.swipe.left;
+    const originalLocalGet = second.variables.local.get;
+    const originalGlobalSet = second.variables.global.set;
+    const originalIgnoreSymbol = second.symbols.ignore;
+    const originalUnset = second.constants.unset;
+
+    expect(() => {
+        first.swipe.left = () => 'custom-left';
+        first.swipe.customHook = true;
+        first.variables.local.has ??= () => false;
+        first.variables.local.get = () => 'hijacked';
+        first.variables.local.customHelper = 'local-only';
+        first.variables.global.set = () => {};
+        first.variables.global.customHelper = 'global-only';
+        first.variables.customNamespace = { ok: true };
+        first.symbols.ignore = Symbol('local-override');
+        first.symbols.custom = Symbol('custom');
+        first.constants.unset = 'local-override';
+        first.constants.custom = 'extra';
+    }).not.toThrow();
+
+    const third = getContext();
+    for (const other of [second, third]) {
+        expect(other.swipe.left).toBe(originalSwipeLeft);
+        expect(other.swipe.customHook).toBeUndefined();
+        expect(other.variables.local.get).toBe(originalLocalGet);
+        expect(other.variables.local.customHelper).toBeUndefined();
+        expect(other.variables.global.set).toBe(originalGlobalSet);
+        expect(other.variables.global.customHelper).toBeUndefined();
+        expect(other.variables.customNamespace).toBeUndefined();
+        expect(other.symbols.ignore).toBe(originalIgnoreSymbol);
+        expect(other.symbols.custom).toBeUndefined();
+        expect(other.constants.unset).toBe(originalUnset);
+        expect(other.constants.custom).toBeUndefined();
     }
-    expect(() => { first.swipe.left = () => {}; }).toThrow(TypeError);
-    expect(() => { first.variables.local.get = () => 'hijacked'; }).toThrow(TypeError);
-    expect(() => { first.variables.global.set = () => {}; }).toThrow(TypeError);
-    expect(() => { first.symbols.ignore = Symbol('bad'); }).toThrow(TypeError);
-    expect(() => { first.constants.unset = 'bad'; }).toThrow(TypeError);
 });
 
 test('templates finalized cache skips oversized dynamic outputs and clears via clearFinalizedTemplateCache', async () => {

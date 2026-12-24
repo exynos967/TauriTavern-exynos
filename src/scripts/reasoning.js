@@ -360,6 +360,8 @@ export class ReasoningHandler {
     #stream = null;
     /** @type {string?} The reasoning text the content element last received whole */
     #writtenText = null;
+    /** @type {boolean} Whether the currently bound messageDom was ever connected to the document */
+    #messageDomWasConnected = false;
 
     /**
      * @param {Date?} [timeStarted=null] - When the generation started
@@ -450,7 +452,14 @@ export class ReasoningHandler {
         }
 
         // Prefill main dom element, as message might not have been rendered yet
+        if (this.messageDom !== messageElement) {
+            this.messageReasoningDetailsDom = null;
+            this.messageReasoningContentDom = null;
+            this.messageReasoningHeaderDom = null;
+            this.#writtenText = null;
+        }
         this.messageDom = messageElement;
+        this.#messageDomWasConnected = Boolean(messageElement?.isConnected);
 
         // Make sure reset correctly clears all relevant states
         if (reset) {
@@ -725,6 +734,21 @@ export class ReasoningHandler {
             this.messageReasoningDetailsDom = null;
             this.messageReasoningContentDom = null;
             this.messageReasoningHeaderDom = null;
+            this.#messageDomWasConnected = false;
+            this.#writtenText = null;
+        }
+
+        // Rebind when a previously mounted `.mes` is detached and remounted in `#chat`,
+        // while preserving offscreen `materializeMessage` elements that were never connected yet.
+        if (this.messageDom !== null && this.#messageDomWasConnected && !this.messageDom.isConnected) {
+            const liveDom = document.querySelector(`#chat .mes[mesid="${messageId}"]`);
+            if (liveDom !== null) {
+                this.messageDom = liveDom;
+                this.messageReasoningDetailsDom = null;
+                this.messageReasoningContentDom = null;
+                this.messageReasoningHeaderDom = null;
+                this.#writtenText = null;
+            }
         }
 
         // Cache the DOM elements once (re-query child refs if replaced inside messageDom)
@@ -732,11 +756,15 @@ export class ReasoningHandler {
             this.messageDom = document.querySelector(`#chat .mes[mesid="${messageId}"]`);
             if (this.messageDom === null) throw new Error('message dom does not exist');
         }
+        if (this.messageDom.isConnected) {
+            this.#messageDomWasConnected = true;
+        }
         if (this.messageReasoningDetailsDom === null || !this.messageDom.contains(this.messageReasoningDetailsDom)) {
             this.messageReasoningDetailsDom = this.messageDom.querySelector('.mes_reasoning_details');
         }
         if (this.messageReasoningContentDom === null || !this.messageDom.contains(this.messageReasoningContentDom)) {
             this.messageReasoningContentDom = this.messageDom.querySelector('.mes_reasoning');
+            this.#writtenText = null;
         }
         if (this.messageReasoningHeaderDom === null || !this.messageDom.contains(this.messageReasoningHeaderDom)) {
             this.messageReasoningHeaderDom = this.messageDom.querySelector('.mes_reasoning_header_title');

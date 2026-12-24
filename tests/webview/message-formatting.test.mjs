@@ -638,3 +638,221 @@ test('StreamingProcessor deep-clones swipe_info.extra on error and abort paths t
         expect(msg.swipe_info[0].extra.flags).toEqual(['initial']);
     }
 });
+
+test('containerFallback keeps subsequent streaming frames incremental and avoids repeated full reformatting', async () => {
+    const { window, script, load } = await openFrontend();
+    const { createBlockContent } = await load('scripts/tauri/message/block-content.js');
+    const { DOMPurify } = await load('lib.js');
+
+    script.chat.push(message(''));
+    const formatPlan = script.createStreamingBlockPlanFormatter();
+    const content = createBlockContent();
+    const target = window.document.createElement('div');
+    window.document.body.append(target);
+
+    try {
+        // 1. Trigger containerFallback by supplying an openContainer whose headHtml does not match openTags.
+        const resolveCounts = new Map();
+        const makeTrackedEntry = (key, html) => ({
+            key,
+            html: null,
+            resolve() {
+                resolveCounts.set(key, (resolveCounts.get(key) ?? 0) + 1);
+                const fragment = window.document.createDocumentFragment();
+                const holder = window.document.createElement('div');
+                holder.innerHTML = html;
+                fragment.append(...holder.childNodes);
+                return { html: null, fragment };
+            },
+        });
+
+        content.preparePlan(target, {
+            blocks: [makeTrackedEntry('top-0', '<p>Top 0</p>'), makeTrackedEntry('top-1', '<p>Top 1</p>')],
+            openContainer: {
+                headKey: 'mismatch-head',
+                headHtml: '<div class="wrapper-head">Head</div>',
+                openTags: ['section'],
+                children: [makeTrackedEntry('child-0', '<p>Child 0</p>')],
+            },
+        })?.commit();
+
+        expect(resolveCounts.get('top-0')).toBe(1);
+        expect(resolveCounts.get('top-1')).toBe(1);
+        expect(resolveCounts.get('child-0')).toBe(1);
+        expect(content.owns(target)).toBe(true);
+        expect(target.querySelectorAll('p')).toHaveLength(3);
+
+        // Next streaming frame appends a new child: existing top blocks & child-0 must NOT re-resolve.
+        content.preparePlan(target, {
+            blocks: [makeTrackedEntry('top-0', '<p>Top 0</p>'), makeTrackedEntry('top-1', '<p>Top 1</p>')],
+            openContainer: {
+                headKey: 'mismatch-head',
+                headHtml: '<div class="wrapper-head">Head</div>',
+                openTags: ['section'],
+                children: [
+                    makeTrackedEntry('child-0', '<p>Child 0</p>'),
+                    makeTrackedEntry('child-1', '<p>Child 1</p>'),
+                ],
+            },
+        })?.commit();
+
+        expect(resolveCounts.get('top-0')).toBe(1);
+        expect(resolveCounts.get('top-1')).toBe(1);
+        expect(resolveCounts.get('child-0')).toBe(1);
+        expect(resolveCounts.get('child-1')).toBe(1);
+        expect([...target.querySelectorAll('p')].map(node => node.textContent)).toEqual(['Top 0', 'Top 1', 'Child 0', 'Child 1']);
+        expect(target.querySelectorAll('.wrapper-head')).toHaveLength(1);
+
+        // Closing the fallback container must remove both head and flat fallback children with no leftovers.
+        content.preparePlan(target, {
+            blocks: [
+                makeTrackedEntry('top-0', '<p>Top 0</p>'),
+                makeTrackedEntry('top-1', '<p>Top 1</p>'),
+                makeTrackedEntry('final-2', '<p>Final</p>'),
+            ],
+            openContainer: null,
+        })?.commit();
+
+        expect(resolveCounts.get('top-0')).toBe(1);
+        expect(resolveCounts.get('top-1')).toBe(1);
+        expect(target.querySelectorAll('.wrapper-head')).toHaveLength(0);
+        expect([...target.querySelectorAll('p')].map(node => node.textContent)).toEqual(['Top 0', 'Top 1', 'Final']);
+
+        // 2. Fragment-path blocks in createStreamingBlockPlanFormatter promote to cached HTML after tampering,
+        //    so repeated external mutations do not re-run full DOMPurify formatting on unchanged blocks.
+        const tamperTarget = window.document.createElement('div');
+        window.document.body.append(tamperTarget);
+        const tamperContent = createBlockContent();
+        let sanitizeCalls = 0;
+        const origSanitize = DOMPurify.sanitize;
+        DOMPurify.sanitize = function (...args) {
+            sanitizeCalls += 1;
+            return origSanitize.apply(this, args);
+        };
+        try {
+            const stableBlock = '<span class="tag" onclick="bad()">Alpha</span><script>bad()</script>';
+            tamperContent.preparePlan(tamperTarget, formatPlan(`${stableBlock}\n\nTail 1`, 'Alice', false, false, 0))?.commit();
+            expect(tamperTarget.querySelector('script, [onclick]')).toBeNull();
+            expect(tamperTarget.querySelector('span')?.textContent).toBe('Alpha');
+            const afterFirst = sanitizeCalls;
+
+            // First external tamper forces re-materialization and promotes stableBlock into HTML cache.
+            tamperTarget.textContent = 'tampered-1';
+            await Promise.resolve();
+            tamperContent.preparePlan(tamperTarget, formatPlan(`${stableBlock}\n\nTail 2`, 'Alice', false, false, 0))?.commit();
+            expect(tamperTarget.querySelector('script, [onclick]')).toBeNull();
+            expect(tamperTarget.querySelector('span')?.textContent).toBe('Alpha');
+            const afterSecond = sanitizeCalls;
+            expect(afterSecond).toBeGreaterThanOrEqual(afterFirst);
+
+            // Second external tamper reuses cached sanitized HTML for stableBlock (0 extra DOMPurify calls;
+            // plain prose Tail 3 uses plain-safe fast path).
+            tamperTarget.textContent = 'tampered-2';
+            await Promise.resolve();
+            tamperContent.preparePlan(tamperTarget, formatPlan(`${stableBlock}\n\nTail 3`, 'Alice', false, false, 0))?.commit();
+            expect(sanitizeCalls).toBe(afterSecond);
+            expect(tamperTarget.querySelector('script, [onclick]')).toBeNull();
+            expect(tamperTarget.querySelector('span')?.textContent).toBe('Alpha');
+            expect(tamperTarget.textContent).toContain('Tail 3');
+        } finally {
+            DOMPurify.sanitize = origSanitize;
+            tamperTarget.remove();
+        }
+    } finally {
+        target.remove();
+    }
+});
+
+test('ReasoningHandler rebinds when a mounted .mes is detached and remounted while preserving offscreen materializeMessage nodes', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    const { ReasoningHandler, ReasoningState } = await load('scripts/reasoning.js');
+    power_user.reasoning.auto_expand = true;
+
+    script.chat.push(message('Body', { reasoning: 'Initial **thought**' }));
+    await script.printMessages();
+
+    const mountedMes = window.document.querySelector('#chat > .mes[mesid="0"]');
+    expect(mountedMes).not.toBeNull();
+
+    // 1. Offscreen materializeMessage node (never connected yet) must be updated directly
+    //    without being overwritten by the existing connected `#chat .mes[mesid="0"]`.
+    const offscreenMes = mountedMes.cloneNode(true);
+    offscreenMes.querySelector('.mes_reasoning').innerHTML = '';
+    expect(offscreenMes.isConnected).toBe(false);
+    const offscreenHandler = new ReasoningHandler();
+    offscreenHandler.initHandleMessage(offscreenMes);
+    expect(offscreenHandler.messageDom).toBe(offscreenMes);
+    expect(offscreenMes.querySelector('.mes_reasoning strong')?.textContent).toBe('thought');
+
+    // 2. Mounted .mes detached and replaced by a new .mes[mesid="0"] (e.g. virtualized remount):
+    //    handler must detect detachment after mount and rebind to the new live node.
+    const streamHandler = new ReasoningHandler();
+    streamHandler.initHandleMessage(mountedMes);
+    streamHandler.state = ReasoningState.Thinking;
+    streamHandler.reasoning = 'Stream **v1**';
+    streamHandler.updateDom(0);
+    expect(mountedMes.querySelector('.mes_reasoning strong')?.textContent).toBe('v1');
+
+    const replacementMes = mountedMes.cloneNode(true);
+    replacementMes.querySelector('.mes_reasoning').innerHTML = '';
+    mountedMes.replaceWith(replacementMes);
+    expect(mountedMes.isConnected).toBe(false);
+    expect(replacementMes.isConnected).toBe(true);
+
+    // Same text during Thinking must rebind and render into replacementMes.
+    streamHandler.updateDom(0);
+    expect(streamHandler.messageDom).toBe(replacementMes);
+    expect(replacementMes.querySelector('.mes_reasoning strong')?.textContent).toBe('v1');
+
+    // Also verify Done state re-renders unchanged text when the node is remounted again.
+    streamHandler.state = ReasoningState.Done;
+    streamHandler.reasoning = 'Final **thought**';
+    streamHandler.updateDom(0, { final: true });
+    expect(replacementMes.querySelector('.mes_reasoning strong')?.textContent).toBe('thought');
+
+    const secondReplacement = replacementMes.cloneNode(true);
+    secondReplacement.querySelector('.mes_reasoning').innerHTML = '';
+    replacementMes.replaceWith(secondReplacement);
+    streamHandler.updateDom(0);
+    expect(streamHandler.messageDom).toBe(secondReplacement);
+    expect(secondReplacement.querySelector('.mes_reasoning strong')?.textContent).toBe('thought');
+});
+
+test('StreamingProcessor does not touch new chat messages when session is invalidated without targetMessage', async () => {
+    const { script, load } = await openFrontend();
+    const { StreamingProcessor } = await load('scripts/core/streaming-processor.js');
+    const { PromptReasoning } = await load('scripts/reasoning.js');
+
+    const oldMsg = {
+        ...message('Old chat msg', { marker: 'old' }),
+        swipes: ['Old chat msg'],
+        swipe_id: 0,
+        swipe_info: [{ extra: { marker: 'old-swipe' } }],
+    };
+    script.chat.push(oldMsg);
+    await script.printMessages();
+
+    const processor = new StreamingProcessor('normal', false, new Date(), '', new PromptReasoning());
+    processor.messageId = 0;
+    processor.targetMessage = null;
+
+    // Simulate switching to a new chat session where index 0 belongs to a completely different message.
+    const untouchedExtra = { origin: 'new-chat-sentinel' };
+    const newChatMsg = {
+        ...message('New chat msg', { origin: 'new-chat-live-extra' }),
+        swipes: ['New chat msg'],
+        swipe_id: 0,
+        swipe_info: [{ extra: untouchedExtra }],
+    };
+    processor.sessionGuard = { ...processor.sessionGuard, sessionEpoch: processor.sessionGuard.sessionEpoch - 1 };
+    script.chat.splice(0, script.chat.length, newChatMsg);
+
+    expect(processor.abortIfSessionInvalidated()).toBe(true);
+    expect(newChatMsg.swipe_info[0].extra).toBe(untouchedExtra);
+    expect(newChatMsg.swipe_info[0].extra).toEqual({ origin: 'new-chat-sentinel' });
+
+    // Error cleanup after session invalidation must also leave the new chat untouched.
+    await processor.onErrorStreaming();
+    expect(newChatMsg.swipe_info[0].extra).toBe(untouchedExtra);
+    expect(newChatMsg.swipe_info[0].extra).toEqual({ origin: 'new-chat-sentinel' });
+});

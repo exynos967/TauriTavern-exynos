@@ -136,7 +136,7 @@ const getWorldInfoNames = () => Array.isArray(world_names) ? [...world_names] : 
  *   canPerformToolCalls: typeof ToolManager.canPerformToolCalls;
  *   registerDataBankScraper: typeof ScraperManager.registerDataBankScraper;
  *   swipe: Record<string, unknown>;
- *   variables: Record<string, unknown>;
+ *   variables: { local: Record<string, unknown>; global: Record<string, unknown> };
  *   symbols: { ignore: symbol };
  *   constants: { unset: string };
  * } | null}
@@ -329,8 +329,11 @@ export function getContext() {
         macros,
         messageFormatter: MessageFormatter,
         loader,
-        swipe: shared.swipe,
-        variables: shared.variables,
+        swipe: { ...shared.swipe },
+        variables: {
+            local: { ...shared.variables.local },
+            global: { ...shared.variables.global },
+        },
         loadWorldInfo,
         saveWorldInfo,
         reloadWorldInfoEditor: reloadEditor,
@@ -353,8 +356,8 @@ export function getContext() {
         unshallowGroupMembers,
         getExtensionManifest,
         openThirdPartyExtensionMenu,
-        symbols: shared.symbols,
-        constants: shared.constants,
+        symbols: { ...shared.symbols },
+        constants: { ...shared.constants },
     };
 }
 

@@ -648,6 +648,8 @@ export function createStreamingBlockPlanFormatter() {
     let lastPlan = null;
     /** @type {Map<string, string>} */
     let heldHtml = new Map();
+    /** @type {Set<string>} */
+    let heldFragments = new Set();
     /** @type {Map<string, string | null>} */
     let heldListItems = new Map();
     /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
@@ -661,6 +663,7 @@ export function createStreamingBlockPlanFormatter() {
         if (!input) {
             lastMes = mes;
             heldHtml = new Map();
+            heldFragments = new Set();
             heldListItems = new Map();
             heldContainers = new Map();
             lastPlan = { blocks: [], openContainer: null };
@@ -681,6 +684,8 @@ export function createStreamingBlockPlanFormatter() {
 
         /** @type {Map<string, string>} */
         const nextHtml = new Map();
+        /** @type {Set<string>} */
+        const nextFragments = new Set();
         /** @type {Map<string, string | null>} */
         const nextListItems = new Map();
         /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
@@ -693,6 +698,10 @@ export function createStreamingBlockPlanFormatter() {
                 nextHtml.set(rawBlock, cached);
                 return { key: rawBlock, html: cached, resolve: null };
             }
+            const resolvedBeforeAsFragment = heldFragments.has(rawBlock);
+            if (resolvedBeforeAsFragment) {
+                nextFragments.add(rawBlock);
+            }
             return {
                 key: rawBlock,
                 html: null,
@@ -701,9 +710,20 @@ export function createStreamingBlockPlanFormatter() {
                     if (cachedNow !== undefined) {
                         return { html: cachedNow, fragment: null };
                     }
+                    // If a previously fragment-resolved block must be materialized again (e.g. after
+                    // external DOM tampering or a detached remount), promote it into `nextHtml` so
+                    // further fallback frames never re-run Markdown + DOMPurify for unchanged blocks.
+                    if (resolvedBeforeAsFragment) {
+                        const html = finishMessageFormatting(input, rawBlock);
+                        nextHtml.set(rawBlock, html);
+                        nextFragments.delete(rawBlock);
+                        return { html, fragment: null };
+                    }
                     const output = finishStreamingBlockOutput(input, rawBlock);
                     if (output.html !== null) {
                         nextHtml.set(rawBlock, output.html);
+                    } else if (output.fragment !== null) {
+                        nextFragments.add(rawBlock);
                     }
                     return output;
                 },
@@ -781,6 +801,7 @@ export function createStreamingBlockPlanFormatter() {
 
         lastMes = mes;
         heldHtml = nextHtml;
+        heldFragments = nextFragments;
         heldListItems = nextListItems;
         heldContainers = nextContainers;
         lastPlan = { blocks: topEntries, openContainer };

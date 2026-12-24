@@ -200,3 +200,103 @@ test('bounded chat keeps followingTail and stays pinned to bottom when above-vie
         style.remove();
     }
 });
+
+test('upward scroll within the same visible range after a programmatic scroll during active scrolling clears followingTail and does not snap back', async () => {
+    const messages = Array.from({ length: 12 }, (_, id) => ({ mes: `msg-${id}`, height: id === 11 ? 900 : 250 }));
+    const style = document.createElement('style');
+    style.textContent = '#chat[data-tt-chat-surface="bounded"] > tt-chat-spacer { display: block; flex-shrink: 0; }';
+    document.head.append(style);
+    const root = document.createElement('div');
+    root.id = 'chat';
+    root.style.cssText = 'width: 800px; height: 700px; overflow-y: scroll';
+    document.body.append(root);
+
+    const domAdapter = createChatDomAdapter({
+        root,
+        guardUnauthorizedMutations: false,
+        onUnauthorizedMutation(error) { throw error; },
+    });
+    const scrollAdapter = createChatScrollAdapter(root);
+    const controller = createChatSurfaceController({
+        getMessages: () => messages,
+        materializeMessage({ message, messageId }) {
+            const element = document.createElement('div');
+            element.className = 'mes';
+            element.setAttribute('mesid', String(messageId));
+            element.style.height = `${message.height}px`;
+            element.innerHTML = '<div class="mes_text"></div>';
+            element.firstElementChild.textContent = message.mes;
+            return element;
+        },
+        domAdapter,
+        scrollAdapter,
+        participantRegistry: createChatSurfaceParticipantRegistry(),
+    });
+    /** @type {any} */
+    let activeVirtualizer = null;
+    const bounded = createBoundedChatSurface({
+        controller,
+        domAdapter,
+        getMessages: () => messages,
+        createVirtualAdapter: options => createTanStackVirtualAdapter({
+            ...options,
+            virtualCore: {
+                ...libs,
+                Virtualizer: class extends libs.Virtualizer {
+                    constructor(opts) {
+                        super(opts);
+                        activeVirtualizer = this;
+                    }
+                },
+            },
+        }),
+        onProjectionCommitted() {},
+        onFault(error) { throw error; },
+    });
+
+    const settleFrames = async () => {
+        for (let i = 0; i < 4; i++) await nextFrame();
+    };
+
+    try {
+        controller.configureRuntimeAdmission({ mode: 'managed' });
+        bounded.open({ messages });
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+
+        const bottom = Math.max(0, root.scrollHeight - root.clientHeight);
+        expect(Math.abs(root.scrollTop - bottom)).toBeLessThanOrEqual(5);
+
+        // Start an active scroll near the bottom so `isScrolling` is already true while staying at end.
+        root.scrollTop = Math.max(0, bottom - 4);
+        root.dispatchEvent(new Event('scroll'));
+        expect(activeVirtualizer.isScrolling).toBe(true);
+        const rangeBefore = { ...activeVirtualizer.range };
+
+        // Trigger a programmatic scroll back to the bottom while `isScrolling` is already true
+        // and the visible range does not change (so TanStack maybeNotify skips onChange(sync=true)).
+        activeVirtualizer._scrollToOffset(bottom, { adjustments: undefined, behavior: 'auto' });
+        root.dispatchEvent(new Event('scroll'));
+        expect(activeVirtualizer.isScrolling).toBe(true);
+        expect(activeVirtualizer.range).toEqual(rangeBefore);
+
+        // User scrolls upward beyond the end threshold while remaining within the exact same visible range.
+        const upwardTarget = Math.max(0, bottom - 150);
+        root.scrollTop = upwardTarget;
+        root.dispatchEvent(new Event('scroll'));
+        expect(activeVirtualizer.range).toEqual(rangeBefore);
+
+        // Scroll ends: pendingProgrammaticOffset must already be cleared so followingTail turns false
+        // and the user stays at upwardTarget instead of snapping back to bottom.
+        root.dispatchEvent(new Event('scrollend'));
+        expect(bounded.snapshot().followingTail).toBe(false);
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(Math.abs(root.scrollTop - upwardTarget)).toBeLessThan(2);
+    } finally {
+        bounded.dispose();
+        domAdapter.dispose();
+        root.remove();
+        style.remove();
+    }
+});
