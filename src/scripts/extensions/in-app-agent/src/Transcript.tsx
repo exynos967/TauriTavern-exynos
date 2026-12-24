@@ -349,9 +349,8 @@ export function Transcript({ snapshot, controller, actions, visible }: {
     const expectedAdjustedScrollTop = useRef<number | null>(null);
     const [expandOverride, setExpandOverride] = useState<ReadonlyMap<string, boolean>>(new Map());
     const [runHeights, setRunHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
-    const [viewport, setViewport] = useState<TranscriptViewport>({
-        scrollTop: 0, viewportHeight: 600, gapPx: 0, leadingOffsetPx: 0, pinnedToBottom: true, anchorRunId: null,
-    });
+    const [viewport, setViewport] = useState<TranscriptViewport>({ scrollTop: 0, viewportHeight: 600, gapPx: 0, leadingOffsetPx: 0, pinnedToBottom: true, anchorRunId: null });
+    const layoutRef = useRef({ viewport, runHeights });
     const toggle = useCallback((runId: string, expanded: boolean) => setExpandOverride(prev => new Map(prev).set(runId, !expanded)), []);
     const derive = useMemo(() => createRunDerivation(), []);
     const held = useMemo(() => derive(snapshot.messages), [derive, snapshot.messages]);
@@ -387,9 +386,13 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                 }
             }
             if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
-                if (!following.current && !anchor.current && !scrollAnchor.current) scrollAnchor.current = captureVisibleRunAnchor(root);
-                setViewport(prev => syncViewportLayout(root, prev));
-                setRunHeights(prev => mergeMeasuredRunHeights(root, prev));
+                const { viewport: prevVp, runHeights: prevHeights } = layoutRef.current;
+                const nextVp = syncViewportLayout(root, prevVp), nextHeights = mergeMeasuredRunHeights(root, prevHeights);
+                if (nextVp !== prevVp || nextHeights !== prevHeights) {
+                    if (!following.current && !anchor.current && !scrollAnchor.current) scrollAnchor.current = captureVisibleRunAnchor(root);
+                    if (nextVp !== prevVp) setViewport(prev => prev === prevVp ? nextVp : syncViewportLayout(root, prev));
+                    if (nextHeights !== prevHeights) setRunHeights(prev => prev === prevHeights ? nextHeights : mergeMeasuredRunHeights(root, prev));
+                }
             }
             if (!sizeChanged || !following.current || frame) return;
             frame = requestAnimationFrame(() => { frame = 0; if (following.current) root.scrollTop = 16_000_000; });
@@ -419,10 +422,16 @@ export function Transcript({ snapshot, controller, actions, visible }: {
             if (restoreVisibleRunAnchor(root, saved)) expectedAdjustedScrollTop.current = root.scrollTop;
         }
     }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end, windowSlice.topSpacer, windowSlice.bottomSpacer]);
+    useLayoutEffect(() => {
+        layoutRef.current = { viewport, runHeights };
+        if (!scrollAnchor.current || anchor.current) return;
+        const root = scroller.current, saved = scrollAnchor.current; scrollAnchor.current = null;
+        if (root && visible && !following.current && restoreVisibleRunAnchor(root, saved)) expectedAdjustedScrollTop.current = root.scrollTop;
+    }, [viewport, runHeights, visible]);
     async function loadOlder() {
         const root = scroller.current;
         const captured = root ? capturePagingAnchor(root, snapshot.messages[0]?.seq ?? 0) : null;
-        if (captured) anchor.current = captured;
+        if (captured) { anchor.current = captured; scrollAnchor.current = null; }
         following.current = false; setLoadingOlder(true); setPageError(null);
         const layout = root ? measureTranscriptLayout(root) : { gapPx: 0, leadingOffsetPx: 0 };
         setViewport(prev => ({
@@ -456,7 +465,7 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                     if (Math.abs(root.scrollTop - expected) < 0.5) return;
                 }
                 const nextFollowing = root.scrollHeight - root.clientHeight - root.scrollTop < 40;
-                following.current = nextFollowing;
+                following.current = nextFollowing; scrollAnchor.current = null;
                 setAway(prev => prev === !nextFollowing ? prev : !nextFollowing);
                 if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
                     const nextViewport = nextViewportOnScroll(root, runIds, runHeights, viewport, windowSlice, nextFollowing);
@@ -482,7 +491,7 @@ export function Transcript({ snapshot, controller, actions, visible }: {
             </div>
         </div>
         {away && <button type="button" className="ttia-latest" onClick={() => {
-            following.current = true; setAway(false);
+            following.current = true; scrollAnchor.current = null; setAway(false);
             setViewport(prev => ({ ...prev, pinnedToBottom: true, anchorRunId: null }));
             scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
         }}><Icon name="arrow-down" />{tr('latest')}</button>}
