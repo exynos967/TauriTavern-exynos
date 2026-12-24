@@ -6,8 +6,13 @@ import {
     TT_SYNC_SERVERS_CHANGED_EVENT,
 } from './constants.js';
 import { formatBytes, formatTimestamp } from './formatters.js';
-import { ensureStylesheet } from '../panel-popup.js';
 import { resolveSyncJobEventAction, syncFailureRequiresReload } from './sync-job-events.js';
+import {
+    isSyncReloadCommitted,
+    markSyncReloadCommitted,
+    prepareAndReloadAfterSync,
+    setRemoteSyncReloadPending,
+} from './sync-reload-state.js';
 
 const SYNC_STYLE_ID = 'tauritavern-sync-style';
 
@@ -39,113 +44,185 @@ async function handleSyncJobEvent(payload) {
     const action = resolveSyncJobEventAction(payload);
 
     if (action.type === 'progress') {
+        if (payload?.job?.origin?.type === 'remote_request') {
+            setRemoteSyncReloadPending(true);
+        }
         updateSyncProgress(action.title, action.payload);
         return;
     }
 
     if (action.type === 'report') {
+        // Only inbound LAN requests produce reports here. The report handler
+        // commits the reload synchronously before opening any dialog.
         await showSyncReportResult(action.report);
         return;
     }
 }
 
-export async function showSyncReportResult(report) {
+export async function showSyncReportResult(report, {
+    showLanCompleted = showLanSyncCompleted,
+    showTtCompleted = showTtSyncCompleted,
+    closeProgress = closeSyncProgressPopup,
+    loadErrorPopup = () => import('./popup-utils.js'),
+} = {}) {
     const result = report?.result;
+    const isRemoteRequest = report?.job?.origin?.type === 'remote_request';
+    const clearUncommittedRemotePull = () => {
+        if (isRemoteRequest && !isSyncReloadCommitted()) {
+            setRemoteSyncReloadPending(false);
+        }
+    };
+
     if (!result || result.status === 'remote_request_accepted') {
+        clearUncommittedRemotePull();
         return;
     }
 
     if (result.status === 'failed') {
         const shouldReload = syncFailureRequiresReload(result);
-        if (report?.job?.endpoint?.type === 'remote_server') {
-            window.dispatchEvent(new Event(TT_SYNC_SERVERS_CHANGED_EVENT));
-        }
-        await closeSyncProgressPopup();
-        const { showErrorPopup } = await import('./popup-utils.js');
-        await showErrorPopup(result.message || 'Sync failed.');
         if (shouldReload) {
-            window.location.reload();
+            markSyncReloadCommitted();
+        } else {
+            clearUncommittedRemotePull();
+        }
+        try {
+            if (report?.job?.endpoint?.type === 'remote_server') {
+                window.dispatchEvent(new Event(TT_SYNC_SERVERS_CHANGED_EVENT));
+            }
+            await closeProgress();
+            const { showErrorPopup } = await loadErrorPopup();
+            await showErrorPopup(result.message || 'Sync failed.');
+        } finally {
+            if (shouldReload) {
+                prepareAndReloadAfterSync();
+            }
         }
         return;
     }
 
     if (result.status !== 'completed') {
+        clearUncommittedRemotePull();
         return;
     }
 
     const summary = result.summary;
     if (!summary) {
+        if (report?.job?.endpoint?.type === 'lan_peer' || isRemoteRequest) {
+            await showLanCompleted({ files_total: 0, bytes_total: 0, files_deleted: 0 });
+        } else if (
+            report?.job?.endpoint?.type === 'remote_server'
+            && report?.job?.intent !== 'replicate_local_to_remote'
+        ) {
+            await showTtCompleted(
+                { direction: 'Pull', files_total: 0, bytes_total: 0, files_deleted: 0 },
+                { isRemoteRequest },
+            );
+        } else {
+            clearUncommittedRemotePull();
+        }
         return;
     }
 
     if (report?.job?.endpoint?.type === 'lan_peer') {
-        await showLanSyncCompleted(summary);
+        await showLanCompleted(summary);
         return;
     }
 
     if (report?.job?.endpoint?.type === 'remote_server') {
-        await showTtSyncCompleted({
+        await showTtCompleted({
             direction: report?.job?.intent === 'replicate_local_to_remote' ? 'Push' : 'Pull',
             ...summary,
+        }, { isRemoteRequest });
+        if (!isSyncReloadCommitted()) {
+            clearUncommittedRemotePull();
+        }
+        return;
+    }
+
+    if (isRemoteRequest) {
+        markSyncReloadCommitted();
+        await showLanCompleted(summary);
+        return;
+    }
+
+    clearUncommittedRemotePull();
+}
+
+export async function showLanSyncCompleted(payload, {
+    closeProgress = closeSyncProgressPopup,
+    loadPopup = () => import('../../../popup.js'),
+    prepareReload = prepareAndReloadAfterSync,
+} = {}) {
+    markSyncReloadCommitted();
+    try {
+        await closeProgress();
+        const { callGenericPopup, POPUP_TYPE } = await loadPopup();
+
+        const files = payload.files_total;
+        const bytes = payload.bytes_total;
+        const deleted = payload.files_deleted;
+        const message = [
+            translate('LAN Sync completed.'),
+            t`Files: ${files}`,
+            typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
+            t`Bytes: ${formatBytes(bytes)}`,
+            '',
+            translate('The app will now reload to refresh data.'),
+        ].filter(Boolean).join('\n');
+        await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
+            okButton: translate('OK'),
+            allowVerticalScrolling: true,
+            wide: false,
+            large: false,
         });
+    } finally {
+        prepareReload();
     }
 }
 
-async function showLanSyncCompleted(payload) {
-    await closeSyncProgressPopup();
-    const { callGenericPopup, POPUP_TYPE } = await import('../../../popup.js');
+export async function showTtSyncCompleted(payload, {
+    isRemoteRequest = false,
+    closeProgress = closeSyncProgressPopup,
+    loadPopup = () => import('../../../popup.js'),
+    prepareReload = prepareAndReloadAfterSync,
+} = {}) {
+    const shouldReload = payload.direction === 'Pull';
+    if (shouldReload) {
+        markSyncReloadCommitted();
+    }
+    try {
+        await closeProgress();
+        const { callGenericPopup, POPUP_TYPE } = await loadPopup();
+        window.dispatchEvent(new Event(TT_SYNC_SERVERS_CHANGED_EVENT));
 
-    const files = payload.files_total;
-    const bytes = payload.bytes_total;
-    const deleted = payload.files_deleted;
-    const message = [
-        translate('LAN Sync completed.'),
-        t`Files: ${files}`,
-        typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
-        t`Bytes: ${formatBytes(bytes)}`,
-        '',
-        translate('The app will now reload to refresh data.'),
-    ].filter(Boolean).join('\n');
-    await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
-        okButton: translate('OK'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
+        const files = payload.files_total;
+        const bytes = payload.bytes_total;
+        const deleted = payload.files_deleted;
+        const direction = payload.direction === 'Push' ? translate('Push') : translate('Pull');
 
-    window.location.reload();
-}
+        const message = [
+            t`TT-Sync ${direction} completed.`,
+            t`Files: ${files}`,
+            typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
+            t`Bytes: ${formatBytes(bytes)}`,
+            payload.direction === 'Pull' ? '' : null,
+            payload.direction === 'Pull'
+                ? translate('The app will now reload to refresh data.')
+                : null,
+        ].filter(Boolean).join('\n');
 
-async function showTtSyncCompleted(payload) {
-    await closeSyncProgressPopup();
-    const { callGenericPopup, POPUP_TYPE } = await import('../../../popup.js');
-    window.dispatchEvent(new Event(TT_SYNC_SERVERS_CHANGED_EVENT));
-
-    const files = payload.files_total;
-    const bytes = payload.bytes_total;
-    const deleted = payload.files_deleted;
-    const direction = payload.direction === 'Push' ? translate('Push') : translate('Pull');
-
-    const message = [
-        t`TT-Sync ${direction} completed.`,
-        t`Files: ${files}`,
-        typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
-        t`Bytes: ${formatBytes(bytes)}`,
-        payload.direction === 'Pull' ? '' : null,
-        payload.direction === 'Pull'
-            ? translate('The app will now reload to refresh data.')
-            : null,
-    ].filter(Boolean).join('\n');
-
-    await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
-        okButton: translate('OK'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
-
-    if (payload.direction === 'Pull') {
-        window.location.reload();
+        await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
+            okButton: translate('OK'),
+            allowVerticalScrolling: true,
+            wide: false,
+            large: false,
+        });
+    } finally {
+        if (shouldReload) {
+            prepareReload();
+        } else if (isRemoteRequest && !isSyncReloadCommitted()) {
+            setRemoteSyncReloadPending(false);
+        }
     }
 }
 
@@ -204,6 +281,7 @@ async function ensureSyncProgressPopup() {
     }
 
     syncProgressOpening = (async () => {
+        const { ensureStylesheet } = await import('../panel-popup.js');
         ensureStylesheet(SYNC_STYLE_ID, new URL('./sync-app.css', import.meta.url).href);
         const { Popup, POPUP_TYPE } = await import('../../../popup.js');
         const bundle = await import(new URL('../dist/sync.bundle.js', import.meta.url).href);

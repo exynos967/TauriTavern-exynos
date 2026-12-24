@@ -23,6 +23,13 @@ import { getChatSurfaceParticipantRegistry } from '../tauri/main/services/chat-s
 import { hostInvoke } from './tauri/host-invoke.js';
 import { mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
 import * as extensionsIpc from './tauri/ipc/extensions-ipc.js';
+import {
+    deleteExtensionStoreNamespace,
+    isProtectedExtensionSettingsKey,
+    isProtectedExtensionStoreNamespace,
+    listExtensionStoreNamespaces,
+    readMatchingExtensionSettingsEntry,
+} from './tauri/setting/extension-storage.js';
 
 export {
     getContext,
@@ -402,6 +409,8 @@ export const extension_settings = {
         replace_last_message_by_default: false,
     },
 };
+
+export const BUILTIN_EXTENSION_SETTINGS_KEYS = Object.freeze(new Set(Object.keys(extension_settings)));
 
 export function showHideExtensionsMenu() {
     // Get the number of menu items that are not hidden
@@ -1897,15 +1906,36 @@ async function onDeleteClick() {
     }
 
     const hasCleanHook = hasExtensionHook(extensionName, 'clean');
+    const matchingSettings = readMatchingExtensionSettingsEntry(extension_settings, extensionName, BUILTIN_EXTENSION_SETTINGS_KEYS);
+    let matchingStore = null;
+    try {
+        matchingStore = (await listExtensionStoreNamespaces()).entries.find(entry => entry.namespace === extensionName) ?? null;
+    } catch (error) {
+        console.warn(`Could not inspect extension store data for ${extensionName}:`, error);
+    }
 
     /** @type {import('./popup.js').CustomPopupInput[]} */
-    const customInputs = hasCleanHook ? [{ id: 'extension_delete_cleanup', label: t`Also clean up extension data`, defaultState: false }] : null;
+    const customInputs = [];
+    if (hasCleanHook) customInputs.push({ id: 'extension_delete_cleanup', label: t`Also clean up extension data`, defaultState: false });
+    if (matchingSettings && !isProtectedExtensionSettingsKey(extensionName, BUILTIN_EXTENSION_SETTINGS_KEYS)) {
+        customInputs.push({ id: 'extension_delete_settings_key', label: t`Also delete matching settings "{name}" ({size} B)`.replace('{name}', extensionName).replace('{size}', String(matchingSettings.bytes)), defaultState: false });
+    }
+    if (matchingStore && !isProtectedExtensionStoreNamespace(extensionName)) {
+        customInputs.push({ id: 'extension_delete_store_namespace', label: t`Also delete matching extension store "{name}" ({size} B)`.replace('{name}', extensionName).replace('{size}', String(matchingStore.totalBytes)), defaultState: false });
+    }
 
-    const popup = new Popup(t`Are you sure you want to delete ${escapeHtml(extensionName)}?`, POPUP_TYPE.CONFIRM, '', { customInputs });
+    const popup = new Popup(t`Are you sure you want to delete ${escapeHtml(extensionName)}?`, POPUP_TYPE.CONFIRM, '', { customInputs: customInputs.length > 0 ? customInputs : null });
     const confirmation = await popup.show();
     if (confirmation === POPUP_RESULT.AFFIRMATIVE) {
         const shouldClean = hasCleanHook && Boolean(popup.inputResults?.get('extension_delete_cleanup'));
-        await deleteExtension(extensionName, shouldClean);
+        try {
+            await deleteExtension(extensionName, shouldClean, {
+                deleteSettingsKey: Boolean(popup.inputResults?.get('extension_delete_settings_key')),
+                deleteStoreNamespace: Boolean(popup.inputResults?.get('extension_delete_store_namespace')),
+            });
+        } catch (error) {
+            toastr.error(toUserFacingErrorText(error), t`Extension deletion failed`);
+        }
     }
 }
 
@@ -2060,7 +2090,7 @@ async function moveExtension(extensionName, source, destination) {
  * @param {string} extensionName Extension name to delete
  * @param {boolean} [shouldClean=false] Whether to also run the 'clean' hook before deleting
  */
-export async function deleteExtension(extensionName, shouldClean = false) {
+export async function deleteExtension(extensionName, shouldClean = false, cleanupOptions = {}) {
     const fullExtensionName = thirdPartyName(extensionName);
 
     if (shouldClean) {
@@ -2076,8 +2106,40 @@ export async function deleteExtension(extensionName, shouldClean = false) {
         return false;
     }
 
+    const disabledExtensionsBefore = [...extension_settings.disabledExtensions];
+    const settingsKeyExists = Object.hasOwn(extension_settings, extensionName);
+    const settingsKeyBefore = extension_settings[extensionName];
+    extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(name => name !== fullExtensionName);
+    if (cleanupOptions.deleteSettingsKey && !isProtectedExtensionSettingsKey(extensionName, BUILTIN_EXTENSION_SETTINGS_KEYS)) {
+        delete extension_settings[extensionName];
+    }
     // Delete or clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    try {
+        const saved = await saveSettings();
+        if (saved === false) throw new Error('Settings save was rejected.');
+    } catch (error) {
+        extension_settings.disabledExtensions = disabledExtensionsBefore;
+        if (settingsKeyExists) extension_settings[extensionName] = settingsKeyBefore;
+        else delete extension_settings[extensionName];
+        toastr.error(
+            t`The extension files were deleted, but settings could not be saved. Its extension store data was not deleted. Reload the app, then check or clean it in Extension Data.`,
+            t`Extension deletion partially completed`,
+        );
+        return false;
+    }
+
+    if (cleanupOptions.deleteStoreNamespace && !isProtectedExtensionStoreNamespace(extensionName)) {
+        try {
+            const deleted = await deleteExtensionStoreNamespace(extensionName);
+            if (!deleted) throw new Error('Namespace was not found.');
+        } catch {
+            toastr.error(
+                t`The extension and its settings were deleted, but its extension store data could not be deleted. You can clean it later from Extension Data.`,
+                t`Extension deletion partially completed`,
+            );
+            return false;
+        }
+    }
 
     toastr.success(t`Extension ${extensionName} deleted`);
     delay(1000).then(() => location.reload());

@@ -38,6 +38,8 @@ const SETTINGS_RELOAD_SCOPES = new Set([
  *   cancelPendingWorldInfoSettingsSave?: (() => void) | undefined;
  *   cancelDebouncedChatSave: () => void;
  *   cancelDebouncedMetadataSave?: (() => void) | undefined;
+ *   markActiveChatRevisionSupersededBySync?: (() => void) | undefined;
+ *   isPageReloadPending?: (() => boolean) | undefined;
  *   getSettings: () => Promise<unknown>;
  *   getCharacters: () => Promise<unknown>;
  *   reloadCurrentChat: () => Promise<unknown>;
@@ -122,6 +124,8 @@ export function installSyncAppliedReconciler(deps) {
         cancelPendingWorldInfoSettingsSave,
         cancelDebouncedChatSave,
         cancelDebouncedMetadataSave,
+        markActiveChatRevisionSupersededBySync,
+        isPageReloadPending = () => false,
         getSettings,
         getCharacters,
         reloadCurrentChat,
@@ -162,12 +166,15 @@ export function installSyncAppliedReconciler(deps) {
     };
 
     /** @param {SyncAppliedReloadPlan} plan */
-    const cancelAffectedDebouncers = (plan) => {
+    const invalidateAffectedSaves = (plan) => {
         if (plan.reloadSettings) {
             cancelSettingsDebouncers();
         }
         if (plan.reloadChats) {
             cancelChatDebouncers();
+            if (!isBusyGenerating()) {
+                markActiveChatRevisionSupersededBySync?.();
+            }
         }
     };
 
@@ -201,18 +208,26 @@ export function installSyncAppliedReconciler(deps) {
         return current;
     };
 
-    const runDeferredChatReloadIfReady = async () => {
-        deferredRunQueued = false;
-        if (disposed || !pendingPostSyncChatReload || isBusyGenerating()) {
-            return;
-        }
-
+    /** @param {string} stage */
+    const reloadSyncedChat = async (stage, invalidatedThisTick = false) => {
         pendingPostSyncChatReload = false;
         try {
-            cancelChatDebouncers();
-            await reloadCurrentChat();
+            if (!invalidatedThisTick) {
+                cancelChatDebouncers();
+                markActiveChatRevisionSupersededBySync?.();
+            }
+            if (!isPageReloadPending()) {
+                await reloadCurrentChat();
+            }
         } catch (error) {
-            onError(error, 'deferred_chat_reload');
+            onError(error, stage);
+        }
+    };
+
+    const runDeferredChatReloadIfReady = async () => {
+        deferredRunQueued = false;
+        if (!disposed && pendingPostSyncChatReload && !isBusyGenerating()) {
+            await reloadSyncedChat('deferred_chat_reload');
         }
     };
 
@@ -266,7 +281,12 @@ export function installSyncAppliedReconciler(deps) {
         // Keep defensive cancellation right before actual reload passes whenever an async
         // boundary elapsed after `onEventReceived` cancelled on arrival.
         if (!cancelledOnArrivalTick) {
-            cancelAffectedDebouncers(plan);
+            invalidateAffectedSaves(plan);
+        }
+        // A full reload owns the new snapshot. Refreshing revisions here would
+        // authorize writes from extensions still holding the previous settings.
+        if (isPageReloadPending()) {
+            return;
         }
 
         let didAsyncStage = false;
@@ -280,7 +300,7 @@ export function installSyncAppliedReconciler(deps) {
             }
         }
 
-        if (plan.reloadCharacters && !disposed) {
+        if (plan.reloadCharacters && !disposed && !isPageReloadPending()) {
             didAsyncStage = true;
             try {
                 await getCharacters();
@@ -295,15 +315,7 @@ export function installSyncAppliedReconciler(deps) {
                 return;
             }
 
-            pendingPostSyncChatReload = false;
-            if (didAsyncStage || !cancelledOnArrivalTick || !plan.reloadChats) {
-                cancelChatDebouncers();
-            }
-            try {
-                await reloadCurrentChat();
-            } catch (error) {
-                onError(error, 'chats');
-            }
+            await reloadSyncedChat('chats', plan.reloadChats && !didAsyncStage);
         }
     });
 
@@ -316,7 +328,7 @@ export function installSyncAppliedReconciler(deps) {
                 if (disposed) {
                     return;
                 }
-                cancelAffectedDebouncers(classifySyncAppliedScopes(payload));
+                invalidateAffectedSaves(classifySyncAppliedScopes(payload));
                 synchronouslyCancelledPayloads.add(payload);
                 queueMicrotask(() => {
                     synchronouslyCancelledPayloads.delete(payload);

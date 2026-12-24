@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
 import { assertMountElement, assertTranslator, mountStrictRoot } from '../../ui/mount';
 import { formatBytes } from '../format-bytes.js';
@@ -13,27 +13,34 @@ export type WebStorageSnapshot = {
         entries: { key: string; bytes: number }[];
     };
     databases: string[];
+    extensionData?: {
+        extensionSettings: { totalBytes: number; entries: { key: string; bytes: number; itemCount: number | null; itemKind: string | null }[] };
+        extensionStore: { totalBytes: number; entries: { namespace: string; totalBytes: number; jsonEntries: number; blobEntries: number }[] };
+    };
 };
 
 export type WebStorageSelection = {
     localStorageKeys: string[];
     databases: string[];
 };
+export type ExtensionDataSelection = { extensionSettingsKeys: string[]; extensionStoreNamespaces: string[] };
 
 export type WebStorageMountOptions = {
     snapshot: WebStorageSnapshot;
     actions: {
         cleanUp: (selection: WebStorageSelection) => Promise<unknown>;
         copyText: (text: string) => Promise<unknown>;
+        cleanUpExtensionData?: (selection: ExtensionDataSelection) => Promise<unknown>;
     };
     tr: WebStorageTranslate;
+    initialTab?: 'web-storage' | 'extension-data';
 };
 
 export type WebStorageHandle = {
     unmount: () => void;
 };
 
-type ListItem = { id: string; label: string; size?: string };
+type ListItem = { id: string; label: string; size?: string; meta?: string };
 
 const EXTENSION_STORE_DOCS_URL = 'https://github.com/Darkatse/TauriTavern/blob/main/docs/API/Extension.md';
 
@@ -116,7 +123,7 @@ type SelectableListProps = {
 
 function SelectableList({ items, selected, tr, onChange }: SelectableListProps) {
     const selectAllRef = useRef<HTMLInputElement>(null);
-    const allSelected = items.length > 0 && selected.size === items.length;
+    const allSelected = items.length > 0 && items.every(item => selected.has(item.id));
     const someSelected = selected.size > 0 && !allSelected;
 
     useLayoutEffect(() => {
@@ -136,7 +143,12 @@ function SelectableList({ items, selected, tr, onChange }: SelectableListProps) 
                     ref={selectAllRef}
                     type="checkbox"
                     checked={allSelected}
-                    onChange={event => onChange(new Set(event.target.checked ? items.map(item => item.id) : []))}
+                    onChange={event => {
+                        const visibleIds = new Set(items.map(item => item.id));
+                        const next = new Set([...selected].filter(id => !visibleIds.has(id)));
+                        if (event.target.checked) items.forEach(item => next.add(item.id));
+                        onChange(next);
+                    }}
                 />
                 <span className="tt-web-storage-item-name">{tr('Select All')}</span>
             </label>
@@ -148,6 +160,7 @@ function SelectableList({ items, selected, tr, onChange }: SelectableListProps) 
                         onChange={event => onChange(toggled(selected, item.id, event.target.checked))}
                     />
                     <span className="tt-web-storage-item-name">{item.label}</span>
+                    {item.meta && <small className="tt-web-storage-item-meta">{item.meta}</small>}
                     {item.size && <span className="tt-web-storage-item-size">{item.size}</span>}
                 </label>
             ))}
@@ -173,9 +186,15 @@ function StorageGroup({ title, technicalName, children }: GroupProps) {
     );
 }
 
-function WebStorageApp({ snapshot, actions, tr }: WebStorageMountOptions) {
+function WebStorageApp({ snapshot, actions, tr, initialTab = 'web-storage' }: WebStorageMountOptions) {
+    const webStorageTabRef = useRef<HTMLButtonElement>(null);
+    const extensionDataTabRef = useRef<HTMLButtonElement>(null);
     const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
     const [selectedDatabases, setSelectedDatabases] = useState<ReadonlySet<string>>(() => new Set());
+    const [selectedSettings, setSelectedSettings] = useState<ReadonlySet<string>>(() => new Set());
+    const [selectedNamespaces, setSelectedNamespaces] = useState<ReadonlySet<string>>(() => new Set());
+    const [tab, setTab] = useState<'web-storage' | 'extension-data'>(initialTab);
+    const [filter, setFilter] = useState('');
     const [busy, setBusy] = useState(false);
     const usage = snapshot.localStorage;
     const usedRatio = Math.min(usage.usedBytes / usage.quotaBytes, 1);
@@ -188,6 +207,27 @@ function WebStorageApp({ snapshot, actions, tr }: WebStorageMountOptions) {
         (sum, entry) => selectedKeys.has(entry.key) ? sum + entry.bytes : sum,
         0,
     );
+    const extensionData = snapshot.extensionData;
+    const tabs = ['web-storage', 'extension-data'] as const;
+    function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>): void {
+        const currentIndex = tabs.indexOf(tab);
+        let nextTab: typeof tabs[number] | undefined;
+        if (event.key === 'ArrowRight') nextTab = tabs[(currentIndex + 1) % tabs.length];
+        if (event.key === 'ArrowLeft') nextTab = tabs[(currentIndex + tabs.length - 1) % tabs.length];
+        if (event.key === 'Home') nextTab = tabs[0];
+        if (event.key === 'End') nextTab = tabs[tabs.length - 1];
+        if (!nextTab) return;
+        event.preventDefault();
+        setTab(nextTab);
+        (nextTab === 'web-storage' ? webStorageTabRef : extensionDataTabRef).current?.focus();
+    }
+    const extensionEntries = extensionData?.extensionSettings.entries ?? [];
+    const namespaceEntries = extensionData?.extensionStore.entries ?? [];
+    const visibleSettings = extensionEntries.filter(entry => entry.key.toLowerCase().includes(filter.toLowerCase()));
+    const visibleNamespaces = namespaceEntries.filter(entry => entry.namespace.toLowerCase().includes(filter.toLowerCase()));
+    const extensionSelectedCount = selectedSettings.size + selectedNamespaces.size;
+    const extensionSelectedBytes = extensionEntries.reduce((sum, entry) => selectedSettings.has(entry.key) ? sum + entry.bytes : sum, 0) +
+        namespaceEntries.reduce((sum, entry) => selectedNamespaces.has(entry.namespace) ? sum + entry.totalBytes : sum, 0);
     const selectionText = selectedCount === 0
         ? tr('Please select the items to delete.')
         : (selectedBytes > 0
@@ -208,64 +248,102 @@ function WebStorageApp({ snapshot, actions, tr }: WebStorageMountOptions) {
         }
     }
 
+    async function cleanUpExtensionData(): Promise<void> {
+        if (!actions.cleanUpExtensionData) return;
+        setBusy(true);
+        try {
+            await actions.cleanUpExtensionData({
+                extensionSettingsKeys: extensionEntries.filter(entry => selectedSettings.has(entry.key)).map(entry => entry.key),
+                extensionStoreNamespaces: namespaceEntries.filter(entry => selectedNamespaces.has(entry.namespace)).map(entry => entry.namespace),
+            });
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    const activeContent = tab === 'extension-data' && extensionData ? <>
+        <label className="tt-web-storage-filter">{tr('Filter by key or namespace')}
+            <input className="text_pole" value={filter} onChange={event => setFilter(event.target.value)} />
+        </label>
+        <StorageGroup title={tr('Extension Settings')} technicalName="extension_settings">
+            <small className="tt-web-storage-total">{tr('Total: {size}').replace('{size}', formatBytes(extensionData.extensionSettings.totalBytes))}</small>
+            <SelectableList items={visibleSettings.map(entry => ({ id: entry.key, label: entry.key, size: formatBytes(entry.bytes), ...(entry.itemCount === null ? {} : { meta: `${entry.itemCount} ${tr(entry.itemKind === 'keys' ? 'keys' : 'items')}` }) }))} selected={selectedSettings} tr={tr} onChange={setSelectedSettings} />
+        </StorageGroup>
+        <StorageGroup title={tr('Extension Store')} technicalName="extension_store">
+            <small className="tt-web-storage-total">{tr('Total: {size}').replace('{size}', formatBytes(extensionData.extensionStore.totalBytes))}</small>
+            <SelectableList items={visibleNamespaces.map(entry => ({ id: entry.namespace, label: entry.namespace, size: formatBytes(entry.totalBytes), meta: `${entry.jsonEntries} JSON · ${entry.blobEntries} blobs` }))} selected={selectedNamespaces} tr={tr} onChange={setSelectedNamespaces} />
+        </StorageGroup>
+        <small className="tt-web-storage-note">{tr('Built-in core settings and TauriTavern internal namespaces are protected and hidden. Deletion syncs to user data across devices.')}</small>
+        <footer className="tt-web-storage-footer">
+            <span>{extensionSelectedCount === 0 ? tr('Please select the items to delete.') : tr('{count} selected, freeing {size}').replace('{count}', String(extensionSelectedCount)).replace('{size}', formatBytes(extensionSelectedBytes))}</span>
+            <button type="button" className="menu_button menu_button_icon tt-web-storage-delete" disabled={extensionSelectedCount === 0 || busy || !actions.cleanUpExtensionData} onClick={() => void cleanUpExtensionData()}><i className="fa-solid fa-trash-can" aria-hidden="true"></i><span>{tr('Delete Selected')}</span></button>
+        </footer>
+    </> : <>
+        <header className="tt-web-storage-header">
+            <b>{tr('Web Storage')}</b>
+            <small>{tr('Data that extensions or character cards keep on this device.')}</small>
+        </header>
+
+        <StorageGroup title={tr('Local Storage')} technicalName="localStorage">
+            <div className="tt-web-storage-usage">
+                <span>{usageText}</span>
+                <div
+                    className={`tt-web-storage-meter${usage.nearlyFull ? ' tt-web-storage-meter-full' : ''}`}
+                    role="meter"
+                    aria-label={tr('Local Storage')}
+                    aria-valuemin={0}
+                    aria-valuemax={usage.quotaBytes}
+                    aria-valuenow={usage.usedBytes}
+                    aria-valuetext={usageText}
+                >
+                    <span style={{ width: `${usedRatio * 100}%` }}></span>
+                </div>
+                {usage.nearlyFull && (
+                    <small className="tt-web-storage-warning">
+                        {tr('Storage is nearly used up. Extensions may fail to save data.')}
+                    </small>
+                )}
+            </div>
+            <SelectableList
+                items={usage.entries.map(entry => ({ id: entry.key, label: entry.key, size: formatBytes(entry.bytes) }))}
+                selected={selectedKeys}
+                tr={tr}
+                onChange={setSelectedKeys}
+            />
+        </StorageGroup>
+
+        <StorageGroup title={tr('IndexedDB')} technicalName="IndexedDB">
+            <SelectableList
+                items={snapshot.databases.map(name => ({ id: name, label: name }))}
+                selected={selectedDatabases}
+                tr={tr}
+                onChange={setSelectedDatabases}
+            />
+        </StorageGroup>
+
+        <AuthorRequest copyText={actions.copyText} tr={tr} />
+
+        <footer className="tt-web-storage-footer">
+            <span>{selectionText}</span>
+            <button
+                type="button"
+                className="menu_button menu_button_icon tt-web-storage-delete"
+                disabled={selectedCount === 0 || busy}
+                onClick={() => void cleanUp()}
+            >
+                <i className="fa-solid fa-trash-can" aria-hidden="true"></i>
+                <span>{tr('Delete Selected')}</span>
+            </button>
+        </footer>
+    </>;
+
     return (
         <div className="tt-web-storage">
-            <header className="tt-web-storage-header">
-                <b>{tr('Web Storage')}</b>
-                <small>{tr('Data that extensions or character cards keep on this device.')}</small>
-            </header>
-
-            <StorageGroup title={tr('Local Storage')} technicalName="localStorage">
-                <div className="tt-web-storage-usage">
-                    <span>{usageText}</span>
-                    <div
-                        className={`tt-web-storage-meter${usage.nearlyFull ? ' tt-web-storage-meter-full' : ''}`}
-                        role="meter"
-                        aria-label={tr('Local Storage')}
-                        aria-valuemin={0}
-                        aria-valuemax={usage.quotaBytes}
-                        aria-valuenow={usage.usedBytes}
-                        aria-valuetext={usageText}
-                    >
-                        <span style={{ width: `${usedRatio * 100}%` }}></span>
-                    </div>
-                    {usage.nearlyFull && (
-                        <small className="tt-web-storage-warning">
-                            {tr('Storage is nearly used up. Extensions may fail to save data.')}
-                        </small>
-                    )}
-                </div>
-                <SelectableList
-                    items={usage.entries.map(entry => ({ id: entry.key, label: entry.key, size: formatBytes(entry.bytes) }))}
-                    selected={selectedKeys}
-                    tr={tr}
-                    onChange={setSelectedKeys}
-                />
-            </StorageGroup>
-
-            <StorageGroup title={tr('IndexedDB')} technicalName="IndexedDB">
-                <SelectableList
-                    items={snapshot.databases.map(name => ({ id: name, label: name }))}
-                    selected={selectedDatabases}
-                    tr={tr}
-                    onChange={setSelectedDatabases}
-                />
-            </StorageGroup>
-
-            <AuthorRequest copyText={actions.copyText} tr={tr} />
-
-            <footer className="tt-web-storage-footer">
-                <span>{selectionText}</span>
-                <button
-                    type="button"
-                    className="menu_button menu_button_icon tt-web-storage-delete"
-                    disabled={selectedCount === 0 || busy}
-                    onClick={() => void cleanUp()}
-                >
-                    <i className="fa-solid fa-trash-can" aria-hidden="true"></i>
-                    <span>{tr('Delete Selected')}</span>
-                </button>
-            </footer>
+            {extensionData && <div className="tt-web-storage-tabs" role="tablist" aria-label={tr('Storage type')}>
+                <button ref={webStorageTabRef} type="button" id="tt-web-storage-tab" role="tab" aria-controls="tt-web-storage-panel" aria-selected={tab === 'web-storage'} tabIndex={tab === 'web-storage' ? 0 : -1} onKeyDown={handleTabKeyDown} onClick={() => setTab('web-storage')}>{tr('Web Storage')}</button>
+                <button ref={extensionDataTabRef} type="button" id="tt-extension-data-tab" role="tab" aria-controls="tt-extension-data-panel" aria-selected={tab === 'extension-data'} tabIndex={tab === 'extension-data' ? 0 : -1} onKeyDown={handleTabKeyDown} onClick={() => setTab('extension-data')}>{tr('Extension Data')}</button>
+            </div>}
+            {extensionData ? <div id={tab === 'web-storage' ? 'tt-web-storage-panel' : 'tt-extension-data-panel'} role="tabpanel" aria-labelledby={tab === 'web-storage' ? 'tt-web-storage-tab' : 'tt-extension-data-tab'} tabIndex={0}>{activeContent}</div> : activeContent}
         </div>
     );
 }

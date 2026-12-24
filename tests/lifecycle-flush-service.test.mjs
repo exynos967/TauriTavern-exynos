@@ -172,3 +172,24 @@ test('concurrent flush calls reuse the in-flight promise and run handlers once',
     await nextFlush;
     assert.deepEqual(calls, ['first', 'third']);
 });
+
+test('reload suppression detaches listeners and silences queued and future flushes', async () => {
+    const windowObject = new FakeEventTarget();
+    const documentObject = new FakeEventTarget();
+    const service = createLifecycleFlushService({
+        windowObject, documentObject, listen: async () => () => {},
+    });
+    const calls = [];
+    service.register('settings', reason => calls.push(reason));
+    service.install();
+    windowObject.dispatch('pagehide');
+    service.suppressForReload();
+    service.install();
+
+    assert.equal(windowObject.listenerCount('pagehide'), 0);
+    assert.equal(windowObject.listenerCount('beforeunload'), 0);
+    assert.equal(documentObject.listenerCount('visibilitychange'), 0);
+    await service.flush('beforeunload');
+    await service.waitForIdle();
+    assert.deepEqual(calls, []);
+});

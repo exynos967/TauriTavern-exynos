@@ -68,6 +68,8 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::extension_store_commands::list_extension_store_keys,
         super::extension_store_commands::list_extension_store_tables,
         super::extension_store_commands::delete_extension_store_table,
+        super::extension_store_commands::list_extension_store_namespaces,
+        super::extension_store_commands::delete_extension_store_namespace,
         // Bootstrap commands
         super::bootstrap_commands::get_bootstrap_metadata,
         super::bootstrap_commands::backend_error_bridge_ready,

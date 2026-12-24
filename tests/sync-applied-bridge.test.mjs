@@ -22,6 +22,13 @@ import {
     installSyncAppliedReconciler,
 } from '../src/scripts/core/sync-applied-reconciler.js';
 import { AGENT_RUN_STATE_CHANGED_EVENT } from '../src/scripts/tauritavern/agent/agent-run-controller.js';
+import { createSyncReloadState } from '../src/scripts/tauri/setting/setting-panel/sync-reload-state.js';
+import {
+    isSyncReloadPending,
+    registerSyncReloadPreparer,
+    resetSyncReloadStateForTests,
+    setRemoteSyncReloadPending,
+} from '../src/scripts/tauri/setting/setting-panel/sync-reload-state.js';
 import {
     cancelPendingGlobalVariablesSaves,
     createDebouncedGlobalVariablesPersister,
@@ -98,6 +105,14 @@ async function flushMicrotasks(rounds = 6) {
     for (let i = 0; i < rounds; i += 1) {
         await Promise.resolve();
     }
+}
+
+let syncListenersModule;
+async function loadSyncListeners() {
+    globalThis.localStorage ??= { getItem: () => null };
+    globalThis.navigator ??= { language: 'en' };
+    syncListenersModule ??= await import('../src/scripts/tauri/setting/setting-panel/sync-listeners.js');
+    return syncListenersModule;
 }
 
 test('resolveSyncAppliedInvalidatedCommands covers every scope, deduplication, full import, and unknown fail-safe', () => {
@@ -726,6 +741,249 @@ test('post-sync active-state reconciler cancels debounced settings, global-vars,
     assert.equal(events.listenerCount(eventTypes.GENERATION_STOPPED), 0);
     assert.equal(events.listenerCount(eventTypes.GROUP_WRAPPER_FINISHED), 0);
     assert.equal(fake.listenerCount(AGENT_RUN_STATE_CHANGED_EVENT), 0);
+});
+
+test('sync:applied marks chat revision superseded immediately when idle and just before deferred reload', async () => {
+    const fake = createFakeWindow();
+    const events = createFakeEventSource();
+    let generationActive = false;
+    const timeline = [];
+    const settings = Promise.withResolvers();
+    const dispatch = createSyncAppliedDispatcher({ invalidateInvokeAll() {}, targetWindow: fake.window });
+    const reconciler = installSyncAppliedReconciler({
+        cancelPendingSettingsSave() {},
+        cancelDebouncedChatSave() {},
+        reloadCurrentChat: async () => { timeline.push('reload'); },
+        getSettings: () => settings.promise,
+        getCharacters: async () => {},
+        isGenerationActive: () => generationActive,
+        eventSource: events,
+        eventTypes: { GENERATION_ENDED: 'ended', GENERATION_STOPPED: 'stopped' },
+        targetWindow: fake.window,
+        markActiveChatRevisionSupersededBySync: () => { timeline.push('mark'); },
+    });
+
+    try {
+        dispatch({ reason: 'pull', scopes: ['chats', 'settings'], appliedAtMs: 1 });
+        assert.deepEqual(timeline, ['mark']);
+        settings.resolve();
+        await flushMicrotasks();
+        assert.deepEqual(timeline.slice(-2), ['mark', 'reload']);
+
+        timeline.length = 0;
+        generationActive = true;
+        dispatch({ reason: 'pull', scopes: ['chats'], appliedAtMs: 2 });
+        await flushMicrotasks();
+        assert.equal(reconciler.isPendingChatReload(), true);
+        assert.deepEqual(timeline, []);
+        generationActive = false;
+        events.emit('ended');
+        await flushMicrotasks();
+        assert.deepEqual(timeline, ['mark', 'reload']);
+    } finally {
+        reconciler.dispose();
+    }
+});
+
+test('page reload pending cancels affected saves and skips active-state reload IPC', async () => {
+    const fake = createFakeWindow();
+    const events = createFakeEventSource();
+    const state = createSyncReloadState();
+    const timeline = [];
+    const dispatch = createSyncAppliedDispatcher({ invalidateInvokeAll() {}, targetWindow: fake.window });
+    const reconciler = installSyncAppliedReconciler({
+        cancelPendingSettingsSave() { timeline.push('settings'); },
+        cancelPendingGlobalVariablesSaves() { timeline.push('globals'); },
+        cancelPendingWorldInfoSettingsSave() { timeline.push('world'); },
+        cancelDebouncedChatSave() { timeline.push('chat'); },
+        cancelDebouncedMetadataSave() { timeline.push('metadata'); },
+        getSettings: async () => { timeline.push('reload:settings'); },
+        getCharacters: async () => { timeline.push('reload:characters'); },
+        reloadCurrentChat: async () => { timeline.push('reload:chat'); },
+        isGenerationActive: () => false,
+        eventSource: events,
+        eventTypes: { GENERATION_ENDED: 'ended', GENERATION_STOPPED: 'stopped' },
+        targetWindow: fake.window,
+        isPageReloadPending: state.isSyncReloadPending,
+        markActiveChatRevisionSupersededBySync: () => { timeline.push('mark'); },
+    });
+
+    try {
+        const expected = ['settings', 'globals', 'world', 'chat', 'metadata', 'mark'];
+        const payload = { reason: 'pull', allDatasets: true, appliedAtMs: 3 };
+        await state.withPendingSyncPullReload(async () => {
+            dispatch(payload);
+            assert.deepEqual(timeline, expected);
+            return { result: { status: 'completed' } };
+        });
+        assert.equal(state.isSyncReloadCommitted(), true);
+        dispatch(payload);
+        await flushMicrotasks();
+        assert.deepEqual(timeline, [...expected, ...expected]);
+    } finally {
+        reconciler.dispose();
+    }
+});
+
+test('overlapping pulls release only their own pending state and partial mutation commits reload', async () => {
+    const state = createSyncReloadState();
+    const gate = Promise.withResolvers();
+    const first = state.withPendingSyncPullReload(() => gate.promise);
+    assert.equal(state.isSyncReloadPending(), true);
+    await assert.rejects(state.withPendingSyncPullReload(async () => { throw new Error('offline'); }), /offline/);
+    assert.equal(state.isSyncReloadPending(), true);
+    gate.resolve({ result: { status: 'failed', failure_kind: 'without_local_mutation' } });
+    await first;
+    assert.equal(state.isSyncReloadPending(), false);
+    await state.withPendingSyncPullReload(async () => ({
+        result: { status: 'failed', failure_kind: 'after_partial_local_mutation' },
+    }));
+    assert.equal(state.isSyncReloadCommitted(), true);
+    assert.equal(state.isSyncReloadPending(), true);
+});
+
+test('remote terminal reports without summary commit reload state', async () => {
+    resetSyncReloadStateForTests();
+    setRemoteSyncReloadPending(true);
+    const { showSyncReportResult, showLanSyncCompleted } = await loadSyncListeners();
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener() {},
+        removeEventListener() {},
+        location: { reload() {} },
+    };
+
+    try {
+        await showSyncReportResult({
+            job: {
+                origin: { type: 'remote_request' },
+                endpoint: { type: 'remote_server' },
+            },
+            result: { status: 'completed' },
+        }, {
+            showLanCompleted: payload => showLanSyncCompleted(payload, {
+                loadPopup: async () => ({
+                    callGenericPopup: async () => {},
+                    POPUP_TYPE: { TEXT: 'text' },
+                }),
+            }),
+        });
+
+        assert.equal(isSyncReloadPending(), true);
+    } finally {
+        resetSyncReloadStateForTests();
+        if (previousWindow === undefined) {
+            delete globalThis.window;
+        } else {
+            globalThis.window = previousWindow;
+        }
+    }
+});
+
+test('sync completion always prepares reload when UI work throws', async () => {
+    const { showSyncReportResult, showLanSyncCompleted, showTtSyncCompleted } = await loadSyncListeners();
+    const previousWindow = globalThis.window;
+    const reloads = [];
+    const preparer = registerSyncReloadPreparer(() => reloads.push('prepare'));
+    globalThis.window = {
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {},
+        location: { reload() { reloads.push('reload'); } },
+    };
+
+    try {
+        const throwingLan = payload => showLanSyncCompleted(payload, {
+            closeProgress: async () => { throw new Error('lan popup failed'); },
+        });
+        await assert.rejects(showSyncReportResult({
+            job: { endpoint: { type: 'lan_peer' } },
+            result: { status: 'completed', summary: { files_total: 1, bytes_total: 2 } },
+        }, { showLanCompleted: throwingLan }), /lan popup failed/);
+        assert.deepEqual(reloads, ['prepare', 'reload']);
+
+        resetSyncReloadStateForTests();
+        reloads.length = 0;
+        registerSyncReloadPreparer(() => reloads.push('prepare'));
+        const throwingTt = payload => showTtSyncCompleted(payload, {
+            closeProgress: async () => { throw new Error('tt popup failed'); },
+        });
+        await assert.rejects(showSyncReportResult({
+            job: { endpoint: { type: 'remote_server' }, intent: 'replicate_remote_to_local' },
+            result: { status: 'completed', summary: { files_total: 1, bytes_total: 2 } },
+        }, { showTtCompleted: throwingTt }), /tt popup failed/);
+        assert.deepEqual(reloads, ['prepare', 'reload']);
+
+        resetSyncReloadStateForTests();
+        reloads.length = 0;
+        registerSyncReloadPreparer(() => reloads.push('prepare'));
+        await assert.rejects(showSyncReportResult({
+            job: { endpoint: { type: 'lan_peer' } },
+            result: { status: 'failed', failure_kind: 'after_partial_local_mutation' },
+        }, {
+            loadErrorPopup: async () => { throw new Error('error popup import failed'); },
+        }), /error popup import failed/);
+        assert.deepEqual(reloads, ['prepare', 'reload']);
+    } finally {
+        preparer();
+        resetSyncReloadStateForTests();
+        if (previousWindow === undefined) {
+            delete globalThis.window;
+        } else {
+            globalThis.window = previousWindow;
+        }
+    }
+});
+
+test('completed reports without summary reload for remote requests and TT pulls', async () => {
+    const { showSyncReportResult, showLanSyncCompleted, showTtSyncCompleted } = await loadSyncListeners();
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {},
+        location: { reload() {} },
+    };
+
+    const popup = async () => ({
+        callGenericPopup: async () => {},
+        POPUP_TYPE: { TEXT: 'text' },
+    });
+    try {
+        const reloads = [];
+        const lanCompleted = payload => showLanSyncCompleted(payload, {
+            loadPopup: popup,
+            prepareReload: () => reloads.push('lan'),
+        });
+        await showSyncReportResult({
+            job: {
+                origin: { type: 'remote_request' },
+                endpoint: { type: 'remote_server' },
+            },
+            result: { status: 'completed' },
+        }, { showLanCompleted: lanCompleted });
+        assert.deepEqual(reloads, ['lan']);
+        assert.equal(isSyncReloadPending(), true);
+
+        resetSyncReloadStateForTests();
+        const ttCompleted = payload => showTtSyncCompleted(payload, {
+            loadPopup: popup,
+            prepareReload: () => reloads.push('tt'),
+        });
+        await showSyncReportResult({
+            job: { endpoint: { type: 'remote_server' }, intent: 'replicate_remote_to_local' },
+            result: { status: 'completed' },
+        }, { showTtCompleted: ttCompleted });
+        assert.deepEqual(reloads, ['lan', 'tt']);
+        assert.equal(isSyncReloadPending(), true);
+    } finally {
+        resetSyncReloadStateForTests();
+        if (previousWindow === undefined) {
+            delete globalThis.window;
+        } else {
+            globalThis.window = previousWindow;
+        }
+    }
 });
 
 test('reconciler isolates per-stage reload errors and ignores stale in-flight global-variable flush after reset', async () => {

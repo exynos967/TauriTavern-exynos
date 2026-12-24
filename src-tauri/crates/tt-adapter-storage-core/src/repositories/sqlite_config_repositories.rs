@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -16,7 +17,7 @@ use crate::extension_store_json;
 use crate::file_system::replace_file_blocking;
 use crate::sqlite::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_vec};
 use tt_contracts::byte_commit::CommitBegin;
-use tt_contracts::extension_store::{EntryKind, WriteOperation};
+use tt_contracts::extension_store::{EntryKind, ExtensionStoreNamespaceUsage, WriteOperation};
 use tt_domain::errors::DomainError;
 use tt_domain::models::filename::sanitize_filename;
 use tt_domain::models::group::Group;
@@ -48,6 +49,8 @@ use tt_ports::repositories::prompt_cache_repository::{
 use tt_ports::repositories::quick_reply_repository::QuickReplyRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::theme_repository::ThemeRepository;
+
+static EXTENSION_STORE_DELETE_STAGE_ID: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
 // ThemeRepository
@@ -1555,6 +1558,153 @@ fn upsert_extension_kv(
 
 #[async_trait]
 impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
+    async fn list_namespaces(&self) -> Result<Vec<ExtensionStoreNamespaceUsage>, DomainError> {
+        let mut usage = self
+            .library
+            .read_async(|conn| {
+                let mut statement = conn.prepare(
+                "SELECT namespace, COUNT(*), COALESCE(SUM(LENGTH(CAST(raw_json AS BLOB))), 0)
+                 FROM extension_kv GROUP BY namespace",
+            ).map_err(|e| map_sqlite_error("Prepare extension store namespace usage", e))?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)? as u64,
+                            row.get::<_, i64>(2)? as u64,
+                        ))
+                    })
+                    .map_err(|e| map_sqlite_error("Query extension store namespace usage", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("Collect extension store namespace usage", e))
+            })
+            .await?
+            .into_iter()
+            .filter(|(namespace, _, _)| {
+                validate_store_identifier(namespace, "extension", "namespace")
+                    .is_ok_and(|normalized| normalized == namespace)
+            })
+            .map(|(namespace, json_entries, total_bytes)| {
+                (
+                    namespace.clone(),
+                    ExtensionStoreNamespaceUsage {
+                        namespace,
+                        json_entries,
+                        blob_entries: 0,
+                        total_bytes,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let root = self.blobs_base_dir.clone();
+        let blobs = tokio::task::spawn_blocking(move || scan_extension_store_blobs(&root))
+            .await
+            .map_err(|e| {
+                DomainError::InternalError(format!("List extension store blobs task failed: {e}"))
+            })??;
+        for (namespace, count, bytes) in blobs {
+            let entry =
+                usage
+                    .entry(namespace.clone())
+                    .or_insert_with(|| ExtensionStoreNamespaceUsage {
+                        namespace,
+                        json_entries: 0,
+                        blob_entries: 0,
+                        total_bytes: 0,
+                    });
+            entry.blob_entries = count;
+            entry.total_bytes = entry.total_bytes.saturating_add(bytes);
+        }
+        let mut entries = usage.into_values().collect::<Vec<_>>();
+        entries.sort_by(|left, right| {
+            right
+                .total_bytes
+                .cmp(&left.total_bytes)
+                .then_with(|| left.namespace.cmp(&right.namespace))
+        });
+        Ok(entries)
+    }
+
+    async fn delete_namespace(&self, namespace: &str) -> Result<bool, DomainError> {
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let namespace_dir = self.blobs_base_dir.join(&ns);
+        let blob_dir = namespace_dir.join("blobs");
+        for path in [&namespace_dir, &blob_dir] {
+            match fs::symlink_metadata(path).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(DomainError::InvalidData(format!(
+                        "Refusing to delete extension store path through symlink: {}",
+                        path.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ext_io_error("inspect namespace path", path, error)),
+            }
+        }
+        let staged_blob_dir = loop {
+            let id = EXTENSION_STORE_DELETE_STAGE_ID.fetch_add(1, Ordering::Relaxed);
+            let staged = namespace_dir.join(format!(".blobs-deleting-{}-{id}", std::process::id()));
+            match fs::rename(&blob_dir, &staged).await {
+                Ok(()) => break Some(staged),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break None,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(ext_io_error(
+                        "stage namespace blobs for deletion",
+                        &blob_dir,
+                        error,
+                    ));
+                }
+            }
+        };
+        let db_ns = ns.clone();
+        let kv_deleted = match self
+            .library
+            .write_async(move |conn| {
+                conn.execute("DELETE FROM extension_kv WHERE namespace = ?1", [db_ns])
+                    .map_err(|e| map_sqlite_error("Delete extension store namespace", e))
+            })
+            .await
+        {
+            Ok(deleted) => deleted,
+            Err(sqlite_error) => {
+                if let Some(staged) = staged_blob_dir
+                    && let Err(restore_error) = fs::rename(&staged, &blob_dir).await
+                {
+                    return Err(DomainError::InternalError(format!(
+                        "{sqlite_error}; failed to restore staged extension store blobs from {} to {}: {restore_error}",
+                        staged.display(),
+                        blob_dir.display()
+                    )));
+                }
+                return Err(sqlite_error);
+            }
+        };
+        let blob_removed = if let Some(staged) = staged_blob_dir {
+            fs::remove_dir_all(&staged)
+                .await
+                .map_err(|error| ext_io_error("delete staged namespace blobs", &staged, error))?;
+            true
+        } else {
+            false
+        };
+        match fs::remove_dir(&namespace_dir).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) => {
+                return Err(ext_io_error(
+                    "remove empty namespace directory",
+                    &namespace_dir,
+                    error,
+                ));
+            }
+        }
+        Ok(kv_deleted > 0 || blob_removed)
+    }
+
     async fn open_entry(
         &self,
         namespace: &str,
@@ -1838,6 +1988,96 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
         }
         Ok(())
     }
+}
+
+fn scan_extension_store_blobs(root: &Path) -> Result<Vec<(String, u64, u64)>, DomainError> {
+    let namespaces = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(ext_io_error("list namespaces", root, error)),
+    };
+    let mut result = Vec::new();
+    for namespace_entry in namespaces {
+        let namespace_entry =
+            namespace_entry.map_err(|error| ext_io_error("list namespaces", root, error))?;
+        let namespace = namespace_entry.file_name().to_string_lossy().into_owned();
+        if !validate_store_identifier(&namespace, "extension", "namespace")
+            .is_ok_and(|valid| valid == namespace)
+        {
+            continue;
+        }
+        let namespace_path = namespace_entry.path();
+        let namespace_meta = match std::fs::symlink_metadata(&namespace_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ext_io_error("stat namespace", &namespace_path, error)),
+        };
+        if namespace_meta.file_type().is_symlink() || !namespace_meta.file_type().is_dir() {
+            continue;
+        }
+        let blobs_root = namespace_path.join("blobs");
+        let blobs_meta = match std::fs::symlink_metadata(&blobs_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ext_io_error("stat blob root", &blobs_root, error)),
+        };
+        if blobs_meta.file_type().is_symlink() || !blobs_meta.file_type().is_dir() {
+            continue;
+        }
+        let tables = match std::fs::read_dir(&blobs_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ext_io_error("list blob tables", &blobs_root, error)),
+        };
+        let (mut count, mut bytes) = (0_u64, 0_u64);
+        for table_entry in tables {
+            let table_entry = table_entry
+                .map_err(|error| ext_io_error("list blob tables", &blobs_root, error))?;
+            let table = table_entry.file_name().to_string_lossy().into_owned();
+            if !validate_store_identifier(&table, "extension", "table")
+                .is_ok_and(|valid| valid == table)
+            {
+                continue;
+            }
+            let table_path = table_entry.path();
+            let table_meta = match std::fs::symlink_metadata(&table_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(ext_io_error("stat blob table", &table_path, error)),
+            };
+            if table_meta.file_type().is_symlink() || !table_meta.file_type().is_dir() {
+                continue;
+            }
+            let directory = table_path;
+            for file_entry in std::fs::read_dir(&directory)
+                .map_err(|error| ext_io_error("list blobs", &directory, error))?
+            {
+                let file_entry =
+                    file_entry.map_err(|error| ext_io_error("list blobs", &directory, error))?;
+                let file = file_entry.file_name().to_string_lossy().into_owned();
+                if !validate_store_identifier(&file, "extension", "key")
+                    .is_ok_and(|valid| valid == file)
+                {
+                    continue;
+                }
+                let file_path = file_entry.path();
+                let file_meta = match std::fs::symlink_metadata(&file_path) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(ext_io_error("stat blob", &file_path, error)),
+                };
+                if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+                    continue;
+                }
+                bytes = bytes.saturating_add(file_meta.len());
+                count = count.saturating_add(1);
+            }
+        }
+        if count > 0 {
+            result.push((namespace, count, bytes));
+        }
+    }
+    Ok(result)
 }
 
 async fn list_valid_dir_names(

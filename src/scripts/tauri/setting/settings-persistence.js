@@ -71,7 +71,7 @@ const LEGACY_RETIRED_POWER_USER_KEYS = Object.freeze([
     'enableLabMode',
 ]);
 
-const LEGACY_RETIRED_EXTENSION_SETTINGS_KEYS = Object.freeze([
+export const LEGACY_RETIRED_EXTENSION_SETTINGS_KEYS = Object.freeze([
     'cfg',
 ]);
 

@@ -154,3 +154,44 @@
 .tt-web-storage-copy {
     margin: 0;
 }
+
+.tt-web-storage-tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+}
+
+.tt-web-storage-tabs [role="tab"] {
+    padding: 7px 12px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+.tt-web-storage-tabs [role="tab"][aria-selected="true"] {
+    border-bottom-color: var(--SmartThemeQuoteColor);
+    font-weight: 700;
+}
+
+.tt-web-storage-filter {
+    display: grid;
+    gap: 4px;
+    margin: 8px 0;
+}
+
+.tt-web-storage-item-meta {
+    opacity: 0.7;
+    font-size: 0.85em;
+}
+
+.tt-web-storage-total,
+.tt-web-storage-note {
+    display: block;
+    opacity: 0.75;
+}
+
+.tt-web-storage-note {
+    padding: 8px 0;
+}

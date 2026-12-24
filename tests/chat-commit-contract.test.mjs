@@ -21,6 +21,9 @@ import {
     getActiveChatRevision,
     getPayloadRevision,
     isActiveChatRevisionSession,
+    isActiveChatRevisionSupersededBySync,
+    markActiveChatRevisionSupersededBySync,
+    reconcileActiveChatRevision,
     isSameRevisionTarget,
     switchChatSwipeCommit,
     updateChatMessageCommit,
@@ -407,6 +410,30 @@ test('chat transport binds revision to accepted snapshot and propagates Conflict
         // Active session revision must NOT advance on Conflict.
         assert.equal(getActiveChatRevision(target), 3);
         assert.deepEqual(seenExpectedRevisions, [2, 3]);
+        const queued = captureActiveChatRevisionSession(target);
+        assert.equal(isActiveChatRevisionSupersededBySync(queued), false);
+        assert.equal(markActiveChatRevisionSupersededBySync(), true);
+        // Late native and compatibility-route acknowledgements cannot authorize stale writes.
+        advanceActiveChatRevision(target, currentRevision);
+        reconcileActiveChatRevision(target, currentRevision);
+        const afterSync = captureActiveChatRevisionSession(target);
+        assert.notEqual(afterSync.sessionToken, queued.sessionToken);
+        assert.equal(isActiveChatRevisionSupersededBySync(), true);
+        for (const revisionSession of [queued, afterSync]) {
+            assert.equal(isActiveChatRevisionSession(revisionSession), false);
+            assert.equal(isActiveChatRevisionSupersededBySync(revisionSession), true);
+            await assert.rejects(
+                saveCharacterChatPayload({
+                    characterName: 'Alice', fileName: 'OccStory', payload: loaded, revisionSession,
+                }),
+                { code: 'conflict', status: 409 },
+            );
+        }
+        assert.deepEqual(seenExpectedRevisions, [2, 3, 3, 3]);
+        const latest = await loadCharacterChatPayload({ characterName: 'Alice', fileName: 'OccStory' });
+        assert.equal(acceptActiveChatRevision(target, latest), 4);
+        assert.equal(isActiveChatRevisionSupersededBySync(queued), false);
+        assert.equal(isActiveChatRevisionSession(captureActiveChatRevisionSession(target)), true);
     } finally {
         clearActiveChatRevision();
         restore();

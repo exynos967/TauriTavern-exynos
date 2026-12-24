@@ -2389,6 +2389,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extension_store_namespace_usage_aggregates_and_deletes_only_the_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let blobs = temp.path().join("extension-store");
+        let repo = SqliteExtensionStoreRepository::new(
+            Arc::clone(&library),
+            blobs.clone(),
+            temp.path().join("staging"),
+            Arc::default(),
+            4096,
+        );
+
+        for (namespace, json) in [("small", "{}"), ("large", r#"{"long":"0123456789"}"#)] {
+            let commit = repo
+                .begin_commit(namespace, "main", "settings", WriteOperation::SetJson)
+                .await
+                .unwrap();
+            repo.append_commit(&commit.session_id, 0, json.as_bytes())
+                .await
+                .unwrap();
+            repo.finish_commit(&commit.session_id, json.len() as u64)
+                .await
+                .unwrap();
+        }
+        let blob = repo
+            .begin_commit("small", "main", "asset", WriteOperation::SetBlob)
+            .await
+            .unwrap();
+        repo.append_commit(&blob.session_id, 0, b"blob-data")
+            .await
+            .unwrap();
+        repo.finish_commit(&blob.session_id, 9).await.unwrap();
+
+        let internal = blobs.join(".tauritavern").join("blobs").join("main");
+        std::fs::create_dir_all(&internal).unwrap();
+        std::fs::write(internal.join("hidden"), b"secret").unwrap();
+        let usage = repo.list_namespaces().await.unwrap();
+        assert_eq!(
+            usage
+                .iter()
+                .map(|item| item.namespace.as_str())
+                .collect::<Vec<_>>(),
+            vec!["large", "small"]
+        );
+        assert_eq!(usage[0].json_entries, 1);
+        assert_eq!(usage[1].blob_entries, 1);
+        assert_eq!(usage[1].total_bytes, 11);
+
+        assert!(repo.delete_namespace("small").await.unwrap());
+        assert!(!repo.delete_namespace("small").await.unwrap());
+        assert_eq!(
+            repo.list_namespaces()
+                .await
+                .unwrap()
+                .iter()
+                .map(|item| item.namespace.as_str())
+                .collect::<Vec<_>>(),
+            vec!["large"]
+        );
+        assert!(repo.delete_namespace(".tauritavern").await.is_err());
+        assert!(repo.delete_namespace("bad/name").await.is_err());
+        assert!(internal.join("hidden").is_file());
+
+        let empty_namespace = blobs.join("empty");
+        std::fs::create_dir_all(empty_namespace.join("blobs")).unwrap();
+        assert!(repo.delete_namespace("empty").await.unwrap());
+        assert!(!empty_namespace.exists());
+    }
+
+    #[tokio::test]
+    async fn extension_store_namespace_delete_restores_blobs_when_sqlite_delete_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let blobs = temp.path().join("extension-store");
+        let repo = SqliteExtensionStoreRepository::new(
+            Arc::clone(&library),
+            blobs.clone(),
+            temp.path().join("staging"),
+            Arc::default(),
+            4096,
+        );
+        let commit = repo
+            .begin_commit("rollback", "main", "asset", WriteOperation::SetBlob)
+            .await
+            .unwrap();
+        repo.append_commit(&commit.session_id, 0, b"preserve-this-blob")
+            .await
+            .unwrap();
+        repo.finish_commit(&commit.session_id, 18).await.unwrap();
+        let json = repo
+            .begin_commit("rollback", "main", "settings", WriteOperation::SetJson)
+            .await
+            .unwrap();
+        repo.append_commit(&json.session_id, 0, b"{}")
+            .await
+            .unwrap();
+        repo.finish_commit(&json.session_id, 2).await.unwrap();
+
+        library
+            .write_async(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_extension_kv_delete BEFORE DELETE ON extension_kv
+                     BEGIN SELECT RAISE(ABORT, 'delete blocked for test'); END;",
+                )
+                .map_err(|error| map_sqlite_error("Create deletion failure trigger", error))
+            })
+            .await
+            .unwrap();
+
+        assert!(repo.delete_namespace("rollback").await.is_err());
+        assert_eq!(
+            std::fs::read(blobs.join("rollback/blobs/main/asset")).unwrap(),
+            b"preserve-this-blob"
+        );
+        let namespace = blobs.join("rollback");
+        let names = std::fs::read_dir(&namespace)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["blobs"]);
+    }
+
+    #[tokio::test]
+    async fn extension_store_blob_scan_skips_non_directory_blob_roots_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let blobs = temp.path().join("extension-store");
+        let repo = SqliteExtensionStoreRepository::new(
+            Arc::clone(&library),
+            blobs.clone(),
+            temp.path().join("staging"),
+            Arc::default(),
+            4096,
+        );
+        std::fs::create_dir_all(blobs.join("regular-file")).unwrap();
+        std::fs::write(blobs.join("regular-file").join("blobs"), b"not a directory").unwrap();
+        #[cfg(unix)]
+        {
+            let external = temp.path().join("external");
+            std::fs::create_dir_all(external.join("main")).unwrap();
+            std::fs::write(external.join("main").join("asset"), b"outside").unwrap();
+            let namespace = blobs.join("linked");
+            std::fs::create_dir_all(&namespace).unwrap();
+            std::os::unix::fs::symlink(&external, namespace.join("blobs")).unwrap();
+            assert!(repo.delete_namespace("linked").await.is_err());
+            assert!(external.join("main").join("asset").is_file());
+        }
+        assert!(repo.list_namespaces().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn sqlite_config_repos_support_secrets_groups_themes_and_extension_store() {
         let temp = tempfile::tempdir().unwrap();
         let library = SqliteLibrary::open(temp.path()).unwrap();

@@ -21,6 +21,7 @@ const payloadRevisions = new WeakMap();
  *   readonly sessionToken: number;
  *   readonly targetKey: string;
  *   revision: number | undefined;
+ *   readonly supersededBySync: boolean;
  * }} ChatRevisionSessionState
  *
  * @typedef {{
@@ -85,6 +86,7 @@ function createRevisionSessionHandle(sessionState) {
         targetKey: sessionState.targetKey,
         getExpectedRevision: () => sessionState.revision,
         advanceRevision: (nextRevision) => {
+            if (sessionState.supersededBySync) return;
             const validNext = isValidRevision(nextRevision) ? nextRevision : undefined;
             sessionState.revision = validNext;
             // If an explicit overwrite recovery succeeded on a handle detached by
@@ -99,9 +101,8 @@ function createRevisionSessionHandle(sessionState) {
                 && (activeChatSession.revision === undefined || validNext > activeChatSession.revision)
             ) {
                 activeChatSession = {
-                    targetKey: activeChatSession.targetKey,
+                    ...activeChatSession,
                     revision: validNext,
-                    sessionToken: activeChatSession.sessionToken,
                 };
             }
         },
@@ -175,6 +176,7 @@ export function acceptActiveChatRevision(target, payload) {
         targetKey,
         revision,
         sessionToken: nextActiveChatSessionToken++,
+        supersededBySync: false,
     };
     return revision;
 }
@@ -213,12 +215,39 @@ export function captureActiveChatRevisionSession(target) {
 }
 
 /**
+ * Marks the current chat session as replaced by an incoming sync snapshot.
+ * The old revision remains pinned so queued writes cannot bypass SQLite CAS.
+ * @returns {boolean}
+ */
+export function markActiveChatRevisionSupersededBySync() {
+    if (!activeChatSession) return false;
+    activeChatSession = {
+        ...activeChatSession,
+        sessionToken: nextActiveChatSessionToken++,
+        supersededBySync: true,
+    };
+    return true;
+}
+
+/**
+ * Returns whether the active target has been replaced by a sync snapshot.
+ * @param {ChatRevisionSessionHandle | null | undefined} [session]
+ * @returns {boolean}
+ */
+export function isActiveChatRevisionSupersededBySync(session = undefined) {
+    if (activeChatSession?.supersededBySync !== true) return false;
+    if (session == null) return true;
+    return isRevisionSessionHandle(session) && activeChatSession.targetKey === session.targetKey;
+}
+
+/**
  * Returns true if `session` still corresponds to the currently active chat session.
  * @param {ChatRevisionSessionHandle | null | undefined} session
  * @returns {boolean}
  */
 export function isActiveChatRevisionSession(session) {
     if (!isRevisionSessionHandle(session) || !activeChatSession) return false;
+    if (activeChatSession.supersededBySync) return false;
     return activeChatSession.sessionToken === session.sessionToken
         && activeChatSession.targetKey === session.targetKey;
 }
@@ -243,7 +272,7 @@ export function clearActiveChatRevision(target = undefined) {
  * @returns {boolean}
  */
 export function reconcileActiveChatRevision(target, nextRevision) {
-    if (!activeChatSession) return false;
+    if (!activeChatSession || activeChatSession.supersededBySync) return false;
     const key = revisionKeyForTarget(target);
     if (!key || activeChatSession.targetKey !== key) return false;
     activeChatSession.revision = isValidRevision(nextRevision) ? nextRevision : undefined;
@@ -260,7 +289,7 @@ export function reconcileActiveChatRevision(target, nextRevision) {
  * @returns {boolean}
  */
 export function advanceActiveChatRevision(target, nextRevision) {
-    if (!activeChatSession || !isValidRevision(nextRevision) || nextRevision < 1) return false;
+    if (!activeChatSession || activeChatSession.supersededBySync || !isValidRevision(nextRevision) || nextRevision < 1) return false;
     const key = revisionKeyForTarget(target);
     if (!key || activeChatSession.targetKey !== key) return false;
     if (activeChatSession.revision === undefined || nextRevision > activeChatSession.revision) {
@@ -269,9 +298,8 @@ export function advanceActiveChatRevision(target, nextRevision) {
         // (cannot penetrate SQLite CAS), while preserving `sessionToken` so a 409
         // still routes to conflict recovery for the active chat.
         activeChatSession = {
-            targetKey: activeChatSession.targetKey,
+            ...activeChatSession,
             revision: nextRevision,
-            sessionToken: activeChatSession.sessionToken,
         };
     }
     return true;
@@ -290,8 +318,8 @@ export function rebindActiveChatRevisionTarget(fromTarget, toTarget) {
     const toKey = revisionKeyForTarget(toTarget);
     if (!fromKey || !toKey || activeChatSession.targetKey !== fromKey) return false;
     activeChatSession = {
+        ...activeChatSession,
         targetKey: toKey,
-        revision: activeChatSession.revision,
         sessionToken: nextActiveChatSessionToken++,
     };
     return true;
@@ -453,7 +481,7 @@ function advanceRevisionBinding(binding, result) {
     const nextRevision = isValidRevision(result?.revision) ? result.revision : undefined;
     if (binding.hasMatchingRevisionSession) {
         binding.revisionSession.advanceRevision(nextRevision);
-    } else if (binding.boundActiveSession) {
+    } else if (binding.boundActiveSession && !binding.boundActiveSession.supersededBySync) {
         binding.boundActiveSession.revision = nextRevision;
     } else if (binding.hasMatchingPayloadRevision && binding.payload && typeof binding.payload === 'object') {
         payloadRevisions.set(binding.payload, {

@@ -36,6 +36,8 @@ import {
     getActiveChatRevision,
     captureActiveChatRevisionSession,
     isActiveChatRevisionSession,
+    markActiveChatRevisionSupersededBySync,
+    isActiveChatRevisionSupersededBySync,
     clearActiveChatRevision,
     acceptColdChatPayload,
     discardColdChatPayload,
@@ -50,14 +52,12 @@ import {
     saveCharacterChatPayload,
     saveCharacterChatMetadata,
     saveGroupChatPayload,
-} from './scripts/chat-payload-transport.js';
-import {
     appendChatMessageCommit,
     deleteChatMessagesCommit,
     switchChatSwipeCommit,
     updateChatMessageCommit,
     updateChatMetadataDirect,
-} from './scripts/tauri/chat/transport.js';
+} from './scripts/chat-payload-transport.js';
 import {
     fetchBootstrapMetadata as fetchBootstrapMetadataIpc,
     getCsrfToken,
@@ -419,6 +419,10 @@ import {
 } from './scripts/core/prompt-helpers.js';
 import { StreamingProcessor } from './scripts/core/streaming-processor.js';
 import { installSyncAppliedReconciler } from './scripts/core/sync-applied-reconciler.js';
+import {
+    isSyncReloadPending,
+    registerSyncReloadPreparer,
+} from './scripts/tauri/setting/setting-panel/sync-reload-state.js';
 import {
     extractTitleFromData,
     extractImagesFromData,
@@ -6926,6 +6930,13 @@ export async function runChatSave({ save, recover, title, revisionSession = unde
     try {
         return await save();
     } catch (error) {
+        if (
+            (error?.code === 'conflict' || error?.code === 'integrity')
+            && isActiveChatRevisionSupersededBySync(revisionSession)
+        ) {
+            console.warn('Skipping chat save rejected after sync replaced the active revision.', error);
+            return null;
+        }
         if (error?.code === 'conflict') {
             console.warn('Chat save rejected due to revision conflict:', error);
             if (revisionSession && !isActiveChatRevisionSession(revisionSession)) {
@@ -7633,6 +7644,10 @@ export function saveSettings(loopCounter = 0) {
 }
 
 async function saveSettingsNowInternal(loopCounter = 0) {
+    if (isSyncReloadPending()) {
+        console.warn('Skipping settings save while sync owns the page reload.');
+        return { saved: false, deferredByTempLength: false, supersededByNativeWrite: false };
+    }
     if (!settingsReady) {
         console.warn('Settings not ready, scheduling another save');
         saveSettingsDebounced();
@@ -10714,12 +10729,22 @@ jQuery(async function () {
 
     // Added here to prevent execution before script.js is loaded and get rid of quirky timeouts
     await firstLoadInit();
+    registerSyncReloadPreparer(() => {
+        cancelPendingSettingsSave();
+        cancelPendingGlobalVariablesSaves();
+        cancelPendingWorldInfoSettingsSave();
+        cancelDebouncedChatSave();
+        cancelDebouncedMetadataSave();
+        markActiveChatRevisionSupersededBySync();
+    });
     syncAppliedReconciler = installSyncAppliedReconciler({
         cancelPendingSettingsSave,
         cancelPendingGlobalVariablesSaves,
         cancelPendingWorldInfoSettingsSave,
         cancelDebouncedChatSave,
         cancelDebouncedMetadataSave,
+        markActiveChatRevisionSupersededBySync,
+        isPageReloadPending: isSyncReloadPending,
         getSettings,
         getCharacters,
         reloadCurrentChat,

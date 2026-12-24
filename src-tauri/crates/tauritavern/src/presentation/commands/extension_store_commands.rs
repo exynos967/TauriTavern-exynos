@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{Manager, ResourceId, Runtime, State, Webview};
-use tt_contracts::extension_store::EntryKind;
+use tt_contracts::extension_store::{EntryKind, ExtensionStoreNamespaceUsage};
 
 use super::byte_reader_commands::ByteResource;
 use super::helpers::{log_command, map_command_error};
@@ -10,6 +10,39 @@ use crate::app::AppState;
 use crate::presentation::errors::CommandError;
 
 const READ_CHUNK_BYTES: usize = 512 * 1024;
+
+#[tauri::command]
+pub async fn list_extension_store_namespaces(
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ExtensionStoreNamespaceUsage>, CommandError> {
+    log_command("list_extension_store_namespaces");
+    app_state
+        .services
+        .library
+        .extension_store_service
+        .list_namespaces()
+        .await
+        .map_err(map_command_error(
+            "Failed to list extension store namespaces",
+        ))
+}
+
+#[tauri::command]
+pub async fn delete_extension_store_namespace(
+    namespace: String,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<bool, CommandError> {
+    log_command(format!("delete_extension_store_namespace {namespace}"));
+    app_state
+        .services
+        .library
+        .extension_store_service
+        .delete_namespace(&namespace)
+        .await
+        .map_err(map_command_error(
+            "Failed to delete extension store namespace",
+        ))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

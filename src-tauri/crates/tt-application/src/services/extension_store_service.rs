@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tt_contracts::byte_commit::CommitBegin;
-use tt_contracts::extension_store::{EntryKind, WriteOperation};
+use tt_contracts::extension_store::{EntryKind, ExtensionStoreNamespaceUsage, WriteOperation};
 use tt_ports::byte_reader::ByteReader;
 use tt_ports::repositories::extension_store_repository::ExtensionStoreRepository;
 
@@ -21,6 +21,16 @@ fn resolve_table(table: Option<&str>) -> &str {
 impl ExtensionStoreService {
     pub fn new(repository: Arc<dyn ExtensionStoreRepository>) -> Self {
         Self { repository }
+    }
+
+    pub async fn list_namespaces(
+        &self,
+    ) -> Result<Vec<ExtensionStoreNamespaceUsage>, ApplicationError> {
+        Ok(self.repository.list_namespaces().await?)
+    }
+
+    pub async fn delete_namespace(&self, namespace: &str) -> Result<bool, ApplicationError> {
+        Ok(self.repository.delete_namespace(namespace).await?)
     }
 
     pub async fn open_entry(

@@ -163,6 +163,8 @@ export {};
  *   | 'list_extension_store_keys'
  *   | 'list_extension_store_tables'
  *   | 'delete_extension_store_table'
+ *   | 'list_extension_store_namespaces'
+ *   | 'delete_extension_store_namespace'
  *   | 'search_searxng'
  *   | 'send_cors_proxy_request'
  *   | 'cancel_cors_proxy_request'

@@ -24,6 +24,7 @@ export function createLifecycleFlushService({
     /** @type {Map<string, { handler: LifecycleFlushHandler; priority: number }>} */
     const handlers = new Map();
     let installed = false;
+    let suppressedForReload = false;
     /** @type {Promise<void> | null} */
     let flushPromise = null;
     /** @type {(() => void) | null} */
@@ -53,6 +54,9 @@ export function createLifecycleFlushService({
 
     /** @param {string} reason */
     function flush(reason) {
+        if (suppressedForReload) {
+            return Promise.resolve();
+        }
         if (flushPromise) {
             return flushPromise;
         }
@@ -77,7 +81,7 @@ export function createLifecycleFlushService({
 
         let chain = Promise.resolve();
         for (const entry of orderedHandlers) {
-            chain = chain.then(() => runHandler(entry));
+            chain = chain.then(() => suppressedForReload ? undefined : runHandler(entry));
         }
         flushPromise = chain.then(() => {
             if (failures.length > 0) {
@@ -128,7 +132,7 @@ export function createLifecycleFlushService({
     }
 
     function install() {
-        if (installed) {
+        if (installed || suppressedForReload) {
             return;
         }
 
@@ -153,11 +157,17 @@ export function createLifecycleFlushService({
         nativeExitPending = false;
     }
 
+    function suppressForReload() {
+        suppressedForReload = true;
+        uninstall();
+    }
+
     return {
         register,
         flush,
         install,
         uninstall,
+        suppressForReload,
         waitForIdle: () => flushPromise ?? Promise.resolve(),
     };
 }
@@ -196,4 +206,8 @@ export function flushLifecycleState(reason) {
 
 export function installLifecycleFlushHandlers() {
     getDefaultService().install();
+}
+
+export function suppressLifecycleFlushForReload() {
+    getDefaultService().suppressForReload();
 }

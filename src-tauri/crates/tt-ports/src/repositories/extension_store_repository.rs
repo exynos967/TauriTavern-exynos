@@ -2,11 +2,15 @@ use async_trait::async_trait;
 
 use crate::byte_reader::ByteReader;
 use tt_contracts::byte_commit::CommitBegin;
-use tt_contracts::extension_store::{EntryKind, WriteOperation};
+use tt_contracts::extension_store::{EntryKind, ExtensionStoreNamespaceUsage, WriteOperation};
 use tt_domain::errors::DomainError;
 
 #[async_trait]
 pub trait ExtensionStoreRepository: Send + Sync {
+    async fn list_namespaces(&self) -> Result<Vec<ExtensionStoreNamespaceUsage>, DomainError>;
+
+    async fn delete_namespace(&self, namespace: &str) -> Result<bool, DomainError>;
+
     /// Open one published version; replacing its path does not change this reader.
     async fn open_entry(
         &self,

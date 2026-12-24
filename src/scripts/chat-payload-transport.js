@@ -6,6 +6,8 @@ export {
     getActiveChatRevision,
     captureActiveChatRevisionSession,
     isActiveChatRevisionSession,
+    markActiveChatRevisionSupersededBySync,
+    isActiveChatRevisionSupersededBySync,
     isSameRevisionTarget,
     clearActiveChatRevision,
     getPayloadRevision,
@@ -23,6 +25,11 @@ export {
     loadGroupChatPayload,
     saveGroupChatPayload,
     saveGroupChatMetadata,
+    appendChatMessageCommit,
+    deleteChatMessagesCommit,
+    switchChatSwipeCommit,
+    updateChatMessageCommit,
+    updateChatMetadataDirect,
 } from './tauri/chat/transport.js';
 
 export {
