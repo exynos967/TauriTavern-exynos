@@ -638,3 +638,127 @@ test('StreamingProcessor deep-clones swipe_info.extra on error and abort paths t
         expect(msg.swipe_info[0].extra.flags).toEqual(['initial']);
     }
 });
+
+test('containerFallback keeps subsequent streaming frames incremental and avoids repeated full reformatting', async () => {
+    const { window, script, load } = await openFrontend();
+    const { createBlockContent } = await load('scripts/tauri/message/block-content.js');
+    const { DOMPurify } = await load('lib.js');
+
+    script.chat.push(message(''));
+    const formatPlan = script.createStreamingBlockPlanFormatter();
+    const content = createBlockContent();
+    const target = window.document.createElement('div');
+    window.document.body.append(target);
+
+    try {
+        // 1. Trigger containerFallback by supplying an openContainer whose headHtml does not match openTags.
+        const resolveCounts = new Map();
+        const makeTrackedEntry = (key, html) => ({
+            key,
+            html: null,
+            resolve() {
+                resolveCounts.set(key, (resolveCounts.get(key) ?? 0) + 1);
+                const fragment = window.document.createDocumentFragment();
+                const holder = window.document.createElement('div');
+                holder.innerHTML = html;
+                fragment.append(...holder.childNodes);
+                return { html: null, fragment };
+            },
+        });
+
+        content.preparePlan(target, {
+            blocks: [makeTrackedEntry('top-0', '<p>Top 0</p>'), makeTrackedEntry('top-1', '<p>Top 1</p>')],
+            openContainer: {
+                headKey: 'mismatch-head',
+                headHtml: '<div class="wrapper-head">Head</div>',
+                openTags: ['section'],
+                children: [makeTrackedEntry('child-0', '<p>Child 0</p>')],
+            },
+        })?.commit();
+
+        expect(resolveCounts.get('top-0')).toBe(1);
+        expect(resolveCounts.get('top-1')).toBe(1);
+        expect(resolveCounts.get('child-0')).toBe(1);
+        expect(content.owns(target)).toBe(true);
+        expect(target.querySelectorAll('p')).toHaveLength(3);
+
+        // Next streaming frame appends a new child: existing top blocks & child-0 must NOT re-resolve.
+        content.preparePlan(target, {
+            blocks: [makeTrackedEntry('top-0', '<p>Top 0</p>'), makeTrackedEntry('top-1', '<p>Top 1</p>')],
+            openContainer: {
+                headKey: 'mismatch-head',
+                headHtml: '<div class="wrapper-head">Head</div>',
+                openTags: ['section'],
+                children: [
+                    makeTrackedEntry('child-0', '<p>Child 0</p>'),
+                    makeTrackedEntry('child-1', '<p>Child 1</p>'),
+                ],
+            },
+        })?.commit();
+
+        expect(resolveCounts.get('top-0')).toBe(1);
+        expect(resolveCounts.get('top-1')).toBe(1);
+        expect(resolveCounts.get('child-0')).toBe(1);
+        expect(resolveCounts.get('child-1')).toBe(1);
+        expect([...target.querySelectorAll('p')].map(node => node.textContent)).toEqual(['Top 0', 'Top 1', 'Child 0', 'Child 1']);
+        expect(target.querySelectorAll('.wrapper-head')).toHaveLength(1);
+
+        // Closing the fallback container must remove both head and flat fallback children with no leftovers.
+        content.preparePlan(target, {
+            blocks: [
+                makeTrackedEntry('top-0', '<p>Top 0</p>'),
+                makeTrackedEntry('top-1', '<p>Top 1</p>'),
+                makeTrackedEntry('final-2', '<p>Final</p>'),
+            ],
+            openContainer: null,
+        })?.commit();
+
+        expect(resolveCounts.get('top-0')).toBe(1);
+        expect(resolveCounts.get('top-1')).toBe(1);
+        expect(target.querySelectorAll('.wrapper-head')).toHaveLength(0);
+        expect([...target.querySelectorAll('p')].map(node => node.textContent)).toEqual(['Top 0', 'Top 1', 'Final']);
+
+        // 2. Fragment-path blocks in createStreamingBlockPlanFormatter promote to cached HTML after tampering,
+        //    so repeated external mutations do not re-run full DOMPurify formatting on unchanged blocks.
+        const tamperTarget = window.document.createElement('div');
+        window.document.body.append(tamperTarget);
+        const tamperContent = createBlockContent();
+        let sanitizeCalls = 0;
+        const origSanitize = DOMPurify.sanitize;
+        DOMPurify.sanitize = function (...args) {
+            sanitizeCalls += 1;
+            return origSanitize.apply(this, args);
+        };
+        try {
+            const stableBlock = '<span class="tag" onclick="bad()">Alpha</span><script>bad()</script>';
+            tamperContent.preparePlan(tamperTarget, formatPlan(`${stableBlock}\n\nTail 1`, 'Alice', false, false, 0))?.commit();
+            expect(tamperTarget.querySelector('script, [onclick]')).toBeNull();
+            expect(tamperTarget.querySelector('span')?.textContent).toBe('Alpha');
+            const afterFirst = sanitizeCalls;
+
+            // First external tamper forces re-materialization and promotes stableBlock into HTML cache.
+            tamperTarget.textContent = 'tampered-1';
+            await Promise.resolve();
+            tamperContent.preparePlan(tamperTarget, formatPlan(`${stableBlock}\n\nTail 2`, 'Alice', false, false, 0))?.commit();
+            expect(tamperTarget.querySelector('script, [onclick]')).toBeNull();
+            expect(tamperTarget.querySelector('span')?.textContent).toBe('Alpha');
+            const afterSecond = sanitizeCalls;
+            expect(afterSecond).toBeGreaterThanOrEqual(afterFirst);
+
+            // Second external tamper reuses cached sanitized HTML for stableBlock (0 extra DOMPurify calls;
+            // plain prose Tail 3 uses plain-safe fast path).
+            tamperTarget.textContent = 'tampered-2';
+            await Promise.resolve();
+            tamperContent.preparePlan(tamperTarget, formatPlan(`${stableBlock}\n\nTail 3`, 'Alice', false, false, 0))?.commit();
+            expect(sanitizeCalls).toBe(afterSecond);
+            expect(tamperTarget.querySelector('script, [onclick]')).toBeNull();
+            expect(tamperTarget.querySelector('span')?.textContent).toBe('Alpha');
+            expect(tamperTarget.textContent).toContain('Tail 3');
+        } finally {
+            DOMPurify.sanitize = origSanitize;
+            tamperTarget.remove();
+        }
+    } finally {
+        target.remove();
+    }
+});

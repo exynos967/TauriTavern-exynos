@@ -86,6 +86,37 @@ function materializeBlockEntry(target, content, entry, leadingNewline, fadeIn) {
 }
 
 /**
+ * Returns the first node from `groups` starting at `startIndex`, or `null`.
+ * @param {ChildNode[][]} groups
+ * @param {number} [startIndex=0]
+ * @returns {ChildNode | null}
+ */
+function firstNodeFrom(groups, startIndex = 0) {
+    for (let i = startIndex; i < groups.length; i++) {
+        const first = groups[i]?.[0];
+        if (first) return first;
+    }
+    return null;
+}
+
+/**
+ * Slices flat `placed` nodes back into group-sized slices matching `groups`.
+ * @param {ChildNode[]} placed
+ * @param {ChildNode[][]} groups
+ * @returns {ChildNode[][]}
+ */
+function slicePlacedGroups(placed, groups) {
+    /** @type {ChildNode[][]} */
+    const result = new Array(groups.length);
+    let at = 0;
+    groups.forEach((group, k) => {
+        result[k] = placed.slice(at, at + group.length);
+        at += group.length;
+    });
+    return result;
+}
+
+/**
  * Writes successive versions of an element's content, given as blocks of HTML joined by line breaks. A block equal
  * to the one in the same place of the previous write keeps its nodes; the others are morphed in place, which keeps
  * their unchanged nodes too. After anything else changes the element, the next write morphs every block.
@@ -99,10 +130,12 @@ export function createBlockContent() {
     let nodes = [];
     /**
      * Active open-container state for the trailing unclosed wrapper (when present).
+     * When `isFallback` is true, `headNodes` and `childNodes` are siblings directly inside `target`.
      * @type {{
      *   headKey: string;
      *   headNodes: ChildNode[];
      *   innerContainer: HTMLElement;
+     *   isFallback: boolean;
      *   childKeys: string[];
      *   childNodes: ChildNode[][];
      * } | null}
@@ -234,10 +267,29 @@ export function createBlockContent() {
 
             /** @type {typeof containerState} */
             let nextContainerState = null;
-            let containerFallback = false;
+            /** @param {NonNullable<typeof containerState>} state */
+            const containerTailNodes = state => (
+                state.isFallback ? [...state.headNodes, ...state.childNodes.flat()] : state.headNodes
+            );
+            /** @param {NonNullable<typeof containerState>} state */
+            const firstContainerNode = state => (
+                state.headNodes[0] ?? (state.isFallback ? firstNodeFrom(state.childNodes) : null)
+            );
+            /** @param {HTMLElement} parent @param {ChildNode[]} placedHead @param {ChildNode[][]} childGroups @param {boolean} isFallback */
+            const placeContainerChildren = (parent, placedHead, childGroups, isFallback) => {
+                const placedChildren = morphRun(parent, [], childGroups.flat(), null);
+                return {
+                    headKey: /** @type {StreamingOpenContainerPlan} */ (nextContainer).headKey,
+                    headNodes: placedHead,
+                    innerContainer: parent,
+                    isFallback,
+                    childKeys: /** @type {StreamingOpenContainerPlan} */ (nextContainer).children.map(c => c.key),
+                    childNodes: slicePlacedGroups(placedChildren, childGroups),
+                };
+            };
 
             if (stillOwned) {
-                const tailAnchor = keptContainer ? (keptContainer.headNodes[0] ?? null) : null;
+                const tailAnchor = keptContainer ? firstContainerNode(keptContainer) : null;
                 const end = Math.max(keptBlocks.length, nextBlocks.length);
                 for (let i = 0; i < end;) {
                     if (sameTop(i)) {
@@ -247,7 +299,7 @@ export function createBlockContent() {
                     }
                     let j = i + 1;
                     while (j < end && !sameTop(j)) j++;
-                    const before = j < keptBlocks.length ? (nodes[j]?.[0] ?? tailAnchor) : tailAnchor;
+                    const before = j < keptBlocks.length ? (firstNodeFrom(nodes, j) ?? tailAnchor) : tailAnchor;
                     placeTop(nodes.slice(i, Math.min(j, keptBlocks.length)).flat(), i, Math.min(j, nextBlocks.length), before);
                     i = j;
                 }
@@ -268,7 +320,7 @@ export function createBlockContent() {
                             let j = i + 1;
                             while (j < childEnd && !sameChild(j)) j++;
                             const groups = /** @type {ChildNode[][]} */ (freshChildren.slice(i, Math.min(j, nextContainer.children.length)));
-                            const before = j < keptChildKeys.length ? (prevChildNodes[j]?.[0] ?? null) : null;
+                            const before = j < keptChildKeys.length ? firstNodeFrom(prevChildNodes, j) : null;
                             const placed = morphRun(inner, prevChildNodes.slice(i, Math.min(j, keptChildKeys.length)).flat(), groups.flat(), before);
                             let at = 0;
                             groups.forEach((group, k) => {
@@ -281,40 +333,26 @@ export function createBlockContent() {
                             headKey: nextContainer.headKey,
                             headNodes: keptContainer.headNodes,
                             innerContainer: inner,
+                            isFallback: keptContainer.isFallback,
                             childKeys: nextContainer.children.map(c => c.key),
                             childNodes: nextChildNodes,
                         };
                     } else {
-                        const prevTail = keptContainer ? keptContainer.headNodes : [];
+                        const prevTail = keptContainer ? containerTailNodes(keptContainer) : [];
                         const headToPlace = freshHeadNodes ?? [];
                         const placedHead = morphRun(target, prevTail, headToPlace, null);
                         const inner = findOpenContainerElement(placedHead, nextContainer.openTags) ?? freshInnerContainer;
+                        const childGroups = /** @type {ChildNode[][]} */ (freshChildren.map((g, i) => g ?? parseChild(i)));
                         if (inner && target.contains(inner)) {
-                            const childGroups = /** @type {ChildNode[][]} */ (freshChildren.map((g, i) => g ?? parseChild(i)));
-                            const placedChildren = morphRun(inner, [], childGroups.flat(), null);
-                            /** @type {ChildNode[][]} */
-                            const nextChildNodes = new Array(childGroups.length);
-                            let at = 0;
-                            childGroups.forEach((group, k) => {
-                                nextChildNodes[k] = placedChildren.slice(at, at + group.length);
-                                at += group.length;
-                            });
-                            nextContainerState = {
-                                headKey: nextContainer.headKey,
-                                headNodes: placedHead,
-                                innerContainer: inner,
-                                childKeys: nextContainer.children.map(c => c.key),
-                                childNodes: nextChildNodes,
-                            };
+                            nextContainerState = placeContainerChildren(inner, placedHead, childGroups, false);
                         } else {
-                            // Defensive fallback if head DOM shape does not match openTags.
-                            const childGroups = /** @type {ChildNode[][]} */ (freshChildren.map((g, i) => g ?? parseChild(i)));
-                            morphRun(target, [], childGroups.flat(), null);
-                            containerFallback = true;
+                            // Defensive fallback if head DOM shape does not match openTags; keep flat
+                            // fallback nodes tracked as owned so subsequent frames stay incremental.
+                            nextContainerState = placeContainerChildren(target, placedHead, childGroups, true);
                         }
                     }
                 } else if (keptContainer) {
-                    for (const oldNode of keptContainer.headNodes) {
+                    for (const oldNode of containerTailNodes(keptContainer)) {
                         oldNode.remove();
                     }
                 }
@@ -341,41 +379,25 @@ export function createBlockContent() {
                     const placedHead = placedAll.slice(at);
                     const inner = findOpenContainerElement(placedHead, nextContainer.openTags);
                     if (inner && target.contains(inner)) {
-                        const placedChildren = morphRun(inner, [], childGroups.flat(), null);
-                        /** @type {ChildNode[][]} */
-                        const nextChildNodes = new Array(childGroups.length);
-                        let cAt = 0;
-                        childGroups.forEach((group, k) => {
-                            nextChildNodes[k] = placedChildren.slice(cAt, cAt + group.length);
-                            cAt += group.length;
-                        });
-                        nextContainerState = {
-                            headKey: nextContainer.headKey,
-                            headNodes: placedHead,
-                            innerContainer: inner,
-                            childKeys: nextContainer.children.map(c => c.key),
-                            childNodes: nextChildNodes,
-                        };
+                        nextContainerState = placeContainerChildren(inner, placedHead, childGroups, false);
                     } else {
-                        morphRun(target, [], childGroups.flat(), null);
-                        containerFallback = true;
+                        nextContainerState = placeContainerChildren(target, placedHead, childGroups, true);
                     }
                 } else {
                     placeTop([...target.childNodes], 0, nextBlocks.length, null);
                 }
             }
 
+            if (element !== null && element !== target) {
+                observer.disconnect();
+            }
             element = target;
             blocks = nextBlocks.map(entry => entry.key);
             nodes = nextTopNodes;
             containerState = nextContainerState;
-            foreign = containerFallback;
+            foreign = false;
             observer.takeRecords();
-            if (!containerFallback) {
-                observer.observe(target, WRITES);
-            } else {
-                observer.disconnect();
-            }
+            observer.observe(target, WRITES);
             return target;
         }
 
