@@ -96,21 +96,36 @@ export async function mountCodeMirrorEditor(source, { onChange, signal, format }
         ? [source.selectionEnd, source.selectionStart]
         : [source.selectionStart, source.selectionEnd];
 
-    // The editor takes the source's box. Unless that box is sized by the text, the text is never laid out.
+    // The editor takes the source's box. For large fixed-height textareas, hide contentVisibility
+    // before reading height so Blink skips laying out massive source text; for small or
+    // field-sizing:content textareas, avoid write-before-read style invalidation thrashing.
     const sourceContentVisibility = source.style.contentVisibility;
-    source.style.contentVisibility = 'hidden';
+    const hideSourceContentForMeasure = source.value.length > 2048;
+    if (hideSourceContentForMeasure) {
+        source.style.contentVisibility = 'hidden';
+    }
     const sourceStyle = getComputedStyle(source);
-    if (sourceStyle.getPropertyValue('field-sizing') === 'content') source.style.contentVisibility = sourceContentVisibility;
+    const flex = sourceStyle.flex;
+    const minHeight = sourceStyle.minHeight;
+    const font = sourceStyle.font;
+    const textAlign = sourceStyle.textAlign;
+    const backgroundColor = sourceStyle.backgroundColor;
+    const borderRadius = sourceStyle.borderRadius;
+    const resize = sourceStyle.resize;
+    if (hideSourceContentForMeasure && sourceStyle.getPropertyValue('field-sizing') === 'content') {
+        source.style.contentVisibility = sourceContentVisibility;
+    }
+    const sourceHeight = source.offsetHeight;
     const wrapper = document.createElement('div');
     wrapper.className = 'tt-codemirror-editor';
-    wrapper.style.flex = sourceStyle.flex;
-    wrapper.style.minHeight = sourceStyle.minHeight;
-    wrapper.style.font = sourceStyle.font;
-    wrapper.style.textAlign = sourceStyle.textAlign;
-    wrapper.style.backgroundColor = sourceStyle.backgroundColor;
-    wrapper.style.borderRadius = sourceStyle.borderRadius;
+    wrapper.style.flex = flex;
+    wrapper.style.minHeight = minHeight;
+    wrapper.style.font = font;
+    wrapper.style.textAlign = textAlign;
+    wrapper.style.backgroundColor = backgroundColor;
+    wrapper.style.borderRadius = borderRadius;
     wrapper.style.width = '100%';
-    wrapper.style.height = `${source.offsetHeight}px`;
+    wrapper.style.height = `${sourceHeight}px`;
     wrapper.style.overflow = 'hidden';
     const label = getEditorName(source);
 
@@ -122,7 +137,7 @@ export async function mountCodeMirrorEditor(source, { onChange, signal, format }
         describedBy: source.ariaDescribedByElements,
         placeholder: source.placeholder,
         selection: focused ? { anchor, head } : undefined,
-        resize: sourceStyle.resize,
+        resize,
         format,
         onChange,
         phrases: {

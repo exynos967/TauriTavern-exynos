@@ -29,6 +29,8 @@ const ESTIMATED_WORLD_ENTRY_OVERHEAD = 256;
 
 /** Working documents, including edits awaiting persistence. API reads still read disk. */
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
+/** Tracks internally owned document objects stored in `worldInfoCache` that were never exposed directly to callers. */
+const ownedCacheDocs = new WeakSet();
 /** Approximate estimated char-unit size keyed by cached document object (GC-tracked, zero drift). */
 const worldInfoCacheSizes = new WeakMap();
 /** Lazily captured pre-mutation full-document baseline per book while saves/conflicts are active. */
@@ -293,10 +295,13 @@ function touchWorldInfoCacheKey(name) {
     Map.prototype.set.call(worldInfoCache, name, raw);
 }
 
-function setWorldInfoCacheEntry(name, value) {
+function setWorldInfoCacheEntry(name, value, { owned = false } = {}) {
     worldInfoCache.delete(name);
     worldInfoCache.set(name, value);
     if (value && typeof value === 'object') {
+        if (owned) {
+            ownedCacheDocs.add(value);
+        }
         worldInfoCacheSizes.set(value, estimateWorldInfoDocumentSize(value));
     }
 }
@@ -307,7 +312,9 @@ function deleteWorldInfoCacheEntry(name) {
 
 function ensureCommittedDocBaseline(name) {
     if (!committedDocs.has(name) && !pendingQueues.has(name) && !conflictedBooks.has(name) && worldInfoCache.has(name)) {
-        committedDocs.set(name, worldInfoCache.get(name));
+        const raw = Map.prototype.get.call(worldInfoCache, name);
+        // Transfer internally owned snapshots directly without cloning the whole book; external cache entries still clone.
+        committedDocs.set(name, raw && typeof raw === 'object' && ownedCacheDocs.has(raw) ? raw : worldInfoCache.get(name));
     }
 }
 
@@ -384,7 +391,7 @@ async function ensureWorldInfoCached(name) {
         const stillCurrent = reads.get(name) === pending;
         if (stillCurrent) {
             reads.delete(name);
-            setWorldInfoCacheEntry(name, data);
+            setWorldInfoCacheEntry(name, data, { owned: true });
             evictCleanWorldInfoCacheIfNeeded();
         }
         return { data, cached: stillCurrent };
@@ -682,17 +689,7 @@ function mergeFailedEntryIntoPending(failedEntry, pendingEntry, { deleteComplete
     }
 }
 
-function materializeFullDataForFallback(name, entry) {
-    if (entry.mode !== 'incremental') {
-        return entry.data;
-    }
-    // Always reconstruct incremental fallback payloads from the last committed baseline
-    // (when known) plus this entry's enqueue-time snapshots, never trusting `entry.data`
-    // after `snapshotFrozen` because a later incompatible edit may have mutated the shared
-    // document before `freezePendingSnapshot` ran.
-    const base = committedDocs.has(name)
-        ? structuredClone(committedDocs.get(name))
-        : structuredClone(entry.fallbackBaseData ?? entry.data);
+function applyIncrementalMutations(base, entry, { cloneOriginalEntries = true } = {}) {
     base.entries ??= {};
     for (const [key, uid] of entry.deleteUids) {
         delete base.entries[key];
@@ -710,14 +707,57 @@ function materializeFullDataForFallback(name, entry) {
                 const idx = targetKey !== null
                     ? origEntries.findIndex((item) => matchesOriginalWorldEntry(item, targetKey))
                     : -1;
-                if (idx >= 0) origEntries[idx] = structuredClone(origSnap.value);
-                else origEntries.push(structuredClone(origSnap.value));
+                const value = cloneOriginalEntries ? structuredClone(origSnap.value) : origSnap.value;
+                if (idx >= 0) origEntries[idx] = value;
+                else origEntries.push(value);
             } else if (typeof origEntries === 'object') {
-                origEntries[origSnap.patchKey] = structuredClone(origSnap.value);
+                origEntries[origSnap.patchKey] = cloneOriginalEntries ? structuredClone(origSnap.value) : origSnap.value;
             }
         }
     }
     return base;
+}
+
+function materializeFullDataForFallback(name, entry) {
+    if (entry.mode !== 'incremental') {
+        return entry.data;
+    }
+    // Always reconstruct incremental fallback payloads from the last committed baseline
+    // (when known) plus this entry's enqueue-time snapshots, never trusting `entry.data`
+    // after `snapshotFrozen` because a later incompatible edit may have mutated the shared
+    // document before `freezePendingSnapshot` ran.
+    const base = committedDocs.has(name)
+        ? structuredClone(committedDocs.get(name))
+        : structuredClone(entry.fallbackBaseData ?? entry.data);
+    return applyIncrementalMutations(base, entry);
+}
+
+/**
+ * Updates the exclusively-owned committed baseline after a successful incremental persist using
+ * shallow structural sharing for unchanged entries instead of deep-cloning the entire worldbook.
+ */
+function applyIncrementalCommitToBaseline(name, entry) {
+    const hasCommitted = committedDocs.has(name);
+    const source = hasCommitted ? committedDocs.get(name) : entry.fallbackBaseData;
+    if (!source || typeof source !== 'object') {
+        return materializeFullDataForFallback(name, entry);
+    }
+    const next = {
+        ...source,
+        entries: source.entries && typeof source.entries === 'object' ? { ...source.entries } : {},
+    };
+    const touchesOriginal = (entry.originalDataSnapshots?.size ?? 0) > 0
+        || (entry.deleteUids.size > 0 && entry.syncOriginalDataOnDelete);
+    if (touchesOriginal && source.originalData && typeof source.originalData === 'object') {
+        const origEntries = source.originalData.entries;
+        next.originalData = {
+            ...source.originalData,
+            ...(Array.isArray(origEntries)
+                ? { entries: origEntries.slice() }
+                : (origEntries && typeof origEntries === 'object' ? { entries: { ...origEntries } } : {})),
+        };
+    }
+    return applyIncrementalMutations(next, entry);
 }
 
 async function executeIncrementalPlan(name, entry, plan, progress) {
@@ -879,7 +919,7 @@ async function persist(name, entry) {
         clearTrackedWorldInfoRevision(name);
     }
     const committedSnapshot = entry.mode === 'incremental'
-        ? materializeFullDataForFallback(name, entry)
+        ? applyIncrementalCommitToBaseline(name, entry)
         : structuredClone(entry.data);
 
     const currentConflict = conflictedBooks.get(name);
@@ -913,7 +953,7 @@ async function persist(name, entry) {
                 inFlight: false,
                 snapshotFrozen: true,
             });
-            setWorldInfoCacheEntry(name, structuredClone(followUpData));
+            setWorldInfoCacheEntry(name, structuredClone(followUpData), { owned: true });
             saveDebounced();
         }
     }
@@ -921,7 +961,7 @@ async function persist(name, entry) {
     if (pendingQueues.has(name) || conflictedBooks.has(name)) {
         committedDocs.set(name, committedSnapshot);
     } else {
-        setWorldInfoCacheEntry(name, committedSnapshot);
+        setWorldInfoCacheEntry(name, committedSnapshot, { owned: true });
         committedDocs.delete(name);
         evictCleanWorldInfoCacheIfNeeded();
     }
