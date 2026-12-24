@@ -289,7 +289,7 @@ import { initLogprobs } from './scripts/logprobs.js';
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
 import { getCurrentLocale, initLocales, populateLanguageSelect, t, translate } from './scripts/i18n.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from './tauri/main/services/drawer-runtime/drawer-hydrator.js';
-import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache, warmTokenizerCache } from './scripts/tokenizers.js';
+import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
     user_avatar,
     primeUserAvatarsSnapshot,
@@ -1981,7 +1981,6 @@ async function firstLoadInit() {
             await nextPaint();
             await initTokenizers();
             await nextPaint();
-            void warmTokenizerCache();
             await initScrapers();
 
             if (extensionsEnabled && deferThirdPartyExtensions) {
