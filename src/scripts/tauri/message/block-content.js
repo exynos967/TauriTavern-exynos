@@ -373,6 +373,8 @@ export function createBlockContent() {
             observer.takeRecords();
             if (!containerFallback) {
                 observer.observe(target, WRITES);
+            } else {
+                observer.disconnect();
             }
             return target;
         }

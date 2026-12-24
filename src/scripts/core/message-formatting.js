@@ -639,11 +639,13 @@ export function createStreamingMessageFormatter() {
  * Formats successive versions of one streaming message (body or reasoning) into a structured
  * incremental block plan supporting open HTML flow containers, loose lists, and single-parse
  * sanitized DOM fragments.
- * @returns {(...args: Parameters<typeof messageFormatting>) => import('../tauri/message/block-content.js').StreamingBlockPlan | null}
+ * @returns {(...args: Parameters<typeof messageFormatting>) => import('../tauri/message/block-content.js').StreamingBlockPlan}
  */
 export function createStreamingBlockPlanFormatter() {
     /** @type {string | null} */
     let lastMes = null;
+    /** @type {import('../tauri/message/block-content.js').StreamingBlockPlan | null} */
+    let lastPlan = null;
     /** @type {Map<string, string>} */
     let heldHtml = new Map();
     /** @type {Map<string, string | null>} */
@@ -652,8 +654,8 @@ export function createStreamingBlockPlanFormatter() {
     let heldContainers = new Map();
 
     return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
-        if (mes === lastMes) {
-            return null;
+        if (mes === lastMes && lastPlan !== null) {
+            return lastPlan;
         }
         const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
         if (!input) {
@@ -661,7 +663,8 @@ export function createStreamingBlockPlanFormatter() {
             heldHtml = new Map();
             heldListItems = new Map();
             heldContainers = new Map();
-            return { blocks: [], openContainer: null };
+            lastPlan = { blocks: [], openContainer: null };
+            return lastPlan;
         }
 
         const regexedText = input.regex
@@ -780,7 +783,8 @@ export function createStreamingBlockPlanFormatter() {
         heldHtml = nextHtml;
         heldListItems = nextListItems;
         heldContainers = nextContainers;
-        return { blocks: topEntries, openContainer };
+        lastPlan = { blocks: topEntries, openContainer };
+        return lastPlan;
     };
 }
 
@@ -802,11 +806,9 @@ export function createStreamingMesTextWriter() {
         }
         const { name, is_system, is_user } = rt.chat[messageId];
         const plan = formatPlan(text, name, is_system, is_user, messageId);
-        if (plan) {
-            writeStreamingMesTextPlan(element, content, plan, {
-                fadeIn: power_user.stream_fade_in,
-            });
-        }
+        writeStreamingMesTextPlan(element, content, plan, {
+            fadeIn: power_user.stream_fade_in,
+        });
     };
 }
 

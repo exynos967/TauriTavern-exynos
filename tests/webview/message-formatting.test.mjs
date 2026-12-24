@@ -549,3 +549,92 @@ test('batch formatting keeps BEFORE_REGEX hooks synchronous per message and retr
     expect(read()).toEqual(expected);
     expect(hookOrder).toEqual(['0:before', '0:afterRegex', '0:afterMarkdown', '1:before', '1:afterRegex', '1:afterMarkdown']);
 });
+
+test('streaming block plan re-renders identical text when target body or reasoning DOM is recreated or altered', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    const { createBlockContent } = await load('scripts/tauri/message/block-content.js');
+    const { ReasoningHandler, ReasoningState } = await load('scripts/reasoning.js');
+    power_user.reasoning.auto_expand = true;
+
+    script.chat.push(message('**Hello** world', { reasoning: '' }));
+    await script.printMessages();
+
+    // 1. Body block plan formatter: unchanged owned node short-circuits, recreated/altered node re-renders.
+    const formatPlan = script.createStreamingBlockPlanFormatter();
+    const content = createBlockContent();
+    const firstEl = window.document.createElement('div');
+    window.document.body.append(firstEl);
+
+    const firstPlan = formatPlan('Hello **world**', 'Alice', false, false, 0);
+    expect(firstPlan).not.toBeNull();
+    content.preparePlan(firstEl, firstPlan)?.commit();
+    expect(firstEl.querySelector('strong')?.textContent).toBe('world');
+
+    // Same text on the untouched owned node must still short-circuit cleanly.
+    const repeatPlan = formatPlan('Hello **world**', 'Alice', false, false, 0);
+    expect(repeatPlan).toBe(firstPlan);
+    expect(content.preparePlan(firstEl, repeatPlan)).toBeNull();
+
+    // Same text after external DOM tampering must restore the full formatted content.
+    firstEl.textContent = 'corrupted';
+    await Promise.resolve();
+    const restoredTx = content.preparePlan(firstEl, formatPlan('Hello **world**', 'Alice', false, false, 0));
+    expect(restoredTx).not.toBeNull();
+    restoredTx.commit();
+    expect(firstEl.querySelector('strong')?.textContent).toBe('world');
+
+    // Same text after the target node is recreated (e.g. virtualized remount) must render into the new node.
+    const recreatedEl = window.document.createElement('div');
+    window.document.body.append(recreatedEl);
+    const recreatedTx = content.preparePlan(recreatedEl, formatPlan('Hello **world**', 'Alice', false, false, 0));
+    expect(recreatedTx).not.toBeNull();
+    recreatedTx.commit();
+    expect(recreatedEl.querySelector('strong')?.textContent).toBe('world');
+    firstEl.remove();
+    recreatedEl.remove();
+
+    // 2. ReasoningHandler streaming: identical reasoning text re-renders if the reasoning content node is replaced.
+    const mesRoot = window.document.querySelector('#chat > .mes');
+    const handler = new ReasoningHandler();
+    handler.initHandleMessage(mesRoot);
+    handler.state = ReasoningState.Thinking;
+    handler.reasoning = 'Step **one**';
+    handler.updateDom(0);
+    expect(mesRoot.querySelector('.mes_reasoning strong')?.textContent).toBe('one');
+
+    const oldReasoningContent = mesRoot.querySelector('.mes_reasoning');
+    const replacedReasoningContent = window.document.createElement('div');
+    replacedReasoningContent.className = 'mes_reasoning';
+    oldReasoningContent.replaceWith(replacedReasoningContent);
+    handler.updateDom(0);
+    expect(mesRoot.querySelector('.mes_reasoning strong')?.textContent).toBe('one');
+});
+
+test('StreamingProcessor deep-clones swipe_info.extra on error and abort paths to prevent shared mutations', async () => {
+    const { script, load } = await openFrontend();
+    const { StreamingProcessor } = await load('scripts/core/streaming-processor.js');
+    const { PromptReasoning } = await load('scripts/reasoning.js');
+
+    for (const type of ['normal', 'swipe']) {
+        script.chat.length = 0;
+        const msg = {
+            ...message('...', { nested: { tag: 'v1' }, flags: ['initial'] }),
+            swipes: ['...'],
+            swipe_id: 0,
+            swipe_info: [{}],
+        };
+        script.chat.push(msg);
+        await script.printMessages();
+
+        const processor = new StreamingProcessor(type, false, new Date(), '', new PromptReasoning());
+        processor.messageId = 0;
+        processor.targetMessage = msg;
+        await processor.onProgressStreaming(0, 'partial token', false);
+        await processor.onErrorStreaming();
+
+        msg.extra.nested.tag = 'mutated-after-error';
+        msg.extra.flags.push('mutated');
+        expect(msg.swipe_info[0].extra.nested.tag).toBe('v1');
+        expect(msg.swipe_info[0].extra.flags).toEqual(['initial']);
+    }
+});

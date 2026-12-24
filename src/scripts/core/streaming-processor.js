@@ -125,6 +125,22 @@ export class StreamingProcessor {
         getScriptRuntime().unblockGeneration();
     }
 
+    #cloneActiveSwipeExtra() {
+        if (this.type === 'impersonate') {
+            return;
+        }
+        const rt = getScriptRuntime();
+        const msg = this.targetMessage ?? (this.messageId >= 0 ? rt.chat[this.messageId] : null);
+        if (!msg || !Array.isArray(msg.swipe_info)) {
+            return;
+        }
+        const swipeId = Number(msg.swipe_id ?? 0);
+        const swipeInfo = msg.swipe_info[swipeId];
+        if (swipeInfo && typeof swipeInfo === 'object') {
+            swipeInfo.extra = msg.extra ? structuredClone(msg.extra) : {};
+        }
+    }
+
     abortIfSessionInvalidated() {
         if (this.abortedBySessionChange) {
             return true;
@@ -134,6 +150,7 @@ export class StreamingProcessor {
         const validTarget = this.type === 'impersonate'
             || (this.messageId >= 0 && this.targetMessage !== null && rt.chat[this.messageId] === this.targetMessage);
         if (!validSession || !validTarget) {
+            this.#cloneActiveSwipeExtra();
             this.abortedBySessionChange = true;
             this.isStopped = true;
             this.abortController.abort();
@@ -553,6 +570,7 @@ export class StreamingProcessor {
     async onErrorStreaming() {
         this.abortController.abort();
         this.isStopped = true;
+        this.#cloneActiveSwipeExtra();
 
         this.markUIGenStopped();
 
@@ -642,6 +660,7 @@ export class StreamingProcessor {
                     this.timeToFirstToken = now - this.createdAt.getTime();
                 }
                 if (this.isStopped || this.abortController.signal.aborted) {
+                    this.#cloneActiveSwipeExtra();
                     return this.result;
                 }
 
@@ -689,6 +708,8 @@ export class StreamingProcessor {
             if (!this.isFinished && !this.abortedBySessionChange) {
                 console.error(err);
                 await this.onErrorStreaming();
+            } else {
+                this.#cloneActiveSwipeExtra();
             }
             return this.result;
         }
