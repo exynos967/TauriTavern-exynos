@@ -1281,4 +1281,280 @@ mod tests {
             assert!(!data_root.join("default-user/note.txt").exists());
         }
     }
+
+    #[test]
+    fn apply_overlay_skips_archive_sqlite_sidecars_and_publish_purges_target_sidecars_before_reopen()
+     {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let normalized_root = temp.path().join("normalized");
+        let data_root = temp.path().join("data");
+        let staged_private = normalized_root.join("_tauritavern");
+        let target_private = data_root.join("_tauritavern");
+        fs::create_dir_all(&staged_private).unwrap();
+        fs::create_dir_all(&target_private).unwrap();
+
+        fs::write(staged_private.join("library.db"), b"archive-db-deferred").unwrap();
+        fs::write(staged_private.join("library.db-wal"), b"archive-stale-wal").unwrap();
+        fs::write(staged_private.join("library.db-shm"), b"archive-stale-shm").unwrap();
+        fs::write(
+            staged_private.join("library.db-journal"),
+            b"archive-stale-journal",
+        )
+        .unwrap();
+        fs::write(staged_private.join("marker.txt"), b"overlay-ok").unwrap();
+        fs::write(target_private.join("library.db"), b"previous-db").unwrap();
+
+        let mut progress = |_stage: &str, _percent: f32, _message: &str| {};
+        let summary = apply_overlay(&normalized_root, &data_root, 10, &mut progress, &|| false)
+            .expect("apply overlay should succeed");
+
+        assert!(summary.changed());
+        assert_eq!(
+            fs::read(target_private.join("marker.txt")).unwrap(),
+            b"overlay-ok"
+        );
+        assert_eq!(
+            fs::read(target_private.join("library.db")).unwrap(),
+            b"previous-db",
+            "apply_overlay must defer library.db to publish_sqlite_with_rollback"
+        );
+        for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
+            assert!(
+                !target_private.join(sidecar).exists(),
+                "archive sidecar {sidecar} must never be copied into target"
+            );
+        }
+
+        // Seed stale sidecar files in target `_tauritavern/` before publishing the new DB.
+        for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
+            fs::write(target_private.join(sidecar), b"pre-existing-stale-frames").unwrap();
+        }
+
+        let staged_db = temp.path().join("staged-library.db");
+        fs::write(&staged_db, b"fresh-published-db").unwrap();
+
+        let verified_clean_at_reopen = std::sync::Arc::new(AtomicBool::new(false));
+        let verified_flag = std::sync::Arc::clone(&verified_clean_at_reopen);
+        let finalize = move |root: &Path, phase: ImportedStoragePhase<'_>| match phase {
+            ImportedStoragePhase::ReopenAndVerify => {
+                let private = root.join("_tauritavern");
+                assert_eq!(
+                    fs::read(private.join("library.db")).unwrap(),
+                    b"fresh-published-db"
+                );
+                for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
+                    assert!(
+                        !private.join(sidecar).exists(),
+                        "pre-existing {sidecar} must be purged before ReopenAndVerify"
+                    );
+                }
+                verified_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+
+        let mut local_applied = DataArchiveLocalMutationSummary::default();
+        let mut swap_started = false;
+        publish_sqlite_with_rollback(
+            &staged_db,
+            &data_root,
+            &mut progress,
+            &|| false,
+            &mut local_applied,
+            Some(&finalize),
+            &mut swap_started,
+        )
+        .expect("publish should succeed");
+
+        assert!(swap_started);
+        assert!(verified_clean_at_reopen.load(Ordering::SeqCst));
+        assert_eq!(
+            fs::read(target_private.join("library.db")).unwrap(),
+            b"fresh-published-db"
+        );
+        for artifact in [
+            "library.db-wal",
+            "library.db-shm",
+            "library.db-journal",
+            SQLITE_IMPORT_PREVIOUS_FILE,
+            SQLITE_IMPORT_CANDIDATE_FILE,
+            SQLITE_IMPORT_STATE_FILE,
+        ] {
+            assert!(
+                !target_private.join(artifact).exists(),
+                "artifact {artifact} should not remain after clean publish"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_sqlite_first_publish_verification_failure_cleans_up_without_second_reopen() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let data_root = temp.path().join("data");
+        let private_root = data_root.join("_tauritavern");
+        fs::create_dir_all(&private_root).unwrap();
+        assert!(!private_root.join("library.db").exists());
+
+        let staged_db = temp.path().join("staged-first.db");
+        fs::write(&staged_db, b"unverified-first-db").unwrap();
+
+        let reopen_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let close_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let quarantine_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let rc = std::sync::Arc::clone(&reopen_calls);
+        let cc = std::sync::Arc::clone(&close_calls);
+        let qc = std::sync::Arc::clone(&quarantine_calls);
+
+        let finalize = move |root: &Path, phase: ImportedStoragePhase<'_>| match phase {
+            ImportedStoragePhase::ReopenAndVerify => {
+                rc.fetch_add(1, Ordering::SeqCst);
+                let private = root.join("_tauritavern");
+                // Simulate SQLite creating sidecars while opening the candidate before failing verification.
+                fs::write(private.join("library.db-wal"), b"candidate-wal").unwrap();
+                fs::write(private.join("library.db-shm"), b"candidate-shm").unwrap();
+                fs::write(private.join("library.db-journal"), b"candidate-journal").unwrap();
+                Err(DomainError::InvalidData(
+                    "first publish integrity check failed".into(),
+                ))
+            }
+            ImportedStoragePhase::CloseForRollback => {
+                cc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            ImportedStoragePhase::QuarantineWrites(_) => {
+                qc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            ImportedStoragePhase::PrepareOverlay { .. } => Ok(()),
+        };
+
+        let mut progress = |_stage: &str, _percent: f32, _message: &str| {};
+        let mut local_applied = DataArchiveLocalMutationSummary::default();
+        let mut swap_started = false;
+        let err = publish_sqlite_with_rollback(
+            &staged_db,
+            &data_root,
+            &mut progress,
+            &|| false,
+            &mut local_applied,
+            Some(&finalize),
+            &mut swap_started,
+        )
+        .expect_err("first-publish verification failure must propagate");
+
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(
+            err.to_string()
+                .contains("first publish integrity check failed")
+        );
+        assert!(swap_started);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reopen_calls.load(Ordering::SeqCst),
+            1,
+            "had_previous == false must not invoke ReopenAndVerify a second time"
+        );
+        assert_eq!(quarantine_calls.load(Ordering::SeqCst), 0);
+
+        for leftover in [
+            "library.db",
+            "library.db-wal",
+            "library.db-shm",
+            "library.db-journal",
+            SQLITE_IMPORT_STATE_FILE,
+            SQLITE_IMPORT_PREVIOUS_FILE,
+            SQLITE_IMPORT_CANDIDATE_FILE,
+        ] {
+            assert!(
+                !private_root.join(leftover).exists(),
+                "unverified first-publish artifact {leftover} must be cleaned up"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_file_to_temp_midway_cancel_cleans_up_tmp_leftover() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let source_path = temp.path().join("source.bin");
+        let target_path = temp.path().join("target.bin");
+        let payload = vec![b'k'; 1024];
+        fs::write(&source_path, &payload).unwrap();
+
+        let temp_path = overlay_temp_path(&target_path);
+        let mut copy_buffer = vec![0u8; 64];
+        let mut byte_progress = ByteProgress::new(payload.len() as u64, 92.0, 99.0);
+        let mut report_progress = |_stage: &str, _percent: f32, _message: &str| {};
+
+        let checks = AtomicUsize::new(0);
+        let saw_partial_temp = AtomicBool::new(false);
+        let temp_path_check = temp_path.clone();
+        let is_cancelled = || {
+            let step = checks.fetch_add(1, Ordering::SeqCst);
+            if step == 2 {
+                if temp_path_check.is_file() {
+                    saw_partial_temp.store(true, Ordering::SeqCst);
+                }
+                true
+            } else {
+                step > 2
+            }
+        };
+
+        let err = copy_file_to_temp(
+            &source_path,
+            &temp_path,
+            &mut copy_buffer,
+            &mut byte_progress,
+            &mut report_progress,
+            &is_cancelled,
+        )
+        .expect_err("mid-way cancel must abort cross-device fallback copy");
+
+        assert!(matches!(err, DomainError::Cancelled(_)));
+        assert!(
+            saw_partial_temp.load(Ordering::SeqCst),
+            "cancellation must occur after partial bytes were written to temp file"
+        );
+        assert!(!temp_path.exists());
+        assert_no_overlay_temp_files(temp.path());
+        assert_eq!(fs::read(&source_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn apply_overlay_replaces_regular_file_with_directory() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let normalized_root = temp.path().join("normalized");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(normalized_root.join("characters")).unwrap();
+        fs::create_dir_all(normalized_root.join("empty_slot")).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+
+        let payload = br#"{"name":"Hero"}"#;
+        fs::write(normalized_root.join("characters/hero.json"), payload).unwrap();
+        fs::write(data_root.join("characters"), b"blocking-regular-file").unwrap();
+        fs::write(data_root.join("empty_slot"), b"blocking-empty-slot").unwrap();
+
+        let mut progress = |_stage: &str, _percent: f32, _message: &str| {};
+        let summary = apply_overlay(
+            &normalized_root,
+            &data_root,
+            payload.len() as u64,
+            &mut progress,
+            &|| false,
+        )
+        .expect("regular file should be replaced by directory during apply");
+
+        assert!(summary.changed());
+        assert_eq!(summary.files_written, 1);
+        assert_eq!(summary.bytes_written, payload.len() as u64);
+        assert!(data_root.join("characters").is_dir());
+        assert_eq!(
+            fs::read(data_root.join("characters/hero.json")).unwrap(),
+            payload
+        );
+        assert!(data_root.join("empty_slot").is_dir());
+        assert_no_overlay_temp_files(&data_root);
+        assert_no_overlay_temp_files(&data_root.join("characters"));
+    }
 }

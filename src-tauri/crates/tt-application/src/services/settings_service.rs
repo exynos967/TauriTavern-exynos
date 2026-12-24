@@ -1230,6 +1230,10 @@ mod tests {
         settings: Mutex<TauriTavernSettings>,
         load_user_settings_calls: AtomicUsize,
         load_user_settings_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        save_tauritavern_calls: AtomicUsize,
+        commit_sections_calls: AtomicUsize,
+        commit_sections_result:
+            StdMutex<Option<tt_ports::repositories::settings_repository::SettingsCommitResult>>,
     }
 
     #[async_trait]
@@ -1238,6 +1242,7 @@ mod tests {
             &self,
             settings: &TauriTavernSettings,
         ) -> Result<(), DomainError> {
+            self.save_tauritavern_calls.fetch_add(1, Ordering::AcqRel);
             *self.settings.lock().await = settings.clone();
             Ok(())
         }
@@ -1299,6 +1304,28 @@ mod tests {
         }
         async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
             unreachable!()
+        }
+
+        async fn commit_sections(
+            &self,
+            _sections: BTreeMap<String, JsonDocument>,
+            expected_section_hashes: BTreeMap<String, String>,
+        ) -> Result<tt_ports::repositories::settings_repository::SettingsCommitResult, DomainError>
+        {
+            self.commit_sections_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(result) = self.commit_sections_result.lock().unwrap().take() {
+                return Ok(result);
+            }
+            Ok(
+                tt_ports::repositories::settings_repository::SettingsCommitResult {
+                    revision: tt_domain::models::settings::revision::UserSettingsRevision {
+                        hash_algorithm: "sha256".to_string(),
+                        settings_hash: "rev-default".to_string(),
+                    },
+                    section_hashes: expected_section_hashes,
+                    personas: Personas::new(),
+                },
+            )
         }
 
         async fn update_global_worldbooks(
@@ -1373,6 +1400,7 @@ mod tests {
     #[derive(Default)]
     struct TestRequestProxyRuntime {
         applied: StdMutex<Vec<String>>,
+        reject_validation: AtomicBool,
     }
 
     impl HttpClientPoolRuntime for TestRequestProxyRuntime {
@@ -1380,6 +1408,11 @@ mod tests {
             &self,
             _settings: &RequestProxySettings,
         ) -> Result<(), DomainError> {
+            if self.reject_validation.load(Ordering::Acquire) {
+                return Err(DomainError::InvalidData(
+                    "invalid request proxy url".to_string(),
+                ));
+            }
             Ok(())
         }
 
@@ -1392,6 +1425,394 @@ mod tests {
         }
 
         fn allow_user_endpoints(&self, _origins: &[String]) {}
+    }
+
+    #[derive(Default)]
+    struct RecordingAvatars {
+        saved: StdMutex<Personas>,
+        failing_ids: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AvatarRepository for RecordingAvatars {
+        async fn get_personas(&self) -> Result<Personas, DomainError> {
+            Ok(self.saved.lock().unwrap().clone())
+        }
+        async fn save_persona(
+            &self,
+            id: &str,
+            persona: &tt_domain::models::persona::Persona,
+        ) -> Result<(), DomainError> {
+            if self.failing_ids.lock().unwrap().iter().any(|bad| bad == id) {
+                return Err(DomainError::InternalError(format!(
+                    "failed to save persona {id}"
+                )));
+            }
+            self.saved
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), persona.clone());
+            Ok(())
+        }
+        async fn import_personas(&self, _: &Personas) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn get_avatars(&self) -> Result<Vec<tt_domain::models::avatar::Avatar>, DomainError> {
+            unreachable!()
+        }
+        async fn delete_avatar(&self, _: &str) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn upload_avatar(
+            &self,
+            _: &std::path::Path,
+            _: Option<String>,
+            _: Option<tt_ports::avatar_images::ImageCrop>,
+        ) -> Result<tt_domain::models::avatar::AvatarUploadResult, DomainError> {
+            unreachable!()
+        }
+    }
+
+    fn empty_tauritavern_update() -> UpdateTauriTavernSettingsDto {
+        UpdateTauriTavernSettingsDto {
+            updates: None,
+            perf_profile: None,
+            chat_virtualization_enabled: None,
+            cold_swipes_enabled: None,
+            codemirror_editor_enabled: None,
+            chat_backups: None,
+            close_to_tray_on_close: None,
+            generation_notifications_enabled: None,
+            avatar_persona_original_images_enabled: None,
+            dev: None,
+            dynamic_theme: None,
+            models: None,
+            agent: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_sections_accepts_sillytavern_and_direct_map_persona_shapes_and_rejects_invalid()
+    {
+        let avatars = Arc::new(RecordingAvatars::default());
+        let repo = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::new(
+            avatars.clone(),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        // 1. SillyTavern projection shape `{ personas, persona_descriptions }`.
+        let st_res = service
+            .commit_sections(CommitSettingsSectionsRequestDto {
+                sections: BTreeMap::from([(
+                    "power_user".to_string(),
+                    serde_json::json!({"theme": "Dark"}),
+                )]),
+                expected_section_hashes: BTreeMap::from([(
+                    "power_user".to_string(),
+                    "hash-1".to_string(),
+                )]),
+                persona_updates: Some(serde_json::json!({
+                    "personas": { "alice.png": "Alice" },
+                    "persona_descriptions": { "alice.png": { "description": "ST desc" } }
+                })),
+            })
+            .await
+            .expect("ST persona projection shape succeeds");
+        assert_eq!(st_res.result, "ok");
+        assert!(st_res.persona_errors.is_empty());
+        let saved_alice = avatars
+            .saved
+            .lock()
+            .unwrap()
+            .get("alice.png")
+            .cloned()
+            .expect("alice persona saved");
+        assert_eq!(saved_alice.name.as_deref(), Some("Alice"));
+        assert_eq!(
+            saved_alice.description,
+            Some(serde_json::json!({ "description": "ST desc" }))
+        );
+
+        // 2. Direct Map shape `{ "<avatar>": { name, description } }`.
+        let map_res = service
+            .commit_sections(CommitSettingsSectionsRequestDto {
+                sections: BTreeMap::new(),
+                expected_section_hashes: BTreeMap::new(),
+                persona_updates: Some(serde_json::json!({
+                    "bob.png": { "name": "Bob", "description": "Direct desc" }
+                })),
+            })
+            .await
+            .expect("direct map persona shape succeeds");
+        assert_eq!(map_res.result, "ok");
+        let saved_bob = avatars
+            .saved
+            .lock()
+            .unwrap()
+            .get("bob.png")
+            .cloned()
+            .expect("bob persona saved");
+        assert_eq!(saved_bob.name.as_deref(), Some("Bob"));
+        assert_eq!(
+            saved_bob.description,
+            Some(serde_json::json!("Direct desc"))
+        );
+
+        // 3. Invalid persona_updates shapes and invalid section payloads must be rejected BEFORE touching the repository.
+        let calls_before = repo.commit_sections_calls.load(Ordering::Acquire);
+        for invalid in [
+            serde_json::json!(["not-an-object"]),
+            serde_json::json!("string-shape"),
+            serde_json::json!({ "bad.png": "not-a-persona-object" }),
+            serde_json::json!({ "bad.png": { "name": 123 } }),
+        ] {
+            let err = service
+                .commit_sections(CommitSettingsSectionsRequestDto {
+                    sections: BTreeMap::new(),
+                    expected_section_hashes: BTreeMap::new(),
+                    persona_updates: Some(invalid.clone()),
+                })
+                .await
+                .expect_err("invalid persona_updates shape must fail");
+            assert!(
+                matches!(err, ApplicationError::ValidationError(_)),
+                "expected ValidationError for {invalid}, got {err:?}"
+            );
+        }
+        assert!(matches!(
+            service
+                .commit_sections(CommitSettingsSectionsRequestDto {
+                    sections: BTreeMap::from([("ui".to_string(), serde_json::json!(["not-obj"]))]),
+                    expected_section_hashes: BTreeMap::from([(
+                        "ui".to_string(),
+                        "hash-1".to_string(),
+                    )]),
+                    persona_updates: None,
+                })
+                .await,
+            Err(ApplicationError::ValidationError(_))
+        ));
+        assert!(matches!(
+            service
+                .commit_sections(CommitSettingsSectionsRequestDto {
+                    sections: BTreeMap::from([("ui".to_string(), serde_json::json!({"a": 1}))]),
+                    expected_section_hashes: BTreeMap::from([(
+                        "ui".to_string(),
+                        "   ".to_string()
+                    )]),
+                    persona_updates: None,
+                })
+                .await,
+            Err(ApplicationError::ValidationError(_))
+        ));
+        assert_eq!(
+            repo.commit_sections_calls.load(Ordering::Acquire),
+            calls_before,
+            "invalid commit_sections requests must not invoke repository.commit_sections"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_sections_partial_persona_failure_returns_partial_revision_and_clears_cache() {
+        let avatars = Arc::new(RecordingAvatars::default());
+        avatars
+            .failing_ids
+            .lock()
+            .unwrap()
+            .push("broken.png".to_string());
+        let repo = Arc::new(TestSettingsRepository::default());
+        *repo.commit_sections_result.lock().unwrap() = Some(
+            tt_ports::repositories::settings_repository::SettingsCommitResult {
+                revision: tt_domain::models::settings::revision::UserSettingsRevision {
+                    hash_algorithm: "sha256".to_string(),
+                    settings_hash: "authoritative-rev-99".to_string(),
+                },
+                section_hashes: BTreeMap::from([("ui".to_string(), "sec-hash-99".to_string())]),
+                personas: Personas::new(),
+            },
+        );
+        let service = SettingsService::new(
+            avatars.clone(),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        // Prime aggregate settings cache and confirm hit.
+        let _ = service.get_sillytavern_settings().await.unwrap();
+        let _ = service.get_sillytavern_settings().await.unwrap();
+        assert_eq!(repo.load_user_settings_calls.load(Ordering::Acquire), 1);
+
+        let res = service
+            .commit_sections(CommitSettingsSectionsRequestDto {
+                sections: BTreeMap::from([("ui".to_string(), serde_json::json!({"density": 1}))]),
+                expected_section_hashes: BTreeMap::from([(
+                    "ui".to_string(),
+                    "sec-hash-98".to_string(),
+                )]),
+                persona_updates: Some(serde_json::json!({
+                    "ok.png": { "name": "Good" },
+                    "broken.png": { "name": "Bad" }
+                })),
+            })
+            .await
+            .expect("single persona failure yields partial commit result");
+
+        assert_eq!(res.result, "partial");
+        assert_eq!(res.persona_errors.len(), 1);
+        assert!(
+            res.persona_errors
+                .get("broken.png")
+                .is_some_and(|e| e.contains("failed to save persona broken.png"))
+        );
+        assert!(avatars.saved.lock().unwrap().contains_key("ok.png"));
+        assert_eq!(
+            res.tauritavern_settings_revision,
+            UserSettingsRevisionDto {
+                hash_algorithm: "sha256".to_string(),
+                settings_hash: "authoritative-rev-99".to_string(),
+                section_hashes: BTreeMap::from([("ui".to_string(), "sec-hash-99".to_string())]),
+            }
+        );
+
+        // Aggregate cache must have been invalidated so next read reloads from repository.
+        let _ = service.get_sillytavern_settings().await.unwrap();
+        assert_eq!(repo.load_user_settings_calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn set_request_proxy_validates_before_persisting() {
+        let repo = Arc::new(TestSettingsRepository::default());
+        let proxy_runtime = Arc::new(TestRequestProxyRuntime {
+            applied: StdMutex::new(Vec::new()),
+            reject_validation: AtomicBool::new(true),
+        });
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            proxy_runtime.clone(),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        let err = service
+            .set_request_proxy(RequestProxySettings {
+                enabled: true,
+                url: "not-a-proxy".to_string(),
+                ..RequestProxySettings::default()
+            })
+            .await
+            .expect_err("invalid request proxy must be rejected");
+        assert!(matches!(err, ApplicationError::ValidationError(_)));
+        assert_eq!(
+            repo.save_tauritavern_calls.load(Ordering::Acquire),
+            0,
+            "invalid proxy must not persist settings"
+        );
+        assert!(proxy_runtime.applied.lock().unwrap().is_empty());
+
+        // When valid, settings are persisted and applied.
+        proxy_runtime
+            .reject_validation
+            .store(false, Ordering::Release);
+        service
+            .set_request_proxy(RequestProxySettings {
+                enabled: true,
+                url: "http://127.0.0.1:7890".to_string(),
+                ..RequestProxySettings::default()
+            })
+            .await
+            .expect("valid request proxy succeeds");
+        assert_eq!(repo.save_tauritavern_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            proxy_runtime.applied.lock().unwrap().as_slice(),
+            &["http://127.0.0.1:7890".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_tauritavern_settings_rejects_blank_dynamic_theme_wallpaper_and_zero_llm_api_keep()
+     {
+        let repo = Arc::new(TestSettingsRepository::default());
+        let service = SettingsService::new(
+            Arc::new(TestAvatars),
+            repo.clone(),
+            Arc::new(TestRequestProxyRuntime::default()),
+            Arc::new(TestChatBackupRuntime::default()),
+            Arc::new(GenerationRuntime::new(None, true)),
+        );
+
+        let cases = [
+            UpdateTauriTavernSettingsDto {
+                dev: Some(crate::dto::settings_dto::UpdateDevLoggingSettingsDto {
+                    frontend_console_capture: None,
+                    llm_api_keep: Some(0),
+                }),
+                ..empty_tauritavern_update()
+            },
+            UpdateTauriTavernSettingsDto {
+                dynamic_theme: Some(crate::dto::settings_dto::UpdateDynamicThemeSettingsDto {
+                    enabled: Some(true),
+                    day_theme: Some("   ".to_string()),
+                    night_theme: Some("Dark".to_string()),
+                    wallpaper_enabled: None,
+                    day_wallpaper: None,
+                    night_wallpaper: None,
+                }),
+                ..empty_tauritavern_update()
+            },
+            UpdateTauriTavernSettingsDto {
+                dynamic_theme: Some(crate::dto::settings_dto::UpdateDynamicThemeSettingsDto {
+                    enabled: Some(true),
+                    day_theme: Some("Light".to_string()),
+                    night_theme: Some("".to_string()),
+                    wallpaper_enabled: None,
+                    day_wallpaper: None,
+                    night_wallpaper: None,
+                }),
+                ..empty_tauritavern_update()
+            },
+            UpdateTauriTavernSettingsDto {
+                dynamic_theme: Some(crate::dto::settings_dto::UpdateDynamicThemeSettingsDto {
+                    enabled: None,
+                    day_theme: None,
+                    night_theme: None,
+                    wallpaper_enabled: Some(true),
+                    day_wallpaper: Some("  ".to_string()),
+                    night_wallpaper: Some("night.png".to_string()),
+                }),
+                ..empty_tauritavern_update()
+            },
+            UpdateTauriTavernSettingsDto {
+                dynamic_theme: Some(crate::dto::settings_dto::UpdateDynamicThemeSettingsDto {
+                    enabled: None,
+                    day_theme: None,
+                    night_theme: None,
+                    wallpaper_enabled: Some(true),
+                    day_wallpaper: Some("day.png".to_string()),
+                    night_wallpaper: Some("\t".to_string()),
+                }),
+                ..empty_tauritavern_update()
+            },
+        ];
+
+        for dto in cases {
+            let err = service
+                .update_tauritavern_settings(dto)
+                .await
+                .expect_err("invalid settings update must be rejected");
+            assert!(matches!(err, ApplicationError::ValidationError(_)));
+        }
+        assert_eq!(
+            repo.save_tauritavern_calls.load(Ordering::Acquire),
+            0,
+            "rejected updates must never persist"
+        );
     }
 
     #[derive(Default)]

@@ -579,17 +579,28 @@ fn transform_chunk_for_mode(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
+    use tt_adapter_http::HttpClientPool;
     use tt_domain::models::bedrock_model::BedrockModelFamily;
+    use tt_ports::repositories::chat_completion_repository::{
+        AnthropicBetaHeaderMode, ChatCompletionApiConfig, ChatCompletionStreamDelta,
+    };
 
     use super::{
         BedrockDialectMode, decode_eventstream_payload, derive_control_plane_base,
-        drain_eventstream_messages, extract_model_id_from_endpoint, normalize_provider_response,
-        to_stream_endpoint, validate_invoke_endpoint,
+        drain_eventstream_messages, extract_model_id_from_endpoint, generate_with_deltas,
+        merge_bedrock_models, normalize_provider_response, to_stream_endpoint,
+        validate_invoke_endpoint,
     };
+    use crate::http_chat_completion_repository::HttpChatCompletionRepository;
 
     #[test]
     fn validate_invoke_endpoint_rejects_other_paths() {
@@ -775,21 +786,461 @@ mod tests {
     /// Headers are omitted (headers_length = 0). CRCs are written as zero placeholders
     /// because parsing logic intentionally does not validate them.
     fn synthesize_frame(text: &[u8]) -> Vec<u8> {
-        let encoded = BASE64_STANDARD.encode(text);
-        let payload = format!("{{\"bytes\":\"{encoded}\"}}");
-        let payload_bytes = payload.as_bytes();
+        synthesize_frame_with_headers(b"", text)
+    }
 
+    fn synthesize_raw_frame(headers: &[u8], payload: &[u8]) -> Vec<u8> {
         let prelude_len: usize = 12;
         let trailer_len: usize = 4;
-        let headers_len: usize = 0;
-        let total_len = (prelude_len + headers_len + payload_bytes.len() + trailer_len) as u32;
+        let total_len = (prelude_len + headers.len() + payload.len() + trailer_len) as u32;
 
         let mut frame = Vec::with_capacity(total_len as usize);
         frame.extend_from_slice(&total_len.to_be_bytes());
-        frame.extend_from_slice(&(headers_len as u32).to_be_bytes());
+        frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
         frame.extend_from_slice(&[0_u8; 4]);
-        frame.extend_from_slice(payload_bytes);
+        frame.extend_from_slice(headers);
+        frame.extend_from_slice(payload);
         frame.extend_from_slice(&[0_u8; 4]);
         frame
+    }
+
+    fn synthesize_frame_with_headers(headers: &[u8], text: &[u8]) -> Vec<u8> {
+        let encoded = BASE64_STANDARD.encode(text);
+        let payload = format!("{{\"bytes\":\"{encoded}\"}}");
+        synthesize_raw_frame(headers, payload.as_bytes())
+    }
+
+    fn bedrock_event_headers() -> Vec<u8> {
+        // Realistic AWS EventStream typed headers with decoy JSON-like bytes to ensure
+        // the parser skips the exact headers_length slice rather than scanning for `{`.
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":event-type", "chunk"),
+            (":content-type", "application/json"),
+            (":message-type", "event"),
+            (":x-decoy", "{\"bytes\":\"decoy\"}"),
+        ] {
+            headers.push(name.len() as u8);
+            headers.extend_from_slice(name.as_bytes());
+            headers.push(7); // String header type
+            headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            headers.extend_from_slice(value.as_bytes());
+        }
+        headers
+    }
+
+    fn test_config(base_url: String, custom_stream_path: Option<&str>) -> ChatCompletionApiConfig {
+        ChatCompletionApiConfig {
+            base_url,
+            user_configured_endpoint: false,
+            api_key: "bedrock-token".to_string(),
+            authorization_header: None,
+            vertexai_service_account_json: None,
+            extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
+            anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: custom_stream_path.map(str::to_string),
+            provenance: None,
+            fetch_rewrite: None,
+        }
+    }
+
+    #[test]
+    fn eventstream_decodes_nonzero_headers_across_arbitrary_chunk_splits() {
+        let headers = bedrock_event_headers();
+        assert!(!headers.is_empty());
+        let frame_one = synthesize_frame_with_headers(&headers, b"alpha");
+        let frame_two = synthesize_frame_with_headers(&headers[..23], b"beta");
+        let frame_three = synthesize_frame_with_headers(&headers, b"gamma");
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_one);
+        wire.extend_from_slice(&frame_two);
+        wire.extend_from_slice(&frame_three);
+
+        let mode = BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude);
+
+        // 1-byte-at-a-time exercises every prelude, header, payload, and trailer boundary.
+        let mut buffer = Vec::new();
+        let mut forwarded = Vec::new();
+        for byte in &wire {
+            buffer.push(*byte);
+            drain_eventstream_messages(&mut buffer, &mode, &mut |chunk| {
+                forwarded.push(chunk);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(buffer.is_empty());
+        assert_eq!(forwarded, ["alpha", "beta", "gamma"]);
+
+        // Uneven multi-byte splits spanning frame boundaries.
+        let mut buffer = Vec::new();
+        let mut forwarded = Vec::new();
+        let split_sizes = [5, 7, 19, 3, frame_one.len(), 2, 11, wire.len()];
+        let mut offset = 0;
+        for size in split_sizes {
+            if offset >= wire.len() {
+                break;
+            }
+            let end = (offset + size).min(wire.len());
+            buffer.extend_from_slice(&wire[offset..end]);
+            offset = end;
+            drain_eventstream_messages(&mut buffer, &mode, &mut |chunk| {
+                forwarded.push(chunk);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(buffer.is_empty());
+        assert_eq!(forwarded, ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn eventstream_rejects_malformed_lengths_and_invalid_payloads() {
+        let mode = BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude);
+
+        // Exact boundary violation with non-zero headers_length: total_length = 16 + headers_length - 1.
+        for (total_len, headers_len) in [(15_u32, 0_u32), (35_u32, 20_u32), (16_u32, 1_u32)] {
+            let mut malformed = Vec::new();
+            malformed.extend_from_slice(&total_len.to_be_bytes());
+            malformed.extend_from_slice(&headers_len.to_be_bytes());
+            malformed.extend_from_slice(&[0_u8; 4]);
+            malformed.extend_from_slice(&[0_u8; 64]);
+
+            let err = drain_eventstream_messages(&mut malformed, &mode, &mut |_| Ok(()))
+                .expect_err("total_length < 16 + headers_length must fail");
+            assert!(
+                err.to_string().contains("malformed EventStream frame"),
+                "unexpected error for ({total_len}, {headers_len}): {err}"
+            );
+        }
+
+        // Bad JSON payload inside an otherwise well-framed message with non-zero headers.
+        let headers = bedrock_event_headers();
+        let mut bad_json_frame = synthesize_raw_frame(&headers, b"{not valid json");
+        let err = drain_eventstream_messages(&mut bad_json_frame, &mode, &mut |_| Ok(()))
+            .expect_err("bad JSON payload must fail");
+        assert!(err.to_string().contains("non-JSON EventStream payload"));
+
+        // Invalid base64 in `bytes`.
+        let mut bad_b64_frame = synthesize_raw_frame(&headers, br#"{"bytes":"%%%not-base64%%%"}"#);
+        let err = drain_eventstream_messages(&mut bad_b64_frame, &mode, &mut |_| Ok(()))
+            .expect_err("bad base64 payload must fail");
+        assert!(err.to_string().contains("non-base64 bytes payload"));
+
+        // Valid base64 decoding to non-UTF-8 bytes.
+        let non_utf8_b64 = BASE64_STANDARD.encode([0xff_u8, 0xfe, 0x80]);
+        let non_utf8_payload = format!("{{\"bytes\":\"{non_utf8_b64}\"}}");
+        let mut non_utf8_frame = synthesize_raw_frame(&headers, non_utf8_payload.as_bytes());
+        let err = drain_eventstream_messages(&mut non_utf8_frame, &mode, &mut |_| Ok(()))
+            .expect_err("non-UTF-8 decoded chunk must fail");
+        assert!(err.to_string().contains("non-UTF-8 chunk payload"));
+    }
+
+    #[test]
+    fn merge_bedrock_models_filters_inactive_profile_only_and_deduplicates() {
+        let foundation = json!({
+            "modelSummaries": [
+                {
+                    "modelId": "anthropic.claude-sonnet-4-20250514-v1:0",
+                    "modelName": "Claude Sonnet 4 (profile-only)",
+                    "modelLifecycle": { "status": "ACTIVE" },
+                    "inferenceTypesSupported": ["INFERENCE_PROFILE"]
+                },
+                {
+                    "modelId": "anthropic.claude-3-5-sonnet-20240620-v1:0",
+                    "modelName": "Claude 3.5 Sonnet (legacy)",
+                    "modelLifecycle": { "status": "LEGACY" },
+                    "inferenceTypesSupported": ["ON_DEMAND"]
+                },
+                {
+                    "modelId": "amazon.nova-provisioned-v1:0",
+                    "modelName": "Nova Provisioned Only",
+                    "modelLifecycle": { "status": "ACTIVE" },
+                    "inferenceTypesSupported": ["PROVISIONED"]
+                },
+                {
+                    "modelId": "anthropic.claude-3-haiku-20240307-v1:0",
+                    "modelName": "Claude 3 Haiku",
+                    "modelLifecycle": { "status": "ACTIVE" },
+                    "inferenceTypesSupported": ["ON_DEMAND", "INFERENCE_PROFILE"]
+                },
+                {
+                    "modelId": "anthropic.claude-3-haiku-20240307-v1:0",
+                    "modelName": "Duplicate Haiku",
+                    "modelLifecycle": { "status": "ACTIVE" },
+                    "inferenceTypesSupported": ["ON_DEMAND"]
+                },
+                {
+                    "modelId": "meta.llama3-70b-instruct-v1:0",
+                    "modelName": "Llama 3 70B",
+                    "modelLifecycle": { "status": "ACTIVE" },
+                    "inferenceTypesSupported": []
+                },
+                {
+                    "modelId": "mistral.mistral-large-2407-v1:0",
+                    "modelName": "Mistral Large"
+                },
+                {
+                    "modelName": "Missing ID entry",
+                    "modelLifecycle": { "status": "ACTIVE" }
+                }
+            ]
+        });
+
+        let profiles = json!({
+            "inferenceProfileSummaries": [
+                {
+                    "inferenceProfileId": "us.anthropic.claude-sonnet-4-20250514-v1:0",
+                    "inferenceProfileName": "US Claude Sonnet 4",
+                    "status": "ACTIVE"
+                },
+                {
+                    "inferenceProfileId": "us.anthropic.claude-sonnet-4-20250514-v1:0",
+                    "inferenceProfileName": "US Claude Sonnet 4 Duplicate",
+                    "status": "ACTIVE"
+                },
+                {
+                    "inferenceProfileId": "anthropic.claude-3-haiku-20240307-v1:0",
+                    "inferenceProfileName": "Collides with foundation model",
+                    "status": "ACTIVE"
+                },
+                {
+                    "inferenceProfileId": "eu.anthropic.claude-opus-4-v1:0",
+                    "inferenceProfileName": "Inactive Profile",
+                    "status": "INACTIVE"
+                },
+                {
+                    "inferenceProfileId": "ap.anthropic.claude-sonnet-4-v1:0",
+                    "inferenceProfileName": "Missing status"
+                }
+            ]
+        });
+
+        let merged = merge_bedrock_models(&foundation, &profiles);
+        let ids: Vec<&str> = merged
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec![
+                "anthropic.claude-3-haiku-20240307-v1:0",
+                "meta.llama3-70b-instruct-v1:0",
+                "mistral.mistral-large-2407-v1:0",
+                "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            ]
+        );
+        assert_eq!(merged[0]["name"], "Claude 3 Haiku");
+        assert_eq!(merged[0]["source"], "foundation-model");
+        assert_eq!(merged[3]["name"], "US Claude Sonnet 4");
+        assert_eq!(merged[3]["source"], "inference-profile");
+        assert_eq!(merged[3]["tauritavern"]["bedrock"]["supported"], true);
+    }
+
+    #[tokio::test]
+    async fn generate_with_deltas_rejects_non_claude_and_custom_stream_modes() {
+        let repository =
+            HttpChatCompletionRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        let payload = json!({ "messages": [] });
+
+        let nova_err = generate_with_deltas(
+            &repository,
+            &test_config("http://127.0.0.1:1".to_string(), None),
+            "/model/us.amazon.nova-pro-v1:0/invoke",
+            &payload,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("non-Claude Bedrock model must be rejected for delta streaming");
+        assert!(
+            nova_err
+                .to_string()
+                .contains("requires an Anthropic Claude model"),
+            "{nova_err}"
+        );
+
+        let custom_err = generate_with_deltas(
+            &repository,
+            &test_config("http://127.0.0.1:1".to_string(), Some("delta.text")),
+            "/model/anthropic.claude-sonnet-4-20250514-v1:0/invoke",
+            &payload,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("custom stream path must be rejected for Claude tool-call delta streaming");
+        assert!(
+            custom_err
+                .to_string()
+                .contains("requires an Anthropic Claude model"),
+            "{custom_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_with_deltas_assembles_complete_claude_tool_calls_from_eventstream() {
+        let headers = bedrock_event_headers();
+        let events = [
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_bedrock_tool_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4",
+                    "content": [],
+                    "usage": { "input_tokens": 25 }
+                }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "Checking weather..." }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_bedrock_1",
+                    "name": "get_weather",
+                    "input": {}
+                }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "input_json_delta", "partial_json": "{\"city\":" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "input_json_delta", "partial_json": "\"Tokyo\",\"unit\":\"c\"}" }
+            }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "tool_use" },
+                "usage": { "output_tokens": 18 }
+            }),
+            json!({ "type": "message_stop" }),
+        ];
+
+        let mut wire = Vec::new();
+        for event in events {
+            wire.extend_from_slice(&synthesize_frame_with_headers(
+                &headers,
+                event.to_string().as_bytes(),
+            ));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length: ")
+                                .map(|value| value.parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Deliver in odd 17-byte HTTP chunks so frames split across chunk boundaries.
+            for slice in wire.chunks(17) {
+                let header = format!("{:x}\r\n", slice.len());
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(slice).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let repository =
+            HttpChatCompletionRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        let mut deltas = Vec::new();
+        let response = generate_with_deltas(
+            &repository,
+            &test_config(base_url, None),
+            "/model/us.anthropic.claude-sonnet-4-20250514-v1:0/invoke",
+            &json!({ "anthropic_version": "bedrock-2023-05-31", "messages": [] }),
+            &mut |delta| deltas.push(delta),
+        )
+        .await
+        .unwrap();
+
+        let captured_request = server.await.unwrap();
+        assert!(captured_request.starts_with(
+            "POST /model/us.anthropic.claude-sonnet-4-20250514-v1:0/invoke-with-response-stream HTTP/1.1\r\n"
+        ));
+        assert!(
+            captured_request
+                .to_ascii_lowercase()
+                .contains("accept: application/vnd.amazon.eventstream\r\n")
+        );
+
+        assert_eq!(
+            deltas,
+            vec![
+                ChatCompletionStreamDelta::Text {
+                    text: "Checking weather...".to_string(),
+                },
+                ChatCompletionStreamDelta::ToolCall {
+                    tool_call_index: 0,
+                    name: "get_weather".to_string(),
+                    arguments_fragment: String::new(),
+                },
+                ChatCompletionStreamDelta::ToolCall {
+                    tool_call_index: 0,
+                    name: "get_weather".to_string(),
+                    arguments_fragment: "{\"city\":".to_string(),
+                },
+                ChatCompletionStreamDelta::ToolCall {
+                    tool_call_index: 0,
+                    name: "get_weather".to_string(),
+                    arguments_fragment: "\"Tokyo\",\"unit\":\"c\"}".to_string(),
+                },
+            ]
+        );
+
+        let choice = &response.body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], "Checking weather...");
+        let tool_call = &choice["message"]["tool_calls"][0];
+        assert_eq!(tool_call["id"], "toolu_bedrock_1");
+        assert_eq!(tool_call["function"]["name"], "get_weather");
+        let parsed_args: Value =
+            serde_json::from_str(tool_call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_args, json!({ "city": "Tokyo", "unit": "c" }));
     }
 }

@@ -461,3 +461,530 @@ async fn workspace_write_recreates_a_removed_file_despite_old_read_state() {
         "new"
     );
 }
+
+#[tokio::test]
+async fn workspace_patch_chained_second_partial_patch_updates_observed_texts() {
+    let repository =
+        TestWorkspaceFs::with_file("output/main.md", "alpha one\nbeta two\ngamma three");
+    let mut session = AgentToolSession::default();
+
+    // Partial read covering only lines 1..=2 ("alpha one\nbeta two"), leaving line 3 unread.
+    let partial_read = workspace_call(
+        "workspace.read_file",
+        json!({
+            "path": "output/main.md",
+            "start_line": 1,
+            "line_count": 2
+        }),
+    );
+    read_file(
+        &repository,
+        &partial_read,
+        call_args(&partial_read),
+        &mut session,
+    )
+    .await
+    .expect("partial read");
+    assert!(!session.read_state("output/main.md").unwrap().full_read);
+
+    // First partial patch replaces "alpha one" -> "ALPHA_ONE".
+    let patch_1 = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "alpha one",
+            "new_string": "ALPHA_ONE"
+        }),
+    );
+    let (res_1, _) = apply_patch(&repository, &patch_1, call_args(&patch_1), &mut session)
+        .await
+        .expect("first partial patch succeeds");
+    assert!(!res_1.is_error);
+    assert!(!session.read_state("output/main.md").unwrap().full_read);
+
+    // Second partial patch WITHOUT re-reading targets "ALPHA_ONE" produced by patch #1.
+    // Succeeds only because `remember_partial_patch` updated `observed_texts` and `sha256`.
+    let patch_2 = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "ALPHA_ONE",
+            "new_string": "FINAL_ONE"
+        }),
+    );
+    let (res_2, _) = apply_patch(&repository, &patch_2, call_args(&patch_2), &mut session)
+        .await
+        .expect("second chained partial patch succeeds without re-read");
+    assert!(!res_2.is_error);
+
+    // Third partial patch still sees the other observed line ("beta two").
+    let patch_3 = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "beta two",
+            "new_string": "BETA_TWO"
+        }),
+    );
+    apply_patch(&repository, &patch_3, call_args(&patch_3), &mut session)
+        .await
+        .expect("third chained partial patch on sibling observed line succeeds");
+
+    assert_eq!(
+        (&repository as &dyn WorkspaceFs)
+            .read_text(&WorkspacePath::parse("output/main.md").unwrap())
+            .await
+            .unwrap()
+            .text,
+        "FINAL_ONE\nBETA_TWO\ngamma three"
+    );
+
+    // Unread line 3 ("gamma three") is still rejected under partial read.
+    let unread_line_patch = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "gamma three",
+            "new_string": "GAMMA_THREE"
+        }),
+    );
+    let (res_unread, _) = into_recoverable(
+        &unread_line_patch,
+        apply_patch(
+            &repository,
+            &unread_line_patch,
+            call_args(&unread_line_patch),
+            &mut session,
+        )
+        .await,
+        "unread range must require full read",
+    );
+    assert_eq!(
+        res_unread.error_code.as_deref(),
+        Some("workspace.patch_requires_full_read")
+    );
+}
+
+#[tokio::test]
+async fn workspace_patch_rejects_multiple_matches_and_forbids_replace_all_after_partial_read() {
+    // 1. Full read: multiple matches rejected when replace_all=false, allowed when replace_all=true.
+    let repository = TestWorkspaceFs::with_file("output/main.md", "dup line\ndup line\nend");
+    let mut session = AgentToolSession::default();
+    let full_read = workspace_call("workspace.read_file", json!({ "path": "output/main.md" }));
+    read_file(&repository, &full_read, call_args(&full_read), &mut session)
+        .await
+        .unwrap();
+
+    let non_unique = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "dup",
+            "new_string": "unique"
+        }),
+    );
+    let (res, _) = into_recoverable(
+        &non_unique,
+        apply_patch(
+            &repository,
+            &non_unique,
+            call_args(&non_unique),
+            &mut session,
+        )
+        .await,
+        "non-unique match",
+    );
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("workspace.patch_old_string_not_unique")
+    );
+
+    let replace_all_call = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "dup",
+            "new_string": "unique",
+            "replace_all": true
+        }),
+    );
+    let (res, _) = apply_patch(
+        &repository,
+        &replace_all_call,
+        call_args(&replace_all_call),
+        &mut session,
+    )
+    .await
+    .expect("replace_all succeeds after full read");
+    assert_eq!(res.structured["replacements"], 2);
+    assert_eq!(
+        (&repository as &dyn WorkspaceFs)
+            .read_text(&WorkspacePath::parse("output/main.md").unwrap())
+            .await
+            .unwrap()
+            .text,
+        "unique line\nunique line\nend"
+    );
+
+    // 2. Partial read: replace_all is forbidden AND latches full-read requirement.
+    let partial_repo = TestWorkspaceFs::with_file("output/main.md", "alpha\nbeta\ngamma");
+    let mut partial_session = AgentToolSession::default();
+    let partial_read = workspace_call(
+        "workspace.read_file",
+        json!({
+            "path": "output/main.md",
+            "start_line": 1,
+            "line_count": 1
+        }),
+    );
+    read_file(
+        &partial_repo,
+        &partial_read,
+        call_args(&partial_read),
+        &mut partial_session,
+    )
+    .await
+    .unwrap();
+
+    let partial_replace_all = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "alpha",
+            "new_string": "ALPHA",
+            "replace_all": true
+        }),
+    );
+    let (res, _) = into_recoverable(
+        &partial_replace_all,
+        apply_patch(
+            &partial_repo,
+            &partial_replace_all,
+            call_args(&partial_replace_all),
+            &mut partial_session,
+        )
+        .await,
+        "replace_all after partial read",
+    );
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("workspace.patch_requires_full_read")
+    );
+    assert!(
+        partial_session
+            .read_state("output/main.md")
+            .unwrap()
+            .patch_requires_full_read()
+    );
+
+    // Even a normal single-replacement patch on observed text is now blocked until a full read.
+    let single_patch = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "alpha",
+            "new_string": "ALPHA"
+        }),
+    );
+    let (res, _) = into_recoverable(
+        &single_patch,
+        apply_patch(
+            &partial_repo,
+            &single_patch,
+            call_args(&single_patch),
+            &mut partial_session,
+        )
+        .await,
+        "latched full-read requirement blocks subsequent partial patch",
+    );
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("workspace.patch_requires_full_read")
+    );
+}
+
+enum BeforeWriteMutation {
+    Modify(String),
+    Delete,
+}
+
+struct RacingWorkspaceFs {
+    files: Mutex<HashMap<String, String>>,
+    before_write: Mutex<Option<BeforeWriteMutation>>,
+}
+
+impl RacingWorkspaceFs {
+    fn scoped(path: &str, text: &str, before_write: BeforeWriteMutation) -> ScopedWorkspaceFs {
+        let inner = Self {
+            files: Mutex::new(HashMap::from([(path.to_string(), text.to_string())])),
+            before_write: Mutex::new(Some(before_write)),
+        };
+        ScopedWorkspaceFs::new(
+            Arc::new(inner),
+            WorkspaceAccessPolicy {
+                visible_roots: vec!["output".to_string()],
+                writable_roots: vec!["output".to_string()],
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl WorkspaceFs for RacingWorkspaceFs {
+    async fn write_file(
+        &self,
+        path: &WorkspacePath,
+        bytes: &[u8],
+        guard: WorkspaceWriteGuard,
+    ) -> Result<(), DomainError> {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let mut files = self.files.lock().unwrap();
+        if let Some(action) = self.before_write.lock().unwrap().take() {
+            match action {
+                BeforeWriteMutation::Modify(external) => {
+                    files.insert(path.as_str().to_string(), external);
+                }
+                BeforeWriteMutation::Delete => {
+                    files.remove(path.as_str());
+                }
+            }
+        }
+        let current = files.get(path.as_str()).cloned();
+        if let WorkspaceWriteGuard::MustMatchSha256(expected_sha256) = guard {
+            let actual_sha256 = current.as_deref().map(|t| sha256_hex(t.as_bytes()));
+            if actual_sha256.as_deref() != Some(expected_sha256.as_str()) {
+                return Err(DomainError::workspace_write_conflict(
+                    path.as_str(),
+                    WorkspaceWriteConflictKind::Stale {
+                        expected_sha256,
+                        actual_sha256,
+                    },
+                ));
+            }
+        }
+        files.insert(path.as_str().to_string(), text.to_string());
+        Ok(())
+    }
+
+    async fn append_text(
+        &self,
+        _path: &WorkspacePath,
+        _text: &str,
+    ) -> Result<WorkspaceAppendResult, DomainError> {
+        unreachable!()
+    }
+
+    async fn read_file(
+        &self,
+        path: &WorkspacePath,
+        _maximum_bytes: usize,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path.as_str())
+            .map(|text| text.as_bytes().to_vec())
+            .ok_or_else(|| DomainError::NotFound(path.as_str().to_owned()))
+    }
+
+    async fn metadata(
+        &self,
+        path: Option<&WorkspacePath>,
+    ) -> Result<WorkspaceMetadata, DomainError> {
+        let files = self.files.lock().unwrap();
+        let text = path.and_then(|p| files.get(p.as_str()));
+        Ok(WorkspaceMetadata {
+            kind: if text.is_some() {
+                WorkspaceEntryKind::File
+            } else {
+                WorkspaceEntryKind::Directory
+            },
+            bytes: text.map_or(0, |t| t.len() as u64),
+            modified: None,
+            created: None,
+        })
+    }
+
+    async fn create_dir(&self, _path: &WorkspacePath, _recursive: bool) -> Result<(), DomainError> {
+        unreachable!()
+    }
+
+    async fn read_dir(
+        &self,
+        _path: Option<&WorkspacePath>,
+        _maximum_entries: usize,
+    ) -> Result<Vec<WorkspaceDirectoryEntry>, DomainError> {
+        unreachable!()
+    }
+
+    async fn append_file(&self, _path: &WorkspacePath, _bytes: &[u8]) -> Result<(), DomainError> {
+        unreachable!()
+    }
+
+    async fn remove(&self, _path: &WorkspacePath, _recursive: bool) -> Result<(), DomainError> {
+        unreachable!()
+    }
+
+    async fn rename(
+        &self,
+        _source: &WorkspacePath,
+        _target: &WorkspacePath,
+    ) -> Result<(), DomainError> {
+        unreachable!()
+    }
+
+    async fn copy_file(
+        &self,
+        _source: &WorkspacePath,
+        _target: &WorkspacePath,
+    ) -> Result<(), DomainError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn workspace_patch_stale_external_modification_and_deletion_return_patch_stale_file() {
+    let full_read = workspace_call("workspace.read_file", json!({ "path": "output/main.md" }));
+    let patch = workspace_call(
+        "workspace.apply_patch",
+        json!({
+            "path": "output/main.md",
+            "old_string": "before",
+            "new_string": "after"
+        }),
+    );
+
+    // 1. External modification between read_text and write_text -> WorkspaceWriteConflict::Stale { Some }.
+    let mod_repo = RacingWorkspaceFs::scoped(
+        "output/main.md",
+        "before",
+        BeforeWriteMutation::Modify("external edit".to_string()),
+    );
+    let mut mod_session = AgentToolSession::default();
+    read_file(
+        &mod_repo,
+        &full_read,
+        call_args(&full_read),
+        &mut mod_session,
+    )
+    .await
+    .unwrap();
+    let (res, _) = into_recoverable(
+        &patch,
+        apply_patch(&mod_repo, &patch, call_args(&patch), &mut mod_session).await,
+        "stale modify conflict",
+    );
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("workspace.patch_stale_file")
+    );
+    assert!(
+        res.content
+            .contains("changed before the patch could be written"),
+        "unexpected message: {}",
+        res.content
+    );
+    assert_eq!(
+        (&mod_repo as &dyn WorkspaceFs)
+            .read_text(&WorkspacePath::parse("output/main.md").unwrap())
+            .await
+            .unwrap()
+            .text,
+        "external edit"
+    );
+
+    // 2. External deletion between read_text and write_text -> WorkspaceWriteConflict::Stale { None }.
+    let del_repo =
+        RacingWorkspaceFs::scoped("output/main.md", "before", BeforeWriteMutation::Delete);
+    let mut del_session = AgentToolSession::default();
+    read_file(
+        &del_repo,
+        &full_read,
+        call_args(&full_read),
+        &mut del_session,
+    )
+    .await
+    .unwrap();
+    let (res, _) = into_recoverable(
+        &patch,
+        apply_patch(&del_repo, &patch, call_args(&patch), &mut del_session).await,
+        "stale delete conflict",
+    );
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("workspace.patch_stale_file")
+    );
+    assert!(
+        res.content.contains("no longer present"),
+        "unexpected message: {}",
+        res.content
+    );
+
+    // 3. External modification between workspace_read_file and apply_patch read -> sha mismatch.
+    let pre_repo = TestWorkspaceFs::with_file("output/main.md", "before");
+    let mut pre_session = AgentToolSession::default();
+    read_file(
+        &pre_repo,
+        &full_read,
+        call_args(&full_read),
+        &mut pre_session,
+    )
+    .await
+    .unwrap();
+    (&pre_repo as &dyn WorkspaceFs)
+        .write_file(
+            &WorkspacePath::parse("output/main.md").unwrap(),
+            b"changed externally",
+            WorkspaceWriteGuard::Unchecked,
+        )
+        .await
+        .unwrap();
+    let (res, _) = into_recoverable(
+        &patch,
+        apply_patch(&pre_repo, &patch, call_args(&patch), &mut pre_session).await,
+        "pre-write sha mismatch",
+    );
+    assert_eq!(
+        res.error_code.as_deref(),
+        Some("workspace.patch_stale_file")
+    );
+}
+
+#[tokio::test]
+async fn workspace_patch_returns_canonical_error_codes_for_invalid_inputs_and_guards() {
+    let repository = TestWorkspaceFs::with_file("output/main.md", "alpha");
+    let mut session = AgentToolSession::default();
+
+    for (args, expected_code) in [
+        (
+            json!({ "path": "output/main.md", "old_string": "", "new_string": "beta" }),
+            "workspace.patch_empty_old_string",
+        ),
+        (
+            json!({ "path": "output/main.md", "old_string": "alpha", "new_string": "alpha" }),
+            "workspace.patch_no_change",
+        ),
+        (
+            json!({ "path": "output/main.md", "old_string": "alpha", "new_string": "beta" }),
+            "workspace.patch_requires_read",
+        ),
+        (
+            json!({ "path": "../escape.md", "old_string": "alpha", "new_string": "beta" }),
+            "workspace.invalid_path",
+        ),
+        (
+            json!({ "path": "input/readonly.md", "old_string": "alpha", "new_string": "beta" }),
+            "workspace.path_not_writable",
+        ),
+    ] {
+        let call = workspace_call("workspace.apply_patch", args);
+        let (res, effect) = into_recoverable(
+            &call,
+            apply_patch(&repository, &call, call_args(&call), &mut session).await,
+            expected_code,
+        );
+        assert!(matches!(effect, AgentToolEffect::None));
+        assert!(res.is_error);
+        assert_eq!(res.error_code.as_deref(), Some(expected_code));
+    }
+}

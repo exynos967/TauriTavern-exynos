@@ -233,3 +233,558 @@ impl RegexService {
         apply_regex_scripts(scripts, text, options, macros).map_err(ApplicationError::from)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+    use std::sync::Mutex as StdMutex;
+
+    use async_trait::async_trait;
+    use tt_contracts::byte_commit::CommitBegin;
+    use tt_domain::errors::DomainError;
+    use tt_domain::json_document::JsonDocument;
+    use tt_domain::models::character::Character;
+    use tt_domain::models::persona::Personas;
+    use tt_domain::models::settings::revision::{SettingsRevisionTransition, UserSettingsRevision};
+    use tt_domain::models::settings::{ChatBackupSettings, SettingsSnapshot, TauriTavernSettings};
+    use tt_ports::avatar_images::ImageCrop;
+    use tt_ports::repositories::character_repository::{CharacterChat, CharacterCreateResult};
+    use tt_ports::repositories::settings_repository::{
+        PresetsSettingsSnapshot, SettingsAggregateSignature, SettingsCommitResult,
+        StoredUserSettings,
+    };
+
+    enum SettingsLoadMode {
+        Doc(JsonDocument),
+        NotFound,
+        IoError(String),
+    }
+
+    struct StubSettingsRepo {
+        user_settings: StdMutex<SettingsLoadMode>,
+        native_json: StdMutex<HashMap<String, String>>,
+    }
+
+    impl StubSettingsRepo {
+        fn with_doc(doc: JsonDocument) -> Self {
+            Self {
+                user_settings: StdMutex::new(SettingsLoadMode::Doc(doc)),
+                native_json: StdMutex::new(HashMap::new()),
+            }
+        }
+
+        fn with_mode(mode: SettingsLoadMode) -> Self {
+            Self {
+                user_settings: StdMutex::new(mode),
+                native_json: StdMutex::new(HashMap::new()),
+            }
+        }
+
+        fn set_native(&self, key: &str, value: Option<String>) {
+            let mut map = self.native_json.lock().unwrap();
+            match value {
+                Some(raw) => {
+                    map.insert(key.to_string(), raw);
+                }
+                None => {
+                    map.remove(key);
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SettingsRepository for StubSettingsRepo {
+        async fn save_tauritavern_settings(
+            &self,
+            _: &TauriTavernSettings,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn load_tauritavern_settings(&self) -> Result<TauriTavernSettings, DomainError> {
+            unimplemented!()
+        }
+        async fn reset_tauritavern_settings(
+            &self,
+            _: ChatBackupSettings,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn save_user_settings(&self, _: JsonDocument) -> Result<Personas, DomainError> {
+            unimplemented!()
+        }
+        async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+            match &*self.user_settings.lock().unwrap() {
+                SettingsLoadMode::Doc(doc) => Ok(StoredUserSettings {
+                    settings: doc.clone(),
+                    revision: UserSettingsRevision {
+                        hash_algorithm: String::new(),
+                        settings_hash: String::new(),
+                    },
+                    section_hashes: BTreeMap::new(),
+                }),
+                SettingsLoadMode::NotFound => {
+                    Err(DomainError::NotFound("settings missing".to_string()))
+                }
+                SettingsLoadMode::IoError(msg) => Err(DomainError::file_io(
+                    "read",
+                    "settings.json",
+                    std::io::Error::other(msg.clone()),
+                )),
+            }
+        }
+        async fn reset_user_settings(&self, _: &[String]) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn begin_commit(
+            &self,
+            _: Option<UserSettingsRevision>,
+        ) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish_commit(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<SettingsCommitResult, DomainError> {
+            unimplemented!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn create_snapshot(&self, _: JsonDocument) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn get_snapshots(&self) -> Result<Vec<SettingsSnapshot>, DomainError> {
+            unimplemented!()
+        }
+        async fn load_snapshot(&self, _: &str) -> Result<JsonDocument, DomainError> {
+            unimplemented!()
+        }
+        async fn get_sillytavern_settings_signature(
+            &self,
+        ) -> Result<SettingsAggregateSignature, DomainError> {
+            unimplemented!()
+        }
+        async fn get_themes(&self) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_moving_ui_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_quick_reply_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_reasoning_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            unimplemented!()
+        }
+        async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {
+            unimplemented!()
+        }
+        async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn load_native_json(&self, key: &str) -> Result<Option<String>, DomainError> {
+            Ok(self.native_json.lock().unwrap().get(key).cloned())
+        }
+        async fn update_global_worldbooks(
+            &self,
+            _: Vec<String>,
+        ) -> Result<(Vec<String>, SettingsRevisionTransition), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Default)]
+    struct StubCharacterRepo {
+        characters: HashMap<String, Character>,
+    }
+
+    #[async_trait]
+    impl CharacterRepository for StubCharacterRepo {
+        async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+            self.characters
+                .get(name)
+                .cloned()
+                .ok_or_else(|| DomainError::NotFound(format!("character not found: {name}")))
+        }
+        async fn find_all(&self, _: bool) -> Result<Vec<Character>, DomainError> {
+            Ok(self.characters.values().cloned().collect())
+        }
+        async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
+            Ok(self.characters.values().map(|c| c.avatar.clone()).collect())
+        }
+        async fn delete(&self, _: &str, _: bool) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn write_character_card_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<ImageCrop>,
+        ) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn duplicate(&self, _: &str) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn import_character(
+            &self,
+            _: &Path,
+            _: Option<String>,
+        ) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn replace_character(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn read_character_card_json(&self, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn export_character_png_bytes(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+        async fn create_with_avatar(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<ImageCrop>,
+        ) -> Result<CharacterCreateResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chats(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<Vec<CharacterChat>, DomainError> {
+            unimplemented!()
+        }
+        async fn clear_cache(&self) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Default)]
+    struct StubPresetRepo {
+        user_presets: HashMap<String, JsonDocument>,
+        default_presets: HashMap<String, JsonDocument>,
+    }
+
+    #[async_trait]
+    impl PresetRepository for StubPresetRepo {
+        async fn save_preset(
+            &self,
+            _: &str,
+            _: &PresetType,
+            _: JsonDocument,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_preset(&self, _: &str, _: &PresetType) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn preset_exists(
+            &self,
+            name: &str,
+            preset_type: &PresetType,
+        ) -> Result<bool, DomainError> {
+            Ok(*preset_type == PresetType::OpenAI && self.user_presets.contains_key(name))
+        }
+        async fn get_preset(
+            &self,
+            name: &str,
+            preset_type: &PresetType,
+        ) -> Result<Option<JsonDocument>, DomainError> {
+            if *preset_type == PresetType::OpenAI {
+                return Ok(self.user_presets.get(name).cloned());
+            }
+            Ok(None)
+        }
+        async fn get_default_preset(
+            &self,
+            name: &str,
+            preset_type: &PresetType,
+        ) -> Result<Option<JsonDocument>, DomainError> {
+            if *preset_type == PresetType::OpenAI {
+                return Ok(self.default_presets.get(name).cloned());
+            }
+            Ok(None)
+        }
+    }
+
+    fn make_script(id: &str, disabled: bool) -> RegexScript {
+        RegexScript {
+            id: id.to_string(),
+            script_name: id.to_string(),
+            find_regex: "foo".to_string(),
+            replace_string: "bar".to_string(),
+            trim_strings: Vec::new(),
+            placement: vec![2],
+            disabled,
+            markdown_only: false,
+            prompt_only: false,
+            run_on_edit: false,
+            substitute_regex: 0,
+            min_depth: None,
+            max_depth: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn is_character_regexes_enabled_matches_extensions_handles_blank_missing_and_propagates_io()
+     {
+        let doc = JsonDocument::parse(
+            br#"{"extension_settings":{"character_allowed_regex":["Alice.png","Bob"]}}"#,
+        )
+        .unwrap();
+        let service = RegexService::new(
+            Arc::new(StubSettingsRepo::with_doc(doc)),
+            Arc::new(StubCharacterRepo::default()),
+            Arc::new(StubPresetRepo::default()),
+        );
+
+        for allowed in [
+            "Alice",
+            "Alice.png",
+            " Alice.PNG ",
+            "Bob",
+            "Bob.png",
+            "Bob.PNG",
+        ] {
+            assert!(
+                service
+                    .is_character_regexes_enabled(allowed)
+                    .await
+                    .expect("check allowed"),
+                "expected `{allowed}` to match whitelist"
+            );
+        }
+        assert!(
+            !service
+                .is_character_regexes_enabled("Charlie.png")
+                .await
+                .expect("check disallowed")
+        );
+        for blank in ["", "   ", ".png", ".PNG"] {
+            assert!(
+                !service
+                    .is_character_regexes_enabled(blank)
+                    .await
+                    .expect("blank stem returns false"),
+                "expected `{blank}` to return false"
+            );
+        }
+
+        // Missing settings file maps to Ok(false).
+        let missing_service = RegexService::new(
+            Arc::new(StubSettingsRepo::with_mode(SettingsLoadMode::NotFound)),
+            Arc::new(StubCharacterRepo::default()),
+            Arc::new(StubPresetRepo::default()),
+        );
+        assert!(
+            !missing_service
+                .is_character_regexes_enabled("Alice.png")
+                .await
+                .expect("missing settings returns false")
+        );
+
+        // Storage I/O errors must propagate rather than silently returning false.
+        let io_error_service = RegexService::new(
+            Arc::new(StubSettingsRepo::with_mode(SettingsLoadMode::IoError(
+                "disk read failure".to_string(),
+            ))),
+            Arc::new(StubCharacterRepo::default()),
+            Arc::new(StubPresetRepo::default()),
+        );
+        let err = io_error_service
+            .is_character_regexes_enabled("Alice.png")
+            .await
+            .expect_err("underlying I/O error must propagate");
+        assert!(matches!(err, ApplicationError::InternalError(_)));
+        assert!(err.to_string().contains("disk read failure"));
+    }
+
+    #[tokio::test]
+    async fn list_effective_regexes_preserves_order_prefers_native_over_legacy_and_filters() {
+        let legacy_global = vec![make_script("legacy-global", false)];
+        let native_global = vec![
+            make_script("native-global-on", false),
+            make_script("native-global-off", true),
+        ];
+        let preset_scripts = vec![
+            make_script("preset-on", false),
+            make_script("preset-off", true),
+        ];
+        let scoped_scripts = vec![
+            make_script("scoped-on", false),
+            make_script("scoped-off", true),
+        ];
+
+        let user_settings_doc = JsonDocument::from_serialize(&serde_json::json!({
+            "extension_settings": {
+                "regex": legacy_global,
+            }
+        }))
+        .unwrap();
+        let settings_repo = Arc::new(StubSettingsRepo::with_doc(user_settings_doc));
+        settings_repo.set_native(
+            TAVERN_REGEX_GLOBAL_NATIVE_KEY,
+            Some(serde_json::to_string(&native_global).unwrap()),
+        );
+
+        let mut presets = StubPresetRepo::default();
+        presets.default_presets.insert(
+            "DefaultPreset".to_string(),
+            JsonDocument::from_serialize(&serde_json::json!({
+                "extensions": {
+                    "regex_scripts": preset_scripts,
+                }
+            }))
+            .unwrap(),
+        );
+
+        let mut alice = Character {
+            name: "Alice".to_string(),
+            avatar: "Alice.png".to_string(),
+            ..Default::default()
+        };
+        alice.data.extensions.insert(
+            "regex_scripts",
+            serde_json::to_value(&scoped_scripts).unwrap(),
+        );
+        let mut chars = StubCharacterRepo::default();
+        chars.characters.insert("Alice".to_string(), alice);
+
+        let service = RegexService::new(settings_repo.clone(), Arc::new(chars), Arc::new(presets));
+
+        // 1. Native settings take precedence over legacy `extension_settings.regex`, and order is Global -> Preset -> Scoped.
+        let all = service
+            .list_effective_regexes(Some("Alice"), Some("DefaultPreset"), &RegexQuery::default())
+            .await
+            .expect("list all effective regexes");
+        let ids_and_scopes: Vec<(RegexScriptScope, &str)> = all
+            .iter()
+            .map(|item| (item.scope, item.script.id.as_str()))
+            .collect();
+        assert_eq!(
+            ids_and_scopes,
+            vec![
+                (RegexScriptScope::Global, "native-global-on"),
+                (RegexScriptScope::Global, "native-global-off"),
+                (RegexScriptScope::Preset, "preset-on"),
+                (RegexScriptScope::Preset, "preset-off"),
+                (RegexScriptScope::Scoped, "scoped-on"),
+                (RegexScriptScope::Scoped, "scoped-off"),
+            ]
+        );
+
+        // 2. Scope filtering isolates a single layer.
+        let preset_only = service
+            .list_effective_regexes(
+                Some("Alice"),
+                Some("DefaultPreset"),
+                &RegexQuery {
+                    scope: Some(RegexScriptScope::Preset),
+                    enable_state: None,
+                },
+            )
+            .await
+            .expect("filter preset scope");
+        assert_eq!(
+            preset_only
+                .iter()
+                .map(|item| item.script.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["preset-on", "preset-off"]
+        );
+
+        // 3. enable_state filtering ("enabled" vs "disabled", case-insensitive).
+        let enabled_only = service
+            .list_effective_regexes(
+                Some("Alice"),
+                Some("DefaultPreset"),
+                &RegexQuery {
+                    scope: None,
+                    enable_state: Some("ENABLED".to_string()),
+                },
+            )
+            .await
+            .expect("filter enabled");
+        assert_eq!(
+            enabled_only
+                .iter()
+                .map(|item| item.script.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["native-global-on", "preset-on", "scoped-on"]
+        );
+
+        let disabled_scoped = service
+            .list_effective_regexes(
+                Some("Alice"),
+                Some("DefaultPreset"),
+                &RegexQuery {
+                    scope: Some(RegexScriptScope::Scoped),
+                    enable_state: Some("disabled".to_string()),
+                },
+            )
+            .await
+            .expect("filter disabled scoped");
+        assert_eq!(
+            disabled_scoped
+                .iter()
+                .map(|item| item.script.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["scoped-off"]
+        );
+
+        // 4. Removing native setting falls back to legacy `extension_settings.regex`.
+        settings_repo.set_native(TAVERN_REGEX_GLOBAL_NATIVE_KEY, None);
+        let fallback = service
+            .list_effective_regexes(
+                None,
+                None,
+                &RegexQuery {
+                    scope: Some(RegexScriptScope::Global),
+                    enable_state: None,
+                },
+            )
+            .await
+            .expect("legacy fallback");
+        assert_eq!(
+            fallback
+                .iter()
+                .map(|item| item.script.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["legacy-global"]
+        );
+    }
+}

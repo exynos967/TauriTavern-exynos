@@ -147,3 +147,150 @@ fn file_error(operation: &str, path: &str, error: bashkit::Error) -> String {
     }
     format!("Cannot {operation} `{path}`: {error}")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bashkit::{Bash, ExecutionLimits};
+
+    use super::*;
+    use crate::engine::MAX_COMMAND_BYTES;
+    use crate::javascript::Javascript;
+
+    #[test]
+    fn workspace_path_and_resolve_path_reject_traversal_backslashes_nul_and_drive_letters() {
+        assert_eq!(
+            workspace_path("scratch/data.txt").unwrap(),
+            "/scratch/data.txt"
+        );
+        for invalid in [
+            "../../etc/passwd",
+            "scratch/../../etc/passwd",
+            "/absolute/path.txt",
+            "C:/Windows/win.ini",
+            "",
+            "scratch/a\0b.txt",
+        ] {
+            assert!(
+                workspace_path(invalid).is_err(),
+                "workspace_path({invalid:?}) must fail"
+            );
+        }
+
+        assert_eq!(
+            resolve_path("/scratch/sub", "../helper.js").unwrap(),
+            "/scratch/helper.js"
+        );
+        assert_eq!(
+            resolve_path("/scratch", "/output/out.mjs").unwrap(),
+            "/output/out.mjs"
+        );
+        for invalid in [
+            r"a\b.js",
+            "a\0b.js",
+            "C:/Windows/mod.js",
+            "/C:/Windows/mod.js",
+            "../../",
+        ] {
+            assert!(
+                resolve_path("/scratch", invalid).is_err(),
+                "resolve_path(/scratch, {invalid:?}) must fail"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn js_runtime_files_enforce_path_rules_utf8_and_stdin_size_limit() {
+        let javascript = Arc::new(Javascript::new(Arc::default()));
+        let mut bash = Bash::builder()
+            .builtin("js", javascript.builtin("js"))
+            .limits(ExecutionLimits::new().timeout(Duration::from_secs(2)))
+            .build();
+
+        // Workspace readText rejects `../../` traversal.
+        let traversal = bash
+            .exec("js -e 'import { workspace } from \"@tauritavern/runtime\"; workspace.readText(\"../../etc/passwd\")'")
+            .await
+            .unwrap();
+        assert_eq!(traversal.exit_code, 1);
+        assert!(
+            traversal.stderr.text_lossy().contains(".."),
+            "stderr: {}",
+            traversal.stderr
+        );
+
+        // Missing file error points user to workspace.listFiles.
+        let missing = bash
+            .exec("js -e 'import { workspace } from \"@tauritavern/runtime\"; workspace.readText(\"scratch/missing.txt\")'")
+            .await
+            .unwrap();
+        assert_eq!(missing.exit_code, 1);
+        assert!(
+            missing.stderr.text_lossy().contains("path not found"),
+            "stderr: {}",
+            missing.stderr
+        );
+
+        // writeText auto-creates parent directories, exists/readText/listFiles work, and
+        // non-UTF-8 files fail with a clear UTF-8 diagnostic.
+        bash.fs().mkdir(Path::new("/scratch"), true).await.unwrap();
+        bash.fs()
+            .write_file(Path::new("/scratch/bin.dat"), &[0xff, 0xfe])
+            .await
+            .unwrap();
+        let roundtrip = bash
+            .exec(
+                r#"js -e '
+import { workspace } from "@tauritavern/runtime";
+workspace.writeText("scratch/nested/out.txt", "hello");
+console.log(JSON.stringify({
+  exists: workspace.exists("scratch/nested/out.txt"),
+  text: workspace.readText("scratch/nested/out.txt"),
+  files: workspace.listFiles("scratch"),
+}));
+'"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(roundtrip.exit_code, 0, "{}", roundtrip.stderr);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(roundtrip.stdout.as_bytes()).unwrap(),
+            serde_json::json!({
+                "exists": true,
+                "text": "hello",
+                "files": ["bin.dat", "nested/out.txt"],
+            })
+        );
+
+        let invalid_utf8 = bash
+            .exec("js -e 'import { workspace } from \"@tauritavern/runtime\"; workspace.readText(\"scratch/bin.dat\")'")
+            .await
+            .unwrap();
+        assert_eq!(invalid_utf8.exit_code, 1);
+        assert!(
+            invalid_utf8.stderr.text_lossy().contains("not UTF-8 text"),
+            "stderr: {}",
+            invalid_utf8.stderr
+        );
+
+        // Stdin source exceeding MAX_COMMAND_BYTES (128 KiB) is rejected.
+        let oversized_script = format!("// {}", "x".repeat(MAX_COMMAND_BYTES));
+        bash.fs()
+            .write_file(Path::new("/scratch/big.js"), oversized_script.as_bytes())
+            .await
+            .unwrap();
+        let oversized_stdin = bash.exec("js - < /scratch/big.js").await.unwrap();
+        assert_eq!(oversized_stdin.exit_code, 2);
+        assert!(
+            oversized_stdin
+                .stderr
+                .text_lossy()
+                .contains("command size limit"),
+            "stderr: {}",
+            oversized_stdin.stderr
+        );
+
+        javascript.finish().await.unwrap();
+    }
+}

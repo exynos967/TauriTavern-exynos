@@ -521,4 +521,102 @@ mod tests {
         assert!(directives[1].static_prefix);
         assert_eq!(directives[1].content, "Static rule");
     }
+
+    fn execute_compiled_template(template: &str) -> String {
+        use tt_adapter_quickjs::rquickjs::{Function, Promise};
+        use tt_adapter_quickjs::{QuickJsSandbox, SandboxInterrupt, SandboxLimits};
+
+        let body = compile_ejs_template(template).expect("template must compile");
+        let sandbox = QuickJsSandbox::new(SandboxLimits::default(), SandboxInterrupt::new())
+            .expect("sandbox");
+        let context = sandbox.new_full_context().expect("context");
+        context
+            .with(|ctx| -> tt_adapter_quickjs::rquickjs::Result<String> {
+                ctx.eval::<(), _>(
+                    r#"
+                    function __tt_escape(v) {
+                        if (v === null || v === undefined) return '';
+                        return String(v)
+                            .replace(/&/g, '&amp;')
+                            .replace(/</g, '&lt;')
+                            .replace(/>/g, '&gt;')
+                            .replace(/"/g, '&quot;')
+                            .replace(/'/g, '&#39;');
+                    }
+                    function __tt_raw(v) {
+                        return v === null || v === undefined ? '' : String(v);
+                    }
+                    const __AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+                    function __run(body) {
+                        return new __AsyncFn(body)();
+                    }
+                    "#,
+                )?;
+                let run: Function = ctx.globals().get("__run")?;
+                let promise: Promise = run.call((body,))?;
+                promise.finish::<String>()
+            })
+            .expect("compiled template must execute cleanly")
+    }
+
+    #[test]
+    fn ignores_closing_tag_inside_strings_and_comments() {
+        let template = concat!(
+            "<% const single = 'a %> b \\' %> c';",
+            " const dbl = \"d %> e \\\" %> f\";",
+            " const tmpl = `g %> h \\` %> i`;",
+            " // %> line comment should not close tag\n",
+            " /* %> block comment\n %> still comment */",
+            " const tail = 'ok'; %>",
+            "<%- single %>|<%- dbl %>|<%- tmpl %>|<%- tail %>"
+        );
+
+        let rendered = execute_compiled_template(template);
+        assert_eq!(rendered, "a %> b ' %> c|d %> e \" %> f|g %> h ` %> i|ok");
+    }
+
+    #[test]
+    fn reports_exact_byte_offset_for_unclosed_ejs_tags() {
+        let cases = [
+            ("<% unclosed", 0usize),
+            ("prefix <% unclosed", 7usize),
+            // Two 3-byte UTF-8 chars ("你好") + 1 space = 7 bytes before `<%`.
+            ("你好 <% unclosed", 7usize),
+            ("ok <%= 1 %> tail <% unclosed", 17usize),
+            ("<%% escaped then <% unclosed", 17usize),
+            // `%>` inside string literals or comments does not close the tag.
+            ("<% const s = '%>';", 0usize),
+            ("<% // %>", 0usize),
+            ("<% /* %>", 0usize),
+        ];
+
+        for (template, expected_offset) in cases {
+            let err = compile_ejs_template(template).expect_err(template);
+            assert!(
+                matches!(
+                    err,
+                    DomainError::InvalidData(ref msg)
+                        if msg == &format!("Unclosed EJS tag starting at byte offset {expected_offset}")
+                ),
+                "template={template:?}, err={err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_delimiter_escapes_and_html_escaping_vs_raw_output() {
+        // `<%%` emits `<%` and `%%>` emits `%>` both before tags and in trailing text.
+        let escaped_delims =
+            execute_compiled_template("A %%> B <%%= literal %%> C <%= 1 + 2 %> D <%% E %%>");
+        assert_eq!(escaped_delims, "A %> B <%= literal %> C 3 D <% E %>");
+
+        // `<%= %>` HTML-escapes `& < > " '` while `<%- %>` emits raw text.
+        let html = execute_compiled_template(
+            r#"<%= '<script>a & "b" \'c\'</script>' %>|<%- '<b>raw</b>' %>|<%= null %>|<%= undefined %>"#,
+        );
+        assert_eq!(
+            html,
+            "&lt;script&gt;a &amp; &quot;b&quot; &#39;c&#39;&lt;/script&gt;|<b>raw</b>||"
+        );
+    }
 }

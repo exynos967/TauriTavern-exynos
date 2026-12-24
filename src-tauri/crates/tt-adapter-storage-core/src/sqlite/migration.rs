@@ -3462,4 +3462,183 @@ mod tests {
         );
         assert!(claims_dir.join("ext.json").exists());
     }
+
+    #[test]
+    fn cleanup_pending_manifest_resume_cleans_unchanged_files_and_marks_completed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let alice_dir = root.join("default-user/chats/Alice");
+        fs::create_dir_all(&alice_dir).unwrap();
+        let chat_file = alice_dir.join("c1.jsonl");
+        let legacy_file = root.join("default-user/settings.json");
+        let chat_bytes = b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"hi\"}\n";
+        fs::write(&chat_file, chat_bytes).unwrap();
+        fs::write(&legacy_file, b"{\"legacy\":true}").unwrap();
+
+        let library = SqliteLibrary::open(root).expect("open sqlite");
+        let manifest_json = serde_json::to_string(&vec![
+            PendingCleanupEntry::Fingerprinted(MigratedFileRecord {
+                relative_path: "default-user/chats/Alice/c1.jsonl".to_string(),
+                byte_len: chat_bytes.len() as u64,
+                sha256: sha256_hex(chat_bytes),
+            }),
+            PendingCleanupEntry::LegacyUnverifiedPath("default-user/settings.json".to_string()),
+            PendingCleanupEntry::LegacyUnverifiedPath("default-user/already-gone.json".to_string()),
+        ])
+        .unwrap();
+
+        library
+            .set_meta(META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING)
+            .unwrap();
+        library
+            .set_meta(META_FLAT_MIGRATION_PENDING_CLEANUP, &manifest_json)
+            .unwrap();
+
+        // Parse mixed pending manifest and reject corrupt manifest JSON.
+        assert!(parse_pending_cleanup_manifest("{not-valid-json").is_err());
+        let raw_manifest = library
+            .get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)
+            .unwrap()
+            .expect("pending manifest present");
+        let (fingerprinted, legacy_paths) =
+            parse_pending_cleanup_manifest(&raw_manifest).expect("parse pending manifest");
+        assert_eq!(fingerprinted.len(), 1);
+        assert_eq!(legacy_paths.len(), 2);
+
+        // Unchanged fingerprinted file is removed and empty subdir pruned; protected roots remain.
+        cleanup_migrated_files_strict(root, &fingerprinted).expect("cleanup unchanged files");
+        assert!(!chat_file.exists());
+        assert!(!alice_dir.exists());
+        assert!(root.join("default-user").is_dir());
+
+        // Legacy unverified paths are retained untouched (never auto-deleted).
+        let retained =
+            collect_existing_legacy_unverified_paths(root, &legacy_paths).expect("collect legacy");
+        assert_eq!(retained, vec!["default-user/settings.json"]);
+        assert!(legacy_file.is_file());
+
+        // Completing migration transitions state to completed and clears pending cleanup manifest.
+        library
+            .with_tx(super::super::mark_migration_completed_in_tx)
+            .expect("mark completed");
+        assert_eq!(
+            library
+                .get_meta(META_FLAT_MIGRATION_STATE)
+                .unwrap()
+                .as_deref(),
+            Some(MIGRATION_STATE_COMPLETED)
+        );
+        assert_eq!(
+            library
+                .get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn cleanup_strict_rejects_conflicting_duplicates_traversals_and_preserves_dirs_and_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let chats_dir = root.join("default-user/chats/Alice");
+        fs::create_dir_all(&chats_dir).unwrap();
+
+        // 1. Conflicting duplicate fingerprints for the same path fail fast without deleting file.
+        let dup_file = chats_dir.join("dup.jsonl");
+        let dup_bytes = b"exact-bytes";
+        fs::write(&dup_file, dup_bytes).unwrap();
+        let rec_a = MigratedFileRecord {
+            relative_path: "default-user/chats/Alice/dup.jsonl".to_string(),
+            byte_len: dup_bytes.len() as u64,
+            sha256: sha256_hex(dup_bytes),
+        };
+        let rec_b = MigratedFileRecord {
+            relative_path: "default-user/chats/Alice/dup.jsonl".to_string(),
+            byte_len: dup_bytes.len() as u64,
+            sha256: sha256_hex(b"other-bytes"),
+        };
+        // Place mismatching rec_b BEFORE matching rec_a so overwriting earlier duplicates would
+        // erroneously match on-disk bytes and delete dup_file.
+        let dup_err = cleanup_migrated_files_strict(root, &[rec_b, rec_a.clone()])
+            .expect_err("conflicting duplicate manifest entries must fail");
+        assert!(
+            matches!(dup_err, DomainError::InvalidData(ref m) if m.contains("Conflicting fingerprints")),
+            "got: {dup_err:?}"
+        );
+        assert_eq!(fs::read(&dup_file).unwrap(), dup_bytes);
+
+        // Identical duplicate manifest entries succeed cleanly.
+        cleanup_migrated_files_strict(root, &[rec_a.clone(), rec_a])
+            .expect("identical duplicates succeed");
+        assert!(!dup_file.exists());
+
+        // 2. Traversal, absolute, empty, and leading `.` paths are rejected.
+        for bad_rel in [
+            "",
+            "../outside.txt",
+            "default-user/../../outside.txt",
+            "./default-user/chats/a.jsonl",
+            "/tmp/absolute.jsonl",
+        ] {
+            let rec = MigratedFileRecord {
+                relative_path: bad_rel.to_string(),
+                byte_len: 1,
+                sha256: sha256_hex(b"x"),
+            };
+            let err = cleanup_migrated_files_strict(root, &[rec])
+                .expect_err("traversal or invalid path must be rejected");
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "path {bad_rel:?} returned {err:?}"
+            );
+        }
+
+        // 3. Directory at target path is preserved untouched and reported as conflict.
+        let dir_target = root.join("default-user/chats/NotAFile");
+        fs::create_dir_all(&dir_target).unwrap();
+        let inner_keep = dir_target.join("keep.txt");
+        fs::write(&inner_keep, b"stay").unwrap();
+        let dir_rec = MigratedFileRecord {
+            relative_path: "default-user/chats/NotAFile".to_string(),
+            byte_len: 0,
+            sha256: sha256_hex(b""),
+        };
+        let dir_err = cleanup_migrated_files_strict(root, &[dir_rec])
+            .expect_err("directory at target path must report conflict");
+        assert!(matches!(dir_err, DomainError::InvalidData(_)));
+        assert!(dir_target.is_dir());
+        assert_eq!(fs::read(&inner_keep).unwrap(), b"stay");
+
+        // 4. Symlink at target path preserves both symlink and external target untouched.
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().expect("outside tempdir");
+            let external_target = outside_dir.path().join("external.jsonl");
+            let ext_bytes = b"do-not-delete-external";
+            fs::write(&external_target, ext_bytes).unwrap();
+
+            let link_path = root.join("default-user/chats/sym.jsonl");
+            std::os::unix::fs::symlink(&external_target, &link_path).unwrap();
+            let sym_rec = MigratedFileRecord {
+                relative_path: "default-user/chats/sym.jsonl".to_string(),
+                byte_len: ext_bytes.len() as u64,
+                sha256: sha256_hex(ext_bytes),
+            };
+            let sym_err = cleanup_migrated_files_strict(root, &[sym_rec])
+                .expect_err("symlink at target path must report conflict");
+            assert!(matches!(sym_err, DomainError::InvalidData(_)));
+            assert!(
+                fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink itself must stay untouched"
+            );
+            assert_eq!(
+                fs::read(&external_target).unwrap(),
+                ext_bytes,
+                "symlink target outside root must stay untouched"
+            );
+        }
+    }
 }

@@ -1804,4 +1804,90 @@ mod tests {
             "overlay-imported physical PNG MUST be pure avatar with zero chara/ccv3 chunks"
         );
     }
+
+    #[test]
+    fn cleanup_pending_without_manifest_fails_fast() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        lib.with_write(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING],
+            )
+            .map_err(|e| map_sqlite_error("set cleanup_pending", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let err = run_full_flat_migration_if_needed(&lib)
+            .expect_err("cleanup_pending without pending manifest must fail fast");
+        assert!(
+            matches!(err, DomainError::InternalError(ref msg) if msg.contains("missing pending cleanup manifest")),
+            "expected missing pending cleanup manifest error, got: {err:?}"
+        );
+        assert_eq!(
+            lib.get_meta(META_FLAT_MIGRATION_STATE).unwrap().as_deref(),
+            Some(MIGRATION_STATE_CLEANUP_PENDING),
+            "migration state must remain cleanup_pending after fail-fast"
+        );
+    }
+
+    #[test]
+    fn restore_avatars_from_backup_restores_originals_removes_newly_staged_and_cleans_empty_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Case 1: backup directory exists -> restores backed-up avatar and removes newly staged avatar,
+        // keeping live_avatars_dir intact.
+        let live_dir = temp.path().join("case1-live");
+        let backup_dir = temp.path().join("case1-backup");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("alice.png"), b"original-alice-png").unwrap();
+        fs::write(live_dir.join("alice.png"), b"overwritten-alice-png").unwrap();
+        fs::write(live_dir.join("newly_staged.png"), b"brand-new-avatar").unwrap();
+        fs::write(live_dir.join("untouched.png"), b"stay-untouched").unwrap();
+
+        restore_avatars_from_backup(
+            &live_dir,
+            &backup_dir,
+            &[
+                OsString::from("alice.png"),
+                OsString::from("newly_staged.png"),
+            ],
+        )
+        .expect("restore_avatars_from_backup succeeds");
+
+        assert_eq!(
+            fs::read(live_dir.join("alice.png")).unwrap(),
+            b"original-alice-png"
+        );
+        assert!(
+            !live_dir.join("newly_staged.png").exists(),
+            "newly staged avatar without backup must be removed"
+        );
+        assert_eq!(
+            fs::read(live_dir.join("untouched.png")).unwrap(),
+            b"stay-untouched"
+        );
+
+        // Case 2: no backup directory existed before migration -> removes newly staged avatar and
+        // removes the now-empty live_avatars_dir.
+        let fresh_live_dir = temp.path().join("case2-live");
+        let missing_backup_dir = temp.path().join("case2-missing-backup");
+        fs::create_dir_all(&fresh_live_dir).unwrap();
+        fs::write(fresh_live_dir.join("only_new.png"), b"staged-only").unwrap();
+
+        restore_avatars_from_backup(
+            &fresh_live_dir,
+            &missing_backup_dir,
+            &[OsString::from("only_new.png")],
+        )
+        .expect("restore_avatars_from_backup cleans fresh live dir");
+
+        assert!(!fresh_live_dir.join("only_new.png").exists());
+        assert!(
+            !fresh_live_dir.exists(),
+            "empty live User Avatars dir must be removed when no prior backup dir existed"
+        );
+    }
 }

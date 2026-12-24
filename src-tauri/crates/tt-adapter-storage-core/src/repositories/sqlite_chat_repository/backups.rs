@@ -386,3 +386,473 @@ impl ChatBackupRuntime for SqliteChatRepository {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::sqlite::SqliteLibrary;
+    use tt_contracts::chat::ChatTarget;
+    use tt_ports::repositories::chat_commit_repository::{
+        ChatCommitOperation, ChatCommitRepository,
+    };
+    use tt_ports::repositories::chat_repository::ChatRepository;
+    use tt_ports::repositories::group_chat_repository::GroupChatRepository;
+
+    fn make_repo(
+        library: Arc<SqliteLibrary>,
+        settings: ChatBackupSettings,
+    ) -> SqliteChatRepository {
+        SqliteChatRepository::new(library, settings, Arc::default(), 4 * 1024 * 1024)
+    }
+
+    async fn seed_chat(repo: &SqliteChatRepository, target: ChatTarget, payload: &str) {
+        let begin = repo
+            .begin(
+                target,
+                ChatCommitOperation::Payload {
+                    force: true,
+                    cold_source: None,
+                },
+            )
+            .await
+            .expect("begin commit");
+        repo.append(&begin.session_id, 0, payload.as_bytes())
+            .await
+            .expect("append commit");
+        repo.finish(&begin.session_id, payload.len() as u64)
+            .await
+            .expect("finish commit");
+    }
+
+    #[tokio::test]
+    async fn automatic_backup_respects_enabled_flag_deduplicates_identical_and_inserts_on_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(
+            Arc::clone(&lib),
+            ChatBackupSettings {
+                automatic_enabled: false,
+                zstd_compression_enabled: true,
+                max_files_per_prefix: 10,
+                max_total_files: 50,
+                max_total_bytes: 10 * 1024 * 1024,
+            },
+        );
+
+        let v1 = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"bk-1"}}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"version one","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        let char_target = ChatTarget::Character {
+            character_id: "Alice".to_string(),
+            file_name: "session1".to_string(),
+        };
+        let group_target = ChatTarget::Group {
+            chat_id: "grp1".to_string(),
+        };
+        seed_chat(&repo, char_target.clone(), v1).await;
+        seed_chat(&repo, group_target, v1).await;
+
+        // automatic_enabled = false skips automatic backups for both character & group chats.
+        repo.backup_chat_automatic("Alice", "session1")
+            .await
+            .unwrap();
+        repo.backup_group_chat_automatic("grp1").await.unwrap();
+        assert!(repo.list_chat_backup_catalog().await.unwrap().is_empty());
+
+        // Enable automatic backups and create first backup.
+        repo.set_chat_backup_settings(ChatBackupSettings {
+            automatic_enabled: true,
+            zstd_compression_enabled: true,
+            max_files_per_prefix: 10,
+            max_total_files: 50,
+            max_total_bytes: 10 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+        repo.backup_chat_automatic("Alice", "session1")
+            .await
+            .unwrap();
+        assert_eq!(repo.list_chat_backup_catalog().await.unwrap().len(), 1);
+
+        // Backdate the first backup's file_name and created_at_ms so same-millisecond PK
+        // replacement can never mask a broken deduplication check or a second insert.
+        lib.with_write(|conn| {
+            conn.execute(
+                "UPDATE chat_backups SET file_name = 'chat_Alice_20250101-000000001.jsonl', created_at_ms = 1000",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("backdate backup", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Identical content deduplicates without inserting a new row.
+        repo.backup_chat_automatic("Alice", "session1")
+            .await
+            .unwrap();
+        let after_dedup = repo.list_chat_backup_catalog().await.unwrap();
+        assert_eq!(after_dedup.len(), 1);
+        assert_eq!(
+            after_dedup[0].file_name,
+            "chat_Alice_20250101-000000001.jsonl"
+        );
+
+        // Changed content inserts a new row.
+        let v2 = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"bk-1"}}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"version two changed","send_date":"2026-01-02"}"#,
+            "\n"
+        );
+        seed_chat(&repo, char_target, v2).await;
+        repo.backup_chat_automatic("Alice", "session1")
+            .await
+            .unwrap();
+        let after_change = repo.list_chat_backup_catalog().await.unwrap();
+        assert_eq!(after_change.len(), 2);
+        assert!(
+            after_change
+                .iter()
+                .any(|e| e.file_name == "chat_Alice_20250101-000000001.jsonl")
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_backups_enforces_prefix_total_and_byte_quotas_and_reports_storage_stats() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+
+        // Seed deterministic rows across two character prefixes with known timestamps and sizes.
+        let seed_rows: [(&str, &str, i64, i64, i64); 5] = [
+            ("chat_Alice_01.jsonl", "chat_Alice", 1000, 400, 100),
+            ("chat_Alice_02.jsonl", "chat_Alice", 2000, 500, 120),
+            ("chat_Alice_03.jsonl", "chat_Alice", 5000, 600, 150),
+            ("chat_Bob_01.jsonl", "chat_Bob", 3000, 300, 80),
+            ("chat_Bob_02.jsonl", "chat_Bob", 4000, 350, 90),
+        ];
+        lib.with_tx(|tx| {
+            for (name, prefix, ts, raw_sz, comp_sz) in seed_rows {
+                tx.execute(
+                    "INSERT INTO chat_backups (
+                        file_name, backup_kind, prefix, source_name, content_sig, format,
+                        byte_size, compressed_size, message_count, last_message_preview,
+                        last_message_date, created_at_ms, payload
+                    ) VALUES (?1, 'character', ?2, ?2, ?1, 'plain', ?3, ?4, 1, 'hi', '', ?5, X'7B7D')",
+                    params![name, prefix, raw_sz, comp_sz, ts],
+                )
+                .map_err(|e| map_sqlite_error("seed chat_backups", e))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let stats_initial = repo
+            .get_chat_backup_storage_stats()
+            .await
+            .unwrap()
+            .expect("stats present");
+        assert_eq!(stats_initial.original_bytes, 400 + 500 + 600 + 300 + 350);
+        assert_eq!(stats_initial.stored_bytes, 100 + 120 + 150 + 80 + 90);
+
+        // 1. max_files_per_prefix = 2 prunes only Alice's oldest (01) without touching Bob.
+        repo.apply_chat_backup_settings(ChatBackupSettings {
+            automatic_enabled: true,
+            zstd_compression_enabled: true,
+            max_files_per_prefix: 2,
+            max_total_files: -1,
+            max_total_bytes: -1,
+        })
+        .await
+        .unwrap();
+        let names_after_prefix: Vec<String> = repo
+            .list_chat_backup_catalog()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.file_name)
+            .collect();
+        assert_eq!(
+            names_after_prefix,
+            vec![
+                "chat_Alice_03.jsonl",
+                "chat_Bob_02.jsonl",
+                "chat_Bob_01.jsonl",
+                "chat_Alice_02.jsonl",
+            ]
+        );
+
+        // 2. max_total_files = 3 prunes globally oldest (Alice_02 at ts=2000).
+        repo.apply_chat_backup_settings(ChatBackupSettings {
+            automatic_enabled: true,
+            zstd_compression_enabled: true,
+            max_files_per_prefix: -1,
+            max_total_files: 3,
+            max_total_bytes: -1,
+        })
+        .await
+        .unwrap();
+        let names_after_total: Vec<String> = repo
+            .list_chat_backup_catalog()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.file_name)
+            .collect();
+        assert_eq!(
+            names_after_total,
+            vec![
+                "chat_Alice_03.jsonl",
+                "chat_Bob_02.jsonl",
+                "chat_Bob_01.jsonl",
+            ]
+        );
+
+        // 3. max_total_bytes = 250 keeps newest Alice_03 (150) + Bob_02 (90) = 240 <= 250,
+        //    and evicts Bob_01 (240 + 80 = 320 > 250).
+        repo.apply_chat_backup_settings(ChatBackupSettings {
+            automatic_enabled: true,
+            zstd_compression_enabled: true,
+            max_files_per_prefix: -1,
+            max_total_files: -1,
+            max_total_bytes: 250,
+        })
+        .await
+        .unwrap();
+        let names_after_bytes: Vec<String> = repo
+            .list_chat_backup_catalog()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.file_name)
+            .collect();
+        assert_eq!(
+            names_after_bytes,
+            vec!["chat_Alice_03.jsonl", "chat_Bob_02.jsonl"]
+        );
+
+        let stats_final = repo
+            .get_chat_backup_storage_stats()
+            .await
+            .unwrap()
+            .expect("stats present");
+        assert_eq!(stats_final.original_bytes, 600 + 350);
+        assert_eq!(stats_final.stored_bytes, 150 + 90);
+    }
+
+    #[tokio::test]
+    async fn download_and_decode_round_trips_zstd_and_plaintext_and_rejects_corrupt_or_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+
+        let original = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"dl-1"}}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"Compressed zstd payload check","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        seed_chat(
+            &repo,
+            ChatTarget::Character {
+                character_id: "Alice".to_string(),
+                file_name: "dl_chat".to_string(),
+            },
+            original,
+        )
+        .await;
+        repo.backup_chat("Alice", "dl_chat").await.unwrap();
+        let zstd_name = repo.list_chat_backup_catalog().await.unwrap()[0]
+            .file_name
+            .clone();
+
+        // Round-trip zstd row both without and with `.zst` suffix via ByteReader streaming.
+        for query_name in [zstd_name.clone(), format!("{zstd_name}.zst")] {
+            let mut reader = repo.open_chat_backup_download(&query_name).await.unwrap();
+            let mut collected = Vec::new();
+            loop {
+                let chunk = reader.read_chunk(13).await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                collected.extend_from_slice(&chunk);
+            }
+            assert_eq!(collected, original.as_bytes());
+        }
+
+        // Seed plaintext row and corrupt zstd row.
+        let plain_payload = b"{\"chat_metadata\":{}}\n{\"name\":\"Plain\",\"mes\":\"raw\"}\n";
+        lib.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO chat_backups (
+                    file_name, backup_kind, prefix, source_name, content_sig, format,
+                    byte_size, compressed_size, message_count, last_message_preview,
+                    last_message_date, created_at_ms, payload
+                ) VALUES
+                    ('plain_backup.jsonl', 'character', 'chat_Plain', 'Plain/c1', 'sig-p', 'plain', ?1, ?1, 1, 'raw', '', 2000, ?2),
+                    ('corrupt_zstd.jsonl', 'character', 'chat_Bad', 'Bad/c1', 'sig-b', 'zstd', 10, 10, 0, '', '', 3000, X'DEADBEEFCAFEBABE')",
+                params![plain_payload.len() as i64, plain_payload.as_slice()],
+            )
+            .map_err(|e| map_sqlite_error("seed plain and corrupt backups", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            repo.read_decoded_backup_bytes("plain_backup.jsonl")
+                .await
+                .unwrap(),
+            plain_payload
+        );
+        assert_eq!(
+            repo.read_decoded_backup_bytes("plain_backup.jsonl.zst")
+                .await
+                .unwrap(),
+            plain_payload
+        );
+
+        let corrupt_err = repo
+            .read_decoded_backup_bytes("corrupt_zstd.jsonl")
+            .await
+            .expect_err("corrupt zstd must return InvalidData");
+        assert!(
+            matches!(corrupt_err, DomainError::InvalidData(_)),
+            "got: {corrupt_err:?}"
+        );
+
+        let missing_err = repo
+            .open_chat_backup_download("does_not_exist.jsonl")
+            .await
+            .err()
+            .expect("missing backup must return NotFound");
+        assert!(
+            matches!(missing_err, DomainError::NotFound(_)),
+            "got: {missing_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_character_and_group_backups_and_delete_backup_normalize_zst_and_avoid_collisions()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = make_repo(Arc::clone(&lib), ChatBackupSettings::default());
+
+        let char_payload = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"rst-char"}}"#,
+            "\n",
+            r#"{"name":"You","is_user":true,"mes":"Restored char question","send_date":"2026-01-01"}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"Restored char answer","send_date":"2026-01-02"}"#,
+            "\n"
+        );
+        let group_payload = concat!(
+            r#"{"chat_metadata":{"integrity":"rst-grp"}}"#,
+            "\n",
+            r#"{"name":"Bob","is_user":false,"mes":"Restored group hello","send_date":"2026-01-03"}"#,
+            "\n"
+        );
+
+        seed_chat(
+            &repo,
+            ChatTarget::Character {
+                character_id: "Alice".to_string(),
+                file_name: "orig_char".to_string(),
+            },
+            char_payload,
+        )
+        .await;
+        seed_chat(
+            &repo,
+            ChatTarget::Group {
+                chat_id: "orig_grp".to_string(),
+            },
+            group_payload,
+        )
+        .await;
+
+        repo.backup_chat("Alice", "orig_char").await.unwrap();
+        repo.backup_group_chat_automatic("orig_grp").await.unwrap();
+        let catalog = repo.list_chat_backup_catalog().await.unwrap();
+        let char_bk = catalog
+            .iter()
+            .find(|e| e.file_name.starts_with("chat_Alice_"))
+            .expect("character backup")
+            .file_name
+            .clone();
+        let grp_bk = catalog
+            .iter()
+            .find(|e| e.file_name.starts_with("chat_group_orig_grp_"))
+            .expect("group backup")
+            .file_name
+            .clone();
+
+        // Restore character backup twice (using `.zst` suffix on second call) and verify both
+        // produce distinct stems with intact messages.
+        let restored_1 = repo
+            .restore_character_chat_backup(&char_bk, "Alice", "Alice Display")
+            .await
+            .unwrap();
+        let restored_2 = repo
+            .restore_character_chat_backup(&format!("{char_bk}.zst"), "Alice", "Alice Display")
+            .await
+            .unwrap();
+        assert_eq!(restored_1.len(), 1);
+        assert_eq!(restored_2.len(), 1);
+        assert_ne!(restored_1[0], restored_2[0]);
+
+        for file_name in [&restored_1[0], &restored_2[0]] {
+            let read = repo
+                .read_character_chat_messages("Alice", file_name, &[0, 1])
+                .await
+                .unwrap();
+            assert_eq!(read.total_messages, 2);
+            assert_eq!(read.messages[0].text, "Restored char question");
+            assert_eq!(read.messages[1].text, "Restored char answer");
+        }
+
+        // Deterministic collision check on next_unique_chat_stem itself.
+        let (stem_a, stem_b) = lib
+            .with_tx(|tx| {
+                let first = next_unique_chat_stem(tx, "character", "Alice", "orig_char")?;
+                SqliteChatRepository::upsert_chat_bytes_in_tx(
+                    tx,
+                    "character",
+                    "Alice",
+                    &first,
+                    char_payload.as_bytes(),
+                    true,
+                )?;
+                let second = next_unique_chat_stem(tx, "character", "Alice", "orig_char")?;
+                Ok((first, second))
+            })
+            .unwrap();
+        assert_eq!(stem_a, "orig_char (1)");
+        assert_eq!(stem_b, "orig_char (2)");
+
+        // Restore group backup and verify intact message content.
+        let restored_grp = repo.restore_group_chat_backup(&grp_bk).await.unwrap();
+        let grp_read = repo
+            .read_group_chat_messages(&restored_grp, &[0])
+            .await
+            .unwrap();
+        assert_eq!(grp_read.total_messages, 1);
+        assert_eq!(grp_read.messages[0].text, "Restored group hello");
+
+        // delete_chat_backup normalizes `.zst` and returns NotFound when absent.
+        repo.delete_chat_backup(&format!("{char_bk}.zst"))
+            .await
+            .unwrap();
+        let err_repeat = repo
+            .delete_chat_backup(&char_bk)
+            .await
+            .expect_err("deleting already-removed backup must return NotFound");
+        assert!(matches!(err_repeat, DomainError::NotFound(_)));
+    }
+}

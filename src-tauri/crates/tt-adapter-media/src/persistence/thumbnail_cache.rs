@@ -974,4 +974,200 @@ mod tests {
             .lock()
             .unwrap() = None;
     }
+
+    #[test]
+    fn failed_generation_fallback_rewinds_original_cursor_to_zero() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let original_path = temp.path().join("corrupt.png");
+        let thumbnail_path = temp.path().join("thumb.jpg");
+        let raw_payload = b"not-a-decodable-png-image-payload-must-not-read-zero-bytes";
+        std::fs::write(&original_path, raw_payload).expect("write corrupt source");
+
+        let snapshot = source_snapshot(&original_path);
+        let config = ThumbnailConfig {
+            width: 32,
+            height: 32,
+            quality: 85,
+            resize_mode: ThumbnailResizeMode::Cover,
+        };
+        let identity = thumbnail_cache_identity(b"corrupt-v1", config);
+
+        let opened = open_thumbnail_or_original_sync(
+            File::open(&original_path).expect("open corrupt source"),
+            &original_path,
+            snapshot,
+            &thumbnail_path,
+            config,
+            &identity,
+            false,
+        )
+        .expect("require_generated=false must fall back to original");
+
+        let OpenThumbnailSource::Original(mut file) = opened else {
+            panic!("expected fallback to original file handle");
+        };
+        assert_eq!(
+            file.stream_position().expect("cursor position"),
+            0,
+            "fallback must rewind original cursor to 0 after failed generation read to EOF"
+        );
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back)
+            .expect("read rewound original");
+        assert_eq!(read_back, raw_payload);
+        assert!(!thumbnail_path.exists());
+
+        let error = open_thumbnail_or_original_sync(
+            File::open(&original_path).expect("open corrupt source"),
+            &original_path,
+            snapshot,
+            &thumbnail_path,
+            config,
+            &identity,
+            true,
+        )
+        .expect_err("require_generated=true must propagate decode failure");
+        assert!(
+            matches!(&error, DomainError::InternalError(message) if message.contains("Failed to decode source image")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn stale_source_fallback_rewinds_non_zero_original_cursor() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let original_path = temp.path().join("source.jpg");
+        let thumbnail_path = temp.path().join("thumb.jpg");
+        ImageBuffer::from_pixel(4, 4, Rgb([10u8, 20, 30]))
+            .save(&original_path)
+            .expect("write initial source");
+        let stale_snapshot = source_snapshot(&original_path);
+        let config = ThumbnailConfig {
+            width: 2,
+            height: 2,
+            quality: 85,
+            resize_mode: ThumbnailResizeMode::Cover,
+        };
+        let identity = thumbnail_cache_identity(b"stale-fallback-v1", config);
+
+        // Prime the cached thumbnail for the initial source.
+        assert!(matches!(
+            open_thumbnail_or_original_sync(
+                File::open(&original_path).unwrap(),
+                &original_path,
+                stale_snapshot,
+                &thumbnail_path,
+                config,
+                &identity,
+                true,
+            )
+            .unwrap(),
+            OpenThumbnailSource::CachedJpeg(_)
+        ));
+
+        // Replace source with different length so cached thumbnail detects source change.
+        ImageBuffer::from_pixel(6, 5, Rgb([200u8, 100, 50]))
+            .save(&original_path)
+            .expect("replace source");
+        let expected_bytes = std::fs::read(&original_path).unwrap();
+
+        let mut handle = File::open(&original_path).unwrap();
+        handle.seek(std::io::SeekFrom::Start(8)).unwrap();
+        let opened = open_thumbnail_or_original_sync(
+            handle,
+            &original_path,
+            stale_snapshot,
+            &thumbnail_path,
+            config,
+            &identity,
+            false,
+        )
+        .expect("stale source fallback should serve original");
+
+        let OpenThumbnailSource::Original(mut file) = opened else {
+            panic!("expected original handle on stale source fallback");
+        };
+        assert_eq!(file.stream_position().unwrap(), 0);
+        let mut actual_bytes = Vec::new();
+        file.read_to_end(&mut actual_bytes).unwrap();
+        assert_eq!(actual_bytes, expected_bytes);
+    }
+
+    #[tokio::test]
+    async fn apng_actl_chunk_is_detected_and_bypasses_thumbnail_generation() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let static_png_path = temp.path().join("static.png");
+        let apng_path = temp.path().join("animated.png");
+        let upper_apng_path = temp.path().join("ANIMATED.PNG");
+        let jpg_with_actl_path = temp.path().join("not_apng.jpg");
+
+        ImageBuffer::from_pixel(4, 4, Rgb([12u8, 34, 56]))
+            .save(&static_png_path)
+            .expect("write static png");
+        let static_bytes = std::fs::read(&static_png_path).expect("read static png");
+
+        // PNG signature (8 bytes) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25 bytes).
+        let ihdr_end = 8 + 25;
+        let mut apng_bytes = Vec::with_capacity(static_bytes.len() + 20);
+        apng_bytes.extend_from_slice(&static_bytes[..ihdr_end]);
+        apng_bytes.extend_from_slice(&8_u32.to_be_bytes());
+        apng_bytes.extend_from_slice(b"acTL");
+        apng_bytes.extend_from_slice(&2_u32.to_be_bytes());
+        apng_bytes.extend_from_slice(&0_u32.to_be_bytes());
+        apng_bytes.extend_from_slice(&0_u32.to_be_bytes());
+        apng_bytes.extend_from_slice(&static_bytes[ihdr_end..]);
+
+        std::fs::write(&apng_path, &apng_bytes).expect("write apng");
+        std::fs::write(&upper_apng_path, &apng_bytes).expect("write uppercase apng");
+        std::fs::write(&jpg_with_actl_path, b"\xff\xd8\xff\xe0acTL").expect("write jpg");
+
+        assert!(!is_apng_header(&static_bytes));
+        assert!(is_apng_header(&apng_bytes));
+        assert!(!is_animated_image(&static_png_path).await.unwrap());
+        assert!(is_animated_image(&apng_path).await.unwrap());
+        assert!(is_animated_image(&upper_apng_path).await.unwrap());
+        assert!(!is_animated_image(&jpg_with_actl_path).await.unwrap());
+
+        let config = ThumbnailConfig {
+            width: 2,
+            height: 2,
+            quality: 85,
+            resize_mode: ThumbnailResizeMode::Cover,
+        };
+        let apng_thumb = temp.path().join("apng_thumb.jpg");
+        let opened = open_thumbnail_or_original_sync(
+            File::open(&apng_path).unwrap(),
+            &apng_path,
+            source_snapshot(&apng_path),
+            &apng_thumb,
+            config,
+            &thumbnail_cache_identity(b"apng-v1", config),
+            false,
+        )
+        .expect("apng must fall back to original");
+        let OpenThumbnailSource::Original(mut file) = opened else {
+            panic!("expected original APNG without thumbnail generation");
+        };
+        assert_eq!(file.stream_position().unwrap(), 0);
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, apng_bytes);
+        assert!(!apng_thumb.exists());
+
+        let static_thumb = temp.path().join("static_thumb.jpg");
+        assert!(matches!(
+            open_thumbnail_or_original_sync(
+                File::open(&static_png_path).unwrap(),
+                &static_png_path,
+                source_snapshot(&static_png_path),
+                &static_thumb,
+                config,
+                &thumbnail_cache_identity(b"static-v1", config),
+                false,
+            )
+            .expect("static png must generate thumbnail"),
+            OpenThumbnailSource::CachedJpeg(_)
+        ));
+        assert!(static_thumb.is_file());
+    }
 }

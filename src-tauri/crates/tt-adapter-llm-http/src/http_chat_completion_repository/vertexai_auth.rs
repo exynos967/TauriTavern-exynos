@@ -213,15 +213,29 @@ fn sha256_hex(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver};
     use std::thread::{self, JoinHandle};
 
+    use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+    use serde::Deserialize;
     use serde_json::json;
     use tt_domain::models::settings::RequestProxySettings;
+    use url::form_urlencoded;
 
     use super::*;
+
+    const TEST_PUBLIC_KEY: &str = r#"-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyRE6rHuNR0QbHO3H3Kt2
+pOKGVhQqGZXInOduQNxXzuKlvQTLUTv4l4sggh5/CYYi/cvI+SXVT9kPWSKXxJXB
+Xd/4LkvcPuUakBoAkfh+eiFVMh2VrUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHR
+yIxuy0ZMeZfxVL5arMhw1SRELB8HoGfG/AtH89BIE9jDBHZ9dLelK9a184zAf8Lw
+oPLxvJb3Il5nncqPcSfKDDodMFBIMc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xq
+i+yUod+j8MtvIj812dkS4QMiRVN/by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5T
+dQIDAQAB
+-----END PUBLIC KEY-----"#;
 
     const TEST_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDJETqse41HRBsc
@@ -381,5 +395,208 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             request_rx,
             handle,
         }
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct DecodedClaims {
+        iss: String,
+        scope: String,
+        aud: String,
+        iat: u64,
+        exp: u64,
+    }
+
+    fn verify_rs256_assertion(assertion: &str, expected_kid: Option<&str>) -> DecodedClaims {
+        let header = decode_header(assertion).expect("JWT header should decode");
+        assert_eq!(header.alg, Algorithm::RS256);
+        assert_eq!(header.kid.as_deref(), expected_kid);
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&[GOOGLE_OAUTH_TOKEN_URL]);
+        let decoding_key =
+            DecodingKey::from_rsa_pem(TEST_PUBLIC_KEY.as_bytes()).expect("valid test public key");
+        decode::<DecodedClaims>(assertion, &decoding_key, &validation)
+            .expect("RS256 signature and standard claims should verify")
+            .claims
+    }
+
+    #[test]
+    fn service_account_assertion_signs_valid_rs256_jwt_with_expected_claims() {
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let key = ServiceAccountKey {
+            client_email: "  vertex-claims@example.test  ".to_string(),
+            private_key: TEST_PRIVATE_KEY.to_string(),
+            private_key_id: Some("kid-123".to_string()),
+        };
+
+        let jwt = service_account_assertion(&key).unwrap();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = verify_rs256_assertion(&jwt, Some("kid-123"));
+
+        assert_eq!(claims.iss, "vertex-claims@example.test");
+        assert_eq!(claims.scope, CLOUD_PLATFORM_SCOPE);
+        assert_eq!(claims.aud, GOOGLE_OAUTH_TOKEN_URL);
+        assert!(claims.iat >= before && claims.iat <= after);
+        assert_eq!(claims.exp, claims.iat + 3600);
+
+        let key_without_kid = ServiceAccountKey {
+            client_email: "no-kid@example.test".to_string(),
+            private_key: TEST_PRIVATE_KEY.to_string(),
+            private_key_id: None,
+        };
+        let jwt_no_kid = service_account_assertion(&key_without_kid).unwrap();
+        let claims_no_kid = verify_rs256_assertion(&jwt_no_kid, None);
+        assert_eq!(claims_no_kid.iss, "no-kid@example.test");
+    }
+
+    #[tokio::test]
+    async fn access_token_cache_refreshes_when_expires_in_at_or_below_margin_and_caches_above() {
+        let pool = HttpClientPool::new("TauriTavern/test");
+
+        // Case 1: expires_in == 60 (exact refresh margin boundary) must refresh on every call.
+        let (boundary_url, boundary_requests, boundary_server) = spawn_token_endpoint(vec![
+            r#"{"access_token":"boundary-token-1","expires_in":60}"#.to_string(),
+            r#"{"access_token":"boundary-token-2","expires_in":30}"#.to_string(),
+            r#"{"access_token":"boundary-token-3","expires_in":60}"#.to_string(),
+        ]);
+        let boundary_sa = json!({
+            "client_email": "refresh-boundary-60@example.test",
+            "private_key": TEST_PRIVATE_KEY,
+            "private_key_id": "boundary-kid"
+        })
+        .to_string();
+
+        let first = get_service_account_access_token_at(&pool, &boundary_sa, &boundary_url)
+            .await
+            .unwrap();
+        let second = get_service_account_access_token_at(&pool, &boundary_sa, &boundary_url)
+            .await
+            .unwrap();
+        let third = get_service_account_access_token_at(&pool, &boundary_sa, &boundary_url)
+            .await
+            .unwrap();
+        assert_eq!(first, "boundary-token-1");
+        assert_eq!(second, "boundary-token-2");
+        assert_eq!(third, "boundary-token-3");
+
+        let captured = boundary_server.join().unwrap();
+        assert_eq!(captured, 3);
+        let form_bodies: Vec<String> = boundary_requests.try_iter().collect();
+        assert_eq!(form_bodies.len(), 3);
+        for body in form_bodies {
+            let params: HashMap<String, String> = form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect();
+            assert_eq!(
+                params.get("grant_type").map(String::as_str),
+                Some(JWT_BEARER_GRANT_TYPE)
+            );
+            let assertion = params.get("assertion").expect("assertion form param");
+            let claims = verify_rs256_assertion(assertion, Some("boundary-kid"));
+            assert_eq!(claims.iss, "refresh-boundary-60@example.test");
+            assert_eq!(claims.scope, CLOUD_PLATFORM_SCOPE);
+            assert_eq!(claims.aud, GOOGLE_OAUTH_TOKEN_URL);
+        }
+
+        // Case 2: expires_in == 61 (strictly above 60s margin) is cached and avoids a second request.
+        let (cached_url, cached_requests, cached_server) = spawn_token_endpoint(vec![
+            r#"{"access_token":"cached-token-1","expires_in":61}"#.to_string(),
+        ]);
+        let cached_sa = json!({
+            "client_email": "cached-above-60@example.test",
+            "private_key": TEST_PRIVATE_KEY,
+            "private_key_id": "cached-kid"
+        })
+        .to_string();
+
+        let first_cached = get_service_account_access_token_at(&pool, &cached_sa, &cached_url)
+            .await
+            .unwrap();
+        let second_cached = get_service_account_access_token_at(&pool, &cached_sa, &cached_url)
+            .await
+            .unwrap();
+        assert_eq!(first_cached, "cached-token-1");
+        assert_eq!(second_cached, "cached-token-1");
+        assert_eq!(cached_server.join().unwrap(), 1);
+        assert_eq!(cached_requests.try_iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn access_token_rejects_missing_email_and_empty_token_response() {
+        let pool = HttpClientPool::new("TauriTavern/test");
+        let missing_email = json!({
+            "client_email": "   ",
+            "private_key": TEST_PRIVATE_KEY
+        })
+        .to_string();
+        let err = get_service_account_access_token_at(&pool, &missing_email, "http://127.0.0.1:1")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing client_email"));
+
+        let (empty_url, _rx, empty_server) = spawn_token_endpoint(vec![
+            r#"{"access_token":"   ","expires_in":3600}"#.to_string(),
+        ]);
+        let valid_sa = json!({
+            "client_email": "empty-token-response@example.test",
+            "private_key": TEST_PRIVATE_KEY
+        })
+        .to_string();
+        let err = get_service_account_access_token_at(&pool, &valid_sa, &empty_url)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing token"));
+        assert_eq!(empty_server.join().unwrap(), 1);
+    }
+
+    fn spawn_token_endpoint(
+        responses: Vec<String>,
+    ) -> (String, Receiver<String>, JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind token endpoint");
+        let url = format!(
+            "http://{}/token",
+            listener.local_addr().expect("token endpoint addr")
+        );
+        let (body_tx, body_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut served = 0usize;
+            for response_body in responses {
+                let (mut stream, _) = listener.accept().expect("accept token request");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("read header");
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().expect("content-length");
+                    }
+                }
+                let mut req_body = vec![0u8; content_length];
+                reader.read_exact(&mut req_body).expect("read form body");
+                body_tx
+                    .send(String::from_utf8(req_body).expect("utf-8 form body"))
+                    .expect("record form body");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                )
+                .expect("write token response");
+                served += 1;
+            }
+            served
+        });
+        (url, body_rx, handle)
     }
 }

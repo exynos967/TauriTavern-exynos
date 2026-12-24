@@ -182,9 +182,39 @@ fn fireworks_invalid_response(reason: &str) -> DomainError {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use super::fireworks_chat_models;
+    use serde_json::json;
+    use tt_adapter_http::HttpClientPool;
+    use tt_ports::repositories::chat_completion_repository::{
+        AnthropicBetaHeaderMode, ChatCompletionApiConfig,
+    };
+
+    use super::{fireworks_chat_models, list_pollinations_models, list_workers_ai_models};
+    use crate::http_chat_completion_repository::HttpChatCompletionRepository;
+    use crate::http_chat_completion_repository::test_upstream::upstream;
+
+    fn test_config(base_url: String) -> ChatCompletionApiConfig {
+        ChatCompletionApiConfig {
+            base_url,
+            user_configured_endpoint: false,
+            api_key: "test-key".to_string(),
+            authorization_header: None,
+            vertexai_service_account_json: None,
+            extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
+            anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
+            provenance: None,
+            fetch_rewrite: None,
+        }
+    }
+
+    fn repository() -> HttpChatCompletionRepository {
+        HttpChatCompletionRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")))
+    }
 
     #[test]
     fn serverless_chat_models_and_their_fast_routers_are_listed() {
@@ -219,5 +249,104 @@ mod tests {
         glm_fast["id"] = json!("accounts/fireworks/routers/glm-5p2-fast");
         glm_fast["name"] = json!("GLM 5.2 (fast)");
         assert_eq!(fireworks_chat_models(&body).unwrap(), [glm, glm_fast]);
+    }
+
+    #[tokio::test]
+    async fn list_pollinations_models_sets_trimmed_id_and_preserves_metadata() {
+        let (base, server) = upstream(vec![
+            json!([
+                { "name": "  openai-large  ", "description": "Large model", "vision": true },
+                { "name": "mistral", "tier": "seed" }
+            ])
+            .to_string(),
+        ])
+        .await;
+
+        let catalog = list_pollinations_models(&repository(), &test_config(base))
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert!(requests[0].starts_with("GET /models HTTP/1.1\r\n"));
+        assert_eq!(
+            catalog,
+            json!({
+                "data": [
+                    {
+                        "id": "openai-large",
+                        "name": "  openai-large  ",
+                        "description": "Large model",
+                        "vision": true
+                    },
+                    {
+                        "id": "mistral",
+                        "name": "mistral",
+                        "tier": "seed"
+                    }
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn list_pollinations_models_rejects_malformed_shapes() {
+        for (body, expected_error) in [
+            (json!({ "data": [] }).to_string(), "body is not an array"),
+            (json!(["openai"]).to_string(), "model is not an object"),
+            (
+                json!([{ "description": "no name" }]).to_string(),
+                "model name is missing",
+            ),
+            (
+                json!([{ "name": "   " }]).to_string(),
+                "model name is missing",
+            ),
+        ] {
+            let (base, server) = upstream(vec![body]).await;
+            let error = list_pollinations_models(&repository(), &test_config(base))
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            assert!(
+                error.to_string().contains(expected_error),
+                "expected `{expected_error}` in `{error}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_workers_ai_models_populates_id_from_name_on_search_endpoint() {
+        let (base, server) = upstream(vec![
+            json!({
+                "success": true,
+                "result": [
+                    { "name": "  @cf/meta/llama-3.3-70b-instruct-fp8-fast  ", "properties": [] }
+                ]
+            })
+            .to_string(),
+        ])
+        .await;
+
+        let catalog = list_workers_ai_models(&repository(), &test_config(base))
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert!(
+            requests[0].starts_with(
+                "GET /models/search?task=Text%20Generation&per_page=1000 HTTP/1.1\r\n"
+            )
+        );
+        assert_eq!(
+            catalog,
+            json!({
+                "data": [{
+                    "id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                    "name": "  @cf/meta/llama-3.3-70b-instruct-fp8-fast  ",
+                    "properties": []
+                }]
+            })
+        );
     }
 }

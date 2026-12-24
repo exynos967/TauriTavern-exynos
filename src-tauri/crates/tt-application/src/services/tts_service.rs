@@ -622,9 +622,43 @@ fn minimax_pitch(body: &Value) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::sync::{Arc, Mutex};
 
-    use super::{VOLCENGINE_TTS_ENDPOINT, minimax_pitch, volcengine_user_endpoint};
+    use async_trait::async_trait;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use serde_json::{Value, json};
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::secret::SecretKeys;
+    use tt_ports::repositories::tts_repository::{
+        AzureTtsRequest, ElevenLabsTtsRequest, GoogleGeminiTtsRequest, OpenAiTtsRequest,
+        TtsRepository, TtsRequest, TtsRouteResponse,
+    };
+
+    use super::{
+        GOOGLE_AI_STUDIO_API, MINIMAX_API_HOST, MINIMAX_API_HOST_CN, TtsService,
+        VOLCENGINE_TTS_ENDPOINT, minimax_pitch, volcengine_user_endpoint,
+    };
+    use crate::errors::ApplicationError;
+    use crate::test_support::TestSecretRepository;
+
+    #[derive(Default)]
+    struct RecordingTtsRepository {
+        requests: Mutex<Vec<TtsRequest>>,
+    }
+
+    #[async_trait]
+    impl TtsRepository for RecordingTtsRepository {
+        async fn handle(&self, request: TtsRequest) -> Result<TtsRouteResponse, DomainError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(TtsRouteResponse::text(200, "ok"))
+        }
+    }
+
+    fn decode_body(body_base64: &str) -> String {
+        let bytes = BASE64_STANDARD.decode(body_base64).expect("valid base64");
+        String::from_utf8(bytes).expect("utf-8 body")
+    }
 
     #[test]
     fn minimax_pitch_accepts_integers_without_policy_range() {
@@ -649,5 +683,350 @@ mod tests {
         assert_eq!(user_endpoint(VOLCENGINE_TTS_ENDPOINT), None);
         assert_eq!(user_endpoint(other_path), Some(Ok(other_path.to_string())));
         assert_eq!(user_endpoint("not a url"), Some(Err(400)));
+    }
+
+    #[tokio::test]
+    async fn elevenlabs_voice_files_validates_data_urls_and_decodes_valid_payloads() {
+        let repo = Arc::new(RecordingTtsRepository::default());
+        let service = TtsService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::active(
+                SecretKeys::ELEVENLABS,
+                "el-key",
+            )),
+        );
+
+        let ok = service
+            .handle_request(
+                "speech/elevenlabs/voices/add".to_string(),
+                json!({
+                    "name": "Alice",
+                    "files": ["data:audio/mpeg;base64,SGVsbG8="]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        {
+            let requests = repo.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let TtsRequest::ElevenLabs(ElevenLabsTtsRequest::AddVoice { files, .. }) = &requests[0]
+            else {
+                panic!("expected ElevenLabs AddVoice request");
+            };
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].mime_type, "audio/mpeg");
+            assert_eq!(files[0].bytes, b"Hello");
+        }
+
+        // Omitting files succeeds with empty list.
+        let empty = service
+            .handle_request("speech/elevenlabs/voices/add".to_string(), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(empty.status, 200);
+        assert_eq!(repo.requests.lock().unwrap().len(), 2);
+
+        // Invalid shapes / prefixes / base64 payloads return HTTP 400 and never reach repo.
+        for (body, expected_substr) in [
+            (
+                json!({ "files": "data:audio/mpeg;base64,SGVsbG8=" }),
+                "must be an array",
+            ),
+            (json!({ "files": [123] }), "must be a base64 data URL"),
+            (
+                json!({ "files": ["https://example.com/voice.mp3"] }),
+                "must be a base64 data URL",
+            ),
+            (
+                json!({ "files": ["data:audio/mpeg,raw-text"] }),
+                "must be a base64 data URL",
+            ),
+            (
+                json!({ "files": ["data:audio/mpeg;base64,!!!not-base64!!!"] }),
+                "not valid base64",
+            ),
+        ] {
+            let resp = service
+                .handle_request("speech/elevenlabs/voices/add".to_string(), body)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 400);
+            assert!(
+                decode_body(&resp.body_base64).contains(expected_substr),
+                "unexpected 400 body: {}",
+                decode_body(&resp.body_base64)
+            );
+        }
+        assert_eq!(repo.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn azure_region_enforces_host_label_validation() {
+        let repo = Arc::new(RecordingTtsRepository::default());
+        let service = TtsService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::active(
+                SecretKeys::AZURE_TTS,
+                "azure-key",
+            )),
+        );
+
+        let ok = service
+            .handle_request("azure/list".to_string(), json!({ "region": " eastus2 " }))
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert!(matches!(
+            &repo.requests.lock().unwrap()[0],
+            TtsRequest::Azure(AzureTtsRequest::List { region, .. })
+                if region.as_str() == "eastus2"
+        ));
+
+        for body in [
+            json!({}),
+            json!({ "region": "   " }),
+            json!({ "region": "eastus.evil.example" }),
+            json!({ "region": "eastus/path" }),
+            json!({ "region": "-eastus" }),
+            json!({ "region": "eastus-" }),
+            json!({ "region": "user@evil" }),
+            json!({ "region": "a".repeat(64) }),
+        ] {
+            let resp = service
+                .handle_request("azure/list".to_string(), body.clone())
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 400, "body {body} must return 400");
+        }
+        assert_eq!(repo.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn minimax_api_host_enforces_dual_host_whitelist_and_rejects_non_finite_rate_volume() {
+        let repo = Arc::new(RecordingTtsRepository::default());
+        let service = TtsService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::from_active_pairs(&[
+                (SecretKeys::MINIMAX, "mm-key"),
+                (SecretKeys::OPENAI, "oa-key"),
+            ])),
+        );
+
+        // Dual-host whitelist: omitted defaults to global, both hosts (with/without trailing slash) pass.
+        for (api_host, expected_host) in [
+            (None, MINIMAX_API_HOST),
+            (Some(MINIMAX_API_HOST), MINIMAX_API_HOST),
+            (Some("https://api.minimax.io/"), MINIMAX_API_HOST),
+            (Some(MINIMAX_API_HOST_CN), MINIMAX_API_HOST_CN),
+            (Some("https://api.minimaxi.com/"), MINIMAX_API_HOST_CN),
+        ] {
+            let mut body = json!({ "text": "hello", "voiceId": "v1" });
+            if let Some(host) = api_host {
+                body["apiHost"] = json!(host);
+            }
+            let resp = service
+                .handle_request("minimax/generate-voice".to_string(), body)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            assert!(matches!(
+                repo.requests.lock().unwrap().last(),
+                Some(TtsRequest::MinimaxGenerate { request }) if request.api_host == expected_host
+            ));
+        }
+
+        let before = repo.requests.lock().unwrap().len();
+        for bad_host in [
+            "https://evil.example.com",
+            "http://api.minimax.io",
+            "https://api.minimax.io/v1",
+        ] {
+            let resp = service
+                .handle_request(
+                    "minimax/generate-voice".to_string(),
+                    json!({ "text": "hello", "voiceId": "v1", "apiHost": bad_host }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 400, "host {bad_host} must be rejected");
+            let parsed: Value = serde_json::from_str(&decode_body(&resp.body_base64)).unwrap();
+            assert!(
+                parsed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Unsupported MiniMax API host")
+            );
+        }
+
+        // Non-finite speed, volume, and pitch must be rejected with HTTP 400 on MiniMax.
+        for (field, value) in [
+            ("speed", json!("NaN")),
+            ("speed", json!("Infinity")),
+            ("speed", json!("-Infinity")),
+            ("speed", json!("fast")),
+            ("volume", json!("NaN")),
+            ("volume", json!("Infinity")),
+            ("volume", json!("-Infinity")),
+            ("volume", json!("loud")),
+            ("pitch", json!("NaN")),
+            ("pitch", json!("Infinity")),
+        ] {
+            let mut body = json!({ "text": "hello", "voiceId": "v1" });
+            body[field] = value.clone();
+            let resp = service
+                .handle_request("minimax/generate-voice".to_string(), body)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 400, "MiniMax {field}={value} must be rejected");
+        }
+        assert_eq!(repo.requests.lock().unwrap().len(), before);
+
+        // OpenAI speed also guards against non-finite values by falling back to 1.0.
+        let resp = service
+            .handle_request(
+                "openai/generate-voice".to_string(),
+                json!({ "text": "hi", "speed": "Infinity" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(matches!(
+            repo.requests.lock().unwrap().last(),
+            Some(TtsRequest::OpenAi(OpenAiTtsRequest::Generate { speed, .. }))
+                if (*speed - 1.0).abs() < f64::EPSILON
+        ));
+    }
+
+    #[tokio::test]
+    async fn gemini_reverse_proxy_validates_http_endpoint_and_uses_proxy_or_builtin_path() {
+        let repo = Arc::new(RecordingTtsRepository::default());
+        let service = TtsService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::active(
+                SecretKeys::MAKERSUITE,
+                "gemini-key",
+            )),
+        );
+
+        // Valid reverse proxy normalizes trailing slash and marks user_configured_endpoint = true.
+        let proxy_body = json!({
+            "text": "hello",
+            "voice": "Kore",
+            "model": "gemini-2.5-flash-preview-tts",
+            "reverse_proxy": "https://proxy.example.com/v1/",
+            "proxy_password": "pw"
+        });
+        assert_eq!(
+            service
+                .resolve_user_endpoint("google/generate-native-tts", &proxy_body)
+                .map(String::from),
+            Some("https://proxy.example.com/v1".to_string())
+        );
+        let ok = service
+            .handle_request("google/generate-native-tts".to_string(), proxy_body)
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert!(matches!(
+            &repo.requests.lock().unwrap()[0],
+            TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
+                base_url,
+                user_configured_endpoint: true,
+                api_key,
+                ..
+            }) if base_url == "https://proxy.example.com/v1" && api_key == "pw"
+        ));
+
+        // Without reverse_proxy, falls back to GOOGLE_AI_STUDIO_API with stored MAKERSUITE key.
+        let builtin_body = json!({
+            "text": "hello",
+            "voice": "Kore",
+            "model": "gemini-2.5-flash-preview-tts"
+        });
+        assert!(
+            service
+                .resolve_user_endpoint("google/generate-native-tts", &builtin_body)
+                .is_none()
+        );
+        let ok = service
+            .handle_request("google/generate-native-tts".to_string(), builtin_body)
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert!(matches!(
+            &repo.requests.lock().unwrap()[1],
+            TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
+                base_url,
+                user_configured_endpoint: false,
+                api_key,
+                ..
+            }) if base_url == GOOGLE_AI_STUDIO_API && api_key == "gemini-key"
+        ));
+
+        // Invalid reverse proxies return HTTP 400 JSON error and resolve_user_endpoint returns None.
+        for bad_proxy in [
+            "ftp://proxy.example.com/v1",
+            "file:///etc/passwd",
+            "https://user:secret@proxy.example.com/v1",
+            "https://proxy.example.com/v1?x=1",
+            "https://proxy.example.com/v1#frag",
+            "not a url",
+        ] {
+            let body = json!({
+                "text": "hello",
+                "voice": "Kore",
+                "model": "gemini-2.5-flash-preview-tts",
+                "reverse_proxy": bad_proxy
+            });
+            assert!(
+                service
+                    .resolve_user_endpoint("google/generate-native-tts", &body)
+                    .is_none()
+            );
+            let resp = service
+                .handle_request("google/generate-native-tts".to_string(), body)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 400, "reverse_proxy {bad_proxy} must fail");
+        }
+        assert_eq!(repo.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retired_tts_routes_fail_fast_with_validation_errors_and_unknown_returns_not_found() {
+        let repo = Arc::new(RecordingTtsRepository::default());
+        let service = TtsService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::with_entries(&[])),
+        );
+
+        for (route, expected_vendor) in [
+            ("google/list-voices", "Google Translate scraper"),
+            ("/Google/Generate-Voice/", "Google Translate scraper"),
+            ("novelai/generate-voice", "NovelAI"),
+            ("speech/pollinations/voices", "Pollinations"),
+            ("speech/pollinations/generate", "Pollinations"),
+        ] {
+            let err = service
+                .handle_request(route.to_string(), json!({}))
+                .await
+                .expect_err(&format!("retired route {route} must error"));
+            assert!(
+                matches!(
+                    err,
+                    ApplicationError::ValidationError(ref msg)
+                        if msg.contains("has been retired") && msg.contains(expected_vendor)
+                ),
+                "unexpected error for {route}: {err:?}"
+            );
+        }
+
+        let err = service
+            .handle_request("unknown/provider".to_string(), json!({}))
+            .await
+            .expect_err("unknown route must return NotFound");
+        assert!(matches!(err, ApplicationError::NotFound(_)));
+        assert!(repo.requests.lock().unwrap().is_empty());
     }
 }

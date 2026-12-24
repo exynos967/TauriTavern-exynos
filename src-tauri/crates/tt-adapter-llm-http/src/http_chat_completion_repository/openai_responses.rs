@@ -883,12 +883,21 @@ fn parse_event(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
 
     use serde_json::json;
-    use tokio::sync::mpsc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
+    use tt_adapter_http::HttpClientPool;
+    use tt_domain::models::settings::RequestProxySettings;
     use tt_ports::repositories::chat_completion_repository::AnthropicBetaHeaderMode;
 
     #[test]
@@ -1198,5 +1207,688 @@ mod tests {
 
         assert!(state.ensure_completed(false).is_err());
         state.ensure_completed(true).unwrap();
+    }
+
+    fn ws_config(base_url: String, api_key: &str) -> ChatCompletionApiConfig {
+        ChatCompletionApiConfig {
+            base_url,
+            user_configured_endpoint: false,
+            api_key: api_key.to_string(),
+            authorization_header: None,
+            vertexai_service_account_json: None,
+            extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
+            anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
+            provenance: None,
+            fetch_rewrite: None,
+        }
+    }
+
+    fn ws_payload(session_id: &str) -> Value {
+        json!({
+            "model": "gpt-test",
+            "input": [{ "role": "user", "content": "hi" }],
+            "stream": true,
+            "background": false,
+            CHAT_COMPLETION_PROVIDER_STATE_FIELD: {
+                "transport": OPENAI_RESPONSES_WEBSOCKET_TRANSPORT,
+                "sessionId": session_id
+            }
+        })
+    }
+
+    fn completed_response(id: &str, text: &str) -> Value {
+        json!({
+            "id": id,
+            "status": "completed",
+            "model": "gpt-test",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": text }]
+            }]
+        })
+    }
+
+    async fn read_upgrade_headers(stream: &mut TcpStream) -> HashMap<String, String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0, "unexpected EOF reading WebSocket upgrade request");
+            buf.extend_from_slice(&chunk[..count]);
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+        header_text
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect()
+    }
+
+    #[derive(Clone)]
+    enum WsTurnAction {
+        CompleteText {
+            response_id: String,
+            text: String,
+        },
+        PingThenBinaryComplete {
+            ping_payload: Vec<u8>,
+            response_id: String,
+            text: String,
+        },
+        PrematureClose,
+    }
+
+    struct WsServerState {
+        connections: AtomicUsize,
+        turns: StdMutex<Vec<(usize, Value)>>,
+        actions: StdMutex<VecDeque<WsTurnAction>>,
+        pongs: StdMutex<Vec<Vec<u8>>>,
+        closed_connections: StdMutex<Vec<usize>>,
+        close_notify: Notify,
+    }
+
+    impl WsServerState {
+        fn new(actions: Vec<WsTurnAction>) -> Arc<Self> {
+            Arc::new(Self {
+                connections: AtomicUsize::new(0),
+                turns: StdMutex::new(Vec::new()),
+                actions: StdMutex::new(actions.into()),
+                pongs: StdMutex::new(Vec::new()),
+                closed_connections: StdMutex::new(Vec::new()),
+                close_notify: Notify::new(),
+            })
+        }
+
+        async fn wait_for_closed(&self, conn_id: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if self.closed_connections.lock().unwrap().contains(&conn_id) {
+                        return;
+                    }
+                    self.close_notify.notified().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("connection {conn_id} was not closed within timeout"));
+        }
+    }
+
+    async fn spawn_ws_server(
+        actions: Vec<WsTurnAction>,
+    ) -> (String, Arc<WsServerState>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WsServerState::new(actions);
+        let server_state = Arc::clone(&state);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let conn_id = server_state.connections.fetch_add(1, Ordering::SeqCst);
+                let conn_state = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    let headers = read_upgrade_headers(&mut stream).await;
+                    let key = headers
+                        .get("sec-websocket-key")
+                        .expect("client must send Sec-WebSocket-Key");
+                    let accept = derive_accept_key(key.as_bytes());
+                    let response = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+
+                    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                    while let Some(Ok(message)) = ws.next().await {
+                        match message {
+                            Message::Text(text) => {
+                                let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                                conn_state.turns.lock().unwrap().push((conn_id, request));
+                                let action = conn_state
+                                    .actions
+                                    .lock()
+                                    .unwrap()
+                                    .pop_front()
+                                    .unwrap_or_else(|| WsTurnAction::CompleteText {
+                                        response_id: format!("resp_{conn_id}"),
+                                        text: format!("ok-{conn_id}"),
+                                    });
+                                match action {
+                                    WsTurnAction::CompleteText { response_id, text } => {
+                                        let completed = json!({
+                                            "type": "response.completed",
+                                            "response": completed_response(&response_id, &text),
+                                        });
+                                        ws.send(Message::Text(completed.to_string().into()))
+                                            .await
+                                            .unwrap();
+                                    }
+                                    WsTurnAction::PingThenBinaryComplete {
+                                        ping_payload,
+                                        response_id,
+                                        text,
+                                    } => {
+                                        ws.send(Message::Ping(ping_payload.into())).await.unwrap();
+                                        let Ok(Some(Ok(Message::Pong(pong_bytes)))) =
+                                            tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                ws.next(),
+                                            )
+                                            .await
+                                        else {
+                                            let _ = ws.close(None).await;
+                                            break;
+                                        };
+                                        conn_state.pongs.lock().unwrap().push(pong_bytes.to_vec());
+
+                                        let delta = json!({
+                                            "type": "response.output_text.delta",
+                                            "delta": text,
+                                        });
+                                        ws.send(Message::Binary(
+                                            serde_json::to_vec(&delta).unwrap().into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                        let completed = json!({
+                                            "type": "response.completed",
+                                            "response": completed_response(&response_id, &text),
+                                        });
+                                        ws.send(Message::Binary(
+                                            serde_json::to_vec(&completed).unwrap().into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                    }
+                                    WsTurnAction::PrematureClose => {
+                                        let _ = ws
+                                            .send(Message::Close(Some(CloseFrame {
+                                                code: CloseCode::Normal,
+                                                reason: "premature shutdown".into(),
+                                            })))
+                                            .await;
+                                        break;
+                                    }
+                                }
+                            }
+                            Message::Close(_) => {
+                                conn_state.closed_connections.lock().unwrap().push(conn_id);
+                                conn_state.close_notify.notify_waiters();
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        (format!("ws://{addr}/v1"), state, handle)
+    }
+
+    #[test]
+    fn ws_upgrade_url_rewrites_ws_schemes_and_rejects_unsupported_schemes() {
+        assert_eq!(
+            responses_ws_upgrade_url("ws://127.0.0.1:8080/v1", "/responses")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/v1/responses"
+        );
+        assert_eq!(
+            responses_ws_upgrade_url("wss://api.openai.com/v1", "/responses")
+                .unwrap()
+                .as_str(),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            responses_ws_upgrade_url("http://127.0.0.1:8080/v1", "/responses")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/v1/responses"
+        );
+        assert_eq!(
+            responses_ws_upgrade_url("https://api.openai.com/v1", "/responses")
+                .unwrap()
+                .as_str(),
+            "https://api.openai.com/v1/responses"
+        );
+
+        let err = responses_ws_upgrade_url("ftp://example.com/v1", "/responses").unwrap_err();
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("ftp"));
+    }
+
+    #[test]
+    fn routed_request_forces_http_for_generate_stream_and_http_body_strips_provider_state() {
+        let config = ws_config("https://api.openai.com/v1".to_string(), "sk-test");
+        let payload = ws_payload("session-1");
+
+        let (gen_session, gen_req) =
+            routed_request(&config, "/responses", &payload, GenerationCall::Generate).unwrap();
+        assert_eq!(gen_session.as_deref(), Some("session-1"));
+        assert_eq!(gen_req.transport, RequestTransportDto::Websocket);
+        assert_eq!(gen_req.body["type"], "response.create");
+        assert!(
+            gen_req
+                .body
+                .get(CHAT_COMPLETION_PROVIDER_STATE_FIELD)
+                .is_none()
+        );
+
+        let (delta_session, delta_req) = routed_request(
+            &config,
+            "/responses",
+            &payload,
+            GenerationCall::GenerateWithDeltas,
+        )
+        .unwrap();
+        assert_eq!(delta_session.as_deref(), Some("session-1"));
+        assert_eq!(delta_req.transport, RequestTransportDto::Websocket);
+
+        let (stream_session, stream_req) = routed_request(
+            &config,
+            "/responses",
+            &payload,
+            GenerationCall::GenerateStream,
+        )
+        .unwrap();
+        assert_eq!(stream_session, None);
+        assert_eq!(stream_req.transport, RequestTransportDto::Http);
+        assert_eq!(stream_req.body["stream"], true);
+        assert!(
+            stream_req
+                .body
+                .get(CHAT_COMPLETION_PROVIDER_STATE_FIELD)
+                .is_none()
+        );
+
+        // Direct http_body behavior: strips provider state when present, borrows when absent, rejects non-object.
+        let stripped = http_body(&payload).unwrap();
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert!(stripped.get(CHAT_COMPLETION_PROVIDER_STATE_FIELD).is_none());
+        assert_eq!(stripped["model"], "gpt-test");
+
+        let plain = json!({ "model": "gpt-test", "input": [] });
+        let borrowed = http_body(&plain).unwrap();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+
+        let non_object = json!(["not", "an", "object"]);
+        assert!(matches!(
+            http_body(&non_object).unwrap_err(),
+            DomainError::InvalidData(_)
+        ));
+    }
+
+    #[test]
+    fn response_incomplete_classifies_max_output_tokens_separately_from_other_reasons() {
+        let truncated_event = json!({
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "incomplete_details": { "reason": "max_output_tokens" }
+            }
+        });
+        let truncated_err = terminal_response_from_event(&truncated_event).unwrap_err();
+        assert!(matches!(truncated_err, DomainError::InvalidData(_)));
+        assert!(truncated_err.to_string().contains("model.output_truncated"));
+        assert!(truncated_err.to_string().contains("max_output_tokens"));
+
+        let content_filter_event = json!({
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "incomplete_details": { "reason": "content_filter" }
+            }
+        });
+        let filter_err = terminal_response_from_event(&content_filter_event).unwrap_err();
+        assert!(matches!(filter_err, DomainError::InternalError(_)));
+        assert!(!filter_err.to_string().contains("model.output_truncated"));
+        assert!(filter_err.to_string().contains("content_filter"));
+
+        let missing_details = json!({
+            "type": "response.incomplete",
+            "response": { "status": "incomplete" }
+        });
+        let unspecified_err = terminal_response_from_event(&missing_details).unwrap_err();
+        assert!(matches!(unspecified_err, DomainError::InternalError(_)));
+        assert!(unspecified_err.to_string().contains("unspecified reason"));
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_verifies_rfc6455_sec_websocket_accept() {
+        enum AcceptCase {
+            Missing,
+            Wrong,
+            Valid,
+        }
+
+        for (case, expected_err) in [
+            (AcceptCase::Missing, Some("missing Sec-WebSocket-Accept")),
+            (AcceptCase::Wrong, Some("invalid Sec-WebSocket-Accept")),
+            (AcceptCase::Valid, None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let headers = read_upgrade_headers(&mut stream).await;
+                let key = headers.get("sec-websocket-key").unwrap();
+                let response = match case {
+                    AcceptCase::Missing => {
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                            .to_string()
+                    }
+                    AcceptCase::Wrong => {
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid-accept-digest\r\n\r\n"
+                            .to_string()
+                    }
+                    AcceptCase::Valid => {
+                        let accept = derive_accept_key(key.as_bytes());
+                        format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        )
+                    }
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+
+            let pool = HttpClientPool::new("TauriTavern/test");
+            let repository = HttpChatCompletionRepository::new(Arc::new(pool));
+            let config = ws_config(format!("ws://{addr}/v1"), "sk-test");
+            let handshake = ws_upgrade_request(&config, "/responses").unwrap();
+            let (client, _) = repository.websocket_client(&config).unwrap();
+
+            let result = connect_responses_ws(client, handshake).await;
+            server.await.unwrap();
+
+            match expected_err {
+                Some(substring) => {
+                    let err = result.expect_err("invalid WS upgrade must fail");
+                    assert!(
+                        err.to_string().contains(substring),
+                        "expected `{substring}` in `{err}`"
+                    );
+                }
+                None => {
+                    assert!(result.is_ok(), "valid RFC 6455 upgrade must succeed");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_framing_handles_ping_pong_binary_json_and_premature_close() {
+        let (base_url, state, server) = spawn_ws_server(vec![
+            WsTurnAction::PingThenBinaryComplete {
+                ping_payload: b"keepalive-42".to_vec(),
+                response_id: "resp_binary".to_string(),
+                text: "hello over binary".to_string(),
+            },
+            WsTurnAction::PrematureClose,
+        ])
+        .await;
+
+        let repository =
+            HttpChatCompletionRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        let config = ws_config(base_url, "sk-test");
+        let payload = ws_payload("framing-session");
+
+        let mut deltas = Vec::new();
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            generate_with_deltas(
+                &repository,
+                &config,
+                "/responses",
+                &payload,
+                "OpenAI Responses",
+                &mut |delta| deltas.push(delta),
+            ),
+        )
+        .await
+        .expect("WebSocket framing turn timed out")
+        .unwrap();
+
+        assert_eq!(
+            *state.pongs.lock().unwrap(),
+            vec![b"keepalive-42".to_vec()],
+            "client must reply to Ping with identical Pong payload"
+        );
+        assert_eq!(
+            deltas,
+            vec![ChatCompletionStreamDelta::Text {
+                text: "hello over binary".to_string()
+            }]
+        );
+        assert_eq!(
+            response.body["choices"][0]["message"]["content"],
+            "hello over binary"
+        );
+
+        let err = generate(
+            &repository,
+            &config,
+            "/responses",
+            &payload,
+            "OpenAI Responses",
+        )
+        .await
+        .expect_err("premature Close must fail");
+        assert!(err.to_string().contains("closed before response.completed"));
+        assert!(
+            !repository
+                .openai_responses_ws_sessions
+                .sessions
+                .lock()
+                .await
+                .contains_key("framing-session"),
+            "premature Close must evict poisoned session from pool"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_pool_reuses_and_reconnects_on_config_or_proxy_revision_change() {
+        let (base_url, state, server) = spawn_ws_server(Vec::new()).await;
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpChatCompletionRepository::new(Arc::clone(&pool));
+        let payload = ws_payload("shared-session");
+
+        // Two calls with identical handshake and proxy revision reuse connection 0.
+        let config_v1 = ws_config(base_url.clone(), "sk-key-1");
+        generate(
+            &repository,
+            &config_v1,
+            "/responses",
+            &payload,
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        generate(
+            &repository,
+            &config_v1,
+            "/responses",
+            &payload,
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.connections.load(Ordering::SeqCst), 1);
+
+        // Changing config header/api_key closes connection 0 and opens connection 1.
+        let config_v2 = ws_config(base_url, "sk-key-2");
+        generate(
+            &repository,
+            &config_v2,
+            "/responses",
+            &payload,
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        state.wait_for_closed(0).await;
+        assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+
+        // Updating proxy settings increments transport_revision -> closes connection 1 and opens connection 2.
+        pool.apply_request_proxy_settings(&RequestProxySettings::default())
+            .unwrap();
+        generate(
+            &repository,
+            &config_v2,
+            "/responses",
+            &payload,
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        state.wait_for_closed(1).await;
+        assert_eq!(state.connections.load(Ordering::SeqCst), 3);
+
+        let turn_conn_ids: Vec<usize> = state
+            .turns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(conn_id, _)| *conn_id)
+            .collect();
+        assert_eq!(turn_conn_ids, vec![0, 0, 1, 2]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_pool_lru_evicts_past_eight_sessions_and_recovers_after_poisoned_eviction() {
+        let (base_url, state, server) = spawn_ws_server(Vec::new()).await;
+        let repository =
+            HttpChatCompletionRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        let config = ws_config(base_url, "sk-test");
+
+        // Fill all 8 slots: s1 -> conn 0, s2 -> conn 1, ..., s8 -> conn 7.
+        for index in 1..=MAX_WS_SESSIONS {
+            let payload = ws_payload(&format!("s{index}"));
+            generate(
+                &repository,
+                &config,
+                "/responses",
+                &payload,
+                "OpenAI Responses",
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.connections.load(Ordering::SeqCst), MAX_WS_SESSIONS);
+
+        // Touch s1 so s2 (conn 1) becomes the least-recently-used session.
+        generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s1"),
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.connections.load(Ordering::SeqCst), MAX_WS_SESSIONS);
+
+        // Adding s9 evicts s2 (conn 1) and keeps pool size at MAX_WS_SESSIONS.
+        generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s9"),
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        state.wait_for_closed(1).await;
+        assert_eq!(
+            repository
+                .openai_responses_ws_sessions
+                .sessions
+                .lock()
+                .await
+                .len(),
+            MAX_WS_SESSIONS
+        );
+        assert!(
+            !repository
+                .openai_responses_ws_sessions
+                .sessions
+                .lock()
+                .await
+                .contains_key("s2")
+        );
+
+        // s1 is still pooled (reuses conn 0 without opening a new socket).
+        let conns_before = state.connections.load(Ordering::SeqCst);
+        generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s1"),
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.connections.load(Ordering::SeqCst), conns_before);
+
+        // Poison s9 with a premature close -> evicted, next call reconnects cleanly and succeeds.
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .push_back(WsTurnAction::PrematureClose);
+        generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s9"),
+            "OpenAI Responses",
+        )
+        .await
+        .expect_err("stream interruption must fail");
+        assert!(
+            !repository
+                .openai_responses_ws_sessions
+                .sessions
+                .lock()
+                .await
+                .contains_key("s9")
+        );
+
+        let conns_before_reconnect = state.connections.load(Ordering::SeqCst);
+        let recovered = generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s9"),
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.connections.load(Ordering::SeqCst),
+            conns_before_reconnect + 1
+        );
+        assert!(
+            recovered.body["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("ok-")
+        );
+
+        server.abort();
     }
 }

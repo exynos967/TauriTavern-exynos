@@ -382,7 +382,8 @@ pub fn validate_import_header(bytes: &[u8]) -> Result<(), DomainError> {
 
 #[cfg(test)]
 mod tests {
-    use super::import_chat_payloads_from_json;
+    use super::*;
+    use chrono::DateTime;
     use serde_json::json;
 
     #[test]
@@ -407,5 +408,319 @@ mod tests {
             chat[2].get("name").and_then(|v| v.as_str()),
             Some("Assistant")
         );
+    }
+
+    #[test]
+    fn import_agnai_handles_js_falsy_and_truthy_user_ids() {
+        let payload = json!({
+            "messages": [
+                { "userId": "u-1", "msg": "str-truthy" },
+                { "userId": true, "msg": "bool-true" },
+                { "userId": 42, "msg": "num-nonzero" },
+                { "userId": [], "msg": "empty-array-truthy" },
+                { "userId": {}, "msg": "empty-obj-truthy" },
+                { "msg": "missing" },
+                { "userId": null, "msg": "null-falsy" },
+                { "userId": false, "msg": "bool-false" },
+                { "userId": 0, "msg": "zero-falsy" },
+                { "userId": "", "msg": "empty-str-falsy" }
+            ]
+        });
+
+        let imported = import_chat_payloads_from_json(&payload, "User", "Assistant")
+            .expect("agnai payload should import");
+
+        assert_eq!(imported.len(), 1);
+        let chat = &imported[0];
+        assert_eq!(chat.len(), 11);
+
+        let expected: [(&str, bool, &str); 10] = [
+            ("User", true, "str-truthy"),
+            ("User", true, "bool-true"),
+            ("User", true, "num-nonzero"),
+            ("User", true, "empty-array-truthy"),
+            ("User", true, "empty-obj-truthy"),
+            ("Assistant", false, "missing"),
+            ("Assistant", false, "null-falsy"),
+            ("Assistant", false, "bool-false"),
+            ("Assistant", false, "zero-falsy"),
+            ("Assistant", false, "empty-str-falsy"),
+        ];
+        for (idx, (exp_name, exp_is_user, exp_mes)) in expected.iter().enumerate() {
+            let msg = &chat[idx + 1];
+            assert_eq!(msg.get("name").and_then(Value::as_str), Some(*exp_name));
+            assert_eq!(
+                msg.get("is_user").and_then(Value::as_bool),
+                Some(*exp_is_user)
+            );
+            assert_eq!(msg.get("mes").and_then(Value::as_str), Some(*exp_mes));
+        }
+    }
+
+    #[test]
+    fn import_chat_jsonl_validates_headers_and_rejects_empty_headerless_or_corrupt() {
+        for valid_header in [
+            r#"{"user_name":"You"}"#,
+            r#"{"name":"Alice"}"#,
+            r#"{"chat_metadata":{}}"#,
+        ] {
+            let input = format!("{valid_header}\n{{\"name\":\"Alice\",\"mes\":\"hello\"}}\n");
+            let out = import_chat_jsonl_bytes(&input).expect("valid header should pass");
+            assert_eq!(out, input.as_bytes());
+        }
+
+        for invalid in [
+            "",
+            "   \n\t\n",
+            r#"{"unrelated":1}"#,
+            "{not valid json}\n",
+            r#"{"chat_metadata":{"integrity":123}}"#,
+            r#"{"chat_metadata":{"integrity":""}}"#,
+        ] {
+            let err = import_chat_jsonl_bytes(invalid).expect_err("invalid JSONL must fail");
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "input {invalid:?} returned {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_chat_jsonl_flattens_chub_nested_messages_without_js_falsy_overwrite_and_fast_paths_plain()
+     {
+        // Fast path: non-Chub payload without `"message"` stays byte-for-byte identical.
+        let plain =
+            "{\"chat_metadata\":  {  \"z\": 1, \"a\": 2 }}\n{\"name\":\"Alice\",\"mes\":\"hi\"}\n";
+        let plain_out = import_chat_jsonl_bytes(plain).expect("plain jsonl imports");
+        assert_eq!(plain_out, plain.as_bytes());
+
+        // Chub payload with truthy nested mes.message and swipes[].message plus JS-falsy values.
+        let chub = concat!(
+            r#"{"user_name":"You","chat_metadata":{}}"#,
+            "\n",
+            r#"{"name":"Alice","mes":{"message":"Flattened primary"},"swipes":[{"message":"Swipe A"},"Plain B",{"message":"Swipe C"}]}"#,
+            "\n",
+            r#"{"name":"Alice","mes":{"message":""},"swipes":[{"message":""},{"message":0},{"message":false},{"message":null}]}"#,
+            "\n",
+            r#"{"name":"Alice","mes":{"message":0}}"#,
+            "\n",
+            r#"{"name":"Alice","mes":{"message":false}}"#,
+            "\n",
+            r#"{"name":"Alice","mes":{"message":null}}"#,
+            "\n"
+        );
+
+        let flattened_bytes = import_chat_jsonl_bytes(chub).expect("chub jsonl imports");
+        let flattened_str = String::from_utf8(flattened_bytes).expect("utf-8 output");
+        let lines: Vec<Value> = flattened_str
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json line"))
+            .collect();
+        assert_eq!(lines.len(), 6);
+
+        // Truthy nested fields flattened cleanly.
+        assert_eq!(lines[1]["mes"], json!("Flattened primary"));
+        assert_eq!(lines[1]["swipes"], json!(["Swipe A", "Plain B", "Swipe C"]));
+
+        // JS-falsy values (`""`, `0`, `false`, `null`) must NOT overwrite mes or swipes[].
+        assert_eq!(lines[2]["mes"], json!({"message": ""}));
+        assert_eq!(
+            lines[2]["swipes"],
+            json!([
+                {"message": ""},
+                {"message": 0},
+                {"message": false},
+                {"message": null}
+            ])
+        );
+        assert_eq!(lines[3]["mes"], json!({"message": 0}));
+        assert_eq!(lines[4]["mes"], json!({"message": false}));
+        assert_eq!(lines[5]["mes"], json!({"message": null}));
+    }
+
+    #[test]
+    fn import_ooba_skips_empty_slots_and_preserves_order() {
+        let payload = json!({
+            "data_visible": [
+                ["Hello!", "Greetings!"],
+                ["", "Char only"],
+                ["User only", ""],
+                ["", ""],
+                "ignored-non-array"
+            ]
+        });
+
+        let imported = import_chat_payloads_from_json(&payload, "You", "Aria")
+            .expect("ooba payload should import");
+        assert_eq!(imported.len(), 1);
+        let chat = &imported[0];
+        assert_eq!(chat.len(), 5);
+        assert_eq!(chat[1]["is_user"], json!(true));
+        assert_eq!(chat[1]["name"], json!("You"));
+        assert_eq!(chat[1]["mes"], json!("Hello!"));
+        assert_eq!(chat[2]["is_user"], json!(false));
+        assert_eq!(chat[2]["name"], json!("Aria"));
+        assert_eq!(chat[2]["mes"], json!("Greetings!"));
+        assert_eq!(chat[3]["is_user"], json!(false));
+        assert_eq!(chat[3]["mes"], json!("Char only"));
+        assert_eq!(chat[4]["is_user"], json!(true));
+        assert_eq!(chat[4]["mes"], json!("User only"));
+    }
+
+    #[test]
+    fn import_cai_splits_multiple_histories_and_maps_is_human_roles() {
+        let payload = json!({
+            "histories": {
+                "histories": [
+                    {
+                        "msgs": [
+                            { "src": { "is_human": true }, "text": "H1 user" },
+                            { "src": { "is_human": false }, "text": "H1 bot" }
+                        ]
+                    },
+                    {
+                        "msgs": [
+                            { "text": "H2 missing src defaults to bot" }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let imported = import_chat_payloads_from_json(&payload, "You", "Bot")
+            .expect("cai payload should import");
+        assert_eq!(imported.len(), 2);
+
+        assert_eq!(imported[0].len(), 3);
+        assert_eq!(imported[0][1]["is_user"], json!(true));
+        assert_eq!(imported[0][1]["name"], json!("You"));
+        assert_eq!(imported[0][1]["mes"], json!("H1 user"));
+        assert_eq!(imported[0][2]["is_user"], json!(false));
+        assert_eq!(imported[0][2]["name"], json!("Bot"));
+        assert_eq!(imported[0][2]["mes"], json!("H1 bot"));
+
+        assert_eq!(imported[1].len(), 2);
+        assert_eq!(imported[1][1]["is_user"], json!(false));
+        assert_eq!(imported[1][1]["name"], json!("Bot"));
+        assert_eq!(
+            imported[1][1]["mes"],
+            json!("H2 missing src defaults to bot")
+        );
+
+        let bad_cai = json!({ "histories": { "wrong": [] } });
+        assert!(matches!(
+            import_chat_payloads_from_json(&bad_cai, "You", "Bot"),
+            Err(DomainError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn import_kobold_splits_opponent_strips_tokens_and_rejects_missing_actions() {
+        let payload = json!({
+            "savedsettings": {
+                "chatname": "Hero",
+                "chatopponent": "Elena||$||ExtraAlias"
+            },
+            "prompt": "{{[OUTPUT]}}  Welcome traveler.  ",
+            "actions": [
+                "{{[INPUT]}}  Hello Elena!  ",
+                "{{[OUTPUT]}} Nice to meet you.{{[OUTPUT]}}"
+            ]
+        });
+
+        let imported = import_chat_payloads_from_json(&payload, "IgnoredUser", "IgnoredChar")
+            .expect("kobold payload should import");
+        assert_eq!(imported.len(), 1);
+        let chat = &imported[0];
+        assert_eq!(chat.len(), 4);
+
+        assert_eq!(chat[1]["is_user"], json!(false));
+        assert_eq!(chat[1]["name"], json!("Elena"));
+        assert_eq!(chat[1]["mes"], json!("Welcome traveler."));
+
+        assert_eq!(chat[2]["is_user"], json!(true));
+        assert_eq!(chat[2]["name"], json!("Hero"));
+        assert_eq!(chat[2]["mes"], json!("Hello Elena!"));
+
+        assert_eq!(chat[3]["is_user"], json!(false));
+        assert_eq!(chat[3]["name"], json!("Elena"));
+        assert_eq!(chat[3]["mes"], json!("Nice to meet you."));
+
+        let missing_actions = json!({
+            "savedsettings": { "chatname": "Hero", "chatopponent": "Elena" }
+        });
+        assert!(matches!(
+            import_chat_payloads_from_json(&missing_actions, "U", "C"),
+            Err(DomainError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn import_risu_maps_names_roles_and_timestamps_with_fallback_and_rejects_unsupported() {
+        let payload = json!({
+            "type": "risuChat",
+            "data": {
+                "message": [
+                    {
+                        "role": "user",
+                        "name": "ExplicitUser",
+                        "time": 1_700_000_000_000i64,
+                        "data": "First"
+                    },
+                    {
+                        "role": "char",
+                        "time": i64::MAX,
+                        "data": "Overflow timestamp"
+                    },
+                    {
+                        "role": "user",
+                        "data": "Missing time and name"
+                    }
+                ]
+            }
+        });
+
+        let imported = import_chat_payloads_from_json(&payload, "DefaultUser", "DefaultChar")
+            .expect("risu payload should import");
+        assert_eq!(imported.len(), 1);
+        let chat = &imported[0];
+        assert_eq!(chat.len(), 4);
+
+        assert_eq!(chat[1]["is_user"], json!(true));
+        assert_eq!(chat[1]["name"], json!("ExplicitUser"));
+        assert_eq!(chat[1]["mes"], json!("First"));
+        assert_eq!(chat[1]["send_date"], json!("2023-11-14T22:13:20+00:00"));
+
+        assert_eq!(chat[2]["is_user"], json!(false));
+        assert_eq!(chat[2]["name"], json!("DefaultChar"));
+        assert_eq!(chat[2]["mes"], json!("Overflow timestamp"));
+        let fallback_dt_1 = chat[2]["send_date"]
+            .as_str()
+            .expect("fallback send_date string");
+        DateTime::parse_from_rfc3339(fallback_dt_1).expect("overflow time falls back to RFC3339");
+
+        assert_eq!(chat[3]["is_user"], json!(true));
+        assert_eq!(chat[3]["name"], json!("DefaultUser"));
+        let fallback_dt_2 = chat[3]["send_date"]
+            .as_str()
+            .expect("missing time send_date string");
+        DateTime::parse_from_rfc3339(fallback_dt_2).expect("missing time falls back to RFC3339");
+
+        // Malformed Risu payload and unsupported JSON payloads fail fast.
+        let bad_risu = json!({ "type": "risuChat", "data": {} });
+        assert!(matches!(
+            import_chat_payloads_from_json(&bad_risu, "U", "C"),
+            Err(DomainError::InvalidData(_))
+        ));
+        for unsupported in [
+            json!({}),
+            json!({"type": "unknown"}),
+            json!({"foo": [1, 2]}),
+        ] {
+            assert!(matches!(
+                import_chat_payloads_from_json(&unsupported, "U", "C"),
+                Err(DomainError::InvalidData(_))
+            ));
+        }
     }
 }

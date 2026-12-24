@@ -305,4 +305,240 @@ mod tests {
         drop(held);
         assert!(service.try_mutation_permit().is_ok());
     }
+
+    struct AllowingSources;
+
+    #[async_trait]
+    impl DownloadSources for AllowingSources {
+        async fn allow(&self, _url: &Url) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct BlockingMutationRepository {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        active: std::sync::atomic::AtomicUsize,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl BlockingMutationRepository {
+        fn new() -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            (
+                Self {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    active: std::sync::atomic::AtomicUsize::new(0),
+                    calls: Mutex::default(),
+                },
+                entered,
+                release,
+            )
+        }
+
+        async fn hold_exclusively(&self, op: &'static str) {
+            use std::sync::atomic::Ordering;
+            self.calls.lock().unwrap().push(op);
+            if self.active.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                panic!("concurrent mutation `{op}` entered repository while gate was held");
+            }
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ExtensionRepository for BlockingMutationRepository {
+        async fn discover_extensions(&self) -> Result<Vec<Extension>, DomainError> {
+            Ok(Vec::new())
+        }
+
+        async fn install_extension(
+            &self,
+            _remote: &GitRemote,
+            _global: bool,
+            _branch: Option<String>,
+        ) -> Result<ExtensionInstallResult, DomainError> {
+            self.calls.lock().unwrap().push("install");
+            unreachable!("blocked install must fail before reaching repository")
+        }
+
+        async fn update_extension(
+            &self,
+            _extension_name: &str,
+            _global: bool,
+        ) -> Result<ExtensionUpdateResult, DomainError> {
+            self.hold_exclusively("update").await;
+            Ok(ExtensionUpdateResult {
+                short_commit_hash: "abc1234".to_string(),
+                extension_path: "/tmp/ext".to_string(),
+                is_up_to_date: true,
+                remote_url: "https://git.example.test/owner/repo.git".to_string(),
+            })
+        }
+
+        async fn delete_extension(
+            &self,
+            _extension_name: &str,
+            _global: bool,
+        ) -> Result<(), DomainError> {
+            self.hold_exclusively("delete").await;
+            Ok(())
+        }
+
+        async fn get_extension_version(
+            &self,
+            _extension_name: &str,
+            _global: bool,
+        ) -> Result<ExtensionVersion, DomainError> {
+            unreachable!()
+        }
+
+        async fn get_extension_branches(
+            &self,
+            _extension_name: &str,
+            _global: bool,
+        ) -> Result<Vec<ExtensionBranch>, DomainError> {
+            unreachable!()
+        }
+
+        async fn switch_extension_branch(
+            &self,
+            _extension_name: &str,
+            _branch: &str,
+            _global: bool,
+        ) -> Result<(), DomainError> {
+            unreachable!()
+        }
+
+        async fn move_extension(
+            &self,
+            _extension_name: &str,
+            _source: &str,
+            _destination: &str,
+        ) -> Result<(), DomainError> {
+            self.hold_exclusively("move").await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_mutation_gate_enforces_exclusivity_across_update_delete_and_move() {
+        let (repo, entered, release) = BlockingMutationRepository::new();
+        let repo = Arc::new(repo);
+        let gate = Arc::new(Semaphore::new(1));
+        let service = Arc::new(ExtensionService::new(repo.clone(), gate));
+
+        // 1. Hold gate inside update_extension -> delete, move, update, install must fail fast.
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        let svc = Arc::clone(&service);
+        let update_task = tokio::spawn(async move { svc.update_extension("ext", false).await });
+        entered_wait.await;
+
+        assert!(matches!(
+            service.delete_extension("ext", false).await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        assert!(matches!(
+            service.move_extension("ext", "local", "global").await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        assert!(matches!(
+            service.update_extension("ext", false).await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        assert!(matches!(
+            service
+                .install_extension(
+                    "https://git.example.test/owner/repo.git",
+                    false,
+                    None,
+                    &AllowingSources,
+                )
+                .await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        release.notify_one();
+        update_task.await.unwrap().expect("update completes");
+
+        // 2. Hold gate inside delete_extension -> update and move must fail fast.
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        let svc = Arc::clone(&service);
+        let delete_task = tokio::spawn(async move { svc.delete_extension("ext", false).await });
+        entered_wait.await;
+
+        assert!(matches!(
+            service.update_extension("ext", false).await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        assert!(matches!(
+            service.move_extension("ext", "local", "global").await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        release.notify_one();
+        delete_task.await.unwrap().expect("delete completes");
+
+        // 3. Hold gate inside move_extension -> update and delete must fail fast.
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        let svc = Arc::clone(&service);
+        let move_task =
+            tokio::spawn(async move { svc.move_extension("ext", "local", "global").await });
+        entered_wait.await;
+
+        assert!(matches!(
+            service.update_extension("ext", false).await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        assert!(matches!(
+            service.delete_extension("ext", false).await,
+            Err(ApplicationError::Conflict(_))
+        ));
+        release.notify_one();
+        move_task.await.unwrap().expect("move completes");
+
+        assert_eq!(
+            *repo.calls.lock().unwrap(),
+            vec!["update", "delete", "move"]
+        );
+    }
+
+    #[tokio::test]
+    async fn install_extension_validates_url_before_asking_source_grant() {
+        let gate = Arc::new(Semaphore::new(1));
+        let service = ExtensionService::new(Arc::new(ReadOnlyRepository), gate.clone());
+        let sources = RefusingSources {
+            gate,
+            asked: Mutex::default(),
+        };
+
+        for invalid_url in [
+            "not-a-url",
+            "ssh://git.example.test/owner/repo.git",
+            "https://user:pass@git.example.test/owner/repo.git",
+            "https://git.example.test/owner/repo.git?ref=main",
+            "https://git.example.test/owner/repo.git#frag",
+            "https://git.example.test/",
+        ] {
+            let err = service
+                .install_extension(invalid_url, false, None, &sources)
+                .await
+                .expect_err(&format!("invalid URL {invalid_url:?} must fail"));
+            assert!(
+                matches!(err, ApplicationError::ValidationError(_)),
+                "expected ValidationError for {invalid_url:?}, got {err:?}"
+            );
+        }
+
+        assert!(
+            sources.asked.lock().expect("asked lock").is_empty(),
+            "source grant must never be requested for invalid Git remote URLs"
+        );
+    }
 }

@@ -3129,3 +3129,474 @@ fn warm_sync_scan_uses_covering_indexes_caches_chats_and_core_settings_and_inval
         "expected InvalidData for non-regular avatar path, got {bad_err:?}"
     );
 }
+
+#[test]
+fn world_info_sync_delete_raises_revision_watermark_and_clears_pending_l1() {
+    use tt_adapter_storage_core::sqlite::WORLD_BOOKS_REVISION_WATERMARK_KEY;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let book_path = "default-user/worlds/Chronicle.json";
+    let overlay_path = "default-user/worlds/.tauritavern/Chronicle.l1.json";
+
+    let book_v1 = serde_json::to_vec(&serde_json::json!({
+        "entries": {
+            "0": {
+                "uid": 0,
+                "key": ["tower"],
+                "comment": "Tower",
+                "content": "A tall stone tower overlooking the valley.",
+                "disable": false
+            }
+        }
+    }))
+    .unwrap();
+    apply_single_upsert(&projection, book_path, &book_v1, 1_000).expect("seed world book");
+
+    // Simulate a higher existing book revision (10) than current watermark (1) so delete MUST raise
+    // `world_books_revision_watermark` to >= 10 to prevent ABA on recreate.
+    lib.with_tx(|tx| {
+        tx.execute(
+            "UPDATE world_books SET revision = 10 WHERE name = 'Chronicle'",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("bump world rev", e))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Upsert an L1 overlay with an unmatched entry `"1"` so `sync_pending_world_l1:Chronicle` is staged.
+    let overlay_bytes = serde_json::to_vec(&serde_json::json!({
+        "entries": {
+            "0": { "l1Card": "Matched L1 summary", "l1Source": "manual" },
+            "1": { "l1Card": "Stale staged L1 that must not survive delete", "l1Source": "manual" }
+        }
+    }))
+    .unwrap();
+    apply_single_upsert(&projection, overlay_path, &overlay_bytes, 1_500)
+        .expect("stage unmatched L1 overlay");
+
+    let pending_before: i64 = lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM native_settings WHERE key = 'sync_pending_world_l1:Chronicle'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("check pending L1", e))
+        })
+        .unwrap();
+    assert_eq!(pending_before, 1);
+
+    // Sync-delete the WorldInfo book.
+    apply_single_delete(&projection, book_path).expect("sync-delete world book");
+
+    let watermark: Option<i64> = lib
+        .get_meta(WORLD_BOOKS_REVISION_WATERMARK_KEY)
+        .unwrap()
+        .and_then(|v| v.parse::<i64>().ok());
+    assert!(
+        watermark.is_some_and(|w| w >= 10),
+        "deleting book at revision 10 must raise watermark >= 10, got {watermark:?}"
+    );
+    let pending_after: i64 = lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM native_settings WHERE key = 'sync_pending_world_l1:Chronicle'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("check pending L1", e))
+        })
+        .unwrap();
+    assert_eq!(
+        pending_after, 0,
+        "sync-deleting a WorldInfo book must clear its pending L1 key"
+    );
+
+    // Recreate the same-named book WITH entry `"1"` -> revision must be strictly > 10 (anti-ABA)
+    // and stale pending L1 override must NOT be applied to entry `"1"`.
+    let book_recreated = serde_json::to_vec(&serde_json::json!({
+        "entries": {
+            "0": {
+                "uid": 0,
+                "key": ["tower"],
+                "comment": "Tower",
+                "content": "Rebuilt tower.",
+                "disable": false
+            },
+            "1": {
+                "uid": 1,
+                "key": ["gate"],
+                "comment": "Gate",
+                "content": "Newly created gate entry.",
+                "disable": false
+            }
+        }
+    }))
+    .unwrap();
+    apply_single_upsert(&projection, book_path, &book_recreated, 2_000)
+        .expect("recreate world book");
+
+    let (new_revision, entry1_source): (i64, String) = lib
+        .with_read(|conn| {
+            let rev: i64 = conn
+                .query_row(
+                    "SELECT revision FROM world_books WHERE name = 'Chronicle'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read rev", e))?;
+            let src: String = conn
+                .query_row(
+                    "SELECT l1_source FROM world_entries WHERE book_name = 'Chronicle' AND entry_key = '1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read l1_source", e))?;
+            Ok((rev, src))
+        })
+        .unwrap();
+    assert!(
+        new_revision > 10,
+        "recreated book must get strictly higher revision (> 10), got {new_revision}"
+    );
+    assert_eq!(
+        entry1_source, "auto",
+        "stale pending L1 override must not apply to recreated book"
+    );
+}
+
+#[test]
+fn settings_core_sync_delete_clears_decoupled_and_legacy_globals_without_touching_siblings() {
+    use tt_adapter_storage_core::SqliteSettingsRepository;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/settings.json".to_string(),
+                    bytes: br#"{"extension_settings":{"variables":{"global":{"gold":50}}}}"#
+                        .to_vec(),
+                    modified_ms: 1_000,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/settings/appearance.json".to_string(),
+                    bytes: br#"{"theme":"Dark"}"#.to_vec(),
+                    modified_ms: 1_100,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/tauritavern-settings.json".to_string(),
+                    bytes: br#"{"language":"en"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+            ],
+            true,
+        )
+        .expect("seed settings");
+
+    // Also seed legacy `template_global_vars` row to verify `clear_legacy_globals` runs on core delete.
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+             VALUES ('template_global_vars', '{\"legacy\":1}', 900)",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed legacy globals", e))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let has_row = |table: &str, col: &str, key: &str| -> bool {
+        let sql = format!("SELECT 1 FROM {table} WHERE {col} = ?1");
+        lib.with_read(|conn| {
+            conn.query_row(&sql, [key], |_| Ok(()))
+                .optional()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("check row", e))
+        })
+        .unwrap()
+        .is_some()
+    };
+
+    // Deleting a non-core settings section must NOT touch global_variables_v1 or template_global_vars.
+    apply_single_delete(&projection, "default-user/settings/appearance.json")
+        .expect("delete appearance section");
+    assert!(!has_row("settings_sections", "section", "appearance"));
+    assert!(has_row("settings_sections", "section", "core"));
+    assert!(has_row(
+        "native_settings",
+        "key",
+        SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY
+    ));
+    assert!(has_row("native_settings", "key", "template_global_vars"));
+
+    // Deleting `default-user/settings.json` deletes core section + global_variables_v1 + legacy globals,
+    // while preserving unrelated native_settings keys.
+    apply_single_delete(&projection, "default-user/settings.json").expect("delete core settings");
+    assert!(!has_row("settings_sections", "section", "core"));
+    assert!(!has_row(
+        "native_settings",
+        "key",
+        SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY
+    ));
+    assert!(!has_row("native_settings", "key", "template_global_vars"));
+    assert!(has_row("native_settings", "key", "tauritavern"));
+}
+
+#[test]
+fn sync_delete_cascades_chat_messages_isolates_chat_store_kv_nulls_mcp_catalog_and_rejects_unsupported_paths()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let chat_payload = concat!(
+        "{\"chat_metadata\":{\"integrity\":\"shared-id\"}}\n",
+        "{\"name\":\"Alice\",\"mes\":\"hello\"}\n",
+        "{\"name\":\"User\",\"mes\":\"world\"}\n"
+    )
+    .as_bytes();
+    let keep_chat_payload = concat!(
+        "{\"chat_metadata\":{\"integrity\":\"keep-id\"}}\n",
+        "{\"name\":\"Alice\",\"mes\":\"still here\"}\n"
+    )
+    .as_bytes();
+
+    projection
+        .apply_mutations(
+            &[
+                // 1. Chats (character + group).
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/story.jsonl".to_string(),
+                    bytes: chat_payload.to_vec(),
+                    modified_ms: 1_000,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/keep.jsonl".to_string(),
+                    bytes: keep_chat_payload.to_vec(),
+                    modified_ms: 1_050,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/group chats/party.jsonl".to_string(),
+                    bytes: chat_payload.to_vec(),
+                    modified_ms: 1_100,
+                },
+                // 2. chat_store_kv entries spanning all 5 key columns with shared owner_identity.
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/.tauritavern/shared-id/ns1/k1.json"
+                        .to_string(),
+                    bytes: br#"{"owner":"alice-target"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Bob/.tauritavern/shared-id/ns1/k1.json"
+                        .to_string(),
+                    bytes: br#"{"owner":"bob-sibling"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/group chats/.tauritavern/shared-id/ns1/k1.json"
+                        .to_string(),
+                    bytes: br#"{"owner":"group-sibling"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/.tauritavern/other-id/ns1/k1.json"
+                        .to_string(),
+                    bytes: br#"{"owner":"alice-other-id"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/.tauritavern/shared-id/ns2/k1.json"
+                        .to_string(),
+                    bytes: br#"{"owner":"alice-ns2"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/.tauritavern/shared-id/ns1/k2.json"
+                        .to_string(),
+                    bytes: br#"{"owner":"alice-k2"}"#.to_vec(),
+                    modified_ms: 1_200,
+                },
+                // 3. MCP servers (canonical & legacy paths).
+                SyncProjectedMutation::Upsert {
+                    relative_path:
+                        "_tauritavern/extension-store/.tauritavern/mcp/registrations/srv-canon.json"
+                            .to_string(),
+                    bytes: br#"{"id":"srv-canon","name":"Canon"}"#.to_vec(),
+                    modified_ms: 1_300,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path:
+                        "_tauritavern/extension-store/.tauritavern/mcp/catalogs/srv-canon.json"
+                            .to_string(),
+                    bytes: br#"{"tools":["t1"]}"#.to_vec(),
+                    modified_ms: 1_300,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/mcp/registrations/srv-legacy.json".to_string(),
+                    bytes: br#"{"id":"srv-legacy","name":"Legacy"}"#.to_vec(),
+                    modified_ms: 1_300,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/mcp/catalogs/srv-legacy.json".to_string(),
+                    bytes: br#"{"tools":["t2"]}"#.to_vec(),
+                    modified_ms: 1_300,
+                },
+            ],
+            true,
+        )
+        .expect("seed chats, chat_store_kv, and mcp");
+
+    // Capture chat IDs before deleting to verify ON DELETE CASCADE on chat_messages.
+    let chat_id = |kind: &str, owner: &str, stem: &str| -> i64 {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner, stem],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read chat id", e))
+        })
+        .unwrap()
+    };
+    let story_id = chat_id("character", "Alice", "story");
+    let keep_id = chat_id("character", "Alice", "keep");
+    let party_id = chat_id("group", "", "party");
+
+    let count_messages = |cid: i64| -> i64 {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM chat_messages WHERE chat_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count msgs", e))
+        })
+        .unwrap()
+    };
+    assert_eq!(count_messages(story_id), 2);
+    assert_eq!(count_messages(keep_id), 1);
+    assert_eq!(count_messages(party_id), 2);
+
+    // Execute targeted deletes across chats, chat_store_kv, and MCP catalogs.
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Delete {
+                    relative_path: "default-user/chats/Alice/story.jsonl".to_string(),
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: "default-user/group chats/party.jsonl".to_string(),
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: "default-user/chats/Alice/.tauritavern/shared-id/ns1/k1.json"
+                        .to_string(),
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path:
+                        "_tauritavern/extension-store/.tauritavern/mcp/catalogs/srv-canon.json"
+                            .to_string(),
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: "_tauritavern/mcp/catalogs/srv-legacy.json".to_string(),
+                },
+            ],
+            true,
+        )
+        .expect("apply targeted deletes");
+
+    // Verify chat_messages cascaded cleanly for deleted chats while sibling chat remains intact.
+    assert_eq!(count_messages(story_id), 0);
+    assert_eq!(count_messages(party_id), 0);
+    assert_eq!(count_messages(keep_id), 1);
+
+    // Verify strict 5-column isolation on chat_store_kv.
+    let read_kv = |scope: &str, owner: &str, ident: &str, ns: &str, key: &str| -> Option<String> {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT raw_json FROM chat_store_kv
+                 WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3
+                   AND namespace = ?4 AND entry_key = ?5",
+                params![scope, owner, ident, ns, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read kv", e))
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        read_kv("character", "Alice", "shared-id", "ns1", "k1"),
+        None
+    );
+    assert_eq!(
+        read_kv("character", "Bob", "shared-id", "ns1", "k1").as_deref(),
+        Some(r#"{"owner":"bob-sibling"}"#)
+    );
+    assert_eq!(
+        read_kv("group", "", "shared-id", "ns1", "k1").as_deref(),
+        Some(r#"{"owner":"group-sibling"}"#)
+    );
+    assert_eq!(
+        read_kv("character", "Alice", "other-id", "ns1", "k1").as_deref(),
+        Some(r#"{"owner":"alice-other-id"}"#)
+    );
+    assert_eq!(
+        read_kv("character", "Alice", "shared-id", "ns2", "k1").as_deref(),
+        Some(r#"{"owner":"alice-ns2"}"#)
+    );
+    assert_eq!(
+        read_kv("character", "Alice", "shared-id", "ns1", "k2").as_deref(),
+        Some(r#"{"owner":"alice-k2"}"#)
+    );
+
+    // Verify MCP catalog deletes set `catalog_json = NULL` while preserving registrations.
+    let read_mcp = |id: &str| -> Option<(String, Option<String>)> {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT raw_json, catalog_json FROM mcp_servers WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read mcp", e))
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        read_mcp("srv-canon"),
+        Some((r#"{"id":"srv-canon","name":"Canon"}"#.to_string(), None))
+    );
+    assert_eq!(
+        read_mcp("srv-legacy"),
+        Some((r#"{"id":"srv-legacy","name":"Legacy"}"#.to_string(), None))
+    );
+
+    // Verify unsupported sync paths return InvalidData for both Upsert and Delete.
+    for unsupported in [
+        "default-user/unknown/foo.json",
+        "default-user/characters/Alice/happy.png",
+        "../escape.json",
+        "default-user/chats/.hidden/chat.jsonl",
+    ] {
+        let del_err = apply_single_delete(&projection, unsupported)
+            .expect_err(&format!("unsupported delete {unsupported} must fail"));
+        assert!(
+            matches!(del_err, DomainError::InvalidData(_)),
+            "delete {unsupported}: {del_err:?}"
+        );
+        let upsert_err = apply_single_upsert(&projection, unsupported, b"{}", 2_000)
+            .expect_err(&format!("unsupported upsert {unsupported} must fail"));
+        assert!(
+            matches!(upsert_err, DomainError::InvalidData(_)),
+            "upsert {unsupported}: {upsert_err:?}"
+        );
+    }
+}

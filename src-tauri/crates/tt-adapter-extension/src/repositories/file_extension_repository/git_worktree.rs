@@ -1375,4 +1375,529 @@ mod tests {
             "unrestored entry must remain intact in backup_dir"
         );
     }
+
+    #[test]
+    fn rollback_moved_entries_restores_entries_and_reports_conflicts() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let backup_dir = temp.path().join("backup");
+        let workdir = temp.path().join("workdir");
+        fs::create_dir_all(backup_dir.join("sub")).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        fs::write(backup_dir.join("a.txt"), b"alpha").unwrap();
+        fs::write(backup_dir.join("sub/b.txt"), b"beta").unwrap();
+
+        let moved = vec![
+            std::ffi::OsString::from("a.txt"),
+            std::ffi::OsString::from("sub"),
+        ];
+        assert!(rollback_moved_entries(&backup_dir, &workdir, &moved));
+        assert_eq!(fs::read(workdir.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(workdir.join("sub/b.txt")).unwrap(), b"beta");
+        assert!(!backup_dir.join("a.txt").exists());
+        assert!(!backup_dir.join("sub").exists());
+
+        // Partial rollback conflict returns false and preserves the conflicting entry in backup.
+        fs::write(backup_dir.join("ok.txt"), b"ok").unwrap();
+        fs::write(backup_dir.join("collide"), b"original").unwrap();
+        fs::create_dir_all(workdir.join("collide")).unwrap();
+        fs::write(workdir.join("collide/blocker.txt"), b"blocker").unwrap();
+
+        let moved_conflict = vec![
+            std::ffi::OsString::from("ok.txt"),
+            std::ffi::OsString::from("collide"),
+        ];
+        assert!(!rollback_moved_entries(
+            &backup_dir,
+            &workdir,
+            &moved_conflict
+        ));
+        assert_eq!(fs::read(workdir.join("ok.txt")).unwrap(), b"ok");
+        assert_eq!(fs::read(backup_dir.join("collide")).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_payload_to_backup_rolls_back_moved_entries_when_midway_rename_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreModeGuard {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreModeGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+
+        // Probe whether the current user/filesystem enforces EACCES on cross-parent rename of
+        // a 0o555 directory (e.g. non-root macOS/Linux; root bypasses mode bits).
+        let probe_src = temp.path().join("probe-src");
+        let probe_dst = temp.path().join("probe-dst");
+        let probe_ro = probe_src.join("ro");
+        fs::create_dir_all(&probe_ro).unwrap();
+        fs::create_dir_all(&probe_dst).unwrap();
+        fs::set_permissions(&probe_ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe_result = fs::rename(&probe_ro, probe_dst.join("ro"));
+        let _ = fs::set_permissions(&probe_ro, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(probe_dst.join("ro"), fs::Permissions::from_mode(0o755));
+        if probe_result.is_ok() {
+            // Running with elevated privileges that bypass POSIX directory write bits.
+            return;
+        }
+
+        let parent = temp.path().join("extensions");
+        let workdir = parent.join("demo");
+        fs::create_dir_all(workdir.join(".git")).unwrap();
+        fs::write(workdir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(workdir.join("alpha.txt"), b"alpha").unwrap();
+        fs::write(workdir.join("beta.txt"), b"beta").unwrap();
+        fs::create_dir_all(workdir.join("dir_one")).unwrap();
+        fs::write(workdir.join("dir_one/one.txt"), b"one").unwrap();
+        fs::create_dir_all(workdir.join("dir_two")).unwrap();
+        fs::write(workdir.join("dir_two/two.txt"), b"two").unwrap();
+
+        // Pick a subdirectory that appears strictly AFTER at least one non-.git entry in OS
+        // `read_dir` order so at least one entry is moved before the read-only rename fails.
+        let ordered: Vec<_> = fs::read_dir(&workdir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != ".git")
+            .collect();
+        let locked_dir = ordered
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(idx, entry)| *idx >= 1 && entry.path().is_dir())
+            .map(|(_, entry)| entry.path())
+            .expect("at least one subdirectory appears after another payload entry");
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = RestoreModeGuard {
+            path: locked_dir,
+            mode: 0o755,
+        };
+
+        let err = move_payload_to_backup(&workdir)
+            .expect_err("mid-way rename failure must abort backup and roll back");
+        drop(guard);
+
+        assert!(matches!(err, DomainError::InternalError(_)));
+        assert_eq!(fs::read(workdir.join("alpha.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(workdir.join("beta.txt")).unwrap(), b"beta");
+        assert_eq!(fs::read(workdir.join("dir_one/one.txt")).unwrap(), b"one");
+        assert_eq!(fs::read(workdir.join("dir_two/two.txt")).unwrap(), b"two");
+        assert_eq!(
+            fs::read(workdir.join(".git/HEAD")).unwrap(),
+            b"ref: refs/heads/main\n"
+        );
+
+        let leftover_backups: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp-extension-backup-")
+            })
+            .collect();
+        assert!(
+            leftover_backups.is_empty(),
+            "clean mid-way backup rollback must remove temp backup dir"
+        );
+    }
+
+    #[test]
+    fn has_standard_embedded_git_rejects_git_file_and_symlink() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert!(!has_standard_embedded_git(&plain).unwrap());
+
+        let standard = temp.path().join("standard");
+        fs::create_dir_all(standard.join(".git")).unwrap();
+        assert!(has_standard_embedded_git(&standard).unwrap());
+
+        let git_file = temp.path().join("git-file");
+        fs::create_dir_all(&git_file).unwrap();
+        fs::write(git_file.join(".git"), b"gitdir: ../external.git\n").unwrap();
+        let err =
+            has_standard_embedded_git(&git_file).expect_err(".git regular file must be rejected");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        #[cfg(unix)]
+        {
+            let real_git_dir = temp.path().join("external-git-dir");
+            fs::create_dir_all(&real_git_dir).unwrap();
+            let symlinked = temp.path().join("symlinked-git");
+            fs::create_dir_all(&symlinked).unwrap();
+            std::os::unix::fs::symlink(&real_git_dir, symlinked.join(".git")).unwrap();
+            let err = has_standard_embedded_git(&symlinked)
+                .expect_err(".git symlink must be rejected even when targeting a real dir");
+            assert!(matches!(err, DomainError::InvalidData(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_payload_removes_unix_symlinked_directory_without_deleting_target_contents() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let workdir = temp.path().join("ext");
+        let outside_top = temp.path().join("outside-top");
+        let outside_nested = temp.path().join("outside-nested");
+        fs::create_dir_all(workdir.join(".git")).unwrap();
+        fs::create_dir_all(workdir.join("nested")).unwrap();
+        fs::create_dir_all(&outside_top).unwrap();
+        fs::create_dir_all(&outside_nested).unwrap();
+
+        fs::write(workdir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(workdir.join("regular.txt"), b"remove-me").unwrap();
+        fs::write(workdir.join("nested/sub.txt"), b"remove-sub").unwrap();
+        fs::write(outside_top.join("important.txt"), b"keep-top").unwrap();
+        fs::write(outside_nested.join("important.txt"), b"keep-nested").unwrap();
+
+        let top_link = workdir.join("linked-dir");
+        let nested_link = workdir.join("nested/inner-link");
+        std::os::unix::fs::symlink(&outside_top, &top_link).unwrap();
+        std::os::unix::fs::symlink(&outside_nested, &nested_link).unwrap();
+
+        clear_payload(&workdir).expect("clear payload");
+
+        assert_eq!(
+            fs::read(workdir.join(".git/HEAD")).unwrap(),
+            b"ref: refs/heads/main\n"
+        );
+        assert!(fs::symlink_metadata(&top_link).is_err());
+        assert!(!workdir.join("regular.txt").exists());
+        assert!(!workdir.join("nested").exists());
+        assert_eq!(
+            fs::read(outside_top.join("important.txt")).unwrap(),
+            b"keep-top"
+        );
+        assert_eq!(
+            fs::read(outside_nested.join("important.txt")).unwrap(),
+            b"keep-nested"
+        );
+    }
+
+    #[test]
+    fn prepare_candidate_rejects_missing_corrupt_and_symlink_manifest() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let repo = init_embedded(temp.path()).expect("init repository");
+
+        // 1. Missing manifest.json
+        let missing_manifest = write_commit(
+            &repo,
+            vec![blob_entry(
+                &repo,
+                "payload.txt",
+                b"hello",
+                gix::objs::tree::EntryKind::Blob,
+            )],
+        );
+        let err = prepare_candidate(&repo, missing_manifest)
+            .err()
+            .expect("missing manifest must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("missing"), "got: {err}");
+
+        // 2. Corrupt JSON syntax in manifest.json
+        let corrupt_json = write_commit(
+            &repo,
+            vec![blob_entry(
+                &repo,
+                MANIFEST_PATH,
+                b"{not valid json",
+                gix::objs::tree::EntryKind::Blob,
+            )],
+        );
+        let err = prepare_candidate(&repo, corrupt_json)
+            .err()
+            .expect("corrupt JSON manifest must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        // 3. Valid JSON that is not an object
+        let non_object_json = write_commit(
+            &repo,
+            vec![blob_entry(
+                &repo,
+                MANIFEST_PATH,
+                b"[1, 2, 3]",
+                gix::objs::tree::EntryKind::Blob,
+            )],
+        );
+        let err = prepare_candidate(&repo, non_object_json)
+            .err()
+            .expect("non-object JSON manifest must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        // 4. Symlink manifest.json
+        let symlink_manifest = write_commit(
+            &repo,
+            vec![
+                blob_entry(
+                    &repo,
+                    "real-manifest.json",
+                    br#"{"display_name":"Fixture","version":"1.0.0","author":"Test"}"#,
+                    gix::objs::tree::EntryKind::Blob,
+                ),
+                blob_entry(
+                    &repo,
+                    MANIFEST_PATH,
+                    b"real-manifest.json",
+                    gix::objs::tree::EntryKind::Link,
+                ),
+            ],
+        );
+        let err = prepare_candidate(&repo, symlink_manifest)
+            .err()
+            .expect("symlink manifest.json must be rejected");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("regular file"), "got: {err}");
+
+        // 5. Directory (tree) at manifest.json
+        let empty_tree = repo
+            .write_object(&gix::objs::Tree {
+                entries: Vec::new(),
+            })
+            .expect("write empty tree")
+            .detach();
+        let tree_manifest = write_commit(
+            &repo,
+            vec![gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Tree.into(),
+                filename: MANIFEST_PATH.into(),
+                oid: empty_tree,
+            }],
+        );
+        let err = prepare_candidate(&repo, tree_manifest)
+            .err()
+            .expect("directory manifest.json must be rejected");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("regular file"), "got: {err}");
+    }
+
+    #[test]
+    fn read_managed_state_rejects_anomalous_head_and_remote_configurations() {
+        let make_repo_with_commit = |root: &Path| {
+            fs::create_dir_all(root).unwrap();
+            let repo = init_embedded(root).expect("init embedded");
+            let commit = write_commit(
+                &repo,
+                vec![blob_entry(
+                    &repo,
+                    MANIFEST_PATH,
+                    br#"{"display_name":"Fixture","version":"1.0.0","author":"Test"}"#,
+                    gix::objs::tree::EntryKind::Blob,
+                )],
+            );
+            (repo, commit)
+        };
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+
+        // 1. Unborn HEAD
+        let unborn_dir = temp.path().join("unborn");
+        fs::create_dir_all(&unborn_dir).unwrap();
+        let unborn_repo = init_embedded(&unborn_dir).unwrap();
+        let err = read_managed_state(&unborn_repo).expect_err("unborn HEAD must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("unborn"), "got: {err}");
+
+        // 2. Symbolic HEAD pointing outside refs/heads/
+        let sym_tag_dir = temp.path().join("sym-tag");
+        let (sym_tag_repo, commit) = make_repo_with_commit(&sym_tag_dir);
+        apply_ref_edits(
+            &sym_tag_repo,
+            [
+                ref_edit(
+                    "refs/tags/v1",
+                    Target::Object(commit),
+                    PreviousValue::Any,
+                    "create tag ref",
+                )
+                .unwrap(),
+                ref_edit(
+                    "HEAD",
+                    Target::Symbolic("refs/tags/v1".try_into().unwrap()),
+                    PreviousValue::Any,
+                    "point HEAD to tag",
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let err = read_managed_state(&sym_tag_repo).expect_err("non-branch HEAD must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("local branch"), "got: {err}");
+
+        // 3. Branch with no fetch remote
+        let no_remote_dir = temp.path().join("no-remote");
+        let (no_remote_repo, commit) = make_repo_with_commit(&no_remote_dir);
+        finalize_install_ref(
+            &no_remote_repo,
+            &ManagedRef::branch("main").unwrap(),
+            commit,
+        )
+        .unwrap();
+        let err = read_managed_state(&no_remote_repo).expect_err("missing fetch remote must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("no fetch remote"), "got: {err}");
+
+        // 4. Branch tracking non-origin remote
+        let non_origin_dir = temp.path().join("non-origin");
+        let (non_origin_repo, commit) = make_repo_with_commit(&non_origin_dir);
+        finalize_install_ref(
+            &non_origin_repo,
+            &ManagedRef::branch("main").unwrap(),
+            commit,
+        )
+        .unwrap();
+        update_config(&non_origin_repo, |config| {
+            set_config(
+                config,
+                "remote",
+                Some("upstream"),
+                "url",
+                "https://git.example.test/org/repo.git",
+            )?;
+            set_config(config, "branch", Some("main"), "remote", "upstream")?;
+            set_config(config, "branch", Some("main"), "merge", "refs/heads/main")
+        })
+        .unwrap();
+        let reopened = super::super::git_remote::open_embedded(&non_origin_dir).unwrap();
+        let err = read_managed_state(&reopened).expect_err("non-origin remote must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("origin"), "got: {err}");
+
+        // 5. Branch missing upstream merge ref
+        let no_merge_dir = temp.path().join("no-merge");
+        let (no_merge_repo, commit) = make_repo_with_commit(&no_merge_dir);
+        finalize_install_ref(&no_merge_repo, &ManagedRef::branch("main").unwrap(), commit).unwrap();
+        update_config(&no_merge_repo, |config| {
+            set_config(
+                config,
+                "remote",
+                Some(ORIGIN),
+                "url",
+                "https://git.example.test/org/repo.git",
+            )?;
+            set_config(config, "branch", Some("main"), "remote", ORIGIN)
+        })
+        .unwrap();
+        let reopened = super::super::git_remote::open_embedded(&no_merge_dir).unwrap();
+        let err = read_managed_state(&reopened).expect_err("missing merge ref must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("upstream merge ref"), "got: {err}");
+
+        // 6. Branch name mismatching upstream origin branch
+        let mismatch_dir = temp.path().join("branch-mismatch");
+        let (mismatch_repo, commit) = make_repo_with_commit(&mismatch_dir);
+        finalize_install_ref(
+            &mismatch_repo,
+            &ManagedRef::branch("local-branch").unwrap(),
+            commit,
+        )
+        .unwrap();
+        update_config(&mismatch_repo, |config| {
+            set_config(
+                config,
+                "remote",
+                Some(ORIGIN),
+                "url",
+                "https://git.example.test/org/repo.git",
+            )?;
+            set_config(config, "branch", Some("local-branch"), "remote", ORIGIN)?;
+            set_config(
+                config,
+                "branch",
+                Some("local-branch"),
+                "merge",
+                "refs/heads/main",
+            )
+        })
+        .unwrap();
+        let reopened = super::super::git_remote::open_embedded(&mismatch_dir).unwrap();
+        let err = read_managed_state(&reopened).expect_err("mismatched local branch must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("must match"), "got: {err}");
+
+        // 7. Invalid remote URL scheme (SSH / non-HTTP)
+        let bad_url_dir = temp.path().join("bad-remote-url");
+        let (bad_url_repo, commit) = make_repo_with_commit(&bad_url_dir);
+        configure_install(
+            &bad_url_repo,
+            "git@github.com:org/repo.git",
+            &ManagedRef::branch("main").unwrap(),
+        )
+        .unwrap();
+        finalize_install_ref(&bad_url_repo, &ManagedRef::branch("main").unwrap(), commit).unwrap();
+        let reopened = super::super::git_remote::open_embedded(&bad_url_dir).unwrap();
+        let err = read_managed_state(&reopened).expect_err("disallowed remote URL must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        // 8. Detached HEAD with no exact tag fetch refspec
+        let detached_no_tag_dir = temp.path().join("detached-no-tag");
+        let (detached_no_tag_repo, commit) = make_repo_with_commit(&detached_no_tag_dir);
+        configure_install(
+            &detached_no_tag_repo,
+            "https://git.example.test/org/repo.git",
+            &ManagedRef::branch("main").unwrap(),
+        )
+        .unwrap();
+        finalize_install_ref(
+            &detached_no_tag_repo,
+            &ManagedRef::tag("v1").unwrap(),
+            commit,
+        )
+        .unwrap();
+        let reopened = super::super::git_remote::open_embedded(&detached_no_tag_dir).unwrap();
+        let err =
+            read_managed_state(&reopened).expect_err("detached HEAD without tag refspec must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(
+            err.to_string().contains("no exact tag fetch refspec"),
+            "got: {err}"
+        );
+
+        // 9. Detached HEAD with ambiguous tag fetch refspecs
+        let ambiguous_tag_dir = temp.path().join("detached-ambiguous-tag");
+        let (ambiguous_tag_repo, commit) = make_repo_with_commit(&ambiguous_tag_dir);
+        configure_install(
+            &ambiguous_tag_repo,
+            "https://git.example.test/org/repo.git",
+            &ManagedRef::tag("v1").unwrap(),
+        )
+        .unwrap();
+        finalize_install_ref(&ambiguous_tag_repo, &ManagedRef::tag("v1").unwrap(), commit).unwrap();
+        let config_path = ambiguous_tag_dir.join(".git/config");
+        let mut raw_config = fs::read_to_string(&config_path).unwrap();
+        raw_config.push_str("\tfetch = +refs/tags/v2:refs/tags/v2\n");
+        fs::write(&config_path, raw_config).unwrap();
+        let reopened = super::super::git_remote::open_embedded(&ambiguous_tag_dir).unwrap();
+        let err =
+            read_managed_state(&reopened).expect_err("ambiguous detached tag refspecs must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+        assert!(err.to_string().contains("ambiguous"), "got: {err}");
+
+        // 10. Positive baseline: detached HEAD with exact single tag fetch refspec succeeds
+        let valid_tag_dir = temp.path().join("detached-valid-tag");
+        let (valid_tag_repo, commit) = make_repo_with_commit(&valid_tag_dir);
+        let tag_ref = ManagedRef::tag("v1.0.0").unwrap();
+        configure_install(
+            &valid_tag_repo,
+            "https://git.example.test/org/repo.git",
+            &tag_ref,
+        )
+        .unwrap();
+        finalize_install_ref(&valid_tag_repo, &tag_ref, commit).unwrap();
+        let reopened = super::super::git_remote::open_embedded(&valid_tag_dir).unwrap();
+        let state = read_managed_state(&reopened).expect("valid detached tag state");
+        assert_eq!(state.selected, tag_ref);
+        assert_eq!(state.deployed, commit);
+    }
 }

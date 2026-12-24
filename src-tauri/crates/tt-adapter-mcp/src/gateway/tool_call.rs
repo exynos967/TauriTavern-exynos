@@ -286,3 +286,144 @@ fn project_tool_result(result: rmcp::model::CallToolResult) -> McpToolCallResult
         diagnostics,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::any::TypeId;
+
+    use rmcp::model::{
+        CallToolResult, ContentBlock, CreateTaskResult, EmptyObject, InputRequiredResult,
+        MetaObject, Resource, ResourceContents, ServerResult, Task, TaskStatus,
+    };
+    use rmcp::service::ServiceError;
+    use rmcp::transport::DynamicTransportError;
+    use rmcp::transport::streamable_http_client::{InsufficientScopeError, StreamableHttpError};
+    use serde_json::{Map, json};
+
+    use tt_ports::mcp::{
+        McpCallDiagnostic, McpCallOutcome, McpKnownResponse, McpRejection, McpUnsupportedResponse,
+    };
+
+    use super::{map_call_response, project_tool_result};
+
+    #[test]
+    fn map_call_response_maps_input_required_task_other_and_403_insufficient_scope() {
+        let input_required = map_call_response(Ok(ServerResult::InputRequiredResult(
+            InputRequiredResult::from_request_state("opaque-state"),
+        )));
+        assert_eq!(
+            input_required,
+            McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
+                response_type: "input_required".to_string(),
+                message:
+                    "The server requested additional input; TauriTavern did not continue the call"
+                        .to_string(),
+            }))
+        );
+
+        let task = map_call_response(Ok(ServerResult::CreateTaskResult(CreateTaskResult::new(
+            Task::new(
+                "task-42",
+                TaskStatus::Working,
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            ),
+        ))));
+        assert_eq!(
+            task,
+            McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
+                response_type: "task".to_string(),
+                message: "The server created a task; TauriTavern did not poll or continue it"
+                    .to_string(),
+            }))
+        );
+
+        let other = map_call_response(Ok(ServerResult::EmptyResult(EmptyObject {})));
+        assert_eq!(
+            other,
+            McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
+                response_type: "other".to_string(),
+                message: "The server returned a response type that TauriTavern does not support"
+                    .to_string(),
+            }))
+        );
+
+        let insufficient_scope_err =
+            ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "streamable-http",
+                TypeId::of::<StreamableHttpError<reqwest::Error>>(),
+                Box::new(StreamableHttpError::<reqwest::Error>::InsufficientScope(
+                    InsufficientScopeError::new(
+                        "Bearer error=\"insufficient_scope\", scope=\"tools:write\"".to_string(),
+                        Some("tools:write".to_string()),
+                    ),
+                )),
+            ));
+        assert_eq!(
+            map_call_response(Err(insufficient_scope_err)),
+            McpCallOutcome::KnownResponse(McpKnownResponse::Rejected(McpRejection {
+                http_status: 403,
+                retry_after: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn project_tool_result_reports_exact_diagnostics_for_audio_resources_links_and_meta() {
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::audio("UklGRg==", "audio/wav"),
+            ContentBlock::resource(ResourceContents::text("hello world", "file:///note.txt")),
+            ContentBlock::resource(ResourceContents::blob("AQIDBA==", "file:///blob.bin")),
+            ContentBlock::resource_link(
+                Resource::new("file:///sized.bin", "sized.bin").with_size(512),
+            ),
+            ContentBlock::resource_link(Resource::new("file:///unsized.bin", "unsized.bin")),
+        ]);
+        result.meta = Some(MetaObject(Map::from_iter([(
+            "trace".to_string(),
+            json!("t-1"),
+        )])));
+
+        let projected = project_tool_result(result);
+        assert!(projected.text.is_empty());
+        assert!(projected.images.is_empty());
+        assert_eq!(
+            projected.diagnostics,
+            vec![
+                McpCallDiagnostic {
+                    code: "mcp.call_content_unsupported".to_string(),
+                    message: "Audio content (audio/wav, 8 encoded bytes) is not supported"
+                        .to_string(),
+                    content_index: Some(0),
+                },
+                McpCallDiagnostic {
+                    code: "mcp.call_content_unsupported".to_string(),
+                    message: "Embedded resource content (11 encoded bytes) is not supported"
+                        .to_string(),
+                    content_index: Some(1),
+                },
+                McpCallDiagnostic {
+                    code: "mcp.call_content_unsupported".to_string(),
+                    message: "Embedded resource content (8 encoded bytes) is not supported"
+                        .to_string(),
+                    content_index: Some(2),
+                },
+                McpCallDiagnostic {
+                    code: "mcp.call_content_unsupported".to_string(),
+                    message: "Resource link (512 bytes) is not supported".to_string(),
+                    content_index: Some(3),
+                },
+                McpCallDiagnostic {
+                    code: "mcp.call_content_unsupported".to_string(),
+                    message: "Resource link content is not supported".to_string(),
+                    content_index: Some(4),
+                },
+                McpCallDiagnostic {
+                    code: "mcp.call_metadata_unsupported".to_string(),
+                    message: "Result metadata is not supported".to_string(),
+                    content_index: None,
+                },
+            ]
+        );
+    }
+}

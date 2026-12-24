@@ -81,3 +81,149 @@ pub(super) fn ensure_module_path(path: &str) -> std::result::Result<(), String> 
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tt_adapter_quickjs::rquickjs::loader::Loader;
+    use tt_adapter_quickjs::{QuickJsSandbox, SandboxInterrupt, SandboxLimits, format_exception};
+
+    use super::*;
+
+    struct RejectAllLoader;
+
+    impl Loader for RejectAllLoader {
+        fn load<'js>(
+            &mut self,
+            _ctx: &Ctx<'js>,
+            name: &str,
+            _attributes: Option<ImportAttributes<'js>>,
+        ) -> Result<Module<'js>> {
+            Err(Error::new_loading_message(name, "loader should not run"))
+        }
+    }
+
+    #[test]
+    fn resolver_rejects_bare_specifiers_remote_urls_invalid_extensions_and_drive_letters() {
+        let sandbox = QuickJsSandbox::new(SandboxLimits::default(), SandboxInterrupt::new())
+            .expect("sandbox");
+        let context = sandbox.new_full_context().expect("context");
+
+        context.with(|ctx| {
+            let mut resolver = ModuleResolver;
+
+            // Valid built-in and workspace .js/.mjs modules resolve cleanly.
+            assert_eq!(
+                resolver
+                    .resolve(&ctx, "/scratch/main.js", RUNTIME_MODULE, None)
+                    .unwrap(),
+                RUNTIME_MODULE
+            );
+            assert_eq!(
+                resolver
+                    .resolve(&ctx, "/scratch/main.js", "@tauritavern/kit/dayjs", None)
+                    .unwrap(),
+                "@tauritavern/kit/dayjs"
+            );
+            assert_eq!(
+                resolver
+                    .resolve(&ctx, "/scratch/main.js", "./helper.js", None)
+                    .unwrap(),
+                "/scratch/helper.js"
+            );
+            assert_eq!(
+                resolver
+                    .resolve(&ctx, "/scratch/sub/main.js", "../lib/util.mjs", None)
+                    .unwrap(),
+                "/scratch/lib/util.mjs"
+            );
+            assert_eq!(
+                resolver
+                    .resolve(&ctx, "/output/main.js", "/scratch/abs.js", None)
+                    .unwrap(),
+                "/scratch/abs.js"
+            );
+
+            // Bare specifiers and remote URLs are rejected.
+            for specifier in [
+                "fs",
+                "node:fs",
+                "lodash",
+                "https://evil.example/mod.js",
+                "http://127.0.0.1/mod.js",
+                "file:///etc/passwd",
+                "data:text/javascript,export default 1",
+            ] {
+                let err = resolver
+                    .resolve(&ctx, "/scratch/main.js", specifier, None)
+                    .expect_err(specifier);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("This module is not available"),
+                    "specifier={specifier}, err={msg}"
+                );
+            }
+
+            // Non-.js/.mjs extensions are rejected.
+            for specifier in [
+                "./script.ts",
+                "./data.json",
+                "/scratch/readme.txt",
+                "./noext",
+                "/scratch/legacy.cjs",
+            ] {
+                let err = resolver
+                    .resolve(&ctx, "/scratch/main.js", specifier, None)
+                    .expect_err(specifier);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("must be an explicit .js or .mjs module path"),
+                    "specifier={specifier}, err={msg}"
+                );
+            }
+
+            // Drive-letter, backslash, and NUL paths are rejected.
+            for specifier in [
+                "C:/Windows/mod.js",
+                "C:\\Windows\\mod.js",
+                "/C:/Windows/mod.js",
+                "./../C:/Windows/mod.js",
+                "./a\\b.js",
+                "/scratch/a\0b.js",
+            ] {
+                assert!(
+                    resolver
+                        .resolve(&ctx, "/scratch/main.js", specifier, None)
+                        .is_err(),
+                    "specifier `{specifier}` must be rejected"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn resolver_rejects_import_attributes_during_module_evaluation() {
+        for source in [
+            "import data from './data.js' with { type: 'json' }; console.log(data);",
+            "import rt from '@tauritavern/runtime' with { type: 'json' }; console.log(rt);",
+        ] {
+            let sandbox = QuickJsSandbox::new(SandboxLimits::default(), SandboxInterrupt::new())
+                .expect("sandbox");
+            sandbox
+                .runtime()
+                .set_loader(ModuleResolver, RejectAllLoader);
+            let context = sandbox.new_full_context().expect("context");
+
+            let message = context.with(|ctx| {
+                let err = Module::declare(ctx.clone(), "/scratch/entry.js", source)
+                    .and_then(|module| module.eval().map(|(_, promise)| promise))
+                    .and_then(|promise| promise.finish::<tt_adapter_quickjs::rquickjs::Value>())
+                    .expect_err("import attributes must be rejected");
+                format_exception(&ctx, &err)
+            });
+            assert!(
+                message.contains("Import attributes are not supported"),
+                "source={source}, message={message}"
+            );
+        }
+    }
+}

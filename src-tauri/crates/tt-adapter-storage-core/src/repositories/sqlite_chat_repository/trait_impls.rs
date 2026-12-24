@@ -1623,4 +1623,594 @@ mod tests {
         .unwrap();
         assert_eq!(rev4, 4);
     }
+
+    #[tokio::test]
+    async fn chat_store_update_rename_delete_list_and_shared_integrity_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        let shared_chat = concat!(
+            r#"{"user_name":"You","character_name":"Shared","chat_metadata":{"integrity":"iso-shared"}}"#,
+            "\n",
+            r#"{"name":"You","is_user":true,"mes":"hello","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        for char_name in ["Alice", "Bob"] {
+            commit_bytes(
+                &repo,
+                ChatTarget::Character {
+                    character_id: char_name.to_string(),
+                    file_name: "c1".to_string(),
+                },
+                ChatCommitOperation::Payload {
+                    force: false,
+                    cold_source: None,
+                },
+                shared_chat.as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Object + object update merges keys; non-object patch replaces; existing non-object replaced by object.
+        repo.set_character_chat_store_json("Alice", "c1", "ns", "cfg", r#"{"a":1,"keep":"yes"}"#)
+            .await
+            .unwrap();
+        repo.set_character_chat_store_json("Bob", "c1", "ns", "cfg", r#"{"a":99,"bob":true}"#)
+            .await
+            .unwrap();
+
+        repo.update_character_chat_store_json("Alice", "c1", "ns", "cfg", r#"{"a":2,"b":3}"#)
+            .await
+            .unwrap();
+        let merged: Value = serde_json::from_str(
+            repo.get_character_chat_store_json("Alice", "c1", "ns", "cfg")
+                .await
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+        assert_eq!(merged, serde_json::json!({"a": 2, "keep": "yes", "b": 3}));
+        // Bob sharing identical integrity is completely unaffected.
+        assert_eq!(
+            repo.get_character_chat_store_json("Bob", "c1", "ns", "cfg")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"a":99,"bob":true}"#
+        );
+
+        // Non-object patch replaces object cleanly, and object patch replaces non-object cleanly.
+        repo.update_character_chat_store_json("Alice", "c1", "ns", "cfg", r#"[10,20]"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_character_chat_store_json("Alice", "c1", "ns", "cfg")
+                .await
+                .unwrap()
+                .get(),
+            "[10,20]"
+        );
+        repo.update_character_chat_store_json("Alice", "c1", "ns", "cfg", r#"{"reset":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_character_chat_store_json("Alice", "c1", "ns", "cfg")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"reset":true}"#
+        );
+
+        // Invalid JSON rejected without mutating existing value.
+        let bad_json = repo
+            .update_character_chat_store_json("Alice", "c1", "ns", "cfg", "{invalid")
+            .await
+            .expect_err("invalid patch JSON must fail");
+        assert!(matches!(bad_json, DomainError::InvalidData(_)));
+        assert_eq!(
+            repo.get_character_chat_store_json("Alice", "c1", "ns", "cfg")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"reset":true}"#
+        );
+
+        // Rename: conflict, missing source, self-rename no-op, happy path.
+        repo.set_character_chat_store_json("Alice", "c1", "ns", "other", r#"{"x":1}"#)
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.rename_character_chat_store_key("Alice", "c1", "ns", "cfg", "other")
+                .await,
+            Err(DomainError::InvalidData(_))
+        ));
+        assert!(matches!(
+            repo.rename_character_chat_store_key("Alice", "c1", "ns", "missing", "fresh")
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
+        repo.rename_character_chat_store_key("Alice", "c1", "ns", "cfg", "cfg")
+            .await
+            .expect("self-rename is no-op");
+        repo.rename_character_chat_store_key("Alice", "c1", "ns", "cfg", "alpha")
+            .await
+            .unwrap();
+
+        // List returns sorted keys isolated per character.
+        assert_eq!(
+            repo.list_character_chat_store_keys("Alice", "c1", "ns")
+                .await
+                .unwrap(),
+            vec!["alpha", "other"]
+        );
+        assert_eq!(
+            repo.list_character_chat_store_keys("Bob", "c1", "ns")
+                .await
+                .unwrap(),
+            vec!["cfg"]
+        );
+
+        // Delete removes Alice's key only and returns NotFound when absent.
+        repo.delete_character_chat_store_json("Alice", "c1", "ns", "alpha")
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.delete_character_chat_store_json("Alice", "c1", "ns", "alpha")
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
+        assert_eq!(
+            repo.list_character_chat_store_keys("Bob", "c1", "ns")
+                .await
+                .unwrap(),
+            vec!["cfg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn import_character_chat_file_handles_multi_chat_json_bom_jsonl_collisions_and_rollback()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        // 1. Multi-chat Character.AI JSON imports 2 chats atomically.
+        let cai_path = temp.path().join("cai.json");
+        let cai_json = serde_json::json!({
+            "histories": {
+                "histories": [
+                    { "msgs": [{ "src": { "is_human": true }, "text": "History one" }] },
+                    { "msgs": [{ "src": { "is_human": false }, "text": "History two" }] }
+                ]
+            }
+        });
+        std::fs::write(&cai_path, cai_json.to_string()).unwrap();
+
+        let created_cai = repo
+            .import_chat_payload("Alice", "Alice", "You", &cai_path, "json")
+            .await
+            .expect("multi-chat CAI import succeeds");
+        assert_eq!(created_cai.len(), 2);
+        assert_ne!(created_cai[0], created_cai[1]);
+        let r0 = repo
+            .read_character_chat_messages("Alice", &created_cai[0], &[0])
+            .await
+            .unwrap();
+        let r1 = repo
+            .read_character_chat_messages("Alice", &created_cai[1], &[0])
+            .await
+            .unwrap();
+        assert_eq!(r0.messages[0].text, "History one");
+        assert_eq!(r1.messages[0].text, "History two");
+
+        // 2. JSONL with leading UTF-8 BOM imports cleanly.
+        let bom_path = temp.path().join("bom.jsonl");
+        let bom_content = "\u{feff}{\"user_name\":\"You\",\"character_name\":\"Bob\",\"chat_metadata\":{\"integrity\":\"bom-1\"}}\n{\"name\":\"Bob\",\"is_user\":false,\"mes\":\"BOM greeting\"}\n";
+        std::fs::write(&bom_path, bom_content).unwrap();
+        let created_bom = repo
+            .import_chat_payload("Bob", "Bob", "You", &bom_path, "jsonl")
+            .await
+            .expect("BOM JSONL import succeeds");
+        assert_eq!(created_bom.len(), 1);
+        assert_eq!(
+            repo.read_character_chat_messages("Bob", &created_bom[0], &[0])
+                .await
+                .unwrap()
+                .messages[0]
+                .text,
+            "BOM greeting"
+        );
+
+        // 3. Non-string chat_metadata.integrity is rejected with 0 chats inserted for Carol.
+        let bad_integ_path = temp.path().join("bad_integ.jsonl");
+        std::fs::write(
+            &bad_integ_path,
+            "{\"user_name\":\"You\",\"chat_metadata\":{\"integrity\":12345}}\n{\"name\":\"Carol\",\"mes\":\"nope\"}\n",
+        )
+        .unwrap();
+        let err_integ = repo
+            .import_chat_payload("Carol", "Carol", "You", &bad_integ_path, "jsonl")
+            .await
+            .expect_err("non-string integrity must fail");
+        assert!(matches!(err_integ, DomainError::InvalidData(_)));
+        assert!(
+            repo.list_chat_summaries(Some("Carol"), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. Valid header + corrupt message line rolls back transaction completely (0 rows inserted).
+        let bad_body_path = temp.path().join("bad_body.jsonl");
+        std::fs::write(
+            &bad_body_path,
+            "{\"user_name\":\"You\",\"chat_metadata\":{\"integrity\":\"rb-1\"}}\n{\"name\":\"Carol\",\"mes\":\"ok line\"}\n{corrupt message\n",
+        )
+        .unwrap();
+        let err_body = repo
+            .import_chat_payload("Carol", "Carol", "You", &bad_body_path, "jsonl")
+            .await
+            .expect_err("corrupt message body must fail and roll back");
+        assert!(matches!(err_body, DomainError::InvalidData(_)));
+        assert!(
+            repo.list_chat_summaries(Some("Carol"), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 5. Collision avoidance via next_unique_chat_stem.
+        let (s0, s1, s2) = lib
+            .with_tx(|tx| {
+                let valid_bytes = b"{\"chat_metadata\":{}}\n{\"name\":\"Dave\",\"mes\":\"m\"}\n";
+                let first = next_unique_chat_stem(tx, "character", "Dave", "session")?;
+                SqliteChatRepository::upsert_chat_bytes_in_tx(
+                    tx,
+                    "character",
+                    "Dave",
+                    &first,
+                    valid_bytes,
+                    true,
+                )?;
+                let second = next_unique_chat_stem(tx, "character", "Dave", "session")?;
+                SqliteChatRepository::upsert_chat_bytes_in_tx(
+                    tx,
+                    "character",
+                    "Dave",
+                    &second,
+                    valid_bytes,
+                    true,
+                )?;
+                let third = next_unique_chat_stem(tx, "character", "Dave", "session")?;
+                Ok((first, second, third))
+            })
+            .unwrap();
+        assert_eq!(s0, "session");
+        assert_eq!(s1, "session (1)");
+        assert_eq!(s2, "session (2)");
+    }
+
+    #[tokio::test]
+    async fn recent_summaries_pinned_quota_search_instr_and_role_filters() {
+        use tt_contracts::chat::{
+            ChatMessageRole, ChatMessageSearchFilters, ChatMessageSearchQuery,
+            FindLastMessageQuery, PinnedCharacterChat, PinnedGroupChat,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        // Seed 4 character chats with deterministic timestamps (oldest = 1000 .. newest = 4000)
+        // and distinct content to test pinned quota + 1-2 char INSTR search + multi-term AND.
+        let char_chats: [(&str, i64, &str); 4] = [
+            (
+                "c_oldest",
+                1000,
+                concat!(
+                    r#"{"user_name":"You","character_name":"Alice","chat_metadata":{}}"#,
+                    "\n",
+                    r#"{"name":"You","is_user":true,"mes":"dragon only message"}"#,
+                    "\n"
+                ),
+            ),
+            (
+                "c_second",
+                2000,
+                concat!(
+                    r#"{"user_name":"You","character_name":"Alice","chat_metadata":{}}"#,
+                    "\n",
+                    r#"{"name":"Alice","is_user":false,"mes":"emerald only message"}"#,
+                    "\n"
+                ),
+            ),
+            (
+                "c_third",
+                3000,
+                concat!(
+                    r#"{"user_name":"You","character_name":"Alice","chat_metadata":{}}"#,
+                    "\n",
+                    r#"{"name":"AI","is_user":false,"mes":"dragon meets emerald star"}"#,
+                    "\n"
+                ),
+            ),
+            (
+                "c_newest",
+                4000,
+                concat!(
+                    r#"{"user_name":"You","character_name":"Alice","chat_metadata":{}}"#,
+                    "\n",
+                    r#"{"name":"You","is_user":true,"mes":"simple latest entry"}"#,
+                    "\n",
+                    r#"{"name":"Alice","is_user":false,"mes":"assistant alpha reply","extra":{"tag":1}}"#,
+                    "\n",
+                    r#"{"name":"System","is_user":false,"is_system":true,"mes":"system alpha notice"}"#,
+                    "\n",
+                    r#"{"name":"Tool","is_user":false,"role":"tool","mes":"tool alpha output","custom_flag":true}"#,
+                    "\n",
+                    r#"{"name":"You","is_user":true,"mes":"user alpha question"}"#,
+                    "\n"
+                ),
+            ),
+        ];
+
+        for (stem, ts, body) in char_chats {
+            commit_bytes(
+                &repo,
+                ChatTarget::Character {
+                    character_id: "Alice".to_string(),
+                    file_name: stem.to_string(),
+                },
+                ChatCommitOperation::Payload {
+                    force: true,
+                    cold_source: None,
+                },
+                body.as_bytes(),
+            )
+            .await
+            .unwrap();
+            let stem_owned = stem.to_string();
+            lib.with_write(move |conn| {
+                conn.execute(
+                    "UPDATE chats SET updated_at_ms = ?1 WHERE kind = 'character' AND owner_key = 'Alice' AND file_name = ?2",
+                    params![ts, stem_owned],
+                )
+                .map_err(|e| map_sqlite_error("set updated_at_ms", e))?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // 1. Pinned character chats are always returned without consuming max_entries quota:
+        //    both when pinned is older than the quota window AND when pinned is the newest chat.
+        let pinned_oldest = [PinnedCharacterChat {
+            character_name: "Alice".to_string(),
+            file_name: "c_oldest.jsonl".to_string(),
+        }];
+        let recent_with_oldest = repo
+            .list_recent_chat_summaries(Some("Alice"), false, 2, &pinned_oldest)
+            .await
+            .unwrap();
+        let oldest_names: Vec<&str> = recent_with_oldest
+            .iter()
+            .map(|r| r.file_name.as_str())
+            .collect();
+        assert_eq!(
+            oldest_names,
+            vec!["c_newest.jsonl", "c_third.jsonl", "c_oldest.jsonl"]
+        );
+
+        let pinned_newest = [PinnedCharacterChat {
+            character_name: "Alice".to_string(),
+            file_name: "c_newest.jsonl".to_string(),
+        }];
+        let recent_with_newest = repo
+            .list_recent_chat_summaries(Some("Alice"), false, 2, &pinned_newest)
+            .await
+            .unwrap();
+        let newest_names: Vec<&str> = recent_with_newest
+            .iter()
+            .map(|r| r.file_name.as_str())
+            .collect();
+        assert_eq!(
+            newest_names,
+            vec!["c_newest.jsonl", "c_third.jsonl", "c_second.jsonl"]
+        );
+
+        // Even with max_entries = 0, pinned chat is still returned.
+        let recent_zero = repo
+            .list_recent_chat_summaries(Some("Alice"), false, 0, &pinned_oldest)
+            .await
+            .unwrap();
+        assert_eq!(recent_zero.len(), 1);
+        assert_eq!(recent_zero[0].file_name, "c_oldest.jsonl");
+
+        // Group recent summaries with pinned chat not consuming quota.
+        for (gid, ts) in [("g1", 1000i64), ("g2", 2000), ("g3", 3000)] {
+            commit_bytes(
+                &repo,
+                ChatTarget::Group {
+                    chat_id: gid.to_string(),
+                },
+                ChatCommitOperation::Payload {
+                    force: true,
+                    cold_source: None,
+                },
+                b"{\"chat_metadata\":{}}\n{\"name\":\"Bob\",\"mes\":\"hi\"}\n",
+            )
+            .await
+            .unwrap();
+            let gid_owned = gid.to_string();
+            lib.with_write(move |conn| {
+                conn.execute(
+                    "UPDATE chats SET updated_at_ms = ?1 WHERE kind = 'group' AND file_name = ?2",
+                    params![ts, gid_owned],
+                )
+                .map_err(|e| map_sqlite_error("set group updated_at_ms", e))?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let recent_groups = repo
+            .list_recent_group_chat_summaries(
+                None,
+                false,
+                1,
+                &[PinnedGroupChat {
+                    chat_id: "g1".to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+        let group_names: Vec<&str> = recent_groups.iter().map(|r| r.file_name.as_str()).collect();
+        assert_eq!(group_names, vec!["g3.jsonl", "g1.jsonl"]);
+
+        // 2. search_chats: 1-2 char INSTR path (matches name="AI" case-insensitively) & multi-term AND.
+        let short_hits = repo.search_chats("ai", Some("Alice")).await.unwrap();
+        assert_eq!(short_hits.len(), 1);
+        assert_eq!(short_hits[0].file_name, "c_third.jsonl");
+
+        let and_hits = repo
+            .search_chats("dragon emerald", Some("Alice"))
+            .await
+            .unwrap();
+        assert_eq!(and_hits.len(), 1);
+        assert_eq!(and_hits[0].file_name, "c_third.jsonl");
+
+        let mixed_and_hits = repo.search_chats("ai dragon", Some("Alice")).await.unwrap();
+        assert_eq!(mixed_and_hits.len(), 1);
+        assert_eq!(mixed_and_hits[0].file_name, "c_third.jsonl");
+
+        let disjoint_hits = repo
+            .search_chats("dragon simple", Some("Alice"))
+            .await
+            .unwrap();
+        assert!(disjoint_hits.is_empty());
+
+        // 3. find_last_message role filter (plus top-level/extra key filters & invalid scan_limit=0).
+        let last_assistant = repo
+            .find_last_character_chat_message(
+                "Alice",
+                "c_newest",
+                FindLastMessageQuery {
+                    role: Some(ChatMessageRole::Assistant),
+                    has_top_level_keys: None,
+                    has_extra_keys: Some(vec!["tag".to_string()]),
+                    scan_limit: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("assistant message found");
+        assert_eq!(last_assistant.index, 1);
+
+        let last_system = repo
+            .find_last_character_chat_message(
+                "Alice",
+                "c_newest",
+                FindLastMessageQuery {
+                    role: Some(ChatMessageRole::System),
+                    has_top_level_keys: None,
+                    has_extra_keys: None,
+                    scan_limit: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("system message found");
+        assert_eq!(last_system.index, 2);
+
+        let last_tool = repo
+            .find_last_character_chat_message(
+                "Alice",
+                "c_newest",
+                FindLastMessageQuery {
+                    role: Some(ChatMessageRole::Tool),
+                    has_top_level_keys: Some(vec!["custom_flag".to_string()]),
+                    has_extra_keys: None,
+                    scan_limit: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("tool message found");
+        assert_eq!(last_tool.index, 3);
+
+        assert!(matches!(
+            repo.find_last_character_chat_message(
+                "Alice",
+                "c_newest",
+                FindLastMessageQuery {
+                    role: None,
+                    has_top_level_keys: None,
+                    has_extra_keys: None,
+                    scan_limit: Some(0),
+                },
+            )
+            .await,
+            Err(DomainError::InvalidData(_))
+        ));
+
+        // 4. search_messages role filter isolates hits to the requested role only.
+        let system_search = repo
+            .search_character_chat_messages(
+                "Alice",
+                "c_newest",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "alpha".to_string(),
+                    limit: 10,
+                    filters: Some(ChatMessageSearchFilters {
+                        role: Some(ChatMessageRole::System),
+                        start_index: None,
+                        end_index: None,
+                        scan_limit: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(system_search.len(), 1);
+        assert_eq!(system_search[0].index, 2);
+        assert_eq!(system_search[0].role, ChatMessageRole::System);
+
+        let user_search = repo
+            .search_character_chat_messages(
+                "Alice",
+                "c_newest",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "alpha".to_string(),
+                    limit: 10,
+                    filters: Some(ChatMessageSearchFilters {
+                        role: Some(ChatMessageRole::User),
+                        start_index: None,
+                        end_index: None,
+                        scan_limit: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_search.len(), 1);
+        assert_eq!(user_search[0].index, 4);
+        assert_eq!(user_search[0].role, ChatMessageRole::User);
+    }
 }

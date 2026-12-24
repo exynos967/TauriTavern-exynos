@@ -324,7 +324,135 @@ fn background_size(value: &str, area: [f64; 2], image: [f64; 2]) -> Result<[f64;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::future::poll_fn;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::task::Poll;
+    use std::time::UNIX_EPOCH;
+
     use super::*;
+    use tt_contracts::range::ByteRange;
+    use tt_contracts::window_layout::WindowInsets;
+    use tt_ports::host_resource::{
+        HostResourceBody, HostResourceBodyReader, HostResourceSourceMetadata,
+        HostResourceSourceRevision, OpenedHostResource,
+    };
+
+    struct MemoryBody(Vec<u8>);
+
+    impl HostResourceBody for MemoryBody {
+        fn into_reader(
+            self: Box<Self>,
+            range: Option<ByteRange>,
+        ) -> Result<Box<dyn HostResourceBodyReader>, HostResourceStoreError> {
+            let slice = match range {
+                Some(range) => self.0[range.start() as usize..=range.end() as usize].to_vec(),
+                None => self.0,
+            };
+            Ok(Box::new(MemoryReader {
+                bytes: slice,
+                offset: 0,
+            }))
+        }
+    }
+
+    struct MemoryReader {
+        bytes: Vec<u8>,
+        offset: usize,
+    }
+
+    impl HostResourceBodyReader for MemoryReader {
+        fn read(&mut self, buffer: &mut [u8]) -> Result<usize, HostResourceStoreError> {
+            let remaining = &self.bytes[self.offset..];
+            let count = remaining.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&remaining[..count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    struct MockAssetStore {
+        assets: HashMap<PathBuf, Vec<u8>>,
+        opened: Mutex<Vec<PathBuf>>,
+        first_open_gate: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    }
+
+    impl HostResourceAssetStore for MockAssetStore {
+        fn open(
+            &self,
+            request: HostResourceSourceRequest<'_>,
+        ) -> Result<OpenedHostResource, HostResourceStoreError> {
+            let HostResourceSourceRequest::UserData { relative_path, .. } = request else {
+                return Err(HostResourceStoreError::not_found("unexpected request"));
+            };
+            self.opened
+                .lock()
+                .unwrap()
+                .push(relative_path.to_path_buf());
+            if let Some((started_tx, release_rx)) = self.first_open_gate.lock().unwrap().take() {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }
+            let bytes = self
+                .assets
+                .get(relative_path)
+                .cloned()
+                .ok_or_else(|| HostResourceStoreError::not_found("missing asset"))?;
+            let metadata = HostResourceSourceMetadata {
+                content_type: "image/png".to_string(),
+                content_length: bytes.len() as u64,
+                last_modified: UNIX_EPOCH,
+                revision: HostResourceSourceRevision::new(b"test"),
+            };
+            Ok(OpenedHostResource::new(
+                metadata,
+                Box::new(MemoryBody(bytes)),
+            ))
+        }
+    }
+
+    struct PanickingAssetStore;
+
+    impl HostResourceAssetStore for PanickingAssetStore {
+        fn open(
+            &self,
+            _request: HostResourceSourceRequest<'_>,
+        ) -> Result<OpenedHostResource, HostResourceStoreError> {
+            panic!("invalid geometry must be rejected before opening assets");
+        }
+    }
+
+    fn solid_png(rgba: [u8; 4]) -> Vec<u8> {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, Rgba(rgba)));
+        let mut cursor = Cursor::new(Vec::new());
+        image.write_to(&mut cursor, ImageFormat::Png).unwrap();
+        cursor.into_inner()
+    }
+
+    fn test_window(width: u32, height: u32, scale: f64, insets: WindowInsets) -> WindowSnapshot {
+        WindowSnapshot {
+            revision: 1,
+            width,
+            height,
+            scale,
+            insets,
+            drawer_bar: None,
+        }
+    }
+
+    fn test_wallpaper(resource_path: Option<&str>) -> WindowWallpaper {
+        WindowWallpaper {
+            resource_path: resource_path.map(str::to_string),
+            size: "cover".to_string(),
+            position: "50% 50%".to_string(),
+        }
+    }
 
     #[test]
     fn strip_preserves_alpha_and_samples_pixel_centers() {
@@ -380,5 +508,220 @@ mod tests {
             background_size("100% auto", area, image).unwrap(),
             [400.0, 200.0]
         );
+    }
+
+    #[tokio::test]
+    async fn render_if_latest_returns_none_when_superseded_by_newer_ticket() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(MockAssetStore {
+            assets: HashMap::from([
+                (PathBuf::from("red.png"), solid_png([255, 0, 0, 255])),
+                (PathBuf::from("green.png"), solid_png([0, 255, 0, 255])),
+                (PathBuf::from("blue.png"), solid_png([0, 0, 255, 255])),
+            ]),
+            opened: Mutex::new(Vec::new()),
+            first_open_gate: Mutex::new(Some((started_tx, release_rx))),
+        });
+        let renderer = Arc::new(WindowBackdropRenderer::new(store.clone()));
+        let window = test_window(
+            4,
+            4,
+            1.0,
+            WindowInsets {
+                top: 2,
+                right: 0,
+                bottom: 0,
+                left: 0,
+            },
+        );
+
+        let first_renderer = Arc::clone(&renderer);
+        let first_window = window.clone();
+        let first_task = tokio::spawn(async move {
+            first_renderer
+                .render_if_latest(first_window, test_wallpaper(Some("/backgrounds/red.png")))
+                .await
+        });
+
+        // Wait until request 1 deterministically holds the render lock inside spawn_blocking.
+        started_rx.await.unwrap();
+
+        let mut second = std::pin::pin!(renderer.render_if_latest(
+            window.clone(),
+            test_wallpaper(Some("/backgrounds/green.png"))
+        ));
+        poll_fn(|cx| {
+            assert!(second.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        let mut third = std::pin::pin!(
+            renderer.render_if_latest(window, test_wallpaper(Some("/backgrounds/blue.png")))
+        );
+        poll_fn(|cx| {
+            assert!(third.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        release_tx.send(()).unwrap();
+        let (first_res, second_res, third_res) = tokio::join!(first_task, second, third);
+
+        let first_strips = first_res
+            .unwrap()
+            .unwrap()
+            .expect("in-flight first request must finish");
+        assert_eq!(first_strips.len(), 1);
+        assert!((first_strips[0].average[0] - 1.0).abs() < 1e-6);
+
+        assert!(
+            second_res.unwrap().is_none(),
+            "superseded queued request must return Ok(None)"
+        );
+
+        let third_strips = third_res
+            .unwrap()
+            .expect("latest queued request must render");
+        assert_eq!(third_strips.len(), 1);
+        assert!((third_strips[0].average[2] - 1.0).abs() < 1e-6);
+
+        assert_eq!(
+            *store.opened.lock().unwrap(),
+            vec![PathBuf::from("red.png"), PathBuf::from("blue.png")],
+            "superseded request must never decode its wallpaper"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_geometry_overflow_and_invalid_dimensions() {
+        let renderer = WindowBackdropRenderer::new(Arc::new(PanickingAssetStore));
+        let wallpaper = test_wallpaper(Some("/backgrounds/bg.png"));
+        let zero_insets = WindowInsets::default();
+
+        for invalid_window in [
+            test_window(0, 100, 1.0, zero_insets),
+            test_window(100, 0, 1.0, zero_insets),
+            test_window(100, 100, 0.0, zero_insets),
+            test_window(100, 100, -1.0, zero_insets),
+            test_window(100, 100, f64::NAN, zero_insets),
+            test_window(100, 100, f64::INFINITY, zero_insets),
+            test_window(100, 100, f64::NEG_INFINITY, zero_insets),
+            test_window(
+                100,
+                100,
+                1.0,
+                WindowInsets {
+                    left: 60,
+                    right: 41,
+                    top: 0,
+                    bottom: 0,
+                },
+            ),
+            test_window(
+                100,
+                100,
+                1.0,
+                WindowInsets {
+                    left: u32::MAX,
+                    right: 1,
+                    top: 0,
+                    bottom: 0,
+                },
+            ),
+            test_window(
+                100,
+                100,
+                1.0,
+                WindowInsets {
+                    left: u32::MAX,
+                    right: u32::MAX,
+                    top: 0,
+                    bottom: 0,
+                },
+            ),
+            test_window(
+                100,
+                100,
+                1.0,
+                WindowInsets {
+                    left: 0,
+                    right: 0,
+                    top: 60,
+                    bottom: 41,
+                },
+            ),
+            test_window(
+                100,
+                100,
+                1.0,
+                WindowInsets {
+                    left: 0,
+                    right: 0,
+                    top: u32::MAX,
+                    bottom: 1,
+                },
+            ),
+            test_window(
+                100,
+                100,
+                1.0,
+                WindowInsets {
+                    left: 0,
+                    right: 0,
+                    top: u32::MAX,
+                    bottom: u32::MAX,
+                },
+            ),
+        ] {
+            let error = renderer
+                .render_if_latest(invalid_window.clone(), wallpaper.clone())
+                .await
+                .err()
+                .expect("invalid geometry must be rejected");
+            assert!(
+                matches!(&error, DomainError::InvalidData(message) if message.contains("invalid window geometry")),
+                "window={invalid_window:?}, error={error}"
+            );
+        }
+
+        // Exact inset sum equal to window dimensions is valid.
+        let exact_boundary = test_window(
+            100,
+            100,
+            1.0,
+            WindowInsets {
+                left: 60,
+                right: 40,
+                top: 70,
+                bottom: 30,
+            },
+        );
+        assert!(
+            renderer
+                .render_if_latest(exact_boundary, test_wallpaper(None))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Non-finite or non-positive CSS dimensions are also rejected.
+        for bad_size in ["0px 100px", "-10px 100px", "NaNpx 100px", "10px 20px 30px"] {
+            assert!(
+                matches!(
+                    background_size(bad_size, [400.0, 400.0], [100.0, 100.0]),
+                    Err(DomainError::InvalidData(_))
+                ),
+                "bad_size={bad_size}"
+            );
+        }
+        for bad_len in ["NaNpx", "infpx", "inf%", "10em"] {
+            assert!(
+                matches!(length(bad_len, 100.0), Err(DomainError::InvalidData(_))),
+                "bad_len={bad_len}"
+            );
+        }
     }
 }

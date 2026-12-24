@@ -299,7 +299,16 @@ impl SecretKeys {
 
 #[cfg(test)]
 mod tests {
-    use super::Secrets;
+    use super::{SecretEntry, SecretKeys, Secrets};
+
+    fn entry(id: &str, value: &str, active: bool) -> SecretEntry {
+        SecretEntry {
+            id: id.to_string(),
+            value: value.to_string(),
+            label: id.to_string(),
+            active,
+        }
+    }
 
     #[test]
     fn write_secret_sets_latest_active() {
@@ -377,5 +386,125 @@ mod tests {
         );
         assert!(secrets.delete_secret("api_key_openai", Some(&second_id)));
         assert!(!secrets.secrets.contains_key("api_key_openai"));
+    }
+
+    #[test]
+    fn active_secret_values_outputs_only_active_entries_and_skips_migrated() {
+        let mut secrets = Secrets::new();
+        secrets.secrets.insert(
+            SecretKeys::OPENAI.to_string(),
+            vec![
+                entry("inactive", "old-openai", false),
+                entry("active", "live-openai", true),
+            ],
+        );
+        secrets.secrets.insert(
+            SecretKeys::CLAUDE.to_string(),
+            vec![entry("inactive-only", "dormant-claude", false)],
+        );
+        secrets
+            .secrets
+            .insert(SecretKeys::DEEPSEEK.to_string(), Vec::new());
+        secrets.secrets.insert(
+            SecretKeys::MIGRATED.to_string(),
+            vec![entry("migrated-flag", "true", true)],
+        );
+
+        let active = secrets.active_secret_values();
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            active.get(SecretKeys::OPENAI).map(String::as_str),
+            Some("live-openai")
+        );
+        assert!(!active.contains_key(SecretKeys::MIGRATED));
+        assert!(!active.contains_key(SecretKeys::CLAUDE));
+        assert!(!active.contains_key(SecretKeys::DEEPSEEK));
+    }
+
+    #[test]
+    fn normalize_entries_filters_blank_ids_and_enforces_single_active() {
+        // Blank IDs are dropped, and only the first remaining active entry stays active.
+        let mut multi_active = vec![
+            entry("", "empty-id", true),
+            entry("   \t\n ", "whitespace-id", true),
+            entry("first", "v1", false),
+            entry("second", "v2", true),
+            entry("third", "v3", true),
+        ];
+        Secrets::normalize_entries(&mut multi_active);
+        let ids_and_active: Vec<(&str, bool)> = multi_active
+            .iter()
+            .map(|e| (e.id.as_str(), e.active))
+            .collect();
+        assert_eq!(
+            ids_and_active,
+            vec![("first", false), ("second", true), ("third", false)]
+        );
+
+        // When no valid entry is active (including after blank-id removal), the first is promoted.
+        let mut all_inactive = vec![
+            entry("  ", "blank-active", true),
+            entry("alpha", "a", false),
+            entry("beta", "b", false),
+        ];
+        Secrets::normalize_entries(&mut all_inactive);
+        let promoted: Vec<(&str, bool)> = all_inactive
+            .iter()
+            .map(|e| (e.id.as_str(), e.active))
+            .collect();
+        assert_eq!(promoted, vec![("alpha", true), ("beta", false)]);
+
+        // Empty or blank-only lists remain empty without panicking.
+        let mut blank_only = vec![entry("", "x", true), entry(" ", "y", false)];
+        Secrets::normalize_entries(&mut blank_only);
+        assert!(blank_only.is_empty());
+    }
+
+    #[test]
+    fn delete_secret_with_none_removes_active_promotes_next_and_rejects_unknowns() {
+        let mut secrets = Secrets::new();
+        secrets.secrets.insert(
+            SecretKeys::OPENAI.to_string(),
+            vec![
+                entry("k1", "val-1", false),
+                entry("k2", "val-2", true),
+                entry("k3", "val-3", false),
+            ],
+        );
+
+        // Unknown key and unknown id both return false without mutating existing entries.
+        assert!(!secrets.delete_secret("api_key_unknown", None));
+        assert!(!secrets.delete_secret("api_key_unknown", Some("k1")));
+        assert!(!secrets.delete_secret(SecretKeys::OPENAI, Some("missing-id")));
+        assert_eq!(secrets.secrets[SecretKeys::OPENAI].len(), 3);
+
+        // Deleting with id = None removes the currently active entry (k2) and promotes the first remaining entry (k1).
+        assert!(secrets.delete_secret(SecretKeys::OPENAI, None));
+        assert_eq!(
+            secrets.read_secret(SecretKeys::OPENAI, None),
+            Some("val-1".to_string())
+        );
+        let remaining: Vec<(&str, bool)> = secrets.secrets[SecretKeys::OPENAI]
+            .iter()
+            .map(|e| (e.id.as_str(), e.active))
+            .collect();
+        assert_eq!(remaining, vec![("k1", true), ("k3", false)]);
+
+        // Deleting active again promotes k3, and deleting the final entry removes the key entirely.
+        assert!(secrets.delete_secret(SecretKeys::OPENAI, None));
+        assert_eq!(
+            secrets.read_secret(SecretKeys::OPENAI, None),
+            Some("val-3".to_string())
+        );
+        assert!(secrets.delete_secret(SecretKeys::OPENAI, None));
+        assert!(!secrets.secrets.contains_key(SecretKeys::OPENAI));
+
+        // When a key exists but has no active entry, delete_secret(_, None) returns false.
+        secrets.secrets.insert(
+            SecretKeys::CLAUDE.to_string(),
+            vec![entry("c1", "val-c", false)],
+        );
+        assert!(!secrets.delete_secret(SecretKeys::CLAUDE, None));
+        assert_eq!(secrets.secrets[SecretKeys::CLAUDE].len(), 1);
     }
 }

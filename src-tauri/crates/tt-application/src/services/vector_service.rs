@@ -625,4 +625,274 @@ mod tests {
                     && matches!(connection.credential, VertexAiCredential::ServiceAccount(_))
         ));
     }
+
+    struct MultiCollectionIndex {
+        by_collection: std::collections::HashMap<String, Vec<VectorMatch>>,
+        recorded_limits: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl VectorRepository for MultiCollectionIndex {
+        async fn list_hashes(&self, _scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            unimplemented!()
+        }
+        async fn upsert(
+            &self,
+            _scope: &VectorScope,
+            _records: Vec<VectorRecord>,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_hashes(
+            &self,
+            _scope: &VectorScope,
+            _hashes: &[i64],
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn query(
+            &self,
+            scope: &VectorScope,
+            _embedding: Vec<f32>,
+            limit: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            self.recorded_limits.lock().unwrap().push(limit);
+            Ok(self
+                .by_collection
+                .get(&scope.collection_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    fn vector_match(hash: i64, text: &str, index: i64, score: f32) -> VectorMatch {
+        VectorMatch {
+            metadata: VectorMetadata {
+                hash,
+                text: text.to_string(),
+                index,
+            },
+            score,
+        }
+    }
+
+    #[tokio::test]
+    async fn query_multi_sorts_globally_filters_threshold_truncates_top_k_and_groups_by_collection()
+    {
+        // Put lower scores in col_a (queried first) and higher scores in col_b so global sort
+        // before truncation is strictly verified.
+        let index = Arc::new(MultiCollectionIndex {
+            by_collection: std::collections::HashMap::from([
+                (
+                    "col_a".to_string(),
+                    vec![
+                        vector_match(1, "a-mid", 0, 0.60),
+                        vector_match(2, "a-top", 1, 0.95),
+                        vector_match(3, "a-low", 2, 0.30),
+                    ],
+                ),
+                (
+                    "col_b".to_string(),
+                    vec![
+                        vector_match(10, "b-high", 0, 0.85),
+                        vector_match(11, "b-edge", 1, 0.50),
+                        vector_match(12, "b-below", 2, 0.40),
+                    ],
+                ),
+                (
+                    "col_c".to_string(),
+                    vec![vector_match(20, "c-low", 0, 0.20)],
+                ),
+            ]),
+            recorded_limits: Mutex::default(),
+        });
+        let embedding_service = Arc::new(EmbeddingService::new(
+            Arc::new(RecordingEmbeddings::default()),
+            Arc::new(NoLocalModel),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        ));
+        let service = VectorService::new(index.clone(), embedding_service);
+
+        let embeddings = std::collections::HashMap::from([("find".to_string(), vec![1.0, 0.0])]);
+
+        // Global order >= 0.50: (col_a,2 @0.95), (col_b,10 @0.85), (col_a,1 @0.60), (col_b,11 @0.50).
+        // Truncating globally at top_k=3 drops (col_b,11 @0.50) and keeps col_a:[2,1], col_b:[10]; col_c omitted.
+        let resp = service
+            .handle_request(
+                "query-multi",
+                VectorRouteRequestDto {
+                    source: "webllm".to_string(),
+                    collection_ids: Some(vec![
+                        "col_a".to_string(),
+                        "col_b".to_string(),
+                        "col_c".to_string(),
+                    ]),
+                    search_text: "find".to_string(),
+                    top_k: Some(3),
+                    threshold: Some(0.50),
+                    embeddings: embeddings.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.body["col_a"]["hashes"], json!([2, 1]));
+        assert_eq!(resp.body["col_a"]["metadata"][0]["hash"], 2);
+        assert_eq!(resp.body["col_a"]["metadata"][1]["hash"], 1);
+        assert_eq!(resp.body["col_b"]["hashes"], json!([10]));
+        assert!(resp.body.get("col_c").is_none());
+
+        // With default top_k (Some(0) -> DEFAULT_TOP_K=10), exact threshold boundary 0.50 is kept
+        // while 0.40/0.30/0.20 are filtered out.
+        let resp_all = service
+            .handle_request(
+                "query-multi",
+                VectorRouteRequestDto {
+                    source: "webllm".to_string(),
+                    collection_ids: Some(vec![
+                        "col_a".to_string(),
+                        "col_b".to_string(),
+                        "col_c".to_string(),
+                    ]),
+                    search_text: "find".to_string(),
+                    top_k: Some(0),
+                    threshold: Some(0.50),
+                    embeddings,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp_all.body["col_a"]["hashes"], json!([2, 1]));
+        assert_eq!(resp_all.body["col_b"]["hashes"], json!([10, 11]));
+        assert!(resp_all.body.get("col_c").is_none());
+        assert_eq!(
+            *index.recorded_limits.lock().unwrap(),
+            vec![3, 3, 3, DEFAULT_TOP_K, DEFAULT_TOP_K, DEFAULT_TOP_K]
+        );
+    }
+
+    #[tokio::test]
+    async fn query_and_query_multi_reject_out_of_range_top_k_threshold_and_non_finite_values() {
+        let embedding_service = Arc::new(EmbeddingService::new(
+            Arc::new(RecordingEmbeddings::default()),
+            Arc::new(NoLocalModel),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        ));
+        let service = VectorService::new(Arc::new(EmptyIndex), embedding_service);
+        let embeddings = std::collections::HashMap::from([("q".to_string(), vec![1.0, 0.0])]);
+
+        for bad_top_k in [-1, -100, (MAX_TOP_K as i64) + 1] {
+            let err = service
+                .handle_request(
+                    "query",
+                    VectorRouteRequestDto {
+                        source: "webllm".to_string(),
+                        collection_id: "col".to_string(),
+                        search_text: "q".to_string(),
+                        top_k: Some(bad_top_k),
+                        embeddings: embeddings.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err(&format!("top_k={bad_top_k} must be rejected"));
+            assert!(matches!(err, ApplicationError::ValidationError(_)));
+
+            let err_multi = service
+                .handle_request(
+                    "query-multi",
+                    VectorRouteRequestDto {
+                        source: "webllm".to_string(),
+                        collection_ids: Some(vec!["col".to_string()]),
+                        search_text: "q".to_string(),
+                        top_k: Some(bad_top_k),
+                        embeddings: embeddings.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err(&format!("query-multi top_k={bad_top_k} must be rejected"));
+            assert!(matches!(err_multi, ApplicationError::ValidationError(_)));
+        }
+
+        for bad_threshold in [
+            -1.01_f32,
+            1.01_f32,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let err = service
+                .handle_request(
+                    "query",
+                    VectorRouteRequestDto {
+                        source: "webllm".to_string(),
+                        collection_id: "col".to_string(),
+                        search_text: "q".to_string(),
+                        threshold: Some(bad_threshold),
+                        embeddings: embeddings.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err(&format!("threshold={bad_threshold:?} must be rejected"));
+            assert!(matches!(
+                err,
+                ApplicationError::ValidationError(ref msg)
+                    if msg.contains("threshold must be between -1 and 1")
+            ));
+
+            let err_multi = service
+                .handle_request(
+                    "query-multi",
+                    VectorRouteRequestDto {
+                        source: "webllm".to_string(),
+                        collection_ids: Some(vec!["col".to_string()]),
+                        search_text: "q".to_string(),
+                        threshold: Some(bad_threshold),
+                        embeddings: embeddings.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err(&format!(
+                    "query-multi threshold={bad_threshold:?} must be rejected"
+                ));
+            assert!(matches!(
+                err_multi,
+                ApplicationError::ValidationError(ref msg)
+                    if msg.contains("threshold must be between -1 and 1")
+            ));
+        }
+
+        // Exact boundaries (top_k=1, top_k=MAX_TOP_K, threshold=-1.0, threshold=1.0) are accepted.
+        for (ok_top_k, ok_threshold) in [(1, -1.0_f32), (MAX_TOP_K as i64, 1.0_f32)] {
+            service
+                .handle_request(
+                    "query",
+                    VectorRouteRequestDto {
+                        source: "webllm".to_string(),
+                        collection_id: "col".to_string(),
+                        search_text: "q".to_string(),
+                        top_k: Some(ok_top_k),
+                        threshold: Some(ok_threshold),
+                        embeddings: embeddings.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("boundary top_k/threshold must succeed");
+        }
+    }
 }

@@ -551,3 +551,518 @@ fn character_locator(character_id: &str, file_name: &str) -> ChatHistoryLocator 
         file_name: file_name.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::sync::{Mutex, Notify};
+    use tokio_util::sync::CancellationToken;
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::chat::{Chat, ChatMessage};
+    use tt_ports::repositories::agent_workspace_lifecycle_repository::{
+        AgentChatWorkspaceDeletion, AgentWorkspaceLifecycleRepository,
+    };
+    use tt_ports::repositories::chat_repository::{CharacterChatIdentity, ChatSearchResult};
+    use tt_ports::repositories::chat_types::ChatMessagesReadResult;
+    use tt_ports::repositories::group_chat_repository::GroupChatRepository;
+
+    use crate::dto::chat_history_dto::CurrentCommitReason;
+    use crate::services::agent_identity::workspace_id_for_stable_chat_id;
+    use crate::test_support::StaticRunActivity;
+
+    #[derive(Default)]
+    struct InMemoryChatRepo {
+        /// `(character_name, file_name) -> Option<integrity>`
+        chats: StdMutex<HashMap<(String, String), Option<String>>>,
+        deleted_calls: StdMutex<Vec<(String, String)>>,
+        auto_backups: StdMutex<Vec<(String, String)>>,
+        backup_notified: Notify,
+        rename_suffix: Option<String>,
+    }
+
+    impl InMemoryChatRepo {
+        fn insert_chat(&self, character_name: &str, file_name: &str, integrity: Option<&str>) {
+            self.chats.lock().unwrap().insert(
+                (character_name.to_string(), file_name.to_string()),
+                integrity.map(str::to_string),
+            );
+        }
+    }
+
+    #[async_trait]
+    impl ChatRepository for InMemoryChatRepo {
+        async fn save(&self, _: &Chat) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat(&self, _: &str, _: &str) -> Result<Chat, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_chat(
+            &self,
+            character_name: &str,
+            file_name: &str,
+        ) -> Result<(), DomainError> {
+            self.deleted_calls
+                .lock()
+                .unwrap()
+                .push((character_name.to_string(), file_name.to_string()));
+            self.chats
+                .lock()
+                .unwrap()
+                .remove(&(character_name.to_string(), file_name.to_string()));
+            Ok(())
+        }
+        async fn rename_chat(
+            &self,
+            character_name: &str,
+            old_file_name: &str,
+            new_file_name: &str,
+        ) -> Result<String, DomainError> {
+            let committed = match &self.rename_suffix {
+                Some(suffix) => format!("{new_file_name}{suffix}"),
+                None => new_file_name.to_string(),
+            };
+            let mut chats = self.chats.lock().unwrap();
+            let entry = chats
+                .remove(&(character_name.to_string(), old_file_name.to_string()))
+                .unwrap_or(None);
+            chats.insert((character_name.to_string(), committed.clone()), entry);
+            Ok(committed)
+        }
+        async fn add_message(&self, _: &str, _: &str, _: ChatMessage) -> Result<Chat, DomainError> {
+            unimplemented!()
+        }
+        async fn search_chats(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_chat_summaries(
+            &self,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_recent_chat_summaries(
+            &self,
+            _: Option<&str>,
+            _: bool,
+            _: usize,
+            _: &[PinnedCharacterChat],
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn backup_chat(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn backup_chat_automatic(
+            &self,
+            character_name: &str,
+            file_name: &str,
+        ) -> Result<(), DomainError> {
+            self.auto_backups
+                .lock()
+                .unwrap()
+                .push((character_name.to_string(), file_name.to_string()));
+            self.backup_notified.notify_waiters();
+            Ok(())
+        }
+        async fn list_chat_backups(&self) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_chat_backup_catalog(
+            &self,
+        ) -> Result<Vec<ChatBackupCatalogEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn open_chat_backup_download(
+            &self,
+            _: &str,
+        ) -> Result<Box<dyn ByteReader>, DomainError> {
+            unimplemented!()
+        }
+        async fn restore_character_chat_backup(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_chat_backup(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload(&self, _: &str, _: &str) -> Result<Vec<Value>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload_bytes(&self, _: &str, _: &str) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload_tail_lines(
+            &self,
+            _: &str,
+            _: &str,
+            _: usize,
+        ) -> Result<ChatPayloadTail, DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload_before_lines(
+            &self,
+            _: &str,
+            _: &str,
+            _: ChatPayloadCursor,
+            _: usize,
+        ) -> Result<ChatPayloadChunk, DomainError> {
+            unimplemented!()
+        }
+        async fn import_chat_payload(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Path,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_summary(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<ChatSearchResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_metadata(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Box<RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_integrity(
+            &self,
+            character_name: &str,
+            file_name: &str,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(self
+                .chats
+                .lock()
+                .unwrap()
+                .get(&(character_name.to_string(), file_name.to_string()))
+                .cloned()
+                .flatten())
+        }
+        async fn list_character_chat_identities(
+            &self,
+            character_name: &str,
+        ) -> Result<Vec<CharacterChatIdentity>, DomainError> {
+            Ok(self
+                .chats
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((ch, _), _)| ch == character_name)
+                .map(|((_, file_name), integrity)| CharacterChatIdentity {
+                    file_name: file_name.clone(),
+                    integrity: integrity.clone(),
+                })
+                .collect())
+        }
+        async fn has_character_chat_with_integrity(
+            &self,
+            character_name: &str,
+            integrity: &str,
+        ) -> Result<bool, DomainError> {
+            Ok(self.chats.lock().unwrap().iter().any(|((ch, _), stored)| {
+                ch == character_name && stored.as_deref() == Some(integrity)
+            }))
+        }
+        async fn get_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Box<RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn set_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn update_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_character_chat_store_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn list_character_chat_store_keys(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_last_character_chat_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: FindLastMessageQuery,
+        ) -> Result<Option<LocatedChatMessage>, DomainError> {
+            unimplemented!()
+        }
+        async fn read_character_chat_messages(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[usize],
+        ) -> Result<ChatMessagesReadResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_raw_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: usize,
+        ) -> Result<Option<Value>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_character_chat_messages(
+            &self,
+            _: &str,
+            _: &str,
+            _: ChatMessageSearchQuery,
+        ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLifecycleRepo {
+        deleted_workspaces: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AgentWorkspaceLifecycleRepository for RecordingLifecycleRepo {
+        async fn copy_persistent_states(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_chat_workspace(
+            &self,
+            workspace_id: &str,
+        ) -> Result<AgentChatWorkspaceDeletion, DomainError> {
+            self.deleted_workspaces
+                .lock()
+                .await
+                .push(workspace_id.to_string());
+            Ok(AgentChatWorkspaceDeletion {
+                workspace_id: workspace_id.to_string(),
+                removed: true,
+                run_ids: Vec::new(),
+            })
+        }
+        async fn prune_persistent_states(
+            &self,
+            workspace_id: &str,
+            _: AgentPersistentStatePruneRequest,
+        ) -> Result<AgentPersistentStatePrune, DomainError> {
+            Ok(AgentPersistentStatePrune {
+                workspace_id: workspace_id.to_string(),
+                removed_state_ids: Vec::new(),
+            })
+        }
+    }
+
+    fn dummy_group_repo() -> Arc<dyn GroupChatRepository> {
+        Arc::new(crate::services::noop_deps_test_support::NoopDeps)
+    }
+
+    #[tokio::test]
+    async fn delete_chat_rejects_active_agent_run_before_mutating_storage() {
+        let chat_repo = Arc::new(InMemoryChatRepo::default());
+        chat_repo.insert_chat("Alice", "chat-1.jsonl", Some("integrity-1"));
+        let lifecycle_repo = Arc::new(RecordingLifecycleRepo::default());
+        let lifecycle = Arc::new(AgentWorkspaceLifecycleService::new(
+            lifecycle_repo.clone(),
+            StaticRunActivity::with_active(vec!["run-active-1".to_string()]),
+            Arc::new(Mutex::new(())),
+        ));
+        let history = Arc::new(ChatHistoryCoordinator::new(
+            chat_repo.clone(),
+            dummy_group_repo(),
+        ));
+        let service = ChatService::new(chat_repo.clone(), lifecycle, history);
+
+        let err = service
+            .delete_chat("Alice", "chat-1.jsonl")
+            .await
+            .expect_err("active agent run must block delete_chat");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("agent.workspace_in_use")
+        ));
+        assert!(
+            chat_repo.deleted_calls.lock().unwrap().is_empty(),
+            "chat storage must not be mutated when an Agent run is active"
+        );
+        assert!(lifecycle_repo.deleted_workspaces.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_branch_chat_preserves_shared_integrity_workspace_until_last_branch_removed() {
+        let chat_repo = Arc::new(InMemoryChatRepo::default());
+        chat_repo.insert_chat("Alice", "branch-a.jsonl", Some("shared-integrity"));
+        chat_repo.insert_chat("Alice", "branch-b.jsonl", Some("shared-integrity"));
+        let lifecycle_repo = Arc::new(RecordingLifecycleRepo::default());
+        let lifecycle = Arc::new(AgentWorkspaceLifecycleService::new(
+            lifecycle_repo.clone(),
+            StaticRunActivity::none(),
+            Arc::new(Mutex::new(())),
+        ));
+        let history = Arc::new(ChatHistoryCoordinator::new(
+            chat_repo.clone(),
+            dummy_group_repo(),
+        ));
+        let service = ChatService::new(chat_repo.clone(), lifecycle, history);
+
+        // Deleting first branch preserves shared workspace because branch-b still references it.
+        service
+            .delete_chat("Alice", "branch-a.jsonl")
+            .await
+            .expect("delete first branch");
+        assert!(
+            lifecycle_repo.deleted_workspaces.lock().await.is_empty(),
+            "shared integrity workspace must be preserved while another branch exists"
+        );
+
+        // Deleting last remaining branch cleans up the shared workspace.
+        let expected_workspace = workspace_id_for_stable_chat_id(
+            &tt_domain::models::agent::AgentChatRef::Character {
+                character_id: "Alice".to_string(),
+                file_name: "branch-b.jsonl".to_string(),
+            },
+            "shared-integrity",
+        )
+        .unwrap();
+        service
+            .delete_chat("Alice", "branch-b.jsonl")
+            .await
+            .expect("delete last branch");
+        assert_eq!(
+            lifecycle_repo.deleted_workspaces.lock().await.as_slice(),
+            std::slice::from_ref(&expected_workspace)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rename_chat_invalidates_both_old_and_committed_new_locators() {
+        let chat_repo = Arc::new(InMemoryChatRepo {
+            rename_suffix: Some(".jsonl".to_string()),
+            ..Default::default()
+        });
+        chat_repo.insert_chat("Alice", "old.jsonl", Some("int-1"));
+        let lifecycle = Arc::new(AgentWorkspaceLifecycleService::new(
+            Arc::new(RecordingLifecycleRepo::default()),
+            StaticRunActivity::none(),
+            Arc::new(Mutex::new(())),
+        ));
+        let history = Arc::new(ChatHistoryCoordinator::new(
+            chat_repo.clone(),
+            dummy_group_repo(),
+        ));
+        let service = ChatService::new(chat_repo.clone(), lifecycle, history.clone());
+
+        // Pre-enqueue pending automatic backups for old, committed-new, and an unrelated control chat.
+        history
+            .note_current_committed(
+                character_locator("Alice", "old.jsonl"),
+                CurrentCommitReason::Mutation,
+            )
+            .await;
+        history
+            .note_current_committed(
+                character_locator("Alice", "renamed.jsonl"),
+                CurrentCommitReason::Mutation,
+            )
+            .await;
+        history
+            .note_current_committed(
+                character_locator("Alice", "control.jsonl"),
+                CurrentCommitReason::Mutation,
+            )
+            .await;
+
+        let committed = service
+            .rename_chat(RenameChatDto {
+                character_name: "Alice".to_string(),
+                old_file_name: "old.jsonl".to_string(),
+                new_file_name: "renamed".to_string(),
+            })
+            .await
+            .expect("rename chat");
+        assert_eq!(committed, "renamed.jsonl");
+
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(history.clone().run(cancel.clone()));
+        let notified = chat_repo.backup_notified.notified();
+        tokio::pin!(notified);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("control chat backup should fire");
+
+        // Advance well past minimum_interval as well to ensure neither old nor new ever fires.
+        tokio::time::advance(Duration::from_secs(600)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            *chat_repo.auto_backups.lock().unwrap(),
+            vec![("Alice".to_string(), "control.jsonl".to_string())]
+        );
+
+        cancel.cancel();
+        worker.await.expect("worker exits cleanly");
+    }
+}

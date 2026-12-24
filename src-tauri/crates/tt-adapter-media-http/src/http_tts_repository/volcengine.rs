@@ -112,7 +112,12 @@ fn decode_line(line: &[u8], audio: &mut Vec<u8>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_line;
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{decode_line, generate};
+    use tt_ports::repositories::tts_repository::VolcengineTtsRequest;
 
     #[test]
     fn decodes_volcengine_audio_lines() {
@@ -129,5 +134,149 @@ mod tests {
             .unwrap_err(),
             "Volcengine TTS stream failed with code 30000000: invalid voice",
         );
+    }
+
+    #[tokio::test]
+    async fn reassembles_fragmented_ndjson_chunks_including_unterminated_trailing_line() {
+        let (endpoint, server) = spawn_chunked_response(vec![
+            b"{\"code\":0,\"da".to_vec(),
+            b"ta\":\"AQI=\"}\r\n\n{\"code\":0,\"data\":\"Aw".to_vec(),
+            b"Q=\"}\n{\"code\":20000000}\n{\"code\":20000000,\"data\":\"B".to_vec(),
+            b"QY=\"}".to_vec(),
+        ])
+        .await;
+
+        let response = generate(
+            reqwest::Client::new(),
+            volcengine_request(format!("{endpoint}/api/v3/tts/unidirectional")),
+        )
+        .await
+        .unwrap();
+        let request = server.await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "audio/mpeg");
+        assert_eq!(response.body, [1, 2, 3, 4, 5, 6]);
+
+        let lowered = request.to_ascii_lowercase();
+        assert!(lowered.contains("x-api-app-id: app-123"));
+        assert!(lowered.contains("x-api-access-key: secret-key"));
+        assert!(lowered.contains("x-api-resource-id: seed-tts-2.0"));
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["req_params"]["text"], "Hello Volcengine");
+        assert_eq!(body["req_params"]["speaker"], "zh_female_test");
+        assert_eq!(body["req_params"]["audio_params"]["speech_rate"], 10);
+    }
+
+    #[tokio::test]
+    async fn reports_502_for_fragmented_utf8_stream_error_and_truncated_trailing_line() {
+        // Split the 3-byte UTF-8 character '音' (\xe9\x9f\xb3) across HTTP chunk boundaries.
+        let mut first = br#"{"code":0,"data":"AQI="}"#.to_vec();
+        first.push(b'\n');
+        first.extend_from_slice(br#"{"code":30000000,"message":""#);
+        first.push(0xe9);
+        let mut second = vec![0x9f, 0xb3];
+        second.extend_from_slice("色不存在\"}\n".as_bytes());
+
+        let (endpoint, server) = spawn_chunked_response(vec![first, second]).await;
+        let response = generate(reqwest::Client::new(), volcengine_request(endpoint))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(response.status, 502);
+        assert_eq!(
+            String::from_utf8(response.body).unwrap(),
+            "Volcengine TTS stream failed with code 30000000: 音色不存在"
+        );
+
+        let (endpoint, server) = spawn_chunked_response(vec![
+            b"{\"code\":0,\"data\":\"AQI=\"}\n{\"code\":0,".to_vec(),
+            b"\"data\":\"truncated".to_vec(),
+        ])
+        .await;
+        let response = generate(reqwest::Client::new(), volcengine_request(endpoint))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(response.status, 502);
+        assert!(
+            String::from_utf8(response.body)
+                .unwrap()
+                .contains("Volcengine TTS stream line is invalid")
+        );
+    }
+
+    fn volcengine_request(provider_endpoint: String) -> VolcengineTtsRequest {
+        VolcengineTtsRequest {
+            app_id: "app-123".to_string(),
+            access_key: "secret-key".to_string(),
+            provider_endpoint,
+            user_configured_endpoint: true,
+            resource_id: "seed-tts-2.0".to_string(),
+            text: "Hello Volcengine".to_string(),
+            voice_speaker: "zh_female_test".to_string(),
+            speed: 10,
+        }
+    }
+
+    async fn spawn_chunked_response(
+        chunks: Vec<Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in chunks {
+                let header = format!("{:x}\r\n", chunk.len());
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&chunk).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+                stream.flush().await.unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            request
+        });
+        (url, handle)
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0_u8; 1024];
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed connection before headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let expected_len = header_end + 4 + content_length;
+        while bytes.len() < expected_len {
+            let mut buffer = [0_u8; 1024];
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed connection before full body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&bytes[..expected_len]).to_string()
     }
 }

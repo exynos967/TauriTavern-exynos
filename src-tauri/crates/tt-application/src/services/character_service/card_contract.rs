@@ -298,3 +298,379 @@ fn missing_character_card_field(field: &str) -> DomainError {
 fn invalid_character_card_field(field: &str) -> DomainError {
     DomainError::InvalidData(format!("Character card field {} is invalid", field))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use tt_domain::errors::DomainError;
+
+    use super::{
+        parse_character_card_json, sanitize_agent_profiles_for_export,
+        validate_character_card_schema,
+    };
+
+    /// Pure V2 card with NO top-level V1 fields so `validate_v1_character_card` does not short-circuit.
+    fn pure_v2_card() -> Value {
+        json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": {
+                "name": "Alice",
+                "description": "desc",
+                "personality": "calm",
+                "scenario": "library",
+                "first_mes": "hello",
+                "mes_example": "",
+                "creator_notes": "",
+                "system_prompt": "",
+                "post_history_instructions": "",
+                "alternate_greetings": [],
+                "tags": [],
+                "creator": "author",
+                "character_version": "1.0",
+                "extensions": {}
+            }
+        })
+    }
+
+    fn validate_value(value: &Value) -> Result<(), DomainError> {
+        let json = serde_json::to_string(value).expect("serialize card value");
+        validate_character_card_schema(&json)
+    }
+
+    #[test]
+    fn pure_v2_card_validates_all_14_required_fields_and_extensions_js_object_semantics() {
+        let base = pure_v2_card();
+        validate_value(&base).expect("valid pure V2 card must pass");
+
+        let required_fields = [
+            "name",
+            "description",
+            "personality",
+            "scenario",
+            "first_mes",
+            "mes_example",
+            "creator_notes",
+            "system_prompt",
+            "post_history_instructions",
+            "alternate_greetings",
+            "tags",
+            "creator",
+            "character_version",
+            "extensions",
+        ];
+        assert_eq!(required_fields.len(), 14);
+
+        for field in required_fields {
+            let mut card = base.clone();
+            card["data"].as_object_mut().unwrap().remove(field);
+            assert!(
+                matches!(validate_value(&card), Err(DomainError::InvalidData(_))),
+                "pure V2 card missing data.{field} must fail"
+            );
+        }
+
+        // Wrong spec / spec_version / non-object data must fail.
+        for mutate in [
+            |card: &mut Value| card["spec"] = json!("chara_card_v1"),
+            |card: &mut Value| card["spec_version"] = json!("2.1"),
+            |card: &mut Value| card["data"] = json!(null),
+            |card: &mut Value| card["data"]["alternate_greetings"] = json!("not-an-array"),
+            |card: &mut Value| card["data"]["tags"] = json!({}),
+        ] {
+            let mut card = base.clone();
+            mutate(&mut card);
+            assert!(
+                matches!(validate_value(&card), Err(DomainError::InvalidData(_))),
+                "invalid V2 shape must fail: {card}"
+            );
+        }
+
+        // Upstream JS `typeof value === "object"` semantics for data.extensions:
+        // object, array, and null satisfy `typeof x === "object"`; primitives do not.
+        for accepted in [json!({}), json!([]), json!(null)] {
+            let mut card = base.clone();
+            card["data"]["extensions"] = accepted.clone();
+            validate_value(&card)
+                .unwrap_or_else(|err| panic!("JS object value {accepted} should pass: {err}"));
+        }
+        for rejected in [json!("string"), json!(42), json!(true), json!(false)] {
+            let mut card = base.clone();
+            card["data"]["extensions"] = rejected.clone();
+            assert!(
+                matches!(validate_value(&card), Err(DomainError::InvalidData(_))),
+                "primitive data.extensions {rejected} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_v2_character_book_passes_falsy_values_and_validates_truthy_structure() {
+        let base = pure_v2_card();
+
+        // Falsy character_book values bypass structural checks.
+        for falsy in [json!(null), json!(false), json!(0), json!(0.0), json!("")] {
+            let mut card = base.clone();
+            card["data"]["character_book"] = falsy.clone();
+            validate_value(&card).unwrap_or_else(|err| {
+                panic!("falsy character_book {falsy} should pass through: {err}")
+            });
+        }
+
+        // Valid truthy character_book passes.
+        for valid_ext in [json!({}), json!([]), json!(null)] {
+            let mut card = base.clone();
+            card["data"]["character_book"] = json!({
+                "extensions": valid_ext,
+                "entries": []
+            });
+            validate_value(&card).expect("valid character_book must pass");
+        }
+
+        // Truthy values missing extensions/entries or having invalid types fail.
+        for invalid_book in [
+            json!({ "entries": [] }),
+            json!({ "extensions": {} }),
+            json!({ "extensions": "primitive", "entries": [] }),
+            json!({ "extensions": 123, "entries": [] }),
+            json!({ "extensions": true, "entries": [] }),
+            json!({ "extensions": {}, "entries": {} }),
+            json!({ "extensions": {}, "entries": "not-array" }),
+            json!({ "extensions": {}, "entries": null }),
+            json!(true),
+            json!(1),
+            json!("non-empty"),
+            json!([]),
+        ] {
+            let mut card = base.clone();
+            card["data"]["character_book"] = invalid_book.clone();
+            assert!(
+                matches!(validate_value(&card), Err(DomainError::InvalidData(_))),
+                "invalid truthy character_book {invalid_book} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_v3_card_validates_spec_version_range_and_rejects_null_or_primitive_data() {
+        // Accepted spec_version values in [3.0, 4.0)
+        for version in [
+            json!("3.0"),
+            json!("3.5"),
+            json!("3.99"),
+            json!(" 3.25 "),
+            json!(3),
+            json!(3.0),
+            json!(3.99),
+        ] {
+            let card = json!({
+                "spec": "chara_card_v3",
+                "spec_version": version,
+                "data": {}
+            });
+            validate_value(&card)
+                .unwrap_or_else(|err| panic!("V3 spec_version {version} must pass: {err}"));
+        }
+
+        // Rejected spec_version values outside [3.0, 4.0) or JS-coerced to 0/1/NaN
+        for version in [
+            json!("2.9"),
+            json!("2.999"),
+            json!("4.0"),
+            json!("4.1"),
+            json!(2.9),
+            json!(4.0),
+            json!(""),
+            json!("   "),
+            json!("abc"),
+            json!(null),
+            json!(true),
+            json!(false),
+            json!([]),
+            json!({}),
+        ] {
+            let card = json!({
+                "spec": "chara_card_v3",
+                "spec_version": version,
+                "data": {}
+            });
+            let err = validate_value(&card)
+                .expect_err(&format!("V3 spec_version {version} must be rejected"));
+            assert!(
+                err.to_string().contains("spec_version"),
+                "expected spec_version error for {version}, got: {err}"
+            );
+        }
+
+        // Wrong spec is rejected even with valid spec_version and data.
+        let bad_spec = json!({
+            "spec": "chara_card_v4",
+            "spec_version": "3.0",
+            "data": {}
+        });
+        assert!(
+            validate_value(&bad_spec)
+                .unwrap_err()
+                .to_string()
+                .contains("spec")
+        );
+
+        // data: null (falsy) and primitives/missing data are rejected.
+        for bad_data in [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(""),
+            json!("text"),
+            json!(42),
+            json!(true),
+        ] {
+            let card = json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": bad_data
+            });
+            let err =
+                validate_value(&card).expect_err(&format!("V3 data={bad_data} must be rejected"));
+            assert!(
+                err.to_string().contains("data"),
+                "expected data error for {bad_data}, got: {err}"
+            );
+        }
+
+        let missing_data = json!({
+            "spec": "chara_card_v3",
+            "spec_version": "3.0"
+        });
+        assert!(
+            validate_value(&missing_data)
+                .unwrap_err()
+                .to_string()
+                .contains("data")
+        );
+    }
+
+    #[test]
+    fn export_sanitization_strips_connection_ref_and_malformed_agent_profile_bundles() {
+        let mut card = parse_character_card_json(
+            &json!({
+                "extensions": {
+                    "tauritavern": {
+                        "keepTop": true,
+                        "agentProfiles": {
+                            "version": 1,
+                            "items": [
+                                {
+                                    "id": "p1",
+                                    "profile": {
+                                        "name": "Bound",
+                                        "model": {
+                                            "mode": "connectionRef",
+                                            "connectionRef": "conn-secret-1",
+                                            "modelId": "gpt-4o"
+                                        }
+                                    }
+                                },
+                                {
+                                    "id": "p2",
+                                    "profile": {
+                                        "name": "Snapshot",
+                                        "model": {
+                                            "mode": "currentPromptSnapshot"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+                "data": {
+                    "extensions": {
+                        "tauritavern": {
+                            "keepData": true,
+                            "agentProfiles": {
+                                "version": 1,
+                                "items": [
+                                    {
+                                        "id": "p3",
+                                        "profile": {
+                                            "model": {
+                                                "mode": "connectionRef",
+                                                "connectionRef": "conn-secret-2",
+                                                "modelId": "claude-sonnet"
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse card");
+
+        sanitize_agent_profiles_for_export(&mut card).expect("sanitize export");
+        let sanitized: Value = serde_json::from_str(&card.to_string()).expect("parse sanitized");
+
+        for pointer in [
+            "/extensions/tauritavern/agentProfiles/items/0/profile/model",
+            "/data/extensions/tauritavern/agentProfiles/items/0/profile/model",
+        ] {
+            let model = sanitized.pointer(pointer).expect("sanitized model present");
+            assert_eq!(model, &json!({ "mode": "requiresConfiguration" }));
+            assert!(model.get("connectionRef").is_none());
+            assert!(model.get("modelId").is_none());
+        }
+        assert_eq!(
+            sanitized.pointer("/extensions/tauritavern/agentProfiles/items/1/profile/model"),
+            Some(&json!({ "mode": "currentPromptSnapshot" }))
+        );
+        assert_eq!(sanitized["extensions"]["tauritavern"]["keepTop"], true);
+        assert_eq!(
+            sanitized["data"]["extensions"]["tauritavern"]["keepData"],
+            true
+        );
+
+        // Malformed bundles at top-level extensions.tauritavern.agentProfiles are stripped
+        // without failing export or touching sibling keys.
+        let malformed_bundles = [
+            json!("not-an-object"),
+            json!([]),
+            json!({ "version": 2, "items": [] }),
+            json!({ "version": "1", "items": [] }),
+            json!({ "version": 1 }),
+            json!({ "version": 1, "items": "not-an-array" }),
+            json!({ "version": 1, "items": ["not-an-object"] }),
+            json!({ "version": 1, "items": [{ "id": "missing-profile" }] }),
+            json!({ "version": 1, "items": [{ "profile": "not-an-object" }] }),
+        ];
+
+        for bundle in malformed_bundles {
+            let mut malformed = parse_character_card_json(
+                &json!({
+                    "extensions": {
+                        "tauritavern": {
+                            "preserved": "ok",
+                            "agentProfiles": bundle
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("parse malformed card");
+
+            sanitize_agent_profiles_for_export(&mut malformed)
+                .expect("malformed bundle should be stripped rather than abort export");
+
+            let out: Value = serde_json::from_str(&malformed.to_string()).expect("parse output");
+            assert!(
+                out.pointer("/extensions/tauritavern/agentProfiles")
+                    .is_none(),
+                "malformed bundle must be stripped: {out}"
+            );
+            assert_eq!(out["extensions"]["tauritavern"]["preserved"], "ok");
+        }
+    }
+}

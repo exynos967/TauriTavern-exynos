@@ -277,9 +277,38 @@ fn anthropic_endpoint_path(endpoint_path: &str, stream: bool) -> Result<String, 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+    use tt_ports::repositories::chat_completion_repository::{
+        AnthropicBetaHeaderMode, ChatCompletionApiConfig,
+    };
+
     use super::{
         anthropic_endpoint_path, extract_anthropic_model_id, is_anthropic_raw_predict_endpoint,
+        service_account, unsigned_generation_request,
     };
+
+    fn test_config(
+        authorization_header: Option<&str>,
+        vertexai_service_account_json: Option<&str>,
+        api_key: &str,
+    ) -> ChatCompletionApiConfig {
+        ChatCompletionApiConfig {
+            base_url: "https://us-central1-aiplatform.googleapis.com/v1/projects/demo/locations/us-central1".to_string(),
+            user_configured_endpoint: false,
+            api_key: api_key.to_string(),
+            authorization_header: authorization_header.map(str::to_string),
+            vertexai_service_account_json: vertexai_service_account_json.map(str::to_string),
+            extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
+            anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
+            provenance: None,
+            fetch_rewrite: None,
+        }
+    }
 
     #[test]
     fn raw_predict_endpoint_selects_anthropic_vertex_transport() {
@@ -302,6 +331,153 @@ mod tests {
         assert_eq!(
             anthropic_endpoint_path(endpoint, true).unwrap(),
             "/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict"
+        );
+    }
+
+    #[test]
+    fn auth_precedence_prefers_authorization_header_over_service_account_and_express_key() {
+        let payload = json!({ "model": "gemini-2.5-pro", "contents": [] });
+        let sa_json = r#"{"client_email":"sa@example.test","private_key":"unused"}"#;
+
+        let proxy_cfg = test_config(Some("Bearer proxy-override"), Some(sa_json), "express-key");
+        assert_eq!(service_account(&proxy_cfg), None);
+        let proxy_req =
+            unsigned_generation_request(&proxy_cfg, "/generateContent", &payload, false).unwrap();
+        assert_eq!(
+            proxy_req.head.header_value("authorization"),
+            Some("Bearer proxy-override")
+        );
+        assert!(
+            !proxy_req
+                .head
+                .url()
+                .query_pairs()
+                .any(|(name, _)| name == "key"),
+            "reverse-proxy auth must not append Express ?key="
+        );
+
+        let sa_cfg = test_config(None, Some(sa_json), "express-key");
+        assert_eq!(service_account(&sa_cfg), Some(sa_json));
+        let sa_req =
+            unsigned_generation_request(&sa_cfg, "/generateContent", &payload, false).unwrap();
+        assert_eq!(
+            sa_req.head.header_value("authorization"),
+            Some("Bearer access-token")
+        );
+        assert!(
+            !sa_req
+                .head
+                .url()
+                .query_pairs()
+                .any(|(name, _)| name == "key"),
+            "service-account Bearer auth must not append Express ?key="
+        );
+
+        let express_cfg = test_config(None, None, "express-key");
+        assert_eq!(service_account(&express_cfg), None);
+        let express_req =
+            unsigned_generation_request(&express_cfg, "/generateContent", &payload, false).unwrap();
+        assert_eq!(express_req.head.header_value("authorization"), None);
+        let key_param = express_req
+            .head
+            .url()
+            .query_pairs()
+            .find_map(|(name, value)| (name == "key").then(|| value.into_owned()));
+        assert_eq!(key_param.as_deref(), Some("express-key"));
+    }
+
+    #[test]
+    fn anthropic_raw_predict_omits_alt_sse_while_gemini_stream_appends_alt_sse() {
+        let cfg = test_config(None, None, "express-key");
+
+        let anthropic_payload = json!({
+            "anthropic_version": "vertex-2023-10-16",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 64
+        });
+        let anthropic_endpoint =
+            "/publishers/anthropic/models/claude-sonnet-4-5@20250929:rawPredict";
+
+        let anthropic_stream =
+            unsigned_generation_request(&cfg, anthropic_endpoint, &anthropic_payload, true)
+                .unwrap();
+        assert!(
+            anthropic_stream.head.url().path().ends_with(
+                "/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict"
+            )
+        );
+        assert_eq!(
+            anthropic_stream.head.header_value("accept"),
+            Some("text/event-stream")
+        );
+        assert!(
+            !anthropic_stream
+                .head
+                .url()
+                .query_pairs()
+                .any(|(name, _)| name == "alt"),
+            "Anthropic streamRawPredict must omit ?alt=sse"
+        );
+        assert_eq!(*anthropic_stream.body, anthropic_payload);
+
+        let anthropic_non_stream =
+            unsigned_generation_request(&cfg, anthropic_endpoint, &anthropic_payload, false)
+                .unwrap();
+        assert!(
+            anthropic_non_stream
+                .head
+                .url()
+                .path()
+                .ends_with("/publishers/anthropic/models/claude-sonnet-4-5@20250929:rawPredict")
+        );
+        assert!(
+            !anthropic_non_stream
+                .head
+                .url()
+                .query_pairs()
+                .any(|(name, _)| name == "alt")
+        );
+
+        let gemini_payload = json!({ "model": "gemini-2.5-pro", "contents": [] });
+        let gemini_stream =
+            unsigned_generation_request(&cfg, "/streamGenerateContent", &gemini_payload, true)
+                .unwrap();
+        assert!(
+            gemini_stream
+                .head
+                .url()
+                .path()
+                .ends_with("/publishers/google/models/gemini-2.5-pro:streamGenerateContent")
+        );
+        assert_eq!(
+            gemini_stream.head.header_value("accept"),
+            Some("text/event-stream")
+        );
+        let gemini_stream_query: Vec<(String, String)> = gemini_stream
+            .head
+            .url()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(gemini_stream_query.contains(&("alt".to_string(), "sse".to_string())));
+        assert!(gemini_stream_query.contains(&("key".to_string(), "express-key".to_string())));
+        assert!(gemini_stream.body.get("model").is_none());
+
+        let gemini_non_stream =
+            unsigned_generation_request(&cfg, "/generateContent", &gemini_payload, false).unwrap();
+        assert!(
+            gemini_non_stream
+                .head
+                .url()
+                .path()
+                .ends_with("/publishers/google/models/gemini-2.5-pro:generateContent")
+        );
+        assert!(
+            !gemini_non_stream
+                .head
+                .url()
+                .query_pairs()
+                .any(|(name, _)| name == "alt")
         );
     }
 }

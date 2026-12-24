@@ -1718,4 +1718,205 @@ const ok = d instanceof Date
         let inject_only_fast_path = eval("@INJECT id=note priority=1\nHello\n@ENDINJECT").await;
         assert!(!inject_only_fast_path.accessed_volatile_js);
     }
+
+    #[tokio::test]
+    async fn enforces_32_mib_heap_limit_and_reports_source_label() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        // Allocation well within 32 MiB succeeds.
+        let within_limit = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: "<%= new Uint8Array(1024 * 1024).length %>".to_string(),
+                    source_label: "worldinfo:Small#1".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host.clone(),
+                rx.clone(),
+            )
+            .await
+            .expect("1 MiB allocation should succeed within 32 MiB limit");
+        assert_eq!(within_limit.rendered, "1048576");
+
+        // Allocation exceeding 32 MiB fails cleanly with InvalidData containing source_label.
+        let err = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template:
+                        "<% const buf = new Uint8Array(40 * 1024 * 1024); %><%= buf.length %>"
+                            .to_string(),
+                    source_label: "worldinfo:OomCard#7".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect_err("40 MiB allocation must exceed 32 MiB heap limit");
+
+        assert!(
+            matches!(
+                err,
+                DomainError::InvalidData(ref msg)
+                    if msg.contains("worldinfo:OomCard#7")
+                        && msg.to_ascii_lowercase().contains("memory")
+            ),
+            "unexpected OOM error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_channel_returns_domain_error_cancelled() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(true);
+
+        let err = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: "<% let s = 0; for (let i = 0; i < 1e7; i++) s += i; %><%= s %>"
+                        .to_string(),
+                    source_label: "preset:cancelled_slot".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect_err("pre-cancelled evaluation must fail");
+
+        assert!(
+            matches!(
+                err,
+                DomainError::Cancelled(ref msg) if msg.contains("preset:cancelled_slot")
+            ),
+            "unexpected cancellation error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn define_blocks_overwriting_protected_globals_and_non_identifiers() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let template = r#"<%
+const origEval = globalThis.eval;
+const origFunction = globalThis.Function;
+const origObject = globalThis.Object;
+const origArray = globalThis.Array;
+const origPromise = globalThis.Promise;
+
+define('eval', () => 'hijacked');
+define('Function', () => 'hijacked');
+define('Object', () => 'hijacked');
+define('Array', () => 'hijacked');
+define('Promise', () => 'hijacked');
+define('1invalid', () => 'hijacked');
+define('safeHelper', (n) => n * 2);
+
+const protectedIntact = globalThis.eval === origEval
+    && globalThis.Function === origFunction
+    && globalThis.Object === origObject
+    && globalThis.Array === origArray
+    && globalThis.Promise === origPromise
+    && globalThis['1invalid'] === undefined;
+%><%= protectedIntact %>|<%= safeHelper(21) %>"#;
+
+        let out = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: template.to_string(),
+                    source_label: "preset:define_guard".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect("define guard eval");
+
+        assert_eq!(out.rendered, "true|42");
+    }
+
+    #[tokio::test]
+    async fn eval_template_strips_non_identifier_and_reserved_word_keys() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let template = r#"<%
+const rendered = await evalTemplate(
+    '<%= safe %>|<%= typeof globalThis.__injected %>',
+    {
+        safe: 'OK',
+        'x = (globalThis.__injected = true)': undefined,
+        'a) { return "PWNED"; } //': 1,
+        'a-b': 2,
+        '123bad': 3,
+        return: 4,
+        class: 5,
+        await: 6,
+        eval: 7,
+        arguments: 8,
+        function: 9,
+    },
+);
+%><%= rendered %>|<%= typeof globalThis.__injected %>"#;
+
+        let out = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: template.to_string(),
+                    source_label: "preset:param_injection".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect("evalTemplate must strip unsafe keys safely");
+
+        assert_eq!(out.rendered, "OK|undefined|undefined");
+    }
+
+    #[tokio::test]
+    async fn escapes_html_in_escaped_tags_and_preserves_raw_and_literal_delimiters() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let out = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: r#"<%%= keep %%>|<%= '<div attr="x">&\'y\'</div>' %>|<%- '<em>raw</em>' %>|<%= null %>|<%= undefined %>"#
+                        .to_string(),
+                    source_label: "preset:html_escape".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect("html escape eval");
+
+        assert_eq!(
+            out.rendered,
+            "<%= keep %>|&lt;div attr=&quot;x&quot;&gt;&amp;&#39;y&#39;&lt;/div&gt;|<em>raw</em>||"
+        );
+    }
 }

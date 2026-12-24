@@ -234,3 +234,294 @@ impl FileSystem for WorkspaceFileSystem {
         Err(unsupported("chmod"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use tt_ports::workspace_fs::{WorkspaceAppendResult, WorkspaceDirectoryEntry};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingWorkspace {
+        seen_paths: StdMutex<Vec<String>>,
+    }
+
+    impl RecordingWorkspace {
+        fn take_seen(&self) -> Vec<String> {
+            std::mem::take(&mut *self.seen_paths.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceFs for RecordingWorkspace {
+        async fn metadata(
+            &self,
+            path: Option<&WorkspacePath>,
+        ) -> Result<WorkspaceMetadata, DomainError> {
+            if let Some(path) = path {
+                self.seen_paths
+                    .lock()
+                    .unwrap()
+                    .push(path.as_str().to_owned());
+                if !path.as_str().starts_with("scratch") {
+                    return Err(DomainError::WorkspaceAccessDenied {
+                        path: path.as_str().to_owned(),
+                        operation: "stat",
+                    });
+                }
+            }
+            Ok(WorkspaceMetadata {
+                kind: WorkspaceEntryKind::Directory,
+                bytes: 0,
+                modified: None,
+                created: None,
+            })
+        }
+
+        async fn read_file(&self, path: &WorkspacePath, _: usize) -> Result<Vec<u8>, DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(path.as_str().to_owned());
+            if !path.as_str().starts_with("scratch/") {
+                return Err(DomainError::WorkspaceAccessDenied {
+                    path: path.as_str().to_owned(),
+                    operation: "read",
+                });
+            }
+            Ok(b"ok".to_vec())
+        }
+
+        async fn write_file(
+            &self,
+            path: &WorkspacePath,
+            _: &[u8],
+            _: WorkspaceWriteGuard,
+        ) -> Result<(), DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(path.as_str().to_owned());
+            Ok(())
+        }
+
+        async fn append_file(&self, path: &WorkspacePath, _: &[u8]) -> Result<(), DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(path.as_str().to_owned());
+            Ok(())
+        }
+
+        async fn append_text(
+            &self,
+            _: &WorkspacePath,
+            _: &str,
+        ) -> Result<WorkspaceAppendResult, DomainError> {
+            unreachable!()
+        }
+
+        async fn read_dir(
+            &self,
+            _: Option<&WorkspacePath>,
+            _: usize,
+        ) -> Result<Vec<WorkspaceDirectoryEntry>, DomainError> {
+            Ok(Vec::new())
+        }
+
+        async fn create_dir(&self, path: &WorkspacePath, _: bool) -> Result<(), DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(path.as_str().to_owned());
+            Ok(())
+        }
+
+        async fn remove(&self, path: &WorkspacePath, _: bool) -> Result<(), DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(path.as_str().to_owned());
+            Ok(())
+        }
+
+        async fn rename(
+            &self,
+            from: &WorkspacePath,
+            to: &WorkspacePath,
+        ) -> Result<(), DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(format!("{}->{}", from.as_str(), to.as_str()));
+            Ok(())
+        }
+
+        async fn copy_file(
+            &self,
+            from: &WorkspacePath,
+            to: &WorkspacePath,
+        ) -> Result<(), DomainError> {
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .push(format!("{}->{}", from.as_str(), to.as_str()));
+            Ok(())
+        }
+    }
+
+    fn io_kind(error: bashkit::Error) -> ErrorKind {
+        match error {
+            bashkit::Error::Io(io_err) => io_err.kind(),
+            other => panic!("expected bashkit::Error::Io, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn symlink_read_link_and_chmod_return_unsupported() {
+        let backing = Arc::new(RecordingWorkspace::default());
+        let fs = WorkspaceFileSystem::new(backing.clone());
+
+        assert_eq!(
+            io_kind(
+                fs.symlink(Path::new("/scratch/a"), Path::new("/scratch/b"))
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            io_kind(fs.read_link(Path::new("/scratch/b")).await.unwrap_err()),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            io_kind(fs.chmod(Path::new("/scratch/a"), 0o755).await.unwrap_err()),
+            ErrorKind::Unsupported
+        );
+        assert!(backing.take_seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_reading_writing_or_deleting_workspace_root() {
+        let backing = Arc::new(RecordingWorkspace::default());
+        let fs = WorkspaceFileSystem::new(backing.clone());
+
+        for root in [Path::new("/"), Path::new("/../.."), Path::new("../../")] {
+            assert_eq!(
+                io_kind(fs.read_file(root).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "read_file({root:?})"
+            );
+            assert_eq!(
+                io_kind(fs.write_file(root, b"data").await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "write_file({root:?})"
+            );
+            assert_eq!(
+                io_kind(fs.append_file(root, b"data").await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "append_file({root:?})"
+            );
+            assert_eq!(
+                io_kind(fs.mkdir(root, true).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "mkdir({root:?})"
+            );
+            assert_eq!(
+                io_kind(fs.remove(root, true).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "remove({root:?})"
+            );
+            assert_eq!(
+                io_kind(fs.rename(root, Path::new("/scratch/x")).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "rename from {root:?}"
+            );
+            assert_eq!(
+                io_kind(fs.rename(Path::new("/scratch/x"), root).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "rename to {root:?}"
+            );
+            assert_eq!(
+                io_kind(fs.copy(root, Path::new("/scratch/x")).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "copy from {root:?}"
+            );
+            assert_eq!(
+                io_kind(fs.copy(Path::new("/scratch/x"), root).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "copy to {root:?}"
+            );
+        }
+
+        // stat on root is allowed and maps to WorkspaceFs::metadata(None).
+        assert!(fs.stat(Path::new("/")).await.unwrap().file_type.is_dir());
+        assert!(backing.take_seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_backslashes_drive_prefixes_nul_and_contains_parent_traversal() {
+        let backing = Arc::new(RecordingWorkspace::default());
+        let fs = WorkspaceFileSystem::new(backing.clone());
+
+        #[cfg(not(windows))]
+        for bad_backslash in [Path::new(r"scratch\file.txt"), Path::new(r"/a\b")] {
+            assert_eq!(
+                io_kind(fs.read_file(bad_backslash).await.unwrap_err()),
+                ErrorKind::InvalidInput,
+                "read_file({bad_backslash:?})"
+            );
+            assert_eq!(
+                io_kind(fs.write_file(bad_backslash, b"x").await.unwrap_err()),
+                ErrorKind::InvalidInput,
+                "write_file({bad_backslash:?})"
+            );
+            assert_eq!(
+                io_kind(fs.stat(bad_backslash).await.unwrap_err()),
+                ErrorKind::InvalidInput,
+                "stat({bad_backslash:?})"
+            );
+        }
+
+        for bad_domain_path in [Path::new("/C:/Windows/win.ini"), Path::new("/scratch/a\0b")] {
+            assert_eq!(
+                io_kind(fs.read_file(bad_domain_path).await.unwrap_err()),
+                ErrorKind::InvalidInput,
+                "read_file({bad_domain_path:?})"
+            );
+        }
+        assert!(backing.take_seen().is_empty());
+
+        // `../../` traversal cannot escape the virtual workspace root: bashkit clamps `..` at
+        // `/` and only canonical relative WorkspacePaths (never containing `..`) reach WorkspaceFs,
+        // where paths outside allowed roots are denied as PermissionDenied / exists=false.
+        for traversal in [
+            Path::new("../../etc/passwd"),
+            Path::new("/scratch/../../etc/passwd"),
+        ] {
+            assert_eq!(
+                io_kind(fs.read_file(traversal).await.unwrap_err()),
+                ErrorKind::PermissionDenied,
+                "read_file({traversal:?})"
+            );
+            assert!(
+                !fs.exists(traversal).await.unwrap(),
+                "exists({traversal:?}) should report false for denied virtual path"
+            );
+        }
+        let seen = backing.take_seen();
+        assert_eq!(seen, vec!["etc/passwd"; 4]);
+        assert!(seen.iter().all(|path| !path.contains("..")));
+
+        // Traversal back to an allowed workspace path resolves cleanly inside the virtual root.
+        assert_eq!(
+            fs.read_file(Path::new("/scratch/sub/../note.txt"))
+                .await
+                .unwrap(),
+            b"ok"
+        );
+        assert_eq!(backing.take_seen(), vec!["scratch/note.txt"]);
+    }
+}

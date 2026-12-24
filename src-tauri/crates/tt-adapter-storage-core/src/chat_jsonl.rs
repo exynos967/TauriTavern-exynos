@@ -147,3 +147,85 @@ pub(crate) fn read_header_record(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_prefix_and_read_header_strip_leading_bom_and_bom_only_preamble() {
+        // BOM directly on header line
+        let with_inline_bom = b"\xef\xbb\xbf{\"user_name\":\"You\",\"chat_metadata\":{\"integrity\":\"id-1\"}}\n{\"mes\":\"hi\"}\n";
+        let mut cursor = std::io::Cursor::new(&with_inline_bom[..]);
+        let (header, offset) = read_header_record(&mut cursor)
+            .expect("read inline BOM header")
+            .expect("header present");
+        assert_eq!(
+            header,
+            br#"{"user_name":"You","chat_metadata":{"integrity":"id-1"}}"#
+        );
+        assert_eq!(
+            offset as usize,
+            with_inline_bom.iter().position(|&b| b == b'\n').unwrap() + 1
+        );
+
+        // BOM-only first line followed by blank line and header
+        let with_bom_line =
+            b"  \xef\xbb\xbf  \n\r\n  {\"user_name\":\"You\"}  \n{\"mes\":\"after\"}\n";
+        let mut cursor2 = std::io::Cursor::new(&with_bom_line[..]);
+        let (header2, _) = read_header_record(&mut cursor2)
+            .expect("read BOM-only preamble header")
+            .expect("header present");
+        assert_eq!(header2, br#"{"user_name":"You"}"#);
+    }
+
+    #[test]
+    fn header_parsers_reject_non_string_or_empty_integrity_and_parse_chat_id_variants() {
+        for bad in [
+            br#"{"chat_metadata":{"integrity":123}}"#.as_slice(),
+            br#"{"chat_metadata":{"integrity":true}}"#.as_slice(),
+            br#"{"chat_metadata":{"integrity":null}}"#.as_slice(),
+            br#"{"chat_metadata":{"integrity":""}}"#.as_slice(),
+        ] {
+            assert!(
+                matches!(parse_header(bad), Err(DomainError::InvalidData(_))),
+                "parse_header should reject {:?}",
+                std::str::from_utf8(bad)
+            );
+            assert!(
+                matches!(parse_header_metadata(bad), Err(DomainError::InvalidData(_))),
+                "parse_header_metadata should reject {:?}",
+                std::str::from_utf8(bad)
+            );
+            assert!(
+                matches!(
+                    parse_header_integrity(bad),
+                    Err(DomainError::InvalidData(_))
+                ),
+                "parse_header_integrity should reject {:?}",
+                std::str::from_utf8(bad)
+            );
+        }
+
+        // Valid integer/string chat_id_hash and valid integrity
+        let raw_int =
+            br#"{"chat_metadata":{"chat_id_hash":987654321,"integrity":"valid-id","extra":{"nested":[1]}}}"#;
+        let meta_raw = parse_header_metadata(raw_int)
+            .expect("valid header metadata")
+            .expect("metadata present");
+        let parsed_meta: HeaderMetadata = serde_json::from_str(meta_raw.get()).unwrap();
+        assert_eq!(parsed_meta.integrity.as_deref(), Some("valid-id"));
+        assert_eq!(parsed_meta.chat_id().unwrap().as_deref(), Some("987654321"));
+
+        let raw_str = br#"{"chat_metadata":{"chat_id_hash":"hash-str"}}"#;
+        let parsed_str: HeaderMetadata =
+            serde_json::from_str(parse_header_metadata(raw_str).unwrap().unwrap().get()).unwrap();
+        assert_eq!(parsed_str.chat_id().unwrap().as_deref(), Some("hash-str"));
+
+        // Non-scalar chat_id_hash yields None rather than failing
+        let raw_obj = br#"{"chat_metadata":{"chat_id_hash":{"nested":true}}}"#;
+        let parsed_obj: HeaderMetadata =
+            serde_json::from_str(parse_header_metadata(raw_obj).unwrap().unwrap().get()).unwrap();
+        assert_eq!(parsed_obj.chat_id().unwrap(), None);
+    }
+}

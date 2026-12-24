@@ -2129,4 +2129,242 @@ mod tests {
             .set_meta("after_upgrade", "ok")
             .expect("upgraded DB is writable");
     }
+
+    #[test]
+    fn recover_interrupted_sqlite_import_handles_no_previous_orphan_missing_and_corrupt_state() {
+        // 1. had_previous = false discards unverified live + candidate + sidecars + state.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let private = temp.path().join("_tauritavern");
+            fs::create_dir_all(&private).unwrap();
+            let live = private.join("library.db");
+            let cand = private.join(SQLITE_IMPORT_CANDIDATE_FILE);
+            let state = private.join(SQLITE_IMPORT_STATE_FILE);
+            let wal = sqlite_sidecar_paths(&live)[0].clone();
+            fs::write(&live, b"unverified-live").unwrap();
+            fs::write(&cand, b"unverified-candidate").unwrap();
+            fs::write(&wal, b"stale-wal").unwrap();
+            fs::write(&state, r#"{"phase":"verifying","had_previous":false}"#).unwrap();
+
+            assert!(recover_interrupted_sqlite_import(&live).unwrap());
+            assert!(!live.exists());
+            assert!(!cand.exists());
+            assert!(!wal.exists());
+            assert!(!state.exists());
+        }
+
+        // 2. Missing state file with orphan previous_db and no live auto-restores previous_db.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let lib = SqliteLibrary::open(temp.path()).unwrap();
+            lib.set_meta("orphan_marker", "restored-ok").unwrap();
+            lib.close_all_connections().unwrap();
+            drop(lib);
+
+            let private = temp.path().join("_tauritavern");
+            let live = private.join("library.db");
+            let prev = private.join(SQLITE_IMPORT_PREVIOUS_FILE);
+            let cand = private.join(SQLITE_IMPORT_CANDIDATE_FILE);
+            fs::rename(&live, &prev).unwrap();
+            fs::write(&cand, b"leftover-candidate").unwrap();
+            assert!(!live.exists());
+
+            assert!(recover_interrupted_sqlite_import(&live).unwrap());
+            assert!(live.is_file());
+            assert!(!prev.exists());
+            assert!(!cand.exists());
+
+            let reopened = SqliteLibrary::open(temp.path()).unwrap();
+            assert_eq!(
+                reopened.get_meta("orphan_marker").unwrap().as_deref(),
+                Some("restored-ok")
+            );
+        }
+
+        // 3. had_previous = true with BOTH live and previous_db missing fails fast.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let private = temp.path().join("_tauritavern");
+            fs::create_dir_all(&private).unwrap();
+            let live = private.join("library.db");
+            let state = private.join(SQLITE_IMPORT_STATE_FILE);
+            fs::write(&state, r#"{"phase":"swapping","had_previous":true}"#).unwrap();
+
+            let err = recover_interrupted_sqlite_import(&live)
+                .expect_err("missing both live and previous_db must fail fast");
+            assert!(matches!(err, DomainError::InternalError(_)), "got: {err:?}");
+            assert!(
+                state.is_file(),
+                "state file must remain on unrecoverable error"
+            );
+        }
+
+        // 4. Corrupt state JSON (and state missing boolean had_previous) errors WITHOUT deleting previous_db.
+        for bad_state in ["{not-json", r#"{"phase":"swapping"}"#] {
+            let temp = tempfile::tempdir().unwrap();
+            let private = temp.path().join("_tauritavern");
+            fs::create_dir_all(&private).unwrap();
+            let live = private.join("library.db");
+            let prev = private.join(SQLITE_IMPORT_PREVIOUS_FILE);
+            let state = private.join(SQLITE_IMPORT_STATE_FILE);
+            fs::write(&prev, b"precious-previous-db").unwrap();
+            fs::write(&state, bad_state).unwrap();
+
+            let err = recover_interrupted_sqlite_import(&live)
+                .expect_err("corrupt or incomplete state JSON must fail");
+            assert!(matches!(err, DomainError::InternalError(_)), "got: {err:?}");
+            assert_eq!(
+                fs::read(&prev).unwrap(),
+                b"precious-previous-db",
+                "previous_db must NOT be deleted on corrupt state JSON"
+            );
+        }
+    }
+
+    #[test]
+    fn reopen_and_verify_on_corrupt_db_does_not_store_bad_writer_and_allows_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        library.set_meta("good_marker", "intact").unwrap();
+        // Seed a large payload so the DB spans multiple pages and page 1 stays intact
+        // when we corrupt a trailing data page for PRAGMA quick_check.
+        let large_value = "A".repeat(32 * 1024);
+        library.set_meta("big_blob", &large_value).unwrap();
+        library.close_all_connections().unwrap();
+
+        let backup_good = temp.path().join("good-backup.db");
+        fs::copy(library.db_path(), &backup_good).unwrap();
+
+        // Case A: non-SQLite garbage file fails open_writer_connection and leaves writer = None.
+        let epoch_before_a = library.reopen_epoch();
+        fs::write(library.db_path(), b"completely corrupt garbage").unwrap();
+        assert!(library.reopen_and_verify().is_err());
+        assert!(library.writer.lock().unwrap().is_none());
+        assert_eq!(library.reopen_epoch(), epoch_before_a);
+
+        // Case B: corrupt B-tree page passes open_writer_connection (header/user_version intact)
+        // but fails PRAGMA quick_check -> returns InvalidData and MUST NOT store bad connection.
+        fs::copy(&backup_good, library.db_path()).unwrap();
+        let mut db_bytes = fs::read(library.db_path()).unwrap();
+        let len = db_bytes.len();
+        assert!(len >= 16_384, "expected multi-page DB, got {len} bytes");
+        // Corrupt the interior of the final data page (leaving page 1 header untouched).
+        for byte in &mut db_bytes[len - 4096..len - 2048] {
+            *byte ^= 0xFF;
+        }
+        fs::write(library.db_path(), &db_bytes).unwrap();
+
+        let epoch_before_b = library.reopen_epoch();
+        let err = library
+            .reopen_and_verify()
+            .expect_err("corrupt data page must fail quick_check");
+        assert!(
+            matches!(
+                err,
+                DomainError::InvalidData(_) | DomainError::InternalError(_)
+            ),
+            "got: {err:?}"
+        );
+        assert!(
+            library.writer.lock().unwrap().is_none(),
+            "bad connection must NOT be stored into self.writer"
+        );
+        assert_eq!(library.reopen_epoch(), epoch_before_b);
+
+        // Restoring the good backup and calling reopen_and_verify succeeds cleanly.
+        fs::copy(&backup_good, library.db_path()).unwrap();
+        library.reopen_and_verify().expect("reopen restored DB");
+        assert!(library.writer.lock().unwrap().is_some());
+        assert_eq!(
+            library.get_meta("good_marker").unwrap().as_deref(),
+            Some("intact")
+        );
+    }
+
+    #[test]
+    fn with_read_discards_old_epoch_reader_instead_of_returning_it_to_pool() {
+        use std::sync::Barrier;
+
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        library.set_meta("epoch_test", "v1").unwrap();
+        assert!(library.readers.lock().unwrap().is_empty());
+
+        let reader_entered = Arc::new(Barrier::new(2));
+        let epoch_advanced = Arc::new(Barrier::new(2));
+        let lib_reader = Arc::clone(&library);
+        let b_enter = Arc::clone(&reader_entered);
+        let b_advance = Arc::clone(&epoch_advanced);
+
+        let handle = std::thread::spawn(move || {
+            lib_reader
+                .with_read(|conn| {
+                    let val: Option<String> = read_meta_on_conn(conn, "epoch_test")?;
+                    b_enter.wait();
+                    b_advance.wait();
+                    Ok(val)
+                })
+                .expect("in-flight read succeeds")
+        });
+
+        reader_entered.wait();
+        let epoch_before = library.reopen_epoch();
+        library.drop_all_connections_unverified().unwrap();
+        library.reopen_and_verify().unwrap();
+        assert!(library.reopen_epoch() > epoch_before);
+        epoch_advanced.wait();
+
+        assert_eq!(handle.join().unwrap().as_deref(), Some("v1"));
+        assert_eq!(
+            library.readers.lock().unwrap().len(),
+            0,
+            "reader checked out under old reopen_epoch must be discarded, not returned to pool"
+        );
+
+        // A read at the current epoch DOES return its connection to the pool.
+        assert_eq!(
+            library.get_meta("epoch_test").unwrap().as_deref(),
+            Some("v1")
+        );
+        assert_eq!(library.readers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn with_bulk_tx_restores_pragmas_and_rolls_back_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+
+        let err = library
+            .with_bulk_tx::<(), _>(|tx| {
+                let bulk_cache: i64 = tx
+                    .pragma_query_value(None, "cache_size", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read bulk cache_size", e))?;
+                let bulk_ckpt: i64 = tx
+                    .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read bulk wal_autocheckpoint", e))?;
+                assert_eq!(bulk_cache, BULK_MIGRATION_CACHE_SIZE_KIB);
+                assert_eq!(bulk_ckpt, 0);
+
+                set_meta_in_tx(tx, "should_rollback", "yes", "seed inside bulk tx")?;
+                Err(DomainError::InvalidData("forced bulk abort".to_string()))
+            })
+            .expect_err("bulk tx should propagate closure error");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        // Transaction rolled back AND writer PRAGMAs were restored to defaults.
+        assert_eq!(library.get_meta("should_rollback").unwrap(), None);
+        let (restored_cache, restored_ckpt): (i64, i64) = library
+            .with_write(|conn| {
+                let cache: i64 = conn
+                    .pragma_query_value(None, "cache_size", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read restored cache_size", e))?;
+                let ckpt: i64 = conn
+                    .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read restored wal_autocheckpoint", e))?;
+                Ok((cache, ckpt))
+            })
+            .unwrap();
+        assert_eq!(restored_cache, DEFAULT_CACHE_SIZE_KIB);
+        assert_eq!(restored_ckpt, DEFAULT_WAL_AUTOCHECKPOINT);
+    }
 }

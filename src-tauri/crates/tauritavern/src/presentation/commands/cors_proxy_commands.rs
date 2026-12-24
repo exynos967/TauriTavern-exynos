@@ -221,4 +221,40 @@ mod tests {
         cancel_task.await.unwrap();
         assert!(matches!(result, Err(CommandError::Cancelled(_))));
     }
+
+    #[test]
+    fn byte_string_round_trips_every_byte_from_0x00_through_0xff() {
+        assert_eq!(byte_string(&[]), "");
+        assert_eq!(byte_string_bytes(""), Some(Vec::new()));
+
+        let all_bytes: Vec<u8> = (0u8..=u8::MAX).collect();
+        let encoded = byte_string(&all_bytes);
+        let chars: Vec<char> = encoded.chars().collect();
+        assert_eq!(chars.len(), 256);
+        assert_eq!(chars[0x00], '\u{0000}');
+        assert_eq!(chars[0x7F], '\u{007F}');
+        assert_eq!(chars[0x80], '\u{0080}');
+        assert_eq!(chars[0xFF], '\u{00FF}');
+
+        let decoded = byte_string_bytes(&encoded).expect("every byte 0x00..=0xFF must round-trip");
+        assert_eq!(decoded, all_bytes);
+    }
+
+    #[test]
+    fn byte_string_bytes_rejects_code_points_above_u00ff() {
+        for invalid in [
+            "\u{0100}",
+            "header-\u{0100}-value",
+            "你好",
+            "prefix-你好",
+            "🦀",
+            "token-🦀",
+        ] {
+            assert_eq!(
+                byte_string_bytes(invalid),
+                None,
+                "non-ByteString `{invalid:?}` must be rejected"
+            );
+        }
+    }
 }

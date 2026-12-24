@@ -342,3 +342,362 @@ fn group_locator(chat_id: &str) -> ChatHistoryLocator {
         chat_id: chat_id.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use tokio::sync::{Mutex, Notify};
+    use tokio_util::sync::CancellationToken;
+    use tt_domain::errors::DomainError;
+    use tt_ports::repositories::agent_workspace_lifecycle_repository::{
+        AgentChatWorkspaceDeletion, AgentPersistentStatePrune, AgentPersistentStatePruneRequest,
+        AgentWorkspaceLifecycleRepository,
+    };
+    use tt_ports::repositories::chat_repository::{ChatRepository, ChatSearchResult};
+    use tt_ports::repositories::chat_types::ChatMessagesReadResult;
+
+    use crate::dto::chat_history_dto::CurrentCommitReason;
+    use crate::services::agent_identity::workspace_id_for_stable_chat_id;
+    use crate::test_support::StaticRunActivity;
+
+    #[derive(Default)]
+    struct InMemoryGroupChatRepo {
+        deleted_ids: StdMutex<Vec<String>>,
+        auto_backups: StdMutex<Vec<String>>,
+        backup_notified: Notify,
+        rename_suffix: Option<String>,
+    }
+
+    #[async_trait]
+    impl GroupChatRepository for InMemoryGroupChatRepo {
+        async fn list_group_chat_summaries(
+            &self,
+            _: Option<&[String]>,
+            _: bool,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_recent_group_chat_summaries(
+            &self,
+            _: Option<&[String]>,
+            _: bool,
+            _: usize,
+            _: &[PinnedGroupChat],
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_group_chats(
+            &self,
+            _: &str,
+            _: Option<&[String]>,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_payload_tail_lines(
+            &self,
+            _: &str,
+            _: usize,
+        ) -> Result<ChatPayloadTail, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_payload_before_lines(
+            &self,
+            _: &str,
+            _: ChatPayloadCursor,
+            _: usize,
+        ) -> Result<ChatPayloadChunk, DomainError> {
+            unimplemented!()
+        }
+        async fn backup_group_chat_automatic(&self, chat_id: &str) -> Result<(), DomainError> {
+            self.auto_backups.lock().unwrap().push(chat_id.to_string());
+            self.backup_notified.notify_waiters();
+            Ok(())
+        }
+        async fn delete_group_chat_payload(&self, chat_id: &str) -> Result<(), DomainError> {
+            self.deleted_ids.lock().unwrap().push(chat_id.to_string());
+            Ok(())
+        }
+        async fn rename_group_chat_payload(
+            &self,
+            _old_file_name: &str,
+            new_file_name: &str,
+        ) -> Result<String, DomainError> {
+            Ok(match &self.rename_suffix {
+                Some(suffix) => format!("{new_file_name}{suffix}"),
+                None => new_file_name.to_string(),
+            })
+        }
+        async fn import_group_chat_payload(&self, _: &Path) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn restore_group_chat_backup(&self, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_summary(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<ChatSearchResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_metadata(&self, _: &str) -> Result<Box<RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Box<RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn set_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn update_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_group_chat_store_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn list_group_chat_store_keys(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_last_group_chat_message(
+            &self,
+            _: &str,
+            _: FindLastMessageQuery,
+        ) -> Result<Option<LocatedChatMessage>, DomainError> {
+            unimplemented!()
+        }
+        async fn read_group_chat_messages(
+            &self,
+            _: &str,
+            _: &[usize],
+        ) -> Result<ChatMessagesReadResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_raw_message(
+            &self,
+            _: &str,
+            _: usize,
+        ) -> Result<Option<Value>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_group_chat_messages(
+            &self,
+            _: &str,
+            _: ChatMessageSearchQuery,
+        ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLifecycleRepo {
+        deleted_workspaces: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AgentWorkspaceLifecycleRepository for RecordingLifecycleRepo {
+        async fn copy_persistent_states(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_chat_workspace(
+            &self,
+            workspace_id: &str,
+        ) -> Result<AgentChatWorkspaceDeletion, DomainError> {
+            self.deleted_workspaces
+                .lock()
+                .await
+                .push(workspace_id.to_string());
+            Ok(AgentChatWorkspaceDeletion {
+                workspace_id: workspace_id.to_string(),
+                removed: true,
+                run_ids: Vec::new(),
+            })
+        }
+        async fn prune_persistent_states(
+            &self,
+            workspace_id: &str,
+            _: AgentPersistentStatePruneRequest,
+        ) -> Result<AgentPersistentStatePrune, DomainError> {
+            Ok(AgentPersistentStatePrune {
+                workspace_id: workspace_id.to_string(),
+                removed_state_ids: Vec::new(),
+            })
+        }
+    }
+
+    fn dummy_chat_repo() -> Arc<dyn ChatRepository> {
+        Arc::new(crate::services::noop_deps_test_support::NoopDeps)
+    }
+
+    #[tokio::test]
+    async fn delete_group_chat_rejects_active_agent_run_before_mutating_storage() {
+        let group_repo = Arc::new(InMemoryGroupChatRepo::default());
+        let lifecycle_repo = Arc::new(RecordingLifecycleRepo::default());
+        let lifecycle = Arc::new(AgentWorkspaceLifecycleService::new(
+            lifecycle_repo.clone(),
+            StaticRunActivity::with_active(vec!["run-group-1".to_string()]),
+            Arc::new(Mutex::new(())),
+        ));
+        let history = Arc::new(ChatHistoryCoordinator::new(
+            dummy_chat_repo(),
+            group_repo.clone(),
+        ));
+        let service = GroupChatService::new(group_repo.clone(), lifecycle, history);
+
+        let err = service
+            .delete_group_chat(DeleteGroupChatDto {
+                id: "group-chat-1".to_string(),
+            })
+            .await
+            .expect_err("active agent run must reject delete_group_chat");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("agent.workspace_in_use")
+        ));
+        assert!(group_repo.deleted_ids.lock().unwrap().is_empty());
+        assert!(lifecycle_repo.deleted_workspaces.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_group_chat_deletes_payload_and_workspace_when_inactive() {
+        let group_repo = Arc::new(InMemoryGroupChatRepo::default());
+        let lifecycle_repo = Arc::new(RecordingLifecycleRepo::default());
+        let lifecycle = Arc::new(AgentWorkspaceLifecycleService::new(
+            lifecycle_repo.clone(),
+            StaticRunActivity::none(),
+            Arc::new(Mutex::new(())),
+        ));
+        let history = Arc::new(ChatHistoryCoordinator::new(
+            dummy_chat_repo(),
+            group_repo.clone(),
+        ));
+        let service = GroupChatService::new(group_repo.clone(), lifecycle, history);
+
+        service
+            .delete_group_chat(DeleteGroupChatDto {
+                id: "group-chat-1".to_string(),
+            })
+            .await
+            .expect("delete inactive group chat");
+
+        assert_eq!(
+            *group_repo.deleted_ids.lock().unwrap(),
+            vec!["group-chat-1"]
+        );
+        let expected_workspace = workspace_id_for_stable_chat_id(
+            &tt_domain::models::agent::AgentChatRef::Group {
+                chat_id: "group-chat-1".to_string(),
+            },
+            "group-chat-1",
+        )
+        .unwrap();
+        assert_eq!(
+            lifecycle_repo.deleted_workspaces.lock().await.as_slice(),
+            std::slice::from_ref(&expected_workspace)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rename_group_chat_invalidates_both_old_and_committed_new_locators() {
+        let group_repo = Arc::new(InMemoryGroupChatRepo {
+            rename_suffix: Some("-committed".to_string()),
+            ..Default::default()
+        });
+        let lifecycle = Arc::new(AgentWorkspaceLifecycleService::new(
+            Arc::new(RecordingLifecycleRepo::default()),
+            StaticRunActivity::none(),
+            Arc::new(Mutex::new(())),
+        ));
+        let history = Arc::new(ChatHistoryCoordinator::new(
+            dummy_chat_repo(),
+            group_repo.clone(),
+        ));
+        let service = GroupChatService::new(group_repo.clone(), lifecycle, history.clone());
+
+        history
+            .note_current_committed(group_locator("group-old"), CurrentCommitReason::Mutation)
+            .await;
+        history
+            .note_current_committed(
+                group_locator("group-new-committed"),
+                CurrentCommitReason::Mutation,
+            )
+            .await;
+        history
+            .note_current_committed(
+                group_locator("group-control"),
+                CurrentCommitReason::Mutation,
+            )
+            .await;
+
+        let committed = service
+            .rename_group_chat(RenameGroupChatDto {
+                old_file_name: "group-old".to_string(),
+                new_file_name: "group-new".to_string(),
+            })
+            .await
+            .expect("rename group chat");
+        assert_eq!(committed, "group-new-committed");
+
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(history.clone().run(cancel.clone()));
+        let notified = group_repo.backup_notified.notified();
+        tokio::pin!(notified);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("control group backup should fire");
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *group_repo.auto_backups.lock().unwrap(),
+            vec!["group-control".to_string()]
+        );
+
+        cancel.cancel();
+        worker.await.expect("worker exits cleanly");
+    }
+}

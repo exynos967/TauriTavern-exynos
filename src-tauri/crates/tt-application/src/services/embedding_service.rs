@@ -696,7 +696,8 @@ mod tests {
     use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
     use tt_ports::repositories::vector_repository::{
         LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
-        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest,
+        RemoteEmbeddingCatalog, RemoteEmbeddingProtocol, RemoteEmbeddingRepository,
+        RemoteEmbeddingRequest,
     };
 
     use super::{
@@ -785,5 +786,295 @@ mod tests {
         assert!(
             matches!(models_err, ApplicationError::ValidationError(ref msg) if msg == KOBOLDCPP_EMBEDDING_RETIRED_ERROR)
         );
+    }
+
+    #[test]
+    fn normalize_embeddings_rejects_count_mismatch_empty_non_finite_and_mixed_dimensions() {
+        use super::normalize_embeddings;
+
+        // Count mismatch -> InternalError
+        let err =
+            normalize_embeddings(vec![vec![1.0, 0.0]], 2).expect_err("count mismatch must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::InternalError(ref msg) if msg.contains("returned 1 vectors for 2 inputs")
+        ));
+
+        // Empty vector -> ValidationError
+        let err = normalize_embeddings(vec![vec![]], 1).expect_err("empty vector must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("must not be empty")
+        ));
+
+        // Non-finite values -> ValidationError
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = normalize_embeddings(vec![vec![1.0, bad]], 1)
+                .expect_err(&format!("non-finite {bad:?} must fail"));
+            assert!(matches!(
+                err,
+                ApplicationError::ValidationError(ref msg) if msg.contains("non-finite")
+            ));
+        }
+
+        // Mismatched dimensions -> ValidationError
+        let err = normalize_embeddings(vec![vec![1.0, 0.0], vec![1.0, 0.0, 0.0]], 2)
+            .expect_err("mixed dimensions must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("mixed dimensions")
+        ));
+
+        // Zero vector -> ValidationError
+        let err = normalize_embeddings(vec![vec![0.0, 0.0]], 1).expect_err("zero vector must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("zero vector")
+        ));
+    }
+
+    #[derive(Default)]
+    struct BatchRecordingRemoteRepo {
+        batches: std::sync::Mutex<Vec<(RemoteEmbeddingProtocol, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl RemoteEmbeddingRepository for BatchRecordingRemoteRepo {
+        async fn embed(
+            &self,
+            request: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            let embeddings = request
+                .texts
+                .iter()
+                .enumerate()
+                .map(|(idx, _)| vec![(idx + 1) as f32, 0.0])
+                .collect();
+            self.batches
+                .lock()
+                .unwrap()
+                .push((request.protocol, request.texts));
+            Ok(RemoteEmbeddingBatch {
+                embeddings,
+                reported_model: None,
+            })
+        }
+
+        async fn list_models(
+            &self,
+            _catalog: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<Value>, DomainError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_providers_batch_by_ten_items() {
+        let remote = Arc::new(BatchRecordingRemoteRepo::default());
+        let service = EmbeddingService::new(
+            remote.clone(),
+            Arc::new(PanicLocalEmbeddingRepo),
+            Arc::new(crate::test_support::TestSecretRepository::active(
+                tt_domain::models::secret::SecretKeys::OPENAI,
+                "oa-key",
+            )),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+        let request = VectorRouteRequestDto {
+            source: "openai".to_string(),
+            ..Default::default()
+        };
+        let context = EmbeddingSourceContext::from_request(&request).unwrap();
+        let texts = (0..25).map(|i| format!("text-{i}")).collect::<Vec<_>>();
+
+        let result = service
+            .embed_for_request(&context, &request, texts, false)
+            .await
+            .unwrap();
+        assert_eq!(result.len(), 25);
+
+        let batches = remote.batches.lock().unwrap();
+        let sizes = batches.iter().map(|(_, t)| t.len()).collect::<Vec<_>>();
+        assert_eq!(sizes, vec![10, 10, 5]);
+        assert_eq!(batches[0].1[0], "text-0");
+        assert_eq!(batches[1].1[0], "text-10");
+        assert_eq!(batches[2].1[4], "text-24");
+    }
+
+    #[tokio::test]
+    async fn webllm_returns_normalized_precomputed_vectors_and_errors_when_missing() {
+        let service = EmbeddingService::new(
+            Arc::new(PanicRemoteEmbeddingRepo),
+            Arc::new(PanicLocalEmbeddingRepo),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+        let request = VectorRouteRequestDto {
+            source: "webllm".to_string(),
+            embeddings: std::collections::HashMap::from([("hello".to_string(), vec![3.0, 4.0])]),
+            ..Default::default()
+        };
+        let context = EmbeddingSourceContext::from_request(&request).unwrap();
+
+        let ok = service
+            .embed_for_request(&context, &request, vec!["hello".to_string()], false)
+            .await
+            .unwrap();
+        assert!((ok[0][0] - 0.6).abs() < 1e-6);
+        assert!((ok[0][1] - 0.8).abs() < 1e-6);
+
+        let err = service
+            .embed_for_request(
+                &context,
+                &request,
+                vec!["hello".to_string(), "missing".to_string()],
+                false,
+            )
+            .await
+            .expect_err("missing precomputed vector must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg)
+                if msg.contains("Precomputed embedding is missing")
+        ));
+    }
+
+    #[tokio::test]
+    async fn ios_allowlist_blocks_unapproved_remote_sources_and_chutes_rejects_bad_host_labels() {
+        use tt_domain::ios_policy::IosPolicyProfile;
+        use tt_domain::models::secret::SecretKeys;
+
+        // 1. iOS External Beta profile has allowlist List(["openai", "claude", "makersuite"])
+        // and endpoint_overrides = false.
+        let ios_restricted = resolve_ios_policy_activation_report(
+            IosPolicyScope::Ios,
+            None,
+            Some(IosPolicyProfile::IosExternalBeta),
+        )
+        .unwrap();
+        let restricted_service = EmbeddingService::new(
+            Arc::new(PanicRemoteEmbeddingRepo),
+            Arc::new(PanicLocalEmbeddingRepo),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            ios_restricted,
+        );
+
+        assert!(
+            restricted_service
+                .ensure_remote_source_allowed(VectorSource::OpenAi)
+                .is_ok()
+        );
+        assert!(
+            restricted_service
+                .ensure_remote_source_allowed(VectorSource::Palm)
+                .is_ok()
+        );
+        for blocked in [
+            VectorSource::OpenRouter,
+            VectorSource::Chutes,
+            VectorSource::TogetherAi, // policy_source() == None -> requires AllowlistMode::All
+            VectorSource::NomicAi,    // policy_source() == None -> requires AllowlistMode::All
+            VectorSource::Ollama,     // Custom requires allowlist + endpoint_overrides
+        ] {
+            let err = restricted_service
+                .ensure_remote_source_allowed(blocked)
+                .expect_err(&format!("iOS allowlist must block {blocked:?}"));
+            assert!(matches!(err, ApplicationError::PermissionDenied(_)));
+        }
+
+        // Also verified through embed_for_request and resolve_user_endpoint before remote transport.
+        let blocked_req = VectorRouteRequestDto {
+            source: "ollama".to_string(),
+            api_url: "http://127.0.0.1:11434".to_string(),
+            ..Default::default()
+        };
+        let blocked_ctx = EmbeddingSourceContext::from_request(&blocked_req).unwrap();
+        assert!(matches!(
+            restricted_service.resolve_user_endpoint(VectorSource::Ollama, &blocked_req),
+            Err(ApplicationError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            restricted_service
+                .embed_for_request(&blocked_ctx, &blocked_req, vec!["hi".to_string()], false)
+                .await,
+            Err(ApplicationError::PermissionDenied(_))
+        ));
+
+        // iOS Full profile uses AllowlistMode::All -> unmapped sources like TogetherAi are allowed.
+        let ios_all = resolve_ios_policy_activation_report(
+            IosPolicyScope::Ios,
+            None,
+            Some(IosPolicyProfile::Full),
+        )
+        .unwrap();
+        let full_ios_service = EmbeddingService::new(
+            Arc::new(PanicRemoteEmbeddingRepo),
+            Arc::new(PanicLocalEmbeddingRepo),
+            Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+            ios_all,
+        );
+        assert!(
+            full_ios_service
+                .ensure_remote_source_allowed(VectorSource::TogetherAi)
+                .is_ok()
+        );
+
+        // 2. Chutes HostLabel injection guard rejects host-escaping model labels before transport.
+        let remote = Arc::new(BatchRecordingRemoteRepo::default());
+        let chutes_service = EmbeddingService::new(
+            remote.clone(),
+            Arc::new(PanicLocalEmbeddingRepo),
+            Arc::new(crate::test_support::TestSecretRepository::active(
+                SecretKeys::CHUTES,
+                "chutes-key",
+            )),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+
+        for bad_model in [
+            "evil.example/x?",
+            "a.b",
+            "evil.example#",
+            "user@evil",
+            "-leading",
+            "trailing-",
+        ] {
+            let req = VectorRouteRequestDto {
+                source: "chutes".to_string(),
+                model: bad_model.to_string(),
+                ..Default::default()
+            };
+            let ctx = EmbeddingSourceContext::from_request(&req).unwrap();
+            let err = chutes_service
+                .embed_for_request(&ctx, &req, vec!["hi".to_string()], false)
+                .await
+                .expect_err(&format!("bad Chutes HostLabel {bad_model:?} must fail"));
+            assert!(
+                matches!(err, ApplicationError::ValidationError(_)),
+                "expected ValidationError for {bad_model:?}, got {err:?}"
+            );
+        }
+        assert!(remote.batches.lock().unwrap().is_empty());
+
+        // Valid HostLabel builds expected https://<label>.chutes.ai/v1 base URL.
+        let ok_req = VectorRouteRequestDto {
+            source: "chutes".to_string(),
+            model: "chutes-qwen-qwen3-embedding-8b".to_string(),
+            ..Default::default()
+        };
+        let ok_ctx = EmbeddingSourceContext::from_request(&ok_req).unwrap();
+        chutes_service
+            .embed_for_request(&ok_ctx, &ok_req, vec!["hi".to_string()], false)
+            .await
+            .unwrap();
+        let batches = remote.batches.lock().unwrap();
+        assert!(matches!(
+            &batches[0].0,
+            RemoteEmbeddingProtocol::OpenAi {
+                base_url,
+                omit_model: true,
+                ..
+            } if base_url == "https://chutes-qwen-qwen3-embedding-8b.chutes.ai/v1"
+        ));
     }
 }

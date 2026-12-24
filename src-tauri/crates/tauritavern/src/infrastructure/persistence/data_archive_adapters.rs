@@ -350,4 +350,93 @@ mod tests {
         assert!(protected.is_file());
         assert!(!stale.exists());
     }
+
+    #[test]
+    fn resolve_user_backup_root_validates_handle_and_existing_directory() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let alice_dir = temp.path().join("alice");
+        fs::create_dir(&alice_dir).expect("create alice user directory");
+        let file_not_dir = temp.path().join("plain-file");
+        fs::write(&file_not_dir, b"not a dir").expect("write regular file");
+
+        for invalid_handle in [
+            "",
+            "   \t\n ",
+            ".",
+            "..",
+            "alice/bob",
+            "alice\\bob",
+            "/alice",
+            "\\alice",
+            "../alice",
+            "./alice",
+        ] {
+            let err = resolve_user_backup_root(temp.path(), invalid_handle)
+                .expect_err(&format!("invalid handle `{invalid_handle}` must fail"));
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "expected InvalidData for `{invalid_handle}`, got: {err:?}"
+            );
+        }
+
+        for missing_or_file in ["nonexistent-user", "plain-file"] {
+            let err = resolve_user_backup_root(temp.path(), missing_or_file)
+                .expect_err(&format!("`{missing_or_file}` must fail as NotFound"));
+            assert!(
+                matches!(err, DomainError::NotFound(_)),
+                "expected NotFound for `{missing_or_file}`, got: {err:?}"
+            );
+        }
+
+        let (handle, user_root) =
+            resolve_user_backup_root(temp.path(), "  alice  ").expect("valid existing directory");
+        assert_eq!(handle, "alice");
+        assert_eq!(user_root, alice_dir);
+    }
+
+    #[test]
+    fn prepare_import_archive_path_moves_temporary_archive_and_preserves_user_archive() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).expect("create workspace dir");
+
+        // Non-temporary user archive stays in place and nothing is written into workspace.
+        let user_archive = temp.path().join("user-backup.zip");
+        fs::write(&user_archive, b"user-archive-bytes").expect("write user archive");
+        let resolved_user = prepare_import_archive_path(&user_archive, &workspace, false)
+            .expect("prepare non-temporary archive");
+        assert_eq!(resolved_user, user_archive);
+        assert_eq!(
+            fs::read(&user_archive).expect("read original user archive"),
+            b"user-archive-bytes"
+        );
+        assert!(!workspace.join("import.archive").exists());
+
+        // Temporary archive is moved into workspace/import.archive and removed from source.
+        let temp_archive = temp.path().join("incoming-temp.archive");
+        fs::write(&temp_archive, b"temp-archive-bytes").expect("write temp archive");
+        let staged = prepare_import_archive_path(&temp_archive, &workspace, true)
+            .expect("prepare temporary archive");
+        assert_eq!(staged, workspace.join("import.archive"));
+        assert!(!temp_archive.exists());
+        assert_eq!(
+            fs::read(&staged).expect("read staged archive"),
+            b"temp-archive-bytes"
+        );
+
+        // Missing temporary source returns InternalError when both rename and copy fail.
+        let missing_workspace = temp.path().join("workspace-missing");
+        fs::create_dir(&missing_workspace).expect("create missing workspace dir");
+        let err = prepare_import_archive_path(
+            &temp.path().join("does-not-exist.archive"),
+            &missing_workspace,
+            true,
+        )
+        .expect_err("missing temporary archive must fail");
+        assert!(
+            matches!(err, DomainError::InternalError(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(!missing_workspace.join("import.archive").exists());
+    }
 }

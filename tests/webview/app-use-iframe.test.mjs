@@ -180,3 +180,94 @@ test('app-use enters frames explicitly, respects outer obstruction, follows navi
         fixture.remove();
     }
 });
+
+test('app-use rejects non-axis-aligned iframe transforms, blocks sandboxed opaque-origin frames, and masks sensitive content inside same-origin frames', async () => {
+    const fixture = document.createElement('div');
+    fixture.style.cssText = 'position:fixed;left:40px;top:100px;width:600px;height:420px;background:white';
+    document.body.append(fixture);
+    const observation = createObservation({ sensitiveSelector: '[data-private]' });
+    observation.enterRun('iframe-security');
+    try {
+        const wrapper = document.createElement('div');
+        wrapper.style.cssText = 'position:fixed;left:40px;top:100px;width:440px;height:320px';
+        fixture.append(wrapper);
+
+        const frame = document.createElement('iframe');
+        frame.title = 'Mapped child';
+        frame.style.cssText = 'position:absolute;left:0;top:0;width:400px;height:280px;border:4px solid gray;padding:6px;box-sizing:content-box;transform:scale(0.5);transform-origin:top left';
+        frame.srcdoc = `<!doctype html><style>body{margin:0}</style>
+            <button id="child-btn" style="position:fixed;left:10px;top:10px;width:120px;height:40px" onclick="this.dataset.clicks=String(Number(this.dataset.clicks||0)+1)">Child button</button>
+            <input id="child-pw" type="password" value="secret" style="position:fixed;left:20px;top:70px;width:100px;height:40px;margin:0;box-sizing:border-box">
+            <div id="child-priv" data-private style="position:fixed;left:160px;top:70px;width:80px;height:30px;margin:0;box-sizing:border-box">Private inside frame</div>
+            <div id="child-offscreen" data-private style="position:fixed;left:600px;top:600px;width:80px;height:30px">Offscreen secret</div>`;
+        const frameReady = loaded(frame);
+        wrapper.append(frame);
+        await frameReady;
+
+        const sandboxed = document.createElement('iframe');
+        sandboxed.title = 'Sandboxed frame';
+        sandboxed.setAttribute('sandbox', '');
+        sandboxed.style.cssText = 'position:fixed;left:300px;top:100px;width:200px;height:140px;border:1px solid gray';
+        sandboxed.srcdoc = '<!doctype html><button>Hidden in sandbox</button>';
+        const sandboxReady = loaded(sandboxed);
+        fixture.append(sandboxed);
+        await sandboxReady;
+        expect(sandboxed.contentDocument).toBeNull();
+
+        const overview = observation.snapshot({ depth: 6 });
+        const sandboxLine = overview.tree.split('\n').find(line => line.includes('"Sandboxed frame"'));
+        expect(sandboxLine).toContain('omitted="content is not accessible from this page; it may be isolated or cross-origin"');
+        expect(overview.tree).not.toContain('Hidden in sandbox');
+        const sandboxRef = ref(overview, 'Sandboxed frame');
+        const enteredSandbox = observation.snapshot({ root: sandboxRef, depth: 6 });
+        expect(enteredSandbox.tree).not.toContain('Hidden in sandbox');
+        expect(enteredSandbox.tree).toContain('omitted="content is not accessible');
+        const enteredSandboxRef = ref(enteredSandbox, 'Sandboxed frame');
+        const sandboxSelectorErr = throws(() => observation.snapshot({ root: enteredSandboxRef, selector: 'button' }), 'sandboxed frame allowed selector traversal');
+        expect(sandboxSelectorErr.message).toContain('omitted');
+        const sandboxInteractErr = throws(() => interact({ action: 'click', root: enteredSandboxRef, selector: 'button' }, observation), 'sandboxed frame allowed interaction');
+        expect(sandboxInteractErr.message).toContain('omitted');
+
+        // Same-origin iframe sensitive content is traversed and mapped into top-viewport coordinates by captureLayout.
+        // Frame left=40, top=100, border=4, padding=6, scale=0.5 => origin offset (45, 105).
+        const layout = observation.captureLayout({});
+        expect(layout.masks).toEqual([
+            { x: 55, y: 140, width: 50, height: 20 },
+            { x: 125, y: 140, width: 40, height: 15 },
+        ]);
+
+        const childPage = observation.snapshot({ root: ref(observation.snapshot({ depth: 6 }), 'Mapped child'), depth: 6 });
+        const childBtnRef = ref(childPage, 'Child button');
+        const childBtn = frame.contentDocument.getElementById('child-btn');
+
+        const rejectedTransforms = [
+            { target: frame, prop: 'transform', value: 'rotate(15deg)' },
+            { target: frame, prop: 'rotate', value: '15deg' },
+            { target: frame, prop: 'transform', value: 'skewX(15deg)' },
+            { target: frame, prop: 'transform', value: 'skewY(15deg)' },
+            { target: frame, prop: 'transform', value: 'scaleX(-1)' },
+            { target: frame, prop: 'transform', value: 'scaleY(-1)' },
+            { target: frame, prop: 'scale', value: '-1 1' },
+            { target: frame, prop: 'transform', value: 'translate3d(0, 0, 10px)' },
+            { target: wrapper, prop: 'transform', value: 'rotate(10deg)' },
+        ];
+        for (const { target, prop, value } of rejectedTransforms) {
+            const prev = target.style[prop];
+            target.style[prop] = value;
+            try {
+                const err = throws(() => interact({ action: 'click', ref: childBtnRef }, observation), `transform ${prop}: ${value} was not rejected`);
+                expect(err.message).toContain('rotation, skew, or 3D transform');
+                expect(childBtn.dataset.clicks ?? '0').toBe('0');
+            } finally {
+                target.style[prop] = prev;
+            }
+        }
+
+        // Restored to positive axis-aligned scale, the iframe becomes interactive again.
+        const clicked = interact({ action: 'click', ref: childBtnRef }, observation);
+        expect(clicked.dispatched).toBe(true);
+        expect(childBtn.dataset.clicks).toBe('1');
+    } finally {
+        fixture.remove();
+    }
+});

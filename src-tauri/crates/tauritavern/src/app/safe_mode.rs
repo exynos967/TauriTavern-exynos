@@ -86,3 +86,201 @@ impl SafeMode {
         self.state.lock().expect("safe mode state poisoned")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use tt_domain::models::safe_mode::OFFER_LAUNCH_COUNT;
+
+    use super::*;
+
+    #[cfg(unix)]
+    struct RestorePermissionsGuard {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestorePermissionsGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[test]
+    fn register_launch_recovers_from_corrupt_record_without_blocking_startup() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        fs::write(temp.path().join("safe-mode.json"), b"{corrupt json")
+            .expect("write corrupt safe-mode record");
+
+        let safe_mode = SafeMode::register_launch(temp.path());
+        assert!(!safe_mode.rescue_requested());
+        assert_eq!(safe_mode.prompt(), None);
+
+        // The corrupt file has been replaced by a valid record containing this first launch,
+        // so subsequent launches reach the Offer threshold cleanly on the 5th launch.
+        let persisted = FileLaunchRecordRepository::new(temp.path())
+            .load()
+            .expect("record should be overwritten with valid JSON");
+        assert_ne!(persisted, LaunchRecord::default());
+
+        for step in 2..OFFER_LAUNCH_COUNT {
+            let next = SafeMode::register_launch(temp.path());
+            assert!(!next.rescue_requested());
+            assert_eq!(next.prompt(), None, "launch {step} should not offer yet");
+        }
+        let fifth = SafeMode::register_launch(temp.path());
+        assert!(!fifth.rescue_requested());
+        assert_eq!(fifth.prompt(), Some(SafeModePrompt::Offer));
+    }
+
+    #[test]
+    fn register_launch_downgrades_to_normal_when_record_path_is_occupied_by_directory() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        fs::create_dir(temp.path().join("safe-mode.json"))
+            .expect("occupy record path with directory");
+
+        let safe_mode = SafeMode::register_launch(temp.path());
+        assert!(!safe_mode.rescue_requested());
+        assert_eq!(safe_mode.prompt(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn register_launch_downgrades_unconsumable_rescue_and_offer_to_normal_when_save_fails() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let app_root = temp.path().join("app");
+        fs::create_dir(&app_root).expect("create app_root");
+
+        // Persist a pending rescue request while app_root is writable.
+        let initial = SafeMode::register_launch(&app_root);
+        initial.request().expect("persist rescue request");
+
+        // Make app_root read-only so load() succeeds and reads `requested = true`,
+        // while save() fails when creating its staging temp file.
+        fs::set_permissions(&app_root, fs::Permissions::from_mode(0o555))
+            .expect("set app_root read-only");
+        let _restore = RestorePermissionsGuard {
+            path: app_root.clone(),
+            mode: 0o755,
+        };
+        if fs::write(app_root.join(".write-probe"), b"").is_ok() {
+            // Skip permission-based assertion when running with root/CAP_DAC_OVERRIDE privileges.
+            let _ = fs::remove_file(app_root.join(".write-probe"));
+            return;
+        }
+
+        let blocked_rescue = SafeMode::register_launch(&app_root);
+        assert!(
+            !blocked_rescue.rescue_requested(),
+            "unconsumable rescue request must downgrade to Normal to avoid an infinite rescue loop"
+        );
+        assert_eq!(blocked_rescue.prompt(), None);
+
+        // Once writable again, the unconsumed rescue request is executed once and consumed.
+        fs::set_permissions(&app_root, fs::Permissions::from_mode(0o755))
+            .expect("restore app_root writable");
+        let consumed_rescue = SafeMode::register_launch(&app_root);
+        assert!(consumed_rescue.rescue_requested());
+        assert_eq!(consumed_rescue.prompt(), None);
+
+        let after_rescue = SafeMode::register_launch(&app_root);
+        assert!(!after_rescue.rescue_requested());
+
+        // Also verify Offer downgrades to Normal when save() fails on the 5th launch.
+        for _ in 2..OFFER_LAUNCH_COUNT {
+            let launch = SafeMode::register_launch(&app_root);
+            assert_eq!(launch.prompt(), None);
+        }
+        fs::set_permissions(&app_root, fs::Permissions::from_mode(0o555))
+            .expect("set app_root read-only before offer launch");
+        let blocked_offer = SafeMode::register_launch(&app_root);
+        assert!(!blocked_offer.rescue_requested());
+        assert_eq!(blocked_offer.prompt(), None);
+    }
+
+    #[test]
+    fn request_persistence_failure_returns_err_without_mutating_record_or_prompt() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let mut safe_mode = SafeMode::register_launch(temp.path());
+        for _ in 1..OFFER_LAUNCH_COUNT {
+            safe_mode = SafeMode::register_launch(temp.path());
+        }
+        assert_eq!(safe_mode.prompt(), Some(SafeModePrompt::Offer));
+        let record_before = safe_mode.lock().record.clone();
+
+        // Replace safe-mode.json with a directory so atomic file replacement fails cross-platform.
+        let record_path = temp.path().join("safe-mode.json");
+        fs::remove_file(&record_path).expect("remove existing record file");
+        fs::create_dir(&record_path).expect("occupy record path with directory");
+
+        let err = safe_mode
+            .request()
+            .expect_err("request must fail when record cannot be persisted");
+        assert!(
+            matches!(err, DomainError::InternalError(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(safe_mode.prompt(), Some(SafeModePrompt::Offer));
+        assert_eq!(safe_mode.lock().record, record_before);
+
+        // Removing the directory collision allows a subsequent request to succeed cleanly.
+        fs::remove_dir(&record_path).expect("remove colliding directory");
+        safe_mode
+            .request()
+            .expect("request succeeds once path is writable again");
+        assert_eq!(safe_mode.prompt(), None);
+        assert!(SafeMode::register_launch(temp.path()).rescue_requested());
+    }
+
+    #[test]
+    fn dismiss_prompt_persists_dismissal_only_for_offer_and_not_for_report() {
+        // Offer dismissal clears the prompt and writes back a cleared LaunchRecord.
+        let offer_temp = tempfile::tempdir().expect("create temp dir for offer");
+        let mut offer_mode = SafeMode::register_launch(offer_temp.path());
+        for _ in 1..OFFER_LAUNCH_COUNT {
+            offer_mode = SafeMode::register_launch(offer_temp.path());
+        }
+        assert_eq!(offer_mode.prompt(), Some(SafeModePrompt::Offer));
+
+        offer_mode.dismiss_prompt();
+        assert_eq!(offer_mode.prompt(), None);
+        let persisted_after_dismiss = FileLaunchRecordRepository::new(offer_temp.path())
+            .load()
+            .expect("reload dismissed record");
+        assert_eq!(persisted_after_dismiss, LaunchRecord::default());
+        assert_eq!(SafeMode::register_launch(offer_temp.path()).prompt(), None);
+
+        // Report dismissal clears the UI prompt without calling dismiss_offer() or overwriting
+        // accumulated launch timestamps on disk.
+        let report_temp = tempfile::tempdir().expect("create temp dir for report");
+        let mut report_mode = SafeMode::register_launch(report_temp.path());
+        for _ in 2..OFFER_LAUNCH_COUNT {
+            report_mode = SafeMode::register_launch(report_temp.path());
+        }
+        assert_eq!(report_mode.prompt(), None);
+        let record_before_report_dismiss = FileLaunchRecordRepository::new(report_temp.path())
+            .load()
+            .expect("load record before report dismissal");
+
+        let report = SafeModeReport {
+            auto_upload_paused: true,
+        };
+        report_mode.report(report.clone());
+        assert_eq!(report_mode.prompt(), Some(SafeModePrompt::Report(report)));
+
+        report_mode.dismiss_prompt();
+        assert_eq!(report_mode.prompt(), None);
+        let record_after_report_dismiss = FileLaunchRecordRepository::new(report_temp.path())
+            .load()
+            .expect("load record after report dismissal");
+        assert_eq!(record_after_report_dismiss, record_before_report_dismiss);
+
+        // Because the 4 prior launches were preserved, the next launch triggers Offer.
+        let next_launch = SafeMode::register_launch(report_temp.path());
+        assert_eq!(next_launch.prompt(), Some(SafeModePrompt::Offer));
+    }
+}

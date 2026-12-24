@@ -669,4 +669,95 @@ mod tests {
         let out2 = run_regex_script(&s2, "Hello Alice (v2)!", Some(&macros)).expect("escaped");
         assert_eq!(out2, "Hello Bob!");
     }
+
+    #[test]
+    fn fancy_regex_catastrophic_backtracking_hits_limit_and_returns_invalid_data() {
+        // Lookahead inside the repeated alternation keeps execution in fancy-regex's backtracking
+        // VM rather than delegating to the linear-time `regex` engine. On 17 `'a'`s without `'b'`,
+        // the backtrack count exceeds `MAX_REGEX_BACKTRACKS` (250_000) while staying under
+        // fancy-regex's default 1_000_000 limit.
+        let script = sample_script("/^(?:a(?=a)|a)+b/", "x");
+        let input = "a".repeat(17);
+
+        let err = run_regex_script(&script, &input, None)
+            .expect_err("catastrophic backtracking must fail with InvalidData");
+        assert!(
+            matches!(err, DomainError::InvalidData(ref msg) if msg.contains("backtrack")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn replacement_expansion_exceeding_4mib_fails_fast_on_standard_and_fancy_paths() {
+        let chunk = "x".repeat(64 * 1024);
+        let input = "a".repeat(65); // 65 * 64 KiB = 4,259,840 bytes > MAX_REGEX_OUTPUT_BYTES
+
+        let std_script = sample_script("/a/g", &chunk);
+        let std_err = run_regex_script(&std_script, &input, None)
+            .expect_err("standard regex expansion above 4 MiB must fail");
+        assert!(
+            matches!(std_err, DomainError::InvalidData(ref msg) if msg.contains("4 MiB")),
+            "unexpected standard regex error: {std_err:?}"
+        );
+
+        // Positive lookahead forces the fancy-regex execution path.
+        let fancy_script = sample_script("/(?=a)a/g", &chunk);
+        let fancy_err = run_regex_script(&fancy_script, &input, None)
+            .expect_err("fancy regex expansion above 4 MiB must fail");
+        assert!(
+            matches!(fancy_err, DomainError::InvalidData(ref msg) if msg.contains("4 MiB")),
+            "unexpected fancy regex error: {fancy_err:?}"
+        );
+    }
+
+    #[test]
+    fn global_zero_width_matches_on_multibyte_utf8_advance_by_char_width() {
+        // Lookahead zero-width match on CJK text must advance by char::len_utf8(), not 1 byte.
+        let cjk_script = sample_script("/(?=.)/g", "|");
+        let cjk_out = run_regex_script(&cjk_script, "你好", None).expect("zero-width on CJK");
+        assert_eq!(cjk_out, "|你|好");
+
+        // Mixed 1-, 2-, 3-, and 4-byte UTF-8 characters.
+        let mixed_out = run_regex_script(&cjk_script, "aé你🦀", None).expect("zero-width mixed");
+        assert_eq!(mixed_out, "|a|é|你|🦀");
+
+        // Zero-width match that also matches at end-of-string must terminate cleanly.
+        let end_script = sample_script("/(?:(?=.)|$)/g", "|");
+        let end_out = run_regex_script(&end_script, "你好", None).expect("zero-width at eof");
+        assert_eq!(end_out, "|你|好|");
+    }
+
+    #[test]
+    fn replacement_handles_escaped_dollar_named_captures_and_non_global_first_match() {
+        // `$$` emits a literal `$` without interpolating `$1` or `$<name>`, and `$<name>` expands
+        // named captures (including trim_strings) on both standard and fancy regex paths.
+        let mut std_named = sample_script(
+            "/(?<greeting>\\w+)\\s+(?<target>\\w+)/g",
+            "$$1|$$<target>|$<target>:$<greeting>|$<missing>",
+        );
+        std_named.trim_strings = vec!["_".to_string()];
+        let out = run_regex_script(&std_named, "Hi_ World_", None).expect("named replacement");
+        assert_eq!(out, "$1|$<target>|World:Hi|");
+
+        let fancy_named = sample_script(
+            "/(?<=\\[)(?<key>\\w+)=(?<val>\\w+)(?=\\])/g",
+            "$<val>=$$$<key>",
+        );
+        let fancy_out =
+            run_regex_script(&fancy_named, "[hp=100] [mp=50]", None).expect("fancy named");
+        assert_eq!(fancy_out, "[100=$hp] [50=$mp]");
+
+        // Without the `g` flag, only the first match is replaced on both standard and fancy paths.
+        let std_non_global = sample_script("/foo/i", "bar");
+        assert_eq!(
+            run_regex_script(&std_non_global, "Foo foo FOO", None).expect("std non-global"),
+            "bar foo FOO"
+        );
+
+        let fancy_non_global = sample_script("/(?<=@)foo/", "bar");
+        assert_eq!(
+            run_regex_script(&fancy_non_global, "@foo @foo", None).expect("fancy non-global"),
+            "@bar @foo"
+        );
+    }
 }

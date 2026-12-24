@@ -684,3 +684,285 @@ pub(crate) fn prepare_imported_card(
             ))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_json_surrogate_escapes_handles_pairs_lone_surrogates_and_backslash_parity() {
+        // Valid emoji surrogate pairs (uppercase & lowercase) are preserved without reallocation.
+        let valid_emoji = r#"{"text":"hi \uD83D\uDE00 and \ud83d\ude00"}"#;
+        let normalized = normalize_json_surrogate_escapes(valid_emoji);
+        assert!(matches!(normalized, Cow::Borrowed(_)));
+        assert_eq!(normalized.as_ref(), valid_emoji);
+
+        // Lone high surrogates (isolated, before non-surrogate, trailing, and before valid pair).
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\uD800""#).as_ref(),
+            r#""\uFFFD""#
+        );
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\uDBFF\u0041""#).as_ref(),
+            r#""\uFFFD\u0041""#
+        );
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#"\uD83D"#).as_ref(),
+            r#"\uFFFD"#
+        );
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\uD83D\uD83D\uDE00""#).as_ref(),
+            r#""\uFFFD\uD83D\uDE00""#
+        );
+
+        // Lone low surrogates & reversed pair.
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\uDC00""#).as_ref(),
+            r#""\uFFFD""#
+        );
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\uDFFF""#).as_ref(),
+            r#""\uFFFD""#
+        );
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\uDE00\uD83D""#).as_ref(),
+            r#""\uFFFD\uFFFD""#
+        );
+
+        // Backslash parity: even count means literal `\uD800` text (preserved); odd count means
+        // escaped backslashes followed by a real unicode escape (normalized).
+        let even_two = r#""\\uD800""#;
+        let res_two = normalize_json_surrogate_escapes(even_two);
+        assert!(matches!(res_two, Cow::Borrowed(_)));
+        assert_eq!(res_two.as_ref(), even_two);
+
+        let even_four = r#""\\\\uDC00""#;
+        let res_four = normalize_json_surrogate_escapes(even_four);
+        assert!(matches!(res_four, Cow::Borrowed(_)));
+        assert_eq!(res_four.as_ref(), even_four);
+
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\\\uD800""#).as_ref(),
+            r#""\\\uFFFD""#
+        );
+        assert_eq!(
+            normalize_json_surrogate_escapes(r#""\\\\\uDC00""#).as_ref(),
+            r#""\\\\\uFFFD""#
+        );
+
+        // End-to-end JSON import succeeds on lone surrogates while keeping valid emoji intact.
+        let imported = parse_imported_character_json(
+            r#"{"name":"Emoji\uD83D\uDE00","description":"lone \uD800 and \\\uDC00 literal \\uD800"}"#,
+        )
+        .expect("normalized card JSON should parse");
+        assert_eq!(imported.character.name, "Emoji😀");
+        assert_eq!(
+            imported.character.description,
+            "lone \u{FFFD} and \\\u{FFFD} literal \\uD800"
+        );
+    }
+
+    #[test]
+    fn legacy_aliases_talkativeness_defaults_and_convert_legacy_card_preserve_unknown_fields() {
+        // 1. Legacy V1 card using all legacy aliases, missing talkativeness, and unknown fields.
+        let legacy_json = serde_json::json!({
+            "char_name": "Lyra",
+            "char_persona": "A wandering bard.",
+            "char_greeting": "Care for a song?",
+            "example_dialogue": "<START>\nLyra: *strums lute*",
+            "world_scenario": "A moonlit tavern.",
+            "creatorcomment": "Imported from legacy format.",
+            "custom_meta": { "origin": "v1", "stars": 5 },
+            "x_extra": "preserve-me",
+            "json_data": "should-be-stripped"
+        })
+        .to_string();
+
+        let mut imported = parse_imported_character_json(&legacy_json).expect("parse legacy card");
+        assert_eq!(imported.character.name, "Lyra");
+        assert_eq!(imported.character.description, "A wandering bard.");
+        assert_eq!(imported.character.first_mes, "Care for a song?");
+        assert_eq!(
+            imported.character.mes_example,
+            "<START>\nLyra: *strums lute*"
+        );
+        assert_eq!(imported.character.scenario, "A moonlit tavern.");
+        assert_eq!(
+            imported.character.creator_notes,
+            "Imported from legacy format."
+        );
+        assert_eq!(imported.character.talkativeness, 0.5);
+        assert_eq!(imported.character.data.extensions.talkativeness(), 0.5);
+
+        prepare_imported_card(
+            &mut imported.card,
+            &imported.character,
+            CharacterImportMode::New {
+                preserve_file_name: None,
+            },
+        )
+        .expect("prepare legacy card in New mode");
+        let prepared: Value = serde_json::from_slice(&imported.card.to_vec()).unwrap();
+        assert_eq!(prepared["spec"], "chara_card_v2");
+        assert_eq!(prepared["data"]["name"], "Lyra");
+        assert_eq!(prepared["data"]["description"], "A wandering bard.");
+        assert_eq!(prepared["data"]["extensions"]["talkativeness"], 0.5);
+        assert_eq!(prepared["data"]["extensions"]["fav"], false);
+        assert!(prepared.pointer("/data/extensions/world").is_none());
+        assert!(prepared.get("json_data").is_none());
+        assert_eq!(prepared["custom_meta"]["origin"], "v1");
+        assert_eq!(prepared["custom_meta"]["stars"], 5);
+        assert_eq!(prepared["x_extra"], "preserve-me");
+
+        // 2. Legacy aliases must NOT overwrite non-empty primary fields.
+        let primary_wins = parse_imported_character_json(
+            &serde_json::json!({
+                "name": "PrimaryName",
+                "char_name": "AliasName",
+                "description": "PrimaryDesc",
+                "char_persona": "AliasDesc",
+                "first_mes": "PrimaryGreet",
+                "char_greeting": "AliasGreet",
+                "scenario": "PrimaryScene",
+                "world_scenario": "AliasScene",
+                "mes_example": "PrimaryEx",
+                "example_dialogue": "AliasEx",
+                "creator_notes": "PrimaryNote",
+                "creatorcomment": "AliasNote"
+            })
+            .to_string(),
+        )
+        .expect("parse primary+alias card");
+        assert_eq!(primary_wins.character.name, "PrimaryName");
+        assert_eq!(primary_wins.character.description, "PrimaryDesc");
+        assert_eq!(primary_wins.character.first_mes, "PrimaryGreet");
+        assert_eq!(primary_wins.character.scenario, "PrimaryScene");
+        assert_eq!(primary_wins.character.mes_example, "PrimaryEx");
+        assert_eq!(primary_wins.character.creator_notes, "PrimaryNote");
+
+        // 3. Explicit talkativeness = 0.0 is preserved on both legacy and V2 cards.
+        let legacy_zero =
+            parse_imported_character_json(r#"{"name":"QuietV1","talkativeness":0.0}"#)
+                .expect("parse quiet legacy card");
+        assert_eq!(legacy_zero.character.talkativeness, 0.0);
+        assert_eq!(legacy_zero.character.data.extensions.talkativeness(), 0.0);
+
+        let v2_zero = parse_imported_character_json(
+            &serde_json::json!({
+                "spec": "chara_card_v2",
+                "spec_version": "2.0",
+                "name": "QuietV2",
+                "data": {
+                    "name": "QuietV2",
+                    "extensions": { "talkativeness": 0.0 }
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse quiet v2 card");
+        assert_eq!(v2_zero.character.talkativeness, 0.0);
+        assert_eq!(v2_zero.character.data.extensions.talkativeness(), 0.0);
+
+        // 4. Replace mode binds `data.extensions.world` while preserving unknown fields & extensions
+        //    on both legacy cards (`convert_legacy_card`) and V2 spec cards (`apply_spec_card_import_state`).
+        let mut legacy_replace = parse_imported_character_json(
+            &serde_json::json!({
+                "char_name": "Lyra",
+                "talkativeness": 0.0,
+                "custom_top": 42,
+                "data": {
+                    "extensions": { "existing_ext": "keep" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse legacy replace card");
+        prepare_imported_card(
+            &mut legacy_replace.card,
+            &legacy_replace.character,
+            CharacterImportMode::Replace {
+                file_stem: "Lyra",
+                primary_lorebook: "LyraWorld",
+            },
+        )
+        .expect("prepare legacy replace");
+        let legacy_rep_val: Value = serde_json::from_slice(&legacy_replace.card.to_vec()).unwrap();
+        assert_eq!(legacy_rep_val["data"]["extensions"]["world"], "LyraWorld");
+        assert_eq!(legacy_rep_val["data"]["extensions"]["existing_ext"], "keep");
+        assert_eq!(legacy_rep_val["data"]["extensions"]["talkativeness"], 0.0);
+        assert_eq!(legacy_rep_val["custom_top"], 42);
+
+        let mut v2_no_ext = parse_imported_character_json(
+            &serde_json::json!({
+                "spec": "chara_card_v2",
+                "spec_version": "2.0",
+                "name": "Aria",
+                "custom_v2": true,
+                "data": {
+                    "name": "Aria",
+                    "description": "Heroine"
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse v2 without extensions");
+        prepare_imported_card(
+            &mut v2_no_ext.card,
+            &v2_no_ext.character,
+            CharacterImportMode::Replace {
+                file_stem: "Aria",
+                primary_lorebook: "AriaLore",
+            },
+        )
+        .expect("prepare v2 replace");
+        let v2_rep_val: Value = serde_json::from_slice(&v2_no_ext.card.to_vec()).unwrap();
+        assert_eq!(v2_rep_val["data"]["extensions"]["world"], "AriaLore");
+        assert_eq!(v2_rep_val["data"]["extensions"]["fav"], false);
+        assert_eq!(v2_rep_val["custom_v2"], true);
+    }
+
+    #[test]
+    fn calculate_data_size_uses_utf16_code_units_and_js_string_semantics() {
+        // Empty array contributes 0.
+        assert_eq!(
+            calculate_data_size(&serde_json::json!({ "empty_arr": [] })),
+            0
+        );
+
+        // Non-BMP emoji `😀` (U+1F600) is 4 UTF-8 bytes, 1 Unicode scalar, and 2 UTF-16 code units.
+        let data = serde_json::json!({
+            "ascii": "abc",                    // 3
+            "cjk": "中文",                     // 2
+            "emoji": "😀",                     // 2 (surrogate pair in UTF-16)
+            "mixed": "a中😀",                  // 1 + 1 + 2 = 4
+            "null_val": null,                  // 4 ("null")
+            "bool_t": true,                    // 4 ("true")
+            "bool_f": false,                   // 5 ("false")
+            "num": 1234,                       // 4 ("1234")
+            "arr": [null, "ab", "😀", true],   // 0 + 2 + 2 + 4 + 3 commas = 11
+            "obj": { "ignored": "value" }      // 15 ("[object Object]")
+        });
+        assert_eq!(
+            calculate_data_size(&data),
+            3 + 2 + 2 + 4 + 4 + 4 + 5 + 4 + 11 + 15
+        );
+
+        // `calculate_character_data_size` prefers `card_value["data"]` and falls back to `to_v2().data`.
+        let imported =
+            parse_imported_character_json(r#"{"name":"A😀","description":"中文"}"#).unwrap();
+        let with_data = serde_json::json!({ "data": { "name": "A😀" } });
+        assert_eq!(
+            calculate_character_data_size(&with_data, &imported.character),
+            3
+        );
+
+        let without_data = serde_json::json!({ "name": "A😀" });
+        let expected_v2_size =
+            calculate_data_size(&serde_json::to_value(&imported.character.to_v2().data).unwrap());
+        assert_eq!(
+            calculate_character_data_size(&without_data, &imported.character),
+            expected_v2_size
+        );
+        assert!(expected_v2_size > 0);
+    }
+}

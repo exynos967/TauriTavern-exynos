@@ -42,7 +42,7 @@ pub(crate) fn with_workers_ai_model_id(mut model: Value) -> Result<Value, Domain
 mod tests {
     use serde_json::json;
 
-    use super::{parse_workers_ai_models, workers_ai_model_name};
+    use super::{parse_workers_ai_models, with_workers_ai_model_id, workers_ai_model_name};
 
     #[test]
     fn parses_models_result_without_mutating_shape() {
@@ -85,5 +85,37 @@ mod tests {
         let error = workers_ai_model_name(&json!({ "properties": [] })).unwrap_err();
 
         assert!(error.to_string().contains("without name"));
+    }
+
+    #[test]
+    fn with_workers_ai_model_id_inserts_trimmed_name_and_preserves_fields() {
+        let normalized = with_workers_ai_model_id(json!({
+            "name": "  @cf/meta/llama-3.1-8b-instruct  ",
+            "description": "Fast model",
+            "properties": [{ "property_id": "beta", "value": "false" }]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            normalized,
+            json!({
+                "id": "@cf/meta/llama-3.1-8b-instruct",
+                "name": "  @cf/meta/llama-3.1-8b-instruct  ",
+                "description": "Fast model",
+                "properties": [{ "property_id": "beta", "value": "false" }]
+            })
+        );
+    }
+
+    #[test]
+    fn with_workers_ai_model_id_rejects_missing_blank_or_non_object_entries() {
+        for invalid in [
+            json!({ "properties": [] }),
+            json!({ "name": "   " }),
+            json!("@cf/meta/llama"),
+        ] {
+            let error = with_workers_ai_model_id(invalid).unwrap_err();
+            assert!(error.to_string().contains("without name"), "{error}");
+        }
     }
 }

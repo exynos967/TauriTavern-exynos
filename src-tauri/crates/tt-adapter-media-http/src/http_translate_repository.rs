@@ -190,7 +190,12 @@ async fn translate_deeplx(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::*;
+    use tt_domain::models::endpoint_url::http_origin;
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     #[tokio::test]
     async fn addresses_the_page_configured_need_approval() {
@@ -243,5 +248,272 @@ mod tests {
             let error = repository.translate(request).await.unwrap_err();
             assert!(error.to_string().contains("has been retired"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn translate_libre_sends_expected_payload_handles_api_key_and_parses_response() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTranslateRepository::new(Arc::clone(&pool));
+
+        for (api_key, expected_api_key) in [
+            (Some("  libre-secret  ".to_string()), Some("libre-secret")),
+            (Some("   ".to_string()), None),
+            (None, None),
+        ] {
+            let (url, server) = spawn_json_response(
+                200,
+                "application/json",
+                r#"{"translatedText":"你好世界"}"#.as_bytes().to_vec(),
+            )
+            .await;
+            let parsed_url: Url = format!("{url}/translate").parse().unwrap();
+            pool.allow_user_endpoints(&[http_origin(&parsed_url).unwrap()]);
+
+            let translated = repository
+                .translate(TranslateRequest::Libre {
+                    url: parsed_url,
+                    api_key,
+                    text: "Hello world".to_string(),
+                    lang: "zh".to_string(),
+                })
+                .await
+                .unwrap();
+            let request = server.await.unwrap();
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+
+            assert_eq!(translated, "你好世界");
+            assert!(request.starts_with("POST /translate HTTP/1.1"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("accept: application/json")
+            );
+            assert_eq!(body["q"], "Hello world");
+            assert_eq!(body["source"], "auto");
+            assert_eq!(body["target"], "zh");
+            assert_eq!(body["format"], "text");
+            assert_eq!(
+                body.get("api_key").and_then(Value::as_str),
+                expected_api_key
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_libre_rejects_missing_empty_invalid_json_and_http_errors() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTranslateRepository::new(Arc::clone(&pool));
+
+        for (status, body, expected_snippet) in [
+            (
+                200,
+                br#"{"translatedText":""}"#.to_vec(),
+                "missing translatedText",
+            ),
+            (
+                200,
+                br#"{"other":"value"}"#.to_vec(),
+                "missing translatedText",
+            ),
+            (200, b"not-json".to_vec(), "not valid JSON"),
+            (400, b"unsupported target language".to_vec(), "HTTP 400"),
+        ] {
+            let (url, server) = spawn_json_response(status, "application/json", body).await;
+            let parsed_url: Url = format!("{url}/translate").parse().unwrap();
+            pool.allow_user_endpoints(&[http_origin(&parsed_url).unwrap()]);
+
+            let error = repository
+                .translate(TranslateRequest::Libre {
+                    url: parsed_url,
+                    api_key: None,
+                    text: "Hello".to_string(),
+                    lang: "zh".to_string(),
+                })
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            assert!(
+                matches!(&error, DomainError::InternalError(message) if message.contains("LibreTranslate") && message.contains(expected_snippet)),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_deeplx_parses_response_and_respects_user_configured_endpoint_flag() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTranslateRepository::new(Arc::clone(&pool));
+
+        // Built-in DeepLX endpoint (user_configured_endpoint: false) bypasses user-endpoint grant.
+        let (url, server) = spawn_json_response(
+            200,
+            "application/json",
+            r#"{"code":200,"data":"こんにちは"}"#.as_bytes().to_vec(),
+        )
+        .await;
+        let parsed_url: Url = format!("{url}/translate").parse().unwrap();
+        let translated = repository
+            .translate(TranslateRequest::Deeplx {
+                url: parsed_url,
+                user_configured_endpoint: false,
+                text: "Hello".to_string(),
+                lang: "JA".to_string(),
+            })
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+
+        assert_eq!(translated, "こんにちは");
+        assert_eq!(body["text"], "Hello");
+        assert_eq!(body["source_lang"], "auto");
+        assert_eq!(body["target_lang"], "JA");
+
+        // User-configured DeepLX endpoint works once approved and rejects malformed/error responses.
+        for (status, response_body, expected_snippet) in [
+            (200, br#"{"code":200,"data":""}"#.to_vec(), "missing data"),
+            (200, br#"{"code":200}"#.to_vec(), "missing data"),
+            (200, b"{broken".to_vec(), "not valid JSON"),
+            (502, b"gateway failure".to_vec(), "HTTP 502"),
+        ] {
+            let (url, server) =
+                spawn_json_response(status, "application/json", response_body).await;
+            let parsed_url: Url = format!("{url}/translate").parse().unwrap();
+            pool.allow_user_endpoints(&[http_origin(&parsed_url).unwrap()]);
+
+            let error = repository
+                .translate(TranslateRequest::Deeplx {
+                    url: parsed_url,
+                    user_configured_endpoint: true,
+                    text: "Hello".to_string(),
+                    lang: "ZH".to_string(),
+                })
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            assert!(
+                matches!(&error, DomainError::InternalError(message) if message.contains("DeepLX") && message.contains(expected_snippet)),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_deepl_sends_form_payload_auth_header_and_parses_first_translation() {
+        let (url, server) = spawn_json_response(
+            200,
+            "application/json",
+            r#"{"translations":[{"detected_source_language":"EN","text":"你好 & 世界"}]}"#
+                .as_bytes()
+                .to_vec(),
+        )
+        .await;
+        let endpoint = format!("{url}/v2/translate");
+
+        let translated = translate_deepl(
+            reqwest::Client::new(),
+            &endpoint,
+            "deepl-key:fx".to_string(),
+            "Hello & world".to_string(),
+            "ZH".to_string(),
+        )
+        .await
+        .unwrap();
+        let request = server.await.unwrap();
+        let lowered = request.to_ascii_lowercase();
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+
+        assert_eq!(translated, "你好 & 世界");
+        assert!(request.starts_with("POST /v2/translate HTTP/1.1"));
+        assert!(lowered.contains("authorization: deepl-auth-key deepl-key:fx"));
+        assert!(lowered.contains("content-type: application/x-www-form-urlencoded"));
+        assert_eq!(body, "text=Hello+%26+world&target_lang=ZH");
+
+        for (status, response_body, expected_snippet) in [
+            (
+                200,
+                br#"{"translations":[]}"#.to_vec(),
+                "missing translations[0].text",
+            ),
+            (
+                200,
+                br#"{"translations":[{"text":""}]}"#.to_vec(),
+                "missing translations[0].text",
+            ),
+            (403, b"forbidden".to_vec(), "HTTP 403"),
+        ] {
+            let (url, server) =
+                spawn_json_response(status, "application/json", response_body).await;
+            let error = translate_deepl(
+                reqwest::Client::new(),
+                &url,
+                "key".to_string(),
+                "Hello".to_string(),
+                "ZH".to_string(),
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+
+            assert!(
+                matches!(&error, DomainError::InternalError(message) if message.contains("DeepL") && message.contains(expected_snippet)),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    async fn spawn_json_response(
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let response_head = format!(
+                "HTTP/1.1 {status} Status\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response_head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            request
+        });
+        (url, handle)
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0_u8; 1024];
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed connection before headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let expected_len = header_end + 4 + content_length;
+        while bytes.len() < expected_len {
+            let mut buffer = [0_u8; 1024];
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed connection before body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&bytes[..expected_len]).to_string()
     }
 }

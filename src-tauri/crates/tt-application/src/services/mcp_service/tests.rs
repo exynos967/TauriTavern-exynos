@@ -1000,3 +1000,200 @@ async fn model_catalog_reports_registration_storage_issues() {
             .contains("invalid registration JSON")
     );
 }
+
+struct BlockingCancelGateway {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    observed_cancelled: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl McpGateway for BlockingCancelGateway {
+    async fn discover_tools(
+        &self,
+        _endpoint: &McpEndpoint,
+        _request_headers: &McpRequestHeaders,
+        _protocol_version: McpProtocolVersionPreference,
+    ) -> Result<McpDiscoveryResult, DomainError> {
+        unreachable!()
+    }
+
+    async fn call_tool(
+        &self,
+        _endpoint: &McpEndpoint,
+        _request_headers: &McpRequestHeaders,
+        _protocol_version: McpProtocolVersionPreference,
+        _native_name: &str,
+        _arguments: serde_json::Map<String, serde_json::Value>,
+        cancel: CancellationToken,
+    ) -> Result<McpCallOutcome, DomainError> {
+        self.entered.notify_one();
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                self.observed_cancelled.store(true, Ordering::SeqCst);
+            }
+            _ = self.release.notified() => {}
+        }
+        Ok(McpCallOutcome::OutcomeUnknown(
+            tt_ports::mcp::McpCallIssue {
+                code: "mcp.call_cancelled".to_string(),
+                message: "cancelled".to_string(),
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn duplicate_active_call_id_returns_conflict_without_overwriting_inflight_token() {
+    let repository = Arc::new(MemoryRepository::default());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let observed_cancelled = Arc::new(AtomicBool::new(false));
+    let gateway = Arc::new(BlockingCancelGateway {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        observed_cancelled: Arc::clone(&observed_cancelled),
+    });
+    let service = Arc::new(McpService::new(repository, gateway, false));
+    let created = service
+        .create_server(
+            "Fixture".to_string(),
+            "http://127.0.0.1:3333/mcp".to_string(),
+            BTreeMap::new(),
+            McpProtocolVersionPreference::Auto,
+        )
+        .await
+        .unwrap();
+    service
+        .set_server_state(&created.id, McpServerState::Active)
+        .await
+        .unwrap();
+
+    service.start_call("call-inflight").await.unwrap();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+
+    let service_for_task = Arc::clone(&service);
+    let server_id = created.id.clone();
+    let inflight = tokio::spawn(async move {
+        service_for_task
+            .test_call(
+                "call-inflight",
+                &server_id,
+                "search".to_string(),
+                "{}".to_string(),
+            )
+            .await
+    });
+
+    // Wait deterministically until the first call is inside the gateway holding its token.
+    entered_wait.await;
+
+    // Duplicate start_call with the same call_id must fail with Conflict("mcp.call_id_in_use")
+    // and must NOT overwrite the in-flight call's CancellationToken.
+    let err = service
+        .start_call("call-inflight")
+        .await
+        .expect_err("duplicate active call_id must return Conflict");
+    assert!(
+        matches!(err, crate::errors::ApplicationError::Conflict(ref msg) if msg.contains("mcp.call_id_in_use")),
+        "expected Conflict(mcp.call_id_in_use), got: {err:?}"
+    );
+    assert!(!observed_cancelled.load(Ordering::SeqCst));
+
+    // Cancelling the call_id must cancel the ORIGINAL in-flight call's token (unblocking it
+    // without touching `release`).
+    service.cancel_call("call-inflight").await.unwrap();
+    let outcome = inflight.await.expect("join inflight").expect("call result");
+    assert!(matches!(outcome, McpCallOutcomeDto::OutcomeUnknown { .. }));
+    assert!(
+        observed_cancelled.load(Ordering::SeqCst),
+        "cancel_call must cancel the original in-flight CancellationToken"
+    );
+
+    // After completion, the call_id is free to start again.
+    service.start_call("call-inflight").await.unwrap();
+    service.cancel_call("call-inflight").await.unwrap();
+}
+
+#[test]
+fn map_call_outcome_merges_image_unsupported_diagnostics_and_sorts_by_content_index() {
+    use tt_ports::mcp::{McpCallDiagnostic, McpImageContent};
+
+    let outcome = McpCallOutcome::KnownResponse(McpKnownResponse::ToolResult(McpToolCallResult {
+        is_error: false,
+        text: vec![McpTextContent {
+            index: 2,
+            text: "hello".to_string(),
+        }],
+        images: vec![
+            McpImageContent {
+                index: 3,
+                mime_type: "image/png".to_string(),
+                data: "AAAA".to_string(),
+            },
+            McpImageContent {
+                index: 0,
+                mime_type: "image/jpeg".to_string(),
+                data: "BBBBBB".to_string(),
+            },
+        ],
+        structured_content: Some(json!({ "ok": true })),
+        diagnostics: vec![
+            McpCallDiagnostic {
+                code: "mcp.general_warning".to_string(),
+                message: "top-level warning".to_string(),
+                content_index: None,
+            },
+            McpCallDiagnostic {
+                code: "mcp.diag_four".to_string(),
+                message: "fourth block".to_string(),
+                content_index: Some(4),
+            },
+            McpCallDiagnostic {
+                code: "mcp.diag_one".to_string(),
+                message: "first block".to_string(),
+                content_index: Some(1),
+            },
+        ],
+    }));
+
+    let mapped = super::call::map_call_outcome(outcome);
+    let McpCallOutcomeDto::KnownResponse {
+        response:
+            McpKnownResponseDto::ToolResult {
+                is_error,
+                text_blocks,
+                structured_json,
+                diagnostics,
+            },
+    } = mapped
+    else {
+        panic!("expected KnownResponse::ToolResult");
+    };
+
+    assert!(!is_error);
+    assert_eq!(text_blocks.len(), 1);
+    assert_eq!(text_blocks[0].index, 2);
+    assert_eq!(text_blocks[0].text, "hello");
+    assert!(structured_json.as_deref().unwrap().contains("\"ok\": true"));
+
+    let ordered = diagnostics
+        .iter()
+        .map(|diag| (diag.content_index, diag.code.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ordered,
+        vec![
+            (Some(0), "mcp.call_content_unsupported"),
+            (Some(1), "mcp.diag_one"),
+            (Some(3), "mcp.call_content_unsupported"),
+            (Some(4), "mcp.diag_four"),
+            (None, "mcp.general_warning"),
+        ]
+    );
+    assert!(diagnostics[0].message.contains("image/jpeg"));
+    assert!(diagnostics[0].message.contains("6 encoded bytes"));
+    assert!(diagnostics[2].message.contains("image/png"));
+    assert!(diagnostics[2].message.contains("4 encoded bytes"));
+}

@@ -949,4 +949,760 @@ mod tests {
             other => panic!("unexpected policy: {other:?}"),
         }
     }
+
+    // --- Live peer validation mode tests (using SyncAutomationService::new, NOT AllowAll) ---
+
+    struct LiveTestRuleRepository {
+        rule: StdMutex<ScheduledSyncRule>,
+        save_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LiveTestRuleRepository {
+        fn new(rule: ScheduledSyncRule) -> Self {
+            Self {
+                rule: StdMutex::new(rule),
+                save_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SyncAutomationRuleRepository for LiveTestRuleRepository {
+        async fn load_or_create_rule(&self) -> Result<LoadedScheduledSyncRule, DomainError> {
+            Ok(LoadedScheduledSyncRule::new(
+                self.rule.lock().unwrap().clone(),
+            ))
+        }
+
+        async fn save_rule(&self, rule: &ScheduledSyncRule) -> Result<(), DomainError> {
+            self.save_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.rule.lock().unwrap() = rule.clone();
+            Ok(())
+        }
+    }
+
+    struct LiveTestLanSettingsRepository {
+        settings: StdMutex<LanServerSettings>,
+        save_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LiveTestLanSettingsRepository {
+        fn new(auto_start: bool) -> Self {
+            Self {
+                settings: StdMutex::new(LanServerSettings {
+                    port: 51_234,
+                    auto_start,
+                }),
+                save_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LanSyncSettingsRepository for LiveTestLanSettingsRepository {
+        async fn load_or_create_server_settings(
+            &self,
+        ) -> Result<LoadedLanServerSettings, DomainError> {
+            Ok(LoadedLanServerSettings {
+                settings: self.settings.lock().unwrap().clone(),
+                created: false,
+            })
+        }
+
+        async fn save_server_settings(
+            &self,
+            settings: &LanServerSettings,
+        ) -> Result<(), DomainError> {
+            self.save_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.settings.lock().unwrap() = settings.clone();
+            Ok(())
+        }
+
+        async fn load_or_create_sync_preferences(
+            &self,
+        ) -> Result<tt_domain::models::lan_sync::SyncPreferences, DomainError> {
+            Ok(tt_domain::models::lan_sync::SyncPreferences {
+                manual_default_mode: SyncMode::Incremental,
+                overwrite_policy: OverwritePolicy::Exact,
+            })
+        }
+
+        async fn save_sync_preferences(
+            &self,
+            _preferences: &tt_domain::models::lan_sync::SyncPreferences,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct LiveLanPeerRepo {
+        peers: StdMutex<Vec<tt_domain::models::lan_sync::LanSyncPairedDevice>>,
+    }
+
+    #[async_trait]
+    impl crate::services::lan_sync_service::LanPeerRepository for LiveLanPeerRepo {
+        async fn set_device_name(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_paired_connection(
+            &self,
+            _: &DeviceId,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load_or_create_identity(
+            &self,
+        ) -> Result<tt_domain::models::lan_sync::LanSyncIdentity, DomainError> {
+            Ok(tt_domain::models::lan_sync::LanSyncIdentity {
+                device_id: DeviceId::new("11111111-1111-4111-8111-111111111111".to_string())
+                    .unwrap(),
+                device_name: "Local".to_string(),
+                platform: "ios".to_string(),
+                ed25519_seed: ttsync_core::crypto::random_base64url(32),
+            })
+        }
+        async fn load_paired_devices(
+            &self,
+        ) -> Result<Vec<tt_domain::models::lan_sync::LanSyncPairedDevice>, DomainError> {
+            Ok(self.peers.lock().unwrap().clone())
+        }
+        async fn upsert_paired_device(
+            &self,
+            device: tt_domain::models::lan_sync::LanSyncPairedDevice,
+        ) -> Result<(), DomainError> {
+            self.peers.lock().unwrap().push(device);
+            Ok(())
+        }
+        async fn remove_paired_device(&self, device_id: &DeviceId) -> Result<(), DomainError> {
+            self.peers
+                .lock()
+                .unwrap()
+                .retain(|d| &d.grant.device_id != device_id);
+            Ok(())
+        }
+    }
+
+    struct LiveLanServerControl {
+        running: Mutex<Option<crate::services::lan_sync_service::LanServerInfo>>,
+        start_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LiveLanServerControl {
+        fn stopped() -> Self {
+            Self {
+                running: Mutex::new(None),
+                start_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::services::lan_sync_service::LanServerControl for LiveLanServerControl {
+        async fn start(
+            &self,
+            port: u16,
+        ) -> Result<crate::services::lan_sync_service::LanServerInfo, DomainError> {
+            self.start_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let info = crate::services::lan_sync_service::LanServerInfo {
+                port,
+                spki_sha256: "spki".to_string(),
+            };
+            *self.running.lock().await = Some(info.clone());
+            Ok(info)
+        }
+        async fn stop(&self) -> Result<(), DomainError> {
+            *self.running.lock().await = None;
+            Ok(())
+        }
+        async fn running_info(&self) -> Option<crate::services::lan_sync_service::LanServerInfo> {
+            self.running.lock().await.clone()
+        }
+    }
+
+    struct LiveNoopLanAddresses;
+    impl crate::services::lan_sync_service::LanAddressDiscovery for LiveNoopLanAddresses {
+        fn local_addresses(
+            &self,
+            _: u16,
+        ) -> Result<crate::services::lan_sync_service::ports::LocalLanAddresses, DomainError>
+        {
+            Ok(
+                crate::services::lan_sync_service::ports::LocalLanAddresses {
+                    available: Vec::new(),
+                    default: None,
+                },
+            )
+        }
+    }
+
+    struct LiveNoopLanDiscovery;
+    #[async_trait]
+    impl tt_ports::lan_sync::LanDeviceDiscovery for LiveNoopLanDiscovery {
+        async fn refresh_if_started(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_device_name(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn discover_devices(
+            &self,
+        ) -> Result<Vec<tt_contracts::lan_discovery::LanDiscoveredDevice>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct LiveNoopLanPairingClient;
+    #[async_trait]
+    impl crate::services::lan_sync_service::LanPairingClient for LiveNoopLanPairingClient {
+        async fn probe_device(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<tt_contracts::lan_discovery::LanDiscoveryAnnouncement, DomainError> {
+            unreachable!()
+        }
+        async fn complete_pairing(
+            &self,
+            _: &[String],
+            _: &str,
+            _: Option<&DeviceId>,
+            _: &tt_contracts::lan_discovery::LanDiscoveryAnnouncement,
+            _: &str,
+        ) -> Result<(tt_domain::models::lan_sync::LanPairCompleteResponse, String), DomainError>
+        {
+            unreachable!()
+        }
+    }
+
+    struct LiveNoopLanApproval;
+    #[async_trait]
+    impl crate::services::lan_sync_service::PairingApproval for LiveNoopLanApproval {
+        async fn request(
+            &self,
+            _: crate::services::lan_sync_service::LanPairingApprovalRequest,
+        ) -> Result<bool, DomainError> {
+            unreachable!()
+        }
+        async fn claim(
+            &self,
+            _: &str,
+        ) -> Result<crate::services::lan_sync_service::LanPairingApprovalRequest, DomainError>
+        {
+            unreachable!()
+        }
+        async fn confirm(&self, _: &str, _: bool) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn cancel_all(&self) {}
+    }
+
+    struct LiveTtSyncRepo {
+        servers: StdMutex<Vec<tt_domain::models::tt_sync::TtSyncPairedServer>>,
+    }
+
+    #[async_trait]
+    impl crate::services::tt_sync_service::TtSyncRepository for LiveTtSyncRepo {
+        async fn load_or_create_identity(
+            &self,
+        ) -> Result<tt_domain::models::tt_sync::TtSyncIdentity, DomainError> {
+            Ok(tt_domain::models::tt_sync::TtSyncIdentity {
+                device_id: DeviceId::new("11111111-1111-4111-8111-111111111111".to_string())
+                    .unwrap(),
+                device_name: "Local".to_string(),
+                ed25519_seed: ttsync_core::crypto::random_base64url(32),
+            })
+        }
+        async fn load_paired_servers(
+            &self,
+        ) -> Result<Vec<tt_domain::models::tt_sync::TtSyncPairedServer>, DomainError> {
+            Ok(self.servers.lock().unwrap().clone())
+        }
+        async fn upsert_paired_server(
+            &self,
+            server: tt_domain::models::tt_sync::TtSyncPairedServer,
+        ) -> Result<(), DomainError> {
+            self.servers.lock().unwrap().push(server);
+            Ok(())
+        }
+        async fn remove_paired_server(&self, id: &DeviceId) -> Result<(), DomainError> {
+            self.servers
+                .lock()
+                .unwrap()
+                .retain(|s| &s.server_device_id != id);
+            Ok(())
+        }
+    }
+
+    struct LiveNoopTtPairingClient;
+    #[async_trait]
+    impl crate::services::tt_sync_service::TtPairingClient for LiveNoopTtPairingClient {
+        async fn complete_pairing(
+            &self,
+            _: &ttsync_contract::pair::PairUri,
+            _: &ttsync_contract::pair::PairCompleteRequest,
+        ) -> Result<ttsync_contract::pair::PairCompleteResponse, DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct ScriptedExecutor {
+        outcomes:
+            StdMutex<std::collections::VecDeque<Result<SyncExecutionReport, SyncExecutionFailure>>>,
+        executed_jobs: StdMutex<Vec<SyncJob>>,
+    }
+
+    impl ScriptedExecutor {
+        fn new(outcomes: Vec<Result<SyncExecutionReport, SyncExecutionFailure>>) -> Self {
+            Self {
+                outcomes: StdMutex::new(outcomes.into()),
+                executed_jobs: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SyncJobExecutor for ScriptedExecutor {
+        async fn execute(&self, job: SyncJob) -> Result<SyncExecutionReport, SyncExecutionFailure> {
+            self.executed_jobs.lock().unwrap().push(job);
+            if let Some(outcome) = self.outcomes.lock().unwrap().pop_front() {
+                return outcome;
+            }
+            Ok(SyncExecutionReport::completed(
+                SyncJobSummary::new(1, 32, 0),
+                LocalAppliedChangeSummary::default(),
+            ))
+        }
+    }
+
+    struct LiveFixture {
+        service: SyncAutomationService,
+        events: Arc<RecordingEvents>,
+        rule_repo: Arc<LiveTestRuleRepository>,
+        lan_settings_repo: Arc<LiveTestLanSettingsRepository>,
+        lan_server: Arc<LiveLanServerControl>,
+        executor: Arc<ScriptedExecutor>,
+    }
+
+    fn make_live_fixture(
+        lan_sync_allowed: bool,
+        initial_auto_start: bool,
+        lan_peers: Vec<tt_domain::models::lan_sync::LanSyncPairedDevice>,
+        tt_servers: Vec<tt_domain::models::tt_sync::TtSyncPairedServer>,
+        outcomes: Vec<Result<SyncExecutionReport, SyncExecutionFailure>>,
+    ) -> LiveFixture {
+        let events = Arc::new(RecordingEvents::default());
+        let rule_repo = Arc::new(LiveTestRuleRepository::new(default_scheduled_sync_rule()));
+        let lan_settings_repo = Arc::new(LiveTestLanSettingsRepository::new(initial_auto_start));
+        let lan_server = Arc::new(LiveLanServerControl::stopped());
+        let executor = Arc::new(ScriptedExecutor::new(outcomes));
+        let coordinator = Arc::new(SyncJobCoordinator::new(
+            executor.clone(),
+            TestReconciler::noop(),
+            Arc::new(NoopJobEvents),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let lan_sync_service = Arc::new(LanSyncService::new(
+            Arc::new(crate::services::lan_sync_service::LanSyncRuntimeState::new()),
+            lan_settings_repo.clone(),
+            Arc::new(LiveLanPeerRepo {
+                peers: StdMutex::new(lan_peers),
+            }),
+            lan_server.clone(),
+            Arc::new(LiveNoopLanAddresses),
+            Arc::new(LiveNoopLanDiscovery),
+            Arc::new(LiveNoopLanPairingClient),
+            Arc::new(LiveNoopLanApproval),
+            coordinator.clone(),
+        ));
+        let tt_sync_service = Arc::new(TtSyncService::new(
+            Arc::new(LiveTtSyncRepo {
+                servers: StdMutex::new(tt_servers),
+            }),
+            Arc::new(LiveNoopTtPairingClient),
+            coordinator.clone(),
+        ));
+        let service = SyncAutomationService::new(
+            events.clone(),
+            rule_repo.clone(),
+            lan_settings_repo.clone(),
+            lan_sync_service,
+            tt_sync_service,
+            lan_sync_allowed,
+            coordinator,
+        );
+        LiveFixture {
+            service,
+            events,
+            rule_repo,
+            lan_settings_repo,
+            lan_server,
+            executor,
+        }
+    }
+
+    fn paired_tt_server(
+        id: &str,
+        write: bool,
+        mirror_delete: bool,
+    ) -> tt_domain::models::tt_sync::TtSyncPairedServer {
+        tt_domain::models::tt_sync::TtSyncPairedServer {
+            server_device_id: DeviceId::new(id.to_string()).unwrap(),
+            server_device_name: "Server".to_string(),
+            base_url: "https://sync.example.com:8443".to_string(),
+            spki_sha256: "spki".to_string(),
+            permissions: ttsync_contract::peer::Permissions {
+                read: true,
+                write,
+                mirror_delete,
+            },
+            paired_at_ms: 1,
+            last_sync_ms: None,
+        }
+    }
+
+    fn paired_lan_device(id: &str) -> tt_domain::models::lan_sync::LanSyncPairedDevice {
+        tt_domain::models::lan_sync::LanSyncPairedDevice {
+            grant: ttsync_contract::peer::PeerGrant {
+                device_id: DeviceId::new(id.to_string()).unwrap(),
+                device_name: "Peer".to_string(),
+                public_key: vec![7u8; 32],
+                permissions: ttsync_contract::peer::Permissions {
+                    read: true,
+                    write: false,
+                    mirror_delete: true,
+                },
+                paired_at_ms: 1,
+                last_sync_ms: None,
+            },
+            platform: Some("macos".to_string()),
+            base_url: "https://192.168.1.50:51234".to_string(),
+            spki_sha256: "peer-spki".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_validation_rejects_tt_sync_without_write_or_mirror_delete_permission() {
+        let readonly_id = "22222222-2222-4222-8222-222222222222";
+        let write_only_id = "33333333-3333-4333-8333-333333333333";
+        let full_id = "44444444-4444-4444-8444-444444444444";
+
+        let fixture = make_live_fixture(
+            true,
+            false,
+            Vec::new(),
+            vec![
+                paired_tt_server(readonly_id, false, true),
+                paired_tt_server(write_only_id, true, false),
+                paired_tt_server(full_id, true, true),
+            ],
+            Vec::new(),
+        );
+
+        let base_rule = default_scheduled_sync_rule();
+
+        // Missing write permission is rejected even in Incremental mode.
+        let no_write = fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: true,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Tt {
+                    server_device_id: readonly_id.to_string(),
+                }),
+                sync_mode: SyncMode::Incremental,
+                selection: base_rule.selection.clone(),
+            })
+            .await
+            .expect_err("TT-Sync without write permission must be rejected");
+        assert!(matches!(no_write, DomainError::AuthenticationError(_)));
+        assert!(no_write.to_string().contains("write"));
+
+        // Write without mirror_delete is rejected in Mirror mode.
+        let no_mirror_delete = fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: true,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Tt {
+                    server_device_id: write_only_id.to_string(),
+                }),
+                sync_mode: SyncMode::Mirror,
+                selection: base_rule.selection.clone(),
+            })
+            .await
+            .expect_err("Mirror mode without mirror_delete permission must be rejected");
+        assert!(matches!(
+            no_mirror_delete,
+            DomainError::AuthenticationError(_)
+        ));
+        assert!(no_mirror_delete.to_string().contains("mirror_delete"));
+        assert_eq!(
+            fixture
+                .rule_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "rejected configs must never persist"
+        );
+
+        // Write without mirror_delete succeeds in Incremental mode.
+        fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: true,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Tt {
+                    server_device_id: write_only_id.to_string(),
+                }),
+                sync_mode: SyncMode::Incremental,
+                selection: base_rule.selection.clone(),
+            })
+            .await
+            .expect("Incremental mode with write permission succeeds");
+
+        // Write + mirror_delete succeeds in Mirror mode.
+        fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: true,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Tt {
+                    server_device_id: full_id.to_string(),
+                }),
+                sync_mode: SyncMode::Mirror,
+                selection: base_rule.selection,
+            })
+            .await
+            .expect("Mirror mode with write + mirror_delete succeeds");
+    }
+
+    #[tokio::test]
+    async fn live_ios_policy_disallowing_lan_sync_rejects_auto_start_targets_and_alerts_on_startup()
+    {
+        let lan_peer_id = "22222222-2222-4222-8222-222222222222";
+        let fixture = make_live_fixture(
+            false,
+            true,
+            vec![paired_lan_device(lan_peer_id)],
+            Vec::new(),
+            Vec::new(),
+        );
+        let base_rule = default_scheduled_sync_rule();
+
+        // 1. Enabling LAN server auto-start is rejected.
+        let auto_start_err = fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: true,
+                auto_sync_enabled: false,
+                interval_minutes: 30,
+                target: None,
+                sync_mode: SyncMode::Incremental,
+                selection: base_rule.selection.clone(),
+            })
+            .await
+            .expect_err("lan_server_auto_start must be rejected when lan_sync_allowed is false");
+        assert!(matches!(auto_start_err, DomainError::InvalidData(_)));
+
+        // 2. Enabling a LAN target is rejected.
+        let lan_target_err = fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: true,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Lan {
+                    device_id: lan_peer_id.to_string(),
+                }),
+                sync_mode: SyncMode::Incremental,
+                selection: base_rule.selection,
+            })
+            .await
+            .expect_err("LAN target must be rejected when lan_sync_allowed is false");
+        assert!(matches!(lan_target_err, DomainError::InvalidData(_)));
+        assert_eq!(
+            fixture
+                .lan_settings_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // 3. Startup with persisted auto_start = true records error, alerts via warning toast, and does not start server.
+        fixture.service.start_lan_server_if_enabled().await;
+        assert_eq!(
+            fixture
+                .lan_server
+                .start_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "LAN server must never start when platform policy forbids LAN sync"
+        );
+        let status = fixture.service.get_status().await;
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("platform policy"))
+        );
+        assert!(status.last_error_at_ms.is_some());
+        let toasts = fixture.events.toasts.lock().unwrap();
+        assert_eq!(toasts.len(), 1);
+        assert!(matches!(toasts[0].level, SyncAutomationToastLevel::Warning));
+        assert_eq!(toasts[0].message, "LAN Sync auto-start failed.");
+    }
+
+    #[tokio::test]
+    async fn live_scheduled_lan_push_rejects_when_local_lan_server_is_not_running() {
+        let lan_peer_id = "22222222-2222-4222-8222-222222222222";
+        let fixture = make_live_fixture(
+            true,
+            false,
+            vec![paired_lan_device(lan_peer_id)],
+            Vec::new(),
+            Vec::new(),
+        );
+        let rule = ScheduledSyncRule {
+            enabled: true,
+            target: Some(SyncAutomationTarget::Lan {
+                device_id: lan_peer_id.to_string(),
+            }),
+            ..default_scheduled_sync_rule()
+        };
+
+        let result = fixture.service.run_scheduled_upload(rule).await;
+        assert!(result.is_none());
+        assert!(
+            fixture.executor.executed_jobs.lock().unwrap().is_empty(),
+            "scheduled LAN push must not dispatch a sync job when local LAN server is stopped"
+        );
+        let status = fixture.service.get_status().await;
+        assert!(!status.running);
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("LAN Sync server is not running"))
+        );
+        assert!(status.last_error_at_ms.is_some());
+        let toasts = fixture.events.toasts.lock().unwrap();
+        assert_eq!(toasts.len(), 1);
+        assert!(matches!(toasts[0].level, SyncAutomationToastLevel::Warning));
+    }
+
+    #[tokio::test]
+    async fn live_disabled_rule_allows_saving_targets_referencing_deleted_peers() {
+        let fixture = make_live_fixture(true, false, Vec::new(), Vec::new(), Vec::new());
+        let base_rule = default_scheduled_sync_rule();
+
+        // Deleted LAN peer can still be saved when auto_sync_enabled is false.
+        let saved_lan = fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: false,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Lan {
+                    device_id: "99999999-9999-4999-8999-999999999999".to_string(),
+                }),
+                sync_mode: SyncMode::Incremental,
+                selection: base_rule.selection.clone(),
+            })
+            .await
+            .expect("disabled rule referencing deleted LAN peer should save");
+        assert!(!saved_lan.auto_sync_enabled);
+
+        // Deleted TT-Sync server can still be saved when auto_sync_enabled is false.
+        let saved_tt = fixture
+            .service
+            .update_config(SyncAutomationConfig {
+                lan_server_auto_start: false,
+                auto_sync_enabled: false,
+                interval_minutes: 30,
+                target: Some(SyncAutomationTarget::Tt {
+                    server_device_id: "88888888-8888-4888-8888-888888888888".to_string(),
+                }),
+                sync_mode: SyncMode::Mirror,
+                selection: base_rule.selection,
+            })
+            .await
+            .expect("disabled rule referencing deleted TT-Sync server should save");
+        assert!(!saved_tt.auto_sync_enabled);
+        assert_eq!(
+            fixture
+                .rule_repo
+                .save_calls
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_upload_resets_running_and_preserves_last_success_timestamp() {
+        let server_id = "22222222-2222-4222-8222-222222222222";
+        let fixture = make_live_fixture(
+            true,
+            false,
+            Vec::new(),
+            vec![paired_tt_server(server_id, true, true)],
+            vec![
+                Ok(SyncExecutionReport::completed(
+                    SyncJobSummary::new(2, 128, 0),
+                    LocalAppliedChangeSummary::default(),
+                )),
+                Err(SyncExecutionFailure::without_local_mutation(
+                    DomainError::InternalError("remote timeout".to_string()),
+                )),
+            ],
+        );
+        let rule = ScheduledSyncRule {
+            enabled: true,
+            target: Some(SyncAutomationTarget::Tt {
+                server_device_id: server_id.to_string(),
+            }),
+            ..default_scheduled_sync_rule()
+        };
+
+        assert!(matches!(
+            fixture.service.run_scheduled_upload(rule.clone()).await,
+            Some(AutomationSuccess::Completed)
+        ));
+        let first_status = fixture.service.get_status().await;
+        let first_success_ts = first_status
+            .last_success_at_ms
+            .expect("initial upload should record last_success_at_ms");
+        assert!(!first_status.running);
+
+        // Subsequent failed upload must reset running = false while preserving last_success_at_ms.
+        assert!(fixture.service.run_scheduled_upload(rule).await.is_none());
+        let failed_status = fixture.service.get_status().await;
+        assert!(!failed_status.running);
+        assert_eq!(failed_status.last_success_at_ms, Some(first_success_ts));
+        assert!(
+            failed_status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("remote timeout"))
+        );
+        assert!(failed_status.last_error_at_ms.is_some());
+        let toasts = fixture.events.toasts.lock().unwrap();
+        assert_eq!(toasts.len(), 1);
+        assert!(matches!(toasts[0].level, SyncAutomationToastLevel::Warning));
+        assert!(
+            toasts[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("remote timeout"))
+        );
+    }
 }

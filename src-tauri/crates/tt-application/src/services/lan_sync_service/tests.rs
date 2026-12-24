@@ -726,3 +726,253 @@ async fn stop_server_does_not_abort_accepted_inbound_job() {
         other => panic!("unexpected event result: {other:?}"),
     }
 }
+
+struct SpoofedPairingClient {
+    returned_server_id: DeviceId,
+    returned_server_name: String,
+}
+
+#[async_trait]
+impl LanPairingClient for SpoofedPairingClient {
+    async fn probe_device(
+        &self,
+        _base_url: &str,
+        _spki_sha256: Option<&str>,
+    ) -> Result<LanDiscoveryAnnouncement, DomainError> {
+        unreachable!()
+    }
+
+    async fn complete_pairing(
+        &self,
+        urls: &[String],
+        _spki_sha256: &str,
+        _expected_device_id: Option<&DeviceId>,
+        _local_device: &LanDiscoveryAnnouncement,
+        _device_pubkey: &str,
+    ) -> Result<(LanPairCompleteResponse, String), DomainError> {
+        let seed = ttsync_core::crypto::random_base64url(32);
+        Ok((
+            LanPairCompleteResponse {
+                server_device_id: self.returned_server_id.clone(),
+                server_device_name: self.returned_server_name.clone(),
+                server_device_platform: Some("linux".to_string()),
+                server_device_pubkey: device_pubkey_b64url(&seed)?,
+                granted_permissions: default_lan_permissions(),
+            },
+            urls[0].clone(),
+        ))
+    }
+}
+
+struct StaticDeviceDiscovery {
+    devices: Vec<LanDiscoveredDevice>,
+}
+
+#[async_trait]
+impl LanDeviceDiscovery for StaticDeviceDiscovery {
+    async fn refresh_if_started(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn set_device_name(&self, _name: &str) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn discover_devices(&self) -> Result<Vec<LanDiscoveredDevice>, DomainError> {
+        Ok(self.devices.clone())
+    }
+}
+
+fn build_lan_sync_service(
+    settings_repository: Arc<MemorySettingsRepository>,
+    peer_repository: Arc<MemoryPeerRepository>,
+    discovery: Arc<dyn LanDeviceDiscovery>,
+    pairing_client: Arc<dyn LanPairingClient>,
+) -> LanSyncService {
+    let (jobs, _job_rx) = mpsc::unbounded_channel();
+    LanSyncService::new(
+        Arc::new(LanSyncRuntimeState::new()),
+        settings_repository,
+        peer_repository,
+        Arc::new(MemoryServerControl::default()),
+        Arc::new(NoopAddressDiscovery),
+        discovery,
+        pairing_client,
+        Arc::new(StaticApproval {
+            accept: true,
+            requests: Mutex::new(Vec::new()),
+        }),
+        Arc::new(SyncJobCoordinator::new(
+            Arc::new(RecordingExecutor { jobs }),
+            TestReconciler::noop(),
+            Arc::new(NoopEvents),
+            Arc::new(Semaphore::new(1)),
+        )),
+    )
+}
+
+#[tokio::test]
+async fn pair_rejects_self_pairing_and_server_device_id_mismatch() {
+    let local_id = test_device_id("11111111-1111-4111-8111-111111111111");
+    let expected_peer_id = test_device_id("22222222-2222-4222-8222-222222222222");
+    let impostor_peer_id = test_device_id("33333333-3333-4333-8333-333333333333");
+
+    // 1. Self-pairing returned by remote endpoint must be rejected and never persisted.
+    let peers = Arc::new(MemoryPeerRepository {
+        identity: Mutex::new(test_identity(local_id.clone(), "Local")),
+        paired_devices: Mutex::new(Vec::new()),
+    });
+    let self_pair_service = build_lan_sync_service(
+        Arc::new(MemorySettingsRepository::new(SyncMode::Incremental)),
+        peers.clone(),
+        Arc::new(NoopDeviceDiscovery),
+        Arc::new(SpoofedPairingClient {
+            returned_server_id: local_id.clone(),
+            returned_server_name: "Self".to_string(),
+        }),
+    );
+    let target = LanPairTarget {
+        device_id: Some(expected_peer_id.clone()),
+        device_name: Some("Peer".to_string()),
+        host: "127.0.0.1".to_string(),
+        base_urls: vec!["https://127.0.0.1:50000".to_string()],
+        spki_sha256: "pin-a".to_string(),
+    };
+    let self_err = self_pair_service
+        .pair(target.clone())
+        .await
+        .expect_err("self-pairing must fail");
+    assert!(matches!(self_err, DomainError::InvalidData(_)));
+    assert!(peers.load_paired_devices().await.unwrap().is_empty());
+
+    // 2. server_device_id mismatch against target.device_id must fail with AuthenticationError and never persist.
+    let mismatch_service = build_lan_sync_service(
+        Arc::new(MemorySettingsRepository::new(SyncMode::Incremental)),
+        peers.clone(),
+        Arc::new(NoopDeviceDiscovery),
+        Arc::new(SpoofedPairingClient {
+            returned_server_id: impostor_peer_id,
+            returned_server_name: "Impostor".to_string(),
+        }),
+    );
+    let mismatch_err = mismatch_service
+        .pair(target)
+        .await
+        .expect_err("server_device_id mismatch must fail");
+    assert!(matches!(mismatch_err, DomainError::AuthenticationError(_)));
+    assert!(peers.load_paired_devices().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn link_pair_target_ignores_discovered_addresses_with_mismatched_spki() {
+    let local_id = test_device_id("11111111-1111-4111-8111-111111111111");
+    let peer_id = test_device_id("22222222-2222-4222-8222-222222222222");
+    let peers = Arc::new(MemoryPeerRepository {
+        identity: Mutex::new(test_identity(local_id, "Local")),
+        paired_devices: Mutex::new(Vec::new()),
+    });
+
+    let mismatched_discovery = Arc::new(StaticDeviceDiscovery {
+        devices: vec![LanDiscoveredDevice {
+            device_id: peer_id.clone(),
+            device_name: "SpoofedPeer".to_string(),
+            platform: Some("linux".to_string()),
+            base_urls: vec!["https://192.168.1.99:50000".to_string()],
+            spki_sha256: "wrong-spki-pin".to_string(),
+        }],
+    });
+    let service = build_lan_sync_service(
+        Arc::new(MemorySettingsRepository::new(SyncMode::Incremental)),
+        peers.clone(),
+        mismatched_discovery,
+        Arc::new(NoopPairingClient),
+    );
+    let uri = build_pair_uri("https://127.0.0.1:50000", &peer_id, "trusted-spki-pin").unwrap();
+    let target = service
+        .link_pair_target(&uri)
+        .await
+        .expect("resolve pair link");
+    assert_eq!(target.base_urls, vec!["https://127.0.0.1:50000"]);
+    assert_eq!(target.device_name, None);
+    assert_eq!(target.spki_sha256, "trusted-spki-pin");
+
+    // Control check: when discovered SPKI matches, discovered addresses and name are adopted.
+    let matching_discovery = Arc::new(StaticDeviceDiscovery {
+        devices: vec![LanDiscoveredDevice {
+            device_id: peer_id.clone(),
+            device_name: "TrustedPeer".to_string(),
+            platform: Some("linux".to_string()),
+            base_urls: vec!["https://192.168.1.50:50000".to_string()],
+            spki_sha256: "trusted-spki-pin".to_string(),
+        }],
+    });
+    let matching_service = build_lan_sync_service(
+        Arc::new(MemorySettingsRepository::new(SyncMode::Incremental)),
+        peers,
+        matching_discovery,
+        Arc::new(NoopPairingClient),
+    );
+    let matched = matching_service
+        .link_pair_target(&uri)
+        .await
+        .expect("resolve pair link with matching discovery");
+    assert_eq!(
+        matched.base_urls,
+        vec!["https://192.168.1.50:50000", "https://127.0.0.1:50000"]
+    );
+    assert_eq!(matched.device_name.as_deref(), Some("TrustedPeer"));
+}
+
+#[tokio::test]
+async fn set_sync_mode_persist_clears_transient_override_to_prevent_sticky_mirror() {
+    let settings_repo = Arc::new(MemorySettingsRepository::new(SyncMode::Incremental));
+    let peers = Arc::new(MemoryPeerRepository {
+        identity: Mutex::new(test_identity(
+            test_device_id("11111111-1111-4111-8111-111111111111"),
+            "Local",
+        )),
+        paired_devices: Mutex::new(Vec::new()),
+    });
+    let service = build_lan_sync_service(
+        settings_repo.clone(),
+        peers,
+        Arc::new(NoopDeviceDiscovery),
+        Arc::new(NoopPairingClient),
+    );
+
+    // Enable transient Mirror override without persisting.
+    service
+        .set_sync_mode(SyncMode::Mirror, false)
+        .await
+        .expect("set transient Mirror override");
+    let status_overridden = service.get_status().await.expect("status while overridden");
+    assert_eq!(status_overridden.sync_mode, SyncMode::Mirror);
+    assert_eq!(status_overridden.manual_default_mode, SyncMode::Incremental);
+    assert!(status_overridden.sync_mode_overridden);
+    assert_eq!(
+        service.effective_sync_mode().await.unwrap(),
+        SyncMode::Mirror
+    );
+
+    // Persisting a default mode must clear the transient override so Mirror does not stay sticky.
+    service
+        .set_sync_mode(SyncMode::Incremental, true)
+        .await
+        .expect("persist Incremental mode");
+    let status_persisted = service.get_status().await.expect("status after persist");
+    assert_eq!(status_persisted.sync_mode, SyncMode::Incremental);
+    assert_eq!(status_persisted.manual_default_mode, SyncMode::Incremental);
+    assert!(!status_persisted.sync_mode_overridden);
+    assert_eq!(
+        service.effective_sync_mode().await.unwrap(),
+        SyncMode::Incremental
+    );
+    assert_eq!(
+        settings_repo
+            .load_or_create_sync_preferences()
+            .await
+            .unwrap()
+            .manual_default_mode,
+        SyncMode::Incremental
+    );
+}

@@ -292,3 +292,195 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_alias_file(root: &Path, json: &str) {
+        let path = root.join("default-user/user/cache/chat_aliases_v1.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, json).unwrap();
+    }
+
+    fn create_chat_file(root: &Path, dir: &str, file: &str) {
+        let dir_path = root.join("default-user/chats").join(dir);
+        fs::create_dir_all(&dir_path).unwrap();
+        fs::write(dir_path.join(file), "{}\n").unwrap();
+    }
+
+    fn create_character_card(root: &Path, stem: &str) {
+        let chars_dir = root.join("default-user/characters");
+        fs::create_dir_all(&chars_dir).unwrap();
+        fs::write(chars_dir.join(format!("{stem}.png")), b"png").unwrap();
+    }
+
+    #[test]
+    fn alias_file_rejection_matrix_and_stale_alias_handling() {
+        // Invalid JSON
+        {
+            let temp = tempfile::tempdir().unwrap();
+            write_alias_file(temp.path(), "{not-json");
+            let err = resolve_legacy_chat_dir_owner_map(temp.path()).unwrap_err();
+            assert!(matches!(err, DomainError::InvalidData(_)), "got: {err:?}");
+        }
+
+        // Unsupported version
+        for bad_version in [0u32, 2u32] {
+            let temp = tempfile::tempdir().unwrap();
+            write_alias_file(
+                temp.path(),
+                &format!(r#"{{"version":{bad_version},"aliases":{{}}}}"#),
+            );
+            let err = resolve_legacy_chat_dir_owner_map(temp.path()).unwrap_err();
+            assert!(matches!(err, DomainError::InvalidData(_)), "got: {err:?}");
+        }
+
+        // Empty canonical owner name (literal empty or sanitizes to empty)
+        for bad_owner in ["", "...", "///"] {
+            let temp = tempfile::tempdir().unwrap();
+            create_chat_file(temp.path(), "Alice", "c1.jsonl");
+            write_alias_file(
+                temp.path(),
+                &serde_json::json!({
+                    "version": 1,
+                    "aliases": { bad_owner: { "dir": "Alice" } }
+                })
+                .to_string(),
+            );
+            let err = resolve_legacy_chat_dir_owner_map(temp.path()).unwrap_err();
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "owner {bad_owner:?} should fail, got: {err:?}"
+            );
+        }
+
+        // Invalid single-segment dir names
+        for bad_dir in ["", "..", ".", ".hidden", "a/b", r"a\b", "a\0b"] {
+            let temp = tempfile::tempdir().unwrap();
+            write_alias_file(
+                temp.path(),
+                &serde_json::json!({
+                    "version": 1,
+                    "aliases": { "Alice#1": { "dir": bad_dir } }
+                })
+                .to_string(),
+            );
+            let err = resolve_legacy_chat_dir_owner_map(temp.path()).unwrap_err();
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "dir {bad_dir:?} should fail, got: {err:?}"
+            );
+        }
+
+        // Two characters mapping to the same physical directory
+        {
+            let temp = tempfile::tempdir().unwrap();
+            create_chat_file(temp.path(), "Shared", "c1.jsonl");
+            write_alias_file(
+                temp.path(),
+                r#"{"version":1,"aliases":{"Alice#1":{"dir":"Shared"},"Alice#2":{"dir":"Shared"}}}"#,
+            );
+            let err = resolve_legacy_chat_dir_owner_map(temp.path()).unwrap_err();
+            assert!(matches!(err, DomainError::InvalidData(_)), "got: {err:?}");
+        }
+
+        // Stale alias pointing to non-existent directory is silently ignored; self-alias allowed
+        {
+            let temp = tempfile::tempdir().unwrap();
+            create_character_card(temp.path(), "Alice");
+            create_character_card(temp.path(), "Ghost");
+            create_chat_file(temp.path(), "Alice", "c1.jsonl");
+            let raw = r#"{"version":1,"aliases":{"Alice":{"dir":"Alice"},"Ghost#1":{"dir":"Ghost"},"Ghost#2":{"dir":"Ghost"}}}"#;
+            write_alias_file(temp.path(), raw);
+
+            let (map, consumed) =
+                resolve_legacy_chat_dir_owner_map(temp.path()).expect("stale aliases ignored");
+            assert_eq!(map.get("Alice").map(String::as_str), Some("Alice"));
+            assert!(!map.contains_key("Ghost"));
+            assert_eq!(consumed.as_deref(), Some(raw.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn legacy_unaliased_discovery_handles_encoded_query_hash_and_skips_invalid_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        // 1. Percent-encoded character card discovers decoded directory with .jsonl
+        create_character_card(root, "Alice%20One");
+        create_chat_file(root, "Alice One", "chat1.jsonl");
+
+        // 2. `#hash` suffix discovers stripped prefix directory with .jsonl
+        create_character_card(root, "Bob#v2");
+        create_chat_file(root, "Bob", "chat1.jsonl");
+
+        // 3. Percent-encoded `?query` suffix discovers stripped prefix directory with .jsonl
+        create_character_card(root, "Carol%3Fv%3D1");
+        create_chat_file(root, "Carol", "chat1.jsonl");
+
+        // 4. Candidate dir WITHOUT any .jsonl file is skipped
+        create_character_card(root, "NoJsonl#1");
+        let empty_candidate = root.join("default-user/chats/NoJsonl");
+        fs::create_dir_all(&empty_candidate).unwrap();
+        fs::write(empty_candidate.join("notes.txt"), "not a chat").unwrap();
+
+        // 5. Candidate dir belonging to another `{candidate}.png` is skipped
+        create_character_card(root, "Taken#1");
+        create_character_card(root, "Taken");
+        create_chat_file(root, "Taken", "chat1.jsonl");
+
+        // 6. Character whose canonical directory already exists is skipped
+        create_character_card(root, "HasCanonical#1");
+        create_chat_file(root, "HasCanonical#1", "chat1.jsonl");
+        create_chat_file(root, "HasCanonical", "chat2.jsonl");
+
+        let (map, consumed) =
+            resolve_legacy_chat_dir_owner_map(root).expect("legacy discovery succeeds");
+        assert!(consumed.is_none());
+        assert_eq!(
+            map.get("Alice One").map(String::as_str),
+            Some("Alice%20One")
+        );
+        assert_eq!(map.get("Bob").map(String::as_str), Some("Bob#v2"));
+        assert_eq!(map.get("Carol").map(String::as_str), Some("Carol%3Fv%3D1"));
+        assert!(!map.contains_key("NoJsonl"));
+        assert!(!map.contains_key("Taken"));
+        assert!(!map.contains_key("HasCanonical"));
+    }
+
+    #[test]
+    fn legacy_discovery_fails_fast_on_ambiguous_or_conflicting_candidates() {
+        // Single character matching >= 2 candidate legacy dirs
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            create_character_card(root, "Alice%20One#v2");
+            create_chat_file(root, "Alice%20One", "a.jsonl");
+            create_chat_file(root, "Alice One", "b.jsonl");
+
+            let err = resolve_legacy_chat_dir_owner_map(root)
+                .expect_err("multiple matching legacy dirs must fail fast");
+            assert!(
+                matches!(err, DomainError::InvalidData(ref m) if m.contains("Ambiguous")),
+                "got: {err:?}"
+            );
+        }
+
+        // Two distinct characters resolving to the same legacy dir
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            create_character_card(root, "Alice#1");
+            create_character_card(root, "Alice#2");
+            create_chat_file(root, "Alice", "a.jsonl");
+
+            let err = resolve_legacy_chat_dir_owner_map(root)
+                .expect_err("two characters matching one legacy dir must fail fast");
+            assert!(
+                matches!(err, DomainError::InvalidData(ref m) if m.contains("already mapped")),
+                "got: {err:?}"
+            );
+        }
+    }
+}

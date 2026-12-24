@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     time::timeout,
 };
 
@@ -20,11 +21,14 @@ use tokio_util::sync::CancellationToken;
 use tt_adapter_http::HttpClientPool;
 use tt_domain::models::endpoint_url::http_origin;
 use tt_domain::models::mcp::{McpEndpoint, McpProtocolVersionPreference, McpRequestHeaders};
-use tt_ports::mcp::{McpCallOutcome, McpGateway, McpKnownResponse, McpRejection};
+use tt_ports::mcp::{
+    McpCallDiagnostic, McpCallOutcome, McpGateway, McpKnownResponse, McpRejection, McpTextContent,
+    McpUnsupportedResponse,
+};
 use tt_ports::settings::HttpClientPoolRuntime;
 
 use super::{
-    RmcpMcpGateway,
+    DISCOVERY_TIMEOUT, RmcpMcpGateway,
     discovery::{MAX_TOOL_BYTES, validate_tools},
     tool_call::await_call_response,
 };
@@ -101,9 +105,16 @@ fn invalid_and_duplicate_tools_are_isolated_without_hiding_healthy_tools() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FixtureMode {
     Modern,
+    ModernNoToolsCapability,
+    ModernListToolsError,
+    ModernListToolsHang,
     ModernServerError,
     ModernRateLimited,
     ModernUnauthorized,
+    ModernInsufficientScope,
+    ModernInputRequired,
+    ModernCreateTask,
+    ModernRichDiagnostics,
     ModernUnavailable,
     ModernHang,
     ModernDisconnect,
@@ -120,9 +131,16 @@ impl FixtureMode {
         matches!(
             self,
             Self::Modern
+                | Self::ModernNoToolsCapability
+                | Self::ModernListToolsError
+                | Self::ModernListToolsHang
                 | Self::ModernServerError
                 | Self::ModernRateLimited
                 | Self::ModernUnauthorized
+                | Self::ModernInsufficientScope
+                | Self::ModernInputRequired
+                | Self::ModernCreateTask
+                | Self::ModernRichDiagnostics
                 | Self::ModernUnavailable
                 | Self::ModernHang
                 | Self::ModernDisconnect
@@ -593,6 +611,309 @@ async fn committed_call_timeout_is_unknown_and_stops_local_io() {
     assert!(cancel.is_cancelled());
 }
 
+#[tokio::test]
+async fn preflight_missing_tools_capability_fails_before_listing_or_calling() {
+    let (endpoint, captured, server) = spawn_fixture(FixtureMode::ModernNoToolsCapability).await;
+
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    let McpCallOutcome::NotSent(issue) = outcome else {
+        panic!("expected NotSent when tools capability is missing, got {outcome:?}");
+    };
+    assert_eq!(issue.code, "mcp.call_tools_capability_missing");
+    let requests = captured.lock().unwrap();
+    assert!(requests.iter().all(|request| !matches!(
+        request.body["method"].as_str(),
+        Some("tools/list" | "tools/call")
+    )));
+}
+
+#[tokio::test]
+async fn preflight_absent_tool_and_metadata_error_fail_before_sending_tools_call() {
+    let (endpoint, captured, server) = spawn_fixture(FixtureMode::Modern).await;
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "not_advertised",
+            Map::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    let McpCallOutcome::NotSent(issue) = outcome else {
+        panic!("expected NotSent for absent tool, got {outcome:?}");
+    };
+    assert_eq!(issue.code, "mcp.call_tool_unavailable");
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.body["method"] != "tools/call")
+    );
+
+    let (endpoint, captured, server) = spawn_fixture(FixtureMode::ModernListToolsError).await;
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    let McpCallOutcome::NotSent(issue) = outcome else {
+        panic!("expected NotSent when preflight tools/list fails, got {outcome:?}");
+    };
+    assert_eq!(issue.code, "mcp.call_metadata_failed");
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.body["method"] != "tools/call")
+    );
+}
+
+#[tokio::test]
+async fn preflight_cancellation_during_tools_list_fails_not_sent_without_calling_tool() {
+    let (endpoint, captured, list_arrived, server) =
+        spawn_fixture_with_notify(FixtureMode::ModernListToolsHang).await;
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let call = tokio::spawn(async move {
+        gateway(&endpoint)
+            .call_tool(
+                &McpEndpoint::parse(endpoint).unwrap(),
+                &McpRequestHeaders::default(),
+                McpProtocolVersionPreference::Auto,
+                "first",
+                Map::new(),
+                task_cancel,
+            )
+            .await
+    });
+
+    timeout(Duration::from_secs(2), list_arrived.notified())
+        .await
+        .expect("preflight tools/list should reach fixture");
+    cancel.cancel();
+
+    let outcome = timeout(Duration::from_secs(3), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.abort();
+
+    let McpCallOutcome::NotSent(issue) = outcome else {
+        panic!("expected NotSent on preflight cancellation, got {outcome:?}");
+    };
+    assert_eq!(issue.code, "mcp.call_cancelled_before_send");
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.body["method"] != "tools/call")
+    );
+}
+
+#[tokio::test]
+async fn preflight_timeout_during_tools_list_fails_not_sent_and_cancels_token() {
+    let (endpoint, captured, list_arrived, server) =
+        spawn_fixture_with_notify(FixtureMode::ModernListToolsHang).await;
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let call = tokio::spawn(async move {
+        gateway(&endpoint)
+            .call_tool(
+                &McpEndpoint::parse(endpoint).unwrap(),
+                &McpRequestHeaders::default(),
+                McpProtocolVersionPreference::Auto,
+                "first",
+                Map::new(),
+                task_cancel,
+            )
+            .await
+    });
+
+    timeout(Duration::from_secs(2), list_arrived.notified())
+        .await
+        .expect("preflight tools/list should reach fixture");
+    tokio::time::pause();
+    tokio::time::advance(DISCOVERY_TIMEOUT + Duration::from_secs(1)).await;
+
+    let outcome = call.await.unwrap().unwrap();
+    server.abort();
+
+    let McpCallOutcome::NotSent(issue) = outcome else {
+        panic!("expected NotSent on preflight metadata timeout, got {outcome:?}");
+    };
+    assert_eq!(issue.code, "mcp.call_metadata_timeout");
+    assert!(cancel.is_cancelled());
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.body["method"] != "tools/call")
+    );
+}
+
+#[tokio::test]
+async fn input_required_create_task_and_403_insufficient_scope_map_to_known_responses() {
+    let (endpoint, _, server) = spawn_fixture(FixtureMode::ModernInputRequired).await;
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::from_iter([("region".to_string(), json!("us-east-1"))]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(
+        outcome,
+        McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
+            response_type: "input_required".to_string(),
+            message: "The server requested additional input; TauriTavern did not continue the call"
+                .to_string(),
+        }))
+    );
+
+    let (endpoint, _, server) = spawn_fixture(FixtureMode::ModernCreateTask).await;
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::from_iter([("region".to_string(), json!("us-east-1"))]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(
+        outcome,
+        McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
+            response_type: "task".to_string(),
+            message: "The server created a task; TauriTavern did not poll or continue it"
+                .to_string(),
+        }))
+    );
+
+    let (endpoint, _, server) = spawn_fixture(FixtureMode::ModernInsufficientScope).await;
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::from_iter([("region".to_string(), json!("us-east-1"))]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(
+        outcome,
+        McpCallOutcome::KnownResponse(McpKnownResponse::Rejected(McpRejection {
+            http_status: 403,
+            retry_after: None,
+        }))
+    );
+}
+
+#[tokio::test]
+async fn unsupported_content_blocks_and_result_meta_produce_exact_diagnostics() {
+    let (endpoint, _, server) = spawn_fixture(FixtureMode::ModernRichDiagnostics).await;
+
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::from_iter([("region".to_string(), json!("us-east-1"))]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    let McpCallOutcome::KnownResponse(McpKnownResponse::ToolResult(result)) = outcome else {
+        panic!("expected ToolResult, got {outcome:?}");
+    };
+    assert!(!result.is_error);
+    assert_eq!(
+        result.text,
+        vec![McpTextContent {
+            index: 0,
+            text: "supported text".to_string(),
+        }]
+    );
+    assert_eq!(
+        result.diagnostics,
+        vec![
+            McpCallDiagnostic {
+                code: "mcp.call_content_unsupported".to_string(),
+                message: "Audio content (audio/wav, 8 encoded bytes) is not supported".to_string(),
+                content_index: Some(1),
+            },
+            McpCallDiagnostic {
+                code: "mcp.call_content_unsupported".to_string(),
+                message: "Embedded resource content (11 encoded bytes) is not supported"
+                    .to_string(),
+                content_index: Some(2),
+            },
+            McpCallDiagnostic {
+                code: "mcp.call_content_unsupported".to_string(),
+                message: "Embedded resource content (8 encoded bytes) is not supported".to_string(),
+                content_index: Some(3),
+            },
+            McpCallDiagnostic {
+                code: "mcp.call_content_unsupported".to_string(),
+                message: "Resource link (2048 bytes) is not supported".to_string(),
+                content_index: Some(4),
+            },
+            McpCallDiagnostic {
+                code: "mcp.call_content_unsupported".to_string(),
+                message: "Resource link content is not supported".to_string(),
+                content_index: Some(5),
+            },
+            McpCallDiagnostic {
+                code: "mcp.call_metadata_unsupported".to_string(),
+                message: "Result metadata is not supported".to_string(),
+                content_index: None,
+            },
+        ]
+    );
+}
+
 async fn spawn_fixture(
     mode: FixtureMode,
 ) -> (
@@ -600,10 +921,24 @@ async fn spawn_fixture(
     Arc<StdMutex<Vec<FixtureRequest>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    let (endpoint, captured, _, server) = spawn_fixture_with_notify(mode).await;
+    (endpoint, captured, server)
+}
+
+async fn spawn_fixture_with_notify(
+    mode: FixtureMode,
+) -> (
+    String,
+    Arc<StdMutex<Vec<FixtureRequest>>>,
+    Arc<Notify>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let captured = Arc::new(StdMutex::new(Vec::new()));
     let captured_requests = captured.clone();
+    let list_arrived = Arc::new(Notify::new());
+    let notify_list = list_arrived.clone();
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -616,14 +951,16 @@ async fn spawn_fixture(
                 headers,
                 body: request.clone(),
             });
-            if mode == FixtureMode::ModernHang
-                && request.get("method").and_then(Value::as_str) == Some("tools/call")
-            {
+            let method = request.get("method").and_then(Value::as_str);
+            if mode == FixtureMode::ModernListToolsHang && method == Some("tools/list") {
+                notify_list.notify_waiters();
+                std::future::pending::<()>().await;
+                return;
+            }
+            if mode == FixtureMode::ModernHang && method == Some("tools/call") {
                 std::future::pending::<()>().await;
             }
-            if mode == FixtureMode::ModernDisconnect
-                && request.get("method").and_then(Value::as_str) == Some("tools/call")
-            {
+            if mode == FixtureMode::ModernDisconnect && method == Some("tools/call") {
                 continue;
             }
             let (status, content_type, headers, body) =
@@ -633,7 +970,7 @@ async fn spawn_fixture(
                 .unwrap();
         }
     });
-    (endpoint, captured, server)
+    (endpoint, captured, list_arrived, server)
 }
 
 fn fixture_response(
@@ -655,6 +992,22 @@ fn fixture_response(
         return (200, "application/json", Vec::new(), b"not-json".to_vec());
     }
     let (status, content_type, headers, body) = match (mode, method) {
+        (FixtureMode::ModernNoToolsCapability, "server/discover") => (
+            200,
+            "application/json",
+            Vec::new(),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "supportedVersions": ["2026-07-28"],
+                    "capabilities": {},
+                    "ttlMs": 0,
+                    "cacheScope": "private"
+                }
+            })),
+        ),
         (mode, "server/discover") if mode.is_modern() => (
             200,
             "application/json",
@@ -674,6 +1027,19 @@ fn fixture_response(
                 },
                     "ttlMs": 0,
                     "cacheScope": "private"
+                }
+            })),
+        ),
+        (FixtureMode::ModernListToolsError, "tools/list") => (
+            400,
+            "application/json",
+            Vec::new(),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32603,
+                    "message": "metadata store unavailable"
                 }
             })),
         ),
@@ -747,6 +1113,90 @@ fn fixture_response(
             "application/json",
             vec![("WWW-Authenticate", "Bearer error=\"invalid_token\"")],
             None,
+        ),
+        (FixtureMode::ModernInsufficientScope, "tools/call") => (
+            403,
+            "application/json",
+            vec![(
+                "WWW-Authenticate",
+                "Bearer error=\"insufficient_scope\", scope=\"tools:write\"",
+            )],
+            None,
+        ),
+        (FixtureMode::ModernInputRequired, "tools/call") => (
+            200,
+            "application/json",
+            Vec::new(),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "input_required",
+                    "requestState": "opaque-server-state"
+                }
+            })),
+        ),
+        (FixtureMode::ModernCreateTask, "tools/call") => (
+            200,
+            "application/json",
+            Vec::new(),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "task",
+                    "taskId": "task-1",
+                    "status": "working",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                    "ttlMs": null
+                }
+            })),
+        ),
+        (FixtureMode::ModernRichDiagnostics, "tools/call") => (
+            200,
+            "application/json",
+            Vec::new(),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "content": [
+                        { "type": "text", "text": "supported text" },
+                        { "type": "audio", "data": "UklGRg==", "mimeType": "audio/wav" },
+                        {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "file:///note.txt",
+                                "mimeType": "text/plain",
+                                "text": "hello world"
+                            }
+                        },
+                        {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "file:///blob.bin",
+                                "mimeType": "application/octet-stream",
+                                "blob": "AQIDBA=="
+                            }
+                        },
+                        {
+                            "type": "resource_link",
+                            "uri": "file:///report.pdf",
+                            "name": "report.pdf",
+                            "size": 2048
+                        },
+                        {
+                            "type": "resource_link",
+                            "uri": "file:///unknown.bin",
+                            "name": "unknown.bin"
+                        }
+                    ],
+                    "_meta": { "traceId": "trace-1" },
+                    "isError": false
+                }
+            })),
         ),
         (FixtureMode::ModernUnavailable, "tools/call") => (
             503,

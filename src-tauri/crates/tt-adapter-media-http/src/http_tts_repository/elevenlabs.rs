@@ -170,3 +170,84 @@ fn prepare_files(files: Vec<ElevenLabsVoiceFile>) -> Result<Vec<PreparedFile>, D
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{handle, prepare_files};
+    use tt_domain::errors::DomainError;
+    use tt_ports::repositories::tts_repository::{ElevenLabsTtsRequest, ElevenLabsVoiceFile};
+
+    #[test]
+    fn maps_mime_types_to_extensions_and_preserves_content_type_and_bytes() {
+        let cases = [
+            ("audio/mpeg", "mp3", vec![1_u8, 2]),
+            ("audio/x-m4a", "m4a", vec![3, 4]),
+            ("audio/mp4", "m4a", vec![5, 6]),
+            ("audio/wav", "wav", vec![7, 8]),
+            ("audio/ogg", "ogg", vec![9, 10]),
+            ("audio/flac", "flac", vec![11, 12]),
+            ("audio/webm+opus", "webm", vec![13, 14]),
+            ("custom-audio", "wav", vec![15, 16]),
+        ];
+
+        let prepared = prepare_files(
+            cases
+                .iter()
+                .map(|(mime, _, bytes)| ElevenLabsVoiceFile {
+                    mime_type: (*mime).to_string(),
+                    bytes: bytes.clone(),
+                })
+                .collect(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.len(), cases.len());
+        for (file, (expected_mime, expected_ext, expected_bytes)) in prepared.iter().zip(cases) {
+            assert_eq!(file.content_type.to_str().unwrap(), expected_mime);
+            assert_eq!(file.extension, expected_ext, "mime={expected_mime}");
+            assert_eq!(file.bytes, expected_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_crlf_and_control_characters_in_voice_file_mime_type() {
+        for invalid_mime in [
+            "audio/mpeg\r\nX-Injected: yes",
+            "audio/wav\nX-Injected: yes",
+            "audio/wav\rX-Injected: yes",
+            "audio/wav\0evil",
+        ] {
+            let error = prepare_files(vec![ElevenLabsVoiceFile {
+                mime_type: invalid_mime.to_string(),
+                bytes: vec![1, 2, 3],
+            }])
+            .err()
+            .expect("CRLF/control MIME type must be rejected");
+            assert!(
+                matches!(&error, DomainError::InvalidData(message) if message.contains("MIME type is invalid")),
+                "mime={invalid_mime:?}, error={error}"
+            );
+        }
+
+        // Also ensure handle(AddVoice) rejects before attempting any outbound HTTP call.
+        let error = handle(
+            reqwest::Client::new(),
+            ElevenLabsTtsRequest::AddVoice {
+                api_key: "key".to_string(),
+                name: "voice".to_string(),
+                description: "desc".to_string(),
+                labels: "{}".to_string(),
+                files: vec![ElevenLabsVoiceFile {
+                    mime_type: "audio/mpeg\r\nX-Evil: 1".to_string(),
+                    bytes: vec![0xaa, 0xbb],
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, DomainError::InvalidData(message) if message.contains("MIME type is invalid")),
+            "unexpected error: {error}"
+        );
+    }
+}

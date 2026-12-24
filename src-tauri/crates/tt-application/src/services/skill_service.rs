@@ -641,4 +641,137 @@ mod tests {
 
         assert!(error.to_string().contains("agent.skill_visible_missing"));
     }
+
+    #[tokio::test]
+    async fn resolve_effective_skills_enforces_deny_list_precedence() {
+        let service = SkillService::new(Arc::new(FakeSkillRepository {
+            skills: vec![
+                skill(SkillScope::Global, "writer", "w1"),
+                skill(SkillScope::Global, "reader", "r1"),
+            ],
+        }));
+
+        let wildcard_visible_with_deny = service
+            .resolve_effective_skills(&[SkillScope::Global], &policy(vec!["*"], vec!["writer"]))
+            .await
+            .expect("deny overrides wildcard visible");
+        assert_eq!(
+            wildcard_visible_with_deny
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reader"]
+        );
+
+        let explicit_visible_with_deny = service
+            .resolve_effective_skills(
+                &[SkillScope::Global],
+                &policy(vec!["writer", "reader"], vec!["writer"]),
+            )
+            .await
+            .expect("deny overrides explicit visible");
+        assert_eq!(
+            explicit_visible_with_deny
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reader"]
+        );
+
+        let deny_all_wildcard = service
+            .resolve_effective_skills(&[SkillScope::Global], &policy(vec!["*"], vec!["*"]))
+            .await
+            .expect("deny wildcard blocks all");
+        assert!(deny_all_wildcard.is_empty());
+
+        let deny_all_explicit = service
+            .resolve_effective_skills(&[SkillScope::Global], &policy(vec!["writer"], vec!["*"]))
+            .await
+            .expect("deny wildcard blocks explicit visible");
+        assert!(deny_all_explicit.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_effective_skills_handles_builtin_vs_user_scope_override() {
+        let service = SkillService::new(Arc::new(FakeSkillRepository {
+            skills: vec![
+                skill(SkillScope::Builtin, "writer", "builtin-hash"),
+                skill(SkillScope::Global, "writer", "global-hash"),
+                skill(SkillScope::Builtin, "builtin-only", "builtin-only-hash"),
+            ],
+        }));
+
+        let user_overrides_builtin = service
+            .resolve_effective_skills(
+                &[SkillScope::Builtin, SkillScope::Global],
+                &policy(vec!["*"], vec![]),
+            )
+            .await
+            .expect("user scope overrides builtin");
+        assert_eq!(user_overrides_builtin.len(), 2);
+        assert_eq!(
+            user_overrides_builtin
+                .iter()
+                .find(|s| s.name == "writer")
+                .map(|s| (&s.scope, s.installed_hash.as_str())),
+            Some((&SkillScope::Global, "global-hash"))
+        );
+        assert_eq!(
+            user_overrides_builtin
+                .iter()
+                .find(|s| s.name == "builtin-only")
+                .map(|s| (&s.scope, s.installed_hash.as_str())),
+            Some((&SkillScope::Builtin, "builtin-only-hash"))
+        );
+
+        let builtin_last_overrides_user = service
+            .resolve_effective_skills(
+                &[SkillScope::Global, SkillScope::Builtin],
+                &policy(vec!["*"], vec![]),
+            )
+            .await
+            .expect("later builtin overrides earlier user scope");
+        assert_eq!(
+            builtin_last_overrides_user
+                .iter()
+                .find(|s| s.name == "writer")
+                .map(|s| (&s.scope, s.installed_hash.as_str())),
+            Some((&SkillScope::Builtin, "builtin-hash"))
+        );
+    }
+
+    #[tokio::test]
+    async fn download_import_url_rejects_non_utf8_and_file_urls() {
+        let downloader = Arc::new(FakeExternalImportDownloader {
+            bytes: vec![0xff, 0xfe, 0x80],
+            limit: StdMutex::new(None),
+        });
+        let service = SkillService::with_external_import_downloader(
+            Arc::new(FakeSkillRepository { skills: Vec::new() }),
+            downloader.clone(),
+        );
+
+        let file_err = service
+            .download_import_url("file:///etc/passwd/SKILL.md", &AnySource)
+            .await
+            .expect_err("file:// URL must be rejected");
+        assert!(matches!(
+            file_err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("https")
+        ));
+        assert!(
+            downloader.limit.lock().unwrap().is_none(),
+            "rejected file:// URL must never invoke external downloader"
+        );
+
+        let utf8_err = service
+            .download_import_url("https://example.com/skills/demo/SKILL.md", &AnySource)
+            .await
+            .expect_err("non-UTF-8 response must be rejected");
+        assert!(matches!(
+            utf8_err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("UTF-8")
+        ));
+        assert!(downloader.limit.lock().unwrap().is_some());
+    }
 }

@@ -2225,4 +2225,273 @@ mod tests {
             "marker-protected sync-pull-* dir must survive orphan sweep"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_same_dir_symlink_and_inode_swap_fail_closed_on_read_and_commit() {
+        use std::io::{Cursor, Write as _};
+        use std::os::unix::fs::symlink;
+        use std::sync::{Arc, Mutex};
+
+        use tt_domain::errors::DomainError;
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_client::ClientWorkspace;
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_contract::path::SyncPath;
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+
+        use super::StagedPullWorkspace;
+        use crate::sync::workspace::{TauriTavernSyncWorkspace, empty_database_access};
+
+        struct RecordingProjection(Mutex<Vec<(String, Vec<u8>)>>);
+        impl SyncPrimaryStorageProjection for RecordingProjection {
+            fn owns_sync_path(&self, relative_path: &str) -> bool {
+                relative_path.starts_with("default-user/chats/")
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                _holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                mutations: &[SyncProjectedMutation],
+                _holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                let mut seen = self.0.lock().unwrap();
+                for mutation in mutations {
+                    if let SyncProjectedMutation::UpsertStaged {
+                        relative_path,
+                        staged_reader,
+                        ..
+                    } = mutation
+                    {
+                        let bytes = staged_reader
+                            .as_ref()
+                            .expect("bound staged reader")
+                            .read_bytes()?;
+                        seen.push((relative_path.clone(), bytes));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("create sync root tempdir");
+        let outside = tempfile::tempdir().expect("create outside tempdir");
+        let outside_secret = outside.path().join("secret.txt");
+        std::fs::write(&outside_secret, b"external-secret-payload").unwrap();
+
+        // 1. Direct workspace test: replacing a staged file in the same directory with a symlink
+        // (`ELOOP` via `O_NOFOLLOW`) fails closed and cleanup does not delete symlink target.
+        {
+            let workspace = Arc::new(StagedPullWorkspace::new(temp.path().to_path_buf()));
+            let mut opened = workspace
+                .open_new_staged_file_blocking()
+                .expect("open staged file");
+            opened.file.write_all(b"authentic-bytes").unwrap();
+            drop(opened.file);
+
+            std::fs::remove_file(&opened.staged_path).unwrap();
+            symlink(&outside_secret, &opened.staged_path).unwrap();
+
+            let err = opened
+                .reader
+                .read_bytes()
+                .expect_err("symlink replacement in same directory must fail closed");
+            assert!(
+                matches!(err, DomainError::InvalidData(ref msg) if msg.contains("symlink")),
+                "expected InvalidData symlink rejection, got {err:?}"
+            );
+
+            workspace.cleanup();
+            assert_eq!(
+                std::fs::read(&outside_secret).unwrap(),
+                b"external-secret-payload",
+                "cleanup must unlink symlink without modifying external target"
+            );
+        }
+
+        // 2. Direct workspace test: replacing a staged file in the same directory with a
+        // different-inode regular file fails closed via `(dev, ino)` verification.
+        {
+            let workspace = Arc::new(StagedPullWorkspace::new(temp.path().to_path_buf()));
+            let mut opened = workspace
+                .open_new_staged_file_blocking()
+                .expect("open staged file");
+            opened.file.write_all(b"authentic-bytes").unwrap();
+            drop(opened.file);
+
+            // Create sibling first, then rename over staged_path so both inodes exist concurrently
+            // and the OS cannot reuse the original inode number.
+            let forged_tmp = opened.staged_path.with_file_name("forged-other-inode.bin");
+            std::fs::write(&forged_tmp, b"forged-replacement").unwrap();
+            std::fs::rename(&forged_tmp, &opened.staged_path).unwrap();
+
+            let err = opened
+                .reader
+                .read_bytes()
+                .expect_err("different-inode replacement in same directory must fail closed");
+            assert!(
+                matches!(err, DomainError::InvalidData(ref msg) if msg.contains("replaced")),
+                "expected InvalidData inode-replacement rejection, got {err:?}"
+            );
+
+            workspace.cleanup();
+        }
+
+        // 3. End-to-end `TauriTavernSyncWorkspace::commit()` fails closed for both symlink and
+        // different-inode regular file swaps in the same pull directory, applying zero mutations.
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["chat.character.history".to_string()],
+        ))
+        .unwrap();
+        let chat_path = SyncPath::new("default-user/chats/Alice/swap.jsonl".to_string()).unwrap();
+        let staging_parent = temp.path().join("_tauritavern").join(".staging");
+
+        for replace_with_symlink in [true, false] {
+            let projection = Arc::new(RecordingProjection(Mutex::new(Vec::new())));
+            let ws = Arc::new(
+                TauriTavernSyncWorkspace::new(temp.path().to_path_buf(), empty_database_access())
+                    .with_projection(Some(projection.clone())),
+            );
+            let prepared = ws.prepare(policy.clone(), true).await.unwrap();
+            let mut cursor = Cursor::new(b"authentic-commit-payload".to_vec());
+            prepared
+                .write_file(&chat_path, &mut cursor, 1_000)
+                .await
+                .unwrap();
+
+            let pull_dir = std::fs::read_dir(&staging_parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.is_dir())
+                .expect("active pull staging dir");
+            let staged_file = pull_dir.join("00000001.bin");
+            if replace_with_symlink {
+                std::fs::remove_file(&staged_file).unwrap();
+                symlink(&outside_secret, &staged_file).unwrap();
+            } else {
+                let replacement = pull_dir.join("replacement-other-inode.bin");
+                std::fs::write(&replacement, b"forged-commit-payload").unwrap();
+                std::fs::rename(&replacement, &staged_file).unwrap();
+            }
+
+            assert!(
+                prepared.commit().await.is_err(),
+                "commit must fail closed (replace_with_symlink={replace_with_symlink})"
+            );
+            assert!(
+                projection.0.lock().unwrap().is_empty(),
+                "tampered staged payload must never be committed to projection"
+            );
+            assert_eq!(
+                std::fs::read(&outside_secret).unwrap(),
+                b"external-secret-payload"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_nested_orphan_cleanup_unlinks_external_dir_symlink_without_deleting_target() {
+        use std::os::unix::fs::symlink;
+
+        let sync_root = tempfile::tempdir().expect("create sync root");
+        let outside = tempfile::tempdir().expect("create external dir");
+        let victim_dir = outside.path().join("victim-dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim_file = victim_dir.join("precious.txt");
+        std::fs::write(&victim_file, b"keep-external-contents").unwrap();
+
+        let staging_parent = sync_root.path().join("_tauritavern").join(".staging");
+        let orphan_dir = staging_parent.join("sync-pull-22222222-3333-4444-8555-666666666666");
+        let nested_dir = orphan_dir.join("nested").join("deeper");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(nested_dir.join("stale.bin"), b"stale").unwrap();
+        symlink(&victim_dir, nested_dir.join("escape-dir-link")).unwrap();
+
+        cleanup_orphan_sync_pull_staging_dirs(sync_root.path()).expect("cleanup orphan dir");
+
+        assert!(!orphan_dir.exists(), "orphan staging dir must be removed");
+        assert!(
+            !staging_parent.exists(),
+            "empty .staging parent should be pruned after orphan removal"
+        );
+        assert!(victim_dir.is_dir(), "external directory must remain intact");
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"keep-external-contents",
+            "nested symlink inside orphan dir must be unlinked without deleting target contents"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_staging_read_and_write_after_cleanup_return_invalid_data() {
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        use tt_domain::errors::DomainError;
+        use ttsync_core::error::SyncError;
+
+        use super::StagedPullWorkspace;
+
+        let temp = tempfile::tempdir().expect("create sync root");
+        let workspace = Arc::new(StagedPullWorkspace::new(temp.path().to_path_buf()));
+
+        let mut opened = workspace
+            .open_new_staged_file_blocking()
+            .expect("open staged file before cleanup");
+        opened.file.write_all(b"staged-before-close").unwrap();
+        drop(opened.file);
+        assert_eq!(
+            opened
+                .reader
+                .read_bytes()
+                .expect("read before cleanup succeeds"),
+            b"staged-before-close"
+        );
+
+        workspace.cleanup();
+
+        let read_err = opened
+            .reader
+            .read_bytes()
+            .expect_err("read after cleanup must fail");
+        assert!(
+            matches!(read_err, DomainError::InvalidData(_)),
+            "expected DomainError::InvalidData after cleanup, got {read_err:?}"
+        );
+
+        let write_err = workspace
+            .open_new_staged_file_blocking()
+            .err()
+            .expect("write after cleanup must fail");
+        assert!(
+            matches!(write_err, SyncError::InvalidData(_)),
+            "expected SyncError::InvalidData after cleanup, got {write_err:?}"
+        );
+        assert!(
+            !temp.path().join("_tauritavern").join(".staging").exists(),
+            "failed write after cleanup must not recreate .staging"
+        );
+
+        // A workspace closed before ever staging any files must also reject writes with InvalidData.
+        let uninitialized = Arc::new(StagedPullWorkspace::new(temp.path().to_path_buf()));
+        uninitialized.cleanup();
+        let uninit_err = uninitialized
+            .open_new_staged_file_blocking()
+            .err()
+            .expect("write after cleanup on fresh workspace must fail");
+        assert!(
+            matches!(uninit_err, SyncError::InvalidData(_)),
+            "expected SyncError::InvalidData on closed fresh workspace, got {uninit_err:?}"
+        );
+    }
 }

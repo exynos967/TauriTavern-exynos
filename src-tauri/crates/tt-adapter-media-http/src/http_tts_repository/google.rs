@@ -210,7 +210,14 @@ fn wav_from_pcm(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::wav_from_pcm;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use serde_json::{Value, json};
+
+    use super::super::tests::spawn_one_response;
+    use super::{handle_gemini, wav_from_pcm};
+    use tt_domain::errors::DomainError;
+    use tt_ports::repositories::tts_repository::GoogleGeminiTtsRequest;
 
     #[test]
     fn wraps_google_l16_pcm_in_a_wav_header() {
@@ -219,5 +226,203 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
         assert_eq!(&wav[44..], [1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn decodes_gemini_l16_inline_data_into_wav_with_parsed_and_default_rates() {
+        let pcm = [0x10_u8, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let encoded = BASE64_STANDARD.encode(pcm);
+
+        for (mime_type, expected_rate) in [
+            ("audio/L16;codec=pcm;rate=16000", 16_000_u32),
+            ("audio/l16", 24_000),
+            ("audio/l16;rate=not-a-number", 24_000),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "inlineData": {
+                                "mimeType": mime_type,
+                                "data": encoded,
+                            }
+                        }]
+                    }
+                }]
+            }))
+            .unwrap();
+            let (base_url, server) = spawn_one_response(200, "application/json", body).await;
+
+            let response = handle_gemini(
+                reqwest::Client::new(),
+                GoogleGeminiTtsRequest::Generate {
+                    text: "Hello Gemini".to_string(),
+                    voice: "Kore".to_string(),
+                    model: "gemini-2.5-flash-preview-tts".to_string(),
+                    base_url,
+                    user_configured_endpoint: true,
+                    api_key: "gemini-secret".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            let request = server.await.unwrap();
+
+            assert!(request.starts_with(
+                "POST /v1beta/models/gemini-2.5-flash-preview-tts:generateContent HTTP/1.1"
+            ));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-goog-api-key: gemini-secret")
+            );
+            let request_json: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(
+                request_json["contents"][0]["parts"][0]["text"],
+                "Hello Gemini"
+            );
+            assert_eq!(
+                request_json["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+                    ["voiceName"],
+                "Kore"
+            );
+
+            assert_eq!(response.status, 200, "{mime_type}");
+            assert_eq!(response.content_type, "audio/wav", "{mime_type}");
+            let wav = &response.body;
+            assert_eq!(wav.len(), 44 + pcm.len(), "{mime_type}");
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(
+                u32::from_le_bytes(wav[4..8].try_into().unwrap()),
+                36 + pcm.len() as u32
+            );
+            assert_eq!(&wav[8..16], b"WAVEfmt ");
+            assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+            assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+            assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+            assert_eq!(
+                u32::from_le_bytes(wav[24..28].try_into().unwrap()),
+                expected_rate,
+                "{mime_type}"
+            );
+            assert_eq!(
+                u32::from_le_bytes(wav[28..32].try_into().unwrap()),
+                expected_rate * 2,
+                "{mime_type}"
+            );
+            assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+            assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+            assert_eq!(&wav[36..40], b"data");
+            assert_eq!(
+                u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+                pcm.len() as u32
+            );
+            assert_eq!(&wav[44..], pcm);
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_gemini_non_l16_inline_data_without_wav_encapsulation() {
+        let raw_audio = [0x49_u8, 0x44, 0x33, 0x03];
+        let encoded = BASE64_STANDARD.encode(raw_audio);
+
+        for (inline_data, expected_mime) in [
+            (
+                json!({ "mimeType": "audio/mpeg", "data": encoded }),
+                "audio/mpeg",
+            ),
+            (json!({ "data": encoded }), "application/octet-stream"),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "candidates": [{
+                    "content": { "parts": [{ "inlineData": inline_data }] }
+                }]
+            }))
+            .unwrap();
+            let (base_url, server) = spawn_one_response(200, "application/json", body).await;
+
+            let response = handle_gemini(
+                reqwest::Client::new(),
+                GoogleGeminiTtsRequest::Generate {
+                    text: "Hi".to_string(),
+                    voice: "Puck".to_string(),
+                    model: "gemini-2.5-flash-preview-tts".to_string(),
+                    base_url,
+                    user_configured_endpoint: true,
+                    api_key: "key".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+
+            assert_eq!(response.status, 200);
+            assert_eq!(response.content_type, expected_mime);
+            assert_eq!(response.body, raw_audio);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_gemini_inline_data_and_maps_upstream_errors() {
+        for (body, expected_snippet) in [
+            (
+                br#"{"candidates":[{"content":{"parts":[{}]}}]}"#.to_vec(),
+                "did not include audio data",
+            ),
+            (
+                br#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/l16","data":"!!!bad-base64!!!"}}]}}]}"#.to_vec(),
+                "not valid base64",
+            ),
+        ] {
+            let (base_url, server) = spawn_one_response(200, "application/json", body).await;
+            let error = handle_gemini(
+                reqwest::Client::new(),
+                GoogleGeminiTtsRequest::Generate {
+                    text: "Hi".to_string(),
+                    voice: "Puck".to_string(),
+                    model: "gemini-2.5-flash-preview-tts".to_string(),
+                    base_url,
+                    user_configured_endpoint: true,
+                    api_key: "key".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+            server.await.unwrap();
+
+            assert!(
+                matches!(&error, DomainError::InternalError(message) if message.contains(expected_snippet)),
+                "unexpected error: {error}"
+            );
+        }
+
+        let (base_url, server) = spawn_one_response(
+            400,
+            "application/json",
+            br#"{"error":{"message":"invalid voice name"}}"#.to_vec(),
+        )
+        .await;
+        let response = handle_gemini(
+            reqwest::Client::new(),
+            GoogleGeminiTtsRequest::Generate {
+                text: "Hi".to_string(),
+                voice: "BadVoice".to_string(),
+                model: "gemini-2.5-flash-preview-tts".to_string(),
+                base_url,
+                user_configured_endpoint: true,
+                api_key: "key".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(response.status, 400);
+        assert_eq!(response.content_type, "application/json; charset=utf-8");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap(),
+            json!({ "error": "invalid voice name" })
+        );
     }
 }

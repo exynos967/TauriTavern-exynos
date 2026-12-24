@@ -232,9 +232,27 @@ fn parse_deepl_endpoint(body: &Value) -> Result<DeeplApiEndpoint, ApplicationErr
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
     use serde_json::json;
+    use tt_domain::errors::DomainError;
 
     use super::*;
+    use crate::test_support::TestSecretRepository;
+
+    #[derive(Default)]
+    struct RecordingTranslateRepo {
+        requests: Mutex<Vec<TranslateRequest>>,
+    }
+
+    #[async_trait]
+    impl TranslateRepository for RecordingTranslateRepo {
+        async fn translate(&self, request: TranslateRequest) -> Result<String, DomainError> {
+            self.requests.lock().unwrap().push(request);
+            Ok("translated".to_string())
+        }
+    }
 
     #[test]
     fn deepl_endpoint_rejects_invalid_values() {
@@ -266,5 +284,210 @@ mod tests {
         ] {
             ensure_provider_active(provider).expect("official/self-hosted provider stays active");
         }
+    }
+
+    #[tokio::test]
+    async fn language_code_normalization_applies_provider_specific_mappings() {
+        let repo = Arc::new(RecordingTranslateRepo::default());
+        let secrets = Arc::new(TestSecretRepository::from_active_pairs(&[
+            (
+                SecretKeys::LIBRE_URL,
+                "https://libre.example.test/translate",
+            ),
+            (SecretKeys::LIBRE, "libre-key"),
+            (SecretKeys::DEEPL, "deepl-key"),
+        ]));
+        let service = TranslateService::new(repo.clone(), secrets);
+
+        // LibreTranslate mappings: zh-CN -> zh, zh-TW -> zt, pt-BR/pt-PT -> pt, others pass through.
+        for (input, expected) in [
+            (" zh-CN ", "zh"),
+            ("zh-TW", "zt"),
+            ("pt-BR", "pt"),
+            ("pt-PT", "pt"),
+            ("ja", "ja"),
+            ("en", "en"),
+        ] {
+            service
+                .translate("libre", json!({ "text": " hi ", "lang": input }))
+                .await
+                .unwrap();
+            assert!(matches!(
+                repo.requests.lock().unwrap().last(),
+                Some(TranslateRequest::Libre { text, lang, api_key, .. })
+                    if text == "hi" && lang == expected && api_key.as_deref() == Some("libre-key")
+            ));
+        }
+
+        // DeepL mappings: zh-CN / zh-TW -> ZH, others pass through (including pt-BR).
+        for (input, expected) in [
+            ("zh-CN", "ZH"),
+            (" zh-TW ", "ZH"),
+            ("pt-BR", "pt-BR"),
+            ("EN-US", "EN-US"),
+        ] {
+            service
+                .translate(
+                    "deepl",
+                    json!({ "text": "hi", "lang": input, "endpoint": "pro" }),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                repo.requests.lock().unwrap().last(),
+                Some(TranslateRequest::Deepl {
+                    endpoint: DeeplApiEndpoint::Pro,
+                    lang,
+                    ..
+                }) if lang == expected
+            ));
+        }
+
+        // DeepLX mappings: zh-CN / zh-TW -> ZH, others pass through; defaults to built-in URL.
+        for (input, expected) in [("zh-CN", "ZH"), ("zh-TW", "ZH"), ("fr", "fr")] {
+            service
+                .translate("deeplx", json!({ "text": "hi", "lang": input }))
+                .await
+                .unwrap();
+            assert!(matches!(
+                repo.requests.lock().unwrap().last(),
+                Some(TranslateRequest::Deeplx {
+                    user_configured_endpoint: false,
+                    url,
+                    lang,
+                    ..
+                }) if url.as_str() == DEEPLX_DEFAULT_URL && lang == expected
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_validation_boundaries_enforce_body_secrets_urls_and_providers() {
+        let repo = Arc::new(RecordingTranslateRepo::default());
+        let empty_service = TranslateService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::with_entries(&[])),
+        );
+
+        // Unknown provider -> NotFound across both entrypoints.
+        assert!(matches!(
+            empty_service.translate("unknown", json!({})).await,
+            Err(ApplicationError::NotFound(_))
+        ));
+        assert!(matches!(
+            empty_service.resolve_user_endpoint("unknown").await,
+            Err(ApplicationError::NotFound(_))
+        ));
+
+        // Retired provider -> ValidationError on resolve_user_endpoint too.
+        for retired in ["google", "lingva", "onering"] {
+            assert!(matches!(
+                empty_service.resolve_user_endpoint(retired).await,
+                Err(ApplicationError::ValidationError(ref msg)) if msg.contains("has been retired")
+            ));
+            assert!(matches!(
+                empty_service.translate(retired, json!({ "text": "hi", "lang": "en" })).await,
+                Err(ApplicationError::ValidationError(ref msg)) if msg.contains("has been retired")
+            ));
+        }
+
+        // Non-object body, missing fields, wrong types, whitespace-only values -> ValidationError.
+        for bad_body in [
+            json!([]),
+            json!("string"),
+            json!(null),
+            json!({ "lang": "en" }),
+            json!({ "text": "hi" }),
+            json!({ "text": 123, "lang": "en" }),
+            json!({ "text": "hi", "lang": true }),
+            json!({ "text": "   ", "lang": "en" }),
+            json!({ "text": "hi", "lang": "   " }),
+        ] {
+            let err = empty_service
+                .translate("deeplx", bad_body.clone())
+                .await
+                .expect_err(&format!("invalid body {bad_body} must fail"));
+            assert!(matches!(err, ApplicationError::ValidationError(_)));
+        }
+
+        // Missing LibreTranslate URL and missing DeepL API key fail fast.
+        let err = empty_service
+            .translate("libre", json!({ "text": "hi", "lang": "en" }))
+            .await
+            .expect_err("libre without URL must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg.contains("LibreTranslate URL is not configured")
+        ));
+
+        let err = empty_service
+            .translate("deepl", json!({ "text": "hi", "lang": "en" }))
+            .await
+            .expect_err("deepl without API key must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(ref msg) if msg == "No DeepL API key"
+        ));
+
+        // Invalid configured URLs fail fast on resolve_user_endpoint & translate.
+        let bad_url_service = TranslateService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::from_active_pairs(&[
+                (SecretKeys::LIBRE_URL, "not a url"),
+                (SecretKeys::DEEPLX_URL, "://bad"),
+                (SecretKeys::DEEPL, "   "),
+            ])),
+        );
+        assert!(matches!(
+            bad_url_service.resolve_user_endpoint("libre").await,
+            Err(ApplicationError::ValidationError(ref msg)) if msg.contains("Invalid LibreTranslate URL:")
+        ));
+        assert!(matches!(
+            bad_url_service.resolve_user_endpoint("deeplx").await,
+            Err(ApplicationError::ValidationError(ref msg)) if msg.contains("Invalid DeepLX URL:")
+        ));
+        assert!(matches!(
+            bad_url_service
+                .translate("deepl", json!({ "text": "hi", "lang": "en" }))
+                .await,
+            Err(ApplicationError::ValidationError(ref msg)) if msg == "No DeepL API key"
+        ));
+        assert!(repo.requests.lock().unwrap().is_empty());
+
+        // Configured DeepLX URL sets user_configured_endpoint = true and resolves via resolve_user_endpoint.
+        let configured_deeplx = TranslateService::new(
+            repo.clone(),
+            Arc::new(TestSecretRepository::active(
+                SecretKeys::DEEPLX_URL,
+                "https://deeplx.example.test/translate",
+            )),
+        );
+        assert_eq!(
+            configured_deeplx
+                .resolve_user_endpoint("deeplx")
+                .await
+                .unwrap()
+                .map(String::from),
+            Some("https://deeplx.example.test/translate".to_string())
+        );
+        assert_eq!(
+            configured_deeplx
+                .resolve_user_endpoint("deepl")
+                .await
+                .unwrap(),
+            None
+        );
+        configured_deeplx
+            .translate("deeplx", json!({ "text": "hi", "lang": "en" }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.requests.lock().unwrap().last(),
+            Some(TranslateRequest::Deeplx {
+                user_configured_endpoint: true,
+                url,
+                ..
+            }) if url.as_str() == "https://deeplx.example.test/translate"
+        ));
     }
 }

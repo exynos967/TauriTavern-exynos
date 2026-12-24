@@ -2521,3 +2521,542 @@ mod llm_connection_tests {
         assert_eq!(second.label, "Vertex v2");
     }
 }
+
+#[cfg(test)]
+mod config_repo_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn write_ext_entry(
+        repo: &SqliteExtensionStoreRepository,
+        ns: &str,
+        table: &str,
+        key: &str,
+        op: WriteOperation,
+        payload: &[u8],
+    ) {
+        let begin = repo.begin_commit(ns, table, key, op).await.unwrap();
+        repo.append_commit(&begin.session_id, 0, payload)
+            .await
+            .unwrap();
+        repo.finish_commit(&begin.session_id, payload.len() as u64)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn extension_store_blob_streaming_rename_delete_list_and_delete_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let blobs_base = temp.path().join("_tauritavern/extension-store");
+        let repo = SqliteExtensionStoreRepository::new(
+            Arc::clone(&library),
+            blobs_base.clone(),
+            temp.path().join("_tauritavern/.staging/ext"),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        // 1. Blob multi-chunk streaming via BlobFileReader::read_chunk to EOF.
+        let blob_bytes: Vec<u8> = (0u8..120).collect();
+        write_ext_entry(
+            &repo,
+            "ns1",
+            "shared_tbl",
+            "bin1",
+            WriteOperation::SetBlob,
+            &blob_bytes,
+        )
+        .await;
+        assert!(
+            repo.open_entry("ns1", "shared_tbl", "missing", EntryKind::Blob)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut reader = repo
+            .open_entry("ns1", "shared_tbl", "bin1", EntryKind::Blob)
+            .await
+            .unwrap()
+            .expect("blob entry exists");
+        assert!(reader.read_chunk(0).await.unwrap().is_empty());
+        let mut streamed = Vec::new();
+        let mut chunk_count = 0usize;
+        loop {
+            let chunk = reader.read_chunk(29).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            assert!(chunk.len() <= 29);
+            streamed.extend_from_slice(&chunk);
+            chunk_count += 1;
+        }
+        assert!(chunk_count >= 4, "expected multi-chunk streaming");
+        assert_eq!(streamed, blob_bytes);
+        // Subsequent reads after EOF continue returning empty cleanly.
+        assert!(reader.read_chunk(16).await.unwrap().is_empty());
+
+        // 2. rename_json_key: happy path, conflict, missing source, same-name no-op.
+        write_ext_entry(
+            &repo,
+            "ns1",
+            "shared_tbl",
+            "k_src",
+            WriteOperation::SetJson,
+            br#"{"v":"src"}"#,
+        )
+        .await;
+        write_ext_entry(
+            &repo,
+            "ns1",
+            "shared_tbl",
+            "k_taken",
+            WriteOperation::SetJson,
+            br#"{"v":"taken"}"#,
+        )
+        .await;
+
+        let conflict = repo
+            .rename_json_key("ns1", "shared_tbl", "k_src", "k_taken")
+            .await
+            .expect_err("renaming onto existing target must fail");
+        assert!(matches!(conflict, DomainError::InvalidData(_)));
+
+        let missing = repo
+            .rename_json_key("ns1", "shared_tbl", "k_missing", "k_new")
+            .await
+            .expect_err("renaming missing source must return NotFound");
+        assert!(matches!(missing, DomainError::NotFound(_)));
+
+        repo.rename_json_key("ns1", "shared_tbl", "k_src", "k_src")
+            .await
+            .expect("same-name rename is a no-op");
+
+        repo.rename_json_key("ns1", "shared_tbl", "k_src", "k_moved")
+            .await
+            .expect("rename to free key succeeds");
+        assert!(
+            repo.open_entry("ns1", "shared_tbl", "k_src", EntryKind::Json)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let moved_bytes = repo
+            .open_entry("ns1", "shared_tbl", "k_moved", EntryKind::Json)
+            .await
+            .unwrap()
+            .unwrap()
+            .read_chunk(128)
+            .await
+            .unwrap();
+        assert_eq!(moved_bytes, br#"{"v":"src"}"#);
+
+        // 3. list_keys & list_tables merge + deduplicate KV and Blob tables.
+        write_ext_entry(&repo, "ns1", "kv_only", "a", WriteOperation::SetJson, b"1").await;
+        write_ext_entry(
+            &repo,
+            "ns1",
+            "blob_only",
+            "b2",
+            WriteOperation::SetBlob,
+            b"xyz",
+        )
+        .await;
+        write_ext_entry(
+            &repo,
+            "ns1",
+            "shared_tbl",
+            "bin0",
+            WriteOperation::SetBlob,
+            b"00",
+        )
+        .await;
+
+        assert_eq!(
+            repo.list_keys("ns1", "shared_tbl", EntryKind::Json)
+                .await
+                .unwrap(),
+            vec!["k_moved", "k_taken"]
+        );
+        assert_eq!(
+            repo.list_keys("ns1", "shared_tbl", EntryKind::Blob)
+                .await
+                .unwrap(),
+            vec!["bin0", "bin1"]
+        );
+        assert_eq!(
+            repo.list_tables("ns1").await.unwrap(),
+            vec!["blob_only", "kv_only", "shared_tbl"]
+        );
+
+        // 4. delete_entry removes individual Json/Blob entries and errors on missing.
+        repo.delete_entry("ns1", "shared_tbl", "k_taken", EntryKind::Json)
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.delete_entry("ns1", "shared_tbl", "k_taken", EntryKind::Json)
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
+        repo.delete_entry("ns1", "shared_tbl", "bin0", EntryKind::Blob)
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.delete_entry("ns1", "shared_tbl", "bin0", EntryKind::Blob)
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
+
+        // 5. delete_table returns NotFound when absent and deletes both KV and Blob when present.
+        assert!(matches!(
+            repo.delete_table("ns1", "absent_tbl").await,
+            Err(DomainError::NotFound(_))
+        ));
+        repo.delete_table("ns1", "shared_tbl").await.unwrap();
+        assert!(
+            repo.list_keys("ns1", "shared_tbl", EntryKind::Json)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.list_keys("ns1", "shared_tbl", EntryKind::Blob)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!blobs_base.join("ns1/blobs/shared_tbl").exists());
+        assert_eq!(
+            repo.list_tables("ns1").await.unwrap(),
+            vec!["blob_only", "kv_only"]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_repo_compat_normalization_update_preserves_date_added_and_isolates_corrupt_rows()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteGroupRepository::new(Arc::clone(&library));
+
+        // Direct compat normalization checks: valid legacy forms.
+        let mut legacy = json!({
+            "id": 9001,
+            "name": "Legacy",
+            "activation_strategy": true,
+            "date_added": 1700000000123.75,
+            "date_last_chat": 1700000000999.25
+        });
+        normalize_group_value_compat(&mut legacy, "9001").expect("valid compat payload");
+        assert_eq!(legacy["id"], json!("9001"));
+        assert_eq!(legacy["activation_strategy"], json!(1));
+        assert_eq!(legacy["date_added"], json!(1_700_000_000_123i64));
+        assert_eq!(legacy["date_last_chat"], json!(1_700_000_000_999i64));
+
+        let mut null_strategy = json!({
+            "id": "g-null",
+            "name": "NullStrategy",
+            "activation_strategy": null
+        });
+        normalize_group_value_compat(&mut null_strategy, "g-null").expect("null strategy -> 0");
+        assert_eq!(null_strategy["activation_strategy"], json!(0));
+
+        // Rejection checks: out-of-range activation_strategy, overflow timestamps, invalid types.
+        for bad in [
+            json!("not-an-object"),
+            json!({"id": 1.5, "name": "BadId"}),
+            json!({"id": "g", "name": "BadStratHi", "activation_strategy": (i32::MAX as i64) + 1}),
+            json!({"id": "g", "name": "BadStratLo", "activation_strategy": (i32::MIN as i64) - 1}),
+            json!({"id": "g", "name": "BadStratFloat", "activation_strategy": 1.5}),
+            json!({"id": "g", "name": "OverflowU64", "date_added": u64::MAX}),
+            json!({"id": "g", "name": "OverflowPosFloat", "date_added": 1.0e20}),
+            json!({"id": "g", "name": "OverflowNegFloat", "date_last_chat": -1.0e20}),
+            json!({"id": "g", "name": "BadDateType", "date_added": "NaN"}),
+        ] {
+            let mut val = bad.clone();
+            assert!(
+                matches!(
+                    normalize_group_value_compat(&mut val, "bad"),
+                    Err(DomainError::InvalidData(_))
+                ),
+                "expected InvalidData for {bad}"
+            );
+        }
+
+        // Seed chats and groups (including duplicate chat_id, corrupt JSON, and raw NaN row).
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO chats (kind, owner_key, file_name, header_raw, byte_size, created_at_ms, updated_at_ms)
+                     VALUES
+                        ('group', '', 'gc1', '{}', 400, 1000, 3000),
+                        ('group', '', 'gc2', '{}', 250, 1000, 5000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed group chats", e))?;
+                tx.execute(
+                    "INSERT INTO groups (id, raw_json, updated_at_ms) VALUES
+                        ('valid-dup', '{\"id\":123,\"name\":\"Party\",\"chats\":[\"gc1\",\"gc1\",\"gc2\"]}', 111111),
+                        ('corrupt-json', '{broken', 222222),
+                        ('corrupt-nan', '{\"id\":\"corrupt-nan\",\"name\":\"Bad\",\"date_added\":NaN}', 333333)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed groups", e))?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Raw NaN JSON fails on direct get_group.
+        assert!(matches!(
+            repo.get_group("corrupt-nan").await,
+            Err(DomainError::InvalidData(_))
+        ));
+
+        // get_all_groups isolates corrupt rows and deduplicates repeated chat_id when summing chat_size.
+        let all = repo.get_all_groups().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "123");
+        assert_eq!(all[0].chat_size, Some(650)); // 400 + 250, NOT 400 + 400 + 250
+        assert_eq!(all[0].date_last_chat, Some(5000));
+        assert_eq!(all[0].date_added, Some(111111));
+
+        // update_group preserves original date_added and rejects missing group.
+        let mut updated = all[0].clone();
+        updated.id = "valid-dup".to_string();
+        updated.name = "Renamed Party".to_string();
+        let saved = repo.update_group(&updated).await.unwrap();
+        assert_eq!(saved.name, "Renamed Party");
+        assert_eq!(saved.date_added, Some(111111));
+
+        let mut missing_group = updated;
+        missing_group.id = "does-not-exist".to_string();
+        assert!(matches!(
+            repo.update_group(&missing_group).await,
+            Err(DomainError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mcp_repo_validates_catalog_envelope_and_removes_catalog_preserving_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteMcpServerRepository::new(Arc::clone(&library));
+
+        let reg = McpServerRegistration::new_paused(
+            "Local Tools",
+            McpEndpoint::parse("https://mcp.example.com/rpc").unwrap(),
+            BTreeMap::new(),
+            McpProtocolVersionPreference::Auto,
+        )
+        .unwrap();
+        let other_id = McpRegistrationId::generate();
+        let other_endpoint = McpEndpoint::parse("https://other.example.com/rpc").unwrap();
+        repo.save(&reg).await.unwrap();
+
+        let discovery = McpDiscoveryResult {
+            protocol_version: "2025-11-25".to_string(),
+            server_name: Some("Demo".to_string()),
+            server_version: Some("1.0".to_string()),
+            tools: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        repo.save_catalog_snapshot(reg.id(), reg.endpoint(), &discovery)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.load_catalog_snapshot(reg.id(), reg.endpoint())
+                .await
+                .unwrap(),
+            Some(discovery.clone())
+        );
+
+        // StoredMcpCatalogSnapshotV1::into_port rejects mismatched schemaVersion, kind,
+        // registration_id, and endpoint.
+        let base_stored =
+            StoredMcpCatalogSnapshotV1::from_port(reg.id(), reg.endpoint(), &discovery);
+        let mut bad_version = serde_json::to_value(&base_stored).unwrap();
+        bad_version["schemaVersion"] = json!(99);
+        let mut bad_kind = serde_json::to_value(&base_stored).unwrap();
+        bad_kind["kind"] = json!("tauritavern.wrongKind");
+        let mut bad_reg = serde_json::to_value(&base_stored).unwrap();
+        bad_reg["registrationId"] = json!(other_id.to_string());
+        let mut bad_ep = serde_json::to_value(&base_stored).unwrap();
+        bad_ep["endpoint"] = json!(other_endpoint.as_str());
+
+        for (label, raw_val, expected_fragment) in [
+            ("schemaVersion", bad_version, "catalog_schema_unsupported"),
+            ("kind", bad_kind, "catalog_kind_invalid"),
+            ("registrationId", bad_reg, "catalog_registration_mismatch"),
+            ("endpoint", bad_ep, "catalog_endpoint_mismatch"),
+        ] {
+            let serialized = serde_json::to_string(&raw_val).unwrap();
+            let reg_id_str = reg.id().to_string();
+            library
+                .with_write(|conn| {
+                    conn.execute(
+                        "UPDATE mcp_servers SET catalog_json = ?1 WHERE id = ?2",
+                        params![serialized, reg_id_str],
+                    )
+                    .map_err(|e| map_sqlite_error("inject invalid catalog", e))?;
+                    Ok(())
+                })
+                .unwrap();
+            let err = repo
+                .load_catalog_snapshot(reg.id(), reg.endpoint())
+                .await
+                .expect_err("mismatched catalog envelope must fail");
+            assert!(
+                matches!(err, DomainError::InvalidData(ref m) if m.contains(expected_fragment)),
+                "{label}: expected InvalidData containing {expected_fragment}, got {err:?}"
+            );
+        }
+
+        // remove_catalog_snapshot clears catalog while preserving registration.
+        repo.save_catalog_snapshot(reg.id(), reg.endpoint(), &discovery)
+            .await
+            .unwrap();
+        repo.remove_catalog_snapshot(reg.id()).await.unwrap();
+        assert_eq!(
+            repo.load_catalog_snapshot(reg.id(), reg.endpoint())
+                .await
+                .unwrap(),
+            None
+        );
+        let preserved = repo
+            .load(reg.id())
+            .await
+            .unwrap()
+            .expect("registration must survive remove_catalog_snapshot");
+        assert_eq!(preserved.display_name(), "Local Tools");
+        assert_eq!(preserved.endpoint(), reg.endpoint());
+    }
+
+    #[tokio::test]
+    async fn secret_repo_migrates_legacy_flat_strings_and_only_persists_when_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteSecretRepository::new(Arc::clone(&library));
+
+        // Seed legacy flat string JSON in SQLite `secrets`.
+        library
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO secrets (id, raw_json, updated_at_ms)
+                     VALUES (1, '{\"api_key_openai\":\"sk-legacy-1\",\"_migrated\":true,\"blank\":\"   \"}', 1000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed legacy secrets", e))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let loaded = repo.load().await.unwrap();
+        let entries = loaded
+            .secrets
+            .get("api_key_openai")
+            .expect("legacy string migrated to SecretEntry list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, "sk-legacy-1");
+        assert_eq!(entries[0].label, "api_key_openai");
+        assert!(entries[0].active);
+        assert!(!loaded.secrets.contains_key("_migrated"));
+        assert!(!loaded.secrets.contains_key("blank"));
+        let first_id = entries[0].id.clone();
+
+        // Migration must have persisted the new array format back into SQLite.
+        let (persisted_raw, migrated_ts): (String, i64) = library
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT raw_json, updated_at_ms FROM secrets WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| map_sqlite_error("read persisted secrets", e))
+            })
+            .unwrap();
+        let persisted_val: Value = serde_json::from_str(&persisted_raw).unwrap();
+        assert!(persisted_val["api_key_openai"].is_array());
+        assert!(migrated_ts > 1000);
+
+        // Add a second secret so rotate/rename/delete can be tested on real and missing IDs.
+        let second_id = repo
+            .write_secret("api_key_openai", "sk-second-2", "Second")
+            .await
+            .unwrap();
+
+        let set_sentinel_ts = || {
+            library
+                .with_write(|conn| {
+                    conn.execute("UPDATE secrets SET updated_at_ms = 4242 WHERE id = 1", [])
+                        .map_err(|e| map_sqlite_error("set sentinel ts", e))?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let read_ts = || -> i64 {
+            library
+                .with_read(|conn| {
+                    conn.query_row("SELECT updated_at_ms FROM secrets WHERE id = 1", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| map_sqlite_error("read ts", e))
+                })
+                .unwrap()
+        };
+
+        // No-op rotate / rename / delete MUST NOT persist (sentinel updated_at_ms stays 4242).
+        set_sentinel_ts();
+        repo.rotate_secret("api_key_openai", "nonexistent-id")
+            .await
+            .unwrap();
+        assert_eq!(read_ts(), 4242);
+
+        repo.rename_secret("api_key_openai", "nonexistent-id", "Ignored")
+            .await
+            .unwrap();
+        assert_eq!(read_ts(), 4242);
+
+        repo.delete_secret("api_key_openai", Some("nonexistent-id"))
+            .await
+            .unwrap();
+        assert_eq!(read_ts(), 4242);
+
+        // Actual changes DO persist (updated_at_ms advances past 4242).
+        set_sentinel_ts();
+        repo.rotate_secret("api_key_openai", &first_id)
+            .await
+            .unwrap();
+        assert!(read_ts() > 4242);
+        assert_eq!(
+            repo.read_secret("api_key_openai", None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sk-legacy-1")
+        );
+
+        set_sentinel_ts();
+        repo.rename_secret("api_key_openai", &first_id, "Renamed Key")
+            .await
+            .unwrap();
+        assert!(read_ts() > 4242);
+        assert_eq!(
+            repo.load().await.unwrap().secrets["api_key_openai"]
+                .iter()
+                .find(|e| e.id == first_id)
+                .unwrap()
+                .label,
+            "Renamed Key"
+        );
+
+        set_sentinel_ts();
+        repo.delete_secret("api_key_openai", Some(&second_id))
+            .await
+            .unwrap();
+        assert!(read_ts() > 4242);
+        assert_eq!(
+            repo.load().await.unwrap().secrets["api_key_openai"].len(),
+            1
+        );
+    }
+}
