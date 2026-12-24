@@ -1,12 +1,12 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use chrono::{SecondsFormat, Utc};
-use serde::de::IgnoredAny;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
@@ -83,9 +83,29 @@ pub(crate) fn calculate_data_size(data: &Value) -> u64 {
     fn js_string_len(value: &Value) -> u64 {
         match value {
             Value::Null => 4,
-            Value::Bool(value) => value.to_string().encode_utf16().count() as u64,
-            Value::Number(value) => value.to_string().encode_utf16().count() as u64,
-            Value::String(value) => value.encode_utf16().count() as u64,
+            Value::Bool(value) => {
+                if *value {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(value) => {
+                if let Some(n) = value.as_u64() {
+                    if n == 0 { 1 } else { u64::from(n.ilog10()) + 1 }
+                } else if let Some(n) = value.as_i64() {
+                    1 + u64::from(n.unsigned_abs().ilog10()) + 1
+                } else {
+                    value.to_string().len() as u64
+                }
+            }
+            Value::String(value) => {
+                if value.is_ascii() {
+                    value.len() as u64
+                } else {
+                    value.encode_utf16().count() as u64
+                }
+            }
             Value::Array(values) => {
                 values
                     .iter()
@@ -154,54 +174,183 @@ pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainErr
 fn parse_card_keeping_raw_book(
     json_data: &str,
 ) -> Result<(Value, Option<Box<RawValue>>), DomainError> {
-    let top_fields: HashMap<String, &RawValue> = serde_json::from_str(json_data)
-        .map_err(|e| DomainError::InvalidData(format!("Failed to parse character data: {}", e)))?;
+    struct CardDataFieldSeed<'a> {
+        raw_book: &'a mut Option<Box<RawValue>>,
+    }
 
-    let mut root_map = Map::with_capacity(top_fields.len());
-    let mut raw_book: Option<Box<RawValue>> = None;
+    impl<'de> DeserializeSeed<'de> for CardDataFieldSeed<'_> {
+        type Value = Value;
 
-    for (key, raw) in top_fields {
-        if key == "data" && raw.get().starts_with('{') {
-            let data_fields: HashMap<String, &RawValue> =
-                serde_json::from_str(raw.get()).map_err(|e| {
-                    DomainError::InvalidData(format!("Failed to parse character data: {}", e))
-                })?;
-            let mut data_map = Map::with_capacity(data_fields.len());
-            for (data_key, data_raw) in data_fields {
-                if data_key == "character_book" {
-                    let text = data_raw.get();
-                    if text == "null" {
-                        data_map.insert(data_key, Value::Null);
-                    } else if text.starts_with('{') {
-                        raw_book = Some(data_raw.to_owned());
-                        data_map.insert(data_key, Value::Object(Map::new()));
-                    } else {
-                        let parsed: Value = serde_json::from_str(text).map_err(|e| {
-                            DomainError::InvalidData(format!(
-                                "Failed to parse character data: {}",
-                                e
-                            ))
-                        })?;
-                        raw_book = Some(data_raw.to_owned());
-                        data_map.insert(data_key, parsed);
-                    }
-                } else {
-                    let parsed: Value = serde_json::from_str(data_raw.get()).map_err(|e| {
-                        DomainError::InvalidData(format!("Failed to parse character data: {}", e))
-                    })?;
-                    data_map.insert(data_key, parsed);
-                }
-            }
-            root_map.insert(key, Value::Object(data_map));
-        } else {
-            let parsed: Value = serde_json::from_str(raw.get()).map_err(|e| {
-                DomainError::InvalidData(format!("Failed to parse character data: {}", e))
-            })?;
-            root_map.insert(key, parsed);
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(CardDataFieldVisitor {
+                raw_book: self.raw_book,
+            })
         }
     }
 
-    Ok((Value::Object(root_map), raw_book))
+    struct CardDataFieldVisitor<'a> {
+        raw_book: &'a mut Option<Box<RawValue>>,
+    }
+
+    impl<'de> Visitor<'de> for CardDataFieldVisitor<'_> {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any valid JSON value for character data")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::Bool(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::Number(value.into()))
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::Number(value.into()))
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<Value, E>
+        where
+            E: de::Error,
+        {
+            *self.raw_book = None;
+            Number::from_f64(value)
+                .map(Value::Number)
+                .ok_or_else(|| de::Error::custom("invalid JSON float"))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::String(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::String(value))
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            *self.raw_book = None;
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            *self.raw_book = None;
+            let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(elem) = seq.next_element::<Value>()? {
+                vec.push(elem);
+            }
+            Ok(Value::Array(vec))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            *self.raw_book = None;
+            let mut data_map = Map::new();
+            while let Some(data_key) = map.next_key::<String>()? {
+                if data_key == "character_book" {
+                    let data_raw: &'de RawValue = map.next_value()?;
+                    let text = data_raw.get();
+                    if text == "null" {
+                        *self.raw_book = None;
+                        data_map.insert(data_key, Value::Null);
+                    } else if text.starts_with('{') {
+                        *self.raw_book = Some(data_raw.to_owned());
+                        data_map.insert(data_key, Value::Object(Map::new()));
+                    } else {
+                        let parsed: Value =
+                            serde_json::from_str(text).map_err(de::Error::custom)?;
+                        *self.raw_book = Some(data_raw.to_owned());
+                        data_map.insert(data_key, parsed);
+                    }
+                } else {
+                    let parsed = map.next_value::<Value>()?;
+                    data_map.insert(data_key, parsed);
+                }
+            }
+            Ok(Value::Object(data_map))
+        }
+    }
+
+    struct CardRootSeed<'a> {
+        raw_book: &'a mut Option<Box<RawValue>>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for CardRootSeed<'_> {
+        type Value = Value;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_map(CardRootVisitor {
+                raw_book: self.raw_book,
+            })
+        }
+    }
+
+    struct CardRootVisitor<'a> {
+        raw_book: &'a mut Option<Box<RawValue>>,
+    }
+
+    impl<'de> Visitor<'de> for CardRootVisitor<'_> {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object for character card")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut root_map = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "data" {
+                    let value = map.next_value_seed(CardDataFieldSeed {
+                        raw_book: self.raw_book,
+                    })?;
+                    root_map.insert(key, value);
+                } else {
+                    let value = map.next_value::<Value>()?;
+                    root_map.insert(key, value);
+                }
+            }
+            Ok(Value::Object(root_map))
+        }
+    }
+
+    let mut raw_book: Option<Box<RawValue>> = None;
+    let mut deserializer = serde_json::Deserializer::from_str(json_data);
+    let root = CardRootSeed {
+        raw_book: &mut raw_book,
+    }
+    .deserialize(&mut deserializer)
+    .and_then(|value| {
+        deserializer.end()?;
+        Ok(value)
+    })
+    .map_err(|e| DomainError::InvalidData(format!("Failed to parse character data: {}", e)))?;
+
+    Ok((root, raw_book))
 }
 
 fn parse_hex_escape(digits: &[u8]) -> Option<u16> {
@@ -964,5 +1113,48 @@ mod tests {
             expected_v2_size
         );
         assert!(expected_v2_size > 0);
+    }
+
+    #[test]
+    fn parse_card_keeping_raw_book_single_pass_preserves_all_shapes_and_errors() {
+        let (val, book) = parse_card_keeping_raw_book(
+            r#"{"spec":"chara_card_v2","data":{"name":"Atlas","character_book":{"name":"Lore","entries":[{"id":1}]}}}"#,
+        )
+        .expect("parse object book");
+        assert_eq!(val["data"]["name"], "Atlas");
+        assert_eq!(val["data"]["character_book"], serde_json::json!({}));
+        assert_eq!(
+            book.expect("raw book").get(),
+            r#"{"name":"Lore","entries":[{"id":1}]}"#
+        );
+
+        let (val_null, book_null) = parse_card_keeping_raw_book(
+            r#"{"spec":"chara_card_v2","data":{"name":"Atlas","character_book":null}}"#,
+        )
+        .expect("parse null book");
+        assert_eq!(val_null["data"]["character_book"], Value::Null);
+        assert!(book_null.is_none());
+
+        let (val_arr, book_arr) = parse_card_keeping_raw_book(
+            r#"{"spec":"chara_card_v2","data":{"name":"Atlas","character_book":[1,"x"]}}"#,
+        )
+        .expect("parse non-object book");
+        assert_eq!(
+            val_arr["data"]["character_book"],
+            serde_json::json!([1, "x"])
+        );
+        assert_eq!(book_arr.expect("raw array book").get(), r#"[1,"x"]"#);
+
+        let (val_non_obj_data, book_non_obj_data) =
+            parse_card_keeping_raw_book(r#"{"name":"V1","data":[1,true,null,-42,3.5,"ok"]}"#)
+                .expect("parse non-object data");
+        assert_eq!(
+            val_non_obj_data["data"],
+            serde_json::json!([1, true, null, -42, 3.5, "ok"])
+        );
+        assert!(book_non_obj_data.is_none());
+
+        assert!(parse_card_keeping_raw_book(r#"[1,2,3]"#).is_err());
+        assert!(parse_card_keeping_raw_book(r#"{"name":"ok"} trailing"#).is_err());
     }
 }

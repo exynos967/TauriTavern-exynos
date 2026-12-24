@@ -401,32 +401,49 @@ impl CharacterDto {
                 json_data: Option<&'a str>,
             }
 
-            return serde_json::to_string(&CompactCharacterDtoRef {
-                shallow: character.shallow,
-                name: &character.name,
-                description: "",
-                personality: "",
-                scenario: "",
-                first_mes: "",
-                mes_example: "",
-                avatar: &character.avatar,
-                chat: &character.chat,
-                creator: &character.creator,
-                creator_notes: &character.creator_notes,
-                character_version: &character.character_version,
-                tags: &character.tags,
-                create_date: &create_date,
-                talkativeness: character.talkativeness,
-                fav: character.fav,
-                chat_size: character.chat_size,
-                data_size: character.data_size,
-                date_added: character.date_added,
-                date_last_chat: character.date_last_chat,
-                alternate_greetings: &[],
-                system_prompt: "",
-                post_history_instructions: "",
-                json_data: character.json_data.as_deref(),
-            });
+            let raw_len = character.json_data.as_deref().map_or(0, str::len);
+            // Pre-size output buffer to avoid repeated doubling reallocations on multi-MB cards
+            // (typical JSON string escaping expands quotes/backslashes by ~5-12%).
+            let estimated_capacity = raw_len
+                .saturating_add(raw_len / 8)
+                .saturating_add(character.name.len())
+                .saturating_add(character.avatar.len())
+                .saturating_add(character.chat.len())
+                .saturating_add(character.creator.len())
+                .saturating_add(character.creator_notes.len())
+                .saturating_add(512);
+            let mut buf = Vec::with_capacity(estimated_capacity);
+            serde_json::to_writer(
+                &mut buf,
+                &CompactCharacterDtoRef {
+                    shallow: character.shallow,
+                    name: &character.name,
+                    description: "",
+                    personality: "",
+                    scenario: "",
+                    first_mes: "",
+                    mes_example: "",
+                    avatar: &character.avatar,
+                    chat: &character.chat,
+                    creator: &character.creator,
+                    creator_notes: &character.creator_notes,
+                    character_version: &character.character_version,
+                    tags: &character.tags,
+                    create_date: &create_date,
+                    talkativeness: character.talkativeness,
+                    fav: character.fav,
+                    chat_size: character.chat_size,
+                    data_size: character.data_size,
+                    date_added: character.date_added,
+                    date_last_chat: character.date_last_chat,
+                    alternate_greetings: &[],
+                    system_prompt: "",
+                    post_history_instructions: "",
+                    json_data: character.json_data.as_deref(),
+                },
+            )?;
+            // `serde_json::to_writer` always emits valid UTF-8.
+            return Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"));
         }
 
         serde_json::to_string(&Self::from(character.clone()))
