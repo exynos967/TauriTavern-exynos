@@ -410,7 +410,7 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                 expectedAdjustedScrollTop.current = root.scrollTop;
             }
             anchor.current = null; scrollAnchor.current = null;
-        } else if (!anchor.current && following.current) {
+        } else if (!anchor.current && following.current && (snapshot.messages.length > 0 || snapshot.responses.length > 0)) {
             scrollAnchor.current = null;
             // Pure scrollTop write avoids synchronous style/layout reflow; browser clamps to max scroll offset.
             root.scrollTop = 16_000_000;

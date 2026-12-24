@@ -2604,7 +2604,15 @@ function cloneWorldInfoDefaultValue(value) {
         return value;
     }
     if (Array.isArray(value)) {
-        return value.length === 0 ? [] : structuredClone(value);
+        return value.length === 0 ? [] : value.map(cloneWorldInfoDefaultValue);
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+        const copy = proto === null ? Object.create(null) : {};
+        for (const key of Object.keys(value)) {
+            copy[key] = cloneWorldInfoDefaultValue(value[key]);
+        }
+        return copy;
     }
     return structuredClone(value);
 }

@@ -350,8 +350,8 @@ function rawTextEnd(text, name, from) {
  * @param {number[]} starts
  * @param {Array<[number, number]>} spans
  */
-function outsideSpans(starts, spans) {
-    if (!spans.length) return starts;
+function outsideSpans(starts, spans = []) {
+    if (!spans?.length) return starts;
     const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
     let next = 0;
     let reach = -1;
