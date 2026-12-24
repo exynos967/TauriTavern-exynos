@@ -9,10 +9,10 @@ pub use allocator::Allocator;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::http::{HeaderMap, HeaderName, HeaderValue};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
@@ -85,14 +85,14 @@ pub fn run() -> Result<(), String> {
             Path::new(repo),
         )),
         ["measure", root, trace, report, repo] => {
-            let (steps, boundaries) = runtime.block_on(measure(
+            let output = runtime.block_on(measure(
                 Path::new(root),
                 &read_trace(trace)?,
                 Path::new(repo),
             ))?;
             std::fs::write(
                 report,
-                json!({ "steps": steps, "boundaries": boundaries }).to_string(),
+                serde_json::to_string(&output).map_err(|error| error.to_string())?,
             )
             .map_err(|error| format!("{report}: {error}"))
         }
@@ -124,12 +124,15 @@ async fn prepare(root: &Path, trace: &Trace, repo: &Path) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(Serialize)]
+struct MeasureReport {
+    steps: BTreeMap<String, counters::Counters>,
+    boundaries: Vec<Value>,
+    timings: BTreeMap<String, f64>,
+}
+
 /// The launch's step opens before the backend starts; the replay's plan is settled before it.
-async fn measure(
-    root: &Path,
-    trace: &Trace,
-    repo: &Path,
-) -> Result<(BTreeMap<String, counters::Counters>, Vec<Value>), String> {
+async fn measure(root: &Path, trace: &Trace, repo: &Path) -> Result<MeasureReport, String> {
     let (app, window) = environment::mock_app(repo)?;
     let plan = Plan::new(&trace.calls)?;
     let mut steps = Steps::default();
@@ -231,6 +234,7 @@ fn set_file_times(dir: &Path) -> Result<(), String> {
 #[derive(Default)]
 struct Steps {
     counted: BTreeMap<String, counters::Counters>,
+    timings: BTreeMap<String, f64>,
     boundaries: Vec<Value>,
     open: Option<OpenStep>,
 }
@@ -238,6 +242,7 @@ struct Steps {
 struct OpenStep {
     name: String,
     before: counters::Snapshot,
+    started: Instant,
     result_bytes: u64,
 }
 
@@ -256,6 +261,7 @@ impl Steps {
             self.open = Some(OpenStep {
                 name: name.to_string(),
                 before: counters::snapshot()?,
+                started: Instant::now(),
                 result_bytes: 0,
             });
         }
@@ -272,22 +278,28 @@ impl Steps {
     }
 
     fn close(&mut self, step: OpenStep) -> Result<(), String> {
+        let elapsed_ms = (step.started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let mut work = counters::since(&step.before)?;
         counters::tt_perf_step_boundary();
         self.boundaries
             .push(json!({ "step": step.name, "edge": "end" }));
         work.insert("resultBytes", step.result_bytes);
+        self.timings.insert(step.name.clone(), elapsed_ms);
         if self.counted.insert(step.name.clone(), work).is_some() {
             return Err(format!("step {} occurs twice in the trace", step.name));
         }
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(BTreeMap<String, counters::Counters>, Vec<Value>), String> {
+    fn finish(mut self) -> Result<MeasureReport, String> {
         if let Some(open) = self.open.take() {
             self.close(open)?;
         }
-        Ok((self.counted, self.boundaries))
+        Ok(MeasureReport {
+            steps: self.counted,
+            boundaries: self.boundaries,
+            timings: self.timings,
+        })
     }
 }
 

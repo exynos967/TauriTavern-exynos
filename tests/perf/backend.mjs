@@ -13,10 +13,10 @@ import path from 'node:path';
 const run = (command, args, options = {}) => execFileSync(command, args, { stdio: 'inherit', ...options });
 
 /**
- * Builds tt-perf from the tree at `root` with the Rust release `rust`, or the default toolchain, and replays the
- * trace and data the frontend layer left in `inputs`. Returns the release that built it and each step's counters.
+ * Builds tt-perf from the tree at `root` with the Rust release `rust`, or the default toolchain.
+ * Returns the compiled binary path and the Rust toolchain release string.
  */
-export function measureBackend({ root, inputs, rust }) {
+export function buildBackend({ root, rust } = {}) {
     const toolchain = rust ? [`+${rust}`] : [];
     // Each tree builds into its own target directory. Cargo names a workspace's artifacts the same wherever it is
     // checked out and judges them fresh by file times, so two checkouts sharing one reuse each other's builds.
@@ -24,10 +24,39 @@ export function measureBackend({ root, inputs, rust }) {
     run('cargo', [...toolchain, 'build', '--manifest-path', path.join(root, 'src-tauri/Cargo.toml'), '-p', 'tauritavern',
         '--profile', 'perf', '--no-default-features', '--features', 'perf', '--bin', 'tt-perf'], { env: { ...process.env, CARGO_TARGET_DIR: target } });
     const release = execFileSync('rustc', [...toolchain, '--version'], { encoding: 'utf8' }).split(' ')[1];
+    const binaryPath = path.join(target, 'perf', `tt-perf${process.platform === 'win32' ? '.exe' : ''}`);
+    return { binaryPath, rust: release };
+}
+
+/**
+ * Replays `inputs` once through a pre-built `tt-perf` binary against a fresh copy of `inputs/data`.
+ * Returns `{ steps, boundaries, timings }` from `report.json`.
+ */
+export function replayBackendOnce({ binaryPath, root, inputs }) {
     const work = mkdtempSync(path.join(os.tmpdir(), 'tt-perf-'));
     try {
-        const binary = path.join(work, `tt-perf${process.platform === 'win32' ? '.exe' : ''}`);
-        copyFileSync(path.join(target, 'perf', path.basename(binary)), binary);
+        const binary = path.join(work, path.basename(binaryPath));
+        copyFileSync(binaryPath, binary);
+        const app = path.join(work, 'app'), trace = path.join(inputs, 'trace.json'), report = path.join(work, 'report.json');
+        cpSync(path.join(inputs, 'data'), path.join(app, 'data'), { recursive: true });
+        run(binary, ['prepare', app, trace, root]);
+        run(binary, ['measure', app, trace, report, root]);
+        return JSON.parse(readFileSync(report, 'utf8'));
+    } finally {
+        rmSync(work, { recursive: true, force: true });
+    }
+}
+
+/**
+ * Builds tt-perf from the tree at `root` with the Rust release `rust`, or the default toolchain, and replays the
+ * trace and data the frontend layer left in `inputs`. Returns the release that built it and each step's counters.
+ */
+export function measureBackend({ root, inputs, rust }) {
+    const { binaryPath, rust: release } = buildBackend({ root, rust });
+    const work = mkdtempSync(path.join(os.tmpdir(), 'tt-perf-'));
+    try {
+        const binary = path.join(work, path.basename(binaryPath));
+        copyFileSync(binaryPath, binary);
         const app = path.join(work, 'app'), trace = path.join(inputs, 'trace.json'), report = path.join(work, 'report.json');
         function replay(measure) {
             rmSync(app, { recursive: true, force: true });

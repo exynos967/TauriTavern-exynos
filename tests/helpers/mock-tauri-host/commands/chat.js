@@ -66,5 +66,33 @@ export function createChatCommands(backend, resources, chatRevisions = createCha
             if (allowNotFound) return null;
             throw { NotFound: `Chat not found: ${characterId}/${fileName}` };
         },
+        chat_api_handle: ({ request }) => {
+            if (request?.action === 'get_character_integrity') {
+                const fileName = String(request.fileName ?? '').replace(/\.jsonl$/i, '');
+                const payload = readChatRecords(backend, {
+                    avatar_url: characterAvatarFileNameFromStem(request.characterName),
+                    file_name: fileName,
+                });
+                if (payload === null) {
+                    throw { NotFound: `Chat not found: ${request.characterName}/${fileName}` };
+                }
+                return payload[0]?.chat_metadata?.integrity ?? null;
+            }
+            if (request?.action === 'get_metadata') {
+                if (request.target?.kind !== 'character') {
+                    throw { Unsupported: 'Mock Tauri host supports character chat metadata reads' };
+                }
+                const fileName = String(request.target.fileName ?? '').replace(/\.jsonl$/i, '');
+                const payload = readChatRecords(backend, {
+                    avatar_url: characterAvatarFileNameFromStem(request.target.characterId),
+                    file_name: fileName,
+                });
+                if (payload === null) {
+                    throw { NotFound: `Chat not found: ${request.target.characterId}/${fileName}` };
+                }
+                return payload[0]?.chat_metadata ?? {};
+            }
+            throw { Unsupported: `Mock Tauri host does not support chat_api_handle:${request?.action}` };
+        },
     };
 }
