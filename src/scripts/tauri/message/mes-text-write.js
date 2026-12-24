@@ -97,6 +97,26 @@ export function writeStreamingMesText(messageElement, content, blocks, { fadeIn 
 }
 
 /**
+ * Writes a structured streaming block plan (supporting incremental updates inside an unclosed
+ * outer flow container and pre-sanitized DOM fragments) into `.mes_text` as transient content.
+ *
+ * @param {HTMLElement} messageElement `.mes` element.
+ * @param {ReturnType<typeof import('./block-content.js').createBlockContent>} content
+ * @param {import('./block-content.js').StreamingBlockPlan} plan
+ * @param {{ fadeIn?: boolean }} [options]
+ */
+export function writeStreamingMesTextPlan(messageElement, content, plan, { fadeIn = false } = {}) {
+    const mesText = messageElement.querySelector('.mes_text');
+    if (!(mesText instanceof HTMLElement)) {
+        throw new Error('writeStreamingMesTextPlan: .mes_text not found');
+    }
+    const transaction = content.preparePlan(mesText, plan, { fadeIn });
+    if (transaction) {
+        commitTransaction(messageElement, transaction, true);
+    }
+}
+
+/**
  * Creates a parse-once detached content transaction for ChatSurface.
  *
  * @param {HTMLElement} messageElement `.mes` element.

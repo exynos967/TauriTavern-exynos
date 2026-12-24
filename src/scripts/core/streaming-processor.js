@@ -287,12 +287,13 @@ export class StreamingProcessor {
             }
 
             if ((this.type == 'swipe' || this.type === 'continue') && Array.isArray(rt.chat[messageId].swipes)) {
-                rt.chat[messageId].swipes[rt.chat[messageId].swipe_id] = processedText;
-                rt.chat[messageId].swipe_info[rt.chat[messageId].swipe_id] = {
-                    'send_date': rt.chat[messageId].send_date,
-                    'gen_started': rt.chat[messageId].gen_started,
-                    'gen_finished': rt.chat[messageId].gen_finished,
-                    'extra': structuredClone(rt.chat[messageId].extra),
+                const msg = rt.chat[messageId];
+                msg.swipes[msg.swipe_id] = processedText;
+                msg.swipe_info[msg.swipe_id] = {
+                    'send_date': msg.send_date,
+                    'gen_started': msg.gen_started,
+                    'gen_finished': msg.gen_finished,
+                    'extra': isFinal ? structuredClone(msg.extra) : (msg.extra ? { ...msg.extra } : {}),
                 };
             }
 
@@ -338,7 +339,7 @@ export class StreamingProcessor {
                 }
             }
 
-            this.setFirstSwipe(messageId);
+            this.setFirstSwipe(messageId, isFinal);
         }
 
         if (!rt.scrollLock) {
@@ -573,17 +574,18 @@ export class StreamingProcessor {
 
     /**
      * @param {number} messageId
+     * @param {boolean} [isFinal=true]
      */
-    setFirstSwipe(messageId) {
+    setFirstSwipe(messageId, isFinal = true) {
         if (this.type !== 'swipe' && this.type !== 'impersonate') {
-            const chat = getScriptRuntime().chat;
-            if (Array.isArray(chat[messageId].swipes) && chat[messageId].swipes.length === 1 && chat[messageId].swipe_id === 0) {
-                chat[messageId].swipes[0] = chat[messageId].mes;
-                chat[messageId].swipe_info[0] = {
-                    'send_date': chat[messageId].send_date,
-                    'gen_started': chat[messageId].gen_started,
-                    'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
+            const msg = getScriptRuntime().chat[messageId];
+            if (Array.isArray(msg.swipes) && msg.swipes.length === 1 && msg.swipe_id === 0) {
+                msg.swipes[0] = msg.mes;
+                msg.swipe_info[0] = {
+                    'send_date': msg.send_date,
+                    'gen_started': msg.gen_started,
+                    'gen_finished': msg.gen_finished,
+                    'extra': isFinal ? structuredClone(msg.extra) : (msg.extra ? { ...msg.extra } : {}),
                 };
             }
         }

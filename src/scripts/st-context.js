@@ -120,7 +120,82 @@ const generateSafely = createSafeGenerate({
     generate: Generate,
 });
 
+const noopRegisterHelper = () => { };
+const getSwipeState = () => swipeState;
+const getWorldInfoNames = () => Array.isArray(world_names) ? [...world_names] : [];
+
+/**
+ * Lazily initialized on first `getContext()` call so circular ESM imports (`script.js` /
+ * `extensions.js` / `tool-calling.js`) are never touched during module evaluation (TDZ-safe).
+ * @type {{
+ *   registerMacro: typeof MacrosParser.registerMacro;
+ *   unregisterMacro: typeof MacrosParser.unregisterMacro;
+ *   registerFunctionTool: typeof ToolManager.registerFunctionTool;
+ *   unregisterFunctionTool: typeof ToolManager.unregisterFunctionTool;
+ *   isToolCallingSupported: typeof ToolManager.isToolCallingSupported;
+ *   canPerformToolCalls: typeof ToolManager.canPerformToolCalls;
+ *   registerDataBankScraper: typeof ScraperManager.registerDataBankScraper;
+ *   swipe: Record<string, unknown>;
+ *   variables: Record<string, unknown>;
+ *   symbols: { ignore: symbol };
+ *   constants: { unset: string };
+ * } | null}
+ */
+let staticContextBindings = null;
+
+function getStaticContextBindings() {
+    if (staticContextBindings === null) {
+        staticContextBindings = {
+            registerMacro: MacrosParser.registerMacro.bind(MacrosParser),
+            unregisterMacro: MacrosParser.unregisterMacro.bind(MacrosParser),
+            registerFunctionTool: ToolManager.registerFunctionTool.bind(ToolManager),
+            unregisterFunctionTool: ToolManager.unregisterFunctionTool.bind(ToolManager),
+            isToolCallingSupported: ToolManager.isToolCallingSupported.bind(ToolManager),
+            canPerformToolCalls: ToolManager.canPerformToolCalls.bind(ToolManager),
+            registerDataBankScraper: ScraperManager.registerDataBankScraper.bind(ScraperManager),
+            swipe: {
+                left: swipe_left,
+                right: swipe_right,
+                to: swipe,
+                show: showSwipeButtons,
+                hide: hideSwipeButtons,
+                refresh: refreshSwipeButtons,
+                isAllowed: isSwipingAllowed,
+                state: getSwipeState,
+            },
+            variables: {
+                local: {
+                    get: getLocalVariable,
+                    set: setLocalVariable,
+                    del: deleteLocalVariable,
+                    add: addLocalVariable,
+                    inc: incrementLocalVariable,
+                    dec: decrementLocalVariable,
+                    has: existsLocalVariable,
+                },
+                global: {
+                    get: getGlobalVariable,
+                    set: setGlobalVariable,
+                    del: deleteGlobalVariable,
+                    add: addGlobalVariable,
+                    inc: incrementGlobalVariable,
+                    dec: decrementGlobalVariable,
+                    has: existsGlobalVariable,
+                },
+            },
+            symbols: {
+                ignore: IGNORE_SYMBOL,
+            },
+            constants: {
+                unset: UNSET_VALUE,
+            },
+        };
+    }
+    return staticContextBindings;
+}
+
 export function getContext() {
+    const shared = getStaticContextBindings();
     return {
         accountStorage,
         chat,
@@ -183,21 +258,21 @@ export function getContext() {
         executeSlashCommands,
         timestampToMoment,
         /** @deprecated Handlebars for extensions are no longer supported. */
-        registerHelper: () => { },
+        registerHelper: noopRegisterHelper,
         /** @deprecated Use `macros.register(name, { handler, description })` from scripts/macros/macro-system.js instead. */
-        registerMacro: MacrosParser.registerMacro.bind(MacrosParser),
+        registerMacro: shared.registerMacro,
         /** @deprecated Use `macros.registry.unregisterMacro(name)` from scripts/macros/macro-system.js instead. */
-        unregisterMacro: MacrosParser.unregisterMacro.bind(MacrosParser),
-        registerFunctionTool: ToolManager.registerFunctionTool.bind(ToolManager),
-        unregisterFunctionTool: ToolManager.unregisterFunctionTool.bind(ToolManager),
-        isToolCallingSupported: ToolManager.isToolCallingSupported.bind(ToolManager),
-        canPerformToolCalls: ToolManager.canPerformToolCalls.bind(ToolManager),
+        unregisterMacro: shared.unregisterMacro,
+        registerFunctionTool: shared.registerFunctionTool,
+        unregisterFunctionTool: shared.unregisterFunctionTool,
+        isToolCallingSupported: shared.isToolCallingSupported,
+        canPerformToolCalls: shared.canPerformToolCalls,
         ToolManager,
         registerDebugFunction,
         /** @deprecated Use renderExtensionTemplateAsync instead. */
         renderExtensionTemplate,
         renderExtensionTemplateAsync,
-        registerDataBankScraper: ScraperManager.registerDataBankScraper.bind(ScraperManager),
+        registerDataBankScraper: shared.registerDataBankScraper,
         /** @deprecated Use callGenericPopup or Popup instead. */
         callPopup,
         callGenericPopup,
@@ -254,43 +329,15 @@ export function getContext() {
         macros,
         messageFormatter: MessageFormatter,
         loader,
-        swipe: {
-            left: swipe_left,
-            right: swipe_right,
-            to: swipe,
-            show: showSwipeButtons,
-            hide: hideSwipeButtons,
-            refresh: refreshSwipeButtons,
-            isAllowed: isSwipingAllowed,
-            state: () => swipeState,
-        },
-        variables: {
-            local: {
-                get: getLocalVariable,
-                set: setLocalVariable,
-                del: deleteLocalVariable,
-                add: addLocalVariable,
-                inc: incrementLocalVariable,
-                dec: decrementLocalVariable,
-                has: existsLocalVariable,
-            },
-            global: {
-                get: getGlobalVariable,
-                set: setGlobalVariable,
-                del: deleteGlobalVariable,
-                add: addGlobalVariable,
-                inc: incrementGlobalVariable,
-                dec: decrementGlobalVariable,
-                has: existsGlobalVariable,
-            },
-        },
+        swipe: shared.swipe,
+        variables: shared.variables,
         loadWorldInfo,
         saveWorldInfo,
         reloadWorldInfoEditor: reloadEditor,
         updateWorldInfoList,
         convertCharacterBook,
         getWorldInfoPrompt,
-        getWorldInfoNames: () => Array.isArray(world_names) ? [...world_names] : [],
+        getWorldInfoNames,
         CONNECT_API_MAP,
         extractMessageFromData,
         getPresetManager,
@@ -306,12 +353,8 @@ export function getContext() {
         unshallowGroupMembers,
         getExtensionManifest,
         openThirdPartyExtensionMenu,
-        symbols: {
-            ignore: IGNORE_SYMBOL,
-        },
-        constants: {
-            unset: UNSET_VALUE,
-        },
+        symbols: shared.symbols,
+        constants: shared.constants,
     };
 }
 

@@ -55,7 +55,12 @@ import { reportAsyncError } from './api-helpers.js';
  * @returns {LiveWriteScheduler}
  */
 export function createLiveWriteScheduler() {
-    return createStreamingRenderScheduler(() => mustGetSillyTavernContext().powerUserSettings.streaming_fps);
+    /** @type {{ streaming_fps?: unknown } | null} */
+    let powerUserSettings = null;
+    return createStreamingRenderScheduler(() => {
+        powerUserSettings ??= mustGetSillyTavernContext().powerUserSettings;
+        return powerUserSettings?.streaming_fps;
+    });
 }
 
 /**
