@@ -27,6 +27,7 @@ const swipeSources = new Map();
 const swipeReads = [];
 let swipeReadError;
 let swipeReadGate;
+let chatLoadGate;
 let onPrune;
 const loads = [];
 const writes = [];
@@ -164,6 +165,10 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
         case 'open_chat_payload_jsonl': {
             const fileName = args.target.fileName ?? args.target.chatId;
             loads.push({ fileName, allowNotFound: args.allowNotFound });
+            if (chatLoadGate) {
+                chatLoadGate.entered.resolve(fileName);
+                await chatLoadGate.release.promise;
+            }
             if (!payloads.has(fileName)) {
                 if (args.allowNotFound) return null;
                 throw new Error(`Chat not found: ${fileName}`);
@@ -560,6 +565,63 @@ async function openExplicit(fileName) {
         await main.selectCharacterById(0, { chatFile: fileName });
     } else {
         await groupChats.openGroupById('review-group', { chatId: fileName });
+    }
+}
+
+for (const kind of ['character', 'group']) {
+    for (const mode of ['navigation', 'reload']) {
+        test(`${kind} saves are blocked while ${mode} payload loading is pending`, async () => {
+            await reset(kind);
+            await openExplicit('default-chat');
+            const loadingFileName = mode === 'navigation' ? 'target-chat' : 'default-chat';
+            const originalPayload = payloads.get(loadingFileName);
+            const popupCalls = [];
+            const { Popup } = await load('scripts/popup.js');
+            const originalInput = Popup.show.input;
+            Popup.show.input = (...args) => {
+                popupCalls.push(args);
+                return Promise.resolve('OVERWRITE');
+            };
+            const gate = {
+                entered: Promise.withResolvers(),
+                release: Promise.withResolvers(),
+            };
+            chatLoadGate = gate;
+            try {
+                const pendingLoad = mode === 'navigation'
+                    ? openExplicit('target-chat')
+                    : main.reloadCurrentChat();
+                await gate.entered.promise;
+
+                const beforeCommits = commitBegins.length;
+                const saves = kind === 'character'
+                    ? [main.saveChat(), main.saveChat({ chatName: null }), main.saveMetadata()]
+                    : [groupChats.saveGroupChat('review-group', false), main.saveMetadata()];
+                if (kind === 'group') {
+                    const groupMetadataSave = groupChats.saveGroupMetadata('review-group');
+                    expect(typeof groupMetadataSave?.then).toBe('function');
+                    saves.push(groupMetadataSave);
+                }
+                await Promise.allSettled(saves);
+                expect(commitBegins.length).toBe(beforeCommits);
+                expect(popupCalls).toEqual([]);
+                expect(payloads.get(loadingFileName)).toBe(originalPayload);
+
+                gate.release.resolve();
+                await pendingLoad;
+                if (mode === 'navigation') {
+                    main.chat[0].mes = 'loaded-and-edited';
+                    if (kind === 'character') await main.saveChat();
+                    else await groupChats.saveGroupChat('review-group', false);
+                    expect(commitBegins.length).toBe(beforeCommits + 1);
+                }
+                expect(popupCalls).toEqual([]);
+            } finally {
+                gate.release.resolve();
+                chatLoadGate = undefined;
+                Popup.show.input = originalInput;
+            }
+        });
     }
 }
 

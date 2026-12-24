@@ -94,7 +94,9 @@ import {
     resetChatSurfaceView,
     withChatSurfaceStructureMutation,
     withChatSurfaceRuntimeAdmissionSuspended,
+    cancelDebouncedChatSave,
 } from '../script.js';
+import { cancelDebouncedMetadataSave } from './extensions.js';
 import { getListThumbnailUrl } from './tauri/list-thumbnails.js';
 import { deleteGroupChatFile, getGroupChatInfo, importGroupChatFromForm, searchCharacterChats } from './tauri/ipc/chat-ops-ipc.js';
 import {
@@ -329,6 +331,8 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
 
         updateChatMetadata(metadata, true);
         const chatTarget = String(chat_id || '').trim() ? buildGroupChatTarget(chat_id) : undefined;
+        cancelDebouncedChatSave();
+        cancelDebouncedMetadataSave();
         await withChatSurfaceRuntimeAdmissionSuspended(async () => {
             if (group && Array.isArray(group.members) && freshChat) {
                 replaceChatContents(data, { chatTarget });
@@ -736,6 +740,10 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, commitReas
     const chatRef = chatId ? { kind: 'group', chatId } : null;
     const commitContext = captureVariableProjectionCommitContext(chat);
     const revisionSession = tryCaptureGroupRevisionSession(chatId);
+    if (!chatId || !revisionSession) {
+        console.warn('saveGroupChat skipped because the active group chat has not finished loading', groupId);
+        return;
+    }
     const snapshotPayload = chatId
         ? [{ chat_metadata: structuredClone(persistedChatMetadata()), user_name: 'unused', character_name: 'unused' }, ...freezeChatMessagesSnapshot(chat)]
         : null;
@@ -761,6 +769,10 @@ export function saveGroupMetadata(groupId) {
     const chatId = group?.chat_id ?? null;
     const chatRef = chatId ? { kind: 'group', chatId } : commitContext.chatRef;
     const revisionSession = tryCaptureGroupRevisionSession(chatId);
+    if (!chatId || !revisionSession) {
+        console.warn('saveGroupMetadata skipped because the active group chat has not finished loading', groupId);
+        return Promise.resolve();
+    }
     const metadataSnapshot = structuredClone(persistedChatMetadata());
     const buildFallbackPayload = () => [
         { chat_metadata: metadataSnapshot, user_name: 'unused', character_name: 'unused' },

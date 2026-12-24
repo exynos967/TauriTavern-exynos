@@ -6818,6 +6818,8 @@ export async function saveChat(...args) {
     // queued saves always write and account for the exact same chat even if the user switches chats.
     const activeCharacter = characters[this_chid] ?? null;
     const pinnedFileName = options.chatName ?? activeCharacter?.chat ?? null;
+    const isAlternateChatTarget = Boolean(pinnedFileName)
+        && normalizeChatFileName(String(pinnedFileName).trim()) !== normalizeChatFileName(String(activeCharacter?.chat ?? '').trim());
     if (!pinnedFileName) {
         if (name2 !== neutralCharacterName) {
             console.warn('saveChat called without chat_name and no chat file found');
@@ -6839,6 +6841,10 @@ export async function saveChat(...args) {
         avatarUrl: activeCharacter?.avatar ?? null,
         fileName: pinnedFileName,
     });
+    if (!isAlternateChatTarget && !pinnedRevisionSession) {
+        console.warn('saveChat skipped because the active chat has not finished loading');
+        return;
+    }
     const pinnedPayload = [
         {
             chat_metadata: structuredClone(persistedChatMetadata(options.withMetadata)),
@@ -7286,17 +7292,18 @@ export async function getChat({ allowNewChat = false } = {}) {
         /** @type {ChatHeader} */
         const chatHeader = data.shift();
         chat_metadata = chatHeader?.chat_metadata ?? {};
+        if (!chat_metadata.integrity) {
+            chat_metadata.integrity = uuidv4();
+        }
         const chatTarget = buildCharacterChatTarget({
             characterName: startedCharacter?.name,
             avatarUrl: startedCharacter?.avatar,
             fileName: startedChatFile,
         });
+        cancelDebouncedChatSave();
+        cancelDebouncedMetadataSave();
         replaceChatContents(data, { chatTarget });
         chat.forEach(ensureMessageMediaIsArray);
-
-        if (!chat_metadata.integrity) {
-            chat_metadata.integrity = uuidv4();
-        }
         await withChatSurfaceRuntimeAdmissionSuspended(async () => {
             await getChatResult(allowNewChat, isStillSelected);
             if (!isStillSelected()) return;
@@ -8238,6 +8245,10 @@ export async function saveMetadata() {
         avatarUrl: pinnedAvatarUrl,
         fileName: pinnedFileName,
     });
+    if (!revisionSession) {
+        console.warn('saveMetadata skipped because the active chat has not finished loading');
+        return;
+    }
     return enqueueChatSave(async () => {
         const projection = await runChatSave({
             title: t`Chat could not be saved`,
