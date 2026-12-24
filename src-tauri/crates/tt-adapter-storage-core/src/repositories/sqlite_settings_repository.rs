@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
@@ -111,6 +111,10 @@ pub struct SqliteSettingsRepository {
     commit_sessions: CommitSessions<Option<UserSettingsRevision>>,
     default_sections: Arc<DefaultSections>,
     initial_settings: TauriTavernSettings,
+    /// Snapshot cache keyed by `SqliteLibrary::mutation_epoch()` so repeated reads within the
+    /// same compile/request skip redundant 5-section JSON parse/merge/repair/hash work while
+    /// strictly invalidating after any SQLite write or reopen.
+    user_settings_cache: Mutex<Option<(u64, StoredUserSettings)>>,
 }
 
 impl SqliteSettingsRepository {
@@ -169,7 +173,27 @@ impl SqliteSettingsRepository {
             user_dir,
             default_sections,
             initial_settings,
+            user_settings_cache: Mutex::new(None),
         }
+    }
+
+    fn cached_user_settings(&self, epoch: u64) -> Option<StoredUserSettings> {
+        let guard = self
+            .user_settings_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .filter(|(cached_epoch, _)| *cached_epoch == epoch)
+            .map(|(_, stored)| stored.clone())
+    }
+
+    fn store_cached_user_settings(&self, epoch: u64, stored: &StoredUserSettings) {
+        let mut guard = self
+            .user_settings_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((epoch, stored.clone()));
     }
 
     pub async fn cleanup_orphaned_commit_staging(&self) {
@@ -1500,11 +1524,19 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+        let epoch_before = self.library.mutation_epoch();
+        if let Some(cached) = self.cached_user_settings(epoch_before) {
+            return Ok(cached);
+        }
+
         if let Some(loaded) = self
             .library
             .read_async(Self::try_load_user_settings_read_only)
             .await?
         {
+            if self.library.mutation_epoch() == epoch_before {
+                self.store_cached_user_settings(epoch_before, &loaded);
+            }
             return Ok(loaded);
         }
 

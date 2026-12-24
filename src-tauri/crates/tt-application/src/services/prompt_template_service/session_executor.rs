@@ -457,7 +457,8 @@ impl TransactionOverlay {
 pub(super) struct TemplateTransactionState {
     pub(super) mode: TemplateEvalMode,
     pub(super) inner: Mutex<TransactionOverlay>,
-    pub(super) character_json: Value,
+    pub(super) character: Option<Arc<Character>>,
+    pub(super) character_json: Mutex<Option<Value>>,
     pub(super) preset_json: Value,
     pub(super) quick_replies_json: Value,
     pub(super) chat_messages: Vec<Value>,
@@ -468,6 +469,25 @@ pub(super) struct TemplateTransactionState {
 }
 
 impl TemplateTransactionState {
+    fn with_character_json<T>(&self, f: impl FnOnce(&Value) -> T) -> Result<T, DomainError> {
+        let mut guard = self
+            .character_json
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let serialized = match self.character.as_deref() {
+                Some(c) => serde_json::to_value(c).map_err(|err| {
+                    DomainError::InternalError(format!(
+                        "Failed to serialize character `{}` for template context: {err}",
+                        c.name
+                    ))
+                })?,
+                None => Value::Null,
+            };
+            *guard = Some(serialized);
+        }
+        Ok(f(guard.as_ref().expect("character_json initialized")))
+    }
     fn normalize_scope(scope: Option<&str>) -> &'static str {
         match scope.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("global") => "global",
@@ -844,20 +864,22 @@ impl PromptTemplateHost for TemplateTransactionState {
     }
 
     fn get_char(&self, field: Option<&str>) -> Result<Value, DomainError> {
-        let Some(field) = field.filter(|s| !s.trim().is_empty()) else {
-            return Ok(self.character_json.clone());
-        };
-        if let Some(obj) = self.character_json.as_object() {
-            if let Some(direct) = get_path_value(obj, field) {
-                return Ok(direct.clone());
+        self.with_character_json(|character_json| {
+            let Some(field) = field.filter(|s| !s.trim().is_empty()) else {
+                return character_json.clone();
+            };
+            if let Some(obj) = character_json.as_object() {
+                if let Some(direct) = get_path_value(obj, field) {
+                    return direct.clone();
+                }
+                if let Some(data_obj) = obj.get("data").and_then(Value::as_object)
+                    && let Some(nested) = get_path_value(data_obj, field)
+                {
+                    return nested.clone();
+                }
             }
-            if let Some(data_obj) = obj.get("data").and_then(Value::as_object)
-                && let Some(nested) = get_path_value(data_obj, field)
-            {
-                return Ok(nested.clone());
-            }
-        }
-        Ok(Value::Null)
+            Value::Null
+        })
     }
 
     fn get_chat(&self, index: Option<i64>) -> Result<Value, DomainError> {
@@ -1291,7 +1313,8 @@ mod tests {
                 volatile_read_count: 0,
                 macro_engine,
             }),
-            character_json: json!({ "name": "Seraphina" }),
+            character: None,
+            character_json: Mutex::new(Some(json!({ "name": "Seraphina" }))),
             preset_json: json!({ "temperature": 0.7 }),
             quick_replies_json: json!({ "set": [{ "label": "hi", "message": "hello" }] }),
             chat_messages: vec![json!({ "mes": "latest turn" })],

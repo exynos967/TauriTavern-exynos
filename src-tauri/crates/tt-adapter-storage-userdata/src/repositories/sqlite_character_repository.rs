@@ -156,6 +156,8 @@ pub(crate) fn project_character_png_bytes_blocking(
     write_character_data_to_png(&avatar_bytes, full_card_json)
 }
 
+const MAX_CHARACTER_CACHE_ENTRIES: usize = 8;
+
 /// SQLite-authoritative character repository.
 ///
 /// SQLite `characters` is the sole source of truth for character metadata and existence.
@@ -175,6 +177,10 @@ pub struct SqliteCharacterRepository {
     migration_gate: Mutex<()>,
     /// Per-stem async mutex serializing mutations and reads on the same canonical character stem.
     stem_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Bounded read cache keyed by `SqliteLibrary::mutation_epoch()` so repeated reads of heavy
+    /// cards within the same request/compile share the decoded `Arc<Character>` while strictly
+    /// invalidating after any SQLite write or reopen.
+    character_cache: std::sync::Mutex<(u64, HashMap<String, Arc<Character>>)>,
 }
 
 impl SqliteCharacterRepository {
@@ -196,7 +202,34 @@ impl SqliteCharacterRepository {
             migrated_checked: AtomicBool::new(false),
             migration_gate: Mutex::new(()),
             stem_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            character_cache: std::sync::Mutex::new((0, HashMap::new())),
         }
+    }
+
+    fn cached_character(&self, epoch: u64, name: &str) -> Option<Arc<Character>> {
+        let guard = self
+            .character_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 == epoch {
+            guard.1.get(name).map(Arc::clone)
+        } else {
+            None
+        }
+    }
+
+    fn store_cached_character(&self, epoch: u64, name: &str, character: &Arc<Character>) {
+        let mut guard = self
+            .character_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 != epoch {
+            guard.0 = epoch;
+            guard.1.clear();
+        } else if guard.1.len() >= MAX_CHARACTER_CACHE_ENTRIES && !guard.1.contains_key(name) {
+            guard.1.clear();
+        }
+        guard.1.insert(name.to_owned(), Arc::clone(character));
     }
 
     fn canonical_lock_key(stem: &str) -> String {
@@ -1678,6 +1711,11 @@ impl CharacterRepository for SqliteCharacterRepository {
         self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
 
+        let epoch_before = self.library.mutation_epoch();
+        if let Some(cached) = self.cached_character(epoch_before, name) {
+            return Ok(cached);
+        }
+
         let avatar = format!("{name}.png");
         let owner_key = Self::owner_key(name);
         let avatar_q = avatar.clone();
@@ -1713,7 +1751,11 @@ impl CharacterRepository for SqliteCharacterRepository {
             chat_size,
             date_last_chat,
         );
-        Ok(Arc::new(character))
+        let shared = Arc::new(character);
+        if self.library.mutation_epoch() == epoch_before {
+            self.store_cached_character(epoch_before, name, &shared);
+        }
+        Ok(shared)
     }
 
     async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {

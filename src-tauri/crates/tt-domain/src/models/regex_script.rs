@@ -1,3 +1,8 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
 use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -8,6 +13,7 @@ use crate::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
 
 const MAX_REGEX_BACKTRACKS: usize = 250_000;
 const MAX_REGEX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COMPILED_REGEX_CACHE_ENTRIES: usize = 512;
 
 /// SillyTavern regex placement codes (`src/scripts/extensions/regex/engine.js`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,39 +247,134 @@ enum CompiledRegex {
     Fancy(FancyRegex),
 }
 
-fn compile_regex(parsed: &ParsedRegexLiteral) -> Result<CompiledRegex, DomainError> {
-    let std_attempt = RegexBuilder::new(&parsed.pattern)
-        .case_insensitive(parsed.case_insensitive)
-        .multi_line(parsed.multi_line)
-        .dot_matches_new_line(parsed.dot_all)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RegexCacheKey {
+    pattern: String,
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_all: bool,
+}
+
+struct CachedRegexEntry {
+    compiled: Arc<CompiledRegex>,
+    last_used: AtomicU64,
+}
+
+struct CompiledRegexCache {
+    entries: RwLock<HashMap<RegexCacheKey, CachedRegexEntry>>,
+    clock: AtomicU64,
+}
+
+impl CompiledRegexCache {
+    fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            clock: AtomicU64::new(0),
+        }
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn get_or_compile(&self, key: RegexCacheKey) -> Result<Arc<CompiledRegex>, DomainError> {
+        {
+            let guard = self
+                .entries
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                entry.last_used.store(self.next_tick(), Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.compiled));
+            }
+        }
+
+        // Compile outside the lock so expensive NFA/DFA construction never blocks concurrent readers.
+        let compiled = Arc::new(compile_regex_uncached(&key)?);
+
+        let mut guard = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            existing
+                .last_used
+                .store(self.next_tick(), Ordering::Relaxed);
+            return Ok(Arc::clone(&existing.compiled));
+        }
+        if guard.len() >= MAX_COMPILED_REGEX_CACHE_ENTRIES {
+            let evict_count = (MAX_COMPILED_REGEX_CACHE_ENTRIES / 4).max(1);
+            let mut by_age: Vec<(u64, RegexCacheKey)> = guard
+                .iter()
+                .map(|(k, v)| (v.last_used.load(Ordering::Relaxed), k.clone()))
+                .collect();
+            by_age.select_nth_unstable_by_key(evict_count, |(tick, _)| *tick);
+            for (_, stale_key) in by_age.into_iter().take(evict_count) {
+                guard.remove(&stale_key);
+            }
+        }
+        let tick = self.next_tick();
+        guard.insert(
+            key,
+            CachedRegexEntry {
+                compiled: Arc::clone(&compiled),
+                last_used: AtomicU64::new(tick),
+            },
+        );
+        Ok(compiled)
+    }
+}
+
+fn compiled_regex_cache() -> &'static CompiledRegexCache {
+    static CACHE: OnceLock<CompiledRegexCache> = OnceLock::new();
+    CACHE.get_or_init(CompiledRegexCache::new)
+}
+
+fn compile_regex_uncached(key: &RegexCacheKey) -> Result<CompiledRegex, DomainError> {
+    let std_attempt = RegexBuilder::new(&key.pattern)
+        .case_insensitive(key.case_insensitive)
+        .multi_line(key.multi_line)
+        .dot_matches_new_line(key.dot_all)
         .build();
     if let Ok(re) = std_attempt {
         return Ok(CompiledRegex::Standard(re));
     }
 
     let mut prefixed = String::new();
-    if parsed.case_insensitive || parsed.multi_line || parsed.dot_all {
+    if key.case_insensitive || key.multi_line || key.dot_all {
         prefixed.push_str("(?");
-        if parsed.case_insensitive {
+        if key.case_insensitive {
             prefixed.push('i');
         }
-        if parsed.multi_line {
+        if key.multi_line {
             prefixed.push('m');
         }
-        if parsed.dot_all {
+        if key.dot_all {
             prefixed.push('s');
         }
         prefixed.push(')');
     }
-    prefixed.push_str(&parsed.pattern);
+    prefixed.push_str(&key.pattern);
 
     let fancy = FancyRegexBuilder::new(&prefixed)
         .backtrack_limit(MAX_REGEX_BACKTRACKS)
         .build()
         .map_err(|err| {
-            DomainError::InvalidData(format!("Invalid regex pattern `{}`: {err}", parsed.pattern))
+            DomainError::InvalidData(format!("Invalid regex pattern `{}`: {err}", key.pattern))
         })?;
     Ok(CompiledRegex::Fancy(fancy))
+}
+
+fn compile_regex(parsed: ParsedRegexLiteral) -> Result<(Arc<CompiledRegex>, bool), DomainError> {
+    let global = parsed.global;
+    let key = RegexCacheKey {
+        pattern: parsed.pattern,
+        case_insensitive: parsed.case_insensitive,
+        multi_line: parsed.multi_line,
+        dot_all: parsed.dot_all,
+    };
+    let compiled = compiled_regex_cache().get_or_compile(key)?;
+    Ok((compiled, global))
 }
 
 fn render_macro_readonly(macros: Option<&MacroEngine>, text: &str) -> Result<String, DomainError> {
@@ -294,14 +395,15 @@ fn filter_trimmed_capture(raw: &str, trim_strings: &[String]) -> String {
 }
 
 fn expand_replacement_template(
-    template: &str,
+    normalized: &str,
     get_numbered: &dyn Fn(usize) -> Option<String>,
     get_named: &dyn Fn(&str) -> Option<String>,
     trim_strings: &[String],
     macros: Option<&MacroEngine>,
 ) -> Result<String, DomainError> {
-    // Replace case-insensitive `{{match}}` with `$0` first, matching ST `runRegexScript`.
-    let normalized = replace_match_placeholder(template);
+    if normalized.is_empty() {
+        return Ok(String::new());
+    }
     let mut out = String::with_capacity(normalized.len());
     let bytes = normalized.as_bytes();
     let mut i = 0;
@@ -348,10 +450,16 @@ fn expand_replacement_template(
     render_macro_readonly(macros, &out)
 }
 
-fn replace_match_placeholder(template: &str) -> String {
-    let mut out = String::with_capacity(template.len());
+fn replace_match_placeholder(template: &str) -> Cow<'_, str> {
+    if !template.contains("{{") {
+        return Cow::Borrowed(template);
+    }
     let lower = template.to_ascii_lowercase();
     let needle = "{{match}}";
+    if !lower.contains(needle) {
+        return Cow::Borrowed(template);
+    }
+    let mut out = String::with_capacity(template.len());
     let mut cursor = 0;
     while let Some(pos) = lower[cursor..].find(needle) {
         let abs = cursor + pos;
@@ -360,7 +468,7 @@ fn replace_match_placeholder(template: &str) -> String {
         cursor = abs + needle.len();
     }
     out.push_str(&template[cursor..]);
-    out
+    Cow::Owned(out)
 }
 
 /// Applies a single regex script to `input` following SillyTavern semantics.
@@ -369,13 +477,22 @@ pub fn run_regex_script(
     input: &str,
     macros: Option<&MacroEngine>,
 ) -> Result<String, DomainError> {
+    run_regex_script_cow(script, input, macros).map(Cow::into_owned)
+}
+
+fn run_regex_script_cow<'a>(
+    script: &RegexScript,
+    input: &'a str,
+    macros: Option<&MacroEngine>,
+) -> Result<Cow<'a, str>, DomainError> {
     if script.disabled || script.find_regex.is_empty() {
-        return Ok(input.to_string());
+        return Ok(Cow::Borrowed(input));
     }
 
-    let resolved_find = match SubstituteFindRegex::from_code(script.substitute_regex) {
-        SubstituteFindRegex::None => script.find_regex.clone(),
-        SubstituteFindRegex::Raw => render_macro_readonly(macros, &script.find_regex)?,
+    let resolved_find: Cow<'_, str> = match SubstituteFindRegex::from_code(script.substitute_regex)
+    {
+        SubstituteFindRegex::None => Cow::Borrowed(&script.find_regex),
+        SubstituteFindRegex::Raw => Cow::Owned(render_macro_readonly(macros, &script.find_regex)?),
         SubstituteFindRegex::Escaped => {
             // Substitute macros, escaping regex metacharacters inside substituted pattern.
             let rendered = render_macro_readonly(macros, &script.find_regex)?;
@@ -389,15 +506,15 @@ pub fn run_regex_script(
                     .and_then(|r| r.rfind('/').map(|idx| &r[..idx]))
                     .unwrap_or(&script.find_regex);
                 let escaped_body = substitute_escaped_macros(raw_find_body, macros)?;
-                format!("/{escaped_body}/{flags}")
+                Cow::Owned(format!("/{escaped_body}/{flags}"))
             } else {
-                substitute_escaped_macros(&script.find_regex, macros)?
+                Cow::Owned(substitute_escaped_macros(&script.find_regex, macros)?)
             }
         }
     };
 
     let parsed = parse_regex_literal(&resolved_find);
-    let compiled = compile_regex(&parsed)?;
+    let (compiled, global) = compile_regex(parsed)?;
 
     let mut resolved_trims = Vec::with_capacity(script.trim_strings.len());
     for trim in &script.trim_strings {
@@ -407,21 +524,21 @@ pub fn run_regex_script(
         resolved_trims.push(render_macro_readonly(macros, trim)?);
     }
 
-    match compiled {
+    match compiled.as_ref() {
         CompiledRegex::Standard(re) => apply_standard_regex(
-            &re,
+            re,
             input,
             &script.replace_string,
             &resolved_trims,
-            parsed.global,
+            global,
             macros,
         ),
         CompiledRegex::Fancy(re) => apply_fancy_regex(
-            &re,
+            re,
             input,
             &script.replace_string,
             &resolved_trims,
-            parsed.global,
+            global,
             macros,
         ),
     }
@@ -455,24 +572,57 @@ fn substitute_escaped_macros(
     Ok(out)
 }
 
-fn apply_standard_regex(
+fn apply_standard_regex<'a>(
     re: &Regex,
-    input: &str,
+    input: &'a str,
     template: &str,
     trim_strings: &[String],
     global: bool,
     macros: Option<&MacroEngine>,
-) -> Result<String, DomainError> {
+) -> Result<Cow<'a, str>, DomainError> {
+    let normalized = replace_match_placeholder(template);
+    if !normalized.contains('$') {
+        let mut matches = re.find_iter(input);
+        let Some(first_match) = matches.next() else {
+            return Ok(Cow::Borrowed(input));
+        };
+        let mut out = String::with_capacity(input.len());
+        let mut last_end = 0;
+        for m in std::iter::once(first_match).chain(matches) {
+            out.push_str(&input[last_end..m.start()]);
+            if !normalized.is_empty() {
+                let replaced = render_macro_readonly(macros, &normalized)?;
+                out.push_str(&replaced);
+            }
+            if out.len() > MAX_REGEX_OUTPUT_BYTES {
+                return Err(DomainError::InvalidData(
+                    "Regex replacement output exceeded 4 MiB safety cap".to_string(),
+                ));
+            }
+            last_end = m.end();
+            if !global {
+                break;
+            }
+        }
+        out.push_str(&input[last_end..]);
+        return Ok(Cow::Owned(out));
+    }
+
+    let mut matches = re.captures_iter(input);
+    let Some(first_caps) = matches.next() else {
+        return Ok(Cow::Borrowed(input));
+    };
+
     let mut out = String::with_capacity(input.len());
     let mut last_end = 0;
 
-    for caps in re.captures_iter(input) {
+    for caps in std::iter::once(first_caps).chain(matches) {
         let Some(m) = caps.get(0) else {
             continue;
         };
         out.push_str(&input[last_end..m.start()]);
         let replaced = expand_replacement_template(
-            template,
+            &normalized,
             &|idx| caps.get(idx).map(|g| g.as_str().to_string()),
             &|name| caps.name(name).map(|g| g.as_str().to_string()),
             trim_strings,
@@ -490,36 +640,86 @@ fn apply_standard_regex(
         }
     }
     out.push_str(&input[last_end..]);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
-fn apply_fancy_regex(
+fn apply_fancy_regex<'a>(
     re: &FancyRegex,
-    input: &str,
+    input: &'a str,
     template: &str,
     trim_strings: &[String],
     global: bool,
     macros: Option<&MacroEngine>,
-) -> Result<String, DomainError> {
-    let mut out = String::with_capacity(input.len());
-    let mut last_end = 0;
-    let mut search_from = 0;
-
-    while search_from <= input.len() {
-        let caps_opt = re.captures_from_pos(input, search_from).map_err(|err| {
+) -> Result<Cow<'a, str>, DomainError> {
+    let normalized = replace_match_placeholder(template);
+    if !normalized.contains('$') {
+        let first_match = re.find_from_pos(input, 0).map_err(|err| {
             DomainError::InvalidData(format!(
                 "Regex execution failed (possible backtracking): {err}"
             ))
         })?;
-        let Some(caps) = caps_opt else {
-            break;
+        let Some(mut match_opt) = first_match.map(Some) else {
+            return Ok(Cow::Borrowed(input));
         };
+
+        let mut out = String::with_capacity(input.len());
+        let mut last_end = 0;
+        while let Some(m) = match_opt.take() {
+            out.push_str(&input[last_end..m.start()]);
+            if !normalized.is_empty() {
+                let replaced = render_macro_readonly(macros, &normalized)?;
+                out.push_str(&replaced);
+            }
+            if out.len() > MAX_REGEX_OUTPUT_BYTES {
+                return Err(DomainError::InvalidData(
+                    "Regex replacement output exceeded 4 MiB safety cap".to_string(),
+                ));
+            }
+            last_end = m.end();
+            if !global {
+                break;
+            }
+            let search_from = if m.start() == m.end() {
+                if m.end() >= input.len() {
+                    break;
+                }
+                let next_char_len = input[m.end()..].chars().next().map_or(1, char::len_utf8);
+                m.end() + next_char_len
+            } else {
+                m.end()
+            };
+            if search_from > input.len() {
+                break;
+            }
+            match_opt = re.find_from_pos(input, search_from).map_err(|err| {
+                DomainError::InvalidData(format!(
+                    "Regex execution failed (possible backtracking): {err}"
+                ))
+            })?;
+        }
+        out.push_str(&input[last_end..]);
+        return Ok(Cow::Owned(out));
+    }
+
+    let first_caps = re.captures_from_pos(input, 0).map_err(|err| {
+        DomainError::InvalidData(format!(
+            "Regex execution failed (possible backtracking): {err}"
+        ))
+    })?;
+    let Some(mut caps_opt) = first_caps.map(Some) else {
+        return Ok(Cow::Borrowed(input));
+    };
+
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0;
+
+    while let Some(caps) = caps_opt.take() {
         let Some(m) = caps.get(0) else {
             break;
         };
         out.push_str(&input[last_end..m.start()]);
         let replaced = expand_replacement_template(
-            template,
+            &normalized,
             &|idx| caps.get(idx).map(|g| g.as_str().to_string()),
             &|name| caps.name(name).map(|g| g.as_str().to_string()),
             trim_strings,
@@ -535,19 +735,27 @@ fn apply_fancy_regex(
         if !global {
             break;
         }
-        if m.start() == m.end() {
+        let search_from = if m.start() == m.end() {
             if m.end() >= input.len() {
                 break;
             }
             let next_char_len = input[m.end()..].chars().next().map_or(1, char::len_utf8);
-            search_from = m.end() + next_char_len;
+            m.end() + next_char_len
         } else {
-            search_from = m.end();
+            m.end()
+        };
+        if search_from > input.len() {
+            break;
         }
+        caps_opt = re.captures_from_pos(input, search_from).map_err(|err| {
+            DomainError::InvalidData(format!(
+                "Regex execution failed (possible backtracking): {err}"
+            ))
+        })?;
     }
 
     out.push_str(&input[last_end..]);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// Applies an ordered list of regex scripts (Global -> Preset -> Scoped) to `input`.
@@ -557,14 +765,16 @@ pub fn apply_regex_scripts(
     options: RegexExecutionOptions,
     macros: Option<&MacroEngine>,
 ) -> Result<String, DomainError> {
-    let mut current = input.to_string();
+    let mut current = Cow::Borrowed(input);
     for script in scripts {
         if !is_regex_script_active(script, options) {
             continue;
         }
-        current = run_regex_script(script, &current, macros)?;
+        if let Cow::Owned(next) = run_regex_script_cow(script, current.as_ref(), macros)? {
+            current = Cow::Owned(next);
+        }
     }
-    Ok(current)
+    Ok(current.into_owned())
 }
 
 #[cfg(test)]
@@ -758,6 +968,38 @@ mod tests {
         assert_eq!(
             run_regex_script(&fancy_non_global, "@foo @foo", None).expect("fancy non-global"),
             "@bar @foo"
+        );
+    }
+
+    #[test]
+    fn compiled_regex_cache_distinguishes_flags_and_handles_eviction() {
+        let insensitive = sample_script("/(?<=@)foo/ig", "X");
+        let sensitive = sample_script("/(?<=@)foo/g", "X");
+        let single_match = sample_script("/(?<=@)foo/i", "X");
+
+        assert_eq!(
+            run_regex_script(&insensitive, "@FOO @foo", None).expect("ci global"),
+            "@X @X"
+        );
+        assert_eq!(
+            run_regex_script(&sensitive, "@FOO @foo", None).expect("cs global"),
+            "@FOO @X"
+        );
+        assert_eq!(
+            run_regex_script(&single_match, "@FOO @foo", None).expect("ci single"),
+            "@X @foo"
+        );
+
+        // Exceed cache capacity to exercise bounded eviction and verify accuracy afterward.
+        for i in 0..(MAX_COMPILED_REGEX_CACHE_ENTRIES + 32) {
+            let script = sample_script(&format!("/(?<=#)tok_{i}\\b/g"), "hit");
+            let out = run_regex_script(&script, &format!("#tok_{i} tail"), None)
+                .expect("cached compile across eviction");
+            assert_eq!(out, "#hit tail");
+        }
+        assert_eq!(
+            run_regex_script(&insensitive, "@FOO @foo", None).expect("post-eviction"),
+            "@X @X"
         );
     }
 }

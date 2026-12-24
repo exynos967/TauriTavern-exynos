@@ -11,7 +11,9 @@ pub mod graph;
 pub mod inject;
 pub mod matcher;
 
-pub use graph::{WorldEdge, build_book_graph_edges};
+pub use graph::{
+    WorldEdge, WorldEntryKeyRef, build_book_graph_edges, build_book_mention_edges_for_sources,
+};
 
 pub const WORLD_INFO_EXTENSION: &str = "json";
 

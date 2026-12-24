@@ -16,6 +16,7 @@ pub struct SettingsCommitResult {
 }
 
 /// User settings as read, with the revision of the files they were read from.
+#[derive(Clone)]
 pub struct StoredUserSettings {
     pub settings: JsonDocument,
     pub revision: UserSettingsRevision,

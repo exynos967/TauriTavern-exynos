@@ -9461,6 +9461,7 @@ dependencies = [
 name = "tt-domain"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "chrono",
  "fancy-regex 0.19.0",
  "indexmap 2.14.2",
