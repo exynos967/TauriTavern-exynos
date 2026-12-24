@@ -1415,99 +1415,141 @@ mod tests {
         assert_eq!(fs::read(backup_dir.join("collide")).unwrap(), b"original");
     }
 
-    #[cfg(unix)]
     #[test]
     fn move_payload_to_backup_rolls_back_moved_entries_when_midway_rename_fails() {
-        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("create temp dir");
 
-        struct RestoreModeGuard {
-            path: PathBuf,
-            mode: u32,
-        }
-        impl Drop for RestoreModeGuard {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        #[cfg(unix)]
+        {
+            struct UnlinkSymlinkGuard(PathBuf);
+            impl Drop for UnlinkSymlinkGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(&self.0);
+                }
+            }
+
+            // Point `parent/.git` at `parent` itself (`.`) and pass `parent/.git` as `workdir`.
+            // `move_payload_to_backup` creates `.tmp-extension-backup-<uuid>` inside `parent`
+            // before calling `read_dir(workdir)`, skips `.git`, moves earlier payload entries,
+            // and then attempts `fs::rename(backup_dir, backup_dir/.tmp-extension-backup-<uuid>)`.
+            // Moving a directory into itself deterministically fails with `EINVAL` in the VFS
+            // layer across APFS/ext4/tmpfs/btrfs/overlayfs and even as root (no `chmod` needed).
+            let parent = temp.path().join("sandbox");
+            fs::create_dir_all(parent.join("dir_one")).unwrap();
+            fs::write(parent.join("alpha.txt"), b"alpha").unwrap();
+            fs::write(parent.join("dir_one/one.txt"), b"one").unwrap();
+
+            // Prefix with `.aaa_` so entries sort before `.tmp-extension-backup-*` on sorted
+            // filesystems (APFS) and precede the newly-created backup dir on insertion-ordered
+            // filesystems (tmpfs); 32 entries across 3 attempts also cover hash-ordered dirs.
+            let prefixed_names: Vec<String> = (0..32).map(|i| format!(".aaa_{i:02}.txt")).collect();
+            for name in &prefixed_names {
+                fs::write(parent.join(name), name.as_bytes()).unwrap();
+            }
+
+            let workdir = parent.join(".git");
+            std::os::unix::fs::symlink(".", &workdir).expect("create self-referencing .git link");
+            let _unlink_guard = UnlinkSymlinkGuard(workdir.clone());
+
+            for _ in 0..3 {
+                let err = move_payload_to_backup(&workdir)
+                    .expect_err("renaming backup dir into itself must fail and roll back");
+                assert!(matches!(err, DomainError::InternalError(_)));
+
+                assert_eq!(fs::read(parent.join("alpha.txt")).unwrap(), b"alpha");
+                assert_eq!(fs::read(parent.join("dir_one/one.txt")).unwrap(), b"one");
+                for name in &prefixed_names {
+                    assert_eq!(fs::read(parent.join(name)).unwrap(), name.as_bytes());
+                }
+                assert!(
+                    fs::symlink_metadata(&workdir)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    ".git entry must remain untouched"
+                );
+
+                let leftover_backups: Vec<_> = fs::read_dir(&parent)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".tmp-extension-backup-")
+                    })
+                    .collect();
+                assert!(
+                    leftover_backups.is_empty(),
+                    "clean mid-way backup rollback must remove temp backup dir"
+                );
             }
         }
 
-        let temp = tempfile::tempdir().expect("create temp dir");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
 
-        // Probe whether the current user/filesystem enforces EACCES on cross-parent rename of
-        // a 0o555 directory (e.g. non-root macOS/Linux; root bypasses mode bits).
-        let probe_src = temp.path().join("probe-src");
-        let probe_dst = temp.path().join("probe-dst");
-        let probe_ro = probe_src.join("ro");
-        fs::create_dir_all(&probe_ro).unwrap();
-        fs::create_dir_all(&probe_dst).unwrap();
-        fs::set_permissions(&probe_ro, fs::Permissions::from_mode(0o555)).unwrap();
-        let probe_result = fs::rename(&probe_ro, probe_dst.join("ro"));
-        let _ = fs::set_permissions(&probe_ro, fs::Permissions::from_mode(0o755));
-        let _ = fs::set_permissions(probe_dst.join("ro"), fs::Permissions::from_mode(0o755));
-        if probe_result.is_ok() {
-            // Running with elevated privileges that bypass POSIX directory write bits.
-            return;
+            let parent = temp.path().join("extensions");
+            let workdir = parent.join("demo");
+            fs::create_dir_all(workdir.join(".git")).unwrap();
+            fs::create_dir_all(workdir.join("dir_one")).unwrap();
+            fs::write(workdir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+            fs::write(workdir.join("alpha.txt"), b"alpha").unwrap();
+            fs::write(workdir.join("beta.txt"), b"beta").unwrap();
+            fs::write(workdir.join("dir_one/one.txt"), b"one").unwrap();
+            fs::write(workdir.join("zzz_locked.txt"), b"locked").unwrap();
+
+            // Lock a regular file that appears after at least one other non-.git entry in OS
+            // `read_dir` order using `share_mode(0)` (no `FILE_SHARE_DELETE`), which blocks
+            // `fs::rename` with `ERROR_SHARING_VIOLATION` even under Administrator privileges.
+            let ordered: Vec<_> = fs::read_dir(&workdir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_name() != ".git")
+                .collect();
+            let locked_file = ordered
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(idx, entry)| *idx >= 1 && entry.path().is_file())
+                .map(|(_, entry)| entry.path())
+                .expect("at least one file appears after another payload entry");
+            let lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked_file)
+                .expect("open file with share_mode(0)");
+
+            let err = move_payload_to_backup(&workdir)
+                .expect_err("mid-way rename failure on locked file must abort and roll back");
+            drop(lock_handle);
+
+            assert!(matches!(err, DomainError::InternalError(_)));
+            assert_eq!(fs::read(workdir.join("alpha.txt")).unwrap(), b"alpha");
+            assert_eq!(fs::read(workdir.join("beta.txt")).unwrap(), b"beta");
+            assert_eq!(fs::read(workdir.join("dir_one/one.txt")).unwrap(), b"one");
+            assert_eq!(fs::read(workdir.join("zzz_locked.txt")).unwrap(), b"locked");
+            assert_eq!(
+                fs::read(workdir.join(".git/HEAD")).unwrap(),
+                b"ref: refs/heads/main\n"
+            );
+
+            let leftover_backups: Vec<_> = fs::read_dir(&parent)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".tmp-extension-backup-")
+                })
+                .collect();
+            assert!(
+                leftover_backups.is_empty(),
+                "clean mid-way backup rollback must remove temp backup dir"
+            );
         }
-
-        let parent = temp.path().join("extensions");
-        let workdir = parent.join("demo");
-        fs::create_dir_all(workdir.join(".git")).unwrap();
-        fs::write(workdir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
-        fs::write(workdir.join("alpha.txt"), b"alpha").unwrap();
-        fs::write(workdir.join("beta.txt"), b"beta").unwrap();
-        fs::create_dir_all(workdir.join("dir_one")).unwrap();
-        fs::write(workdir.join("dir_one/one.txt"), b"one").unwrap();
-        fs::create_dir_all(workdir.join("dir_two")).unwrap();
-        fs::write(workdir.join("dir_two/two.txt"), b"two").unwrap();
-
-        // Pick a subdirectory that appears strictly AFTER at least one non-.git entry in OS
-        // `read_dir` order so at least one entry is moved before the read-only rename fails.
-        let ordered: Vec<_> = fs::read_dir(&workdir)
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .filter(|entry| entry.file_name() != ".git")
-            .collect();
-        let locked_dir = ordered
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(idx, entry)| *idx >= 1 && entry.path().is_dir())
-            .map(|(_, entry)| entry.path())
-            .expect("at least one subdirectory appears after another payload entry");
-
-        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let guard = RestoreModeGuard {
-            path: locked_dir,
-            mode: 0o755,
-        };
-
-        let err = move_payload_to_backup(&workdir)
-            .expect_err("mid-way rename failure must abort backup and roll back");
-        drop(guard);
-
-        assert!(matches!(err, DomainError::InternalError(_)));
-        assert_eq!(fs::read(workdir.join("alpha.txt")).unwrap(), b"alpha");
-        assert_eq!(fs::read(workdir.join("beta.txt")).unwrap(), b"beta");
-        assert_eq!(fs::read(workdir.join("dir_one/one.txt")).unwrap(), b"one");
-        assert_eq!(fs::read(workdir.join("dir_two/two.txt")).unwrap(), b"two");
-        assert_eq!(
-            fs::read(workdir.join(".git/HEAD")).unwrap(),
-            b"ref: refs/heads/main\n"
-        );
-
-        let leftover_backups: Vec<_> = fs::read_dir(&parent)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".tmp-extension-backup-")
-            })
-            .collect();
-        assert!(
-            leftover_backups.is_empty(),
-            "clean mid-way backup rollback must remove temp backup dir"
-        );
     }
 
     #[test]

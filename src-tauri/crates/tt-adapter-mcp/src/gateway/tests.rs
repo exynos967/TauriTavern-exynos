@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Notify,
+    sync::oneshot,
     time::timeout,
 };
 
@@ -114,6 +114,7 @@ enum FixtureMode {
     ModernInsufficientScope,
     ModernInputRequired,
     ModernCreateTask,
+    ModernOtherResult,
     ModernRichDiagnostics,
     ModernUnavailable,
     ModernHang,
@@ -140,6 +141,7 @@ impl FixtureMode {
                 | Self::ModernInsufficientScope
                 | Self::ModernInputRequired
                 | Self::ModernCreateTask
+                | Self::ModernOtherResult
                 | Self::ModernRichDiagnostics
                 | Self::ModernUnavailable
                 | Self::ModernHang
@@ -697,7 +699,7 @@ async fn preflight_absent_tool_and_metadata_error_fail_before_sending_tools_call
 #[tokio::test]
 async fn preflight_cancellation_during_tools_list_fails_not_sent_without_calling_tool() {
     let (endpoint, captured, list_arrived, server) =
-        spawn_fixture_with_notify(FixtureMode::ModernListToolsHang).await;
+        spawn_fixture_with_list_signal(FixtureMode::ModernListToolsHang).await;
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let call = tokio::spawn(async move {
@@ -713,9 +715,10 @@ async fn preflight_cancellation_during_tools_list_fails_not_sent_without_calling
             .await
     });
 
-    timeout(Duration::from_secs(2), list_arrived.notified())
+    timeout(Duration::from_secs(2), list_arrived)
         .await
-        .expect("preflight tools/list should reach fixture");
+        .expect("preflight tools/list should reach fixture")
+        .expect("fixture should signal tools/list arrival");
     cancel.cancel();
 
     let outcome = timeout(Duration::from_secs(3), call)
@@ -741,7 +744,7 @@ async fn preflight_cancellation_during_tools_list_fails_not_sent_without_calling
 #[tokio::test]
 async fn preflight_timeout_during_tools_list_fails_not_sent_and_cancels_token() {
     let (endpoint, captured, list_arrived, server) =
-        spawn_fixture_with_notify(FixtureMode::ModernListToolsHang).await;
+        spawn_fixture_with_list_signal(FixtureMode::ModernListToolsHang).await;
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let call = tokio::spawn(async move {
@@ -757,9 +760,10 @@ async fn preflight_timeout_during_tools_list_fails_not_sent_and_cancels_token() 
             .await
     });
 
-    timeout(Duration::from_secs(2), list_arrived.notified())
+    timeout(Duration::from_secs(2), list_arrived)
         .await
-        .expect("preflight tools/list should reach fixture");
+        .expect("preflight tools/list should reach fixture")
+        .expect("fixture should signal tools/list arrival");
     tokio::time::pause();
     tokio::time::advance(DISCOVERY_TIMEOUT + Duration::from_secs(1)).await;
 
@@ -822,6 +826,28 @@ async fn input_required_create_task_and_403_insufficient_scope_map_to_known_resp
         McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
             response_type: "task".to_string(),
             message: "The server created a task; TauriTavern did not poll or continue it"
+                .to_string(),
+        }))
+    );
+
+    let (endpoint, _, server) = spawn_fixture(FixtureMode::ModernOtherResult).await;
+    let outcome = gateway(&endpoint)
+        .call_tool(
+            &McpEndpoint::parse(endpoint).unwrap(),
+            &McpRequestHeaders::default(),
+            McpProtocolVersionPreference::Auto,
+            "first",
+            Map::from_iter([("region".to_string(), json!("us-east-1"))]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(
+        outcome,
+        McpCallOutcome::KnownResponse(McpKnownResponse::Unsupported(McpUnsupportedResponse {
+            response_type: "other".to_string(),
+            message: "The server returned a response type that TauriTavern does not support"
                 .to_string(),
         }))
     );
@@ -921,25 +947,25 @@ async fn spawn_fixture(
     Arc<StdMutex<Vec<FixtureRequest>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (endpoint, captured, _, server) = spawn_fixture_with_notify(mode).await;
+    let (endpoint, captured, _, server) = spawn_fixture_with_list_signal(mode).await;
     (endpoint, captured, server)
 }
 
-async fn spawn_fixture_with_notify(
+async fn spawn_fixture_with_list_signal(
     mode: FixtureMode,
 ) -> (
     String,
     Arc<StdMutex<Vec<FixtureRequest>>>,
-    Arc<Notify>,
+    oneshot::Receiver<()>,
     tokio::task::JoinHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let captured = Arc::new(StdMutex::new(Vec::new()));
     let captured_requests = captured.clone();
-    let list_arrived = Arc::new(Notify::new());
-    let notify_list = list_arrived.clone();
+    let (list_arrived_tx, list_arrived_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
+        let mut list_arrived_tx = Some(list_arrived_tx);
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -953,9 +979,10 @@ async fn spawn_fixture_with_notify(
             });
             let method = request.get("method").and_then(Value::as_str);
             if mode == FixtureMode::ModernListToolsHang && method == Some("tools/list") {
-                notify_list.notify_waiters();
+                if let Some(tx) = list_arrived_tx.take() {
+                    let _ = tx.send(());
+                }
                 std::future::pending::<()>().await;
-                return;
             }
             if mode == FixtureMode::ModernHang && method == Some("tools/call") {
                 std::future::pending::<()>().await;
@@ -970,7 +997,7 @@ async fn spawn_fixture_with_notify(
                 .unwrap();
         }
     });
-    (endpoint, captured, list_arrived, server)
+    (endpoint, captured, list_arrived_rx, server)
 }
 
 fn fixture_response(
@@ -1151,6 +1178,16 @@ fn fixture_response(
                     "lastUpdatedAt": "2026-01-01T00:00:00Z",
                     "ttlMs": null
                 }
+            })),
+        ),
+        (FixtureMode::ModernOtherResult, "tools/call") => (
+            200,
+            "application/json",
+            Vec::new(),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
             })),
         ),
         (FixtureMode::ModernRichDiagnostics, "tools/call") => (

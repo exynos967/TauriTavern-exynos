@@ -121,9 +121,9 @@ function createCorsProxyHarness(t, reply) {
     const calls = [];
     const router = createRouteRegistry();
     registerCorsProxyRoutes(router, {
-        invokeTransport: (command, args, options) => {
+        invokeTransport: async (command, args, options) => {
             calls.push({ command, args, options });
-            return Promise.resolve(reply(command, args, options));
+            return await reply(command, args, options);
         },
     });
     const fetch = (input, init = {}) => {
@@ -352,35 +352,52 @@ test('cors-proxy-routes: invalid percent-encoding returns 400 without invoking b
     assert.equal(calls.length, 0);
 });
 
-test('cors-proxy-routes: post-call abort and response body cancel close the backend resource rid strictly once', async (t) => {
-    // 1. Abort occurs right after send_cors_proxy_request resolves (before Response creation).
+test('cors-proxy-routes: in-flight abort, mid-stream abort, and response body cancel close the backend resource rid strictly once', async (t) => {
+    // 1. In-flight abort cancels the request and closes a late-resolving rid strictly once via deferred promise gate.
     {
         const invokeStarted = Promise.withResolvers();
-        const invokeGate = Promise.withResolvers();
+        let release;
+        const gate = new Promise((resolve) => {
+            release = resolve;
+        });
+        const closeDone = Promise.withResolvers();
         const { calls, fetch } = createCorsProxyHarness(t, (command) => {
             if (command === 'send_cors_proxy_request') {
                 invokeStarted.resolve();
-                return invokeGate.promise;
+                return gate;
             }
-            if (command === 'plugin:resources|close') return null;
+            if (command === 'cancel_cors_proxy_request') return true;
+            if (command === 'plugin:resources|close') {
+                closeDone.resolve();
+                return null;
+            }
             throw new Error(`Unexpected command: ${command}`);
         });
 
         const controller = new AbortController();
-        const pending = fetch('/proxy/https://api.example.com/post-call-abort', {
+        const pending = fetch('/proxy/https://api.example.com/in-flight-abort', {
             method: 'GET',
             signal: controller.signal,
         });
 
         await invokeStarted.promise;
-        // Resolve the invoke promise, then abort in the next microtask before the post-await check runs.
-        invokeGate.resolve({ status: 200, statusText: 'OK', headers: [], rid: 42 });
-        Promise.resolve().then(() => controller.abort(new DOMException('Post-call abort', 'AbortError')));
+        const sendCall = calls.find((call) => call.command === 'send_cors_proxy_request');
+        const sentMeta = JSON.parse(decodeURIComponent(sendCall.options.headers['cors-proxy-request']));
 
+        controller.abort(new DOMException('In-flight abort', 'AbortError'));
         await assert.rejects(pending, (err) => err?.name === 'AbortError');
+
+        release({ status: 200, statusText: 'OK', headers: [], rid: 42 });
+        await closeDone.promise;
+
         const closeCalls = calls.filter((call) => call.command === 'plugin:resources|close');
         assert.deepEqual(closeCalls, [{ command: 'plugin:resources|close', args: { rid: 42 }, options: undefined }]);
-        assert.equal(calls.some((call) => call.command === 'cancel_cors_proxy_request'), false);
+        const cancelCalls = calls.filter((call) => call.command === 'cancel_cors_proxy_request');
+        assert.deepEqual(cancelCalls, [{
+            command: 'cancel_cors_proxy_request',
+            args: { requestId: sentMeta.requestId },
+            options: undefined,
+        }]);
     }
 
     // 2. Abort after fetch returns a streaming Response aborts body reads and closes rid strictly once.

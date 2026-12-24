@@ -210,14 +210,22 @@ fn wav_from_pcm(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use serde_json::{Value, json};
 
+    use super::super::HttpTtsRepository;
     use super::super::tests::spawn_one_response;
-    use super::{handle_gemini, wav_from_pcm};
+    use super::wav_from_pcm;
+    use tt_adapter_http::HttpClientPool;
     use tt_domain::errors::DomainError;
-    use tt_ports::repositories::tts_repository::GoogleGeminiTtsRequest;
+    use tt_domain::models::endpoint_url::http_origin;
+    use tt_ports::repositories::tts_repository::{
+        GoogleGeminiTtsRequest, TtsRepository, TtsRequest,
+    };
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     #[test]
     fn wraps_google_l16_pcm_in_a_wav_header() {
@@ -230,6 +238,8 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_gemini_l16_inline_data_into_wav_with_parsed_and_default_rates() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTtsRepository::new(Arc::clone(&pool));
         let pcm = [0x10_u8, 0x20, 0x30, 0x40, 0x50, 0x60];
         let encoded = BASE64_STANDARD.encode(pcm);
 
@@ -252,20 +262,19 @@ mod tests {
             }))
             .unwrap();
             let (base_url, server) = spawn_one_response(200, "application/json", body).await;
+            pool.allow_user_endpoints(&[http_origin(&base_url.parse().unwrap()).unwrap()]);
 
-            let response = handle_gemini(
-                reqwest::Client::new(),
-                GoogleGeminiTtsRequest::Generate {
+            let response = repository
+                .handle(TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
                     text: "Hello Gemini".to_string(),
                     voice: "Kore".to_string(),
                     model: "gemini-2.5-flash-preview-tts".to_string(),
                     base_url,
                     user_configured_endpoint: true,
                     api_key: "gemini-secret".to_string(),
-                },
-            )
-            .await
-            .unwrap();
+                }))
+                .await
+                .unwrap();
             let request = server.await.unwrap();
 
             assert!(request.starts_with(
@@ -324,15 +333,22 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_gemini_non_l16_inline_data_without_wav_encapsulation() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTtsRepository::new(Arc::clone(&pool));
         let raw_audio = [0x49_u8, 0x44, 0x33, 0x03];
         let encoded = BASE64_STANDARD.encode(raw_audio);
 
-        for (inline_data, expected_mime) in [
+        for (inline_data, expected_mime, user_configured_endpoint) in [
             (
                 json!({ "mimeType": "audio/mpeg", "data": encoded }),
                 "audio/mpeg",
+                true,
             ),
-            (json!({ "data": encoded }), "application/octet-stream"),
+            (
+                json!({ "data": encoded }),
+                "application/octet-stream",
+                false,
+            ),
         ] {
             let body = serde_json::to_vec(&json!({
                 "candidates": [{
@@ -341,20 +357,21 @@ mod tests {
             }))
             .unwrap();
             let (base_url, server) = spawn_one_response(200, "application/json", body).await;
+            if user_configured_endpoint {
+                pool.allow_user_endpoints(&[http_origin(&base_url.parse().unwrap()).unwrap()]);
+            }
 
-            let response = handle_gemini(
-                reqwest::Client::new(),
-                GoogleGeminiTtsRequest::Generate {
+            let response = repository
+                .handle(TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
                     text: "Hi".to_string(),
                     voice: "Puck".to_string(),
                     model: "gemini-2.5-flash-preview-tts".to_string(),
                     base_url,
-                    user_configured_endpoint: true,
+                    user_configured_endpoint,
                     api_key: "key".to_string(),
-                },
-            )
-            .await
-            .unwrap();
+                }))
+                .await
+                .unwrap();
             server.await.unwrap();
 
             assert_eq!(response.status, 200);
@@ -365,6 +382,9 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_malformed_gemini_inline_data_and_maps_upstream_errors() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTtsRepository::new(Arc::clone(&pool));
+
         for (body, expected_snippet) in [
             (
                 br#"{"candidates":[{"content":{"parts":[{}]}}]}"#.to_vec(),
@@ -376,19 +396,18 @@ mod tests {
             ),
         ] {
             let (base_url, server) = spawn_one_response(200, "application/json", body).await;
-            let error = handle_gemini(
-                reqwest::Client::new(),
-                GoogleGeminiTtsRequest::Generate {
+            pool.allow_user_endpoints(&[http_origin(&base_url.parse().unwrap()).unwrap()]);
+            let error = repository
+                .handle(TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
                     text: "Hi".to_string(),
                     voice: "Puck".to_string(),
                     model: "gemini-2.5-flash-preview-tts".to_string(),
                     base_url,
                     user_configured_endpoint: true,
                     api_key: "key".to_string(),
-                },
-            )
-            .await
-            .unwrap_err();
+                }))
+                .await
+                .unwrap_err();
             server.await.unwrap();
 
             assert!(
@@ -403,19 +422,18 @@ mod tests {
             br#"{"error":{"message":"invalid voice name"}}"#.to_vec(),
         )
         .await;
-        let response = handle_gemini(
-            reqwest::Client::new(),
-            GoogleGeminiTtsRequest::Generate {
+        pool.allow_user_endpoints(&[http_origin(&base_url.parse().unwrap()).unwrap()]);
+        let response = repository
+            .handle(TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
                 text: "Hi".to_string(),
                 voice: "BadVoice".to_string(),
                 model: "gemini-2.5-flash-preview-tts".to_string(),
                 base_url,
                 user_configured_endpoint: true,
                 api_key: "key".to_string(),
-            },
-        )
-        .await
-        .unwrap();
+            }))
+            .await
+            .unwrap();
         server.await.unwrap();
 
         assert_eq!(response.status, 400);

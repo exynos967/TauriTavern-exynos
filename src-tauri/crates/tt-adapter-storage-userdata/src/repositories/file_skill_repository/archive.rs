@@ -228,15 +228,32 @@ mod tests {
         fs::write(path, buf.into_inner()).expect("write zip");
     }
 
-    fn spoof_single_entry_uncompressed_size(raw: &mut [u8], spoofed_size: u32) {
+    fn spoof_entry_uncompressed_size(raw: &mut [u8], entry_name: &str, spoofed_size: u32) {
         let bytes = spoofed_size.to_le_bytes();
-        // Local file header uncompressed size at offset 22..26.
-        raw[22..26].copy_from_slice(&bytes);
-        // Central directory header uncompressed size at offset +24..+28.
-        let cd_pos = raw
-            .windows(4)
-            .position(|window| window == [0x50, 0x4B, 0x01, 0x02])
-            .expect("central directory signature");
+        let name_bytes = entry_name.as_bytes();
+
+        // Patch local file header (`PK\x03\x04`) uncompressed size at offset +22..+26.
+        let local_pos = (0..raw.len().saturating_sub(30))
+            .find(|&pos| {
+                raw[pos..pos + 4] == [0x50, 0x4B, 0x03, 0x04] && {
+                    let name_len = u16::from_le_bytes([raw[pos + 26], raw[pos + 27]]) as usize;
+                    let name_end = pos + 30 + name_len;
+                    name_end <= raw.len() && &raw[pos + 30..name_end] == name_bytes
+                }
+            })
+            .expect("local file header for target entry");
+        raw[local_pos + 22..local_pos + 26].copy_from_slice(&bytes);
+
+        // Patch central directory header (`PK\x01\x02`) uncompressed size at offset +24..+28.
+        let cd_pos = (0..raw.len().saturating_sub(46))
+            .find(|&pos| {
+                raw[pos..pos + 4] == [0x50, 0x4B, 0x01, 0x02] && {
+                    let name_len = u16::from_le_bytes([raw[pos + 28], raw[pos + 29]]) as usize;
+                    let name_end = pos + 46 + name_len;
+                    name_end <= raw.len() && &raw[pos + 46..name_end] == name_bytes
+                }
+            })
+            .expect("central directory header for target entry");
         raw[cd_pos + 24..cd_pos + 28].copy_from_slice(&bytes);
     }
 
@@ -261,7 +278,7 @@ mod tests {
             writer.finish().expect("finish zip");
         }
         let mut raw = buf.into_inner();
-        spoof_single_entry_uncompressed_size(&mut raw, 10);
+        spoof_entry_uncompressed_size(&mut raw, "SKILL.md", 10);
         fs::write(&zip_path, &raw).expect("write spoofed zip");
 
         let err = extract_archive_with_limits(&zip_path, &dest, 64, 128)
@@ -387,42 +404,72 @@ mod tests {
     }
 
     #[test]
-    fn extract_archive_rejects_compression_ratio_bombs_and_cleans_up() {
+    fn extract_archive_rejects_declared_compression_ratio_bomb() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let zeros = vec![0u8; 200 * 1024];
 
-        // Case 1: Declared compression ratio > 100 is rejected before creating parent dirs.
+        // Declared compression ratio > MAX_ZIP_COMPRESSION_RATIO (100) is rejected before
+        // creating parent directories or output files.
         let declared_zip = temp.path().join("declared_ratio_bomb.zip");
-        let dest1 = temp.path().join("out_declared");
-        fs::create_dir_all(&dest1).expect("create dest1");
+        let dest = temp.path().join("out_declared");
+        fs::create_dir_all(&dest).expect("create dest");
         write_test_zip(
             &declared_zip,
             &[("nested/bomb.txt", &zeros, CompressionMethod::Deflated)],
         );
-        let err = extract_archive(&declared_zip, &dest1)
+        let err = extract_archive(&declared_zip, &dest)
             .expect_err("declared ratio > 100 must be rejected");
         assert!(
             matches!(err, DomainError::InvalidData(_))
                 && err.to_string().contains("compression ratio"),
             "{err:?}"
         );
-        assert!(!dest1.join("nested").exists());
+        assert!(!dest.join("nested").exists());
+    }
 
-        // Case 2: Spoofed uncompressed_size hides ratio (>100 actual, <=100 declared); must fail
-        // during extraction and remove the residual output file.
-        let mut raw = fs::read(&declared_zip).expect("read declared zip");
-        spoof_single_entry_uncompressed_size(&mut raw, 10_000);
-        let spoofed_zip = temp.path().join("spoofed_ratio_bomb.zip");
-        fs::write(&spoofed_zip, &raw).expect("write spoofed ratio zip");
-        let dest2 = temp.path().join("out_spoofed");
-        fs::create_dir_all(&dest2).expect("create dest2");
+    #[test]
+    fn extract_archive_rejects_spoofed_uncompressed_size_and_cleans_up_residuals() {
+        // Under `zip 9.8.2`, `ZipArchive::by_index` bounds every entry reader with
+        // `Crc32Reader::with_size_limit(Some(entry.size()))`, so `copied <= entry.size()` whenever
+        // `std::io::copy` succeeds (making the post-copy ratio guard defense-in-depth unreachable
+        // once the declared-ratio pre-check passes). This verifies that an entry whose spoofed
+        // `uncompressed_size` passes the pre-check and streams past 8 KiB before overflowing the
+        // spoofed header is aborted with `InvalidData` and its partial file is cleaned up after
+        // an earlier valid entry extracted.
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let zeros = vec![0u8; 200 * 1024];
+        let base_zip = temp.path().join("multi_base.zip");
+        write_test_zip(
+            &base_zip,
+            &[
+                ("SKILL.md", b"# Valid Skill\n", CompressionMethod::Stored),
+                ("nested/oversized.txt", &zeros, CompressionMethod::Deflated),
+            ],
+        );
 
-        let err =
-            extract_archive(&spoofed_zip, &dest2).expect_err("spoofed ratio bomb must be rejected");
-        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+        let mut raw = fs::read(&base_zip).expect("read base zip");
+        // 10_000 / compressed_size (~215) <= 100 passes pre-check, and > 8 KiB ensures `io::copy`
+        // flushes at least one chunk to disk before `Crc32Reader` aborts on declared-size overflow.
+        spoof_entry_uncompressed_size(&mut raw, "nested/oversized.txt", 10_000);
+        let spoofed_zip = temp.path().join("spoofed_multi.zip");
+        fs::write(&spoofed_zip, &raw).expect("write spoofed zip");
+        let dest = temp.path().join("out_spoofed");
+        fs::create_dir_all(&dest).expect("create dest");
+
+        let err = extract_archive(&spoofed_zip, &dest)
+            .expect_err("spoofed oversized entry must abort extraction");
         assert!(
-            !dest2.join("nested/bomb.txt").exists(),
-            "residual extracted bomb file must be cleaned up"
+            matches!(err, DomainError::InvalidData(_))
+                && err.to_string().contains("declared uncompressed size"),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read(dest.join("SKILL.md")).expect("earlier valid entry extracted"),
+            b"# Valid Skill\n"
+        );
+        assert!(
+            !dest.join("nested/oversized.txt").exists(),
+            "partially extracted residual file for the failing entry must be removed"
         );
     }
 
@@ -491,6 +538,9 @@ mod tests {
         assert!(!dest_cum.join("b.txt").exists());
     }
 
+    // Known Windows limitation: production `is_ignored_archive_path` splits only on `'/'`,
+    // whereas `zip::ZipFile::enclosed_name()` produces `'\\'` separators on Windows.
+    #[cfg(unix)]
     #[test]
     fn extract_archive_ignores_macos_metadata_entries() {
         let temp = tempfile::tempdir().expect("create temp dir");

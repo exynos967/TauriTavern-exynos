@@ -72,17 +72,17 @@ function createStubInertDocument() {
     const createdContainers = [];
     const inertDoc = {
         createElement(tag) {
-            assert.equal(tag, 'div');
             const node = {
-                tagName: 'DIV',
+                tagName: String(tag).toUpperCase(),
                 innerHTML: '',
-                textContentHistory: [],
                 set textContent(value) {
-                    this.textContentHistory.push(value);
-                    this.innerHTML = value;
+                    this.innerHTML = String(value);
                 },
                 get textContent() {
                     return this.innerHTML;
+                },
+                replaceChildren() {
+                    this.innerHTML = '';
                 },
             };
             createdContainers.push(node);
@@ -187,18 +187,16 @@ test('sanitizeMessageHtml falls back to DOMPurify for any disallowed prose marku
         }
 
         const safeProse = '<p><strong>safe</strong><br/></p>';
+        // Note: FORBID_TAGS, ALLOWED_TAGS, SAFE_FOR_TEMPLATES, and RETURN_DOM are covered end-to-end
+        // against real DOMPurify in tests/webview/message-sanitize-security.test.mjs.
         const disqualifyingConfigs = [
             {},
             { MESSAGE_SANITIZE: false },
-            { MESSAGE_SANITIZE: true, FORBID_TAGS: ['strong'] },
-            { MESSAGE_SANITIZE: true, ALLOWED_TAGS: ['p'] },
             { MESSAGE_SANITIZE: true, FORBID_ATTR: ['id'] },
             { MESSAGE_SANITIZE: true, ALLOWED_ATTR: ['href'] },
-            { MESSAGE_SANITIZE: true, RETURN_DOM: true },
             { MESSAGE_SANITIZE: true, RETURN_DOM_FRAGMENT: true },
             { MESSAGE_SANITIZE: true, WHOLE_DOCUMENT: true },
             { MESSAGE_SANITIZE: true, RETURN_TRUSTED_TYPE: true },
-            { MESSAGE_SANITIZE: true, SAFE_FOR_TEMPLATES: true },
         ];
 
         for (const config of disqualifyingConfigs) {
@@ -209,13 +207,13 @@ test('sanitizeMessageHtml falls back to DOMPurify for any disallowed prose marku
 
         // Non-string output configs must delegate even when html has no '<'
         resetPurifySpy(() => ({ nodeType: 11 }));
-        const domRes = sanitizeMessageHtml('plain text', { RETURN_DOM: true });
+        const domRes = sanitizeMessageHtml('plain text', { RETURN_DOM_FRAGMENT: true });
         assert.deepEqual(domRes, { nodeType: 11 });
         assert.equal(purifyCalls.length, 1);
     });
 });
 
-test('sanitizeMessageHtml routes UNSAFE_INPLACE_HTML_RE tags to full string DOMPurify and clears inert container on in-place calls', async () => {
+test('sanitizeMessageHtml routes UNSAFE_INPLACE_HTML_RE tags to string DOMPurify, leaves no residual markup across calls, and falls back on throw', async () => {
     const { sanitizeMessageHtml } = await loadFreshPipeline();
     const { hostDoc, createdContainers } = createStubInertDocument();
 
@@ -238,29 +236,46 @@ test('sanitizeMessageHtml routes UNSAFE_INPLACE_HTML_RE tags to full string DOMP
         }
         assert.equal(createdContainers.length, 0);
 
-        // Normal non-prose HTML uses inert container with IN_PLACE: true and clears container afterwards.
+        // Consecutive IN_PLACE calls leave no residual markup and never bleed earlier HTML into later outputs.
         resetPurifySpy();
-        const inPlaceOut = sanitizeMessageHtml('<div class="a">hello</div>', { MESSAGE_SANITIZE: true });
-        assert.equal(inPlaceOut, 'INPLACE(<div class="a">hello</div>)');
+        const firstOut = sanitizeMessageHtml('<div class="a">first</div>', { MESSAGE_SANITIZE: true });
+        assert.equal(firstOut, 'INPLACE(<div class="a">first</div>)');
         assert.equal(purifyCalls.length, 1);
         assert.equal(purifyCalls[0].config.IN_PLACE, true);
-        assert.equal(createdContainers.length, 1);
-        assert.equal(createdContainers[0].innerHTML, '', 'container must be cleared in finally');
-        assert.deepEqual(createdContainers[0].textContentHistory, ['']);
+        assert.equal(
+            createdContainers.every((node) => node.innerHTML === ''),
+            true,
+            'inert containers must not retain residual markup after sanitization',
+        );
 
-        // When IN_PLACE sanitization throws, container is still cleared and string DOMPurify fallback runs.
+        resetPurifySpy();
+        const secondOut = sanitizeMessageHtml('<span class="b">second</span>', { MESSAGE_SANITIZE: true });
+        assert.equal(secondOut, 'INPLACE(<span class="b">second</span>)');
+        assert.equal(secondOut.includes('first'), false);
+
+        // When IN_PLACE sanitization throws, fallback routes to string DOMPurify without retaining residual markup.
         resetPurifySpy((input) => {
             if (typeof input !== 'string') {
                 throw new TypeError('root node is forbidden');
             }
             return `FALLBACK(${input})`;
         });
-        const fallbackOut = sanitizeMessageHtml('<div class="b">retry</div>', { MESSAGE_SANITIZE: true });
-        assert.equal(fallbackOut, 'FALLBACK(<div class="b">retry</div>)');
+        const fallbackOut = sanitizeMessageHtml('<div class="c">retry</div>', { MESSAGE_SANITIZE: true });
+        assert.equal(fallbackOut, 'FALLBACK(<div class="c">retry</div>)');
         assert.equal(purifyCalls.length, 2);
         assert.equal(purifyCalls[0].config.IN_PLACE, true);
         assert.equal(typeof purifyCalls[1].input, 'string');
-        assert.equal(createdContainers[1].innerHTML, '', 'container must still be cleared after IN_PLACE throw');
+        assert.equal(
+            createdContainers.every((node) => node.innerHTML === ''),
+            true,
+            'inert containers must not retain residual markup after IN_PLACE throw',
+        );
+
+        // A subsequent call after an IN_PLACE throw still runs cleanly with zero residual markup.
+        resetPurifySpy();
+        const postThrowOut = sanitizeMessageHtml('<span class="d">after-throw</span>', { MESSAGE_SANITIZE: true });
+        assert.equal(postThrowOut, 'INPLACE(<span class="d">after-throw</span>)');
+        assert.equal(postThrowOut.includes('retry'), false);
     });
 });
 
@@ -355,14 +370,18 @@ test('extractTopLevelFencedCodeBlocks, renderFencedCodeBlockHtml, and restoreFen
         '<pre data-tt-code-fence="99"></pre>',
     );
 
-    // Restoring real code block escapes HTML payloads inside the restored code.
-    const restored = restoreFencedCodePlaceholders(
-        '<p>Before</p><pre data-tt-code-fence="0"></pre>',
-        [{ language: 'html', code: '<img src=x onerror=alert(1)>' }],
+    // Restoring multiple placeholders preserves surrounding HTML and unprefixed class option.
+    const restoredMulti = restoreFencedCodePlaceholders(
+        '<p>One</p><pre data-tt-code-fence="0"></pre><p>Two</p><pre data-tt-code-fence="1"></pre>',
+        [
+            { language: 'js', code: 'a < b' },
+            { language: '', code: 'raw & plain' },
+        ],
+        { prefixClasses: false },
     );
     assert.equal(
-        restored,
-        '<p>Before</p><pre><code class="custom-html custom-language-html">&lt;img src=x onerror=alert(1)&gt;\n</code></pre>',
+        restoredMulti,
+        '<p>One</p><pre><code class="js language-js">a &lt; b\n</code></pre><p>Two</p><pre><code>raw &amp; plain\n</code></pre>',
     );
 });
 

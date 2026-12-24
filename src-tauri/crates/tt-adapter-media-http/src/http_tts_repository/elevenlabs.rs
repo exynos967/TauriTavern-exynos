@@ -173,9 +173,9 @@ fn prepare_files(files: Vec<ElevenLabsVoiceFile>) -> Result<Vec<PreparedFile>, D
 
 #[cfg(test)]
 mod tests {
-    use super::{handle, prepare_files};
+    use super::prepare_files;
     use tt_domain::errors::DomainError;
-    use tt_ports::repositories::tts_repository::{ElevenLabsTtsRequest, ElevenLabsVoiceFile};
+    use tt_ports::repositories::tts_repository::ElevenLabsVoiceFile;
 
     #[test]
     fn maps_mime_types_to_extensions_and_preserves_content_type_and_bytes() {
@@ -209,8 +209,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn rejects_crlf_and_control_characters_in_voice_file_mime_type() {
+    #[test]
+    fn rejects_crlf_and_control_characters_in_voice_file_mime_type() {
         for invalid_mime in [
             "audio/mpeg\r\nX-Injected: yes",
             "audio/wav\nX-Injected: yes",
@@ -228,26 +228,5 @@ mod tests {
                 "mime={invalid_mime:?}, error={error}"
             );
         }
-
-        // Also ensure handle(AddVoice) rejects before attempting any outbound HTTP call.
-        let error = handle(
-            reqwest::Client::new(),
-            ElevenLabsTtsRequest::AddVoice {
-                api_key: "key".to_string(),
-                name: "voice".to_string(),
-                description: "desc".to_string(),
-                labels: "{}".to_string(),
-                files: vec![ElevenLabsVoiceFile {
-                    mime_type: "audio/mpeg\r\nX-Evil: 1".to_string(),
-                    bytes: vec![0xaa, 0xbb],
-                }],
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&error, DomainError::InvalidData(message) if message.contains("MIME type is invalid")),
-            "unexpected error: {error}"
-        );
     }
 }

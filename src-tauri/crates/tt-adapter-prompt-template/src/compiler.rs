@@ -535,16 +535,10 @@ mod tests {
                 ctx.eval::<(), _>(
                     r#"
                     function __tt_escape(v) {
-                        if (v === null || v === undefined) return '';
-                        return String(v)
-                            .replace(/&/g, '&amp;')
-                            .replace(/</g, '&lt;')
-                            .replace(/>/g, '&gt;')
-                            .replace(/"/g, '&quot;')
-                            .replace(/'/g, '&#39;');
+                        return '[ESCAPED:' + v + ']';
                     }
                     function __tt_raw(v) {
-                        return v === null || v === undefined ? '' : String(v);
+                        return String(v);
                     }
                     const __AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
                     function __run(body) {
@@ -604,19 +598,18 @@ mod tests {
     }
 
     #[test]
-    fn handles_delimiter_escapes_and_html_escaping_vs_raw_output() {
+    fn handles_delimiter_escapes_and_escaped_vs_raw_tag_dispatch() {
         // `<%%` emits `<%` and `%%>` emits `%>` both before tags and in trailing text.
-        let escaped_delims =
-            execute_compiled_template("A %%> B <%%= literal %%> C <%= 1 + 2 %> D <%% E %%>");
-        assert_eq!(escaped_delims, "A %> B <%= literal %> C 3 D <% E %>");
-
-        // `<%= %>` HTML-escapes `& < > " '` while `<%- %>` emits raw text.
-        let html = execute_compiled_template(
-            r#"<%= '<script>a & "b" \'c\'</script>' %>|<%- '<b>raw</b>' %>|<%= null %>|<%= undefined %>"#,
+        let escaped_delims = execute_compiled_template(
+            "A %%> B <%%= literal %%> C <%= 1 + 2 %> D <%- 3 + 4 %> E <%% F %%>",
         );
         assert_eq!(
-            html,
-            "&lt;script&gt;a &amp; &quot;b&quot; &#39;c&#39;&lt;/script&gt;|<b>raw</b>||"
+            escaped_delims,
+            "A %> B <%= literal %> C [ESCAPED:3] D 7 E <% F %>"
         );
+
+        // `<%= %>` dispatches through `__tt_escape(...)`, while `<%- %>` emits unescaped output.
+        let dispatch = execute_compiled_template("<%= 'payload' %>|<%- 'payload' %>");
+        assert_eq!(dispatch, "[ESCAPED:payload]|payload");
     }
 }

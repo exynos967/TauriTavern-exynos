@@ -562,8 +562,9 @@ mod tests {
     #[tokio::test]
     async fn is_character_regexes_enabled_matches_extensions_handles_blank_missing_and_propagates_io()
      {
+        // Include `""` and `".png"` in the whitelist to ensure blank stems still return `Ok(false)`.
         let doc = JsonDocument::parse(
-            br#"{"extension_settings":{"character_allowed_regex":["Alice.png","Bob"]}}"#,
+            br#"{"extension_settings":{"character_allowed_regex":["Alice.png","Bob","",".png"]}}"#,
         )
         .unwrap();
         let service = RegexService::new(
@@ -594,13 +595,13 @@ mod tests {
                 .await
                 .expect("check disallowed")
         );
-        for blank in ["", "   ", ".png", ".PNG"] {
+        for blank in ["", "   ", ".png", ".PNG", " .png "] {
             assert!(
                 !service
                     .is_character_regexes_enabled(blank)
                     .await
                     .expect("blank stem returns false"),
-                "expected `{blank}` to return false"
+                "expected `{blank}` to return false even when present in whitelist"
             );
         }
 
@@ -631,6 +632,27 @@ mod tests {
             .expect_err("underlying I/O error must propagate");
         assert!(matches!(err, ApplicationError::InternalError(_)));
         assert!(err.to_string().contains("disk read failure"));
+    }
+
+    #[tokio::test]
+    async fn is_character_regexes_enabled_short_circuits_blank_stems_before_loading_settings() {
+        let io_error_service = RegexService::new(
+            Arc::new(StubSettingsRepo::with_mode(SettingsLoadMode::IoError(
+                "disk read failure".to_string(),
+            ))),
+            Arc::new(StubCharacterRepo::default()),
+            Arc::new(StubPresetRepo::default()),
+        );
+
+        for blank in ["", "   ", ".png", ".PNG", " .PNG "] {
+            assert!(
+                !io_error_service
+                    .is_character_regexes_enabled(blank)
+                    .await
+                    .expect("blank stem must short-circuit before loading settings"),
+                "expected `{blank}` to short-circuit to false"
+            );
+        }
     }
 
     #[tokio::test]

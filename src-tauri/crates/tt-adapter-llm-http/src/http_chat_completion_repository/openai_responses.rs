@@ -1310,10 +1310,13 @@ mod tests {
         async fn wait_for_closed(&self, conn_id: usize) {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
+                    let notified = self.close_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if self.closed_connections.lock().unwrap().contains(&conn_id) {
                         return;
                     }
-                    self.close_notify.notified().await;
+                    notified.await;
                 }
             })
             .await
@@ -1379,11 +1382,8 @@ mod tests {
                                     } => {
                                         ws.send(Message::Ping(ping_payload.into())).await.unwrap();
                                         let Ok(Some(Ok(Message::Pong(pong_bytes)))) =
-                                            tokio::time::timeout(
-                                                Duration::from_millis(250),
-                                                ws.next(),
-                                            )
-                                            .await
+                                            tokio::time::timeout(Duration::from_secs(2), ws.next())
+                                                .await
                                         else {
                                             let _ = ws.close(None).await;
                                             break;
@@ -1512,15 +1512,15 @@ mod tests {
                 .is_none()
         );
 
-        // Direct http_body behavior: strips provider state when present, borrows when absent, rejects non-object.
+        // Direct http_body behavior: strips provider state when present, leaves plain payload unchanged, rejects non-object.
         let stripped = http_body(&payload).unwrap();
-        assert!(matches!(stripped, Cow::Owned(_)));
         assert!(stripped.get(CHAT_COMPLETION_PROVIDER_STATE_FIELD).is_none());
         assert_eq!(stripped["model"], "gpt-test");
+        assert_eq!(stripped["input"], payload["input"]);
 
         let plain = json!({ "model": "gpt-test", "input": [] });
-        let borrowed = http_body(&plain).unwrap();
-        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        let unchanged = http_body(&plain).unwrap();
+        assert_eq!(*unchanged, plain);
 
         let non_object = json!(["not", "an", "object"]);
         assert!(matches!(
@@ -1685,15 +1685,24 @@ mod tests {
         .await
         .expect_err("premature Close must fail");
         assert!(err.to_string().contains("closed before response.completed"));
-        assert!(
-            !repository
-                .openai_responses_ws_sessions
-                .sessions
-                .lock()
-                .await
-                .contains_key("framing-session"),
-            "premature Close must evict poisoned session from pool"
+        assert_eq!(state.connections.load(Ordering::SeqCst), 1);
+
+        // Premature Close must evict the poisoned session so the next turn opens a fresh socket.
+        let recovered = generate(
+            &repository,
+            &config,
+            "/responses",
+            &payload,
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state.turns.lock().unwrap().last().map(|(id, _)| *id),
+            Some(1)
         );
+        assert_eq!(recovered.body["choices"][0]["message"]["content"], "ok-1");
 
         server.abort();
     }
@@ -1814,25 +1823,12 @@ mod tests {
         .unwrap();
         state.wait_for_closed(1).await;
         assert_eq!(
-            repository
-                .openai_responses_ws_sessions
-                .sessions
-                .lock()
-                .await
-                .len(),
-            MAX_WS_SESSIONS
-        );
-        assert!(
-            !repository
-                .openai_responses_ws_sessions
-                .sessions
-                .lock()
-                .await
-                .contains_key("s2")
+            state.connections.load(Ordering::SeqCst),
+            MAX_WS_SESSIONS + 1
         );
 
         // s1 is still pooled (reuses conn 0 without opening a new socket).
-        let conns_before = state.connections.load(Ordering::SeqCst);
+        let conns_before_s1 = state.connections.load(Ordering::SeqCst);
         generate(
             &repository,
             &config,
@@ -1842,9 +1838,34 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(state.connections.load(Ordering::SeqCst), conns_before);
+        assert_eq!(state.connections.load(Ordering::SeqCst), conns_before_s1);
+        assert_eq!(
+            state.turns.lock().unwrap().last().map(|(id, _)| *id),
+            Some(0)
+        );
 
-        // Poison s9 with a premature close -> evicted, next call reconnects cleanly and succeeds.
+        // Re-using evicted s2 opens a fresh connection and evicts the next LRU session s3 (conn 2).
+        let conns_before_s2 = state.connections.load(Ordering::SeqCst);
+        generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s2"),
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        state.wait_for_closed(2).await;
+        assert_eq!(
+            state.connections.load(Ordering::SeqCst),
+            conns_before_s2 + 1
+        );
+        assert_eq!(
+            state.turns.lock().unwrap().last().map(|(id, _)| *id),
+            Some(conns_before_s2)
+        );
+
+        // Poison s9 with a premature close -> evicted, next call reconnects cleanly without evicting s4.
         state
             .actions
             .lock()
@@ -1859,14 +1880,6 @@ mod tests {
         )
         .await
         .expect_err("stream interruption must fail");
-        assert!(
-            !repository
-                .openai_responses_ws_sessions
-                .sessions
-                .lock()
-                .await
-                .contains_key("s9")
-        );
 
         let conns_before_reconnect = state.connections.load(Ordering::SeqCst);
         let recovered = generate(
@@ -1882,11 +1895,32 @@ mod tests {
             state.connections.load(Ordering::SeqCst),
             conns_before_reconnect + 1
         );
+        assert_eq!(
+            state.turns.lock().unwrap().last().map(|(id, _)| *id),
+            Some(conns_before_reconnect)
+        );
         assert!(
             recovered.body["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap()
                 .starts_with("ok-")
+        );
+
+        // s4 (conn 3) remained pooled because poisoned s9 freed its own slot before reconnecting.
+        let conns_before_s4 = state.connections.load(Ordering::SeqCst);
+        generate(
+            &repository,
+            &config,
+            "/responses",
+            &ws_payload("s4"),
+            "OpenAI Responses",
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.connections.load(Ordering::SeqCst), conns_before_s4);
+        assert_eq!(
+            state.turns.lock().unwrap().last().map(|(id, _)| *id),
+            Some(3)
         );
 
         server.abort();

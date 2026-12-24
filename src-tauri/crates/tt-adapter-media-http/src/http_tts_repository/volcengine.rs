@@ -112,12 +112,18 @@ fn decode_line(line: &[u8], audio: &mut Vec<u8>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{decode_line, generate};
-    use tt_ports::repositories::tts_repository::VolcengineTtsRequest;
+    use super::super::HttpTtsRepository;
+    use super::decode_line;
+    use tt_adapter_http::HttpClientPool;
+    use tt_domain::models::endpoint_url::http_origin;
+    use tt_ports::repositories::tts_repository::{TtsRepository, TtsRequest, VolcengineTtsRequest};
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     #[test]
     fn decodes_volcengine_audio_lines() {
@@ -138,6 +144,8 @@ mod tests {
 
     #[tokio::test]
     async fn reassembles_fragmented_ndjson_chunks_including_unterminated_trailing_line() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTtsRepository::new(Arc::clone(&pool));
         let (endpoint, server) = spawn_chunked_response(vec![
             b"{\"code\":0,\"da".to_vec(),
             b"ta\":\"AQI=\"}\r\n\n{\"code\":0,\"data\":\"Aw".to_vec(),
@@ -145,13 +153,16 @@ mod tests {
             b"QY=\"}".to_vec(),
         ])
         .await;
+        let provider_endpoint = format!("{endpoint}/api/v3/tts/unidirectional");
+        pool.allow_user_endpoints(&[http_origin(&provider_endpoint.parse().unwrap()).unwrap()]);
 
-        let response = generate(
-            reqwest::Client::new(),
-            volcengine_request(format!("{endpoint}/api/v3/tts/unidirectional")),
-        )
-        .await
-        .unwrap();
+        let response = repository
+            .handle(TtsRequest::Volcengine(volcengine_request(
+                provider_endpoint,
+                true,
+            )))
+            .await
+            .unwrap();
         let request = server.await.unwrap();
 
         assert_eq!(response.status, 200);
@@ -170,6 +181,9 @@ mod tests {
 
     #[tokio::test]
     async fn reports_502_for_fragmented_utf8_stream_error_and_truncated_trailing_line() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let repository = HttpTtsRepository::new(Arc::clone(&pool));
+
         // Split the 3-byte UTF-8 character '音' (\xe9\x9f\xb3) across HTTP chunk boundaries.
         let mut first = br#"{"code":0,"data":"AQI="}"#.to_vec();
         first.push(b'\n');
@@ -179,7 +193,9 @@ mod tests {
         second.extend_from_slice("色不存在\"}\n".as_bytes());
 
         let (endpoint, server) = spawn_chunked_response(vec![first, second]).await;
-        let response = generate(reqwest::Client::new(), volcengine_request(endpoint))
+        pool.allow_user_endpoints(&[http_origin(&endpoint.parse().unwrap()).unwrap()]);
+        let response = repository
+            .handle(TtsRequest::Volcengine(volcengine_request(endpoint, true)))
             .await
             .unwrap();
         server.await.unwrap();
@@ -195,7 +211,9 @@ mod tests {
             b"\"data\":\"truncated".to_vec(),
         ])
         .await;
-        let response = generate(reqwest::Client::new(), volcengine_request(endpoint))
+        // Built-in endpoint (user_configured_endpoint: false) bypasses user-endpoint grants.
+        let response = repository
+            .handle(TtsRequest::Volcengine(volcengine_request(endpoint, false)))
             .await
             .unwrap();
         server.await.unwrap();
@@ -208,12 +226,15 @@ mod tests {
         );
     }
 
-    fn volcengine_request(provider_endpoint: String) -> VolcengineTtsRequest {
+    fn volcengine_request(
+        provider_endpoint: String,
+        user_configured_endpoint: bool,
+    ) -> VolcengineTtsRequest {
         VolcengineTtsRequest {
             app_id: "app-123".to_string(),
             access_key: "secret-key".to_string(),
             provider_endpoint,
-            user_configured_endpoint: true,
+            user_configured_endpoint,
             resource_id: "seed-tts-2.0".to_string(),
             text: "Hello Volcengine".to_string(),
             voice_speaker: "zh_female_test".to_string(),

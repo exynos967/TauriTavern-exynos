@@ -62,28 +62,73 @@ test('sandbox message listener rejects spoofed sibling iframe, self-window, wron
     const reportedHeights = [];
     const errors = [];
 
-    const handle = mountCodePreviewSandbox({
-        container,
-        html: `
-            <div style="height: 240px;">Victim</div>
-            <script>
-                window.addEventListener('message', (event) => {
-                    if (event.data && event.data.cmd === 'send-bad') {
-                        window.parent.postMessage(event.data.payload, '*');
-                    }
-                });
-            </script>
-        `,
-        trustTier: 'isolated',
-        minHeight: 180,
-        onHeightChange: (height) => {
-            reportedHeights.push(height);
-            if (height >= 240) {
-                throw new Error('height callback boom');
-            }
-        },
-        reportError: (ctx, err) => errors.push({ ctx, err }),
+    let handle;
+    let disposeOnNextVictimHeight = false;
+    let resolveDisposedOnMessage = null;
+    const onBeforeSandboxMessage = (ev) => {
+        if (disposeOnNextVictimHeight && ev.source === handle?.iframe?.contentWindow && ev.data?.height === 600) {
+            disposeOnNextVictimHeight = false;
+            handle.dispose();
+            resolveDisposedOnMessage?.();
+        }
+    };
+    window.addEventListener('message', onBeforeSandboxMessage);
+    onTestFinished(() => window.removeEventListener('message', onBeforeSandboxMessage));
+
+    const sandboxMessageListeners = new Set();
+    let trackingMount = false;
+    const origAddDesc = Object.getOwnPropertyDescriptor(window, 'addEventListener');
+    const origRemoveDesc = Object.getOwnPropertyDescriptor(window, 'removeEventListener');
+    const origAdd = window.addEventListener;
+    const origRemove = window.removeEventListener;
+    window.addEventListener = function trackedAddEventListener(type, listener, options) {
+        if (trackingMount && type === 'message') {
+            sandboxMessageListeners.add(listener);
+        }
+        return origAdd.call(this, type, listener, options);
+    };
+    window.removeEventListener = function trackedRemoveEventListener(type, listener, options) {
+        if (type === 'message') {
+            sandboxMessageListeners.delete(listener);
+        }
+        return origRemove.call(this, type, listener, options);
+    };
+    onTestFinished(() => {
+        if (origAddDesc) Object.defineProperty(window, 'addEventListener', origAddDesc);
+        else delete window.addEventListener;
+        if (origRemoveDesc) Object.defineProperty(window, 'removeEventListener', origRemoveDesc);
+        else delete window.removeEventListener;
     });
+
+    trackingMount = true;
+    try {
+        handle = mountCodePreviewSandbox({
+            container,
+            html: `
+                <div style="height: 240px;">Victim</div>
+                <script>
+                    window.addEventListener('message', (event) => {
+                        if (event.data && event.data.cmd === 'send-bad') {
+                            window.parent.postMessage(event.data.payload, '*');
+                        }
+                    });
+                </script>
+            `,
+            trustTier: 'isolated',
+            minHeight: 180,
+            onHeightChange: (height) => {
+                reportedHeights.push(height);
+                if (height >= 240) {
+                    throw new Error('height callback boom');
+                }
+            },
+            reportError: (ctx, err) => errors.push({ ctx, err }),
+        });
+    } finally {
+        trackingMount = false;
+    }
+    onTestFinished(() => handle.dispose());
+    expect(sandboxMessageListeners.size).toBe(1);
 
     await expect.poll(() => parseInt(handle.iframe.style.height, 10)).toBeGreaterThanOrEqual(240);
     const baselineHeight = parseInt(handle.iframe.style.height, 10);
@@ -111,6 +156,7 @@ test('sandbox message listener rejects spoofed sibling iframe, self-window, wron
             }
         };
         window.addEventListener('message', onMsg);
+        onTestFinished(() => window.removeEventListener('message', onMsg));
     });
     document.body.append(attacker);
     onTestFinished(() => attacker.remove());
@@ -126,14 +172,17 @@ test('sandbox message listener rejects spoofed sibling iframe, self-window, wron
             }
         };
         window.addEventListener('message', onMsg);
+        onTestFinished(() => window.removeEventListener('message', onMsg));
     });
     window.postMessage({ type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: realNonce, height: 8888 }, '*');
     window.postMessage('self_marker', '*');
     await selfDone;
     expect(parseInt(handle.iframe.style.height, 10)).toBe(baselineHeight);
 
-    // 3. Victim iframe sending wrong nonce, wrong type, and non-positive/non-finite heights must be rejected
+    // 3. Victim iframe sending non-object data, wrong nonce, wrong type, and non-positive/non-finite heights must be rejected
     const badPayloads = [
+        null,
+        'string-data',
         { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: 'wrong-nonce', height: 7777 },
         { type: 'wrong_type', nonce: realNonce, height: 7777 },
         { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: realNonce, height: 0 },
@@ -151,18 +200,41 @@ test('sandbox message listener rejects spoofed sibling iframe, self-window, wron
                 }
             };
             window.addEventListener('message', onMsg);
+            onTestFinished(() => window.removeEventListener('message', onMsg));
         });
         handle.iframe.contentWindow.postMessage({ cmd: 'send-bad', payload }, '*');
         await seen;
     }
     expect(parseInt(handle.iframe.style.height, 10)).toBe(baselineHeight);
 
-    // 4. After dispose(), iframe is detached and subsequent messages are ignored
+    // 4. dispose() detaches the window message listener, removes the iframe, and ignores an in-flight valid victim message
     const countBeforeDispose = reportedHeights.length;
-    handle.dispose();
+    const disposedOnMessage = new Promise((resolve) => {
+        resolveDisposedOnMessage = resolve;
+    });
+    disposeOnNextVictimHeight = true;
+    handle.iframe.contentWindow.postMessage({
+        cmd: 'send-bad',
+        payload: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: realNonce, height: 600 },
+    }, '*');
+    await disposedOnMessage;
+
+    const postDisposeMarker = new Promise((resolve) => {
+        const onMsg = (ev) => {
+            if (ev.data === 'post_dispose_marker') {
+                window.removeEventListener('message', onMsg);
+                resolve();
+            }
+        };
+        window.addEventListener('message', onMsg);
+        onTestFinished(() => window.removeEventListener('message', onMsg));
+    });
+    window.postMessage('post_dispose_marker', '*');
+    await postDisposeMarker;
+
     expect(handle.iframe.isConnected).toBe(false);
-    window.postMessage({ type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: realNonce, height: 600 }, '*');
-    await Promise.resolve();
+    expect(sandboxMessageListeners.size).toBe(0);
+    expect(parseInt(handle.iframe.style.height, 10)).toBe(baselineHeight);
     expect(reportedHeights.length).toBe(countBeforeDispose);
 });
 
@@ -178,6 +250,7 @@ test('isolated trustTier enforces opaque origin isolation while trusted tier enf
                 }
             };
             window.addEventListener('message', onMsg);
+            onTestFinished(() => window.removeEventListener('message', onMsg));
         });
         const handle = mountCodePreviewSandbox({
             container,

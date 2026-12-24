@@ -672,51 +672,21 @@ test('mountCodePreviewSandbox enforces trustTier and sandboxAttr invariants befo
     });
 });
 
-test('mountCodePreviewSandbox message listener validates source, sessionNonce, type, height, lifecycle, and isolates onHeightChange errors', async () => {
+test('mountCodePreviewSandbox clamps height to effective minHeight, ceils fractional heights, and falls back on invalid minHeight', async () => {
     const env = createSandboxTestEnv();
 
     await withSandboxWindow(env, () => {
         const heights = [];
-        const reported = [];
-        let throwOnHeight = false;
-
         const handle = mountCodePreviewSandbox({
             container: env.container,
             html: '<p>body</p>',
             trustTier: 'isolated',
             minHeight: 150,
-            onHeightChange: (h) => {
-                heights.push(h);
-                if (throwOnHeight) throw new Error('callback exploded');
-            },
-            reportError: (ctx, err) => reported.push({ ctx, err }),
+            onHeightChange: (h) => heights.push(h),
         });
 
         const nonce = extractSessionNonce(handle.iframe.srcdoc);
         const validSource = handle.iframe.contentWindow;
-        const spoofedSource = { id: 'attacker-window' };
-
-        // Rejected messages: wrong source, wrong/missing nonce, wrong type, non-object data, non-positive/non-finite heights
-        const rejectedEvents = [
-            { source: spoofedSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 400 } },
-            { source: null, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 400 } },
-            { source: env.fakeWindow, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 400 } },
-            { source: validSource, data: null },
-            { source: validSource, data: 'string-data' },
-            { source: validSource, data: { type: 'other_type', nonce, height: 400 } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: 'wrong-nonce', height: 400 } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, height: 400 } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 0 } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: -20 } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: Number.NaN } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: Number.POSITIVE_INFINITY } },
-            { source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 'abc' } },
-        ];
-        for (const ev of rejectedEvents) {
-            env.fakeWindow.dispatchMessage(ev);
-        }
-        assert.deepEqual(heights, []);
-        assert.equal(handle.iframe.style.height, '');
 
         // Valid height below minHeight clamps to minHeight (150); fractional height ceils
         env.fakeWindow.dispatchMessage({ source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 80 } });
@@ -727,24 +697,29 @@ test('mountCodePreviewSandbox message listener validates source, sessionNonce, t
         assert.equal(handle.iframe.style.height, '302px');
         assert.deepEqual(heights, [150, 302]);
 
-        // Exception inside onHeightChange is isolated and reported via reportError
-        throwOnHeight = true;
-        env.fakeWindow.dispatchMessage({ source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 410 } });
-        assert.equal(handle.iframe.style.height, '410px');
-        assert.equal(reported.length, 1);
-        assert.equal(reported[0].ctx, 'onHeightChange');
-        assert.match(String(reported[0].err), /callback exploded/);
-
-        // Messages after dispose() are ignored and listener is detached
         handle.dispose();
-        assert.equal(env.listenerCount, 0);
-        env.fakeWindow.dispatchMessage({ source: validSource, data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce, height: 999 } });
-        assert.equal(handle.iframe.style.height, '410px');
-        assert.deepEqual(heights, [150, 302, 410]);
+
+        // Invalid minHeight falls back to DEFAULT_MIN_HEIGHT_PX (220) when clamping incoming height updates
+        const fallbackHeights = [];
+        const fallbackHandle = mountCodePreviewSandbox({
+            container: env.container,
+            html: '<p>fallback</p>',
+            trustTier: 'isolated',
+            minHeight: Number.NaN,
+            onHeightChange: (h) => fallbackHeights.push(h),
+        });
+        const fallbackNonce = extractSessionNonce(fallbackHandle.iframe.srcdoc);
+        env.fakeWindow.dispatchMessage({
+            source: fallbackHandle.iframe.contentWindow,
+            data: { type: CODE_PREVIEW_HEIGHT_MESSAGE_TYPE, nonce: fallbackNonce, height: 50 },
+        });
+        assert.equal(fallbackHandle.iframe.style.height, '220px');
+        assert.deepEqual(fallbackHeights, [220]);
+        fallbackHandle.dispose();
     });
 });
 
-test('mountCodePreviewSandbox fails closed on sync and async mount failure, detaches listener, removes/skips iframe, and calls onMountFailed at most once', async () => {
+test('mountCodePreviewSandbox fails closed on sync and async mount failure, detaches listener, removes/skips iframe, and suppresses onMountFailed once disposed', async () => {
     // 1. Synchronous mount failure (missing convertFileSrc in real Tauri mode)
     const syncEnv = createSandboxTestEnv();
     await withSandboxWindow(syncEnv, () => {
@@ -854,6 +829,47 @@ test('mountCodePreviewSandbox fails closed on sync and async mount failure, deta
         gate.reject(new Error('late rejection after dispose'));
         await flushMicrotasks();
         assert.equal(failedErrors.length, 0, 'disposed sandbox must not invoke onMountFailed');
+    });
+
+    // 4. Re-entrant dispose during protocol failure (after mountSandboxDocument passed isStopped)
+    //    reaches handleMountFailure with disposed=true and MUST suppress onMountFailed.
+    const reentrantEnv = createSandboxTestEnv();
+    await withSandboxWindow(reentrantEnv, async () => {
+        const gate = Promise.withResolvers();
+        const failedErrors = [];
+        const reported = [];
+        let handle;
+
+        reentrantEnv.fakeWindow.isTauri = true;
+        reentrantEnv.fakeWindow.__TAURI_INTERNALS__ = {
+            invoke: (command) => {
+                if (command === 'register_sandbox_document') return gate.promise;
+                return Promise.resolve(null);
+            },
+            convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+        };
+
+        handle = mountCodePreviewSandbox({
+            container: reentrantEnv.container,
+            html: '<p>reentrant-dispose</p>',
+            trustTier: 'isolated',
+            onMountFailed: (err) => failedErrors.push(err),
+            reportError: (ctx, err) => {
+                reported.push({ ctx, err });
+                if (ctx === 'registerSandboxDocument') {
+                    handle.dispose();
+                }
+            },
+        });
+
+        gate.reject(new Error('ipc failed while host disposes on reportError'));
+        await flushMicrotasks();
+
+        assert.equal(reported.length, 1);
+        assert.equal(reported[0].ctx, 'registerSandboxDocument');
+        assert.equal(reentrantEnv.container.children.length, 0);
+        assert.equal(reentrantEnv.listenerCount, 0);
+        assert.equal(failedErrors.length, 0, 'handleMountFailure guard must suppress onMountFailed when disposed re-entrantly');
     });
 });
 

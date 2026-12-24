@@ -37,7 +37,28 @@ test.after(() => {
     delete globalThis[BRIDGE_STUB_KEY];
 });
 
+/** @type {WeakMap<object, Array<Map<string, PropertyDescriptor | undefined>>>} */
+const globalOverrideStacks = new WeakMap();
+
 function overrideGlobals(t, overrides) {
+    let stack = globalOverrideStacks.get(t);
+    if (!stack) {
+        stack = [];
+        globalOverrideStacks.set(t, stack);
+        t.after(() => {
+            while (stack.length > 0) {
+                const previous = stack.pop();
+                for (const [key, desc] of previous.entries()) {
+                    if (desc) {
+                        Object.defineProperty(globalThis, key, desc);
+                    } else {
+                        delete globalThis[key];
+                    }
+                }
+            }
+        });
+    }
+
     const previous = new Map();
     for (const [key, value] of Object.entries(overrides)) {
         previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
@@ -47,15 +68,7 @@ function overrideGlobals(t, overrides) {
             value,
         });
     }
-    t.after(() => {
-        for (const [key, desc] of previous.entries()) {
-            if (desc) {
-                Object.defineProperty(globalThis, key, desc);
-            } else {
-                delete globalThis[key];
-            }
-        }
-    });
+    stack.push(previous);
 }
 
 function createFakeClock() {
@@ -444,6 +457,7 @@ test('tt-ext-sw deprioritizes third-party extension clients, prioritizes announc
 
     // Focused + visible + top-level third-party extension client (+80 - 100 = -20) MUST still rank below
     // an unfocused, hidden, nested main-app client (0).
+    let extShouldFail = false;
     const thirdPartyClient = {
         id: 'ext-client',
         url: 'http://localhost:1430/scripts/extensions/third-party/some-ext/frame.html',
@@ -452,6 +466,10 @@ test('tt-ext-sw deprioritizes third-party extension clients, prioritizes announc
         frameType: 'top-level',
         postMessage(_data, [port]) {
             attemptOrder.push('ext-client');
+            if (extShouldFail) {
+                port.postMessage({ ok: false, error: 'ext bridge busy' });
+                return;
+            }
             port.postMessage({
                 ok: true,
                 status: 200,
@@ -502,9 +520,11 @@ test('tt-ext-sw deprioritizes third-party extension clients, prioritizes announc
     assert.equal(await res2.text(), 'from-third-party');
     assert.deepEqual(attemptOrder, ['app-hidden', 'ext-client']);
 
-    // 3. Announcing a ready bridge client via tt-ext-proxy-ready puts it first and deduplicates it across sources.
+    // 3. Announcing a ready bridge client via tt-ext-proxy-ready puts it first and deduplicates it across all 3 sources
+    //    (proxyBridgeClientId, clients.matchAll, and event.clientId).
     attemptOrder.length = 0;
     mainShouldFail = false;
+    let announcedShouldFail = false;
     const announcedClient = {
         id: 'announced-bridge',
         url: 'http://localhost:1430/',
@@ -513,6 +533,10 @@ test('tt-ext-sw deprioritizes third-party extension clients, prioritizes announc
         frameType: 'nested',
         postMessage(_data, [port]) {
             attemptOrder.push('announced-bridge');
+            if (announcedShouldFail) {
+                port.postMessage({ ok: false, error: 'announced bridge busy' });
+                return;
+            }
             port.postMessage({
                 ok: true,
                 status: 200,
@@ -531,6 +555,29 @@ test('tt-ext-sw deprioritizes third-party extension clients, prioritizes announc
     ).promise;
     assert.equal(await res3.text(), 'from-announced');
     assert.deepEqual(attemptOrder, ['announced-bridge']);
+
+    // When announced-bridge fails, dedup must prevent retrying it from matchAll and fall straight through to app-hidden.
+    attemptOrder.length = 0;
+    announcedShouldFail = true;
+    const res4 = await sw.dispatchFetch(
+        new Request('http://localhost:1430/css/user.css'),
+        { clientId: 'announced-bridge' },
+    ).promise;
+    assert.equal(await res4.text(), 'from-main');
+    assert.deepEqual(attemptOrder, ['announced-bridge', 'app-hidden']);
+
+    // When all candidates fail, announced-bridge is still tried strictly once (neither matchAll nor event.clientId duplicates it).
+    attemptOrder.length = 0;
+    mainShouldFail = true;
+    extShouldFail = true;
+    await assert.rejects(
+        sw.dispatchFetch(
+            new Request('http://localhost:1430/css/user.css'),
+            { clientId: 'announced-bridge' },
+        ).promise,
+        /ext bridge busy/,
+    );
+    assert.deepEqual(attemptOrder, ['announced-bridge', 'app-hidden', 'ext-client']);
 });
 
 test('tt-ext-sw MessageChannel timeout, messageerror, postMessage throw, and success all clean up timers and port handlers deterministically', async (t) => {
@@ -640,12 +687,18 @@ test('tt-ext-sw MessageChannel timeout, messageerror, postMessage throw, and suc
 });
 
 test('dev-sw-bootstrap enforces origin guard, rebinds stale session controllers, and proxies IPC vs direct fetch requests end-to-end', async (t) => {
+    const trackedGlobalKeys = ['window', 'navigator', 'location', 'document', 'sessionStorage'];
+    const preTestDescriptors = new Map(
+        trackedGlobalKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+    );
+
+    await t.test('origin guard, stale controller rebind, and proxy routing', async (subT) => {
     // 1. Origin mismatch aborts installation completely.
     {
         let registerCalled = false;
         const storage = createFakeStorage();
         const fakeWindow = { stop() {}, location: { reload() {} } };
-        overrideGlobals(t, {
+        overrideGlobals(subT, {
             window: fakeWindow,
             location: new URL('http://tauri.localhost/'),
             document: { currentScript: { dataset: { devServerOrigin: 'http://localhost:1430' } } },
@@ -674,7 +727,7 @@ test('dev-sw-bootstrap enforces origin guard, rebinds stale session controllers,
             stop() { stopped = true; },
             location: { reload() { reloaded = true; } },
         };
-        overrideGlobals(t, {
+        overrideGlobals(subT, {
             window: fakeWindow,
             location: new URL('http://localhost:1430/'),
             document: { currentScript: { dataset: { devServerOrigin: 'http://localhost:1430' } } },
@@ -740,7 +793,7 @@ test('dev-sw-bootstrap enforces origin guard, rebinds stale session controllers,
         };
 
         const fakeWindow = { stop() {}, location: { reload() {} } };
-        overrideGlobals(t, {
+        overrideGlobals(subT, {
             window: fakeWindow,
             location: new URL('http://localhost:1430/'),
             document: { currentScript: { dataset: { devServerOrigin: 'http://localhost:1430' } } },
@@ -853,5 +906,15 @@ test('dev-sw-bootstrap enforces origin guard, rebinds stale session controllers,
         });
         swEvents.dispatchEvent(errEvent);
         assert.deepEqual(await errReply.promise, { ok: false, error: 'ipc boom' });
+    }
+    });
+
+    // Multiple overrideGlobals() calls on the same test context MUST restore globals in strict LIFO order.
+    for (const [key, expectedDesc] of preTestDescriptors.entries()) {
+        assert.deepEqual(
+            Object.getOwnPropertyDescriptor(globalThis, key),
+            expectedDesc,
+            `globalThis.${key} must match pre-test descriptor after LIFO restoration`,
+        );
     }
 });

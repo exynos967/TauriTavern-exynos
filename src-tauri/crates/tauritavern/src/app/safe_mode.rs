@@ -90,23 +90,98 @@ impl SafeMode {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     use tt_domain::models::safe_mode::OFFER_LAUNCH_COUNT;
 
     use super::*;
 
-    #[cfg(unix)]
-    struct RestorePermissionsGuard {
-        path: std::path::PathBuf,
-        mode: u32,
+    /// Presents `app_root` in a state where `FileLaunchRecordRepository::load()` succeeds and
+    /// reads the persisted `safe-mode.json`, while `FileLaunchRecordRepository::save()` fails
+    /// deterministically across Unix (including root containers) and Windows (including Admin).
+    struct SaveBlockedRoot {
+        path: PathBuf,
+        #[cfg(unix)]
+        _holder: tempfile::TempDir,
+        #[cfg(windows)]
+        _lock: fs::File,
     }
 
-    #[cfg(unix)]
-    impl Drop for RestorePermissionsGuard {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    impl SaveBlockedRoot {
+        #[cfg(unix)]
+        fn new(real_app_root: &Path) -> Self {
+            use std::io::ErrorKind;
+
+            // Build a nested path just below the kernel's `PATH_MAX` so `<link>/safe-mode.json`
+            // (15 bytes) opens and follows the symlink to `real_app_root/safe-mode.json`, while
+            // `<link>/.tauritavern-<32-hex>.tmp` (50 bytes) always fails with `ENAMETOOLONG` —
+            // even under root / `CAP_DAC_OVERRIDE`, with no `chmod` and no silent skips.
+            let holder = tempfile::tempdir().expect("create temp dir for save-blocked root");
+            let mut cur = holder.path().to_path_buf();
+            let fits_record_path = |candidate: &Path| {
+                let probe = candidate.join("l").join("safe-mode.json");
+                matches!(
+                    fs::symlink_metadata(&probe),
+                    Err(err) if err.kind() == ErrorKind::NotFound
+                )
+            };
+
+            for step in [120usize, 16usize] {
+                let segment = "d".repeat(step);
+                while cur.as_os_str().len() < 16_384 {
+                    let next = cur.join(&segment);
+                    if !fits_record_path(&next) {
+                        break;
+                    }
+                    fs::create_dir(&next).expect("create nested directory for save-blocked root");
+                    cur = next;
+                }
+            }
+
+            let link = cur.join("l");
+            std::os::unix::fs::symlink(real_app_root, &link)
+                .expect("create symlink to real app_root");
+
+            FileLaunchRecordRepository::new(&link)
+                .load()
+                .expect("save-blocked root must still allow load() to read safe-mode.json");
+            let probe_tmp = link.join(".tauritavern-00000000000000000000000000000000.tmp");
+            assert!(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&probe_tmp)
+                    .is_err(),
+                "save-blocked root must reject staging temp file creation"
+            );
+
+            Self {
+                path: link,
+                _holder: holder,
+            }
+        }
+
+        #[cfg(windows)]
+        fn new(real_app_root: &Path) -> Self {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            // Hold `safe-mode.json` open with `FILE_SHARE_READ` (1) only so `load()` can still
+            // read it, while atomic `rename` in `save()` fails with a sharing violation even
+            // under Administrator privileges.
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(real_app_root.join("safe-mode.json"))
+                .expect("open safe-mode.json with read-only share mode to block save");
+
+            Self {
+                path: real_app_root.to_path_buf(),
+                _lock: lock,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
         }
     }
 
@@ -138,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn register_launch_downgrades_to_normal_when_record_path_is_occupied_by_directory() {
+    fn register_launch_falls_back_to_normal_when_record_path_is_occupied_by_directory() {
         let temp = tempfile::tempdir().expect("create temp dir");
         fs::create_dir(temp.path().join("safe-mode.json"))
             .expect("occupy record path with directory");
@@ -148,9 +223,8 @@ mod tests {
         assert_eq!(safe_mode.prompt(), None);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn register_launch_downgrades_unconsumable_rescue_and_offer_to_normal_when_save_fails() {
+    fn register_launch_downgrades_unconsumable_rescue_to_normal_when_save_fails() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let app_root = temp.path().join("app");
         fs::create_dir(&app_root).expect("create app_root");
@@ -159,47 +233,53 @@ mod tests {
         let initial = SafeMode::register_launch(&app_root);
         initial.request().expect("persist rescue request");
 
-        // Make app_root read-only so load() succeeds and reads `requested = true`,
-        // while save() fails when creating its staging temp file.
-        fs::set_permissions(&app_root, fs::Permissions::from_mode(0o555))
-            .expect("set app_root read-only");
-        let _restore = RestorePermissionsGuard {
-            path: app_root.clone(),
-            mode: 0o755,
-        };
-        if fs::write(app_root.join(".write-probe"), b"").is_ok() {
-            // Skip permission-based assertion when running with root/CAP_DAC_OVERRIDE privileges.
-            let _ = fs::remove_file(app_root.join(".write-probe"));
-            return;
-        }
-
-        let blocked_rescue = SafeMode::register_launch(&app_root);
+        // Block save() while keeping load() readable so `register()` decides `Rescue`
+        // and hits the `save()` error downgrade branch.
+        let blocked = SaveBlockedRoot::new(&app_root);
+        let blocked_rescue = SafeMode::register_launch(blocked.path());
         assert!(
             !blocked_rescue.rescue_requested(),
             "unconsumable rescue request must downgrade to Normal to avoid an infinite rescue loop"
         );
         assert_eq!(blocked_rescue.prompt(), None);
+        drop(blocked);
 
         // Once writable again, the unconsumed rescue request is executed once and consumed.
-        fs::set_permissions(&app_root, fs::Permissions::from_mode(0o755))
-            .expect("restore app_root writable");
         let consumed_rescue = SafeMode::register_launch(&app_root);
         assert!(consumed_rescue.rescue_requested());
         assert_eq!(consumed_rescue.prompt(), None);
 
         let after_rescue = SafeMode::register_launch(&app_root);
         assert!(!after_rescue.rescue_requested());
+    }
 
-        // Also verify Offer downgrades to Normal when save() fails on the 5th launch.
-        for _ in 2..OFFER_LAUNCH_COUNT {
+    #[test]
+    fn register_launch_downgrades_unrecordable_offer_to_normal_when_save_fails() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let app_root = temp.path().join("app");
+        fs::create_dir(&app_root).expect("create app_root");
+
+        // Accumulate `OFFER_LAUNCH_COUNT - 1` launches so the next launch decides `Offer`.
+        for step in 1..OFFER_LAUNCH_COUNT {
             let launch = SafeMode::register_launch(&app_root);
-            assert_eq!(launch.prompt(), None);
+            assert!(!launch.rescue_requested());
+            assert_eq!(launch.prompt(), None, "launch {step} should not offer yet");
         }
-        fs::set_permissions(&app_root, fs::Permissions::from_mode(0o555))
-            .expect("set app_root read-only before offer launch");
-        let blocked_offer = SafeMode::register_launch(&app_root);
+
+        let blocked = SaveBlockedRoot::new(&app_root);
+        let blocked_offer = SafeMode::register_launch(blocked.path());
         assert!(!blocked_offer.rescue_requested());
-        assert_eq!(blocked_offer.prompt(), None);
+        assert_eq!(
+            blocked_offer.prompt(),
+            None,
+            "Offer decision must downgrade to Normal when save() fails"
+        );
+        drop(blocked);
+
+        // Once writable again, the 5th launch succeeds and offers safe mode.
+        let triggered_offer = SafeMode::register_launch(&app_root);
+        assert!(!triggered_offer.rescue_requested());
+        assert_eq!(triggered_offer.prompt(), Some(SafeModePrompt::Offer));
     }
 
     #[test]

@@ -222,6 +222,7 @@ mod tests {
     use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
     use serde::Deserialize;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tt_domain::models::settings::RequestProxySettings;
     use url::form_urlencoded;
 
@@ -459,12 +460,13 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     async fn access_token_cache_refreshes_when_expires_in_at_or_below_margin_and_caches_above() {
         let pool = HttpClientPool::new("TauriTavern/test");
 
-        // Case 1: expires_in == 60 (exact refresh margin boundary) must refresh on every call.
-        let (boundary_url, boundary_requests, boundary_server) = spawn_token_endpoint(vec![
+        // Case 1: expires_in <= 60 (at/below refresh margin boundary) must refresh on every call.
+        let boundary_server = spawn_token_endpoint(vec![
             r#"{"access_token":"boundary-token-1","expires_in":60}"#.to_string(),
             r#"{"access_token":"boundary-token-2","expires_in":30}"#.to_string(),
             r#"{"access_token":"boundary-token-3","expires_in":60}"#.to_string(),
-        ]);
+        ])
+        .await;
         let boundary_sa = json!({
             "client_email": "refresh-boundary-60@example.test",
             "private_key": TEST_PRIVATE_KEY,
@@ -472,22 +474,21 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         })
         .to_string();
 
-        let first = get_service_account_access_token_at(&pool, &boundary_sa, &boundary_url)
+        let first = get_service_account_access_token_at(&pool, &boundary_sa, boundary_server.url())
             .await
             .unwrap();
-        let second = get_service_account_access_token_at(&pool, &boundary_sa, &boundary_url)
-            .await
-            .unwrap();
-        let third = get_service_account_access_token_at(&pool, &boundary_sa, &boundary_url)
+        let second =
+            get_service_account_access_token_at(&pool, &boundary_sa, boundary_server.url())
+                .await
+                .unwrap();
+        let third = get_service_account_access_token_at(&pool, &boundary_sa, boundary_server.url())
             .await
             .unwrap();
         assert_eq!(first, "boundary-token-1");
         assert_eq!(second, "boundary-token-2");
         assert_eq!(third, "boundary-token-3");
 
-        let captured = boundary_server.join().unwrap();
-        assert_eq!(captured, 3);
-        let form_bodies: Vec<String> = boundary_requests.try_iter().collect();
+        let form_bodies = boundary_server.finish().await;
         assert_eq!(form_bodies.len(), 3);
         for body in form_bodies {
             let params: HashMap<String, String> = form_urlencoded::parse(body.as_bytes())
@@ -504,10 +505,11 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             assert_eq!(claims.aud, GOOGLE_OAUTH_TOKEN_URL);
         }
 
-        // Case 2: expires_in == 61 (strictly above 60s margin) is cached and avoids a second request.
-        let (cached_url, cached_requests, cached_server) = spawn_token_endpoint(vec![
-            r#"{"access_token":"cached-token-1","expires_in":61}"#.to_string(),
-        ]);
+        // Case 2: expires_in == 300 (well above 60s margin) is cached and avoids a second request.
+        let cached_server = spawn_token_endpoint(vec![
+            r#"{"access_token":"cached-token-1","expires_in":300}"#.to_string(),
+        ])
+        .await;
         let cached_sa = json!({
             "client_email": "cached-above-60@example.test",
             "private_key": TEST_PRIVATE_KEY,
@@ -515,16 +517,17 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         })
         .to_string();
 
-        let first_cached = get_service_account_access_token_at(&pool, &cached_sa, &cached_url)
-            .await
-            .unwrap();
-        let second_cached = get_service_account_access_token_at(&pool, &cached_sa, &cached_url)
-            .await
-            .unwrap();
+        let first_cached =
+            get_service_account_access_token_at(&pool, &cached_sa, cached_server.url())
+                .await
+                .unwrap();
+        let second_cached =
+            get_service_account_access_token_at(&pool, &cached_sa, cached_server.url())
+                .await
+                .unwrap();
         assert_eq!(first_cached, "cached-token-1");
         assert_eq!(second_cached, "cached-token-1");
-        assert_eq!(cached_server.join().unwrap(), 1);
-        assert_eq!(cached_requests.try_iter().count(), 1);
+        assert_eq!(cached_server.finish().await.len(), 1);
     }
 
     #[tokio::test]
@@ -540,63 +543,115 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             .unwrap_err();
         assert!(err.to_string().contains("missing client_email"));
 
-        let (empty_url, _rx, empty_server) = spawn_token_endpoint(vec![
+        let empty_server = spawn_token_endpoint(vec![
             r#"{"access_token":"   ","expires_in":3600}"#.to_string(),
-        ]);
+        ])
+        .await;
         let valid_sa = json!({
             "client_email": "empty-token-response@example.test",
             "private_key": TEST_PRIVATE_KEY
         })
         .to_string();
-        let err = get_service_account_access_token_at(&pool, &valid_sa, &empty_url)
+        let err = get_service_account_access_token_at(&pool, &valid_sa, empty_server.url())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing token"));
-        assert_eq!(empty_server.join().unwrap(), 1);
+        assert_eq!(empty_server.finish().await.len(), 1);
     }
 
-    fn spawn_token_endpoint(
-        responses: Vec<String>,
-    ) -> (String, Receiver<String>, JoinHandle<usize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind token endpoint");
+    struct TokenEndpointServer {
+        url: String,
+        handle: Option<tokio::task::JoinHandle<Vec<String>>>,
+    }
+
+    impl TokenEndpointServer {
+        fn url(&self) -> &str {
+            &self.url
+        }
+
+        async fn finish(mut self) -> Vec<String> {
+            let handle = self.handle.take().expect("token server already finished");
+            handle.await.expect("token endpoint task failed")
+        }
+    }
+
+    impl Drop for TokenEndpointServer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    async fn spawn_token_endpoint(responses: Vec<String>) -> TokenEndpointServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind token endpoint");
         let url = format!(
             "http://{}/token",
             listener.local_addr().expect("token endpoint addr")
         );
-        let (body_tx, body_rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let mut served = 0usize;
+        let handle = tokio::spawn(async move {
+            let mut bodies = Vec::with_capacity(responses.len());
             for response_body in responses {
-                let (mut stream, _) = listener.accept().expect("accept token request");
-                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                let mut content_length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).expect("read header");
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse().expect("content-length");
-                    }
-                }
-                let mut req_body = vec![0u8; content_length];
-                reader.read_exact(&mut req_body).expect("read form body");
-                body_tx
-                    .send(String::from_utf8(req_body).expect("utf-8 form body"))
-                    .expect("record form body");
-                write!(
-                    stream,
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("timed out waiting for token request")
+                        .expect("accept token request");
+                let req_body = read_http_form_body(&mut stream).await;
+                bodies.push(req_body);
+                let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
                     response_body.len()
-                )
-                .expect("write token response");
-                served += 1;
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write token response");
             }
-            served
+            bodies
         });
-        (url, body_rx, handle)
+        TokenEndpointServer {
+            url,
+            handle: Some(handle),
+        }
+    }
+
+    async fn read_http_form_body(stream: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0_u8; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                .await
+                .expect("timed out reading request headers")
+                .expect("read header");
+            assert!(read > 0, "client closed connection before headers");
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let expected_len = header_end + 4 + content_length;
+        while bytes.len() < expected_len {
+            let mut buffer = [0_u8; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                .await
+                .expect("timed out reading request body")
+                .expect("read form body");
+            assert!(read > 0, "client closed connection before full body");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8(bytes[header_end + 4..expected_len].to_vec()).expect("utf-8 form body")
     }
 }

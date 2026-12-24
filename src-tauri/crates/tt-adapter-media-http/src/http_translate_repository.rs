@@ -403,6 +403,8 @@ mod tests {
 
     #[tokio::test]
     async fn translate_deepl_sends_form_payload_auth_header_and_parses_first_translation() {
+        let pool = Arc::new(HttpClientPool::new("TauriTavern/test"));
+        let client = pool.client(HttpClientProfile::Translation).unwrap();
         let (url, server) = spawn_json_response(
             200,
             "application/json",
@@ -414,7 +416,7 @@ mod tests {
         let endpoint = format!("{url}/v2/translate");
 
         let translated = translate_deepl(
-            reqwest::Client::new(),
+            client.clone(),
             &endpoint,
             "deepl-key:fx".to_string(),
             "Hello & world".to_string(),
@@ -448,7 +450,7 @@ mod tests {
             let (url, server) =
                 spawn_json_response(status, "application/json", response_body).await;
             let error = translate_deepl(
-                reqwest::Client::new(),
+                client.clone(),
                 &url,
                 "key".to_string(),
                 "Hello".to_string(),
@@ -461,6 +463,41 @@ mod tests {
             assert!(
                 matches!(&error, DomainError::InternalError(message) if message.contains("DeepL") && message.contains(expected_snippet)),
                 "unexpected error: {error}"
+            );
+        }
+
+        // Also verify HttpTranslateRepository::translate(Deepl) routes Free/Pro through HttpClientPool
+        // without requiring user-endpoint approval or making external connections.
+        use tt_domain::models::settings::RequestProxySettings;
+        use tt_ports::repositories::translate_repository::DeeplApiEndpoint;
+
+        let repository = HttpTranslateRepository::new(Arc::clone(&pool));
+        for (deepl_endpoint, expected_authority) in [
+            (DeeplApiEndpoint::Free, "api-free.deepl.com:443"),
+            (DeeplApiEndpoint::Pro, "api.deepl.com:443"),
+        ] {
+            let (proxy_url, proxy_server) =
+                spawn_json_response(502, "text/plain", b"proxy blocked".to_vec()).await;
+            pool.apply_request_proxy_settings(&RequestProxySettings {
+                enabled: true,
+                url: proxy_url,
+                bypass: Vec::new(),
+            })
+            .unwrap();
+
+            let _ = repository
+                .translate(TranslateRequest::Deepl {
+                    endpoint: deepl_endpoint,
+                    auth_key: "key".to_string(),
+                    text: "Hello".to_string(),
+                    lang: "ZH".to_string(),
+                })
+                .await
+                .unwrap_err();
+            let request = proxy_server.await.unwrap();
+            assert!(
+                request.starts_with(&format!("CONNECT {expected_authority} HTTP/1.1")),
+                "expected CONNECT to {expected_authority}, got: {request}"
             );
         }
     }

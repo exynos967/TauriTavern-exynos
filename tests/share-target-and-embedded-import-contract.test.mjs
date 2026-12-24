@@ -570,7 +570,14 @@ test('maybePromptForPresetEmbeddedProfiles detects new/same/different conflicts,
             },
         },
         onPopup: async (root) => {
-            // Keep new-prof checked (default true), switch diff-prof select to 'replace'
+            // new-prof renders import checkbox (default true), same-prof renders neither checkbox nor conflict select,
+            // and diff-prof renders conflict select defaulting to 'skip'.
+            const newCheckbox = root.querySelector('[data-profile-import-index="0"]');
+            assert.ok(newCheckbox, 'new profile must render import checkbox');
+            assert.equal(newCheckbox.checked, true);
+            assert.equal(root.querySelector('[data-profile-conflict-index="1"]'), null, 'same profile must NOT render conflict select');
+            assert.equal(root.querySelector('[data-profile-import-index="1"]'), null, 'same profile must NOT render import checkbox');
+
             const select = root.querySelector('[data-profile-conflict-index="2"]');
             assert.ok(select, 'different profile must render conflict select');
             assert.equal(select.value, 'skip');
@@ -579,6 +586,8 @@ test('maybePromptForPresetEmbeddedProfiles detects new/same/different conflicts,
         },
     }, async ({ toastrCalls }) => {
         await maybePromptForPresetEmbeddedProfiles({ apiId: 'openai', name: 'MyPreset', preset });
+        assert.equal(popupInvocations.length, 1);
+        assert.equal(popupInvocations[0].type, 2, 'mixed new/different preset must open POPUP_TYPE.CONFIRM');
         assert.deepEqual(loadedIds, ['new-prof', 'same-prof', 'diff-prof']);
         assert.deepEqual(saved.map((p) => p.id), ['new-prof', 'diff-prof']);
         assert.equal(toastrCalls.success.length, 1);
@@ -587,6 +596,46 @@ test('maybePromptForPresetEmbeddedProfiles detects new/same/different conflicts,
         await maybePromptForPresetEmbeddedProfiles({ apiId: 'openai', name: 'MyPreset', preset });
         assert.equal(popupInvocations.length, 1);
         assert.equal(saved.length, 2);
+    });
+
+    // When ALL embedded profiles already match installed profiles ('same'), popup opens in POPUP_TYPE.TEXT
+    // informational mode without conflict selects or import checkboxes.
+    const allSameSaved = [];
+    const allSamePreset = {
+        extensions: {
+            tauritavern: {
+                agentProfiles: {
+                    version: 1,
+                    items: [
+                        { profile: { id: 'same-prof', model: { mode: 'requiresConfiguration' } } },
+                    ],
+                },
+            },
+        },
+    };
+    await withEmbeddedEnv({
+        hostAbi: {
+            api: {
+                agent: {
+                    profiles: {
+                        load: async ({ profileId }) => ({ profile: existingMap.get(profileId) ?? null }),
+                        save: async ({ profile }) => { allSameSaved.push(profile); },
+                    },
+                },
+            },
+        },
+        onPopup: async (root) => {
+            assert.equal(root.querySelector('[data-profile-conflict-index="0"]'), null, 'all-same profile must not render conflict select');
+            assert.equal(root.querySelector('[data-profile-import-index="0"]'), null, 'all-same profile must not render import checkbox');
+            return 1;
+        },
+    }, async ({ toastrCalls }) => {
+        await maybePromptForPresetEmbeddedProfiles({ apiId: 'openai', name: 'AllSamePreset', preset: allSamePreset });
+        assert.equal(popupInvocations.length, 1);
+        assert.equal(popupInvocations[0].type, 1, 'all-same embedded profiles must take POPUP_TYPE.TEXT path');
+        assert.equal(popupInvocations[0].options.cancelButton, false);
+        assert.equal(allSameSaved.length, 0);
+        assert.equal(toastrCalls.success.length, 0);
     });
 });
 
