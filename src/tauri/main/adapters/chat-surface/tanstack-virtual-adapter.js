@@ -142,7 +142,7 @@ export function createTanStackVirtualAdapter({
 
     function computeAtEndFromVirtualState() {
         const viewportHeight = lastObservedHeight > 0 ? lastObservedHeight : (virtualizer.scrollRect?.height ?? 0);
-        if (viewportHeight <= 0) {
+        if (mode === 'tail' || viewportHeight <= 0) {
             return virtualizer.isAtEnd(CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX);
         }
         const maxOffset = Math.max(0, virtualizer.getTotalSize() - viewportHeight);
