@@ -143,6 +143,8 @@ export function createTanStackVirtualAdapter({
     /** @type {WeakSet<HTMLElement>} */
     let measuredElements = new WeakSet();
     let lastObservedWidth = -1;
+    let lastObservedHeight = 0;
+    let metricsInitialized = false;
 
     /** @type {typeof observeElementRect} */
     const trackingObserveElementRect = (instance, cb) => observeElementRect(instance, (rect) => {
@@ -150,8 +152,19 @@ export function createTanStackVirtualAdapter({
             measuredElements = new WeakSet();
         }
         lastObservedWidth = rect.width;
+        lastObservedHeight = rect.height;
         cb(rect);
     });
+
+    function computeAtEndFromVirtualState() {
+        const viewportHeight = lastObservedHeight > 0 ? lastObservedHeight : (virtualizer.scrollRect?.height ?? 0);
+        if (viewportHeight <= 0) {
+            return virtualizer.isAtEnd(CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX);
+        }
+        const maxOffset = Math.max(0, virtualizer.getTotalSize() - viewportHeight);
+        const scrollOffset = virtualizer.scrollOffset ?? 0;
+        return (maxOffset - scrollOffset) <= CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX;
+    }
 
     /** @param {HTMLElement} element @param {ResizeObserverEntry | undefined} entry */
     function measureMessage(element, entry) {
@@ -285,9 +298,11 @@ export function createTanStackVirtualAdapter({
             throw new Error('Chat virtualizer structure contains duplicate keys');
         }
         keys = nextKeys;
-        metrics = readLayoutMetrics(root);
-        cachedMesMargin = null;
-        measuredElements = new WeakSet();
+        if (!metricsInitialized) {
+            metrics = readLayoutMetrics(root);
+            metricsInitialized = true;
+            cachedMesMargin = null;
+        }
         if (forcedIndex !== null && forcedIndex >= keys.length) {
             forcedIndex = null;
             mode = 'tail';
@@ -297,13 +312,14 @@ export function createTanStackVirtualAdapter({
 
     function refreshMetrics() {
         const next = readLayoutMetrics(root);
-        cachedMesMargin = null;
+        metricsInitialized = true;
         if (
             next.paddingStart !== metrics.paddingStart
             || next.paddingEnd !== metrics.paddingEnd
             || next.gap !== metrics.gap
         ) {
             metrics = next;
+            cachedMesMargin = null;
             applyOptions();
         }
         return metrics;
@@ -311,6 +327,7 @@ export function createTanStackVirtualAdapter({
 
     function invalidateMeasurements() {
         refreshMetrics();
+        cachedMesMargin = null;
         measuredElements = new WeakSet();
         virtualizer.measure();
         return metrics;
@@ -374,7 +391,7 @@ export function createTanStackVirtualAdapter({
             visibleMessageIds: Object.freeze(visibleMessageIds),
             totalSize: virtualizer.getTotalSize(),
             isScrolling: virtualizer.isScrolling,
-            atEnd: virtualizer.isAtEnd(CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX),
+            atEnd: computeAtEndFromVirtualState(),
             scrollOffset: virtualizer.scrollOffset ?? 0,
         });
     }
@@ -420,10 +437,14 @@ export function createTanStackVirtualAdapter({
     }
 
     function scrollToEnd() {
-        virtualizer.scrollToEnd({ behavior: 'auto' });
         const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
-        if (maxTop - root.scrollTop > 0) {
+        if (Math.abs(root.scrollTop - maxTop) > 0.5) {
             trackedScrollToFn(maxTop, { behavior: 'auto' }, virtualizer);
+        } else {
+            const rawInstance = /** @type {any} */ (virtualizer);
+            if (rawInstance?.scrollState && rawInstance.scrollState.behavior !== 'smooth') {
+                rawInstance.scrollState = null;
+            }
         }
         virtualizer.scrollOffset = root.scrollTop;
     }
@@ -475,6 +496,8 @@ export function createTanStackVirtualAdapter({
         batchedHeights = null;
         measuredElements = new WeakSet();
         lastObservedWidth = -1;
+        lastObservedHeight = 0;
+        metricsInitialized = false;
         latestRange = null;
         pendingProgrammaticOffset = null;
         virtualizer.setOptions(createOptions(keys));
@@ -493,7 +516,8 @@ export function createTanStackVirtualAdapter({
         scrollToEnd,
         scrollToIndex,
         scrollToAnchor,
-        isAtEnd: () => virtualizer.isAtEnd(CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX),
+        viewportHeight: () => (lastObservedHeight > 0 ? lastObservedHeight : root.clientHeight),
+        isAtEnd: computeAtEndFromVirtualState,
         reset,
         dispose,
     });

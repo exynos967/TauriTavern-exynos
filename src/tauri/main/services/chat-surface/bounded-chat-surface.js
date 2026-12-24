@@ -143,20 +143,22 @@ export function createBoundedChatSurface({
         const measuredGeometry = virtual.measure(domAdapter.directMessages(), { onlyUnmeasured });
         runtimeDemand = createRuntimeDemand(
             measuredGeometry.count === geometry.count ? measuredGeometry : geometry,
-            domAdapter.root.clientHeight,
+            virtual.viewportHeight(),
         );
         applyRuntimeDemand(suspended);
     }
 
-    /** @param {{ replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any>; skipUnchanged?: boolean; onlyUnmeasured?: boolean }} [options] */
-    function commitCurrentGeometry({ replaceMessageIds = [], materializeOptionsByMessageId = new Map(), skipUnchanged = false, onlyUnmeasured = false } = {}) {
+    /** @param {{ replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any>; skipUnchanged?: boolean; onlyUnmeasured?: boolean; skipMetricsRefresh?: boolean }} [options] */
+    function commitCurrentGeometry({ replaceMessageIds = [], materializeOptionsByMessageId = new Map(), skipUnchanged = false, onlyUnmeasured = false, skipMetricsRefresh = false } = {}) {
         assertOperational();
-        virtual.refreshMetrics();
+        if (!skipMetricsRefresh) {
+            virtual.refreshMetrics();
+        }
         const geometry = virtual.geometry();
         const nextLayout = layoutFromGeometry(geometry);
         if (skipUnchanged && hasSameDomLayout(layout, nextLayout)) {
             layout = nextLayout;
-            runtimeDemand = createRuntimeDemand(geometry, domAdapter.root.clientHeight);
+            runtimeDemand = createRuntimeDemand(geometry, virtual.viewportHeight());
             applyRuntimeDemand(false);
             return nextLayout;
         }
@@ -194,7 +196,7 @@ export function createBoundedChatSurface({
                 return { indices: nextLayout.projection.indices.slice() };
             },
         });
-        finishProjection(nextLayout, geometry, suspended);
+        finishProjection(nextLayout, geometry, suspended, replaceMessageIds.length === 0);
         return nextLayout;
     }
 
@@ -287,9 +289,9 @@ export function createBoundedChatSurface({
             virtual.scrollToEnd();
             followingTail = true;
             virtual.setMode('normal');
-            commitCurrentGeometry({ materializeOptionsByMessageId, onlyUnmeasured: true });
+            commitCurrentGeometry({ materializeOptionsByMessageId, onlyUnmeasured: true, skipMetricsRefresh: true });
             if (followingTail) virtual.scrollToEnd();
-            commitCurrentGeometry({ materializeOptionsByMessageId, skipUnchanged: true, onlyUnmeasured: true });
+            commitCurrentGeometry({ materializeOptionsByMessageId, skipUnchanged: true, onlyUnmeasured: true, skipMetricsRefresh: true });
             pendingGeometry = null;
             domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
             state = 'settled';
