@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+aho-corasick = "1"
 chrono = { workspace = true }
 fancy-regex = "0.19"
 indexmap = { version = "2", features = ["serde"] }

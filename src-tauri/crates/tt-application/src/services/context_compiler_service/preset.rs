@@ -85,7 +85,7 @@ impl ContextCompilerService {
         // Resolve user's active OpenAI preset from user settings; only explicit NotFound / unset
         // falls back to built-in Default. Storage, settings-schema, missing custom preset, and
         // preset-parse errors propagate fail-fast with exact locator context.
-        let stored = match self.settings_repository.load_user_settings().await {
+        let stored = match self.settings_repository.load_shared_user_settings().await {
             Ok(stored) => stored,
             Err(tt_domain::errors::DomainError::NotFound(_)) => {
                 return Ok(("Default".to_string(), PresetDocument::default()));

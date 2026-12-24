@@ -82,30 +82,49 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
     const input = useRef<HTMLTextAreaElement>(null);
     const resizeAnimation = useRef<Animation | null>(null);
     const initialized = useRef<Promise<void> | null>(null);
+    const optionsRequestId = useRef(0);
     const activity = useRef({ wasActive: false, unread: false });
 
     async function refreshOptions() {
-        try { const result = await actions.loadOptions(controller.getSnapshot().profile.id); setOptions(result); setOptionsError(null); }
-        catch (failure) { setOptionsError(failure); }
+        const requestId = ++optionsRequestId.current;
+        try {
+            const result = await actions.loadOptions(controller.getSnapshot().profile.id);
+            if (optionsRequestId.current !== requestId) return;
+            setOptions(result);
+            setOptionsError(null);
+        } catch (failure) {
+            if (optionsRequestId.current !== requestId) return;
+            setOptionsError(failure);
+        }
     }
     async function initialize() {
         await controller.initialize();
         setDraft(structuredClone(controller.getSnapshot().profile));
-        await refreshOptions();
     }
     useEffect(() => {
         if (!visible) return;
         const first = initialized.current === null;
         initialized.current ??= controller.initialize();
-        void initialized.current.then(async () => {
+        void initialized.current.then(() => {
             if (first) setDraft(structuredClone(controller.getSnapshot().profile));
-            const next = await actions.loadOptions(controller.getSnapshot().profile.id);
-            setOptions(next); setOptionsError(null);
-        }).catch(failure => {
+        }).catch(() => {
             if (!controller.getSnapshot().initialized) initialized.current = null;
+        });
+    }, [visible, controller]);
+    useEffect(() => {
+        if (!visible || view !== 'settings' || !snapshot.initialized) return;
+        let active = true;
+        const requestId = ++optionsRequestId.current;
+        void actions.loadOptions(controller.getSnapshot().profile.id).then(result => {
+            if (!active || optionsRequestId.current !== requestId) return;
+            setOptions(result);
+            setOptionsError(null);
+        }).catch(failure => {
+            if (!active || optionsRequestId.current !== requestId) return;
             setOptionsError(failure);
         });
-    }, [visible, controller, actions]);
+        return () => { active = false; };
+    }, [visible, view, snapshot.initialized, controller, actions]);
     useEffect(() => {
         const current = activity.current;
         if (current.wasActive && !snapshot.activeRun && !visible) current.unread = true;
@@ -249,7 +268,7 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
                         onClick={() => { setError(null); setView('history'); void controller.refreshSessions().catch(() => { /* The history view displays the error. */ }); }}><Icon name="clock-rotate-left" /></button>
                 </>}
                 {view === 'chat' && snapshot.profileSaved && <button type="button" className="ttia-icon-button" aria-label={tr('settings')} title={tr('settings')}
-                    onClick={() => { setView('settings'); void refreshOptions(); }}><Icon name="sliders" /></button>}
+                    onClick={() => { setView('settings'); }}><Icon name="sliders" /></button>}
                 <button type="button" className="ttia-icon-button" aria-label={tr('close')} onClick={() => drawer.close()}><Icon name="xmark" /></button>
             </div></header>
             {showTaskBanner && <div className="ttia-task-banner">

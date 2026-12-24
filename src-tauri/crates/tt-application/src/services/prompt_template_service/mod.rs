@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde_json::Map;
 use tt_contracts::prompt_template::{
     PromptTemplatePreviewRequestDto, PromptTemplatePreviewResponseDto, TemplateEvalMode,
 };
@@ -185,16 +185,6 @@ impl PromptTemplateService {
             }
         }
 
-        let character_json = match params.character.as_deref() {
-            Some(c) => serde_json::to_value(c).map_err(|err| {
-                ApplicationError::InternalError(format!(
-                    "Failed to serialize character `{}` for template context: {err}",
-                    c.name
-                ))
-            })?,
-            None => Value::Null,
-        };
-
         let mut overlay = TransactionOverlay {
             global: params.global_variables,
             preset: params.preset_variables,
@@ -220,7 +210,8 @@ impl PromptTemplateService {
         let shared = Arc::new(TemplateTransactionState {
             mode: params.mode,
             inner: Mutex::new(overlay),
-            character_json,
+            character: params.character,
+            character_json: Mutex::new(None),
             preset_json: params.preset_json,
             quick_replies_json: params.quick_replies_json,
             chat_messages: params.chat_messages,

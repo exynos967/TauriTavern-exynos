@@ -121,7 +121,7 @@ impl SettingsService {
     pub async fn reload(&self) -> Result<(), tt_domain::errors::DomainError> {
         let _guard = self.user_settings_save_lock.lock().await;
         self.clear_sillytavern_settings_cache().await;
-        self.settings_repository.load_user_settings().await?;
+        self.settings_repository.load_shared_user_settings().await?;
         let settings = self.settings_repository.load_tauritavern_settings().await?;
         self.generation_runtime
             .set_notifications_enabled(settings.generation_notifications_enabled);

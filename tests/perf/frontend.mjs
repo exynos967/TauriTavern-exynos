@@ -239,7 +239,7 @@ installMockTauriHost({
 // JSON documents in binary form. Resource ids are small numbers, so only an \`open_*\` command's result, or a
 // result's \`readerId\`, issues one, and only an argument's \`rid\` refers to one.
 globalThis.__perfHost = {
-    bytes: 0, recording: true, step: 'app/startup', calls: [], issued: new Map(),
+    bytes: 0, recording: true, step: 'app/startup', calls: [], issued: new Map(), revisions: new Map(), sessionScopes: new Map(),
     keep: () => sessionStorage.setItem('perf-host', JSON.stringify(fixture.snapshot())),
 };
 const utf8 = new TextEncoder();
@@ -262,11 +262,29 @@ function base64(bytes) {
     for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(text);
 }
-function traced(value, issued) {
+function revisionScope(command, args, sessionScopes) {
+    if (command === 'finish_chunked_commit') {
+        return sessionScopes.get(args?.request?.sessionId) ?? null;
+    }
+    const target = args?.target ?? args?.request?.target;
+    if (target && typeof target === 'object') {
+        if (target.kind === 'group') return \`chat:group:\${String(target.chatId ?? '').replace(/\\.jsonl$/i, '')}\`;
+        if (target.kind === 'character') return \`chat:character:\${String(target.characterId ?? '')}:\${String(target.fileName ?? '').replace(/\\.jsonl$/i, '')}\`;
+    }
+    if (command === 'open_world_info_json' && args?.dto?.name) return \`world_info:\${args.dto.name}\`;
+    if (command === 'world_info_engine_handle' && args?.request?.bookName) return \`world_info:\${args.request.bookName}\`;
+    return null;
+}
+function traced(value, issued, revisions, scope) {
     if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return { $bytes: base64(bytesOf(value)) };
     return JSON.parse(JSON.stringify(value ?? {}, (key, item) => {
         if (item instanceof ArrayBuffer || ArrayBuffer.isView(item)) return Array.from(bytesOf(item));
-        if (typeof item === 'number' && key !== 'rid') return item;
+        if (typeof item === 'number') {
+            if (key === 'expectedRevision' && scope && revisions.has(\`\${scope}:\${item}\`)) {
+                return { $result: revisions.get(\`\${scope}:\${item}\`) };
+            }
+            if (key !== 'rid') return item;
+        }
         return issued.has(item) ? { $result: issued.get(item) } : item;
     }));
 }
@@ -400,7 +418,13 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
     if (!host.recording) return invoke(command, args, options);
     host.bytes += hostBytes(args);
     const index = host.calls.length;
-    host.calls.push({ step: host.step, command, args: traced(args, host.issued), headers: traced(options?.headers, host.issued) });
+    const scope = revisionScope(command, args, host.sessionScopes);
+    host.calls.push({
+        step: host.step,
+        command,
+        args: traced(args, host.issued, host.revisions, scope),
+        headers: traced(options?.headers, host.issued, host.revisions, null),
+    });
     let result;
     try {
         result = await invoke(command, args, options);
@@ -409,7 +433,14 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
         throw error;
     }
     host.bytes += hostBytes(result);
-    rememberIssued(host.issued, index, parsedResult(result), command.startsWith('open_'));
+    const parsed = parsedResult(result);
+    rememberIssued(host.issued, index, parsed, command.startsWith('open_'));
+    if (command === 'begin_chunked_commit' && scope && typeof parsed?.sessionId === 'string') {
+        host.sessionScopes.set(parsed.sessionId, scope);
+    }
+    if (scope && typeof parsed?.revision === 'number') {
+        host.revisions.set(\`\${scope}:\${parsed.revision}\`, [index, ['revision']]);
+    }
     return result;
 };
 </script>`;
@@ -566,6 +597,28 @@ async function openFrontend({ allocations = false } = {}) {
     });
     page.on('response', response => { if (response.status() >= 400) problems.push(`HTTP ${response.status()} ${new URL(response.url()).pathname}`); });
     const results = {};
+    const timings = {};
+    const roundMs = value => Math.round(value * 1000) / 1000;
+    async function engineDurations() {
+        const { metrics } = await cdp.send('Performance.getMetrics');
+        const get = name => (metrics.find(entry => entry.name === name)?.value ?? 0) * 1000;
+        return {
+            taskMs: get('TaskDuration'),
+            scriptMs: get('ScriptDuration'),
+            layoutMs: get('LayoutDuration'),
+            recalcStyleMs: get('RecalcStyleDuration'),
+        };
+    }
+    const diffDurations = (before, after) => {
+        const reset = before && after.taskMs < before.taskMs;
+        const base = !before || reset ? { taskMs: 0, scriptMs: 0, layoutMs: 0, recalcStyleMs: 0 } : before;
+        return {
+            taskMs: roundMs(Math.max(0, after.taskMs - base.taskMs)),
+            scriptMs: roundMs(Math.max(0, after.scriptMs - base.scriptMs)),
+            layoutMs: roundMs(Math.max(0, after.layoutMs - base.layoutMs)),
+            recalcStyleMs: roundMs(Math.max(0, after.recalcStyleMs - base.recalcStyleMs)),
+        };
+    };
     let requests = 0;
     page.on('request', () => requests++);
     // During a step, network responses are held like longer timeouts: settle() lets them through one at a time.
@@ -733,9 +786,17 @@ async function openFrontend({ allocations = false } = {}) {
             const before = requests, messagesBefore = consoleMessages, hostBefore = await hostBytes();
             await traceStep(name);
             await startStep();
-            const work = await trace(() => run(name, inputs));
+            let stepTiming;
+            const work = await trace(async () => {
+                const durBefore = await engineDurations();
+                const wallStart = performance.now();
+                await run(name, inputs);
+                const wallMs = roundMs(performance.now() - wallStart);
+                stepTiming = { ...diffDurations(durBefore, await engineDurations()), wallMs };
+            });
             await endStep(name);
             await traceStep(null);
+            timings[name] = stepTiming;
             results[name] = {
                 ...work, requests: requests - before, consoleMessages: consoleMessages - messagesBefore,
                 hostBytes: await hostBytes() - hostBefore, ...await pageSize(),
@@ -767,11 +828,15 @@ async function openFrontend({ allocations = false } = {}) {
             globalThis.__perfHost.keep();
             return globalThis.__perfHost.calls;
         });
+        const startupDurBefore = allocations ? null : await engineDurations();
+        const startupWallStart = performance.now();
         await launch(() => page.reload());
         if (allocations) {
             await page.evaluate(() => { globalThis.__perfHost.recording = false; });
             await cdp.send('HeapProfiler.enable');
         } else {
+            const startupWallMs = roundMs(performance.now() - startupWallStart);
+            timings['app/startup'] = { ...diffDurations(startupDurBefore, await engineDurations()), wallMs: startupWallMs };
             await traceStep(null);
             results['app/startup'] = await pageSize();
         }
@@ -793,6 +858,7 @@ async function openFrontend({ allocations = false } = {}) {
         frame,
         centerOf,
         results,
+        timings,
         problems,
         chromium: browser.version(),
         previousLaunch,
@@ -847,5 +913,5 @@ export async function measureFrontend() {
         if (!allocations[step]) throw new Error(`The allocation session did not measure ${step}`);
         Object.assign(engine.results[step], allocations[step]);
     }
-    return { chromium: engine.chromium, steps: engine.results, previousLaunch: engine.previousLaunch, calls: engine.calls };
+    return { chromium: engine.chromium, steps: engine.results, timings: engine.timings, previousLaunch: engine.previousLaunch, calls: engine.calls };
 }

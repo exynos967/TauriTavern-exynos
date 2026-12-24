@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
@@ -111,6 +111,11 @@ pub struct SqliteSettingsRepository {
     commit_sessions: CommitSessions<Option<UserSettingsRevision>>,
     default_sections: Arc<DefaultSections>,
     initial_settings: TauriTavernSettings,
+    /// Snapshot cache keyed by `SqliteLibrary::mutation_epoch()` so repeated reads within the
+    /// same compile/request share an `Arc<StoredUserSettings>` without redundant 5-section JSON
+    /// parse/merge/repair/hash work or deep clones, while strictly invalidating after any SQLite
+    /// write or reopen.
+    user_settings_cache: Mutex<Option<(u64, Arc<StoredUserSettings>)>>,
 }
 
 impl SqliteSettingsRepository {
@@ -169,7 +174,48 @@ impl SqliteSettingsRepository {
             user_dir,
             default_sections,
             initial_settings,
+            user_settings_cache: Mutex::new(None),
         }
+    }
+
+    fn cached_user_settings(&self, epoch: u64) -> Option<Arc<StoredUserSettings>> {
+        let mut guard = self
+            .user_settings_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some((cached_epoch, stored)) if *cached_epoch == epoch => Some(Arc::clone(stored)),
+            Some((cached_epoch, _)) if *cached_epoch < epoch => {
+                // Release stale settings snapshot immediately when a newer epoch is observed.
+                *guard = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn store_cached_user_settings(&self, epoch: u64, stored: &Arc<StoredUserSettings>) {
+        let mut guard = self
+            .user_settings_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_epoch, _)) = guard.as_ref()
+            && *cached_epoch > epoch
+        {
+            return;
+        }
+        if self.library.mutation_epoch() != epoch {
+            return;
+        }
+        *guard = Some((epoch, Arc::clone(stored)));
+    }
+
+    pub fn clear_user_settings_cache(&self) {
+        let mut guard = self
+            .user_settings_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 
     pub async fn cleanup_orphaned_commit_staging(&self) {
@@ -1499,13 +1545,20 @@ impl SettingsRepository for SqliteSettingsRepository {
             .await
     }
 
-    async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+    async fn load_shared_user_settings(&self) -> Result<Arc<StoredUserSettings>, DomainError> {
+        let epoch_before = self.library.mutation_epoch();
+        if let Some(cached) = self.cached_user_settings(epoch_before) {
+            return Ok(cached);
+        }
+
         if let Some(loaded) = self
             .library
             .read_async(Self::try_load_user_settings_read_only)
             .await?
         {
-            return Ok(loaded);
+            let shared = Arc::new(loaded);
+            self.store_cached_user_settings(epoch_before, &shared);
+            return Ok(shared);
         }
 
         let defaults = Arc::clone(&self.default_sections);
@@ -1583,6 +1636,12 @@ impl SettingsRepository for SqliteSettingsRepository {
                 )
             })
             .await
+            .map(Arc::new)
+    }
+
+    async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+        let shared = self.load_shared_user_settings().await?;
+        Ok(Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()))
     }
 
     async fn reset_user_settings(&self, disabled_extensions: &[String]) -> Result<(), DomainError> {
@@ -3449,6 +3508,9 @@ mod tests {
             .expect("load with decoupled globals");
         assert_eq!(library.mutation_epoch(), epoch_before_quarantine);
 
+        // Clear the in-memory settings cache before quarantining writes so the assertion below
+        // genuinely exercises the cold SQLite `read_async` path without acquiring the writer lock.
+        repo.clear_user_settings_cache();
         library.quarantine_writes("verify-lock-free-read-fast-path");
         let loaded_quarantined = repo
             .load_user_settings()
@@ -3470,5 +3532,62 @@ mod tests {
                 .unwrap(),
             Some(7)
         );
+    }
+
+    #[tokio::test]
+    async fn user_settings_cache_shares_arc_evicts_stale_and_rejects_epoch_regression() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let defaults = JsonDocument::parse(br#"{"active_character":"a"}"#).expect("defaults");
+        let repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            temp.path().join("default-user"),
+            defaults,
+            TauriTavernSettings::default(),
+            Arc::new(PageGeneration::default()),
+            4 * 1024 * 1024,
+        );
+
+        let _init = repo.load_shared_user_settings().await.expect("init load");
+        let first = repo
+            .load_shared_user_settings()
+            .await
+            .expect("steady-state load");
+        let epoch_v1 = library.mutation_epoch();
+        let second = repo.load_shared_user_settings().await.expect("cached hit");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Advance SQLite mutation_epoch with a decoupled global write and verify stale epoch
+        // cache entry is dropped immediately on lookup and a delayed write for epoch_v1 cannot
+        // regress the cache.
+        let mut globals = serde_json::Map::new();
+        globals.insert("turn".to_string(), serde_json::json!(2));
+        library
+            .with_tx(|tx| {
+                SqliteSettingsRepository::write_global_variables_in_tx(
+                    tx,
+                    GlobalVariablesUpdate::ReplaceAll(globals),
+                    2345,
+                )
+            })
+            .expect("write globals");
+        assert!(
+            repo.cached_user_settings(library.mutation_epoch())
+                .is_none()
+        );
+        assert!(repo.user_settings_cache.lock().unwrap().is_none());
+
+        let v2 = repo.load_shared_user_settings().await.expect("load v2");
+        assert!(!Arc::ptr_eq(&first, &v2));
+        assert_eq!(
+            v2.settings
+                .get::<i64>(&["extension_settings", "variables", "global", "turn"])
+                .unwrap(),
+            Some(2)
+        );
+
+        repo.store_cached_user_settings(epoch_v1, &first);
+        let after_stale = repo.load_shared_user_settings().await.expect("still v2");
+        assert!(Arc::ptr_eq(&v2, &after_stale));
     }
 }

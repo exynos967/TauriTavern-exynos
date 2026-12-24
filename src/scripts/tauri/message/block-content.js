@@ -8,6 +8,84 @@ const MORPH_OPTIONS = { getNodeKey: () => undefined };
 const WRITES = { childList: true, subtree: true, characterData: true, attributes: true };
 
 /**
+ * @typedef {{
+ *   key: string;
+ *   html: string | null;
+ *   resolve: (() => { html: string | null; fragment: DocumentFragment | null }) | null;
+ * }} StreamingBlockEntry
+ *
+ * @typedef {{
+ *   headKey: string;
+ *   headHtml: string;
+ *   openTags: string[];
+ *   children: StreamingBlockEntry[];
+ * }} StreamingOpenContainerPlan
+ *
+ * @typedef {{
+ *   blocks: StreamingBlockEntry[];
+ *   openContainer: StreamingOpenContainerPlan | null;
+ * }} StreamingBlockPlan
+ */
+
+/**
+ * Walks down the trailing open container elements inside `headNodes` matching `openTags`.
+ * Returns the deepest container element, or `null` if the DOM shape does not match `openTags`.
+ * @param {ChildNode[]} headNodes
+ * @param {string[]} openTags
+ * @returns {HTMLElement | null}
+ */
+function findOpenContainerElement(headNodes, openTags) {
+    /** @type {ArrayLike<ChildNode>} */
+    let list = headNodes;
+    /** @type {HTMLElement | null} */
+    let current = null;
+    for (const tagName of openTags) {
+        /** @type {HTMLElement | null} */
+        let lastElement = null;
+        for (let i = list.length - 1; i >= 0; i--) {
+            const candidate = list[i];
+            if (candidate instanceof HTMLElement) {
+                lastElement = candidate;
+                break;
+            }
+        }
+        if (!lastElement || lastElement.tagName.toLowerCase() !== tagName) {
+            return null;
+        }
+        current = lastElement;
+        list = current.childNodes;
+    }
+    return current;
+}
+
+/**
+ * Materializes one block entry into detached DOM nodes, preferring a pre-sanitized DocumentFragment
+ * when provided to avoid an extra innerHTML parse.
+ * @param {HTMLElement} target
+ * @param {HTMLElement} content
+ * @param {StreamingBlockEntry} entry
+ * @param {boolean} leadingNewline
+ * @param {boolean} fadeIn
+ * @returns {ChildNode[]}
+ */
+function materializeBlockEntry(target, content, entry, leadingNewline, fadeIn) {
+    const resolved = entry.resolve ? entry.resolve() : { html: entry.html ?? '', fragment: null };
+    const holder = /** @type {HTMLElement} */ (target.cloneNode(false));
+    if (resolved.fragment) {
+        if (leadingNewline) {
+            holder.appendChild(document.createTextNode('\n'));
+        }
+        holder.appendChild(resolved.fragment);
+    } else {
+        holder.innerHTML = (leadingNewline ? '\n' : '') + (resolved.html ?? '');
+    }
+    if (fadeIn) segmentExistingTextInElement(holder);
+    const parsed = [...holder.childNodes];
+    content.append(...parsed);
+    return parsed;
+}
+
+/**
  * Writes successive versions of an element's content, given as blocks of HTML joined by line breaks. A block equal
  * to the one in the same place of the previous write keeps its nodes; the others are morphed in place, which keeps
  * their unchanged nodes too. After anything else changes the element, the next write morphs every block.
@@ -19,6 +97,17 @@ export function createBlockContent() {
     let blocks = [];
     /** @type {ChildNode[][]} */
     let nodes = [];
+    /**
+     * Active open-container state for the trailing unclosed wrapper (when present).
+     * @type {{
+     *   headKey: string;
+     *   headNodes: ChildNode[];
+     *   innerContainer: HTMLElement;
+     *   childKeys: string[];
+     *   childNodes: ChildNode[][];
+     * } | null}
+     */
+    let containerState = null;
     let foreign = true;
     // Watches the element from one write to the next; the first change by anyone else ends it.
     const observer = new MutationObserver(() => {
@@ -45,69 +134,255 @@ export function createBlockContent() {
      * @returns {{ content: HTMLElement; commit: () => HTMLElement } | null} Null when the element already holds them
      */
     function prepare(target, next, { fadeIn = false } = {}) {
+        return preparePlan(target, {
+            blocks: next.map(html => ({ key: html, html, resolve: null })),
+            openContainer: null,
+        }, { fadeIn });
+    }
+
+    /**
+     * @param {HTMLElement} target
+     * @param {StreamingBlockPlan} plan
+     * @param {{ fadeIn?: boolean }} [options]
+     * @returns {{ content: HTMLElement; commit: () => HTMLElement } | null}
+     */
+    function preparePlan(target, plan, { fadeIn = false } = {}) {
         const owned = owns(target);
-        const kept = owned ? blocks : [];
-        const same = (/** @type {number} */ i) => i < kept.length && i < next.length && next[i] === kept[i];
-        if (owned && kept.length === next.length && next.every((_, i) => same(i))) {
+        const nextBlocks = plan.blocks;
+        const nextContainer = plan.openContainer;
+        const keptBlocks = owned ? blocks : [];
+        const keptContainer = owned ? containerState : null;
+
+        const sameTop = (/** @type {number} */ i) => {
+            const nextBlock = nextBlocks[i];
+            return i < keptBlocks.length && nextBlock !== undefined && nextBlock.key === keptBlocks[i];
+        };
+        const canReuseContainer = Boolean(
+            owned
+            && keptContainer
+            && nextContainer
+            && keptContainer.headKey === nextContainer.headKey
+            && keptContainer.innerContainer.isConnected
+            && target.contains(keptContainer.innerContainer),
+        );
+        const keptChildKeys = canReuseContainer && keptContainer ? keptContainer.childKeys : [];
+        const sameChild = (/** @type {number} */ i) => {
+            const nextChild = nextContainer?.children[i];
+            return canReuseContainer
+                && nextChild !== undefined
+                && i < keptChildKeys.length
+                && nextChild.key === keptChildKeys[i];
+        };
+
+        const topUnchanged = owned
+            && keptBlocks.length === nextBlocks.length
+            && nextBlocks.every((_, i) => sameTop(i));
+        const containerUnchanged = (!keptContainer && !nextContainer)
+            || (canReuseContainer
+                && nextContainer !== null
+                && keptChildKeys.length === nextContainer.children.length
+                && nextContainer.children.every((_, i) => sameChild(i)));
+
+        if (topUnchanged && containerUnchanged) {
             return null;
         }
-        // The nodes of the blocks this write changes.
+
+        // Detached container holding only the newly materialized nodes for this write.
         const content = /** @type {HTMLElement} */ (target.cloneNode(false));
         /** @param {number} i */
-        const parse = i => {
-            const holder = /** @type {HTMLElement} */ (target.cloneNode(false));
-            holder.innerHTML = (i ? '\n' : '') + next[i];
-            if (fadeIn) segmentExistingTextInElement(holder);
-            const parsed = [...holder.childNodes];
-            content.append(...parsed);
-            return parsed;
-        };
+        const parseTop = i => materializeBlockEntry(target, content, /** @type {StreamingBlockEntry} */ (nextBlocks[i]), i > 0, fadeIn);
+        /** @param {number} i */
+        const parseChild = i => materializeBlockEntry(target, content, /** @type {StreamingBlockEntry} */ (nextContainer?.children[i]), true, fadeIn);
         /** @type {Array<ChildNode[] | null>} */
-        const fresh = next.map((_, i) => same(i) ? null : parse(i));
+        const freshTop = nextBlocks.map((_, i) => sameTop(i) ? null : parseTop(i));
+
+        /** @type {ChildNode[] | null} */
+        let freshHeadNodes = null;
+        /** @type {HTMLElement | null} */
+        let freshInnerContainer = null;
+        /** @type {Array<ChildNode[] | null>} */
+        let freshChildren = [];
+
+        if (nextContainer) {
+            if (!canReuseContainer) {
+                const headHolder = /** @type {HTMLElement} */ (target.cloneNode(false));
+                headHolder.innerHTML = (nextBlocks.length > 0 ? '\n' : '') + nextContainer.headHtml;
+                if (fadeIn) segmentExistingTextInElement(headHolder);
+                freshHeadNodes = [...headHolder.childNodes];
+                freshInnerContainer = findOpenContainerElement(freshHeadNodes, nextContainer.openTags);
+                content.append(...freshHeadNodes);
+            }
+            freshChildren = nextContainer.children.map((child, i) => (
+                sameChild(i) ? null : materializeBlockEntry(target, content, child, true, fadeIn)
+            ));
+        }
 
         function commit() {
+            const stillOwned = owned && owns(target);
             /** @type {ChildNode[][]} */
-            const result = new Array(next.length);
+            const nextTopNodes = new Array(nextBlocks.length);
             /** @param {ChildNode[]} from @param {number} start @param {number} stop @param {ChildNode | null} before */
-            const place = (from, start, stop, before) => {
-                const groups = /** @type {ChildNode[][]} */ (fresh.slice(start, stop));
+            const placeTop = (from, start, stop, before) => {
+                const groups = /** @type {ChildNode[][]} */ (freshTop.slice(start, stop));
                 const placed = morphRun(target, from, groups.flat(), before);
                 let at = 0;
                 groups.forEach((group, k) => {
-                    result[start + k] = placed.slice(at, at + group.length);
+                    nextTopNodes[start + k] = placed.slice(at, at + group.length);
                     at += group.length;
                 });
             };
-            if (owned && owns(target)) {
-                const end = Math.max(kept.length, next.length);
+
+            /** @type {typeof containerState} */
+            let nextContainerState = null;
+            let containerFallback = false;
+
+            if (stillOwned) {
+                const tailAnchor = keptContainer ? (keptContainer.headNodes[0] ?? null) : null;
+                const end = Math.max(keptBlocks.length, nextBlocks.length);
                 for (let i = 0; i < end;) {
-                    if (same(i)) {
-                        result[i] = /** @type {ChildNode[]} */ (nodes[i]);
+                    if (sameTop(i)) {
+                        nextTopNodes[i] = /** @type {ChildNode[]} */ (nodes[i]);
                         i++;
                         continue;
                     }
                     let j = i + 1;
-                    while (j < end && !same(j)) j++;
-                    place(nodes.slice(i, Math.min(j, kept.length)).flat(), i, Math.min(j, next.length), nodes[j]?.[0] ?? null);
+                    while (j < end && !sameTop(j)) j++;
+                    const before = j < keptBlocks.length ? (nodes[j]?.[0] ?? tailAnchor) : tailAnchor;
+                    placeTop(nodes.slice(i, Math.min(j, keptBlocks.length)).flat(), i, Math.min(j, nextBlocks.length), before);
                     i = j;
                 }
+
+                if (nextContainer) {
+                    if (canReuseContainer && keptContainer) {
+                        const inner = keptContainer.innerContainer;
+                        const prevChildNodes = keptContainer.childNodes;
+                        /** @type {ChildNode[][]} */
+                        const nextChildNodes = new Array(nextContainer.children.length);
+                        const childEnd = Math.max(keptChildKeys.length, nextContainer.children.length);
+                        for (let i = 0; i < childEnd;) {
+                            if (sameChild(i)) {
+                                nextChildNodes[i] = /** @type {ChildNode[]} */ (prevChildNodes[i]);
+                                i++;
+                                continue;
+                            }
+                            let j = i + 1;
+                            while (j < childEnd && !sameChild(j)) j++;
+                            const groups = /** @type {ChildNode[][]} */ (freshChildren.slice(i, Math.min(j, nextContainer.children.length)));
+                            const before = j < keptChildKeys.length ? (prevChildNodes[j]?.[0] ?? null) : null;
+                            const placed = morphRun(inner, prevChildNodes.slice(i, Math.min(j, keptChildKeys.length)).flat(), groups.flat(), before);
+                            let at = 0;
+                            groups.forEach((group, k) => {
+                                nextChildNodes[i + k] = placed.slice(at, at + group.length);
+                                at += group.length;
+                            });
+                            i = j;
+                        }
+                        nextContainerState = {
+                            headKey: nextContainer.headKey,
+                            headNodes: keptContainer.headNodes,
+                            innerContainer: inner,
+                            childKeys: nextContainer.children.map(c => c.key),
+                            childNodes: nextChildNodes,
+                        };
+                    } else {
+                        const prevTail = keptContainer ? keptContainer.headNodes : [];
+                        const headToPlace = freshHeadNodes ?? [];
+                        const placedHead = morphRun(target, prevTail, headToPlace, null);
+                        const inner = findOpenContainerElement(placedHead, nextContainer.openTags) ?? freshInnerContainer;
+                        if (inner && target.contains(inner)) {
+                            const childGroups = /** @type {ChildNode[][]} */ (freshChildren.map((g, i) => g ?? parseChild(i)));
+                            const placedChildren = morphRun(inner, [], childGroups.flat(), null);
+                            /** @type {ChildNode[][]} */
+                            const nextChildNodes = new Array(childGroups.length);
+                            let at = 0;
+                            childGroups.forEach((group, k) => {
+                                nextChildNodes[k] = placedChildren.slice(at, at + group.length);
+                                at += group.length;
+                            });
+                            nextContainerState = {
+                                headKey: nextContainer.headKey,
+                                headNodes: placedHead,
+                                innerContainer: inner,
+                                childKeys: nextContainer.children.map(c => c.key),
+                                childNodes: nextChildNodes,
+                            };
+                        } else {
+                            // Defensive fallback if head DOM shape does not match openTags.
+                            const childGroups = /** @type {ChildNode[][]} */ (freshChildren.map((g, i) => g ?? parseChild(i)));
+                            morphRun(target, [], childGroups.flat(), null);
+                            containerFallback = true;
+                        }
+                    }
+                } else if (keptContainer) {
+                    for (const oldNode of keptContainer.headNodes) {
+                        oldNode.remove();
+                    }
+                }
             } else {
-                next.forEach((_, i) => { fresh[i] ??= parse(i); });
-                place([...target.childNodes], 0, next.length, null);
+                nextBlocks.forEach((_, i) => { freshTop[i] ??= parseTop(i); });
+                if (nextContainer) {
+                    if (!freshHeadNodes) {
+                        const headHolder = /** @type {HTMLElement} */ (target.cloneNode(false));
+                        headHolder.innerHTML = (nextBlocks.length > 0 ? '\n' : '') + nextContainer.headHtml;
+                        if (fadeIn) segmentExistingTextInElement(headHolder);
+                        freshHeadNodes = [...headHolder.childNodes];
+                    }
+                    const childGroups = nextContainer.children.map((child, i) => (
+                        freshChildren[i] ?? materializeBlockEntry(target, content, child, true, fadeIn)
+                    ));
+                    const topGroups = /** @type {ChildNode[][]} */ (freshTop);
+                    const allHeadAndTop = [...topGroups.flat(), ...freshHeadNodes];
+                    const placedAll = morphRun(target, [...target.childNodes], allHeadAndTop, null);
+                    let at = 0;
+                    topGroups.forEach((group, k) => {
+                        nextTopNodes[k] = placedAll.slice(at, at + group.length);
+                        at += group.length;
+                    });
+                    const placedHead = placedAll.slice(at);
+                    const inner = findOpenContainerElement(placedHead, nextContainer.openTags);
+                    if (inner && target.contains(inner)) {
+                        const placedChildren = morphRun(inner, [], childGroups.flat(), null);
+                        /** @type {ChildNode[][]} */
+                        const nextChildNodes = new Array(childGroups.length);
+                        let cAt = 0;
+                        childGroups.forEach((group, k) => {
+                            nextChildNodes[k] = placedChildren.slice(cAt, cAt + group.length);
+                            cAt += group.length;
+                        });
+                        nextContainerState = {
+                            headKey: nextContainer.headKey,
+                            headNodes: placedHead,
+                            innerContainer: inner,
+                            childKeys: nextContainer.children.map(c => c.key),
+                            childNodes: nextChildNodes,
+                        };
+                    } else {
+                        morphRun(target, [], childGroups.flat(), null);
+                        containerFallback = true;
+                    }
+                } else {
+                    placeTop([...target.childNodes], 0, nextBlocks.length, null);
+                }
             }
+
             element = target;
-            blocks = next;
-            nodes = result;
-            foreign = false;
+            blocks = nextBlocks.map(entry => entry.key);
+            nodes = nextTopNodes;
+            containerState = nextContainerState;
+            foreign = containerFallback;
             observer.takeRecords();
-            observer.observe(target, WRITES);
+            if (!containerFallback) {
+                observer.observe(target, WRITES);
+            } else {
+                observer.disconnect();
+            }
             return target;
         }
 
         return { content, commit };
     }
 
-    return { owns, prepare };
+    return { owns, prepare, preparePlan };
 }
 
 /**

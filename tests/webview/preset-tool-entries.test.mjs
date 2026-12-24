@@ -206,3 +206,106 @@ test('a preset definition replaces the registered tool of the same name', async 
         ToolManager.unregisterFunctionTool('roll_dice');
     }
 });
+
+test('hidden prompt manager still runs dry runs for render(true) and renderDebounced without external listeners', async () => {
+    const { eventSource, event_types } = script;
+    const { initRegisterMacros } = await load('scripts/macros/macro-system.js');
+    initRegisterMacros();
+    const promptManager = openai.promptManager;
+    const leftNav = window.document.getElementById('left-nav-panel');
+    const list = window.document.getElementById('completion_prompt_manager_list');
+    // Finish any closing drawer transition left by earlier tests so IntersectionObserver marks the panel hidden.
+    await Promise.all(leftNav.getAnimations().map(animation => animation.finished.catch(error => {
+        if (error?.name !== 'AbortError') throw error;
+    })));
+    await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    expect(leftNav.classList.contains('closedDrawer')).toBe(true);
+    expect(window.getComputedStyle(leftNav).display).toBe('none');
+
+    const savedPromptReady = eventSource.events?.[event_types.CHAT_COMPLETION_PROMPT_READY]?.slice() ?? null;
+    const savedAfterCombine = eventSource.events?.[event_types.GENERATE_AFTER_COMBINE_PROMPTS]?.slice() ?? null;
+    const origTryGenerate = promptManager.tryGenerate;
+    const origActiveCharacter = promptManager.activeCharacter;
+    const origCharactersLen = script.characters.length;
+    const origChatLen = script.chat.length;
+    const origChid = script.this_chid;
+    const origVars = script.chat_metadata.variables;
+
+    const dryRunDone = [];
+    const dryRunEvents = [];
+    const onGenStarted = (type, _options, dryRun) => {
+        if (dryRun) dryRunEvents.push(type);
+    };
+    let dryRunCalls = 0;
+    try {
+        if (eventSource.events) {
+            delete eventSource.events[event_types.CHAT_COMPLETION_PROMPT_READY];
+            delete eventSource.events[event_types.GENERATE_AFTER_COMBINE_PROMPTS];
+        }
+        eventSource.on(event_types.GENERATION_STARTED, onGenStarted);
+        script.characters.push({
+            name: 'HiddenDryRunChar',
+            avatar: 'hidden-dry-run.png',
+            chat: 'hidden-dry-run-chat',
+            shallow: false,
+            description: '',
+            personality: '',
+            scenario: '',
+            mes_example: '',
+            first_mes: 'Hello {{setvar::hidden_dry_run_init::ready}}',
+            data: { extensions: {} },
+        });
+        script.setCharacterId(script.characters.length - 1);
+        script.setCharacterName('HiddenDryRunChar');
+        script.chat.push({
+            name: 'HiddenDryRunChar',
+            mes: 'Hello {{setvar::hidden_dry_run_init::ready}}',
+            is_user: false,
+            is_system: false,
+        });
+        script.chat_metadata.variables = {};
+        promptManager.activeCharacter = { id: script.this_chid, name: 'HiddenDryRunChar' };
+
+        promptManager.tryGenerate = async () => {
+            dryRunCalls += 1;
+            const res = await origTryGenerate();
+            dryRunDone.shift()?.();
+            return res;
+        };
+
+        const waitForDryRun = () => new Promise(resolve => dryRunDone.push(resolve));
+        list.replaceChildren();
+
+        // Direct render(true) while panel is hidden and no external listeners exist must still run dry run.
+        const firstRun = waitForDryRun();
+        promptManager.render(true);
+        await firstRun;
+        expect(dryRunCalls).toBe(1);
+        expect(dryRunEvents).toHaveLength(1);
+        expect(script.chat_metadata.variables.hidden_dry_run_init).toBe('ready');
+        expect(list.childElementCount).toBe(0);
+
+        // Debounced render while panel remains hidden must also execute dry run (e.g. chat-load {{setvar}}).
+        script.chat_metadata.variables.hidden_dry_run_init = 'stale';
+        const secondRun = waitForDryRun();
+        promptManager.renderDebounced();
+        await secondRun;
+        expect(dryRunCalls).toBe(2);
+        expect(dryRunEvents).toHaveLength(2);
+        expect(script.chat_metadata.variables.hidden_dry_run_init).toBe('ready');
+        expect(list.childElementCount).toBe(0);
+    } finally {
+        eventSource.removeListener(event_types.GENERATION_STARTED, onGenStarted);
+        promptManager.renderDebounced.cancel?.();
+        promptManager.tryGenerate = origTryGenerate;
+        promptManager.activeCharacter = origActiveCharacter;
+        script.chat.length = origChatLen;
+        script.characters.length = origCharactersLen;
+        script.setCharacterId(origChid);
+        script.chat_metadata.variables = origVars;
+        if (eventSource.events) {
+            if (savedPromptReady) eventSource.events[event_types.CHAT_COMPLETION_PROMPT_READY] = savedPromptReady;
+            if (savedAfterCombine) eventSource.events[event_types.GENERATE_AFTER_COMBINE_PROMPTS] = savedAfterCombine;
+        }
+    }
+});

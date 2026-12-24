@@ -14,8 +14,8 @@ use tt_domain::models::world_info::codec::{
 };
 use tt_domain::models::world_info::distill::{refresh_entry_derived_fields, sha256_hex};
 use tt_domain::models::world_info::{
-    SelectiveLogic, WorldBookMeta, WorldEntry, WorldEntryCharacterFilter, WorldEntryL1Source,
-    build_book_graph_edges,
+    SelectiveLogic, WorldBookMeta, WorldEntry, WorldEntryCharacterFilter, WorldEntryKeyRef,
+    WorldEntryL1Source, build_book_graph_edges, build_book_mention_edges_for_sources,
 };
 use tt_ports::repositories::world_info_repository::{RawWorldEntryInput, WorldBookReplaceMode};
 
@@ -269,6 +269,10 @@ pub fn read_world_entry_by_key(
 }
 
 struct ExistingEntryPreserved {
+    uid: i64,
+    disabled: bool,
+    keys_json: String,
+    inclusion_group: String,
     content_sha256: String,
     l1_card: String,
     l1_source: String,
@@ -282,21 +286,97 @@ fn read_existing_entry_preserved(
     entry_key: &str,
 ) -> Result<Option<ExistingEntryPreserved>, DomainError> {
     tx.query_row(
-        "SELECT content_sha256, l1_card, l1_source, l1_content_sha256, extra_raw_json
+        "SELECT uid, disabled, keys_json, inclusion_group, content_sha256,
+                l1_card, l1_source, l1_content_sha256, extra_raw_json
          FROM world_entries WHERE book_name = ?1 AND entry_key = ?2",
         params![book_name, entry_key],
         |r| {
             Ok(ExistingEntryPreserved {
-                content_sha256: r.get(0)?,
-                l1_card: r.get(1)?,
-                l1_source: r.get(2)?,
-                l1_content_sha256: r.get(3)?,
-                extra_raw_json: r.get(4)?,
+                uid: r.get(0)?,
+                disabled: r.get::<_, i64>(1)? != 0,
+                keys_json: r.get(2)?,
+                inclusion_group: r.get(3)?,
+                content_sha256: r.get(4)?,
+                l1_card: r.get(5)?,
+                l1_source: r.get(6)?,
+                l1_content_sha256: r.get(7)?,
+                extra_raw_json: r.get(8)?,
             })
         },
     )
     .optional()
     .map_err(|e| map_sqlite_error("Read existing world_entry preserved fields", e))
+}
+
+enum BookEdgeUpdatePlan {
+    None,
+    /// Only active entries' `content` changed (uid, disabled, keys, and inclusion_group unchanged).
+    /// Keyed by `source_uid -> (entry_key, content)`; if two distinct `entry_key`s share a `uid`
+    /// in the same batch, the plan immediately escalates to `FullRebuild`.
+    ContentOnly(BTreeMap<i64, (String, String)>),
+    FullRebuild,
+}
+
+impl BookEdgeUpdatePlan {
+    fn record_entry_change(
+        &mut self,
+        prev_uid: i64,
+        prev_disabled: bool,
+        prev_keys_json: &str,
+        prev_inclusion_group: &str,
+        prev_content_sha256: &str,
+        next: &WorldEntry,
+    ) {
+        if matches!(self, Self::FullRebuild) {
+            return;
+        }
+        let prev_keys: Vec<String> = serde_json::from_str(prev_keys_json).unwrap_or_default();
+        if prev_uid != next.uid
+            || prev_disabled != next.disabled
+            || prev_inclusion_group != next.inclusion_group
+            || prev_keys != next.keys
+        {
+            *self = Self::FullRebuild;
+            return;
+        }
+        if prev_content_sha256 != next.content_sha256 && !next.disabled {
+            match self {
+                Self::None => {
+                    let mut changed = BTreeMap::new();
+                    changed.insert(next.uid, (next.entry_key.clone(), next.content.clone()));
+                    *self = Self::ContentOnly(changed);
+                }
+                Self::ContentOnly(changed) => {
+                    if let Some((existing_key, _)) = changed.get(&next.uid)
+                        && existing_key != &next.entry_key
+                    {
+                        *self = Self::FullRebuild;
+                        return;
+                    }
+                    changed.insert(next.uid, (next.entry_key.clone(), next.content.clone()));
+                }
+                Self::FullRebuild => {}
+            }
+        }
+    }
+
+    fn record_preserved_change(
+        &mut self,
+        prev: Option<&ExistingEntryPreserved>,
+        next: &WorldEntry,
+    ) {
+        match prev {
+            Some(prev) => self.record_entry_change(
+                prev.uid,
+                prev.disabled,
+                &prev.keys_json,
+                &prev.inclusion_group,
+                &prev.content_sha256,
+                next,
+            ),
+            None => *self = Self::FullRebuild,
+        }
+    }
 }
 
 fn json_id_as_string(value: &Value) -> Option<String> {
@@ -617,12 +697,14 @@ pub fn upsert_world_book_from_json_with_revision_in_tx(
     )
     .map_err(|e| map_sqlite_error("Upsert world_books row", e))?;
 
-    // Load existing entries keyed by `entry_key` for O(diff) incremental update and L1 preservation.
-    let mut existing_by_key = HashMap::<String, (String, String, String, String, String)>::new();
+    // Load existing entries keyed by `entry_key` for O(diff) incremental update, L1 preservation,
+    // and graph edge dirty classification.
+    let mut existing_by_key = HashMap::<String, ExistingEntryPreserved>::new();
     if existing_revision.is_some() {
         let mut stmt = tx
             .prepare(
-                "SELECT entry_key, extra_raw_json, content_sha256, l1_card, l1_source, l1_content_sha256
+                "SELECT entry_key, uid, disabled, keys_json, inclusion_group,
+                        extra_raw_json, content_sha256, l1_card, l1_source, l1_content_sha256
                  FROM world_entries WHERE book_name = ?1",
             )
             .map_err(|e| map_sqlite_error("Prepare existing world_entries diff", e))?;
@@ -630,42 +712,57 @@ pub fn upsert_world_book_from_json_with_revision_in_tx(
             .query_map([book_name], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
+                    ExistingEntryPreserved {
+                        uid: r.get(1)?,
+                        disabled: r.get::<_, i64>(2)? != 0,
+                        keys_json: r.get(3)?,
+                        inclusion_group: r.get(4)?,
+                        extra_raw_json: r.get(5)?,
+                        content_sha256: r.get(6)?,
+                        l1_card: r.get(7)?,
+                        l1_source: r.get(8)?,
+                        l1_content_sha256: r.get(9)?,
+                    },
                 ))
             })
             .map_err(|e| map_sqlite_error("Query existing world_entries diff", e))?;
         for row in rows {
-            let (ek, raw, sha, l1, src, l1_sha) =
+            let (ek, preserved) =
                 row.map_err(|e| map_sqlite_error("Read existing world_entries diff", e))?;
-            existing_by_key.insert(ek, (raw, sha, l1, src, l1_sha));
+            existing_by_key.insert(ek, preserved);
         }
     }
 
+    let mut edge_plan = if existing_revision.is_some() {
+        BookEdgeUpdatePlan::None
+    } else {
+        BookEdgeUpdatePlan::FullRebuild
+    };
     let mut incoming_keys = HashSet::<String>::with_capacity(parsed.entries.len());
     for mut entry in parsed.entries {
         incoming_keys.insert(entry.entry_key.clone());
-        if let Some((old_raw, old_sha, old_l1, old_src, old_l1_sha)) =
-            existing_by_key.get(&entry.entry_key)
-        {
-            if old_raw == &entry.extra_raw_json {
+        let prev = existing_by_key.get(&entry.entry_key);
+        if let Some(prev) = prev {
+            if prev.extra_raw_json == entry.extra_raw_json {
                 continue;
             }
             // Preserve user/LLM-authored L1 card when L2 content hash is unchanged.
-            if old_sha == &entry.content_sha256 && old_src != "auto" && !entry.is_short() {
-                entry.l1_card = old_l1.clone();
-                entry.l1_source = WorldEntryL1Source::parse_str(old_src);
-                entry.l1_content_sha256 = old_l1_sha.clone();
+            if prev.content_sha256 == entry.content_sha256
+                && prev.l1_source != "auto"
+                && !entry.is_short()
+            {
+                entry.l1_card = prev.l1_card.clone();
+                entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
+                entry.l1_content_sha256 = prev.l1_content_sha256.clone();
             }
         }
+        edge_plan.record_preserved_change(prev, &entry);
         upsert_world_entry_row_in_tx(tx, &entry)?;
     }
 
     for stale_key in existing_by_key.keys() {
         if !incoming_keys.contains(stale_key) {
+            edge_plan = BookEdgeUpdatePlan::FullRebuild;
             tx.execute(
                 "DELETE FROM world_entries WHERE book_name = ?1 AND entry_key = ?2",
                 params![book_name, stale_key],
@@ -674,7 +771,7 @@ pub fn upsert_world_book_from_json_with_revision_in_tx(
         }
     }
 
-    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+    apply_book_edge_update_plan_in_tx(tx, book_name, edge_plan, updated_at_ms)?;
 
     Ok((incoming_keys.len(), next_revision))
 }
@@ -794,6 +891,117 @@ pub fn rebuild_book_world_edges_in_tx(
         )
         .map_err(|e| map_sqlite_error("Count rebuilt world_edges", e))?;
     Ok(stored.max(0) as usize)
+}
+
+fn apply_book_edge_update_plan_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    plan: BookEdgeUpdatePlan,
+    updated_at_ms: i64,
+) -> Result<usize, DomainError> {
+    match plan {
+        BookEdgeUpdatePlan::None => Ok(0),
+        BookEdgeUpdatePlan::ContentOnly(changed_sources) => {
+            refresh_book_entry_mention_edges_in_tx(tx, book_name, &changed_sources, updated_at_ms)
+        }
+        BookEdgeUpdatePlan::FullRebuild => {
+            rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)
+        }
+    }
+}
+
+fn refresh_book_entry_mention_edges_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    changed_sources: &BTreeMap<i64, (String, String)>,
+    updated_at_ms: i64,
+) -> Result<usize, DomainError> {
+    if changed_sources.is_empty() || !world_edges_table_exists(tx)? {
+        return Ok(0);
+    }
+
+    // Read only `(uid, keys_json)` of active entries in `ORDER BY id ASC` so mention target
+    // ordering matches `build_book_graph_edges` identically without scanning unrelated content.
+    let active_keys: Vec<WorldEntryKeyRef> = query_vec(
+        tx,
+        "SELECT uid, keys_json
+         FROM world_entries
+         WHERE book_name = ?1 AND disabled = 0
+         ORDER BY id ASC",
+        [book_name],
+        |r| {
+            let uid: i64 = r.get(0)?;
+            let keys_json: String = r.get(1)?;
+            let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            Ok(WorldEntryKeyRef { uid, keys })
+        },
+        [
+            "Prepare read active world_entry keys",
+            "Query read active world_entry keys",
+            "Read active world_entry key row",
+        ],
+    )?;
+
+    // `world_entries` only enforces UNIQUE(book_name, entry_key), so multiple active entries
+    // may share a `uid`. If any modified `uid` appears more than once, fall back to a full
+    // book rebuild so sibling entries' `mentions` edges are never dropped.
+    let mut changed_uid_counts = HashMap::<i64, usize>::with_capacity(changed_sources.len());
+    for entry in &active_keys {
+        if changed_sources.contains_key(&entry.uid) {
+            let count = changed_uid_counts.entry(entry.uid).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                return rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms);
+            }
+        }
+    }
+
+    let sources: Vec<(i64, &str)> = changed_sources
+        .iter()
+        .map(|(&uid, (_, content))| (uid, content.as_str()))
+        .collect();
+    let edges = build_book_mention_edges_for_sources(book_name, &active_keys, &sources);
+
+    let mut delete_stmt = tx
+        .prepare_cached(
+            "DELETE FROM world_edges
+             WHERE source_book = ?1 AND source_uid = ?2 AND edge_kind = 'mentions'",
+        )
+        .map_err(|e| map_sqlite_error("Prepare delete stale mention world_edges", e))?;
+    for &source_uid in changed_sources.keys() {
+        delete_stmt
+            .execute(params![book_name, source_uid])
+            .map_err(|e| map_sqlite_error("Delete stale mention world_edges", e))?;
+    }
+    drop(delete_stmt);
+
+    if !edges.is_empty() {
+        let mut insert_stmt = tx
+            .prepare_cached(
+                "INSERT INTO world_edges
+                    (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source_book, source_uid, target_book, target_uid, edge_kind) DO UPDATE SET
+                    weight = MAX(world_edges.weight, excluded.weight),
+                    updated_at_ms = excluded.updated_at_ms",
+            )
+            .map_err(|e| map_sqlite_error("Prepare insert mention world_edge", e))?;
+        for edge in &edges {
+            insert_stmt
+                .execute(params![
+                    edge.source_book,
+                    edge.source_uid,
+                    edge.target_book,
+                    edge.target_uid,
+                    edge.edge_kind,
+                    f64::from(edge.weight),
+                    updated_at_ms,
+                ])
+                .map_err(|e| map_sqlite_error("Insert mention world_edge", e))?;
+        }
+    }
+
+    Ok(edges.len())
 }
 
 /// Inserts or updates a single `WorldEntry` row inside an active transaction.
@@ -1000,6 +1208,11 @@ pub fn upsert_single_entries_with_revision_in_tx(
     let mut key_order = meta.entry_key_order;
     let mut key_set: HashSet<String> = key_order.iter().cloned().collect();
     let mut saved = Vec::with_capacity(entries.len());
+    let mut edge_plan = if had_existing_book {
+        BookEdgeUpdatePlan::None
+    } else {
+        BookEdgeUpdatePlan::FullRebuild
+    };
 
     for mut entry in entries {
         entry.book_name = book_name.to_owned();
@@ -1007,29 +1220,32 @@ pub fn upsert_single_entries_with_revision_in_tx(
             entry.entry_key = entry.uid.to_string();
         }
         entry.updated_at_ms = updated_at_ms;
-        // Preserve existing user/LLM-authored L1 card when content is unchanged, and backfill
-        // `extra_raw_json` when an IPC roundtrip omitted it so unknown ST fields stay lossless.
+        // Preserve existing user/LLM-authored L1 card when content is unchanged, backfill
+        // `extra_raw_json` when an IPC roundtrip omitted it, and detect graph-relevant changes.
         let caller_explicit_l1 =
             entry.l1_source != WorldEntryL1Source::Auto && !entry.l1_card.trim().is_empty();
         let needs_extra_raw_backfill = entry.extra_raw_json.trim().is_empty();
-        if had_existing_book
-            && (!caller_explicit_l1 || needs_extra_raw_backfill)
-            && let Some(prev) = read_existing_entry_preserved(tx, book_name, &entry.entry_key)?
-        {
-            if needs_extra_raw_backfill && !prev.extra_raw_json.trim().is_empty() {
-                entry.extra_raw_json = prev.extra_raw_json;
+        let prev = if had_existing_book {
+            read_existing_entry_preserved(tx, book_name, &entry.entry_key)?
+        } else {
+            None
+        };
+        if let Some(prev_row) = prev.as_ref() {
+            if needs_extra_raw_backfill && !prev_row.extra_raw_json.trim().is_empty() {
+                entry.extra_raw_json = prev_row.extra_raw_json.clone();
             }
             if !caller_explicit_l1
-                && prev.content_sha256 == sha256_hex(&entry.content)
-                && prev.l1_source != "auto"
-                && !prev.l1_card.trim().is_empty()
+                && prev_row.content_sha256 == sha256_hex(&entry.content)
+                && prev_row.l1_source != "auto"
+                && !prev_row.l1_card.trim().is_empty()
             {
-                entry.l1_card = prev.l1_card;
-                entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
-                entry.l1_content_sha256 = prev.l1_content_sha256;
+                entry.l1_card = prev_row.l1_card.clone();
+                entry.l1_source = WorldEntryL1Source::parse_str(&prev_row.l1_source);
+                entry.l1_content_sha256 = prev_row.l1_content_sha256.clone();
             }
         }
         refresh_entry_derived_fields(&mut entry, true);
+        edge_plan.record_preserved_change(prev.as_ref(), &entry);
         sync_entry_fields_into_extra_raw(&mut entry)?;
         upsert_world_entry_row_in_tx(tx, &entry)?;
         if key_set.insert(entry.entry_key.clone()) {
@@ -1056,7 +1272,7 @@ pub fn upsert_single_entries_with_revision_in_tx(
     )
     .map_err(|e| map_sqlite_error("Update world_books after entry upsert", e))?;
 
-    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+    apply_book_edge_update_plan_in_tx(tx, book_name, edge_plan, updated_at_ms)?;
 
     Ok((saved, next_revision))
 }
@@ -1142,19 +1358,29 @@ pub fn upsert_raw_entries_with_revision_in_tx(
     let mut key_order = meta.entry_key_order;
     let mut key_set: HashSet<String> = key_order.iter().cloned().collect();
     let mut saved = Vec::with_capacity(parsed_entries.len());
+    let mut edge_plan = if had_existing_book {
+        BookEdgeUpdatePlan::None
+    } else {
+        BookEdgeUpdatePlan::FullRebuild
+    };
 
     for mut entry in parsed_entries {
-        if had_existing_book
-            && let Some(prev) = read_existing_entry_preserved(tx, book_name, &entry.entry_key)?
-            && prev.content_sha256 == entry.content_sha256
-            && prev.l1_source != "auto"
-            && !prev.l1_card.trim().is_empty()
+        let prev = if had_existing_book {
+            read_existing_entry_preserved(tx, book_name, &entry.entry_key)?
+        } else {
+            None
+        };
+        if let Some(prev_row) = prev.as_ref()
+            && prev_row.content_sha256 == entry.content_sha256
+            && prev_row.l1_source != "auto"
+            && !prev_row.l1_card.trim().is_empty()
             && !entry.is_short()
         {
-            entry.l1_card = prev.l1_card;
-            entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
-            entry.l1_content_sha256 = prev.l1_content_sha256;
+            entry.l1_card = prev_row.l1_card.clone();
+            entry.l1_source = WorldEntryL1Source::parse_str(&prev_row.l1_source);
+            entry.l1_content_sha256 = prev_row.l1_content_sha256.clone();
         }
+        edge_plan.record_preserved_change(prev.as_ref(), &entry);
         upsert_world_entry_row_in_tx(tx, &entry)?;
         if key_set.insert(entry.entry_key.clone()) {
             key_order.push(entry.entry_key.clone());
@@ -1189,7 +1415,7 @@ pub fn upsert_raw_entries_with_revision_in_tx(
     )
     .map_err(|e| map_sqlite_error("Update world_books after raw entry upsert", e))?;
 
-    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+    apply_book_edge_update_plan_in_tx(tx, book_name, edge_plan, updated_at_ms)?;
 
     Ok((saved, next_revision))
 }
@@ -1779,5 +2005,280 @@ mod tests {
         assert!(no_orig_after.get("originalData").is_none());
         assert!(no_orig_after["entries"].get("17").is_none());
         assert_eq!(no_orig_after["entries"]["18"]["content"], "plain-18");
+    }
+
+    #[test]
+    fn incremental_world_edge_updates_stay_exact_across_metadata_content_and_topology_edits() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let read_stored_edges =
+            |tx: &Transaction<'_>| -> Result<Vec<(i64, i64, String)>, DomainError> {
+                query_vec(
+                    tx,
+                    "SELECT source_uid, target_uid, edge_kind
+                 FROM world_edges
+                 WHERE source_book = 'EdgeBook'
+                 ORDER BY source_uid ASC, target_uid ASC, edge_kind ASC",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ["prep", "query", "read"],
+                )
+            };
+        let expected_edges =
+            |tx: &Transaction<'_>| -> Result<Vec<(i64, i64, String)>, DomainError> {
+                let entries = read_world_entries_for_book(tx, "EdgeBook")?;
+                let mut edges: Vec<(i64, i64, String)> = build_book_graph_edges(&entries)
+                    .into_iter()
+                    .map(|e| (e.source_uid, e.target_uid, e.edge_kind))
+                    .collect();
+                edges.sort();
+                Ok(edges)
+            };
+
+        // 1. Seed initial book with shared_key, same_group, and mentions edges.
+        let rev1 = library
+            .with_tx(|tx| {
+                let mut e1 = WorldEntry::new_default("EdgeBook", 1, 100);
+                e1.keys = vec!["shared".to_owned(), "alpha".to_owned()];
+                e1.inclusion_group = "grp".to_owned();
+                e1.content = "Talks about beta_key.".to_owned();
+
+                let mut e2 = WorldEntry::new_default("EdgeBook", 2, 100);
+                e2.keys = vec!["shared".to_owned(), "beta_key".to_owned()];
+                e2.inclusion_group = "grp".to_owned();
+                e2.content = "Plain body.".to_owned();
+
+                let mut e3 = WorldEntry::new_default("EdgeBook", 3, 100);
+                e3.keys = vec!["gamma_key".to_owned()];
+                e3.content = "Plain body.".to_owned();
+
+                let (_, rev) = upsert_single_entries_with_revision_in_tx(
+                    tx,
+                    "EdgeBook",
+                    vec![e1, e2, e3],
+                    100,
+                    Some(0),
+                )?;
+                assert_eq!(read_stored_edges(tx)?, expected_edges(tx)?);
+                Ok(rev)
+            })
+            .expect("seed EdgeBook");
+
+        // 2. Non-graph metadata edit (comment only): skips rebuild and keeps exact edges.
+        let rev2 = library
+            .with_tx(|tx| {
+                let (_, rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "EdgeBook",
+                    vec![RawWorldEntryInput {
+                        entry_key: "1".to_owned(),
+                        raw_entry: json!({
+                            "uid": 1,
+                            "comment": "Renamed Title Only",
+                            "key": ["shared", "alpha"],
+                            "group": "grp",
+                            "content": "Talks about beta_key.",
+                            "disable": false
+                        }),
+                    }],
+                    None,
+                    200,
+                    Some(rev1),
+                )?;
+                assert_eq!(read_stored_edges(tx)?, expected_edges(tx)?);
+                Ok(rev)
+            })
+            .expect("title-only upsert");
+
+        // 3. Content-only edit: removes stale mention (1 -> 2), adds new mention (1 -> 3),
+        //    preserves shared_key and same_group edges identically to full rebuild.
+        let rev3 = library
+            .with_tx(|tx| {
+                let (_, rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "EdgeBook",
+                    vec![RawWorldEntryInput {
+                        entry_key: "1".to_owned(),
+                        raw_entry: json!({
+                            "uid": 1,
+                            "comment": "Renamed Title Only",
+                            "key": ["shared", "alpha"],
+                            "group": "grp",
+                            "content": "Now references gamma_key instead.",
+                            "disable": false
+                        }),
+                    }],
+                    None,
+                    300,
+                    Some(rev2),
+                )?;
+                let stored = read_stored_edges(tx)?;
+                assert_eq!(stored, expected_edges(tx)?);
+                assert!(stored.iter().any(|e| *e == (1, 3, "mentions".to_owned())));
+                assert!(!stored.iter().any(|e| *e == (1, 2, "mentions".to_owned())));
+                assert!(stored.iter().any(|e| *e == (1, 2, "shared_key".to_owned())));
+                assert!(stored.iter().any(|e| *e == (1, 2, "same_group".to_owned())));
+                Ok(rev)
+            })
+            .expect("content-only upsert");
+
+        // 4. Topology edit (disabling entry 3): escalates to full rebuild and prunes 1 -> 3.
+        library
+            .with_tx(|tx| {
+                let (_, _rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "EdgeBook",
+                    vec![RawWorldEntryInput {
+                        entry_key: "3".to_owned(),
+                        raw_entry: json!({
+                            "uid": 3,
+                            "key": ["gamma_key"],
+                            "content": "Plain body.",
+                            "disable": true
+                        }),
+                    }],
+                    None,
+                    400,
+                    Some(rev3),
+                )?;
+                let stored = read_stored_edges(tx)?;
+                assert_eq!(stored, expected_edges(tx)?);
+                assert!(!stored.iter().any(|e| e.1 == 3));
+                Ok(())
+            })
+            .expect("topology edit upsert");
+    }
+
+    #[test]
+    fn duplicate_uid_content_edits_preserve_sibling_mentions_and_match_full_graph() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let read_stored_edges =
+            |tx: &Transaction<'_>| -> Result<Vec<(i64, i64, String)>, DomainError> {
+                query_vec(
+                    tx,
+                    "SELECT source_uid, target_uid, edge_kind
+                     FROM world_edges
+                     WHERE source_book = 'DupUidBook'
+                     ORDER BY source_uid ASC, target_uid ASC, edge_kind ASC",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ["prep", "query", "read"],
+                )
+            };
+        let expected_edges =
+            |tx: &Transaction<'_>| -> Result<Vec<(i64, i64, String)>, DomainError> {
+                let entries = read_world_entries_for_book(tx, "DupUidBook")?;
+                let mut edges: Vec<(i64, i64, String)> = build_book_graph_edges(&entries)
+                    .into_iter()
+                    .map(|e| (e.source_uid, e.target_uid, e.edge_kind))
+                    .collect();
+                edges.sort();
+                Ok(edges)
+            };
+
+        let rev1 = library
+            .with_tx(|tx| {
+                let mut a = WorldEntry::new_default("DupUidBook", 1, 100);
+                a.entry_key = "dup_a".to_owned();
+                a.keys = vec!["alpha".to_owned()];
+                a.content = "Mentions target_two.".to_owned();
+
+                let mut b = WorldEntry::new_default("DupUidBook", 1, 100);
+                b.entry_key = "dup_b".to_owned();
+                b.keys = vec!["beta".to_owned()];
+                b.content = "Mentions target_three.".to_owned();
+
+                let mut t2 = WorldEntry::new_default("DupUidBook", 2, 100);
+                t2.keys = vec!["target_two".to_owned()];
+                let mut t3 = WorldEntry::new_default("DupUidBook", 3, 100);
+                t3.keys = vec!["target_three".to_owned()];
+                let mut t4 = WorldEntry::new_default("DupUidBook", 4, 100);
+                t4.keys = vec!["target_four".to_owned()];
+
+                let (_, rev) = upsert_single_entries_with_revision_in_tx(
+                    tx,
+                    "DupUidBook",
+                    vec![a, b, t2, t3, t4],
+                    100,
+                    Some(0),
+                )?;
+                assert_eq!(read_stored_edges(tx)?, expected_edges(tx)?);
+                Ok(rev)
+            })
+            .expect("seed duplicate uid book");
+
+        // 1. Edit only `dup_a`'s content: sibling `dup_b`'s mention (1 -> 3) must survive.
+        let rev2 = library
+            .with_tx(|tx| {
+                let (_, rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "DupUidBook",
+                    vec![RawWorldEntryInput {
+                        entry_key: "dup_a".to_owned(),
+                        raw_entry: json!({
+                            "uid": 1,
+                            "key": ["alpha"],
+                            "content": "Now mentions target_four.",
+                            "disable": false
+                        }),
+                    }],
+                    None,
+                    200,
+                    Some(rev1),
+                )?;
+                let stored = read_stored_edges(tx)?;
+                assert_eq!(stored, expected_edges(tx)?);
+                assert!(stored.iter().any(|e| *e == (1, 3, "mentions".to_owned())));
+                assert!(stored.iter().any(|e| *e == (1, 4, "mentions".to_owned())));
+                assert!(!stored.iter().any(|e| *e == (1, 2, "mentions".to_owned())));
+                Ok(rev)
+            })
+            .expect("single sibling content edit");
+
+        // 2. Edit both `dup_a` and `dup_b` in the same batch: neither entry's mentions may be lost.
+        library
+            .with_tx(|tx| {
+                let (_, _rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "DupUidBook",
+                    vec![
+                        RawWorldEntryInput {
+                            entry_key: "dup_a".to_owned(),
+                            raw_entry: json!({
+                                "uid": 1,
+                                "key": ["alpha"],
+                                "content": "Back to target_two.",
+                                "disable": false
+                            }),
+                        },
+                        RawWorldEntryInput {
+                            entry_key: "dup_b".to_owned(),
+                            raw_entry: json!({
+                                "uid": 1,
+                                "key": ["beta"],
+                                "content": "Also mentions target_four.",
+                                "disable": false
+                            }),
+                        },
+                    ],
+                    None,
+                    300,
+                    Some(rev2),
+                )?;
+                let stored = read_stored_edges(tx)?;
+                assert_eq!(stored, expected_edges(tx)?);
+                assert!(stored.iter().any(|e| *e == (1, 2, "mentions".to_owned())));
+                assert!(stored.iter().any(|e| *e == (1, 4, "mentions".to_owned())));
+                assert!(!stored.iter().any(|e| *e == (1, 3, "mentions".to_owned())));
+                Ok(())
+            })
+            .expect("batch duplicate uid content edit");
     }
 }

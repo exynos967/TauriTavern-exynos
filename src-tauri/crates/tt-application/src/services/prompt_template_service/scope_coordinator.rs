@@ -297,7 +297,7 @@ pub async fn resolve_canonical_openai_preset_name(
         return Ok(Some(explicit.to_string()));
     }
     if let Some(repo) = settings_repository {
-        let stored = match repo.load_user_settings().await {
+        let stored = match repo.load_shared_user_settings().await {
             Ok(stored) => stored,
             Err(DomainError::NotFound(_)) => {
                 return Ok(fallback_default.then(|| "Default".to_string()));

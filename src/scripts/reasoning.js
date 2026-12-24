@@ -1,7 +1,7 @@
 import {
     moment,
 } from '../lib.js';
-import { chat, closeMessageEditor, createStreamingMessageFormatter, event_types, eventSource, getChatScrollTop, main_api, messageFormatting, offsetChatScrollTop, saveChatConditional, saveChatDebounced, saveSettingsDebounced, setChatScrollTop, substituteParams, syncChatSurfaceProjectionHold, syncMesToSwipe, updateMessageBlock } from '../script.js';
+import { chat, closeMessageEditor, createStreamingBlockPlanFormatter, event_types, eventSource, getChatScrollTop, main_api, messageFormatting, offsetChatScrollTop, saveChatConditional, saveChatDebounced, saveSettingsDebounced, setChatScrollTop, substituteParams, syncChatSurfaceProjectionHold, syncMesToSwipe, updateMessageBlock } from '../script.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { getCurrentLocale, t, translate } from './i18n.js';
 import { macros, MacroCategory } from './macros/macro-system.js';
@@ -356,7 +356,7 @@ export class ReasoningHandler {
     #isParsingReasoning = false;
     /** @type {number?} When reasoning is being parsed manually, and the reasoning has ended, this will be the index at which the actual messages starts */
     #parsingReasoningMesStartIndex = null;
-    /** @type {{ format: ReturnType<typeof createStreamingMessageFormatter>, content: ReturnType<typeof createBlockContent> } | null} */
+    /** @type {{ format: ReturnType<typeof createStreamingBlockPlanFormatter>, content: ReturnType<typeof createBlockContent> } | null} */
     #stream = null;
     /** @type {string?} The reasoning text the content element last received whole */
     #writtenText = null;
@@ -679,9 +679,9 @@ export class ReasoningHandler {
             const wasLazy = this.messageReasoningDetailsDom.dataset.ttReasoningLazy === 'true';
             setDatasetPropertyIfChanged(this.messageReasoningDetailsDom, 'ttReasoningLazy', null);
             if (this.state === ReasoningState.Thinking && !final) {
-                this.#stream ??= { format: createStreamingMessageFormatter(), content: createBlockContent() };
-                const blocks = this.#stream.format(reasoningText, '', false, false, messageId, {}, true);
-                this.#stream.content.prepare(this.messageReasoningContentDom, blocks, { fadeIn: power_user.stream_fade_in })?.commit();
+                this.#stream ??= { format: createStreamingBlockPlanFormatter(), content: createBlockContent() };
+                const plan = this.#stream.format(reasoningText, '', false, false, messageId, {}, true);
+                this.#stream.content.preparePlan(this.messageReasoningContentDom, plan, { fadeIn: power_user.stream_fade_in })?.commit();
                 this.#writtenText = null;
             } else if (final || wasLazy || reasoningText !== this.#writtenText) {
                 const displayReasoning = preparedReasoning
@@ -722,20 +722,23 @@ export class ReasoningHandler {
         // Make sure we reset dom elements if we are checking for a different message (shouldn't happen, but be sure)
         if (this.messageDom !== null && this.messageDom.getAttribute('mesid') !== messageId.toString()) {
             this.messageDom = null;
+            this.messageReasoningDetailsDom = null;
+            this.messageReasoningContentDom = null;
+            this.messageReasoningHeaderDom = null;
         }
 
-        // Cache the DOM elements once
+        // Cache the DOM elements once (re-query child refs if replaced inside messageDom)
         if (this.messageDom === null) {
             this.messageDom = document.querySelector(`#chat .mes[mesid="${messageId}"]`);
             if (this.messageDom === null) throw new Error('message dom does not exist');
         }
-        if (this.messageReasoningDetailsDom === null) {
+        if (this.messageReasoningDetailsDom === null || !this.messageDom.contains(this.messageReasoningDetailsDom)) {
             this.messageReasoningDetailsDom = this.messageDom.querySelector('.mes_reasoning_details');
         }
-        if (this.messageReasoningContentDom === null) {
+        if (this.messageReasoningContentDom === null || !this.messageDom.contains(this.messageReasoningContentDom)) {
             this.messageReasoningContentDom = this.messageDom.querySelector('.mes_reasoning');
         }
-        if (this.messageReasoningHeaderDom === null) {
+        if (this.messageReasoningHeaderDom === null || !this.messageDom.contains(this.messageReasoningHeaderDom)) {
             this.messageReasoningHeaderDom = this.messageDom.querySelector('.mes_reasoning_header_title');
         }
     }

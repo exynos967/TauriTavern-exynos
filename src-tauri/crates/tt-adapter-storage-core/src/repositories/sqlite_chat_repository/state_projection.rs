@@ -381,35 +381,59 @@ impl SqliteChatRepository {
         let mut last = parse(&raw)?;
         let swipe = last["swipe_id"].as_u64().unwrap_or(0) as usize;
         let mut pointer = extract_message_state_id(&last);
-        if pointer.is_none() {
-            // Walk backwards only over rows whose raw JSON mentions a state pointer and stop on the
-            // first valid active-swipe match, avoiding full-chat JSON deserialization.
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT raw_json FROM chat_messages
-                     WHERE chat_id = ?1 AND msg_idx < ?2
-                       AND (INSTR(raw_json, 'stateId') > 0 OR INSTR(raw_json, 'persistStateId') > 0)
-                     ORDER BY msg_idx DESC",
+        let (effective, projected) = if pointer.is_none() {
+            // O(1) primary-key prefix lookup on `chat_state_versions(workspace_key, state_id)`.
+            // When this chat workspace has never committed any state version, `load(sid)` is
+            // guaranteed to return `None`, so skip the `INSTR(raw_json, ...)` scan over history.
+            let has_workspace_state_versions: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_state_versions WHERE workspace_key = ?1)",
+                    [&workspace],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
                 )
-                .map_err(|e| map_sqlite_error("Prepare active chat state pointer scan", e))?;
-            let rows = stmt
-                .query_map(params![id, index_i64], |row| row.get::<_, String>(0))
-                .map_err(|e| map_sqlite_error("Scan active chat state pointers", e))?;
-            for row in rows {
-                let record = row.map_err(|e| map_sqlite_error("Read chat branch pointer", e))?;
-                let parsed = parse(&record)?;
-                if let Some(sid) = extract_message_state_id(&parsed) {
-                    pointer = Some(sid);
-                    break;
+                .map_err(|e| map_sqlite_error("Check workspace chat state versions", e))?;
+            if has_workspace_state_versions {
+                // Walk backwards only over rows whose raw JSON mentions a state pointer and stop
+                // on the first valid active-swipe match, avoiding full-chat JSON deserialization.
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT raw_json FROM chat_messages
+                         WHERE chat_id = ?1 AND msg_idx < ?2
+                           AND (INSTR(raw_json, 'stateId') > 0 OR INSTR(raw_json, 'persistStateId') > 0)
+                         ORDER BY msg_idx DESC",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare active chat state pointer scan", e))?;
+                let rows = stmt
+                    .query_map(params![id, index_i64], |row| row.get::<_, String>(0))
+                    .map_err(|e| map_sqlite_error("Scan active chat state pointers", e))?;
+                for row in rows {
+                    let record =
+                        row.map_err(|e| map_sqlite_error("Read chat branch pointer", e))?;
+                    let parsed = parse(&record)?;
+                    if let Some(sid) = extract_message_state_id(&parsed) {
+                        pointer = Some(sid);
+                        break;
+                    }
                 }
+                let effective = pointer.as_deref().map(load).transpose()?.flatten();
+                let projected = watermark
+                    .filter(|id| Some(*id) != pointer.as_deref())
+                    .map(load)
+                    .transpose()?
+                    .flatten();
+                (effective, projected)
+            } else {
+                (None, None)
             }
-        }
-        let effective = pointer.as_deref().map(load).transpose()?.flatten();
-        let projected = watermark
-            .filter(|id| Some(*id) != pointer.as_deref())
-            .map(load)
-            .transpose()?
-            .flatten();
+        } else {
+            let effective = pointer.as_deref().map(load).transpose()?.flatten();
+            let projected = watermark
+                .filter(|id| Some(*id) != pointer.as_deref())
+                .map(load)
+                .transpose()?
+                .flatten();
+            (effective, projected)
+        };
         let vars = meta.get("variables").and_then(Value::as_object);
         let vars_edited = chat_variables_edited(vars, projected.as_ref(), effective.as_ref());
         // Count effective timed WorldInfo scan messages in SQL only when timed WorldInfo metadata

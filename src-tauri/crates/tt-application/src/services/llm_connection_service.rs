@@ -369,12 +369,8 @@ impl LlmConnectionService {
             }
             LlmConnectionReverseProxy::Preset { preset } => preset.trim(),
         };
-        let settings = self
-            .settings_repository
-            .load_user_settings()
-            .await?
-            .settings;
-        let proxies: Option<Value> = settings.get(&["proxies"]).map_err(|error| {
+        let stored = self.settings_repository.load_shared_user_settings().await?;
+        let proxies: Option<Value> = stored.settings.get(&["proxies"]).map_err(|error| {
             ApplicationError::ValidationError(format!("Invalid settings proxies: {error}"))
         })?;
         let saved = proxies

@@ -65,8 +65,16 @@ export function requireSillyTavernContext(): unknown {
 }
 
 /** The user's streaming FPS setting, which paces every streaming preview. */
+let cachedContextGetter: unknown = null;
+let cachedPowerUserSettings: { streaming_fps: unknown } | null = null;
+
 export function readStreamingFps(): unknown {
-    return (requireSillyTavernContext() as { powerUserSettings: { streaming_fps: unknown } }).powerUserSettings.streaming_fps;
+    const getter = (window as { SillyTavern?: { getContext?: unknown } }).SillyTavern?.getContext;
+    if (cachedPowerUserSettings === null || getter !== cachedContextGetter) {
+        cachedContextGetter = getter;
+        cachedPowerUserSettings = (requireSillyTavernContext() as { powerUserSettings: { streaming_fps: unknown } }).powerUserSettings;
+    }
+    return cachedPowerUserSettings.streaming_fps;
 }
 
 export async function confirmAction(message: string): Promise<boolean> {

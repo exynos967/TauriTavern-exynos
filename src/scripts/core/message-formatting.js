@@ -24,11 +24,12 @@ import {
     extractTopLevelFencedCodeBlocks,
     restoreFencedCodePlaceholders,
     sanitizeMessageHtml,
+    sanitizeMessageHtmlToFragment,
     wrapDialogueQuotesLinear,
 } from '../tauri/message/linear-pipeline.js';
 import { createBlockContent } from '../tauri/message/block-content.js';
-import { splitMessageBlocks } from '../tauri/message/message-blocks.js';
-import { writeStreamingMesText } from '../tauri/message/mes-text-write.js';
+import { splitLooseListBlock, splitMessageBlocks, splitStreamingMessageBlocks } from '../tauri/message/message-blocks.js';
+import { writeStreamingMesTextPlan } from '../tauri/message/mes-text-write.js';
 import { getCodeHighlightCoordinator } from '../tauri/perf/code-highlight-coordinator.js';
 
 /**
@@ -285,12 +286,12 @@ function getCharacterNamePrefixRegex(chName) {
 }
 
 /**
- * @param {MessageFormattingInput | null} input
+ * Runs the pre-sanitization half of message formatting (hooks, code fence shielding, markdown,
+ * dialogue quote wrapping, character name stripping) so string and DOM-fragment outputs share one pipeline.
+ * @param {MessageFormattingInput} input
  * @param {string} [mes]
- * @returns {string}
  */
-function finishMessageFormatting(input, mes = input?.text) {
-    if (!input) return '';
+function runPreSanitizeFormatting(input, mes = input.text) {
     const rt = getScriptRuntime();
     let text = mes ?? input.text;
     const { ch_name, isSystem, isUser } = input.context;
@@ -371,7 +372,18 @@ function finishMessageFormatting(input, mes = input?.text) {
         ? { ...DEFAULT_MESSAGE_SANITIZE_CONFIG, ...sanitizerOverrides }
         : DEFAULT_MESSAGE_SANITIZE_CONFIG;
     text = encodeStyleTags(text);
-    text = sanitizeMessageHtml(text, /** @type {any} */ (config));
+    return { text, config, shieldedCodeBlocks };
+}
+
+/**
+ * @param {MessageFormattingInput | null} input
+ * @param {string} [mes]
+ * @returns {string}
+ */
+function finishMessageFormatting(input, mes = input?.text) {
+    if (!input) return '';
+    const { text: encoded, config, shieldedCodeBlocks } = runPreSanitizeFormatting(input, mes);
+    let text = sanitizeMessageHtml(encoded, /** @type {any} */ (config));
     text = decodeStyleTags(text, { prefix: '.mes_text ' });
 
     if (shieldedCodeBlocks.length > 0) {
@@ -379,6 +391,54 @@ function finishMessageFormatting(input, mes = input?.text) {
     }
 
     return text;
+}
+
+/**
+ * Formats one streaming block directly to a sanitized DocumentFragment when possible, avoiding the
+ * `container.innerHTML` serialize + re-parse roundtrip. Falls back to an HTML string when fast-path
+ * prose, style decoding, or fenced code restoration applies.
+ * @param {MessageFormattingInput} input
+ * @param {string} mes
+ * @returns {{ html: string | null; fragment: DocumentFragment | null }}
+ */
+function finishStreamingBlockOutput(input, mes) {
+    const { text: encoded, config, shieldedCodeBlocks } = runPreSanitizeFormatting(input, mes);
+    if (shieldedCodeBlocks.length === 0 && !encoded.includes('<custom-style>')) {
+        const fragment = sanitizeMessageHtmlToFragment(encoded, /** @type {any} */ (config));
+        if (fragment) {
+            return { html: null, fragment };
+        }
+    }
+    let text = sanitizeMessageHtml(encoded, /** @type {any} */ (config));
+    text = decodeStyleTags(text, { prefix: '.mes_text ' });
+    if (shieldedCodeBlocks.length > 0) {
+        text = restoreFencedCodePlaceholders(text, shieldedCodeBlocks, { prefixClasses: true });
+    }
+    return { html: text, fragment: null };
+}
+
+/**
+ * Verifies that `headHtml` ends with the exact closing tags automatically inserted for `openTags`
+ * in reverse nesting order, splitting it into `{ openPrefixHtml, closeSuffixHtml }`.
+ * Returns `null` if sanitization altered the wrapper structure so callers safely fall back.
+ * @param {string} headHtml
+ * @param {string[]} openTags
+ */
+function splitSanitizedOpenContainer(headHtml, openTags) {
+    let cursor = headHtml.length;
+    for (let i = openTags.length - 1; i >= 0; i--) {
+        const closing = `</${openTags[i]}>`;
+        if (cursor < closing.length || !headHtml.endsWith(closing, cursor)) {
+            return null;
+        }
+        cursor -= closing.length;
+    }
+    return {
+        headHtml,
+        openPrefixHtml: headHtml.slice(0, cursor),
+        closeSuffixHtml: headHtml.slice(cursor),
+        openTags,
+    };
 }
 
 /**
@@ -409,6 +469,42 @@ function getMessageFormattingSpans(text) {
 }
 
 /**
+ * Formats a loose single-line list item body into `<li><p>...</p></li>` when Showdown produces
+ * a single paragraph matching loose-list parity; returns `null` to trigger whole-block fallback.
+ * @param {MessageFormattingInput} input
+ * @param {string} body
+ * @returns {string | null}
+ */
+function formatLooseListItemHtml(input, body) {
+    const inner = finishMessageFormatting(input, body);
+    if (!inner.startsWith('<p>') || !inner.endsWith('</p>') || inner.indexOf('</p>') !== inner.length - 4) {
+        return null;
+    }
+    return `<li>${inner}</li>`;
+}
+
+/**
+ * Checks whether a block is safe to split as a loose list under current formatting settings.
+ * @param {MessageFormattingInput} input
+ * @param {string} block
+ * @param {Array<[number, number]>} spans
+ */
+function trySplitLooseListForStreaming(input, block, spans) {
+    if (input.context.isSystem || power_user.encode_tags || spans.length > 0) {
+        return null;
+    }
+    const reasoningPrefix = power_user.reasoning.prefix?.trim();
+    if (reasoningPrefix && block.includes(reasoningPrefix)) {
+        return null;
+    }
+    const reasoningSuffix = power_user.reasoning.suffix?.trim();
+    if (reasoningSuffix && block.includes(reasoningSuffix)) {
+        return null;
+    }
+    return splitLooseListBlock(block);
+}
+
+/**
  * Formats successive versions of one streaming message as top-level blocks. Joined by line breaks, the blocks are the
  * message's messageFormatting HTML, except that showdown numbers repeated heading ids per block. An unchanged block
  * keeps its HTML. Display hooks receive whole messages, so with any registered the message is one block.
@@ -421,6 +517,10 @@ export function createStreamingMessageFormatter() {
     let lastBlocks = [];
     /** @type {Map<string, string>} */
     let held = new Map();
+    /** @type {Map<string, string | null>} */
+    let heldListItems = new Map();
+    /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
+    let heldContainers = new Map();
     return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
         if (mes === lastMes) {
             return lastBlocks;
@@ -428,32 +528,276 @@ export function createStreamingMessageFormatter() {
         const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
         const text = input?.regex ? getRegexedString(input.text, input.regex.placement, input.regex.params) : input?.text;
         const resolvedText = text ?? '';
-        const blocks = !input ? []
-            : MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_REGEX) || MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN)
-                ? [resolvedText]
-                : splitMessageBlocks(resolvedText, getMessageFormattingSpans(resolvedText));
+        const hasHooks = MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_REGEX)
+            || MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN);
+        const hasOverrides = Boolean(input && hasOwnKeys(input.sanitizerOverrides));
+        if (!input) {
+            lastBlocks = [];
+            held = new Map();
+            heldListItems = new Map();
+            heldContainers = new Map();
+            lastMes = mes;
+            return lastBlocks;
+        }
+        if (hasHooks || hasOverrides) {
+            const blocks = hasHooks ? [resolvedText] : splitMessageBlocks(resolvedText, getMessageFormattingSpans(resolvedText));
+            /** @type {Map<string, string>} */
+            const next = new Map();
+            lastBlocks = blocks.map(block => {
+                const html = held.get(block) ?? finishMessageFormatting(input, block);
+                next.set(block, html);
+                return html;
+            });
+            held = next;
+            heldListItems = new Map();
+            heldContainers = new Map();
+            lastMes = mes;
+            return lastBlocks;
+        }
+
+        const spans = getMessageFormattingSpans(resolvedText);
+        const split = splitStreamingMessageBlocks(resolvedText, spans);
         /** @type {Map<string, string>} */
         const next = new Map();
-        lastBlocks = blocks.map(block => {
-            const html = held.get(block) ?? finishMessageFormatting(input, block);
+        /** @type {Map<string, string | null>} */
+        const nextListItems = new Map();
+        /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
+        const nextContainers = new Map();
+
+        /** @param {string} block */
+        const formatTopBlock = (block) => {
+            const cached = held.get(block);
+            if (cached !== undefined) {
+                next.set(block, cached);
+                return cached;
+            }
+            const looseList = trySplitLooseListForStreaming(input, block, spans);
+            if (looseList) {
+                /** @type {string[]} */
+                const itemHtmls = [];
+                let allOk = true;
+                for (const item of looseList.items) {
+                    let li = heldListItems.get(item);
+                    if (li === undefined) {
+                        li = formatLooseListItemHtml(input, item);
+                    }
+                    nextListItems.set(item, li);
+                    if (li === null) {
+                        allOk = false;
+                        break;
+                    }
+                    itemHtmls.push(li);
+                }
+                if (allOk) {
+                    const openTag = looseList.listTag === 'ol' && looseList.startNum !== null && looseList.startNum !== 1
+                        ? `<ol start="${looseList.startNum}">`
+                        : `<${looseList.listTag}>`;
+                    const html = `${openTag}\n${itemHtmls.join('\n')}\n</${looseList.listTag}>`;
+                    next.set(block, html);
+                    return html;
+                }
+            }
+            const html = finishMessageFormatting(input, block);
             next.set(block, html);
             return html;
-        });
+        };
+
+        const result = split.blocks.map(formatTopBlock);
+
+        if (split.openContainer) {
+            const { whole, head, openTags, children } = split.openContainer;
+            const headKey = `${openTags.join('/')}\0${head}`;
+            let parsedHead = heldContainers.get(headKey);
+            if (parsedHead === undefined) {
+                parsedHead = splitSanitizedOpenContainer(finishMessageFormatting(input, head), openTags);
+            }
+            nextContainers.set(headKey, parsedHead);
+            if (parsedHead) {
+                const childHtmls = children.map(child => {
+                    const html = held.get(child) ?? finishMessageFormatting(input, child);
+                    next.set(child, html);
+                    return html;
+                });
+                result.push(`${parsedHead.openPrefixHtml}\n${childHtmls.join('\n')}${parsedHead.closeSuffixHtml}`);
+            } else {
+                const html = held.get(whole) ?? finishMessageFormatting(input, whole);
+                next.set(whole, html);
+                result.push(html);
+            }
+        }
+
         held = next;
+        heldListItems = nextListItems;
+        heldContainers = nextContainers;
+        lastBlocks = result;
         lastMes = mes;
         return lastBlocks;
     };
 }
 
 /**
+ * Formats successive versions of one streaming message (body or reasoning) into a structured
+ * incremental block plan supporting open HTML flow containers, loose lists, and single-parse
+ * sanitized DOM fragments.
+ * @returns {(...args: Parameters<typeof messageFormatting>) => import('../tauri/message/block-content.js').StreamingBlockPlan}
+ */
+export function createStreamingBlockPlanFormatter() {
+    /** @type {string | null} */
+    let lastMes = null;
+    /** @type {import('../tauri/message/block-content.js').StreamingBlockPlan | null} */
+    let lastPlan = null;
+    /** @type {Map<string, string>} */
+    let heldHtml = new Map();
+    /** @type {Map<string, string | null>} */
+    let heldListItems = new Map();
+    /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
+    let heldContainers = new Map();
+
+    return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
+        if (mes === lastMes && lastPlan !== null) {
+            return lastPlan;
+        }
+        const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
+        if (!input) {
+            lastMes = mes;
+            heldHtml = new Map();
+            heldListItems = new Map();
+            heldContainers = new Map();
+            lastPlan = { blocks: [], openContainer: null };
+            return lastPlan;
+        }
+
+        const regexedText = input.regex
+            ? getRegexedString(input.text, input.regex.placement, input.regex.params)
+            : input.text;
+        const resolvedText = regexedText ?? '';
+        const hasHooks = MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_REGEX)
+            || MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN);
+        const hasOverrides = hasOwnKeys(input.sanitizerOverrides);
+        const spans = hasHooks ? [] : getMessageFormattingSpans(resolvedText);
+        const split = hasHooks || hasOverrides
+            ? { blocks: hasHooks ? [resolvedText] : splitMessageBlocks(resolvedText, spans), openContainer: null }
+            : splitStreamingMessageBlocks(resolvedText, spans);
+
+        /** @type {Map<string, string>} */
+        const nextHtml = new Map();
+        /** @type {Map<string, string | null>} */
+        const nextListItems = new Map();
+        /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
+        const nextContainers = new Map();
+
+        /** @param {string} rawBlock */
+        const makeBlockEntry = (rawBlock) => {
+            const cached = heldHtml.get(rawBlock);
+            if (cached !== undefined) {
+                nextHtml.set(rawBlock, cached);
+                return { key: rawBlock, html: cached, resolve: null };
+            }
+            return {
+                key: rawBlock,
+                html: null,
+                resolve() {
+                    const cachedNow = nextHtml.get(rawBlock);
+                    if (cachedNow !== undefined) {
+                        return { html: cachedNow, fragment: null };
+                    }
+                    const output = finishStreamingBlockOutput(input, rawBlock);
+                    if (output.html !== null) {
+                        nextHtml.set(rawBlock, output.html);
+                    }
+                    return output;
+                },
+            };
+        };
+
+        /** @type {import('../tauri/message/block-content.js').StreamingOpenContainerPlan | null} */
+        let openContainer = null;
+        const topBlocksRaw = split.blocks.slice();
+
+        // When no trailing HTML open container exists, check if the trailing block is a loose
+        // Markdown list so each <li> is cached and morphed incrementally inside the single <ol>/<ul>.
+        if (!split.openContainer && !hasHooks && !hasOverrides && topBlocksRaw.length > 0) {
+            const lastRaw = topBlocksRaw[topBlocksRaw.length - 1];
+            const looseList = lastRaw !== undefined ? trySplitLooseListForStreaming(input, lastRaw, spans) : null;
+            if (looseList) {
+                /** @type {import('../tauri/message/block-content.js').StreamingBlockEntry[]} */
+                const listEntries = [];
+                let allOk = true;
+                for (const item of looseList.items) {
+                    const cachedLi = heldListItems.get(item);
+                    if (cachedLi === null) {
+                        allOk = false;
+                        break;
+                    }
+                    if (cachedLi !== undefined) {
+                        nextListItems.set(item, cachedLi);
+                        listEntries.push({ key: item, html: cachedLi, resolve: null });
+                    } else {
+                        const li = formatLooseListItemHtml(input, item);
+                        nextListItems.set(item, li);
+                        if (li === null) {
+                            allOk = false;
+                            break;
+                        }
+                        listEntries.push({ key: item, html: li, resolve: null });
+                    }
+                }
+                if (allOk) {
+                    topBlocksRaw.pop();
+                    const openTag = looseList.listTag === 'ol' && looseList.startNum !== null && looseList.startNum !== 1
+                        ? `<ol start="${looseList.startNum}">`
+                        : `<${looseList.listTag}>`;
+                    openContainer = {
+                        headKey: `list:${openTag}`,
+                        headHtml: `${openTag}</${looseList.listTag}>`,
+                        openTags: [looseList.listTag],
+                        children: listEntries,
+                    };
+                }
+            }
+        }
+
+        const topEntries = topBlocksRaw.map(makeBlockEntry);
+
+        if (split.openContainer) {
+            const { whole, head, openTags, children } = split.openContainer;
+            const headKey = `${openTags.join('/')}\0${head}`;
+            let parsedHead = heldContainers.get(headKey);
+            if (parsedHead === undefined) {
+                parsedHead = splitSanitizedOpenContainer(finishMessageFormatting(input, head), openTags);
+            }
+            nextContainers.set(headKey, parsedHead);
+            if (parsedHead) {
+                openContainer = {
+                    headKey,
+                    headHtml: parsedHead.headHtml,
+                    openTags,
+                    children: children.map(makeBlockEntry),
+                };
+            } else {
+                topEntries.push(makeBlockEntry(whole));
+            }
+        }
+
+        lastMes = mes;
+        heldHtml = nextHtml;
+        heldListItems = nextListItems;
+        heldContainers = nextContainers;
+        lastPlan = { blocks: topEntries, openContainer };
+        return lastPlan;
+    };
+}
+
+/**
  * Creates the writer of one streaming message's preview. Each write formats a version of the message text with
- * {@link createStreamingMessageFormatter} and writes the blocks that changed into the message's `.mes_text` as
- * transient content. A message that is not mounted is not written.
+ * block-level caching (including balanced paragraphs inside an unclosed outer flow container and loose lists)
+ * and writes only changed blocks into `.mes_text` using single-parse sanitized fragments when available.
  * @returns {(messageId: number, text: string) => void}
  */
 export function createStreamingMesTextWriter() {
-    const format = createStreamingMessageFormatter();
+    const formatPlan = createStreamingBlockPlanFormatter();
     const content = createBlockContent();
+
     return (messageId, text) => {
         const rt = getScriptRuntime();
         const element = rt.chatSurface.getMessageElement(messageId);
@@ -461,7 +805,8 @@ export function createStreamingMesTextWriter() {
             return;
         }
         const { name, is_system, is_user } = rt.chat[messageId];
-        writeStreamingMesText(element, content, format(text, name, is_system, is_user, messageId), {
+        const plan = formatPlan(text, name, is_system, is_user, messageId);
+        writeStreamingMesTextPlan(element, content, plan, {
             fadeIn: power_user.stream_fade_in,
         });
     };

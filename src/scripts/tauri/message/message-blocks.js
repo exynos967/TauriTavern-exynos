@@ -11,6 +11,8 @@ const HTML_ELEMENTS = new Set(`a abbr acronym address applet area article aside 
     tfoot th thead time title tr track tt u ul var video wbr xmp`.split(/\s+/));
 const VOID_ELEMENTS = new Set('area base basefont br col embed frame hr img input link meta param source track wbr'.split(' '));
 const RAW_TEXT_ELEMENTS = new Set('iframe noembed noframes noscript plaintext script style textarea title xmp'.split(' '));
+// Pure flow-container tags whose unclosed wrapper leaves inner blank-line paragraphs safe to format independently.
+const STREAMING_CONTAINER_ELEMENTS = new Set(['div', 'section', 'article', 'main', 'aside', 'header', 'footer']);
 /** @type {Map<string, RegExp>} */
 const rawTextCloses = new Map();
 
@@ -24,6 +26,67 @@ const BLANK_LINE = /[ \t]*(?=\n|$)/y;
 const CONTINUES_BLOCK = /[ \t>]|[*+-][ \t]|\d+[.)][ \t]/y;
 // The self-closing slash does not close an HTML element.
 const TAG = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z][\w:-]*)(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+const LOOSE_OL_ITEM = /^(\d+)\. ([^\s#>*+-].*)$/;
+const LOOSE_UL_ITEM = /^[*+-] ([^\s#>*+-].*)$/;
+const LOOSE_ITEM_UNSAFE_BODY = /^(?:\d+[.)]\s|[-*_]{3,}\s*$)/;
+
+/**
+ * Checks whether a single block is a pure single-line loose ordered or unordered Markdown list
+ * (items separated by `\n\n`, no HTML/fences/nested lines) whose items can be formatted and cached
+ * independently with exact Showdown parity (`<ol>/<ul>` containing `<li><p>...</p></li>`).
+ *
+ * @param {string} block
+ * @returns {{ listTag: 'ol' | 'ul'; startNum: number | null; items: string[] } | null}
+ */
+export function splitLooseListBlock(block) {
+    if (!block.includes('\n\n') || block.includes('<') || block.includes('```') || block.includes('~~~') || block.includes('\r') || block.includes('\t')) {
+        return null;
+    }
+    const rawItems = block.split('\n\n');
+    if (rawItems.length < 2) {
+        return null;
+    }
+    const first = rawItems[0];
+    if (first === undefined || first.includes('\n')) {
+        return null;
+    }
+    const olFirst = LOOSE_OL_ITEM.exec(first);
+    /** @type {'ol' | 'ul'} */
+    let listTag;
+    /** @type {number | null} */
+    let startNum = null;
+    /** @type {RegExp} */
+    let itemPattern;
+    /** @type {string[]} */
+    const items = [];
+    if (olFirst && olFirst[1] && olFirst[2] && !LOOSE_ITEM_UNSAFE_BODY.test(olFirst[2])) {
+        listTag = 'ol';
+        startNum = Number(olFirst[1]);
+        itemPattern = LOOSE_OL_ITEM;
+        items.push(olFirst[2]);
+    } else {
+        const ulFirst = LOOSE_UL_ITEM.exec(first);
+        if (!ulFirst || !ulFirst[1] || LOOSE_ITEM_UNSAFE_BODY.test(ulFirst[1])) {
+            return null;
+        }
+        listTag = 'ul';
+        itemPattern = LOOSE_UL_ITEM;
+        items.push(ulFirst[1]);
+    }
+    for (let i = 1; i < rawItems.length; i++) {
+        const raw = rawItems[i];
+        if (raw === undefined || raw.includes('\n')) {
+            return null;
+        }
+        const match = itemPattern.exec(raw);
+        const body = listTag === 'ol' ? match?.[2] : match?.[1];
+        if (!body || LOOSE_ITEM_UNSAFE_BODY.test(body)) {
+            return null;
+        }
+        items.push(body);
+    }
+    return { listTag, startNum, items };
+}
 
 /**
  * Splits formatted message text into top-level blocks that format the same on their own as within the text. A block
@@ -49,6 +112,91 @@ export function splitMessageBlocks(text, spans) {
     }
     blocks.push(text.slice(from));
     return blocks;
+}
+
+/**
+ * Splits streaming message text into top-level blocks plus an optional trailing unclosed flow-container block
+ * (e.g. an unclosed `<div data-day>...` wrapper) whose balanced inner paragraphs can be cached and formatted
+ * independently without losing the surrounding wrapper.
+ *
+ * @param {string} text
+ * @param {Array<[number, number]>} spans Ranges, end exclusive, that no boundary may cut
+ * @returns {{
+ *   blocks: string[];
+ *   openContainer: {
+ *     whole: string;
+ *     head: string;
+ *     openTags: string[];
+ *     children: string[];
+ *   } | null;
+ * }}
+ */
+export function splitStreamingMessageBlocks(text, spans) {
+    if (!text.includes('\n') || LINK_DEFINITION.test(text)) {
+        return { blocks: [text], openContainer: null };
+    }
+    const { starts, fences } = scanLines(text);
+    if (!starts.length) {
+        return { blocks: [text], openContainer: null };
+    }
+    if (!text.includes('<')) {
+        const blocks = [];
+        let from = 0;
+        for (const start of outsideSpans(starts, spans)) {
+            blocks.push(text.slice(from, start - 1));
+            from = start;
+        }
+        blocks.push(text.slice(from));
+        return { blocks, openContainer: null };
+    }
+
+    const { topStarts: rawTopStarts, containerStarts, unclosed } = scanHtmlStates(text, starts, fences);
+    const topStarts = outsideSpans(rawTopStarts, spans);
+    const prefixBlocks = [];
+    let from = 0;
+    for (const start of topStarts) {
+        prefixBlocks.push(text.slice(from, start - 1));
+        from = start;
+    }
+
+    const deepestUnclosed = unclosed[unclosed.length - 1];
+    if (deepestUnclosed && unclosed.every(item => STREAMING_CONTAINER_ELEMENTS.has(item.name))) {
+        const targetDepth = unclosed.length;
+        const targetTopId = deepestUnclosed.id;
+        /** @type {number[]} */
+        const candidateInnerStarts = [];
+        for (const entry of containerStarts) {
+            if (entry.start > from && entry.depth === targetDepth && entry.topId === targetTopId) {
+                candidateInnerStarts.push(entry.start);
+            }
+        }
+        const innerStarts = outsideSpans(candidateInnerStarts, spans);
+        const firstInnerStart = innerStarts[0];
+        if (firstInnerStart !== undefined) {
+            const whole = text.slice(from);
+            const head = text.slice(from, firstInnerStart - 1);
+            /** @type {string[]} */
+            const children = [];
+            for (let i = 0; i < innerStarts.length; i++) {
+                const start = innerStarts[i];
+                const nextStart = innerStarts[i + 1];
+                const end = nextStart !== undefined ? nextStart - 1 : text.length;
+                children.push(text.slice(start, end));
+            }
+            return {
+                blocks: prefixBlocks,
+                openContainer: {
+                    whole,
+                    head,
+                    openTags: unclosed.map(item => item.name),
+                    children,
+                },
+            };
+        }
+    }
+
+    prefixBlocks.push(text.slice(from));
+    return { blocks: prefixBlocks, openContainer: null };
 }
 
 /**
@@ -98,16 +246,16 @@ function scanLines(text) {
 }
 
 /**
- * The block starts where no element, comment or raw text is open; tags inside fences are text.
+ * Single-pass HTML tag stack scan recording top-level block starts, candidate starts inside open tags,
+ * and the final unclosed HTML tag stack.
  * @param {string} text
  * @param {number[]} starts
  * @param {Array<[number, number]>} fences
  */
-function outsideHtml(text, starts, fences) {
-    if (!text.includes('<')) return starts;
-    /** @type {string[]} */
+function scanHtmlStates(text, starts, fences) {
+    /** @type {Array<{ name: string; id: number }>} */
     const open = [];
-    // Tags and non-overlapping fences both arrive in source order.
+    let nextId = 0;
     let fenceIndex = 0;
     /** @param {number} from */
     const nextTag = from => {
@@ -121,7 +269,7 @@ function outsideHtml(text, starts, fences) {
         }
         return null;
     };
-    /** @param {RegExpExecArray} tag @returns {number} Where the tag's effect on the text ends */
+    /** @param {RegExpExecArray} tag @returns {number} */
     const apply = tag => {
         const end = tag.index + tag[0].length;
         const name = tag[2]?.toLowerCase();
@@ -129,23 +277,55 @@ function outsideHtml(text, starts, fences) {
             return end;
         }
         if (tag[1]) {
-            const at = open.lastIndexOf(name);
-            if (at !== -1) open.length = at;
+            for (let i = open.length - 1; i >= 0; i--) {
+                if (open[i]?.name === name) {
+                    open.length = i;
+                    break;
+                }
+            }
         } else if (RAW_TEXT_ELEMENTS.has(name)) {
             return rawTextEnd(text, name, end);
         } else {
-            open.push(name);
+            open.push({ name, id: ++nextId });
         }
         return end;
     };
+
+    /** @type {number[]} */
+    const topStarts = [];
+    /** @type {Array<{ start: number; depth: number; topId: number }>} */
+    const containerStarts = [];
     let reach = 0;
     let tag = nextTag(0);
-    return starts.filter(start => {
+    for (const start of starts) {
         for (; tag && tag.index < start; tag = nextTag(reach)) {
             reach = apply(tag);
         }
-        return reach <= start && open.length === 0;
-    });
+        if (reach <= start) {
+            const top = open[open.length - 1];
+            if (!top) {
+                topStarts.push(start);
+            } else {
+                containerStarts.push({ start, depth: open.length, topId: top.id });
+            }
+        }
+    }
+    // Finish scanning remaining tags to determine the true unclosed stack at end of text.
+    for (; tag; tag = nextTag(reach)) {
+        reach = apply(tag);
+    }
+    return { topStarts, containerStarts, unclosed: open };
+}
+
+/**
+ * The block starts where no element, comment or raw text is open; tags inside fences are text.
+ * @param {string} text
+ * @param {number[]} starts
+ * @param {Array<[number, number]>} fences
+ */
+function outsideHtml(text, starts, fences) {
+    if (!text.includes('<')) return starts;
+    return scanHtmlStates(text, starts, fences).topStarts;
 }
 
 /**
@@ -170,8 +350,8 @@ function rawTextEnd(text, name, from) {
  * @param {number[]} starts
  * @param {Array<[number, number]>} spans
  */
-function outsideSpans(starts, spans) {
-    if (!spans.length) return starts;
+function outsideSpans(starts, spans = []) {
+    if (!spans?.length) return starts;
     const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
     let next = 0;
     let reach = -1;

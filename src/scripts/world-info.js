@@ -2599,6 +2599,16 @@ function getWIElement(name) {
     return wiElement;
 }
 
+function cloneWorldInfoDefaultValue(value) {
+    if (!value || typeof value !== 'object') {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        return value.length === 0 ? [] : structuredClone(value);
+    }
+    return structuredClone(value);
+}
+
 /**
  * Adds missing fields to WI entries that are present in the entry template, but not in the data.
  * Additionally verify that array/object fields are of the expected type.
@@ -2611,7 +2621,7 @@ function addMissingWorldInfoFields(data) {
         // Add missing fields from the template
         for (const [key, value] of defaults) {
             if (!Object.hasOwn(entry, key)) {
-                entry[key] = value && typeof value === 'object' ? structuredClone(value) : value;
+                entry[key] = cloneWorldInfoDefaultValue(value);
             }
         }
 

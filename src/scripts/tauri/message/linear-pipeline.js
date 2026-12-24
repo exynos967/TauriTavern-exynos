@@ -615,3 +615,60 @@ export function sanitizeMessageHtml(html, config) {
         container.textContent = '';
     }
 }
+
+/**
+ * Sanitizes message HTML directly into a `DocumentFragment` when DOMPurify IN_PLACE applies,
+ * eliminating the `container.innerHTML` serialize + re-parse roundtrip for direct DOM writers.
+ * Returns `null` when plain-safe fast-path applies or when caller should use string `sanitizeMessageHtml`.
+ *
+ * @param {string} html
+ * @param {import('dompurify').Config} config
+ * @returns {DocumentFragment | null}
+ */
+export function sanitizeMessageHtmlToFragment(html, config) {
+    if (!html || !html.includes('<')) {
+        return null;
+    }
+    const wantsStringOutput = !config.RETURN_DOM
+        && !config.RETURN_DOM_FRAGMENT
+        && !config.WHOLE_DOCUMENT
+        && !config.RETURN_TRUSTED_TYPE
+        && !config.SAFE_FOR_TEMPLATES;
+    if (!wantsStringOutput) {
+        return null;
+    }
+    if (
+        config.MESSAGE_SANITIZE === true
+        && !config.FORBID_TAGS
+        && !config.ALLOWED_TAGS
+        && !config.FORBID_ATTR
+        && !config.ALLOWED_ATTR
+    ) {
+        if (tryNormalizePlainSafeProseHtml(html) !== null) {
+            return null;
+        }
+    }
+    if (UNSAFE_INPLACE_HTML_RE.test(html)) {
+        return null;
+    }
+
+    const inertDoc = getInertSanitizeDocument();
+    if (!inertDoc || typeof document === 'undefined' || typeof document.createDocumentFragment !== 'function') {
+        return null;
+    }
+
+    const container = inertDoc.createElement('div');
+    try {
+        container.innerHTML = html;
+        DOMPurify.sanitize(container, { ...config, IN_PLACE: true });
+        const fragment = document.createDocumentFragment();
+        while (container.firstChild) {
+            fragment.appendChild(document.adoptNode(container.firstChild));
+        }
+        return fragment;
+    } catch {
+        return null;
+    } finally {
+        container.textContent = '';
+    }
+}

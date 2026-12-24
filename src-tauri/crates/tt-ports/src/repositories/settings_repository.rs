@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::value::RawValue;
@@ -16,6 +17,7 @@ pub struct SettingsCommitResult {
 }
 
 /// User settings as read, with the revision of the files they were read from.
+#[derive(Clone)]
 pub struct StoredUserSettings {
     pub settings: JsonDocument,
     pub revision: UserSettingsRevision,
@@ -58,6 +60,11 @@ pub trait SettingsRepository: Send + Sync {
     /// Persona tables in the document are returned, not stored.
     async fn save_user_settings(&self, settings: JsonDocument) -> Result<Personas, DomainError>;
     async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError>;
+    /// Read-only shared access to the latest merged user settings snapshot without deep-cloning
+    /// the document when the repository maintains an in-memory cache.
+    async fn load_shared_user_settings(&self) -> Result<Arc<StoredUserSettings>, DomainError> {
+        self.load_user_settings().await.map(Arc::new)
+    }
     /// Writes the factory settings except the Persona state, with `firstRun` false and
     /// `disabled_extensions` added to the disabled list.
     async fn reset_user_settings(&self, disabled_extensions: &[String]) -> Result<(), DomainError>;
@@ -96,7 +103,7 @@ pub trait SettingsRepository: Send + Sync {
     async fn load_global_variables(
         &self,
     ) -> Result<serde_json::Map<String, serde_json::Value>, DomainError> {
-        let stored = self.load_user_settings().await?;
+        let stored = self.load_shared_user_settings().await?;
         stored
             .settings
             .get(&["extension_settings", "variables", "global"])
@@ -115,13 +122,13 @@ pub trait SettingsRepository: Send + Sync {
         ),
         DomainError,
     > {
-        let stored = self.load_user_settings().await?;
+        let stored = self.load_shared_user_settings().await?;
         let vars = stored
             .settings
             .get(&["extension_settings", "variables", "global"])
             .map_err(|e| DomainError::InvalidData(format!("Invalid global variables: {e}")))?
             .unwrap_or_default();
-        Ok((vars, stored.revision))
+        Ok((vars, stored.revision.clone()))
     }
 
     async fn create_snapshot(&self, settings: JsonDocument) -> Result<String, DomainError>;
