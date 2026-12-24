@@ -1504,6 +1504,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_chat_variables_skips_state_scan_without_versions_and_still_creates_first_version()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, repo) = test_repo(&temp);
+        let target = ChatTarget::Character {
+            character_id: "Alice".to_string(),
+            file_name: "reconcile-no-versions".to_string(),
+        };
+        let initial = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"no-ver-1"}}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"Mentions literal stateId and persistStateId in prose"}"#,
+            "\n"
+        );
+        let rev1 = seed_chat(&repo, target.clone(), initial).await;
+
+        // 1. Append with metadata (no variable edits) and no state versions in workspace:
+        //    reconcile_chat_variables runs, skips INSTR scan in O(1), and returns no projection.
+        let r1 = repo
+            .append_chat_message(AppendChatMessageRequest {
+                target: target.clone(),
+                message_json: r#"{"name":"You","is_user":true,"mes":"plain user turn"}"#
+                    .to_string(),
+                metadata_json: Some(r#"{"integrity":"no-ver-1"}"#.to_string()),
+                expected_revision: rev1,
+            })
+            .await
+            .unwrap();
+        assert!(r1.projection.is_none());
+
+        // 2. First variable edit still commits a root state version and binds the pointer.
+        let r2 = repo
+            .append_chat_message(AppendChatMessageRequest {
+                target: target.clone(),
+                message_json: r#"{"name":"Alice","is_user":false,"mes":"var updated"}"#.to_string(),
+                metadata_json: Some(
+                    r#"{"integrity":"no-ver-1","variables":{"gold":42}}"#.to_string(),
+                ),
+                expected_revision: r1.revision,
+            })
+            .await
+            .unwrap();
+        let proj2 = r2.projection.expect("first variable edit commits version");
+        assert!(proj2.pointer_written);
+        assert_eq!(proj2.variables.get("gold"), Some(&json!(42)));
+
+        // 3. Subsequent append with unchanged metadata now sees workspace has versions, resolves
+        //    backward pointer, and preserves gold=42 without forking a new version.
+        let r3 = repo
+            .append_chat_message(AppendChatMessageRequest {
+                target,
+                message_json: r#"{"name":"You","is_user":true,"mes":"follow-up"}"#.to_string(),
+                metadata_json: Some(
+                    r#"{"integrity":"no-ver-1","variables":{"gold":42}}"#.to_string(),
+                ),
+                expected_revision: r2.revision,
+            })
+            .await
+            .unwrap();
+        let proj3 = r3.projection.expect("inherits committed state version");
+        assert!(!proj3.pointer_written);
+        assert_eq!(proj3.state_id, proj2.state_id);
+        assert_eq!(proj3.variables.get("gold"), Some(&json!(42)));
+    }
+
+    #[tokio::test]
     async fn c2_r1_02_granular_chat_ops_reject_invalid_non_positive_expected_revision_with_zero_mutation()
      {
         let temp = tempfile::tempdir().unwrap();
