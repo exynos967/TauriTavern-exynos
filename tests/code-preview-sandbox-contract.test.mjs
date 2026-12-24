@@ -123,7 +123,7 @@ test('tt-sandbox protocol mounts via convertFileSrc, revokes on early dispose ra
             reportError: () => {},
         });
 
-        await new Promise((r) => setTimeout(r, 15));
+        await flushMicrotasks();
         assert.equal(registered.length, 1);
         assert.ok(registered[0].includes('tt-sandbox'));
         assert.equal(iframe.src, 'tt-sandbox://localhost/sandbox-token-001');
@@ -131,7 +131,7 @@ test('tt-sandbox protocol mounts via convertFileSrc, revokes on early dispose ra
 
         disposed = true;
         doc.clearDocument();
-        await new Promise((r) => setTimeout(r, 15));
+        await flushMicrotasks();
         assert.equal(iframe.src, 'about:blank');
         assert.ok(iframe.removedAttrs.includes('src'));
         assert.ok(iframe.removedAttrs.includes('srcdoc'));
@@ -139,7 +139,7 @@ test('tt-sandbox protocol mounts via convertFileSrc, revokes on early dispose ra
 
         // Idempotent second clear does not double-revoke.
         doc.clearDocument();
-        await new Promise((r) => setTimeout(r, 10));
+        await flushMicrotasks();
         assert.deepEqual(revoked, ['sandbox-token-001']);
     });
 
@@ -174,7 +174,7 @@ test('tt-sandbox protocol mounts via convertFileSrc, revokes on early dispose ra
         disposed = true;
         doc.clearDocument();
         gate.resolve('sandbox-token-early');
-        await new Promise((r) => setTimeout(r, 15));
+        await flushMicrotasks();
 
         assert.equal(iframe.src, undefined, 'early-disposed iframe must NEVER receive iframe.src');
         assert.deepEqual(revoked, ['sandbox-token-early'], 'early-disposed token must be revoked immediately on resolve');
@@ -270,7 +270,7 @@ test('real Tauri mode fails closed on register_sandbox_document / convertFileSrc
                 onMountFailure: (err, operation) => mountFailures.push({ err, operation }),
             });
 
-            await new Promise((r) => setTimeout(r, 20));
+            await flushMicrotasks();
             assert.equal(iframe.srcdocAssignments, 0, `${label}: iframe.srcdoc MUST NEVER be assigned in real Tauri mode`);
             assert.equal(iframe.srcdoc, '', `${label}: iframe.srcdoc must remain empty`);
             assert.equal(iframe.src, undefined, `${label}: iframe.src must remain unassigned`);
@@ -337,7 +337,7 @@ test('real Tauri mode fails closed on register_sandbox_document / convertFileSrc
             expectedRevoked: ['tok-src-setter-throw'],
         });
 
-        await new Promise((r) => setTimeout(r, 20));
+        await flushMicrotasks();
         assert.deepEqual(unhandledRejections, []);
     } finally {
         process.off('unhandledRejection', onUnhandled);
@@ -380,11 +380,11 @@ test('failed revoke_sandbox_document stays pending and retries cleanly until IPC
                 reportError: (ctx, err) => reported.push({ ctx, err }),
             });
 
-            await new Promise((r) => setTimeout(r, 15));
+            await flushMicrotasks();
             assert.equal(iframe.src, 'tt-sandbox://localhost/tok-retry-revoke');
 
             doc.releaseDocument();
-            await new Promise((r) => setTimeout(r, 15));
+            await flushMicrotasks();
             assert.equal(revokeAttempts, 1);
             assert.equal(doc.hasPendingRevoke(), true);
 
@@ -438,7 +438,7 @@ test('failed revoke_sandbox_document stays pending and retries cleanly until IPC
             disposed = true;
             doc.clearDocument();
             gate.resolve('tok-late-retry');
-            await new Promise((r) => setTimeout(r, 15));
+            await flushMicrotasks();
 
             assert.equal(lateRevokeAttempts, 1);
             assert.equal(iframe.src, undefined);
@@ -453,7 +453,7 @@ test('failed revoke_sandbox_document stays pending and retries cleanly until IPC
             assert.equal(lateRevokeAttempts, 2);
         });
 
-        await new Promise((r) => setTimeout(r, 20));
+        await flushMicrotasks();
         assert.deepEqual(unhandledRejections, []);
     } finally {
         process.off('unhandledRejection', onUnhandled);

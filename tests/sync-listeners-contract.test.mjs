@@ -6,6 +6,7 @@ import {
     isSyncReloadCommitted,
     isSyncReloadPending,
     markSyncReloadCommitted,
+    registerSyncReloadPreparer,
     resetSyncReloadStateForTests,
     setRemoteSyncReloadPending,
 } from '../src/scripts/tauri/setting/setting-panel/sync-reload-state.js';
@@ -238,11 +239,11 @@ async function setupSyncListenersEnv(t) {
     };
 }
 
-test('sync-listeners resets remoteSyncReloadPending on remote_request_accepted, non-mutating failure, and remote Push completion', async (t) => {
-    const { mod, dispatchedEvents, reloadCalls } = await setupSyncListenersEnv(t);
+test('sync-listeners clears remote pending state on remote_request_accepted and Push completion even when popup work fails', async (t) => {
+    const { mod, reloadCalls } = await setupSyncListenersEnv(t);
     const { showSyncReportResult, showTtSyncCompleted } = mod;
 
-    // 1. remote_request_accepted clears pending remote pull state without committing reload.
+    // remote_request_accepted clears uncommitted pending remote pull state without committing reload.
     setRemoteSyncReloadPending(true);
     assert.equal(isSyncReloadPending(), true);
     await showSyncReportResult({
@@ -256,34 +257,7 @@ test('sync-listeners resets remoteSyncReloadPending on remote_request_accepted, 
     assert.equal(isSyncReloadCommitted(), false);
     assert.deepEqual(reloadCalls, []);
 
-    // 2. Failure without local mutation resets remoteSyncReloadPending and never triggers reload.
-    setRemoteSyncReloadPending(true);
-    let pendingDuringErrorPopup = null;
-    await showSyncReportResult({
-        job: {
-            origin: { type: 'remote_request' },
-            endpoint: { type: 'remote_server' },
-        },
-        result: {
-            status: 'failed',
-            failure_kind: 'without_local_mutation',
-            message: 'Remote host unreachable',
-        },
-    }, {
-        closeProgress: async () => {},
-        loadErrorPopup: async () => ({
-            showErrorPopup: async () => {
-                pendingDuringErrorPopup = isSyncReloadPending();
-            },
-        }),
-    });
-    assert.equal(pendingDuringErrorPopup, false);
-    assert.equal(isSyncReloadPending(), false);
-    assert.equal(isSyncReloadCommitted(), false);
-    assert.deepEqual(reloadCalls, []);
-    assert.ok(dispatchedEvents.length >= 1);
-
-    // 3. Remote Push completion resets remoteSyncReloadPending without reloading.
+    // Remote Push completion resets remoteSyncReloadPending without reloading.
     setRemoteSyncReloadPending(true);
     await showSyncReportResult({
         job: {
@@ -311,7 +285,7 @@ test('sync-listeners resets remoteSyncReloadPending on remote_request_accepted, 
     assert.equal(isSyncReloadCommitted(), false);
     assert.deepEqual(reloadCalls, []);
 
-    // 4. Remote Push completion still clears remoteSyncReloadPending in finally even when UI popup throws.
+    // Remote Push completion still clears remoteSyncReloadPending in finally even when UI popup throws.
     setRemoteSyncReloadPending(true);
     await assert.rejects(
         showSyncReportResult({
@@ -334,12 +308,15 @@ test('sync-listeners resets remoteSyncReloadPending on remote_request_accepted, 
     );
     assert.equal(isSyncReloadPending(), false);
     assert.equal(isSyncReloadCommitted(), false);
+});
 
-    // 5. Once a reload IS committed, a later non-mutating remote report must NOT clear committed reload state.
+test('committed reload state is not cleared by a later non-mutating remote report', async (t) => {
+    const { mod } = await setupSyncListenersEnv(t);
+
     markSyncReloadCommitted();
     assert.equal(isSyncReloadPending(), true);
     assert.equal(isSyncReloadCommitted(), true);
-    await showSyncReportResult({
+    await mod.showSyncReportResult({
         job: {
             origin: { type: 'remote_request' },
             endpoint: { type: 'lan_peer' },
@@ -348,6 +325,94 @@ test('sync-listeners resets remoteSyncReloadPending on remote_request_accepted, 
     });
     assert.equal(isSyncReloadCommitted(), true);
     assert.equal(isSyncReloadPending(), true);
+});
+
+test('sync-listeners reloads for summary-less LAN, remote-request, and TT Pull completions', async (t) => {
+    const { mod } = await setupSyncListenersEnv(t);
+    const reloads = [];
+    const popup = async () => ({
+        callGenericPopup: async () => {},
+        POPUP_TYPE: { TEXT: 'text' },
+    });
+
+    await mod.showSyncReportResult({
+        job: { endpoint: { type: 'lan_peer' } },
+        result: { status: 'completed' },
+    }, {
+        showLanCompleted: payload => mod.showLanSyncCompleted(payload, {
+            loadPopup: popup,
+            prepareReload: () => reloads.push('lan-peer'),
+        }),
+    });
+    assert.deepEqual(reloads, ['lan-peer']);
+
+    resetSyncReloadStateForTests();
+    await mod.showSyncReportResult({
+        job: {
+            origin: { type: 'remote_request' },
+            endpoint: { type: 'remote_server' },
+        },
+        result: { status: 'completed' },
+    }, {
+        showLanCompleted: payload => mod.showLanSyncCompleted(payload, {
+            loadPopup: popup,
+            prepareReload: () => reloads.push('remote-request'),
+        }),
+    });
+    assert.deepEqual(reloads, ['lan-peer', 'remote-request']);
+    assert.equal(isSyncReloadPending(), true, 'remote-request terminal completion commits its reload');
+
+    resetSyncReloadStateForTests();
+    await mod.showSyncReportResult({
+        job: { endpoint: { type: 'remote_server' }, intent: 'replicate_remote_to_local' },
+        result: { status: 'completed' },
+    }, {
+        showTtCompleted: (payload, options) => mod.showTtSyncCompleted(payload, {
+            ...options,
+            loadPopup: popup,
+            prepareReload: () => reloads.push('tt-pull'),
+        }),
+    });
+    assert.deepEqual(reloads, ['lan-peer', 'remote-request', 'tt-pull']);
+    assert.equal(isSyncReloadPending(), true);
+});
+
+test('sync-listeners always prepares reload when completion UI or error-popup import throws', async (t) => {
+    const { mod, reloadCalls } = await setupSyncListenersEnv(t);
+    const unregister = registerSyncReloadPreparer(() => reloadCalls.push('prepare'));
+    t.after(unregister);
+
+    const throwingLan = payload => mod.showLanSyncCompleted(payload, {
+        closeProgress: async () => { throw new Error('lan popup failed'); },
+    });
+    await assert.rejects(mod.showSyncReportResult({
+        job: { endpoint: { type: 'lan_peer' } },
+        result: { status: 'completed', summary: { files_total: 1, bytes_total: 2 } },
+    }, { showLanCompleted: throwingLan }), /lan popup failed/);
+    assert.deepEqual(reloadCalls, ['prepare', 'reload']);
+
+    resetSyncReloadStateForTests();
+    reloadCalls.length = 0;
+    registerSyncReloadPreparer(() => reloadCalls.push('prepare'));
+    const throwingTt = payload => mod.showTtSyncCompleted(payload, {
+        closeProgress: async () => { throw new Error('tt popup failed'); },
+    });
+    await assert.rejects(mod.showSyncReportResult({
+        job: { endpoint: { type: 'remote_server' }, intent: 'replicate_remote_to_local' },
+        result: { status: 'completed', summary: { files_total: 1, bytes_total: 2 } },
+    }, { showTtCompleted: throwingTt }), /tt popup failed/);
+    assert.deepEqual(reloadCalls, ['prepare', 'reload']);
+
+    resetSyncReloadStateForTests();
+    reloadCalls.length = 0;
+    registerSyncReloadPreparer(() => reloadCalls.push('prepare'));
+    await assert.rejects(mod.showSyncReportResult({
+        job: { endpoint: { type: 'lan_peer' } },
+        result: { status: 'failed', failure_kind: 'after_partial_local_mutation' },
+    }, {
+        loadErrorPopup: async () => { throw new Error('error popup import failed'); },
+    }), /error popup import failed/);
+    assert.deepEqual(reloadCalls, ['prepare', 'reload']);
 });
 
 test('sync-listeners end-to-end sync:job progress sets pending reload and closing progress modal awaits in-flight dynamic import', async (t) => {

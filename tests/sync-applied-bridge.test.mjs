@@ -24,12 +24,6 @@ import {
 import { AGENT_RUN_STATE_CHANGED_EVENT } from '../src/scripts/tauritavern/agent/agent-run-controller.js';
 import { createSyncReloadState } from '../src/scripts/tauri/setting/setting-panel/sync-reload-state.js';
 import {
-    isSyncReloadPending,
-    registerSyncReloadPreparer,
-    resetSyncReloadStateForTests,
-    setRemoteSyncReloadPending,
-} from '../src/scripts/tauri/setting/setting-panel/sync-reload-state.js';
-import {
     cancelPendingGlobalVariablesSaves,
     createDebouncedGlobalVariablesPersister,
     registerGlobalVariablesCanceller,
@@ -105,14 +99,6 @@ async function flushMicrotasks(rounds = 6) {
     for (let i = 0; i < rounds; i += 1) {
         await Promise.resolve();
     }
-}
-
-let syncListenersModule;
-async function loadSyncListeners() {
-    globalThis.localStorage ??= { getItem: () => null };
-    globalThis.navigator ??= { language: 'en' };
-    syncListenersModule ??= await import('../src/scripts/tauri/setting/setting-panel/sync-listeners.js');
-    return syncListenersModule;
 }
 
 test('resolveSyncAppliedInvalidatedCommands covers every scope, deduplication, full import, and unknown fail-safe', () => {
@@ -840,150 +826,6 @@ test('overlapping pulls release only their own pending state and partial mutatio
     }));
     assert.equal(state.isSyncReloadCommitted(), true);
     assert.equal(state.isSyncReloadPending(), true);
-});
-
-test('remote terminal reports without summary commit reload state', async () => {
-    resetSyncReloadStateForTests();
-    setRemoteSyncReloadPending(true);
-    const { showSyncReportResult, showLanSyncCompleted } = await loadSyncListeners();
-    const previousWindow = globalThis.window;
-    globalThis.window = {
-        addEventListener() {},
-        removeEventListener() {},
-        location: { reload() {} },
-    };
-
-    try {
-        await showSyncReportResult({
-            job: {
-                origin: { type: 'remote_request' },
-                endpoint: { type: 'remote_server' },
-            },
-            result: { status: 'completed' },
-        }, {
-            showLanCompleted: payload => showLanSyncCompleted(payload, {
-                loadPopup: async () => ({
-                    callGenericPopup: async () => {},
-                    POPUP_TYPE: { TEXT: 'text' },
-                }),
-            }),
-        });
-
-        assert.equal(isSyncReloadPending(), true);
-    } finally {
-        resetSyncReloadStateForTests();
-        if (previousWindow === undefined) {
-            delete globalThis.window;
-        } else {
-            globalThis.window = previousWindow;
-        }
-    }
-});
-
-test('sync completion always prepares reload when UI work throws', async () => {
-    const { showSyncReportResult, showLanSyncCompleted, showTtSyncCompleted } = await loadSyncListeners();
-    const previousWindow = globalThis.window;
-    const reloads = [];
-    const preparer = registerSyncReloadPreparer(() => reloads.push('prepare'));
-    globalThis.window = {
-        addEventListener() {},
-        removeEventListener() {},
-        dispatchEvent() {},
-        location: { reload() { reloads.push('reload'); } },
-    };
-
-    try {
-        const throwingLan = payload => showLanSyncCompleted(payload, {
-            closeProgress: async () => { throw new Error('lan popup failed'); },
-        });
-        await assert.rejects(showSyncReportResult({
-            job: { endpoint: { type: 'lan_peer' } },
-            result: { status: 'completed', summary: { files_total: 1, bytes_total: 2 } },
-        }, { showLanCompleted: throwingLan }), /lan popup failed/);
-        assert.deepEqual(reloads, ['prepare', 'reload']);
-
-        resetSyncReloadStateForTests();
-        reloads.length = 0;
-        registerSyncReloadPreparer(() => reloads.push('prepare'));
-        const throwingTt = payload => showTtSyncCompleted(payload, {
-            closeProgress: async () => { throw new Error('tt popup failed'); },
-        });
-        await assert.rejects(showSyncReportResult({
-            job: { endpoint: { type: 'remote_server' }, intent: 'replicate_remote_to_local' },
-            result: { status: 'completed', summary: { files_total: 1, bytes_total: 2 } },
-        }, { showTtCompleted: throwingTt }), /tt popup failed/);
-        assert.deepEqual(reloads, ['prepare', 'reload']);
-
-        resetSyncReloadStateForTests();
-        reloads.length = 0;
-        registerSyncReloadPreparer(() => reloads.push('prepare'));
-        await assert.rejects(showSyncReportResult({
-            job: { endpoint: { type: 'lan_peer' } },
-            result: { status: 'failed', failure_kind: 'after_partial_local_mutation' },
-        }, {
-            loadErrorPopup: async () => { throw new Error('error popup import failed'); },
-        }), /error popup import failed/);
-        assert.deepEqual(reloads, ['prepare', 'reload']);
-    } finally {
-        preparer();
-        resetSyncReloadStateForTests();
-        if (previousWindow === undefined) {
-            delete globalThis.window;
-        } else {
-            globalThis.window = previousWindow;
-        }
-    }
-});
-
-test('completed reports without summary reload for remote requests and TT pulls', async () => {
-    const { showSyncReportResult, showLanSyncCompleted, showTtSyncCompleted } = await loadSyncListeners();
-    const previousWindow = globalThis.window;
-    globalThis.window = {
-        addEventListener() {},
-        removeEventListener() {},
-        dispatchEvent() {},
-        location: { reload() {} },
-    };
-
-    const popup = async () => ({
-        callGenericPopup: async () => {},
-        POPUP_TYPE: { TEXT: 'text' },
-    });
-    try {
-        const reloads = [];
-        const lanCompleted = payload => showLanSyncCompleted(payload, {
-            loadPopup: popup,
-            prepareReload: () => reloads.push('lan'),
-        });
-        await showSyncReportResult({
-            job: {
-                origin: { type: 'remote_request' },
-                endpoint: { type: 'remote_server' },
-            },
-            result: { status: 'completed' },
-        }, { showLanCompleted: lanCompleted });
-        assert.deepEqual(reloads, ['lan']);
-        assert.equal(isSyncReloadPending(), true);
-
-        resetSyncReloadStateForTests();
-        const ttCompleted = payload => showTtSyncCompleted(payload, {
-            loadPopup: popup,
-            prepareReload: () => reloads.push('tt'),
-        });
-        await showSyncReportResult({
-            job: { endpoint: { type: 'remote_server' }, intent: 'replicate_remote_to_local' },
-            result: { status: 'completed' },
-        }, { showTtCompleted: ttCompleted });
-        assert.deepEqual(reloads, ['lan', 'tt']);
-        assert.equal(isSyncReloadPending(), true);
-    } finally {
-        resetSyncReloadStateForTests();
-        if (previousWindow === undefined) {
-            delete globalThis.window;
-        } else {
-            globalThis.window = previousWindow;
-        }
-    }
 });
 
 test('reconciler isolates per-stage reload errors and ignores stale in-flight global-variable flush after reset', async () => {

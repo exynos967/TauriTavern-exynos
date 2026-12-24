@@ -41,6 +41,8 @@ let listReads = 0;
 let storedChat;
 let entityKind;
 let fullSaveError;
+let integrityFailures = 0;
+let revisionConflicts = 0;
 
 function readHeader(fileName) {
     return JSON.parse(payloads.get(fileName).split('\n')[0]);
@@ -48,7 +50,10 @@ function readHeader(fileName) {
 
 function checkIntegrity(fileName, metadata, force = false) {
     const existing = payloads.has(fileName) && readHeader(fileName).chat_metadata?.integrity;
-    if (!force && existing && existing !== metadata?.integrity) throw { BadRequest: 'integrity' };
+    if (!force && existing && existing !== metadata?.integrity) {
+        integrityFailures += 1;
+        throw { BadRequest: 'integrity' };
+    }
 }
 
 const settingsCommitHandlers = createByteCommitHandlers('settings', () => ({
@@ -135,6 +140,10 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
         case 'open_cold_chat': {
             const fileName = args.target.fileName ?? args.target.chatId;
             loads.push({ fileName, allowNotFound: args.allowNotFound });
+            if (chatLoadGate) {
+                chatLoadGate.entered.resolve(fileName);
+                await chatLoadGate.release.promise;
+            }
             if (!payloads.has(fileName)) {
                 if (args.allowNotFound) return null;
                 throw new Error(`Chat not found: ${fileName}`);
@@ -252,6 +261,7 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
                 if (payloadRevisions.has(fileName)) {
                     const currentRev = payloadRevisions.get(fileName);
                     if (session.expectedRevision !== undefined && session.expectedRevision !== currentRev) {
+                        revisionConflicts += 1;
                         throw { Conflict: `Chat revision conflict: expected ${session.expectedRevision}, current ${currentRev}` };
                     }
                 }
@@ -275,6 +285,7 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             if (payloadRevisions.has(fileName)) {
                 const currentRev = payloadRevisions.get(fileName);
                 if (!session.operation.force && session.expectedRevision !== undefined && session.expectedRevision !== currentRev) {
+                    revisionConflicts += 1;
                     throw { Conflict: `Chat revision conflict: expected ${session.expectedRevision}, current ${currentRev}` };
                 }
             }
@@ -557,8 +568,139 @@ async function reset(kind) {
     loads.length = writes.length = commitBegins.length = granularCalls.length = changed.length = errors.length = 0;
     stateCopies.length = 0;
     fullSaveError = undefined;
+    integrityFailures = 0;
+    revisionConflicts = 0;
     listReads = 0;
 }
+
+test('sync reload blocks settings commits and superseded chat conflicts stay silent', async () => {
+    await reset('character');
+    await openExplicit('default-chat');
+    const syncState = await load('scripts/tauri/setting/setting-panel/sync-reload-state.js');
+    const popup = (await load('scripts/popup.js')).Popup;
+    const originalConfirm = popup.show.confirm;
+    const originalInput = popup.show.input;
+    const originalInvoke = window.__TAURI_INTERNALS__.invoke;
+    const popupCalls = [];
+    const settingsCommitCalls = [];
+    popup.show.confirm = (...args) => { popupCalls.push(['confirm', ...args]); return Promise.resolve(false); };
+    popup.show.input = (...args) => { popupCalls.push(['input', ...args]); return Promise.resolve(''); };
+    const extensionModule = await load('scripts/extensions.js');
+    extensionModule.extension_settings.syncTestMarker = 'dirty-settings-after-sync';
+    (await load('scripts/tauri/setting/settings-persistence.js')).captureSettingsSaveState({}, {
+        token: 'loaded',
+        section_hashes: { appearance: 'a', presets: 'p', layout: 'l', persona_state: 's', core: 'c' },
+    });
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'commit_settings_sections'
+            || (command === 'begin_chunked_commit' && args?.request?.domain === 'settings')) {
+            settingsCommitCalls.push(command);
+        }
+        return originalInvoke(command, args, options);
+    };
+    try {
+        syncState.setRemoteSyncReloadPending(true);
+        expect(await main.saveSettings()).toBe(false);
+        expect(settingsCommitCalls).toHaveLength(0);
+        syncState.setRemoteSyncReloadPending(false);
+        expect(await main.saveSettings()).toBeTruthy();
+        expect(settingsCommitCalls).toHaveLength(1);
+
+        payloadRevisions.set('default-chat', 1);
+        await openExplicit('default-chat');
+        const transport = await load('scripts/chat-payload-transport.js');
+        const originalPayload = payloads.get('default-chat');
+        const diskLines = originalPayload.split('\n');
+        const diskHeader = JSON.parse(diskLines[0]);
+        diskHeader.chat_metadata.integrity = 'remote-integrity';
+        payloads.set('default-chat', [JSON.stringify(diskHeader), ...diskLines.slice(1)].join('\n'));
+        const externallyUpdatedPayload = payloads.get('default-chat');
+        transport.markActiveChatRevisionSupersededBySync();
+        const integrityBefore = integrityFailures;
+        const integrityCommitsBefore = commitBegins.length;
+        await expect(main.saveChat()).resolves.toBeNull();
+        await expect(main.saveMetadata()).resolves.toBeNull();
+        expect(integrityFailures).toBe(integrityBefore + 2);
+        expect(commitBegins.length).toBeGreaterThan(integrityCommitsBefore);
+        expect(payloads.get('default-chat')).toBe(externallyUpdatedPayload);
+        expect(payloadRevisions.get('default-chat')).toBe(1);
+
+        payloadRevisions.set('default-chat', 5);
+        const conflictsBefore = revisionConflicts;
+        const conflictCommitsBefore = commitBegins.length;
+        await expect(main.saveChat()).resolves.toBeNull();
+        expect(revisionConflicts).toBe(conflictsBefore + 1);
+        expect(commitBegins.length).toBeGreaterThan(conflictCommitsBefore);
+        expect(payloads.get('default-chat')).toBe(externallyUpdatedPayload);
+        expect(payloadRevisions.get('default-chat')).toBe(5);
+        expect(popupCalls).toEqual([]);
+    } finally {
+        syncState.resetSyncReloadStateForTests();
+        window.__TAURI_INTERNALS__.invoke = originalInvoke;
+        delete extensionModule.extension_settings.syncTestMarker;
+        popup.show.confirm = originalConfirm;
+        popup.show.input = originalInput;
+    }
+});
+
+test('cold chat loading blocks writes and cancels delayed writes after load; explicit branch saves remain valid', async () => {
+    await reset('character');
+    await openExplicit('default-chat');
+    coldSwipes.initializeColdSwipes({ cold_swipes_enabled: true });
+    const popup = (await load('scripts/popup.js')).Popup;
+    const originalInput = popup.show.input;
+    const originalSetTimeout = window.setTimeout;
+    const originalClearTimeout = window.clearTimeout;
+    const popupCalls = [];
+    const scheduledTimers = [];
+    const clearedTimers = [];
+    popup.show.input = (...args) => { popupCalls.push(args); return Promise.resolve('OVERWRITE'); };
+    const gate = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+    chatLoadGate = gate;
+    try {
+        const pendingLoad = main.reloadCurrentChat();
+        await gate.entered.promise;
+        const before = commitBegins.length;
+        await expect(main.saveChat()).resolves.toBeUndefined();
+        await expect(main.saveMetadata()).resolves.toBeUndefined();
+        window.setTimeout = (...args) => {
+            const id = originalSetTimeout.apply(window, args);
+            scheduledTimers.push(id);
+            return id;
+        };
+        window.clearTimeout = (id) => {
+            clearedTimers.push(id);
+            return originalClearTimeout.call(window, id);
+        };
+        const extensionsModule = await load('scripts/extensions.js');
+        main.saveChatDebounced();
+        extensionsModule.saveMetadataDebounced();
+        expect(scheduledTimers).toHaveLength(2);
+        const [chatTimerId, metadataTimerId] = scheduledTimers;
+        gate.release.resolve();
+        await pendingLoad;
+        expect(clearedTimers).toContain(chatTimerId);
+        expect(clearedTimers).toContain(metadataTimerId);
+        const flushedChatSave = main.flushDebouncedChatSave();
+        expect(flushedChatSave).toBeNull();
+        await flushedChatSave;
+        await extensionsModule.flushPendingMetadataSave();
+        expect(commitBegins).toHaveLength(before);
+        expect(popupCalls).toEqual([]);
+
+        await main.saveChat({ chatName: 'branch-chat', withMetadata: { integrity: 'branch-id' }, chatData: [{ name: 'User', is_user: true, mes: 'branch', extra: {} }] });
+        expect(commitBegins.at(-1)?.fileName).toBe('branch-chat');
+        expect(payloads.has('branch-chat')).toBe(true);
+        expect(popupCalls).toEqual([]);
+    } finally {
+        gate.release.resolve();
+        chatLoadGate = undefined;
+        window.setTimeout = originalSetTimeout;
+        window.clearTimeout = originalClearTimeout;
+        coldSwipes.initializeColdSwipes({ cold_swipes_enabled: false });
+        popup.show.input = originalInput;
+    }
+});
 
 async function openExplicit(fileName) {
     if (entityKind === 'character') {
