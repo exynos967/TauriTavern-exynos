@@ -373,27 +373,29 @@ export function Transcript({ snapshot, controller, actions, visible }: {
         if (!root || !visible) return;
         const content = root.firstElementChild;
         if (!content) return;
-        let frame = 0;
-        const observer = new ResizeObserver(() => {
-            if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
-                if (!following.current && !anchor.current && !scrollAnchor.current) {
-                    scrollAnchor.current = captureVisibleRunAnchor(root);
+        let frame = 0, lastContentHeight = -1, lastRootHeight = -1;
+        const observer = new ResizeObserver((entries) => {
+            let sizeChanged = false;
+            for (const entry of entries) {
+                const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+                if (entry.target === content) {
+                    if (lastContentHeight !== -1 && Math.abs(h - lastContentHeight) > 0.5) sizeChanged = true;
+                    lastContentHeight = h;
+                } else if (entry.target === root) {
+                    if (lastRootHeight !== -1 && Math.abs(h - lastRootHeight) > 0.5) sizeChanged = true;
+                    lastRootHeight = h;
                 }
+            }
+            if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
+                if (!following.current && !anchor.current && !scrollAnchor.current) scrollAnchor.current = captureVisibleRunAnchor(root);
                 setViewport(prev => syncViewportLayout(root, prev));
                 setRunHeights(prev => mergeMeasuredRunHeights(root, prev));
             }
-            if (!following.current || frame) return;
-            frame = requestAnimationFrame(() => {
-                frame = 0;
-                if (following.current) root.scrollTop = root.scrollHeight;
-            });
+            if (!sizeChanged || !following.current || frame) return;
+            frame = requestAnimationFrame(() => { frame = 0; if (following.current) root.scrollTop = 16_000_000; });
         });
-        observer.observe(content);
-        observer.observe(root);
-        return () => {
-            if (frame) cancelAnimationFrame(frame);
-            observer.disconnect();
-        };
+        observer.observe(content); observer.observe(root);
+        return () => { if (frame) cancelAnimationFrame(frame); observer.disconnect(); };
     }, [visible, runs.length]);
     useLayoutEffect(() => {
         const root = scroller.current;
@@ -407,17 +409,16 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                 root.scrollTop += item.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.current.offset;
                 expectedAdjustedScrollTop.current = root.scrollTop;
             }
-            anchor.current = null;
-            scrollAnchor.current = null;
+            anchor.current = null; scrollAnchor.current = null;
         } else if (!anchor.current && following.current) {
             scrollAnchor.current = null;
-            root.scrollTop = root.scrollHeight;
+            // Pure scrollTop write avoids synchronous style/layout reflow; browser clamps to max scroll offset.
+            root.scrollTop = 16_000_000;
         } else if (!anchor.current && scrollAnchor.current) {
-            const saved = scrollAnchor.current;
-            scrollAnchor.current = null;
+            const saved = scrollAnchor.current; scrollAnchor.current = null;
             if (restoreVisibleRunAnchor(root, saved)) expectedAdjustedScrollTop.current = root.scrollTop;
         }
-    }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end, windowSlice.topSpacer, runHeights]);
+    }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end, windowSlice.topSpacer, windowSlice.bottomSpacer]);
     async function loadOlder() {
         const root = scroller.current;
         const captured = root ? capturePagingAnchor(root, snapshot.messages[0]?.seq ?? 0) : null;
