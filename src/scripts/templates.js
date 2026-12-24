@@ -17,6 +17,14 @@ const STATIC_SANITIZED_CACHE = new Map();
 /** @type {Map<string, string>} */
 const FINALIZED_TEMPLATE_CACHE = new Map();
 const MAX_FINALIZED_TEMPLATE_CACHE = 128;
+const MAX_FINALIZED_TEMPLATE_CACHE_ENTRY_CHARS = 64 * 1024;
+
+/**
+ * Clears cached finalized template outputs (e.g., after sanitizer/locale hook changes or in tests).
+ */
+export function clearFinalizedTemplateCache() {
+    FINALIZED_TEMPLATE_CACHE.clear();
+}
 
 function compileTemplateEntry(templateContent) {
     if (!templateContent.includes('{{')) {
@@ -27,29 +35,33 @@ function compileTemplateEntry(templateContent) {
 
 /**
  * Sanitizes and optionally localizes rendered HTML in a single DOM parse pass.
- * Caches exact finalized outputs (preserving full DOMPurify sanitization) to avoid redundant passes.
+ * Caches exact finalized outputs within the per-entry size cap (preserving full DOMPurify sanitization).
  * @param {string} html
  * @param {boolean} sanitize
  * @param {boolean} localize
  * @returns {string}
  */
 function finalizeRenderedTemplate(html, sanitize, localize) {
+    const htmlText = typeof html === 'string' ? html : String(html ?? '');
+    const cacheable = htmlText.length <= MAX_FINALIZED_TEMPLATE_CACHE_ENTRY_CHARS;
     const lang = localize ? (document.documentElement.lang || '') : '';
-    const cacheKey = `${sanitize ? 1 : 0}|${localize ? 1 : 0}|${lang}\0${html}`;
-    const cached = FINALIZED_TEMPLATE_CACHE.get(cacheKey);
-    if (cached !== undefined) {
-        return cached;
+    const cacheKey = cacheable ? `${sanitize ? 1 : 0}|${localize ? 1 : 0}|${lang}\0${htmlText}` : '';
+    if (cacheable) {
+        const cached = FINALIZED_TEMPLATE_CACHE.get(cacheKey);
+        if (cached !== undefined) {
+            return cached;
+        }
     }
 
     let result;
     if (sanitize && localize) {
-        const fragment = DOMPurify.sanitize(html, { RETURN_DOM_FRAGMENT: true });
+        const fragment = DOMPurify.sanitize(htmlText, { RETURN_DOM_FRAGMENT: true });
         applyLocaleToContainer(fragment);
         const wrapper = document.createElement('div');
         wrapper.appendChild(fragment);
         result = wrapper.innerHTML;
     } else {
-        result = html;
+        result = htmlText;
         if (sanitize) {
             result = DOMPurify.sanitize(result);
         }
@@ -58,10 +70,12 @@ function finalizeRenderedTemplate(html, sanitize, localize) {
         }
     }
 
-    if (FINALIZED_TEMPLATE_CACHE.size >= MAX_FINALIZED_TEMPLATE_CACHE) {
-        FINALIZED_TEMPLATE_CACHE.clear();
+    if (cacheable && result.length <= MAX_FINALIZED_TEMPLATE_CACHE_ENTRY_CHARS) {
+        if (FINALIZED_TEMPLATE_CACHE.size >= MAX_FINALIZED_TEMPLATE_CACHE) {
+            FINALIZED_TEMPLATE_CACHE.clear();
+        }
+        FINALIZED_TEMPLATE_CACHE.set(cacheKey, result);
     }
-    FINALIZED_TEMPLATE_CACHE.set(cacheKey, result);
     return result;
 }
 

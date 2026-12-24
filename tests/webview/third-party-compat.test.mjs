@@ -922,3 +922,74 @@ test('managed ChatSurface keeps runtime admission suspended until all APP_READY 
     expect(runtimeIdx).toBeGreaterThan(lateListenerIdx);
     expect(errors).toEqual([]);
 });
+
+test('getContext freezes shared static sub-objects against external mutation', async () => {
+    const frontend = await createFrontend();
+    onTestFinished(frontend.close);
+    await frontend.startHost();
+    const { getContext } = await frontend.load('scripts/st-context.js');
+
+    const first = getContext();
+    const second = getContext();
+    expect(first.swipe).toBe(second.swipe);
+    expect(first.variables).toBe(second.variables);
+    expect(first.variables.local).toBe(second.variables.local);
+    expect(first.variables.global).toBe(second.variables.global);
+    expect(first.symbols).toBe(second.symbols);
+    expect(first.constants).toBe(second.constants);
+
+    for (const target of [first.swipe, first.variables, first.variables.local, first.variables.global, first.symbols, first.constants]) {
+        expect(Object.isFrozen(target)).toBe(true);
+    }
+    expect(() => { first.swipe.left = () => {}; }).toThrow(TypeError);
+    expect(() => { first.variables.local.get = () => 'hijacked'; }).toThrow(TypeError);
+    expect(() => { first.variables.global.set = () => {}; }).toThrow(TypeError);
+    expect(() => { first.symbols.ignore = Symbol('bad'); }).toThrow(TypeError);
+    expect(() => { first.constants.unset = 'bad'; }).toThrow(TypeError);
+});
+
+test('templates finalized cache skips oversized dynamic outputs and clears via clearFinalizedTemplateCache', async () => {
+    const frontend = await createFrontend();
+    onTestFinished(frontend.close);
+    await frontend.startHost();
+    const origInvoke = frontend.window.__TAURI_INTERNALS__.invoke;
+    frontend.window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'read_frontend_template' && args?.name === '__perf_cache_cap_test__.html') {
+            return '<div class="probe">{{body}}</div>';
+        }
+        return origInvoke(command, args, options);
+    };
+    const { DOMPurify } = await frontend.load('lib.js');
+    const { renderTemplateAsync, clearFinalizedTemplateCache } = await frontend.load('scripts/templates.js');
+
+    let sanitizeCalls = 0;
+    const origSanitize = DOMPurify.sanitize;
+    DOMPurify.sanitize = function (...args) {
+        sanitizeCalls += 1;
+        return origSanitize.apply(this, args);
+    };
+    try {
+        clearFinalizedTemplateCache();
+        const smallFirst = await renderTemplateAsync('__perf_cache_cap_test__', { body: 'hello' }, true, false);
+        const smallSecond = await renderTemplateAsync('__perf_cache_cap_test__', { body: 'hello' }, true, false);
+        expect(smallFirst).toBe('<div class="probe">hello</div>');
+        expect(smallSecond).toBe(smallFirst);
+        expect(sanitizeCalls).toBe(1);
+
+        clearFinalizedTemplateCache();
+        const smallThird = await renderTemplateAsync('__perf_cache_cap_test__', { body: 'hello' }, true, false);
+        expect(smallThird).toBe(smallFirst);
+        expect(sanitizeCalls).toBe(2);
+
+        // Oversized dynamic template (> 64 KiB) must not enter FINALIZED_TEMPLATE_CACHE.
+        const huge = 'x'.repeat(65 * 1024);
+        const hugeFirst = await renderTemplateAsync('__perf_cache_cap_test__', { body: huge }, true, false);
+        const hugeSecond = await renderTemplateAsync('__perf_cache_cap_test__', { body: huge }, true, false);
+        expect(hugeFirst).toBe(`<div class="probe">${huge}</div>`);
+        expect(hugeSecond).toBe(hugeFirst);
+        expect(sanitizeCalls).toBe(4);
+    } finally {
+        DOMPurify.sanitize = origSanitize;
+        clearFinalizedTemplateCache();
+    }
+});

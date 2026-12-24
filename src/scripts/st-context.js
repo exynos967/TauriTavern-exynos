@@ -145,7 +145,7 @@ let staticContextBindings = null;
 
 function getStaticContextBindings() {
     if (staticContextBindings === null) {
-        staticContextBindings = {
+        staticContextBindings = Object.freeze({
             registerMacro: MacrosParser.registerMacro.bind(MacrosParser),
             unregisterMacro: MacrosParser.unregisterMacro.bind(MacrosParser),
             registerFunctionTool: ToolManager.registerFunctionTool.bind(ToolManager),
@@ -153,7 +153,7 @@ function getStaticContextBindings() {
             isToolCallingSupported: ToolManager.isToolCallingSupported.bind(ToolManager),
             canPerformToolCalls: ToolManager.canPerformToolCalls.bind(ToolManager),
             registerDataBankScraper: ScraperManager.registerDataBankScraper.bind(ScraperManager),
-            swipe: {
+            swipe: Object.freeze({
                 left: swipe_left,
                 right: swipe_right,
                 to: swipe,
@@ -162,9 +162,9 @@ function getStaticContextBindings() {
                 refresh: refreshSwipeButtons,
                 isAllowed: isSwipingAllowed,
                 state: getSwipeState,
-            },
-            variables: {
-                local: {
+            }),
+            variables: Object.freeze({
+                local: Object.freeze({
                     get: getLocalVariable,
                     set: setLocalVariable,
                     del: deleteLocalVariable,
@@ -172,8 +172,8 @@ function getStaticContextBindings() {
                     inc: incrementLocalVariable,
                     dec: decrementLocalVariable,
                     has: existsLocalVariable,
-                },
-                global: {
+                }),
+                global: Object.freeze({
                     get: getGlobalVariable,
                     set: setGlobalVariable,
                     del: deleteGlobalVariable,
@@ -181,15 +181,15 @@ function getStaticContextBindings() {
                     inc: incrementGlobalVariable,
                     dec: decrementGlobalVariable,
                     has: existsGlobalVariable,
-                },
-            },
-            symbols: {
+                }),
+            }),
+            symbols: Object.freeze({
                 ignore: IGNORE_SYMBOL,
-            },
-            constants: {
+            }),
+            constants: Object.freeze({
                 unset: UNSET_VALUE,
-            },
-        };
+            }),
+        });
     }
     return staticContextBindings;
 }
