@@ -412,8 +412,6 @@ class PromptManager {
     #previewPending = false;
     /** A skipped UI refresh is applied when the panel becomes visible. */
     #uiStale = false;
-    /** A skipped dry-run preview is applied when the panel becomes visible. */
-    #dryRunStale = false;
     /**
      * Bumped on every UI render. Renders are async and may overlap (e.g. the
      * immediate preview and the debounced refresh); a render whose generation
@@ -1014,27 +1012,11 @@ class PromptManager {
         this.log('Initialized');
     }
 
-    #hasExternalDryRunListeners() {
-        const promptReady = eventSource.events?.[event_types.CHAT_COMPLETION_PROMPT_READY];
-        const afterCombine = eventSource.events?.[event_types.GENERATE_AFTER_COMBINE_PROMPTS];
-        return Boolean(
-            (Array.isArray(promptReady) && promptReady.length > 0)
-            || (Array.isArray(afterCombine) && afterCombine.length > 0),
-        );
-    }
-
     #observeVisibility() {
         const visibilityTarget = this.containerElement.closest('.drawer-content') ?? this.containerElement;
         this.#visibilityObserver = new IntersectionObserver(([entry]) => {
             this.#isVisible = entry.isIntersecting;
-            if (!this.#isVisible) return;
-            if (this.#dryRunStale) {
-                this.#dryRunStale = false;
-                if (this.#uiStale) this.render(false);
-                this.render(true);
-            } else if (this.#uiStale) {
-                this.render(false);
-            }
+            if (this.#isVisible && this.#uiStale) this.render(false);
         });
         this.#visibilityObserver.observe(visibilityTarget);
     }
@@ -1073,12 +1055,6 @@ class PromptManager {
 
     async #renderAfterTryGenerate() {
         if (!await this.#waitUntilGenerationIsIdle()) return;
-        if (!this.#isVisible && !this.#hasExternalDryRunListeners()) {
-            this.#dryRunStale = true;
-            this.#uiStale = true;
-            this.#previewPending = true;
-            return;
-        }
 
         this.profileStart('filling context');
         try {
@@ -1112,13 +1088,7 @@ class PromptManager {
         if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
 
         if (afterTryGenerate === true) {
-            if (!this.#isVisible && !this.#hasExternalDryRunListeners()) {
-                this.#dryRunStale = true;
-                this.#uiStale = true;
-                this.#previewPending = true;
-                return;
-            }
-            this.#dryRunStale = false;
+            // Previews also write variables and emit generation events while the panel is hidden.
             this.renderDryRunLatest();
             return;
         }
