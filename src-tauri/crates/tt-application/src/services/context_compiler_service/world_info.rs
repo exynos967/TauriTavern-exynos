@@ -217,7 +217,7 @@ impl ContextCompilerService {
     ) -> Vec<(WorldBookScope, String)> {
         let stored_global_worldbooks: Vec<String> = self
             .settings_repository
-            .load_user_settings()
+            .load_shared_user_settings()
             .await
             .ok()
             .map(|stored| {
@@ -277,7 +277,7 @@ impl ContextCompilerService {
         let mut session = if !scoped_books.is_empty() {
             let wi_settings = self
                 .settings_repository
-                .load_user_settings()
+                .load_shared_user_settings()
                 .await
                 .ok()
                 .map(|stored| load_world_info_settings_from_doc(&stored.settings))

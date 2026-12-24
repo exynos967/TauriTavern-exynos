@@ -207,12 +207,17 @@ impl SqliteCharacterRepository {
     }
 
     fn cached_character(&self, epoch: u64, name: &str) -> Option<Arc<Character>> {
-        let guard = self
+        let mut guard = self
             .character_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.0 == epoch {
             guard.1.get(name).map(Arc::clone)
+        } else if guard.0 < epoch {
+            // Release stale cards immediately once a newer SQLite epoch is observed.
+            guard.1.clear();
+            guard.0 = epoch;
+            None
         } else {
             None
         }
@@ -223,7 +228,10 @@ impl SqliteCharacterRepository {
             .character_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.0 != epoch {
+        if guard.0 > epoch || self.library.mutation_epoch() != epoch {
+            return;
+        }
+        if guard.0 < epoch {
             guard.0 = epoch;
             guard.1.clear();
         } else if guard.1.len() >= MAX_CHARACTER_CACHE_ENTRIES && !guard.1.contains_key(name) {
@@ -1752,9 +1760,7 @@ impl CharacterRepository for SqliteCharacterRepository {
             date_last_chat,
         );
         let shared = Arc::new(character);
-        if self.library.mutation_epoch() == epoch_before {
-            self.store_cached_character(epoch_before, name, &shared);
-        }
+        self.store_cached_character(epoch_before, name, &shared);
         Ok(shared)
     }
 
@@ -2450,6 +2456,12 @@ impl CharacterRepository for SqliteCharacterRepository {
     }
 
     async fn clear_cache(&self) -> Result<(), DomainError> {
+        let mut guard = self
+            .character_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = 0;
+        guard.1.clear();
         Ok(())
     }
 }
@@ -4367,5 +4379,60 @@ mod sqlite_truth_tests {
                 Some("1")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn character_cache_clears_on_clear_cache_and_rejects_stale_epoch_writes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let chars_dir = temp.path().join("default-user/characters");
+        let default_avatar = temp.path().join("default.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir,
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        repo.create_with_avatar("Alice", &sample_card("Alice", "v1"), None, None)
+            .await
+            .expect("seed Alice");
+
+        let first = repo.find_shared_by_name("Alice").await.expect("load v1");
+        let epoch_v1 = lib.mutation_epoch();
+        let cached_hit = repo.find_shared_by_name("Alice").await.expect("cache hit");
+        assert!(Arc::ptr_eq(&first, &cached_hit));
+
+        // Explicit `clear_cache` must drop all cached cards immediately.
+        repo.clear_cache().await.expect("clear_cache");
+        {
+            let guard = repo.character_cache.lock().unwrap();
+            assert!(guard.1.is_empty());
+        }
+
+        // Reload v1, advance epoch via SQLite write, and verify stale epoch lookup drops old
+        // cache entries and delayed stale-epoch stores cannot overwrite newer epochs.
+        let reloaded_v1 = repo.find_shared_by_name("Alice").await.expect("reload v1");
+        assert!(!Arc::ptr_eq(&first, &reloaded_v1));
+
+        repo.write_character_card_json("Alice", &sample_card("Alice", "v2"), None, None)
+            .await
+            .expect("save v2");
+        assert!(
+            repo.cached_character(lib.mutation_epoch(), "Alice")
+                .is_none()
+        );
+        assert!(repo.character_cache.lock().unwrap().1.is_empty());
+
+        let v2 = repo.find_shared_by_name("Alice").await.expect("load v2");
+        assert_eq!(v2.description, "v2");
+
+        // A delayed writer attempting to store under stale `epoch_v1` must not overwrite v2.
+        repo.store_cached_character(epoch_v1, "Alice", &reloaded_v1);
+        let after_stale = repo.find_shared_by_name("Alice").await.expect("still v2");
+        assert!(Arc::ptr_eq(&v2, &after_stale));
+        assert_eq!(after_stale.description, "v2");
     }
 }

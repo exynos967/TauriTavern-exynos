@@ -947,7 +947,7 @@ impl ContextCompilerService {
         request: &CompileChatContextInput,
     ) -> ReasoningPromptConfig {
         let mut cfg = ReasoningPromptConfig::default();
-        if let Ok(stored) = self.settings_repository.load_user_settings().await
+        if let Ok(stored) = self.settings_repository.load_shared_user_settings().await
             && let Ok(Some(Value::Object(reasoning))) =
                 stored.settings.get::<Value>(&["power_user", "reasoning"])
         {

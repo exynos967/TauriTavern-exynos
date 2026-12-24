@@ -207,7 +207,7 @@ pub(in crate::app::composition) async fn prepare_user_data(
     settings_repository: &SqliteSettingsRepository,
 ) -> Result<(), DomainError> {
     settings_repository.cleanup_orphaned_commit_staging().await;
-    let _ = settings_repository.load_user_settings().await?;
+    let _ = settings_repository.load_shared_user_settings().await?;
     Ok(())
 }
 

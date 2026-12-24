@@ -239,10 +239,10 @@ pub fn build_book_graph_edges(entries: &[WorldEntry]) -> Vec<WorldEdge> {
     // 3. `mentions` edges: entry A's content mentions entry B's primary key.
     // Single-pass Aho-Corasick matching preserves exact BTreeMap order and per-entry mention caps.
     let mut matcher = MentionMatcher::from_key_index(&by_key, active.len() <= 2);
-    for (idx_a, entry_a) in active.iter().enumerate() {
+    for entry_a in &active {
         matcher.find_mention_targets(
             &entry_a.content,
-            |idx_b| idx_a == idx_b,
+            |idx_b| active[idx_b].uid == entry_a.uid,
             |idx_b| {
                 record_edge(entry_a, active[idx_b], "mentions", MENTIONS_EDGE_WEIGHT);
             },
@@ -494,5 +494,47 @@ mod tests {
             &[(1, entries[0].content.as_str())],
         );
         assert_eq!(incremental, full_mentions);
+    }
+
+    #[test]
+    fn duplicate_uid_entries_skip_self_uid_consistently_under_mention_cap() {
+        use super::{WorldEntryKeyRef, build_book_mention_edges_for_sources};
+
+        // Two distinct entries sharing uid=1 reference each other's key (sorting first)
+        // plus 12 distinct targets; self-uid targets must never consume the 12-edge cap.
+        let mut entry_1a = make_entry("DupBook", 1, &["aaa_self_a"], "", "aaa_self_b", false);
+        entry_1a.entry_key = "dup_a".to_owned();
+        let mut entry_1b = make_entry("DupBook", 1, &["aaa_self_b"], "", "plain", false);
+        entry_1b.entry_key = "dup_b".to_owned();
+
+        let mut entries = vec![entry_1a, entry_1b];
+        for uid in 2..=15 {
+            let key = format!("target_{uid:02}");
+            entries[0].content.push(' ');
+            entries[0].content.push_str(&key);
+            entries.push(make_entry("DupBook", uid, &[&key], "", "plain", false));
+        }
+
+        let full_mentions: Vec<WorldEdge> = build_book_graph_edges(&entries)
+            .into_iter()
+            .filter(|e| e.source_uid == 1 && e.edge_kind == "mentions")
+            .collect();
+        let active_keys: Vec<WorldEntryKeyRef> = entries
+            .iter()
+            .filter(|e| !e.disabled)
+            .map(|e| WorldEntryKeyRef {
+                uid: e.uid,
+                keys: e.keys.clone(),
+            })
+            .collect();
+        let incremental = build_book_mention_edges_for_sources(
+            "DupBook",
+            &active_keys,
+            &[(1, entries[0].content.as_str())],
+        );
+
+        assert_eq!(full_mentions.len(), 12);
+        assert_eq!(incremental, full_mentions);
+        assert!(full_mentions.iter().all(|e| e.target_uid != 1));
     }
 }

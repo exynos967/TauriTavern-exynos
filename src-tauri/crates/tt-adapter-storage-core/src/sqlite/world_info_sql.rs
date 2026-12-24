@@ -311,8 +311,9 @@ fn read_existing_entry_preserved(
 enum BookEdgeUpdatePlan {
     None,
     /// Only active entries' `content` changed (uid, disabled, keys, and inclusion_group unchanged).
-    /// Keyed by `source_uid` so repeated edits in one batch keep the final content.
-    ContentOnly(BTreeMap<i64, String>),
+    /// Keyed by `source_uid -> (entry_key, content)`; if two distinct `entry_key`s share a `uid`
+    /// in the same batch, the plan immediately escalates to `FullRebuild`.
+    ContentOnly(BTreeMap<i64, (String, String)>),
     FullRebuild,
 }
 
@@ -342,11 +343,17 @@ impl BookEdgeUpdatePlan {
             match self {
                 Self::None => {
                     let mut changed = BTreeMap::new();
-                    changed.insert(next.uid, next.content.clone());
+                    changed.insert(next.uid, (next.entry_key.clone(), next.content.clone()));
                     *self = Self::ContentOnly(changed);
                 }
                 Self::ContentOnly(changed) => {
-                    changed.insert(next.uid, next.content.clone());
+                    if let Some((existing_key, _)) = changed.get(&next.uid)
+                        && existing_key != &next.entry_key
+                    {
+                        *self = Self::FullRebuild;
+                        return;
+                    }
+                    changed.insert(next.uid, (next.entry_key.clone(), next.content.clone()));
                 }
                 Self::FullRebuild => {}
             }
@@ -906,7 +913,7 @@ fn apply_book_edge_update_plan_in_tx(
 fn refresh_book_entry_mention_edges_in_tx(
     tx: &Transaction<'_>,
     book_name: &str,
-    changed_sources: &BTreeMap<i64, String>,
+    changed_sources: &BTreeMap<i64, (String, String)>,
     updated_at_ms: i64,
 ) -> Result<usize, DomainError> {
     if changed_sources.is_empty() || !world_edges_table_exists(tx)? {
@@ -935,9 +942,23 @@ fn refresh_book_entry_mention_edges_in_tx(
         ],
     )?;
 
+    // `world_entries` only enforces UNIQUE(book_name, entry_key), so multiple active entries
+    // may share a `uid`. If any modified `uid` appears more than once, fall back to a full
+    // book rebuild so sibling entries' `mentions` edges are never dropped.
+    let mut changed_uid_counts = HashMap::<i64, usize>::with_capacity(changed_sources.len());
+    for entry in &active_keys {
+        if changed_sources.contains_key(&entry.uid) {
+            let count = changed_uid_counts.entry(entry.uid).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                return rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms);
+            }
+        }
+    }
+
     let sources: Vec<(i64, &str)> = changed_sources
         .iter()
-        .map(|(&uid, content)| (uid, content.as_str()))
+        .map(|(&uid, (_, content))| (uid, content.as_str()))
         .collect();
     let edges = build_book_mention_edges_for_sources(book_name, &active_keys, &sources);
 
@@ -2129,5 +2150,135 @@ mod tests {
                 Ok(())
             })
             .expect("topology edit upsert");
+    }
+
+    #[test]
+    fn duplicate_uid_content_edits_preserve_sibling_mentions_and_match_full_graph() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let read_stored_edges =
+            |tx: &Transaction<'_>| -> Result<Vec<(i64, i64, String)>, DomainError> {
+                query_vec(
+                    tx,
+                    "SELECT source_uid, target_uid, edge_kind
+                     FROM world_edges
+                     WHERE source_book = 'DupUidBook'
+                     ORDER BY source_uid ASC, target_uid ASC, edge_kind ASC",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ["prep", "query", "read"],
+                )
+            };
+        let expected_edges =
+            |tx: &Transaction<'_>| -> Result<Vec<(i64, i64, String)>, DomainError> {
+                let entries = read_world_entries_for_book(tx, "DupUidBook")?;
+                let mut edges: Vec<(i64, i64, String)> = build_book_graph_edges(&entries)
+                    .into_iter()
+                    .map(|e| (e.source_uid, e.target_uid, e.edge_kind))
+                    .collect();
+                edges.sort();
+                Ok(edges)
+            };
+
+        let rev1 = library
+            .with_tx(|tx| {
+                let mut a = WorldEntry::new_default("DupUidBook", 1, 100);
+                a.entry_key = "dup_a".to_owned();
+                a.keys = vec!["alpha".to_owned()];
+                a.content = "Mentions target_two.".to_owned();
+
+                let mut b = WorldEntry::new_default("DupUidBook", 1, 100);
+                b.entry_key = "dup_b".to_owned();
+                b.keys = vec!["beta".to_owned()];
+                b.content = "Mentions target_three.".to_owned();
+
+                let mut t2 = WorldEntry::new_default("DupUidBook", 2, 100);
+                t2.keys = vec!["target_two".to_owned()];
+                let mut t3 = WorldEntry::new_default("DupUidBook", 3, 100);
+                t3.keys = vec!["target_three".to_owned()];
+                let mut t4 = WorldEntry::new_default("DupUidBook", 4, 100);
+                t4.keys = vec!["target_four".to_owned()];
+
+                let (_, rev) = upsert_single_entries_with_revision_in_tx(
+                    tx,
+                    "DupUidBook",
+                    vec![a, b, t2, t3, t4],
+                    100,
+                    Some(0),
+                )?;
+                assert_eq!(read_stored_edges(tx)?, expected_edges(tx)?);
+                Ok(rev)
+            })
+            .expect("seed duplicate uid book");
+
+        // 1. Edit only `dup_a`'s content: sibling `dup_b`'s mention (1 -> 3) must survive.
+        let rev2 = library
+            .with_tx(|tx| {
+                let (_, rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "DupUidBook",
+                    vec![RawWorldEntryInput {
+                        entry_key: "dup_a".to_owned(),
+                        raw_entry: json!({
+                            "uid": 1,
+                            "key": ["alpha"],
+                            "content": "Now mentions target_four.",
+                            "disable": false
+                        }),
+                    }],
+                    None,
+                    200,
+                    Some(rev1),
+                )?;
+                let stored = read_stored_edges(tx)?;
+                assert_eq!(stored, expected_edges(tx)?);
+                assert!(stored.iter().any(|e| *e == (1, 3, "mentions".to_owned())));
+                assert!(stored.iter().any(|e| *e == (1, 4, "mentions".to_owned())));
+                assert!(!stored.iter().any(|e| *e == (1, 2, "mentions".to_owned())));
+                Ok(rev)
+            })
+            .expect("single sibling content edit");
+
+        // 2. Edit both `dup_a` and `dup_b` in the same batch: neither entry's mentions may be lost.
+        library
+            .with_tx(|tx| {
+                let (_, _rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "DupUidBook",
+                    vec![
+                        RawWorldEntryInput {
+                            entry_key: "dup_a".to_owned(),
+                            raw_entry: json!({
+                                "uid": 1,
+                                "key": ["alpha"],
+                                "content": "Back to target_two.",
+                                "disable": false
+                            }),
+                        },
+                        RawWorldEntryInput {
+                            entry_key: "dup_b".to_owned(),
+                            raw_entry: json!({
+                                "uid": 1,
+                                "key": ["beta"],
+                                "content": "Also mentions target_four.",
+                                "disable": false
+                            }),
+                        },
+                    ],
+                    None,
+                    300,
+                    Some(rev2),
+                )?;
+                let stored = read_stored_edges(tx)?;
+                assert_eq!(stored, expected_edges(tx)?);
+                assert!(stored.iter().any(|e| *e == (1, 2, "mentions".to_owned())));
+                assert!(stored.iter().any(|e| *e == (1, 4, "mentions".to_owned())));
+                assert!(!stored.iter().any(|e| *e == (1, 3, "mentions".to_owned())));
+                Ok(())
+            })
+            .expect("batch duplicate uid content edit");
     }
 }

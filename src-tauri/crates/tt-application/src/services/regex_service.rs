@@ -60,7 +60,7 @@ impl RegexService {
         if stem.is_empty() {
             return Ok(false);
         }
-        let stored = match self.settings_repository.load_user_settings().await {
+        let stored = match self.settings_repository.load_shared_user_settings().await {
             Ok(stored) => stored,
             Err(tt_domain::errors::DomainError::NotFound(_)) => return Ok(false),
             Err(err) => return Err(ApplicationError::from(err)),
@@ -90,7 +90,7 @@ impl RegexService {
             });
         }
         // Fallback read from existing ST user settings (`extension_settings.regex`) before first native save.
-        let stored = match self.settings_repository.load_user_settings().await {
+        let stored = match self.settings_repository.load_shared_user_settings().await {
             Ok(stored) => stored,
             Err(tt_domain::errors::DomainError::NotFound(_)) => return Ok(Vec::new()),
             Err(err) => return Err(ApplicationError::from(err)),
