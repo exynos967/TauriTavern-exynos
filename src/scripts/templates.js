@@ -12,6 +12,11 @@ const TEMPLATE_CACHE = new Map();
 const INFLIGHT_TEMPLATES = new Map();
 /** @type {Map<string, string>} */
 const STATIC_RENDER_CACHE = new Map();
+/** @type {Map<string, string>} */
+const STATIC_SANITIZED_CACHE = new Map();
+/** @type {Map<string, string>} */
+const FINALIZED_TEMPLATE_CACHE = new Map();
+const MAX_FINALIZED_TEMPLATE_CACHE = 128;
 
 function compileTemplateEntry(templateContent) {
     if (!templateContent.includes('{{')) {
@@ -22,28 +27,82 @@ function compileTemplateEntry(templateContent) {
 
 /**
  * Sanitizes and optionally localizes rendered HTML in a single DOM parse pass.
+ * Caches exact finalized outputs (preserving full DOMPurify sanitization) to avoid redundant passes.
  * @param {string} html
  * @param {boolean} sanitize
  * @param {boolean} localize
  * @returns {string}
  */
 function finalizeRenderedTemplate(html, sanitize, localize) {
+    const lang = localize ? (document.documentElement.lang || '') : '';
+    const cacheKey = `${sanitize ? 1 : 0}|${localize ? 1 : 0}|${lang}\0${html}`;
+    const cached = FINALIZED_TEMPLATE_CACHE.get(cacheKey);
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    let result;
     if (sanitize && localize) {
         const fragment = DOMPurify.sanitize(html, { RETURN_DOM_FRAGMENT: true });
         applyLocaleToContainer(fragment);
         const wrapper = document.createElement('div');
         wrapper.appendChild(fragment);
-        return wrapper.innerHTML;
+        result = wrapper.innerHTML;
+    } else {
+        result = html;
+        if (sanitize) {
+            result = DOMPurify.sanitize(result);
+        }
+        if (localize) {
+            result = applyLocale(result);
+        }
     }
 
-    let result = html;
-    if (sanitize) {
-        result = DOMPurify.sanitize(result);
+    if (FINALIZED_TEMPLATE_CACHE.size >= MAX_FINALIZED_TEMPLATE_CACHE) {
+        FINALIZED_TEMPLATE_CACHE.clear();
     }
-    if (localize) {
-        result = applyLocale(result);
-    }
+    FINALIZED_TEMPLATE_CACHE.set(cacheKey, result);
     return result;
+}
+
+/**
+ * Finalizes a static template while caching its DOMPurify-sanitized output across locale changes.
+ * @param {string} templateKey
+ * @param {string} rawHtml
+ * @param {boolean} sanitize
+ * @param {boolean} localize
+ * @returns {string}
+ */
+function finalizeStaticTemplate(templateKey, rawHtml, sanitize, localize) {
+    const lang = localize ? (document.documentElement.lang || '') : '';
+    const renderKey = `${templateKey}|${lang}|${sanitize ? 1 : 0}|${localize ? 1 : 0}`;
+    const cachedHtml = STATIC_RENDER_CACHE.get(renderKey);
+    if (cachedHtml !== undefined) {
+        return cachedHtml;
+    }
+    let rendered;
+    if (sanitize) {
+        let sanitized = STATIC_SANITIZED_CACHE.get(templateKey);
+        if (sanitized === undefined) {
+            const fragment = DOMPurify.sanitize(rawHtml, { RETURN_DOM_FRAGMENT: true });
+            const wrapper = document.createElement('div');
+            wrapper.appendChild(fragment);
+            sanitized = wrapper.innerHTML;
+            STATIC_SANITIZED_CACHE.set(templateKey, sanitized);
+            if (localize && sanitized.includes('data-i18n')) {
+                applyLocaleToContainer(wrapper);
+                rendered = wrapper.innerHTML;
+            } else {
+                rendered = sanitized;
+            }
+        } else {
+            rendered = localize && sanitized.includes('data-i18n') ? applyLocale(sanitized) : sanitized;
+        }
+    } else {
+        rendered = localize && rawHtml.includes('data-i18n') ? applyLocale(rawHtml) : rawHtml;
+    }
+    STATIC_RENDER_CACHE.set(renderKey, rendered);
+    return rendered;
 }
 
 /**
@@ -58,6 +117,8 @@ const CAPTURED_TEMPLATES = new Set();
 const PARSED_SCRIPT_TEMPLATES = new WeakMap();
 
 onLocaleApplied(() => {
+    STATIC_RENDER_CACHE.clear();
+    FINALIZED_TEMPLATE_CACHE.clear();
     const lang = document.documentElement.lang || '';
     for (const root of CAPTURED_TEMPLATES) {
         if (LOCALIZED_TEMPLATES.get(root) !== lang) {
@@ -317,15 +378,7 @@ export async function renderTemplateAsync(templateId, templateData = {}, sanitiz
     try {
         const entry = await fetchTemplateAsync(templateId);
         if (entry.isStatic) {
-            const lang = localize ? (document.documentElement.lang || '') : '';
-            const renderKey = `${cacheKey}|${lang}|${sanitize ? 1 : 0}|${localize ? 1 : 0}`;
-            const cachedHtml = STATIC_RENDER_CACHE.get(renderKey);
-            if (cachedHtml !== undefined) {
-                return cachedHtml;
-            }
-            const rendered = finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
-            STATIC_RENDER_CACHE.set(renderKey, rendered);
-            return rendered;
+            return finalizeStaticTemplate(cacheKey, entry.render(templateData), sanitize, localize);
         }
         return finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
     } catch (err) {
@@ -362,15 +415,7 @@ export function renderTemplate(templateId, templateData = {}, sanitize = true, l
             : `/scripts/templates/${templateId}.html`;
         const entry = fetchTemplateSync(pathToTemplate);
         if (entry.isStatic) {
-            const lang = localize ? (document.documentElement.lang || '') : '';
-            const renderKey = `${pathToTemplate}|${lang}|${sanitize ? 1 : 0}|${localize ? 1 : 0}`;
-            const cachedHtml = STATIC_RENDER_CACHE.get(renderKey);
-            if (cachedHtml !== undefined) {
-                return cachedHtml;
-            }
-            const rendered = finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
-            STATIC_RENDER_CACHE.set(renderKey, rendered);
-            return rendered;
+            return finalizeStaticTemplate(pathToTemplate, entry.render(templateData), sanitize, localize);
         }
         return finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
     } catch (err) {
