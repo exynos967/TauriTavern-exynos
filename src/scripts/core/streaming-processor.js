@@ -130,7 +130,8 @@ export class StreamingProcessor {
             return;
         }
         const rt = getScriptRuntime();
-        const msg = this.targetMessage ?? (this.messageId >= 0 ? rt.chat[this.messageId] : null);
+        const canReadLiveChat = !this.abortedBySessionChange && rt.isSameActiveChatSession(this.sessionGuard);
+        const msg = this.targetMessage ?? (canReadLiveChat && this.messageId >= 0 ? rt.chat[this.messageId] : null);
         if (!msg || !Array.isArray(msg.swipe_info)) {
             return;
         }

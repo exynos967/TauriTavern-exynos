@@ -762,3 +762,97 @@ test('containerFallback keeps subsequent streaming frames incremental and avoids
         target.remove();
     }
 });
+
+test('ReasoningHandler rebinds when a mounted .mes is detached and remounted while preserving offscreen materializeMessage nodes', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    const { ReasoningHandler, ReasoningState } = await load('scripts/reasoning.js');
+    power_user.reasoning.auto_expand = true;
+
+    script.chat.push(message('Body', { reasoning: 'Initial **thought**' }));
+    await script.printMessages();
+
+    const mountedMes = window.document.querySelector('#chat > .mes[mesid="0"]');
+    expect(mountedMes).not.toBeNull();
+
+    // 1. Offscreen materializeMessage node (never connected yet) must be updated directly
+    //    without being overwritten by the existing connected `#chat .mes[mesid="0"]`.
+    const offscreenMes = mountedMes.cloneNode(true);
+    offscreenMes.querySelector('.mes_reasoning').innerHTML = '';
+    expect(offscreenMes.isConnected).toBe(false);
+    const offscreenHandler = new ReasoningHandler();
+    offscreenHandler.initHandleMessage(offscreenMes);
+    expect(offscreenHandler.messageDom).toBe(offscreenMes);
+    expect(offscreenMes.querySelector('.mes_reasoning strong')?.textContent).toBe('thought');
+
+    // 2. Mounted .mes detached and replaced by a new .mes[mesid="0"] (e.g. virtualized remount):
+    //    handler must detect detachment after mount and rebind to the new live node.
+    const streamHandler = new ReasoningHandler();
+    streamHandler.initHandleMessage(mountedMes);
+    streamHandler.state = ReasoningState.Thinking;
+    streamHandler.reasoning = 'Stream **v1**';
+    streamHandler.updateDom(0);
+    expect(mountedMes.querySelector('.mes_reasoning strong')?.textContent).toBe('v1');
+
+    const replacementMes = mountedMes.cloneNode(true);
+    replacementMes.querySelector('.mes_reasoning').innerHTML = '';
+    mountedMes.replaceWith(replacementMes);
+    expect(mountedMes.isConnected).toBe(false);
+    expect(replacementMes.isConnected).toBe(true);
+
+    // Same text during Thinking must rebind and render into replacementMes.
+    streamHandler.updateDom(0);
+    expect(streamHandler.messageDom).toBe(replacementMes);
+    expect(replacementMes.querySelector('.mes_reasoning strong')?.textContent).toBe('v1');
+
+    // Also verify Done state re-renders unchanged text when the node is remounted again.
+    streamHandler.state = ReasoningState.Done;
+    streamHandler.reasoning = 'Final **thought**';
+    streamHandler.updateDom(0, { final: true });
+    expect(replacementMes.querySelector('.mes_reasoning strong')?.textContent).toBe('thought');
+
+    const secondReplacement = replacementMes.cloneNode(true);
+    secondReplacement.querySelector('.mes_reasoning').innerHTML = '';
+    replacementMes.replaceWith(secondReplacement);
+    streamHandler.updateDom(0);
+    expect(streamHandler.messageDom).toBe(secondReplacement);
+    expect(secondReplacement.querySelector('.mes_reasoning strong')?.textContent).toBe('thought');
+});
+
+test('StreamingProcessor does not touch new chat messages when session is invalidated without targetMessage', async () => {
+    const { script, load } = await openFrontend();
+    const { StreamingProcessor } = await load('scripts/core/streaming-processor.js');
+    const { PromptReasoning } = await load('scripts/reasoning.js');
+
+    const oldMsg = {
+        ...message('Old chat msg', { marker: 'old' }),
+        swipes: ['Old chat msg'],
+        swipe_id: 0,
+        swipe_info: [{ extra: { marker: 'old-swipe' } }],
+    };
+    script.chat.push(oldMsg);
+    await script.printMessages();
+
+    const processor = new StreamingProcessor('normal', false, new Date(), '', new PromptReasoning());
+    processor.messageId = 0;
+    processor.targetMessage = null;
+
+    // Simulate switching to a new chat session where index 0 belongs to a completely different message.
+    const untouchedExtra = { origin: 'new-chat-sentinel' };
+    const newChatMsg = {
+        ...message('New chat msg', { origin: 'new-chat-live-extra' }),
+        swipes: ['New chat msg'],
+        swipe_id: 0,
+        swipe_info: [{ extra: untouchedExtra }],
+    };
+    processor.sessionGuard = { ...processor.sessionGuard, sessionEpoch: processor.sessionGuard.sessionEpoch - 1 };
+    script.chat.splice(0, script.chat.length, newChatMsg);
+
+    expect(processor.abortIfSessionInvalidated()).toBe(true);
+    expect(newChatMsg.swipe_info[0].extra).toBe(untouchedExtra);
+    expect(newChatMsg.swipe_info[0].extra).toEqual({ origin: 'new-chat-sentinel' });
+
+    // Error cleanup after session invalidation must also leave the new chat untouched.
+    await processor.onErrorStreaming();
+    expect(newChatMsg.swipe_info[0].extra).toBe(untouchedExtra);
+    expect(newChatMsg.swipe_info[0].extra).toEqual({ origin: 'new-chat-sentinel' });
+});
