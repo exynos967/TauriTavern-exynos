@@ -96,9 +96,14 @@ export async function mountCodeMirrorEditor(source, { onChange, signal, format }
         ? [source.selectionEnd, source.selectionStart]
         : [source.selectionStart, source.selectionEnd];
 
-    // The editor takes the source's box. Read computed styles before mutating inline style so
-    // small and `field-sizing: content` textareas incur zero write-before-read style thrashing;
-    // only hide `contentVisibility` for large fixed-height textareas before measuring `offsetHeight`.
+    // The editor takes the source's box. For large fixed-height textareas, hide contentVisibility
+    // before reading height so Blink skips laying out massive source text; for small or
+    // field-sizing:content textareas, avoid write-before-read style invalidation thrashing.
+    const sourceContentVisibility = source.style.contentVisibility;
+    const hideSourceContentForMeasure = source.value.length > 2048;
+    if (hideSourceContentForMeasure) {
+        source.style.contentVisibility = 'hidden';
+    }
     const sourceStyle = getComputedStyle(source);
     const flex = sourceStyle.flex;
     const minHeight = sourceStyle.minHeight;
@@ -107,11 +112,8 @@ export async function mountCodeMirrorEditor(source, { onChange, signal, format }
     const backgroundColor = sourceStyle.backgroundColor;
     const borderRadius = sourceStyle.borderRadius;
     const resize = sourceStyle.resize;
-    const hideSourceContentForMeasure = source.value.length > 2048
-        && sourceStyle.getPropertyValue('field-sizing') !== 'content';
-    const sourceContentVisibility = hideSourceContentForMeasure ? source.style.contentVisibility : '';
-    if (hideSourceContentForMeasure) {
-        source.style.contentVisibility = 'hidden';
+    if (hideSourceContentForMeasure && sourceStyle.getPropertyValue('field-sizing') === 'content') {
+        source.style.contentVisibility = sourceContentVisibility;
     }
     const sourceHeight = source.offsetHeight;
     const wrapper = document.createElement('div');
@@ -197,9 +199,7 @@ export async function mountCodeMirrorEditor(source, { onChange, signal, format }
     mountedEditors.set(source, handle);
     source.insertAdjacentElement('afterend', wrapper);
     source.style.display = 'none';
-    if (hideSourceContentForMeasure) {
-        source.style.contentVisibility = sourceContentVisibility;
-    }
+    source.style.contentVisibility = sourceContentVisibility;
     if (focused) editor.focus();
     return handle;
 }
