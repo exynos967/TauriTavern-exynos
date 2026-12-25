@@ -8,7 +8,11 @@ import {
     createCharacterCreateService,
 } from '../../../tauri/main/services/characters/character-create-service.js';
 import { createCharacterFormService } from '../../../tauri/main/services/characters/character-form-service.js';
-import { assertCharacterAvatarFileName } from '../../../tauri/main/services/characters/character-identity.js';
+import {
+    assertCharacterAvatarFileName,
+    characterAvatarFileNameFromStem,
+    characterStemFromAvatarFileName,
+} from '../../../tauri/main/services/characters/character-identity.js';
 import { createCharacterService } from '../../../tauri/main/services/characters/character-service.js';
 import { createUploadService } from '../../../tauri/main/services/uploads/upload-service.js';
 import { commandErrorStatus, getCommandErrorMessage } from '../../util/command-error-utils.js';
@@ -35,7 +39,6 @@ export { CHARACTER_CREATE_WARNINGS };
  *   getSingleCharacter?: ((body: any) => Promise<any | null>) | undefined;
  *   invalidateCharacterCache?: (() => void) | undefined;
  *   resolveCharacterId?: ((options?: { avatar?: any; fallbackName?: string }) => Promise<string | null>) | undefined;
- *   resolveExistingCharacterId?: ((options?: { avatar?: any; fallbackName?: string }) => Promise<string | null>) | undefined;
  *   createCharacterFromForm?: ((formData: FormData, requestUrl: URL) => Promise<CharacterCreateOutcome>) | undefined;
  *   createCharacterFromPayload?: ((payload: Record<string, any>) => Promise<CharacterCreateOutcome>) | undefined;
  *   editCharacterFromForm?: ((formData: FormData, requestUrl: URL) => Promise<void>) | undefined;
@@ -76,19 +79,15 @@ export { CHARACTER_CREATE_WARNINGS };
  *
  * @typedef {{
  *   avatar: string;
- *   character: any;
+ *   character_id: string;
  *   warnings: CharacterCreateWarning[];
  * }} CharacterCreateResult
  *
  * @typedef {{
  *   file_name: string;
  *   replaced: boolean;
- *   character: any;
  *   lorebook: any;
- *   post_import: {
- *     has_agent_profiles: boolean;
- *     has_agent_skills: boolean;
- *   };
+ *   agent_assets: any;
  * }} CharacterImportResult
  *
  * @typedef {{
@@ -179,20 +178,6 @@ function buildCharacterMergeUpdate(body) {
 }
 
 /**
- * @param {any} character
- * @param {'agentProfiles' | 'skills'} field
- * @returns {boolean}
- */
-function hasCharacterEmbeddedAgentAsset(character, field) {
-    const sources = [
-        character?.data?.extensions?.tauritavern,
-        character?.extensions?.tauritavern,
-    ];
-    return sources.some(source => source && typeof source === 'object' && !Array.isArray(source)
-        && source[field] !== undefined && source[field] !== null);
-}
-
-/**
  * Resolves the active singleton `TauriMainContext` services in production while
  * allowing unit tests to inject custom `deps` without mutating host state.
  *
@@ -245,11 +230,6 @@ function resolveCharacterRuntime(deps = {}) {
         ?? hostContext?.resolveCharacterId
         ?? ((options) => getCharacterService().resolveCharacterId(options));
 
-    /** @type {(options?: { avatar?: any; fallbackName?: string }) => Promise<string | null>} */
-    const resolveExistingCharacterId = deps.resolveExistingCharacterId
-        ?? hostContext?.resolveExistingCharacterId
-        ?? ((options) => getCharacterService().resolveExistingCharacterId(options));
-
     /** @type {ReturnType<typeof createCharacterCreateService> | null} */
     let createService = null;
     const getCreateService = () => {
@@ -268,8 +248,6 @@ function resolveCharacterRuntime(deps = {}) {
         if (!formService) {
             formService = createCharacterFormService({
                 safeInvoke: /** @type {any} */ (safeInvoke),
-                resolveCharacterId,
-                resolveExistingCharacterId,
                 materializeUploadFile,
             });
         }
@@ -293,7 +271,6 @@ function resolveCharacterRuntime(deps = {}) {
                 characterService?.invalidateCharacterCache();
             }),
         resolveCharacterId,
-        resolveExistingCharacterId,
         createCharacterFromForm: deps.createCharacterFromForm
             ?? hostContext?.createCharacterFromForm
             ?? ((formData, requestUrl) => getCreateService().createCharacterFromForm(formData, requestUrl)),
@@ -447,9 +424,10 @@ export async function createCharacter(formDataOrPayload, options = {}) {
     }
 
     runtime.invalidateCharacterCache();
+    const characterId = String(outcome?.character_id || '');
     return {
-        avatar: String(outcome?.character?.avatar || ''),
-        character: outcome?.character ?? null,
+        avatar: characterId ? characterAvatarFileNameFromStem(characterId) : '',
+        character_id: characterId,
         warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
     };
 }
@@ -533,11 +511,11 @@ export async function deleteCharacterByAvatar(params = {}, deps = {}) {
 }
 
 /**
- * Renames a character by exact avatar identity and returns the normalized updated character.
+ * Renames a character by exact avatar identity and returns `{ avatar }`.
  *
  * @param {{ avatar_url?: unknown; new_name?: string | undefined }} [params]
  * @param {CharacterIpcDeps} [deps]
- * @returns {Promise<any>}
+ * @returns {Promise<{ avatar: string }>}
  */
 export async function renameCharacterByAvatar(params = {}, deps = {}) {
     const runtime = resolveCharacterRuntime(deps);
@@ -549,12 +527,11 @@ export async function renameCharacterByAvatar(params = {}, deps = {}) {
         throw createCharacterIpcError('Character rename payload is invalid', 400);
     }
 
-    const renamed = await runtime.safeInvoke('rename_character', {
+    const newCharacterId = await runtime.safeInvoke('rename_character', {
         dto: { old_name: characterId, new_name: newName },
     });
-    const normalized = runtime.normalizeCharacter(renamed);
     runtime.invalidateCharacterCache();
-    return normalized;
+    return { avatar: characterAvatarFileNameFromStem(newCharacterId) };
 }
 
 /**
@@ -570,23 +547,17 @@ export async function duplicateCharacterByAvatar(params, deps = {}) {
         throw createCharacterIpcError('avatar URL not found', 400);
     }
 
-    let avatar;
+    let characterId;
     try {
-        avatar = assertCharacterAvatarFileName(avatarUrl, 'avatar_url', { required: true });
+        characterId = characterStemFromAvatarFileName(avatarUrl, 'avatar_url', { required: true });
     } catch (error) {
         throw createCharacterIpcError(getCommandErrorMessage(error), 400, error);
     }
 
     const runtime = resolveCharacterRuntime(deps);
-    const characterId = await resolveCharacterIdStrict(runtime.resolveExistingCharacterId, { avatar });
-    if (!characterId) {
-        throw createCharacterIpcError('Character not found', 404);
-    }
-
-    const created = await runtime.safeInvoke('duplicate_character', { dto: { name: characterId } });
-    const normalized = runtime.normalizeCharacter(created);
+    const copyId = await runtime.safeInvoke('duplicate_character', { dto: { name: characterId } });
     runtime.invalidateCharacterCache();
-    return { path: String(normalized?.avatar || '') };
+    return { path: characterAvatarFileNameFromStem(copyId) };
 }
 
 /**
@@ -774,18 +745,12 @@ export async function importCharacterFromForm(formData, deps = {}) {
         await fileInfo.cleanup();
     }
 
-    const normalized = runtime.normalizeCharacter(imported.character);
     runtime.invalidateCharacterCache();
-    const fileName = String(normalized?.avatar || '').replace(/\.png$/i, '');
 
     return {
-        file_name: fileName,
+        file_name: imported.character_id,
         replaced,
-        character: normalized,
         lorebook: imported.lorebook,
-        post_import: {
-            has_agent_profiles: hasCharacterEmbeddedAgentAsset(normalized, 'agentProfiles'),
-            has_agent_skills: hasCharacterEmbeddedAgentAsset(normalized, 'skills'),
-        },
+        agent_assets: imported.agent_assets ?? null,
     };
 }

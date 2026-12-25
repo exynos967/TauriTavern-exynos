@@ -8,8 +8,8 @@ use crate::app::AppState;
 use crate::presentation::commands::helpers::run_json_command;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::agent_dto::{
-    AgentDeleteSessionDto, AgentReadSessionDto, AgentRenameSessionDto, AgentSaveProfileDto,
-    AgentStartSessionRunDto,
+    AgentDeleteSessionDto, AgentForkSessionDto, AgentReadSessionDto, AgentRenameSessionDto,
+    AgentSaveProfileDto, AgentStartSessionRunDto,
 };
 
 #[derive(Deserialize)]
@@ -18,6 +18,7 @@ pub enum AgentSessionRequest {
     LoadProfile,
     SaveProfile { dto: Box<AgentSaveProfileDto> },
     Create,
+    Fork { dto: AgentForkSessionDto },
     List,
     Rename { dto: AgentRenameSessionDto },
     Delete { dto: AgentDeleteSessionDto },
@@ -53,6 +54,14 @@ pub async fn agent_session_handle(
                 "agent_session_handle:create",
                 "Failed to create Agent Session",
                 service.create_session(),
+            )
+            .await
+        }
+        AgentSessionRequest::Fork { dto } => {
+            run_json_command(
+                "agent_session_handle:fork",
+                "Failed to fork Agent Session",
+                service.fork_session(dto),
             )
             .await
         }

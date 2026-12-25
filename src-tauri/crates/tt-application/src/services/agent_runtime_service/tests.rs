@@ -294,7 +294,11 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
         ) -> Result<(), DomainError> {
             unimplemented!()
         }
-        async fn create_session(&self, _: &AgentSession) -> Result<(), DomainError> {
+        async fn create_session(
+            &self,
+            _: &AgentSession,
+            _: Option<&tt_ports::repositories::agent_session_repository::AgentSessionForkSource>,
+        ) -> Result<(), DomainError> {
             unimplemented!()
         }
         async fn load_session(&self, _: &str) -> Result<AgentSession, DomainError> {
@@ -312,6 +316,7 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
         async fn append_session_message(
             &self,
             _: &str,
+            _: Option<u64>,
             _: NewAgentSessionMessage,
         ) -> Result<AgentSessionMessage, DomainError> {
             unimplemented!()
@@ -346,6 +351,12 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
             unimplemented!()
         }
         async fn open_filesystem(&self, _: &str) -> Result<Arc<dyn WorkspaceFs>, DomainError> {
+            unimplemented!()
+        }
+        async fn open_session_filesystem(
+            &self,
+            _: &str,
+        ) -> Result<Arc<dyn WorkspaceFs>, DomainError> {
             unimplemented!()
         }
         async fn commit_persistent_changes(

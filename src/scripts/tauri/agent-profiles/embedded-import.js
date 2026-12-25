@@ -51,16 +51,6 @@ export function extractPresetEmbeddedProfiles(preset) {
     return normalizeEmbeddedProfiles(preset?.extensions?.tauritavern?.agentProfiles);
 }
 
-/**
- * @param {any} character
- */
-export function extractCharacterEmbeddedProfiles(character) {
-    return normalizeEmbeddedProfiles(
-        character?.data?.extensions?.tauritavern?.agentProfiles
-        ?? character?.extensions?.tauritavern?.agentProfiles,
-    );
-}
-
 function getAgentProfileApi() {
     return getEmbeddedImportApi({
         select: hostAbi => hostAbi.api?.agent?.profiles,
@@ -212,18 +202,17 @@ export async function maybePromptForPresetEmbeddedProfiles({ apiId, name, preset
 }
 
 /**
- * @param {{ avatarFileName: string; label: string; loadCharacter: () => Promise<any> }} options
+ * @param {{ avatarFileName: string; label: string; embedded: unknown }} options
  */
-export async function maybePromptForCharacterEmbeddedProfiles({ avatarFileName, label, loadCharacter }) {
+export async function maybePromptForCharacterEmbeddedProfiles({ avatarFileName, label, embedded }) {
     return maybePromptForCharacterEmbeddedImport({
         getApi: getAgentProfileApi,
         reportError: reportEmbeddedProfileError,
         avatarFileName,
         label,
-        loadCharacter,
-        extensionKey: 'agentProfiles',
+        embedded,
         reminderPrefix: 'AlertProfileCharacter',
-        extractItems: extractCharacterEmbeddedProfiles,
+        extractItems: () => normalizeEmbeddedProfiles(embedded),
         prompt: previewAndPromptEmbeddedProfiles,
     });
 }

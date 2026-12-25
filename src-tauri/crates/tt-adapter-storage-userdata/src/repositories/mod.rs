@@ -1,5 +1,6 @@
 pub(crate) mod character_avatar_outbox;
 pub(crate) mod character_card_codec;
+pub(crate) mod character_card_files;
 mod file_content_repository;
 mod file_skill_repository;
 mod file_sprite_repository;

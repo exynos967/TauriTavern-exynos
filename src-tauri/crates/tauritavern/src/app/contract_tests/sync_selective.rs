@@ -846,6 +846,7 @@ pub(super) fn build_real_reconciler(
     let char_repo = Arc::new(SqliteCharacterRepository::new(
         Arc::clone(&library),
         data_dir.characters().to_path_buf(),
+        data_dir.default_user().join("user").join("images"),
         data_dir.default_avatar().to_path_buf(),
         Arc::new(MediaAvatarImageProcessor),
     ));

@@ -374,7 +374,7 @@ impl AgentRuntimeService {
     ) -> Result<Vec<u8>, ApplicationError> {
         let path = WorkspacePath::parse(dto.path)?;
         Ok(self
-            .workspace_files(&dto.run_id)
+            .owned_files(&dto.owner)
             .await?
             .read_file(&path, MAX_TOOL_IMAGE_BYTES)
             .await?)
@@ -385,11 +385,7 @@ impl AgentRuntimeService {
         dto: AgentReadWorkspaceFileDto,
     ) -> Result<AgentWorkspaceFileDto, ApplicationError> {
         let path = WorkspacePath::parse(dto.path)?;
-        let file = self
-            .workspace_files(&dto.run_id)
-            .await?
-            .read_text(&path)
-            .await?;
+        let file = self.owned_files(&dto.owner).await?.read_text(&path).await?;
         let metrics = TextMetrics::from_text(&file.text);
         Ok(AgentWorkspaceFileDto {
             path: file.path.as_str().to_string(),
@@ -468,12 +464,12 @@ impl AgentRunActivity for AgentRuntimeService {
 }
 
 fn admit_run_prompt_snapshot(
-    prompt_snapshot: Value,
+    mut prompt_snapshot: Value,
     context_policy: &AgentContextPolicy,
     frozen_run_input_snapshot: Option<Value>,
     evaluate_ejs: Option<bool>,
 ) -> Result<(Value, AgentPromptRequest), ApplicationError> {
-    let request = admit_prompt_snapshot(&prompt_snapshot, context_policy)?;
+    let request = admit_prompt_snapshot(&mut prompt_snapshot, context_policy)?;
     let prompt_snapshot =
         finalize_run_prompt_snapshot(prompt_snapshot, frozen_run_input_snapshot, evaluate_ejs)?;
     Ok((prompt_snapshot, request))
@@ -534,6 +530,11 @@ mod tests {
         assert_eq!(
             stored_snapshot.get("evaluateEjs").and_then(Value::as_bool),
             Some(false)
+        );
+        assert!(
+            stored_snapshot["chatCompletionPayload"]
+                .get("messages")
+                .is_none()
         );
     }
 

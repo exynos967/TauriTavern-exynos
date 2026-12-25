@@ -717,10 +717,13 @@ impl GroupChatRepository for NoopDeps {
 
 #[async_trait]
 impl CharacterRepository for NoopDeps {
-    async fn find_by_name(&self, _: &str) -> Result<Character, DomainError> {
+    async fn find_by_name(
+        &self,
+        _: &str,
+    ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError> {
         unimplemented!()
     }
-    async fn find_all(&self, _: bool) -> Result<Vec<Character>, DomainError> {
+    async fn find_all(&self) -> Result<Vec<Character>, DomainError> {
         unimplemented!()
     }
     async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
@@ -735,20 +738,20 @@ impl CharacterRepository for NoopDeps {
         _: &str,
         _: Option<&Path>,
         _: Option<ImageCrop>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<(), DomainError> {
         unimplemented!()
     }
-    async fn rename(&self, _: &str, _: &str) -> Result<Character, DomainError> {
+    async fn rename(&self, _: &str, _: &str) -> Result<String, DomainError> {
         unimplemented!()
     }
-    async fn duplicate(&self, _: &str) -> Result<Character, DomainError> {
+    async fn duplicate(&self, _: &str) -> Result<String, DomainError> {
         unimplemented!()
     }
     async fn import_character(
         &self,
         _: &Path,
         _: Option<String>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError> {
         unimplemented!()
     }
     async fn replace_character(
@@ -756,7 +759,7 @@ impl CharacterRepository for NoopDeps {
         _: &Path,
         _: &str,
         _: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError> {
         unimplemented!()
     }
     async fn read_character_card_json(&self, _: &str) -> Result<String, DomainError> {

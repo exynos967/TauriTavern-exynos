@@ -8,6 +8,20 @@ import {
 import { ensureJsonl, stripJsonl } from '../src/tauri/main/kernel/chat-utils.js';
 import { createCharacterService } from '../src/tauri/main/services/characters/character-service.js';
 
+function storedCard(card, facts = {}) {
+    return {
+        json_data: JSON.stringify(card),
+        avatar: 'Alice.png',
+        chat: 'Alice - chat',
+        create_date: '2026-10-25T12:00:00.000Z',
+        chat_size: 1,
+        data_size: 2,
+        date_added: 3,
+        date_last_chat: 4,
+        ...facts,
+    };
+}
+
 test('character index invalidation defers refresh until the next lookup', async () => {
     let reads = 0;
     const service = createCharacterService({
@@ -18,10 +32,10 @@ test('character index invalidation defers refresh until the next lookup', async 
         },
     });
 
-    assert.equal(await service.resolveExistingCharacterId({ fallbackName: 'Character 1' }), 'Stem 1');
+    assert.equal(await service.resolveCharacterId({ fallbackName: 'Character 1' }), 'Stem 1');
     service.invalidateCharacterCache();
-    assert.equal(await service.resolveExistingCharacterId({ fallbackName: 'Character 1' }), null);
-    assert.equal(await service.resolveExistingCharacterId({ fallbackName: 'Character 2' }), 'Stem 2');
+    assert.equal(await service.resolveCharacterId({ fallbackName: 'Character 1' }), 'Character 1');
+    assert.equal(await service.resolveCharacterId({ fallbackName: 'Character 2' }), 'Stem 2');
     assert.equal(reads, 2);
 });
 
@@ -32,11 +46,7 @@ test('getCharacterByAvatar treats avatar_url as an exact avatar filename identit
         safeInvoke: async (command, args) => {
             calls.push({ command, args });
             assert.equal(command, 'get_character');
-            return {
-                name: args.name,
-                avatar: `${args.name}.png`,
-                data: { extensions: {} },
-            };
+            return storedCard({ spec: 'chara_card_v2', data: { name: args.name } }, { avatar: `${args.name}.png` });
         },
     });
 
@@ -111,11 +121,7 @@ test('getCharacterByAvatar keeps name lookup only when avatar identity is absent
             calls.push({ command, args });
             assert.equal(command, 'get_character');
             assert.deepEqual(args, { name: 'Alice' });
-            return {
-                name: 'Alice',
-                avatar: 'Alice.png',
-                data: { extensions: {} },
-            };
+            return storedCard({ spec: 'chara_card_v2', data: { name: 'Alice' } });
         },
     });
 
@@ -129,12 +135,7 @@ test('getCharacterByAvatar keeps name lookup only when avatar identity is absent
 
 test('getCharacterByAvatar returns normalized card preserving embedded v2 fields', async () => {
     const service = createCharacterService({
-        safeInvoke: async () => ({
-            name: 'Alice',
-            avatar: 'Alice.png',
-            chat: 'Alice - 2026-10-25@12h00m00s',
-            json_data: JSON.stringify({ spec: 'chara_card_v2', data: { name: 'Alice', description: 'd' } }),
-        }),
+        safeInvoke: async () => storedCard({ spec: 'chara_card_v2', data: { name: 'Alice', description: 'd' } }),
     });
     const card = await getCharacterByAvatar('Alice.png', { context: service });
     assert.equal(card.name, 'Alice');
@@ -145,28 +146,19 @@ test('getCharacterByAvatar returns normalized card preserving embedded v2 fields
 
 test('getCharacterByAvatar restores open card fields without narrowing their JSON types', async () => {
     const service = createCharacterService({
-        safeInvoke: async () => ({
-            name: 'Alice',
-            avatar: 'Alice.png',
-            create_date: 'projected date',
-            description: 'projected description',
-            extensions: {
-                depth_prompt: { prompt: '', depth: '', role: 'system' },
-            },
-            json_data: JSON.stringify({
-                spec: 'chara_card_v2',
-                create_date: 123,
-                unknown_root: { kept: true },
-                data: {
-                    name: 'Alice',
-                    description: { raw: true },
-                    unknown_data: [1, 2, 3],
-                    alternate_greetings: '',
-                    extensions: {
-                        depth_prompt: { prompt: '', depth: '', role: 'system' },
-                    },
+        safeInvoke: async () => storedCard({
+            spec: 'chara_card_v2',
+            create_date: 123,
+            unknown_root: { kept: true },
+            data: {
+                name: 'Alice',
+                description: { raw: true },
+                unknown_data: [1, 2, 3],
+                alternate_greetings: '',
+                extensions: {
+                    depth_prompt: { prompt: '', depth: '', role: 'system' },
                 },
-            }),
+            },
         }),
     });
 
@@ -180,6 +172,23 @@ test('getCharacterByAvatar restores open card fields without narrowing their JSO
     assert.deepEqual(character.data.description, { raw: true });
     assert.equal(character.data.alternate_greetings, '');
     assert.equal(character.data.extensions.depth_prompt.depth, '');
+});
+
+test('getCharacterByAvatar upgrades a card without a spec and adds the facts of its file', async () => {
+    const stored = storedCard({ name: 'Alice', description: 'd', creatorcomment: 'notes', tags: 'a, b', custom: 1 });
+    const service = createCharacterService({ safeInvoke: async () => stored });
+
+    const character = await getCharacterByAvatar('Alice.png', { context: service });
+
+    assert.equal(character.spec, 'chara_card_v2');
+    assert.equal(character.custom, 1);
+    assert.equal(character.data.description, 'd');
+    assert.equal(character.data.creator_notes, 'notes');
+    assert.deepEqual(character.data.tags, ['a', 'b']);
+    assert.equal(character.talkativeness, 0.5);
+    for (const [field, value] of Object.entries(stored)) {
+        assert.equal(character[field], value, field);
+    }
 });
 
 test('getCharacterChats maps cached backend summaries to upstream listing shape', async () => {

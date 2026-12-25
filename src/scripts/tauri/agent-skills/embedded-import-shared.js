@@ -387,7 +387,6 @@ export function reportEmbeddedImportError(error, { logMessage, title }) {
  * @typedef {{
  *   getApi: () => unknown;
  *   reportError: (error: unknown) => void;
- *   extensionKey: string;
  *   reminderPrefix: string;
  *   prompt: (options: { items: TItem[]; sourceLabel: string; storageKey: string }) => Promise<void>;
  * }} EmbeddedImportPromptBase
@@ -421,7 +420,7 @@ async function runEmbeddedImportPrompt({ getApi, reportError, prompt }, resolve)
 
 /**
  * @template TItem
- * @param {EmbeddedImportPromptBase<TItem> & { apiId: string; name: string; preset: any; extractItems: () => TItem[] }} options
+ * @param {EmbeddedImportPromptBase<TItem> & { apiId: string; name: string; preset: any; extensionKey: string; extractItems: () => TItem[] }} options
  */
 export async function maybePromptForPresetEmbeddedImport({
     getApi, reportError, apiId, name, preset, extensionKey, reminderPrefix, extractItems, prompt,
@@ -436,22 +435,15 @@ export async function maybePromptForPresetEmbeddedImport({
 
 /**
  * @template TItem
- * @param {EmbeddedImportPromptBase<TItem> & { avatarFileName: string; label: string; loadCharacter: () => Promise<any>; extractItems: (character: any) => TItem[] }} options
+ * @param {EmbeddedImportPromptBase<TItem> & { avatarFileName: string; label: string; embedded: unknown; extractItems: () => TItem[] }} options
  */
 export async function maybePromptForCharacterEmbeddedImport({
-    getApi, reportError, avatarFileName, label, loadCharacter, extensionKey, reminderPrefix, extractItems, prompt,
+    getApi, reportError, avatarFileName, label, embedded, reminderPrefix, extractItems, prompt,
 }) {
-    return runEmbeddedImportPrompt({ getApi, reportError, prompt }, async () => {
-        if (typeof loadCharacter !== 'function') {
-            throw new Error('loadCharacter is required');
-        }
-        const character = await loadCharacter();
-        return {
-            embedded: character?.data?.extensions?.tauritavern?.[extensionKey]
-                ?? character?.extensions?.tauritavern?.[extensionKey],
-            items: extractItems(character),
-            reminderParts: [reminderPrefix, avatarFileName],
-            sourceLabel: String(label || character?.name || character?.data?.name || t`Imported character`),
-        };
-    });
+    return runEmbeddedImportPrompt({ getApi, reportError, prompt }, () => ({
+        embedded,
+        items: extractItems(),
+        reminderParts: [reminderPrefix, avatarFileName],
+        sourceLabel: label,
+    }));
 }

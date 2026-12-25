@@ -12,8 +12,8 @@ use tt_adapter_storage_core::sqlite::migration::{
 use tt_adapter_storage_core::sqlite::{
     SqliteLibrary, merge_legacy_unverified_cleanup_paths_on_file, verify_sqlite_file_integrity,
 };
-use tt_adapter_storage_userdata::export_character_structured_files;
 use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
+use tt_adapter_storage_userdata::{SqliteAgentRepository, export_character_structured_files};
 use tt_application::services::data_archive_service::{DataArchiveJobRegistry, DataArchiveService};
 use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_domain::errors::DomainError;
@@ -70,10 +70,17 @@ pub(in crate::app) fn build_archive_storage_finalizer(
                 &existing_retained,
             )?;
             if has_sqlite_db {
-                // Carry forward local retained-path protection into the staged candidate DB
-                // BEFORE the swap, so `ReopenAndVerify` never writes while `import-state.json` exists.
+                // Carry forward local retained-path protection and strip bloated Agent prompt
+                // snapshots from the staged archive BEFORE the swap, so `ReopenAndVerify` never
+                // writes while `import-state.json` exists and host markers never skip cleanup.
                 let staged_db = normalized_root.join("_tauritavern").join("library.db");
                 merge_legacy_unverified_cleanup_paths_on_file(&staged_db, &existing_retained)?;
+                SqliteAgentRepository::strip_prompt_snapshots_in_dir(
+                    &normalized_root
+                        .join("_tauritavern")
+                        .join("agent-workspaces"),
+                )?;
+                SqliteAgentRepository::strip_sqlite_run_prompt_snapshots_on_file(&staged_db)?;
                 return Ok(());
             }
             // Consume legacy flat structured data strictly from the staged archive directory,

@@ -26,15 +26,15 @@ export function settingsRevision(settings) {
     };
 }
 
-function characterDto(character) {
-    return { ...character, extensions: character.data?.extensions, json_data: character.json_data ?? null };
+function characterListEntry(character) {
+    return { ...character, extensions: character.data?.extensions };
 }
 
-export function readCharacter({ json }, name) {
+function readCharacter({ json }, name) {
     const avatar = characterAvatarFileNameFromStem(name);
     const character = json('/api/characters/get', { avatar_url: avatar });
     if (typeof character.json_data !== 'string') throw new Error(`/api/characters/get (${avatar}): expected raw card text in json_data`);
-    return characterDto(character);
+    return character;
 }
 
 const WORLD_INFO_READ_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -48,7 +48,7 @@ export function createReadCommands(backend, resources, worldInfoState = null) {
             throw { Unsupported: `Mock Tauri host does not support agent_run_handle:${request?.action}` };
         },
         get_bootstrap_metadata: () => ({
-            characters: json('/api/characters/all').map(characterDto), groups: json('/api/groups/all'),
+            characters: json('/api/characters/all').map(characterListEntry), groups: json('/api/groups/all'),
             avatars: json('/api/avatars/get'), secret_state: json('/api/secrets/read'),
             available_chat_completion_sources: 'all',
             supports_native_chat_compiler: false,

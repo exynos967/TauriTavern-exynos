@@ -102,6 +102,12 @@ declare global {
         extra?: ChatMessageExtra;
     }
 
+    interface ApiErrorInfo {
+        message: string;
+        code?: string;
+        category?: string;
+    }
+
     interface BaseMessageExtra {
         api?: string;
         model?: string;
@@ -119,6 +125,8 @@ declare global {
         token_count?: number;
         time_to_first_token?: number | null;
         prompt_cache?: { input_tokens: number; cached_tokens: number };
+        /** The last generation failed; the text can still hold what arrived before the error. */
+        api_error?: ApiErrorInfo;
         /** When false, the message cannot be swiped. */
         swipeable?: boolean;
         overswipe_behavior?: OVERSWIPE_BEHAVIOR;

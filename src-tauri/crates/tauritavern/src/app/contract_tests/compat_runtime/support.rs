@@ -600,7 +600,10 @@ impl FaultInjectingCharacterRepo {
 
 #[async_trait]
 impl CharacterRepository for FaultInjectingCharacterRepo {
-    async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+    async fn find_by_name(
+        &self,
+        name: &str,
+    ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError> {
         if let Some(err) = self.fault_for_name(name) {
             return Err(err);
         }
@@ -614,8 +617,8 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
         self.inner.find_shared_by_name(name).await
     }
 
-    async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
-        self.inner.find_all(shallow).await
+    async fn find_all(&self) -> Result<Vec<Character>, DomainError> {
+        self.inner.find_all().await
     }
 
     async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
@@ -639,7 +642,7 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
         character_card_json: &str,
         avatar_path: Option<&Path>,
         crop: Option<ImageCrop>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<(), DomainError> {
         if self
             .fail_write_card_remaining
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -652,7 +655,7 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
             .await
     }
 
-    async fn rename(&self, old_name: &str, new_name: &str) -> Result<Character, DomainError> {
+    async fn rename(&self, old_name: &str, new_name: &str) -> Result<String, DomainError> {
         self.inner.rename(old_name, new_name).await
     }
 
@@ -668,7 +671,7 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
         old_name: &str,
         new_display_name: &str,
         exact_target_stem: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<String, DomainError> {
         if let Some(barrier) = &self.rename_barrier {
             barrier.pause_at_rename(exact_target_stem).await;
         }
@@ -677,7 +680,7 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
             .await
     }
 
-    async fn duplicate(&self, name: &str) -> Result<Character, DomainError> {
+    async fn duplicate(&self, name: &str) -> Result<String, DomainError> {
         self.inner.duplicate(name).await
     }
 
@@ -685,7 +688,7 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
         &self,
         file_path: &Path,
         preserve_file_name: Option<String>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError> {
         self.inner
             .import_character(file_path, preserve_file_name)
             .await
@@ -696,7 +699,7 @@ impl CharacterRepository for FaultInjectingCharacterRepo {
         file_path: &Path,
         name: &str,
         primary_lorebook: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError> {
         self.inner
             .replace_character(file_path, name, primary_lorebook)
             .await

@@ -9,10 +9,13 @@ use serde_json::Value;
 use tokio::fs;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+#[cfg(test)]
+use crate::png_card_metadata::read_character_data_from_png;
 use crate::png_card_metadata::{
-    CharacterPngReadOutcome, is_png_bytes, read_character_data_from_png,
-    read_character_data_from_png_classified, strip_character_data_from_png,
-    write_character_data_to_png,
+    CharacterPngReadOutcome, estimated_card_png_len, is_png_bytes,
+    read_character_data_from_png_classified, read_character_data_from_png_file,
+    strip_character_data_from_png, strip_character_data_from_png_file, write_character_data_to_png,
+    write_character_data_to_png_writer,
 };
 use crate::repositories::character_avatar_outbox::{
     StagedAvatarFile, avatar_stem, canonical_character_avatar, enqueue_pending_avatar_delete_in_tx,
@@ -29,6 +32,11 @@ use crate::repositories::character_card_codec::{
     normalize_preserved_file_stem, parse_imported_character_json, prepare_imported_card,
     prepare_imported_character_for_storage, resolve_import_base_stem,
 };
+use crate::repositories::character_card_files::{
+    CardFiles, PreparedCharxAssets, delete_card_files, read_charx_card_json, stage_charx_assets,
+    stored_card_files,
+};
+use crate::zipkit::{MediaArchive, run_blocking};
 use tt_adapter_storage_core::chat_directory_identity::sanitize_chat_dir_key;
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{
@@ -38,13 +46,14 @@ use tt_adapter_storage_core::sqlite::{
     SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_optional, query_vec,
 };
 use tt_contracts::client_asset_paths::validate_path_segment;
+use tt_contracts::observability::USER_VISIBLE_ERROR;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::character::Character;
 use tt_ports::avatar_images::{AvatarImageProcessor, ImageCrop};
 use tt_ports::repositories::character_repository::{
     CHARACTER_CREATE_WARNING_AVATAR_IMPORT_FAILED, CharacterChat, CharacterCreateResult,
-    CharacterCreateWarning, CharacterExportSnapshot, CharacterRepository,
+    CharacterCreateWarning, CharacterExportSnapshot, CharacterRepository, StoredCharacter,
 };
 
 /// `schema_meta` flag recording that legacy disk PNG character metadata (and any pre-v9
@@ -143,17 +152,36 @@ pub(crate) fn project_character_png_bytes_blocking(
     full_card_json: &str,
 ) -> Result<Vec<u8>, DomainError> {
     let disk_path = characters_dir.join(format!("{stem}.png"));
-    let avatar_bytes = match std::fs::read(&disk_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => PLACEHOLDER_AVATAR_PNG.to_vec(),
+    let mut png = Vec::new();
+    match std::fs::File::open(&disk_path) {
+        Ok(file) => {
+            let avatar_len = file
+                .metadata()
+                .ok()
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .unwrap_or(0);
+            png.reserve(estimated_card_png_len(avatar_len, full_card_json.len()));
+            write_character_data_to_png_writer(file, full_card_json, &mut png)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            png.reserve(estimated_card_png_len(
+                PLACEHOLDER_AVATAR_PNG.len(),
+                full_card_json.len(),
+            ));
+            write_character_data_to_png_writer(
+                std::io::Cursor::new(PLACEHOLDER_AVATAR_PNG),
+                full_card_json,
+                &mut png,
+            )?;
+        }
         Err(error) => {
             return Err(DomainError::InternalError(format!(
                 "Failed to read character avatar PNG {}: {error}",
                 disk_path.display()
             )));
         }
-    };
-    write_character_data_to_png(&avatar_bytes, full_card_json)
+    }
+    Ok(png)
 }
 
 const MAX_CHARACTER_CACHE_ENTRIES: usize = 8;
@@ -170,7 +198,10 @@ pub struct SqliteCharacterRepository {
     pub(super) before_rename_sql_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(super) after_duplicate_snapshot_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) before_import_sql_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     characters_dir: PathBuf,
+    user_images_dir: PathBuf,
     default_avatar_path: PathBuf,
     avatar_images: Arc<dyn AvatarImageProcessor>,
     migrated_checked: AtomicBool,
@@ -187,6 +218,7 @@ impl SqliteCharacterRepository {
     pub fn new(
         library: Arc<SqliteLibrary>,
         characters_dir: PathBuf,
+        user_images_dir: PathBuf,
         default_avatar_path: PathBuf,
         avatar_images: Arc<dyn AvatarImageProcessor>,
     ) -> Self {
@@ -196,7 +228,10 @@ impl SqliteCharacterRepository {
             before_rename_sql_hook: None,
             #[cfg(test)]
             after_duplicate_snapshot_hook: None,
+            #[cfg(test)]
+            before_import_sql_hook: None,
             characters_dir,
+            user_images_dir,
             default_avatar_path,
             avatar_images,
             migrated_checked: AtomicBool::new(false),
@@ -440,7 +475,7 @@ impl SqliteCharacterRepository {
                         );
                     }
                     CharacterPngReadOutcome::CardJson(card_json) => {
-                        let decoded = match decode_character(card_json.clone()) {
+                        let decoded = match decode_character(&card_json) {
                             Ok(decoded) => decoded,
                             Err(DomainError::InvalidData(reason)) => {
                                 tracing::warn!(
@@ -571,7 +606,7 @@ impl SqliteCharacterRepository {
                             "Cannot normalize character avatar `{old_avatar}` to `{canonical}`: canonical row already exists"
                         )));
                     }
-                    let decoded = decode_character(full_card_json.clone())?;
+                    let decoded = decode_character(&full_card_json)?;
                     let owner_key = Self::owner_key(&stem);
                     let (chat_size, date_last_chat) =
                         chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
@@ -982,7 +1017,7 @@ impl SqliteCharacterRepository {
         png_size_override: Option<i64>,
         pending_avatar_write: Option<Vec<u8>>,
         write_mode: CharacterWriteMode,
-    ) -> Result<(Character, Option<i64>), DomainError> {
+    ) -> Result<(StoredCharacter, Option<i64>), DomainError> {
         let stem_owned = stem.to_owned();
         let avatar = canonical_character_avatar(stem);
         let owner_key = Self::owner_key(stem);
@@ -1080,7 +1115,13 @@ impl SqliteCharacterRepository {
 
                 tx.commit()
                     .map_err(|e| map_sqlite_error("Commit character write tx", e))?;
-                Ok((character, op_seq))
+                Ok((
+                    StoredCharacter {
+                        character,
+                        card_json,
+                    },
+                    op_seq,
+                ))
             })
             .await
     }
@@ -1290,14 +1331,48 @@ impl SqliteCharacterRepository {
         }
     }
 
+    async fn packed_card_image(
+        &self,
+        character_name: &str,
+        icon: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, DomainError> {
+        if let Some(icon) = icon {
+            match self.avatar_images.process(icon, None).await {
+                Ok(image) => match strip_character_data_from_png(&image) {
+                    Ok(pure) => return Ok(pure),
+                    Err(error) => tracing::error!(
+                        target: USER_VISIBLE_ERROR,
+                        "The avatar of character '{}' cannot be used, so it was replaced by the default avatar: {}",
+                        character_name,
+                        error
+                    ),
+                },
+                Err(error) => tracing::error!(
+                    target: USER_VISIBLE_ERROR,
+                    "The avatar of character '{}' cannot be used, so it was replaced by the default avatar: {}",
+                    character_name,
+                    error
+                ),
+            }
+        }
+        let default_avatar = self.read_default_avatar().await?;
+        strip_character_data_from_png(&default_avatar)
+    }
+
     async fn import_character_file(
         &self,
         file_path: &Path,
         mode: CharacterImportMode<'_>,
-    ) -> Result<Character, DomainError> {
-        let file_data = fs::read(file_path).await.map_err(|error| {
-            DomainError::InternalError(format!("Failed to read character import file: {error}"))
-        })?;
+    ) -> Result<StoredCharacter, DomainError> {
+        enum CardImportCarrier {
+            PureAvatar(Vec<u8>),
+            Charx(MediaArchive),
+        }
+
+        struct PendingCharxCommit {
+            prepared: PreparedCharxAssets,
+            previous: CardFiles,
+        }
 
         let ext = file_path
             .extension()
@@ -1305,19 +1380,30 @@ impl SqliteCharacterRepository {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        let (pure_avatar_png, card_json) = match ext.as_str() {
+        let (card_json, carrier) = match ext.as_str() {
             "png" => {
-                let card_json = read_character_data_from_png(&file_data)?;
-                let pure_avatar = strip_character_data_from_png(&file_data)?;
-                (pure_avatar, card_json)
+                // Stream card metadata and pure avatar chunks directly from disk without
+                // loading the full source PNG (which may exceed hundreds of MB) into RAM.
+                let card_json = read_character_data_from_png_file(file_path).await?;
+                let pure_avatar = strip_character_data_from_png_file(file_path).await?;
+                (card_json, CardImportCarrier::PureAvatar(pure_avatar))
             }
             "json" => {
+                let file_data = fs::read(file_path).await.map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to read character import file: {error}"
+                    ))
+                })?;
                 let card_json = String::from_utf8(file_data).map_err(|e| {
                     DomainError::InvalidData(format!("Failed to decode JSON character file: {e}"))
                 })?;
                 let default_avatar = self.read_default_avatar().await?;
                 let pure_avatar = strip_character_data_from_png(&default_avatar)?;
-                (pure_avatar, card_json)
+                (card_json, CardImportCarrier::PureAvatar(pure_avatar))
+            }
+            "charx" => {
+                let (card_json, archive) = read_charx_card_json(file_path).await?;
+                (card_json, CardImportCarrier::Charx(archive))
             }
             other => {
                 return Err(DomainError::InvalidData(format!(
@@ -1330,6 +1416,8 @@ impl SqliteCharacterRepository {
             mut character,
             mut card,
         } = parse_imported_character_json(&card_json)?;
+        // Free raw imported JSON before preparing and serializing the stored card.
+        drop(card_json);
 
         let is_replace = matches!(mode, CharacterImportMode::Replace { .. });
         let (file_stem, target_path, _stem_guard) = match mode {
@@ -1354,15 +1442,55 @@ impl SqliteCharacterRepository {
                 let stem = file_stem.to_owned();
                 let path = self.get_character_path(&stem)?;
                 let guard = self.lock_stem(&stem).await;
+                if !self.character_exists_in_db(&stem).await? {
+                    return Err(DomainError::NotFound(format!(
+                        "Character not found: {stem}"
+                    )));
+                }
                 (stem, path, guard)
             }
         };
 
         prepare_imported_character_for_storage(&mut character, &file_stem);
         prepare_imported_card(&mut card, &character, mode)?;
+        let character_name = character.name.clone();
+
+        // Validate and stage CHARX assets BEFORE mutating SQLite or overwriting any existing
+        // disk targets: if archive extraction fails, the existing card and files stay untouched.
+        let (pure_avatar_png, pending_charx) = match carrier {
+            CardImportCarrier::PureAvatar(pure_avatar) => (pure_avatar, None),
+            CardImportCarrier::Charx(archive) => {
+                let mut prepared = stage_charx_assets(
+                    archive,
+                    &self.characters_dir,
+                    &self.user_images_dir,
+                    &character_name,
+                    &card,
+                )
+                .await?;
+                let mut previous = if is_replace {
+                    stored_card_files(
+                        &self.library,
+                        &self.characters_dir,
+                        &self.user_images_dir,
+                        &file_stem,
+                    )
+                    .await
+                } else {
+                    CardFiles::default()
+                };
+                previous.forget_files_of(&prepared.files);
+                let pure_avatar = self
+                    .packed_card_image(&character_name, prepared.icon.take())
+                    .await?;
+                (pure_avatar, Some(PendingCharxCommit { prepared, previous }))
+            }
+        };
 
         let final_card_json = card.to_string();
-        let decoded = decode_character(final_card_json.clone())?;
+        drop(card);
+        drop(character);
+        let decoded = decode_character(&final_card_json)?;
         let png_size = pure_avatar_png.len() as i64;
         let canonical_avatar = canonical_character_avatar(&file_stem);
 
@@ -1375,6 +1503,11 @@ impl SqliteCharacterRepository {
             pure_avatar_png.clone(),
         )
         .await?;
+
+        #[cfg(test)]
+        if let Some(hook) = self.before_import_sql_hook.as_ref() {
+            hook();
+        }
 
         // Single authoritative commit point: atomically updates `characters`, wipes prior
         // scripts/approvals/seed state on Replace, and persists `pending_character_avatar_ops`
@@ -1398,9 +1531,58 @@ impl SqliteCharacterRepository {
             Ok(result) => result,
             Err(db_err) => {
                 let _ = fs::remove_file(&staged_tmp).await;
+                drop(pending_charx);
                 return Err(db_err);
             }
         };
+
+        if let Some(PendingCharxCommit { prepared, previous }) = pending_charx {
+            let PreparedCharxAssets {
+                files,
+                staged,
+                missing,
+                ..
+            } = prepared;
+            match run_blocking(move || staged.publish()).await {
+                Ok(()) => {
+                    if let Err(error) = files.delete_other_formats().await {
+                        tracing::error!(
+                            target: USER_VISIBLE_ERROR,
+                            "Character '{}' was imported, but some replaced sprite files could not be cleaned up: {}",
+                            character_name,
+                            error
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        target: USER_VISIBLE_ERROR,
+                        "Character '{}' was imported, but some of its files could not be saved: {}",
+                        character_name,
+                        error
+                    );
+                }
+            }
+            if !missing.is_empty() {
+                tracing::warn!("Entries missing from the card archive: {missing:?}");
+                tracing::error!(
+                    target: USER_VISIBLE_ERROR,
+                    "Character '{}' was imported, but {} of its files are missing from the archive.",
+                    character_name,
+                    missing.len()
+                );
+            }
+            if is_replace
+                && let Err(error) = delete_card_files(&self.library, previous, &file_stem).await
+            {
+                tracing::error!(
+                    target: USER_VISIBLE_ERROR,
+                    "Character '{}' was replaced, but some files of the previous card could not be deleted: {}",
+                    character_name,
+                    error
+                );
+            }
+        }
 
         let staged_file = op_seq.map(|seq| StagedAvatarFile {
             avatar: canonical_avatar,
@@ -1418,7 +1600,7 @@ impl SqliteCharacterRepository {
         old_name: &str,
         new_name: &str,
         exact_target_stem: Option<&str>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<String, DomainError> {
         self.ensure_directory_exists().await?;
         self.ensure_migrated_if_needed().await?;
 
@@ -1494,7 +1676,8 @@ impl SqliteCharacterRepository {
             .set("name", &name_val);
 
         let updated_card_json = card.to_string();
-        let decoded = decode_character(updated_card_json.clone())?;
+        drop(card);
+        let decoded = decode_character(&updated_card_json)?;
 
         // R3-P1-02 & R2-P2-02: Strictly verify/strip the source avatar and pre-stage ONLY into a
         // private temporary file (NEVER write to the final `new_path` before SQLite commits!), so
@@ -1672,11 +1855,11 @@ impl SqliteCharacterRepository {
                     None
                 };
 
-                Ok((character, write_op_seq))
+                Ok(write_op_seq)
             })
             .await;
 
-        let (character, write_op_seq) = match sql_result {
+        let write_op_seq = match sql_result {
             Ok(result) => result,
             Err(error) => {
                 if let Some(tmp_path) = staged_tmp {
@@ -1704,14 +1887,69 @@ impl SqliteCharacterRepository {
                 .await?;
         }
 
-        Ok(character)
+        Ok(target_file_stem)
     }
 }
 
 #[async_trait]
 impl CharacterRepository for SqliteCharacterRepository {
-    async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
-        self.find_shared_by_name(name).await.map(|c| (*c).clone())
+    async fn find_by_name(&self, name: &str) -> Result<StoredCharacter, DomainError> {
+        let _ = self.get_character_path(name)?;
+        self.ensure_migrated_if_needed().await?;
+        let _stem_guard = self.lock_stem(name).await;
+
+        let epoch_before = self.library.mutation_epoch();
+        let cached = self.cached_character(epoch_before, name);
+
+        let avatar = format!("{name}.png");
+        let owner_key = Self::owner_key(name);
+        let avatar_q = avatar.clone();
+        let (db_row, (chat_size, date_last_chat)) = self
+            .library
+            .read_async(move |conn| {
+                let row: Option<(String, i64, i64)> = query_optional(
+                    conn,
+                    "SELECT full_card_json, png_ctime_ms, png_mtime_ms
+                     FROM characters WHERE avatar = ?1",
+                    [&avatar_q],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "Load character row",
+                )?;
+                let stats = Self::query_owner_chat_stats(conn, &owner_key)?;
+                Ok((row, stats))
+            })
+            .await?;
+
+        let Some((full_card_json, png_ctime_ms, png_mtime_ms)) = db_row else {
+            return Err(DomainError::NotFound(format!(
+                "Character not found: {name}"
+            )));
+        };
+
+        let character = if let Some(shared) = cached
+            && self.library.mutation_epoch() == epoch_before
+        {
+            (*shared).clone()
+        } else {
+            let decoded = decode_character(&full_card_json)?;
+            let character = Self::apply_file_and_chat_facts(
+                decoded,
+                name,
+                &avatar,
+                png_ctime_ms,
+                png_mtime_ms,
+                chat_size,
+                date_last_chat,
+            );
+            let shared = Arc::new(character.clone());
+            self.store_cached_character(epoch_before, name, &shared);
+            character
+        };
+
+        Ok(StoredCharacter {
+            character,
+            card_json: full_card_json,
+        })
     }
 
     async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
@@ -1749,7 +1987,8 @@ impl CharacterRepository for SqliteCharacterRepository {
             )));
         };
 
-        let decoded = decode_character(full_card_json)?;
+        let decoded = decode_character(&full_card_json)?;
+        drop(full_card_json);
         let character = Self::apply_file_and_chat_facts(
             decoded,
             name,
@@ -1764,25 +2003,19 @@ impl CharacterRepository for SqliteCharacterRepository {
         Ok(shared)
     }
 
-    async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
+    async fn find_all(&self) -> Result<Vec<Character>, DomainError> {
         self.ensure_migrated_if_needed().await?;
 
         let (db_rows, chat_stats) = self
             .library
             .read_async(move |conn| {
-                // Only load `shallow_json` when listing shallow cards so heavy
-                // `full_card_json` blobs (multi-MB character books / greetings)
-                // are never read from SQLite during startup or list views.
-                let sql = if shallow {
-                    "SELECT avatar, shallow_json, png_ctime_ms, png_mtime_ms
-                     FROM characters ORDER BY avatar ASC"
-                } else {
-                    "SELECT avatar, full_card_json, png_ctime_ms, png_mtime_ms
-                     FROM characters ORDER BY avatar ASC"
-                };
+                // Only load `shallow_json` so heavy `full_card_json` blobs
+                // (multi-MB character books / greetings) are never read from SQLite
+                // during startup or list views.
                 let rows = query_vec(
                     conn,
-                    sql,
+                    "SELECT avatar, shallow_json, png_ctime_ms, png_mtime_ms
+                     FROM characters ORDER BY avatar ASC",
                     [],
                     |r| {
                         Ok((
@@ -1809,52 +2042,25 @@ impl CharacterRepository for SqliteCharacterRepository {
             let owner_key = Self::owner_key(&stem);
             let (chat_size, date_last_chat) = chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
 
-            if shallow {
-                match serde_json::from_str::<Character>(&payload_json) {
-                    Ok(cached_shallow) => {
-                        let mut character = Self::apply_file_and_chat_facts(
-                            cached_shallow,
-                            &stem,
-                            &avatar,
-                            png_ctime_ms,
-                            png_mtime_ms,
-                            chat_size,
-                            date_last_chat,
-                        );
-                        // `Character::shallow` is `#[serde(skip)]`, so restore it explicitly.
-                        character.shallow = true;
-                        characters.push(character);
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            target: tt_contracts::observability::USER_VISIBLE_ERROR,
-                            "Failed to deserialize shallow character {}: {}",
-                            stem,
-                            error
-                        );
-                    }
+            match serde_json::from_str::<Character>(&payload_json) {
+                Ok(cached_shallow) => {
+                    characters.push(Self::apply_file_and_chat_facts(
+                        cached_shallow,
+                        &stem,
+                        &avatar,
+                        png_ctime_ms,
+                        png_mtime_ms,
+                        chat_size,
+                        date_last_chat,
+                    ));
                 }
-            } else {
-                match decode_character(payload_json) {
-                    Ok(decoded) => {
-                        characters.push(Self::apply_file_and_chat_facts(
-                            decoded,
-                            &stem,
-                            &avatar,
-                            png_ctime_ms,
-                            png_mtime_ms,
-                            chat_size,
-                            date_last_chat,
-                        ));
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            target: tt_contracts::observability::USER_VISIBLE_ERROR,
-                            "Failed to decode character {}: {}",
-                            stem,
-                            error
-                        );
-                    }
+                Err(error) => {
+                    tracing::error!(
+                        target: tt_contracts::observability::USER_VISIBLE_ERROR,
+                        "Failed to deserialize shallow character {}: {}",
+                        stem,
+                        error
+                    );
                 }
             }
         }
@@ -1885,6 +2091,14 @@ impl CharacterRepository for SqliteCharacterRepository {
         let file_path = self.get_character_path(name)?;
         self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
+
+        let card_files = stored_card_files(
+            &self.library,
+            &self.characters_dir,
+            &self.user_images_dir,
+            name,
+        )
+        .await;
 
         let avatar = canonical_character_avatar(name);
         let owner_key = Self::owner_key(name);
@@ -1939,6 +2153,16 @@ impl CharacterRepository for SqliteCharacterRepository {
                 error
             );
         }
+
+        if let Err(error) = delete_card_files(&self.library, card_files, name).await {
+            tracing::error!(
+                target: USER_VISIBLE_ERROR,
+                "Deleted character '{}' but could not delete all files of its card: {}",
+                name,
+                error
+            );
+        }
+
         Ok(())
     }
 
@@ -1948,26 +2172,25 @@ impl CharacterRepository for SqliteCharacterRepository {
         character_card_json: &str,
         avatar_path: Option<&Path>,
         crop: Option<ImageCrop>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<(), DomainError> {
         let _file_path = self.get_character_path(name)?;
         self.ensure_migrated_if_needed().await?;
         let _stem_guard = self.lock_stem(name).await;
 
-        let decoded = decode_character(character_card_json.to_owned())?;
+        let decoded = decode_character(character_card_json)?;
 
         let Some(avatar_path) = avatar_path else {
             // Metadata-only update: ZERO disk PNG read/write and ZERO PNG chunk re-encoding!
-            return self
-                .commit_character_row_in_sqlite(
-                    name,
-                    decoded,
-                    character_card_json.to_owned(),
-                    None,
-                    None,
-                    CharacterWriteMode::UpdateExisting,
-                )
-                .await
-                .map(|(character, _)| character);
+            self.commit_character_row_in_sqlite(
+                name,
+                decoded,
+                character_card_json.to_owned(),
+                None,
+                None,
+                CharacterWriteMode::UpdateExisting,
+            )
+            .await?;
+            return Ok(());
         };
 
         // Avatar + metadata update: verify character exists in SQLite FIRST before processing disk image.
@@ -1993,7 +2216,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         )
         .await?;
 
-        let (character, op_seq) = match self
+        let (_, op_seq) = match self
             .commit_character_row_in_sqlite(
                 name,
                 decoded,
@@ -2019,7 +2242,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         self.reconcile_pending_avatars_with_staged(staged_file)
             .await?;
 
-        Ok(character)
+        Ok(())
     }
 
     async fn resolve_rename_target_stem(
@@ -2031,7 +2254,7 @@ impl CharacterRepository for SqliteCharacterRepository {
             .await
     }
 
-    async fn rename(&self, old_name: &str, new_name: &str) -> Result<Character, DomainError> {
+    async fn rename(&self, old_name: &str, new_name: &str) -> Result<String, DomainError> {
         self.rename_inner(old_name, new_name, None).await
     }
 
@@ -2040,12 +2263,12 @@ impl CharacterRepository for SqliteCharacterRepository {
         old_name: &str,
         new_display_name: &str,
         exact_target_stem: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<String, DomainError> {
         self.rename_inner(old_name, new_display_name, Some(exact_target_stem))
             .await
     }
 
-    async fn duplicate(&self, name: &str) -> Result<Character, DomainError> {
+    async fn duplicate(&self, name: &str) -> Result<String, DomainError> {
         self.ensure_directory_exists().await?;
         self.ensure_migrated_if_needed().await?;
 
@@ -2111,7 +2334,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         }
 
         let card_json = snapshot.full_card_json;
-        let decoded = decode_character(card_json.clone())?;
+        let decoded = decode_character(&card_json)?;
         let raw_avatar = match snapshot.avatar_bytes {
             Some(bytes) => bytes,
             None => self.read_default_avatar().await?,
@@ -2126,7 +2349,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         )
         .await?;
 
-        let (character, op_seq) = match self
+        let (_, op_seq) = match self
             .commit_character_row_in_sqlite(
                 &target_file_stem,
                 decoded,
@@ -2152,14 +2375,14 @@ impl CharacterRepository for SqliteCharacterRepository {
         self.reconcile_pending_avatars_with_staged(staged_file)
             .await?;
 
-        Ok(character)
+        Ok(target_file_stem)
     }
 
     async fn import_character(
         &self,
         file_path: &Path,
         preserve_file_name: Option<String>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<StoredCharacter, DomainError> {
         self.ensure_directory_exists().await?;
         self.ensure_migrated_if_needed().await?;
         self.import_character_file(
@@ -2176,7 +2399,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         file_path: &Path,
         name: &str,
         primary_lorebook: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<StoredCharacter, DomainError> {
         self.ensure_directory_exists().await?;
         if !validate_path_segment(name) {
             return Err(DomainError::InvalidData(
@@ -2339,7 +2562,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         self.ensure_directory_exists().await?;
         self.ensure_migrated_if_needed().await?;
 
-        let decoded = decode_character(character_card_json.to_owned())?;
+        let decoded = decode_character(character_card_json)?;
         let avatar_carrier = self
             .resolve_create_avatar_carrier(avatar_path, crop)
             .await?;
@@ -2357,7 +2580,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         )
         .await?;
 
-        let (character, op_seq) = match self
+        let (_, op_seq) = match self
             .commit_character_row_in_sqlite(
                 &file_stem,
                 decoded,
@@ -2384,7 +2607,7 @@ impl CharacterRepository for SqliteCharacterRepository {
             .await?;
 
         Ok(CharacterCreateResult {
-            character,
+            character_id: file_stem,
             warnings,
         })
     }
@@ -2512,6 +2735,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2536,11 +2760,9 @@ mod sqlite_truth_tests {
 
         let initial_mtime = std::fs::metadata(&png_path).unwrap().modified().unwrap();
         let updated_json = sample_card("PureHero", "v2 metadata only");
-        let updated = repo
-            .write_character_card_json("PureHero", &updated_json, None, None)
+        repo.write_character_card_json("PureHero", &updated_json, None, None)
             .await
             .expect("metadata-only update");
-        assert_eq!(updated.description, "v2 metadata only");
         assert_eq!(
             std::fs::read(&png_path).unwrap(),
             initial_disk_bytes,
@@ -2552,7 +2774,11 @@ mod sqlite_truth_tests {
             "metadata-only update must NOT touch disk avatar mtime"
         );
         assert_eq!(
-            repo.find_by_name("PureHero").await.unwrap().description,
+            repo.find_by_name("PureHero")
+                .await
+                .unwrap()
+                .character
+                .description,
             "v2 metadata only"
         );
 
@@ -2579,6 +2805,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2602,15 +2829,11 @@ mod sqlite_truth_tests {
         std::fs::write(chars_dir.join("GhostOnDisk.png"), ghost_png).unwrap();
         std::fs::remove_file(chars_dir.join("KeptInSqlite.png")).unwrap();
 
-        let listed_shallow = repo.find_all(true).await.unwrap();
-        let listed_full = repo.find_all(false).await.unwrap();
+        let listed_shallow = repo.find_all().await.unwrap();
         let filenames = repo.list_avatar_filenames().await.unwrap();
 
         assert_eq!(listed_shallow.len(), 1);
         assert_eq!(listed_shallow[0].avatar, "KeptInSqlite.png");
-        assert!(listed_shallow[0].shallow);
-        assert_eq!(listed_full.len(), 1);
-        assert_eq!(listed_full[0].description, "authoritative");
         assert_eq!(filenames, vec!["KeptInSqlite.png".to_string()]);
 
         assert!(matches!(
@@ -2618,7 +2841,11 @@ mod sqlite_truth_tests {
             Err(DomainError::NotFound(_))
         ));
         assert_eq!(
-            repo.find_by_name("KeptInSqlite").await.unwrap().description,
+            repo.find_by_name("KeptInSqlite")
+                .await
+                .unwrap()
+                .character
+                .description,
             "authoritative"
         );
         // Export falls back cleanly to default avatar when disk avatar PNG is absent.
@@ -2641,6 +2868,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2660,7 +2888,8 @@ mod sqlite_truth_tests {
         let replaced = repo
             .replace_character(&replacement_png, "HeroAtomic", "")
             .await
-            .expect("replace succeeds atomically");
+            .expect("replace succeeds atomically")
+            .character;
         assert_eq!(replaced.name, "HeroNew");
 
         let quarantine_count: i64 = lib
@@ -2738,6 +2967,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir,
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2755,7 +2985,11 @@ mod sqlite_truth_tests {
         );
 
         assert_eq!(
-            repo.find_by_name("LegacyCard").await.unwrap().description,
+            repo.find_by_name("LegacyCard")
+                .await
+                .unwrap()
+                .character
+                .description,
             "from v8 disk"
         );
         assert!(matches!(
@@ -2763,11 +2997,15 @@ mod sqlite_truth_tests {
             Err(DomainError::NotFound(_))
         ));
         assert_eq!(
-            repo.find_by_name("CrashHero").await.unwrap().name,
+            repo.find_by_name("CrashHero").await.unwrap().character.name,
             "CrashNew"
         );
         assert_eq!(
-            repo.find_by_name("UnchangedHero").await.unwrap().name,
+            repo.find_by_name("UnchangedHero")
+                .await
+                .unwrap()
+                .character
+                .name,
             "UnchangedHero"
         );
 
@@ -2810,6 +3048,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2840,7 +3079,7 @@ mod sqlite_truth_tests {
             .duplicate("DupHero")
             .await
             .expect("duplicate MUST skip DB-occupied DupHero_1 and allocate DupHero_2");
-        assert_eq!(duplicated.avatar, "DupHero_2.png");
+        assert_eq!(duplicated, "DupHero_2");
         assert!(chars_dir.join("DupHero_2.png").exists());
         assert!(!chars_dir.join("DupHero_1.png").exists());
     }
@@ -2868,6 +3107,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir,
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2908,7 +3148,8 @@ mod sqlite_truth_tests {
         let auto_imported = repo
             .import_character(&import_json, None)
             .await
-            .expect("auto import skips DB-occupied owner cleanly");
+            .expect("auto import skips DB-occupied owner cleanly")
+            .character;
         assert_ne!(auto_imported.avatar, "DbOnlyR12.png");
     }
 
@@ -2931,6 +3172,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir,
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -2971,6 +3213,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar.clone(),
             Arc::new(NoopAvatarProcessor),
         );
@@ -3034,6 +3277,7 @@ mod sqlite_truth_tests {
         let restarted_repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3091,7 +3335,7 @@ mod sqlite_truth_tests {
         {
             let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
             let card_json = sample_card("CrashHero", "Post-crash metadata");
-            let decoded = decode_character(card_json.clone()).unwrap();
+            let decoded = decode_character(&card_json).unwrap();
             let row = SqliteCharacterRepository::build_db_row(
                 &decoded,
                 &card_json,
@@ -3122,6 +3366,7 @@ mod sqlite_truth_tests {
         let restarted_repo = SqliteCharacterRepository::new(
             Arc::clone(&reopened_lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3189,6 +3434,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3221,7 +3467,8 @@ mod sqlite_truth_tests {
         let loaded = repo
             .find_by_name("TransientHero")
             .await
-            .expect("migrated character is queryable after retry");
+            .expect("migrated character is queryable after retry")
+            .character;
         assert_eq!(loaded.description, "must not disappear");
         assert!(
             read_character_data_from_png(&std::fs::read(&locked_png).unwrap()).is_err(),
@@ -3254,6 +3501,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3272,7 +3520,7 @@ mod sqlite_truth_tests {
         // Even if an external file somehow left metadata on disk before rename, rename strips it too.
         std::fs::write(chars_dir.join("OldHero.png"), &legacy_png).unwrap();
         let renamed = repo.rename("OldHero", "NewHero").await.unwrap();
-        assert_eq!(renamed.avatar, "NewHero.png");
+        assert_eq!(renamed, "NewHero");
         let renamed_disk = std::fs::read(chars_dir.join("NewHero.png")).unwrap();
         assert!(
             read_character_data_from_png(&renamed_disk).is_err(),
@@ -3313,6 +3561,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar.clone(),
             Arc::new(NoopAvatarProcessor),
         );
@@ -3330,7 +3579,7 @@ mod sqlite_truth_tests {
         );
 
         // Repository query, backup export, and Sync scan/read are 100% consistent!
-        let found = repo.find_by_name("UpperHero").await.unwrap();
+        let found = repo.find_by_name("UpperHero").await.unwrap().character;
         assert_eq!(found.avatar, "UpperHero.png");
         assert_eq!(found.description, "Uppercase extension card");
 
@@ -3367,7 +3616,7 @@ mod sqlite_truth_tests {
             .with_tx(|tx| {
                 for avatar in ["Dup.png", "Dup.PNG"] {
                     let card = sample_card("Dup", avatar);
-                    let decoded = decode_character(card.clone()).unwrap();
+                    let decoded = decode_character(&card).unwrap();
                     let row = SqliteCharacterRepository::build_db_row(
                         &decoded, &card, avatar, 10, 1000, 1000,
                     )?;
@@ -3379,6 +3628,7 @@ mod sqlite_truth_tests {
         let conflict_repo = SqliteCharacterRepository::new(
             Arc::clone(&conflict_lib),
             conflict_chars,
+            temp_conflict.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3411,6 +3661,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3474,9 +3725,12 @@ mod sqlite_truth_tests {
             .duplicate("Alice")
             .await
             .expect("duplicate succeeds and auto-recovers after disk failure clears");
-        assert_eq!(dup.description, "Version B");
         assert_eq!(
-            std::fs::read(chars_dir.join(&dup.avatar)).unwrap(),
+            repo.find_by_name(&dup).await.unwrap().character.description,
+            "Version B"
+        );
+        assert_eq!(
+            std::fs::read(chars_dir.join(format!("{dup}.png"))).unwrap(),
             strip_character_data_from_png(&avatar_b).unwrap()
         );
     }
@@ -3517,6 +3771,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3537,6 +3792,7 @@ mod sqlite_truth_tests {
             repo.find_by_name("DirLockedHero")
                 .await
                 .unwrap()
+                .character
                 .description,
             "Must survive directory error"
         );
@@ -3567,7 +3823,7 @@ mod sqlite_truth_tests {
                 .unwrap();
 
         // Pre-seed SQLite with card A claiming the EXACT same `(png_size, png_mtime_ms)`!
-        let decoded_a = decode_character(card_a.clone()).unwrap();
+        let decoded_a = decode_character(&card_a).unwrap();
         let row_a = SqliteCharacterRepository::build_db_row(
             &decoded_a,
             &card_a,
@@ -3583,6 +3839,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir,
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3615,6 +3872,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3677,6 +3935,7 @@ mod sqlite_truth_tests {
         let mut repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3705,7 +3964,11 @@ mod sqlite_truth_tests {
 
         // Source is now complete Version B (metadata B + avatar B).
         assert_eq!(
-            repo.find_by_name("DupRace").await.unwrap().description,
+            repo.find_by_name("DupRace")
+                .await
+                .unwrap()
+                .character
+                .description,
             "Version B"
         );
         assert_eq!(
@@ -3714,9 +3977,12 @@ mod sqlite_truth_tests {
         );
 
         // Duplicated copy MUST be complete Version A (metadata A + avatar A) — NEVER mixed A+B!
-        assert_eq!(dup.description, "Version A");
         assert_eq!(
-            std::fs::read(chars_dir.join(&dup.avatar)).unwrap(),
+            repo.find_by_name(&dup).await.unwrap().character.description,
+            "Version A"
+        );
+        assert_eq!(
+            std::fs::read(chars_dir.join(format!("{dup}.png"))).unwrap(),
             strip_character_data_from_png(&avatar_a).unwrap(),
             "duplicated copy MUST pair Version A metadata strictly with Version A avatar"
         );
@@ -3758,6 +4024,7 @@ mod sqlite_truth_tests {
         let mut repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3787,7 +4054,11 @@ mod sqlite_truth_tests {
 
         // Both Alice AND Sync's Bob (including Bob's exact physical avatar PNG!) MUST survive untouched!
         assert_eq!(
-            repo.find_by_name("Alice").await.unwrap().description,
+            repo.find_by_name("Alice")
+                .await
+                .unwrap()
+                .character
+                .description,
             "Alice card"
         );
         assert_eq!(
@@ -3795,7 +4066,11 @@ mod sqlite_truth_tests {
             strip_character_data_from_png(&avatar_alice).unwrap()
         );
         assert_eq!(
-            repo.find_by_name("Bob").await.unwrap().description,
+            repo.find_by_name("Bob")
+                .await
+                .unwrap()
+                .character
+                .description,
             "Sync-created Bob"
         );
         assert_eq!(
@@ -3845,6 +4120,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir,
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -3872,7 +4148,11 @@ mod sqlite_truth_tests {
             .await
             .expect("retry after conflict imports Card B and completes migration");
         assert_eq!(
-            repo.find_by_name("MigRace").await.unwrap().description,
+            repo.find_by_name("MigRace")
+                .await
+                .unwrap()
+                .character
+                .description,
             "Externally Replaced Card B"
         );
         assert_eq!(
@@ -3926,6 +4206,7 @@ mod sqlite_truth_tests {
         let mut repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -4014,6 +4295,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir.clone(),
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -4045,7 +4327,11 @@ mod sqlite_truth_tests {
             .await
             .expect("retry migration recovers Card B cleanly");
         assert_eq!(
-            repo.find_by_name("MigWindow").await.unwrap().description,
+            repo.find_by_name("MigWindow")
+                .await
+                .unwrap()
+                .character
+                .description,
             "External Window Card B"
         );
         assert_eq!(
@@ -4118,6 +4404,7 @@ mod sqlite_truth_tests {
                 let repo = SqliteCharacterRepository::new(
                     Arc::clone(&lib),
                     chars_dir.clone(),
+                    temp.path().join("default-user/user/images"),
                     default_avatar.clone(),
                     Arc::new(NoopAvatarProcessor),
                 );
@@ -4181,6 +4468,7 @@ mod sqlite_truth_tests {
                 let repo_reopen = SqliteCharacterRepository::new(
                     Arc::clone(&lib_reopen),
                     chars_dir.clone(),
+                    temp.path().join("default-user/user/images"),
                     default_avatar.clone(),
                     Arc::new(NoopAvatarProcessor),
                 );
@@ -4191,7 +4479,12 @@ mod sqlite_truth_tests {
 
                 // All 6 D3-R6-01 assertions:
                 assert_eq!(
-                    repo_reopen.find_by_name("Alice").await.unwrap().description,
+                    repo_reopen
+                        .find_by_name("Alice")
+                        .await
+                        .unwrap()
+                        .character
+                        .description,
                     "Uppercase Extension Crash Recovery"
                 );
                 let names_after = exact_dir_names(&chars_dir);
@@ -4233,6 +4526,7 @@ mod sqlite_truth_tests {
             let repo_idempotent = SqliteCharacterRepository::new(
                 Arc::clone(&lib_idempotent),
                 chars_dir.clone(),
+                temp.path().join("default-user/user/images"),
                 default_avatar,
                 Arc::new(NoopAvatarProcessor),
             );
@@ -4248,6 +4542,7 @@ mod sqlite_truth_tests {
                     .find_by_name("Alice")
                     .await
                     .unwrap()
+                    .character
                     .description,
                 "Uppercase Extension Crash Recovery"
             );
@@ -4280,6 +4575,7 @@ mod sqlite_truth_tests {
                 let repo = SqliteCharacterRepository::new(
                     Arc::clone(&lib),
                     chars_dir.clone(),
+                    temp.path().join("default-user/user/images"),
                     default_avatar.clone(),
                     Arc::new(NoopAvatarProcessor),
                 );
@@ -4293,6 +4589,7 @@ mod sqlite_truth_tests {
             let repo_reopen = SqliteCharacterRepository::new(
                 Arc::clone(&lib_reopen),
                 chars_dir.clone(),
+                temp.path().join("default-user/user/images"),
                 default_avatar,
                 Arc::new(NoopAvatarProcessor),
             );
@@ -4338,6 +4635,7 @@ mod sqlite_truth_tests {
                 let repo = SqliteCharacterRepository::new(
                     Arc::clone(&lib),
                     chars_dir.clone(),
+                    temp.path().join("default-user/user/images"),
                     default_avatar.clone(),
                     Arc::new(NoopAvatarProcessor),
                 );
@@ -4355,6 +4653,7 @@ mod sqlite_truth_tests {
             let repo_reopen = SqliteCharacterRepository::new(
                 Arc::clone(&lib_reopen),
                 chars_dir.clone(),
+                temp.path().join("default-user/user/images"),
                 default_avatar,
                 Arc::new(NoopAvatarProcessor),
             );
@@ -4368,7 +4667,12 @@ mod sqlite_truth_tests {
             assert!(!names_final.contains("Alice.PNG"), "{names_final:?}");
             assert_eq!(std::fs::read(chars_dir.join("Alice.png")).unwrap(), pure_a);
             assert_eq!(
-                repo_reopen.find_by_name("Alice").await.unwrap().description,
+                repo_reopen
+                    .find_by_name("Alice")
+                    .await
+                    .unwrap()
+                    .character
+                    .description,
                 "Pre-Publish Crash"
             );
             assert_eq!(
@@ -4393,6 +4697,7 @@ mod sqlite_truth_tests {
         let repo = SqliteCharacterRepository::new(
             Arc::clone(&lib),
             chars_dir,
+            temp.path().join("default-user/user/images"),
             default_avatar,
             Arc::new(NoopAvatarProcessor),
         );
@@ -4434,5 +4739,690 @@ mod sqlite_truth_tests {
         let after_stale = repo.find_shared_by_name("Alice").await.expect("still v2");
         assert!(Arc::ptr_eq(&v2, &after_stale));
         assert_eq!(after_stale.description, "v2");
+    }
+
+    #[tokio::test]
+    async fn unprojected_extensions_with_lone_surrogates_stay_in_card_json_text() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let chars_dir = temp.path().join("default-user/characters");
+        let default_avatar = temp.path().join("default.png");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).unwrap();
+
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir,
+            temp.path().join("default-user/user/images"),
+            default_avatar,
+            Arc::new(NoopAvatarProcessor),
+        );
+        repo.create_with_avatar("Alice", &sample_card("Alice", "v1"), None, None)
+            .await
+            .expect("seed Alice");
+
+        let card = r#"{"spec":"chara_card_v3","spec_version":"3.0","name":"Alice","data":{"name":"Alice","extensions":{"note":"\ud83d","world":"Lore"}}}"#;
+        repo.write_character_card_json("Alice", card, None, None)
+            .await
+            .expect("store card with unprojected lone surrogate");
+
+        let stored = repo.find_by_name("Alice").await.expect("read card");
+        assert_eq!(stored.card_json, card);
+        assert_eq!(stored.character.data.extensions.world(), "Lore");
+        assert!(stored.character.data.extensions.get("note").is_none());
+    }
+
+    struct DecodingPngAvatarProcessor;
+
+    #[async_trait]
+    impl AvatarImageProcessor for DecodingPngAvatarProcessor {
+        async fn process(
+            &self,
+            bytes: Vec<u8>,
+            _crop: Option<ImageCrop>,
+        ) -> Result<Vec<u8>, DomainError> {
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|error| DomainError::InvalidData(format!("Invalid image: {error}")))?;
+            let mut out = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut out);
+            decoded
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .map_err(|error| DomainError::InternalError(format!("Encode PNG: {error}")))?;
+            Ok(out)
+        }
+    }
+
+    type PackedAsset<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a [u8]>);
+
+    fn build_charx_for_name(name: &str, first_mes: &str, assets: &[PackedAsset<'_>]) -> Vec<u8> {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let card = json!({
+            "spec": "chara_card_v3",
+            "spec_version": "3.0",
+            "name": name,
+            "first_mes": first_mes,
+            "data": {
+                "name": name,
+                "first_mes": first_mes,
+                "assets": assets
+                    .iter()
+                    .map(|(kind, asset_name, ext, entry, _)| {
+                        json!({
+                            "type": kind,
+                            "name": asset_name,
+                            "ext": ext,
+                            "uri": format!("embeded://{entry}")
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }
+        });
+
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut add = |entry_name: &str, bytes: &[u8]| {
+            writer.start_file(entry_name, options).expect("start entry");
+            writer.write_all(bytes).expect("write entry");
+        };
+        for (_, _, _, entry, content) in assets {
+            if let Some(content) = content {
+                add(entry, content);
+            }
+        }
+        add("card.json", card.to_string().as_bytes());
+        writer.finish().expect("finish archive").into_inner()
+    }
+
+    fn build_charx(assets: &[PackedAsset<'_>]) -> Vec<u8> {
+        build_charx_for_name("Alice", "packed", assets)
+    }
+
+    fn collect_stored_card_files(default_user: &Path) -> Vec<String> {
+        fn walk(directory: &Path, root: &Path, files: &mut Vec<String>) {
+            for entry in std::fs::read_dir(directory).into_iter().flatten() {
+                let path = entry.expect("read entry").path();
+                if path.is_dir() {
+                    walk(&path, root, files);
+                } else {
+                    let rel = path.strip_prefix(root).expect("path in root");
+                    files.push(rel.to_str().expect("UTF-8 path").replace('\\', "/"));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&default_user.join("characters"), default_user, &mut files);
+        walk(&default_user.join("user/images"), default_user, &mut files);
+        files.sort();
+        files
+    }
+
+    fn charx_test_repo(root: &Path) -> (Arc<SqliteLibrary>, PathBuf, SqliteCharacterRepository) {
+        let default_user = root.join("default-user");
+        let chars_dir = default_user.join("characters");
+        let user_images_dir = default_user.join("user/images");
+        let default_avatar = default_user.join("default_avatar.png");
+        std::fs::create_dir_all(&chars_dir).expect("create chars dir");
+        std::fs::write(&default_avatar, PLACEHOLDER_AVATAR_PNG).expect("write default avatar");
+        let lib = SqliteLibrary::open(root).expect("open sqlite");
+        let repo = SqliteCharacterRepository::new(
+            Arc::clone(&lib),
+            chars_dir,
+            user_images_dir,
+            default_avatar,
+            Arc::new(DecodingPngAvatarProcessor),
+        );
+        (lib, default_user, repo)
+    }
+
+    #[tokio::test]
+    async fn charx_import_stores_pure_avatar_and_each_asset_where_it_is_shown() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_lib, default_user, repo) = charx_test_repo(temp.path());
+        let sprites = default_user.join("characters/Alice");
+        std::fs::create_dir_all(&sprites).expect("create sprite folder");
+        std::fs::write(sprites.join("sad.gif"), b"old").expect("write old sprite");
+
+        // Embed metadata into the icon PNG to verify CHARX import still stores a pure avatar.
+        let avatar_raw = make_solid_png(40, 160, 220);
+        let dirty_avatar =
+            write_character_data_to_png(&avatar_raw, &sample_card("DirtyIcon", "strip me"))
+                .expect("dirty icon");
+        let mut archive = b"\xff\xd8 a JPEG in front of the archive \xff\xd9".to_vec();
+        archive.extend(build_charx(&[
+            ("icon", "other", "png", "icon/other.png", Some(b"other")),
+            ("icon", "main", "png", "icon/main.png", Some(&dirty_avatar)),
+            ("emotion", "기쁨", "png", "emotion/기쁨.png", Some(b"joy")),
+            (
+                "emotion",
+                "Happy Face.png",
+                "png",
+                "emotion/1.png",
+                Some(b"1"),
+            ),
+            ("emotion", "happy face", "png", "emotion/2.png", Some(b"2")),
+            (
+                "emotion",
+                "sad",
+                "unknown",
+                "emotion/sad.webp",
+                Some(b"sad"),
+            ),
+            (
+                "background",
+                "Rainy Night",
+                "jpg",
+                "night.jpg",
+                Some(b"night"),
+            ),
+            ("x-risu-asset", "雨夜", "webp", "雨夜.webp", Some(b"rain")),
+            (
+                "x-risu-asset",
+                "../?",
+                "png",
+                "unnamed.png",
+                Some(b"unnamed"),
+            ),
+            ("x-risu-asset", "clip", "mp4", "clip.mp4", Some(b"clip")),
+            ("x-risu-asset", "theme", "mp3", "theme.mp3", Some(b"theme")),
+            ("x-risu-asset", "missing", "png", "missing.png", None),
+        ]));
+        let import_path = temp.path().join("upload.charx");
+        std::fs::write(&import_path, archive).expect("write archive");
+
+        let imported = repo
+            .import_character(&import_path, None)
+            .await
+            .expect("import archive")
+            .character;
+
+        assert_eq!(imported.first_mes, "packed");
+        assert_eq!(
+            collect_stored_card_files(&default_user),
+            [
+                "characters/Alice.png",
+                "characters/Alice/backgrounds/rainy_night.jpg",
+                "characters/Alice/happy-face-1.png",
+                "characters/Alice/happy-face.png",
+                "characters/Alice/sad.webp",
+                "characters/Alice/기쁨.png",
+                "user/images/Alice/clip.mp4",
+                "user/images/Alice/misc-8.png",
+                "user/images/Alice/雨夜.webp",
+            ]
+        );
+        let stored_png =
+            std::fs::read(default_user.join("characters/Alice.png")).expect("read stored avatar");
+        assert!(
+            read_character_data_from_png(&stored_png).is_err(),
+            "CHARX disk avatar PNG must be pure avatar with zero chara/ccv3 metadata"
+        );
+        assert_eq!(
+            image::load_from_memory(&stored_png).expect("decode stored avatar"),
+            image::load_from_memory(&avatar_raw).expect("decode original avatar")
+        );
+    }
+
+    #[tokio::test]
+    async fn charx_replace_and_delete_lifecycle_prunes_removed_assets_and_respects_shared_folders()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_lib, default_user, repo) = charx_test_repo(temp.path());
+        let import_path = temp.path().join("upload.charx");
+
+        std::fs::write(
+            &import_path,
+            build_charx(&[
+                ("emotion", "joy", "png", "joy.png", Some(b"first joy")),
+                ("emotion", "sad", "png", "sad.png", Some(b"sad")),
+                ("background", "night", "png", "night.png", Some(b"night")),
+                ("x-risu-asset", "old", "png", "old.png", Some(b"old")),
+            ]),
+        )
+        .expect("write first archive");
+        repo.import_character(&import_path, None)
+            .await
+            .expect("import first archive");
+        let sprites = default_user.join("characters/Alice");
+        let gallery = default_user.join("user/images/Alice");
+        std::fs::write(gallery.join("new.jpg"), b"own").expect("write own picture");
+        std::fs::rename(sprites.join("sad.png"), sprites.join("sad.gif")).expect("change format");
+        let before = collect_stored_card_files(&default_user);
+
+        let second = build_charx(&[
+            ("icon", "main", "avif", "main.avif", Some(b"no decoder")),
+            ("emotion", "joy", "webp", "joy.webp", Some(b"second joy")),
+            (
+                "x-risu-asset",
+                "new",
+                "png",
+                "new.png",
+                Some(b"new picture"),
+            ),
+        ]);
+        let mut damaged = second.clone();
+        let content = second
+            .windows(11)
+            .position(|bytes| bytes == b"new picture")
+            .expect("find entry content");
+        damaged[content] ^= 1;
+        std::fs::write(&import_path, damaged).expect("write damaged archive");
+        repo.replace_character(&import_path, "Alice", "")
+            .await
+            .expect_err("a damaged archive must be rejected");
+        assert_eq!(collect_stored_card_files(&default_user), before);
+
+        std::fs::write(&import_path, second).expect("write second archive");
+        repo.replace_character(&import_path, "Alice", "")
+            .await
+            .expect("replace from second archive");
+        let replaced = [
+            "characters/Alice.png",
+            "characters/Alice/joy.webp",
+            "user/images/Alice/new.jpg",
+            "user/images/Alice/new.png",
+        ];
+        assert_eq!(collect_stored_card_files(&default_user), replaced);
+
+        // Undecodable avif icon fell back to pure default avatar.
+        let stored_avatar =
+            std::fs::read(default_user.join("characters/Alice.png")).expect("read fallback avatar");
+        assert_eq!(
+            stored_avatar,
+            strip_character_data_from_png(PLACEHOLDER_AVATAR_PNG).unwrap()
+        );
+
+        let copy_stem = repo.duplicate("Alice").await.expect("duplicate");
+        repo.delete(&copy_stem, true)
+            .await
+            .expect("delete duplicate");
+        assert_eq!(collect_stored_card_files(&default_user), replaced);
+
+        std::fs::rename(sprites.join("joy.webp"), sprites.join("joy.png")).expect("change format");
+        repo.delete("Alice", true).await.expect("delete character");
+        assert_eq!(
+            collect_stored_card_files(&default_user),
+            ["user/images/Alice/new.jpg"]
+        );
+        assert!(!sprites.exists());
+    }
+
+    #[tokio::test]
+    async fn charx_replace_keeps_removed_assets_when_another_character_shares_sanitized_name() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_lib, default_user, repo) = charx_test_repo(temp.path());
+        let first_path = temp.path().join("first.charx");
+        let second_char_path = temp.path().join("second_char.charx");
+        let replacement_path = temp.path().join("replacement.charx");
+
+        std::fs::write(
+            &first_path,
+            build_charx_for_name(
+                "Alice",
+                "v1",
+                &[
+                    ("emotion", "joy", "png", "joy.png", Some(b"joy")),
+                    ("emotion", "sad", "png", "sad.png", Some(b"sad")),
+                    ("x-risu-asset", "old", "png", "old.png", Some(b"old")),
+                ],
+            ),
+        )
+        .unwrap();
+        repo.import_character(&first_path, Some("Alice.png".to_string()))
+            .await
+            .expect("import Alice");
+
+        // Second character with sanitized name "Alice?" -> same folder_key ("alice")!
+        std::fs::write(
+            &second_char_path,
+            build_charx_for_name(
+                "Alice?",
+                "sibling",
+                &[("emotion", "sad", "png", "sad.png", Some(b"sad"))],
+            ),
+        )
+        .unwrap();
+        repo.import_character(&second_char_path, Some("AliceSibling.png".to_string()))
+            .await
+            .expect("import Alice?");
+
+        // Replace Alice with a card lacking `sad` and `old`: shared folder must keep them!
+        std::fs::write(
+            &replacement_path,
+            build_charx_for_name(
+                "Alice",
+                "v2",
+                &[
+                    ("emotion", "joy", "webp", "joy.webp", Some(b"joy v2")),
+                    ("x-risu-asset", "new", "png", "new.png", Some(b"new")),
+                ],
+            ),
+        )
+        .unwrap();
+        repo.replace_character(&replacement_path, "Alice", "")
+            .await
+            .expect("replace Alice");
+
+        assert_eq!(
+            collect_stored_card_files(&default_user),
+            [
+                "characters/Alice.png",
+                "characters/Alice/joy.webp",
+                "characters/Alice/sad.png",
+                "characters/AliceSibling.png",
+                "user/images/Alice/new.png",
+                "user/images/Alice/old.png",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn charx_rejects_malicious_archives_without_mutating_existing_card() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_lib, default_user, repo) = charx_test_repo(temp.path());
+        let good_path = temp.path().join("good.charx");
+        std::fs::write(
+            &good_path,
+            build_charx_for_name(
+                "Alice",
+                "original greeting",
+                &[
+                    ("emotion", "joy", "png", "joy.png", Some(b"original joy")),
+                    (
+                        "x-risu-asset",
+                        "pic",
+                        "png",
+                        "pic.png",
+                        Some(b"original pic"),
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        repo.import_character(&good_path, Some("Alice.png".to_string()))
+            .await
+            .expect("import good charx");
+        let before_files = collect_stored_card_files(&default_user);
+
+        // 1. Archive missing `card.json`
+        let no_card = temp.path().join("no_card.charx");
+        {
+            let file = std::fs::File::create(&no_card).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file(
+                    "joy.png",
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = repo
+            .replace_character(&no_card, "Alice", "")
+            .await
+            .expect_err("missing card.json must be rejected");
+        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+
+        // 2. Archive with symlink asset entry
+        let symlink_charx = temp.path().join("symlink.charx");
+        {
+            let card = json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "name": "Alice",
+                "first_mes": "pwned",
+                "data": {
+                    "name": "Alice",
+                    "first_mes": "pwned",
+                    "assets": [
+                        { "type": "emotion", "name": "joy", "ext": "png", "uri": "embeded://joy.png" },
+                        { "type": "emotion", "name": "evil", "ext": "png", "uri": "embeded://evil.png" }
+                    ]
+                }
+            });
+            let file = std::fs::File::create(&symlink_charx).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("card.json", stored).unwrap();
+            writer.write_all(card.to_string().as_bytes()).unwrap();
+            writer.start_file("joy.png", stored).unwrap();
+            writer.write_all(b"overwritten joy").unwrap();
+            writer
+                .add_symlink("evil.png", "/etc/passwd", SimpleFileOptions::default())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let err = repo
+            .replace_character(&symlink_charx, "Alice", "")
+            .await
+            .expect_err("symlink asset must be rejected");
+        assert!(
+            matches!(err, DomainError::InvalidData(_)) && err.to_string().contains("symlink"),
+            "{err:?}"
+        );
+
+        // 3. Archive with 100x zip bomb asset entry
+        let bomb_charx = temp.path().join("bomb.charx");
+        {
+            let card = json!({
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "name": "Alice",
+                "first_mes": "bombed",
+                "data": {
+                    "name": "Alice",
+                    "first_mes": "bombed",
+                    "assets": [
+                        { "type": "emotion", "name": "bomb", "ext": "png", "uri": "embeded://bomb.png" }
+                    ]
+                }
+            });
+            let file = std::fs::File::create(&bomb_charx).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("card.json", deflated).unwrap();
+            writer.write_all(card.to_string().as_bytes()).unwrap();
+            writer.start_file("bomb.png", deflated).unwrap();
+            writer.write_all(&vec![0u8; 512 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+        let err = repo
+            .replace_character(&bomb_charx, "Alice", "")
+            .await
+            .expect_err("zip bomb must be rejected");
+        assert!(
+            matches!(err, DomainError::InvalidData(_)) && err.to_string().contains("100 times"),
+            "{err:?}"
+        );
+
+        // Existing card in SQLite AND all existing disk assets must be 100% intact!
+        assert_eq!(
+            repo.find_by_name("Alice")
+                .await
+                .unwrap()
+                .character
+                .first_mes,
+            "original greeting"
+        );
+        assert_eq!(collect_stored_card_files(&default_user), before_files);
+        assert_eq!(
+            std::fs::read(default_user.join("characters/Alice/joy.png")).unwrap(),
+            b"original joy"
+        );
+        assert_eq!(
+            std::fs::read(default_user.join("user/images/Alice/pic.png")).unwrap(),
+            b"original pic"
+        );
+    }
+
+    #[tokio::test]
+    async fn charx_import_and_replace_clean_up_staged_assets_when_sqlite_commit_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (lib, default_user, mut repo) = charx_test_repo(temp.path());
+
+        // Case 1: New import fails during SQLite commit (simulated concurrent insert of same stem).
+        let fresh_charx = temp.path().join("fresh.charx");
+        std::fs::write(
+            &fresh_charx,
+            build_charx_for_name(
+                "Charlie",
+                "new",
+                &[
+                    ("emotion", "joy", "png", "joy.png", Some(b"charlie joy")),
+                    (
+                        "x-risu-asset",
+                        "art",
+                        "png",
+                        "art.png",
+                        Some(b"charlie art"),
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let lib_for_hook = Arc::clone(&lib);
+        repo.before_import_sql_hook = Some(Arc::new(move || {
+            lib_for_hook
+                .with_tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO characters (
+                            avatar, name, chat_stem, shallow_json, full_card_json,
+                            png_size, png_mtime_ms, png_ctime_ms, updated_at_ms, revision
+                         ) VALUES ('Charlie.png', 'Charlie', NULL, '{}', '{}', 1, 1, 1, 1, 1)",
+                        [],
+                    )
+                    .map_err(|e| map_sqlite_error("inject conflict", e))?;
+                    Ok(())
+                })
+                .expect("inject conflict row");
+        }));
+
+        let err = repo
+            .import_character(&fresh_charx, Some("Charlie.png".to_string()))
+            .await
+            .expect_err("SQLite conflict must fail import");
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+        assert!(
+            !default_user.join("characters/Charlie").exists(),
+            "staged sprite dir must be cleaned up on SQLite failure"
+        );
+        assert!(
+            !default_user.join("user/images/Charlie").exists(),
+            "staged gallery dir must be cleaned up on SQLite failure"
+        );
+        assert!(
+            !default_user.join("characters/Charlie.png").exists(),
+            "avatar must not be published on SQLite failure"
+        );
+
+        // Case 2: Replace fails during SQLite commit (simulated concurrent delete) -> existing files stay intact!
+        repo.before_import_sql_hook = None;
+        let first_alice = temp.path().join("alice_v1.charx");
+        std::fs::write(
+            &first_alice,
+            build_charx_for_name(
+                "Alice",
+                "v1",
+                &[("emotion", "joy", "png", "joy.png", Some(b"alice v1 joy"))],
+            ),
+        )
+        .unwrap();
+        repo.import_character(&first_alice, Some("Alice.png".to_string()))
+            .await
+            .expect("import Alice v1");
+
+        let second_alice = temp.path().join("alice_v2.charx");
+        std::fs::write(
+            &second_alice,
+            build_charx_for_name(
+                "Alice",
+                "v2",
+                &[("emotion", "joy", "png", "joy.png", Some(b"alice v2 joy"))],
+            ),
+        )
+        .unwrap();
+        let lib_for_delete = Arc::clone(&lib);
+        repo.before_import_sql_hook = Some(Arc::new(move || {
+            lib_for_delete
+                .with_tx(|tx| {
+                    tx.execute("DELETE FROM characters WHERE avatar = 'Alice.png'", [])
+                        .map_err(|e| map_sqlite_error("inject delete", e))?;
+                    Ok(())
+                })
+                .expect("inject concurrent delete");
+        }));
+
+        let err = repo
+            .replace_character(&second_alice, "Alice", "")
+            .await
+            .expect_err("SQLite NotFound must fail replace");
+        assert!(matches!(err, DomainError::NotFound(_)), "{err:?}");
+        assert_eq!(
+            std::fs::read(default_user.join("characters/Alice/joy.png")).unwrap(),
+            b"alice v1 joy",
+            "existing asset must NOT be overwritten when SQLite commit fails"
+        );
+        let sprite_entries: Vec<_> = std::fs::read_dir(default_user.join("characters/Alice"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            sprite_entries,
+            vec!["joy.png"],
+            "zero stray staged temp files may remain after SQLite failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn charx_replace_with_png_preserves_existing_charx_assets() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_lib, default_user, repo) = charx_test_repo(temp.path());
+        let charx_path = temp.path().join("alice.charx");
+        std::fs::write(
+            &charx_path,
+            build_charx_for_name(
+                "Alice",
+                "from charx",
+                &[
+                    ("emotion", "joy", "png", "joy.png", Some(b"joy")),
+                    ("x-risu-asset", "pic", "png", "pic.png", Some(b"pic")),
+                ],
+            ),
+        )
+        .unwrap();
+        repo.import_character(&charx_path, Some("Alice.png".to_string()))
+            .await
+            .expect("import charx");
+
+        let png_path = temp.path().join("replacement.png");
+        std::fs::write(
+            &png_path,
+            write_character_data_to_png(
+                &make_solid_png(10, 200, 10),
+                &sample_card("Alice", "from png"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        repo.replace_character(&png_path, "Alice", "")
+            .await
+            .expect("replace charx with png");
+
+        assert_eq!(
+            collect_stored_card_files(&default_user),
+            [
+                "characters/Alice.png",
+                "characters/Alice/joy.png",
+                "user/images/Alice/pic.png",
+            ]
+        );
     }
 }

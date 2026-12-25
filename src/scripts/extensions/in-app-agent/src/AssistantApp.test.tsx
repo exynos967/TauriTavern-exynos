@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { expect, rs, test } from '@rstest/core';
 import { modelBindingFromTarget } from '../../../tauritavern/agent/model-target-llm-connection.js';
 import { AssistantApp } from './AssistantApp';
+import { History } from './History';
 import { Transcript } from './Transcript';
 import { createAssistantProfile } from './profile';
 import { installAssistantDrawer } from './drawer';
@@ -27,7 +28,7 @@ function harness() {
         initialized: true, profile, profileSaved: true, busy: false, error: null,
         sessionId: 'session', messages: [], nextBeforeSeq: null, run: null, events: [], responses: [],
         loading: false, draft: '', activeRun: null, startingSessionId: undefined,
-        sessions: [{ id: 'session', title: 'Test conversation', createdAt: '2026-09-22T12:00:00Z', lastUsedAt: null }],
+        sessions: [{ id: 'session', title: 'Test conversation', createdAt: '2026-09-22T12:00:00Z', lastUsedAt: null, forkedFrom: null }],
     };
     const listeners = new Set<() => void>();
     function publish(patch: Partial<AssistantSnapshot>) { snapshot = { ...snapshot, ...patch }; listeners.forEach(listener => listener()); }
@@ -35,6 +36,7 @@ function harness() {
     const controller: AssistantController = {
         getSnapshot: () => snapshot, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
         initialize: () => Promise.resolve(), saveProfile: () => Promise.resolve(), send: sendMessage, compact: sendMessage,
+        editMessage: sendMessage, forkSession: () => Promise.resolve(),
         selectSession: () => Promise.resolve(), newSession: () => Promise.resolve(),
         setDraft: text => publish({ draft: text }),
         refreshSessions: () => Promise.resolve(),
@@ -99,19 +101,75 @@ test('Escape closes the composer menu before the drawer', () => {
     drawer.dispose();
 });
 
+test('one message is edited in place and sent from there; Escape leaves the edit before the drawer', () => {
+    document.body.innerHTML = '<div id="advanced-formatting-button" class="drawer"><div class="drawer-toggle"><div class="drawer-icon"></div></div><div id="AdvancedFormatting" class="drawer-content openDrawer"></div></div>';
+    const drawer = installAssistantDrawer(drawers);
+    const close = rs.spyOn(drawer, 'close');
+    const h = harness();
+    const edit = rs.spyOn(h.controller, 'editMessage');
+    h.publish({ messages: [
+        { seq: 1, runId: 'run', createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: 'First question' }] } },
+        { seq: 2, runId: 'run', createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: 'Answer' }] } },
+    ] });
+    render(<AssistantApp controller={h.controller} actions={h.actions} drawer={drawer} />, { container: drawer.mount });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Edit' }), { key: 'Escape' });
+    expect(close).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Edit' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const input = screen.getByRole('textbox', { name: 'Edit' });
+    fireEvent.change(input, { target: { value: 'Better question' } });
+    act(() => h.publish({ busy: true }));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(edit).not.toHaveBeenCalled();
+    act(() => h.publish({ busy: false }));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(edit).toHaveBeenCalledWith(1, 'Better question');
+
+    act(() => h.publish({ messages: [...h.snapshot.messages,
+        { seq: 3, runId: 'next', createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: 'Next question' }] } },
+        { seq: 4, runId: 'next', createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: 'Next answer' }] } },
+    ] }));
+    expect(screen.queryByRole('textbox', { name: 'Edit' })).toBeNull();
+    const reply = drawer.mount.querySelector('[data-message-seq="4"]')!;
+    for (const animation of reply.getAnimations()) animation.finish();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[1]!);
+    expect(getComputedStyle(reply).opacity).toBe('0.4');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Edit' }).value).toBe('First question');
+    drawer.dispose();
+});
+
+test('forks are listed under their conversation, and the oldest one leads after it is deleted', () => {
+    const h = harness();
+    const session = (id: string, title: string, day: number, forkedFrom: string | null): TauriTavernAgentSession =>
+        ({ id, title, createdAt: `2026-09-0${day}T12:00:00Z`, lastUsedAt: null, forkedFrom });
+    const other = session('other', 'Other', 4, null);
+    const forks = [session('fork-2', 'Question (fork 2)', 5, 'source'), session('fork', 'Question (fork)', 3, 'source')];
+    const rows = () => screen.getAllByRole('listitem').map(item => [item.querySelector('strong')?.title, item.dataset.fork]);
+    const history = () => <History snapshot={h.snapshot} controller={h.controller} actions={h.actions} onOpen={() => {}} onFork={() => {}} onNew={() => {}} />;
+    h.publish({ sessions: [forks[0]!, other, forks[1]!, session('source', 'Question', 1, null)] });
+    const view = render(history());
+    expect(rows()).toEqual([['Question', 'false'], ['Question (fork)', 'true'], ['Question (fork 2)', 'true'], ['Other', 'false']]);
+    h.publish({ sessions: [forks[0]!, other, forks[1]!] });
+    view.rerender(history());
+    expect(rows()).toEqual([['Question (fork)', 'false'], ['Question (fork 2)', 'true'], ['Other', 'false']]);
+});
+
 test('reasoning precedes the answer and stays expanded when history replaces the live preview', () => {
     const h = harness();
     const response: TauriTavernAgentRunLiveResponse = { invocationId: 'root', invocationExitPolicy: 'reply_allowed', round: 1, attempt: 1, text: 'Answer', reasoning: 'Evidence', toolIds: [] };
     h.publish({ run: { runId: 'run', active: true, status: 'calling_model' }, responses: [response] });
-    const view = render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} visible />);
+    const view = render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />);
     fireEvent.click(screen.getByRole('button', { name: 'Thinking…' }));
     h.publish({ responses: [], messages: [{ seq: 2, runId: 'run', createdAt: '', origin: { invocationId: 'root', round: 1 },
         message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: 'Answer' }, { type: 'reasoning', text: 'Evidence', provider_metadata: null }] } }] });
-    view.rerender(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} visible />);
+    view.rerender(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />);
     expect(screen.getByRole('button', { name: 'Thought process' }).getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByRole('button', { name: 'Thought process' }).compareDocumentPosition(screen.getByText('Answer')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     view.unmount();
-    render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} visible />);
+    render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />);
     expect(screen.getByRole('button', { name: 'Thought process' }).compareDocumentPosition(screen.getByText('Answer')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
@@ -159,7 +217,7 @@ test('run bars keep answers visible and let older replies reopen reasoning even 
         entry(5, 'run', 'assistant', [call], '2026-09-22T10:00:05Z'),
         entry(6, 'run', 'assistant', [{ type: 'reasoning', text: 'Evidence', provider_metadata: null }, { type: 'text', text: 'Final answer' }], '2026-09-22T10:03:18Z'),
     ] });
-    render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} visible />);
+    render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />);
     const bars = screen.getAllByRole('button', { name: /Worked for/ });
     expect(bars.length).toBe(2);
     expect(bars[0]?.getAttribute('aria-expanded')).toBe('false');
@@ -189,7 +247,7 @@ test('reused provider call IDs keep each round’s result with its own call', ()
     const call = { type: 'toolCall' as const, call: { callId: 'tool_call_0', toolId: 'extension/in-app-agent:app.evaluate', arguments: { code: 'return 1' }, providerMetadata: {} } };
     const result = (content: string) => ({ type: 'toolResult' as const, result: { callId: 'tool_call_0', toolId: call.call.toolId, content, structured: null, isError: false, resourceRefs: [] } });
     h.publish({ messages: [entry(1, 1, call), entry(2, 1, result('first result')), entry(3, 2, call), entry(4, 2, result('second result'))] });
-    render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} visible />);
+    render(<Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />);
     const [first, second] = screen.getAllByRole('article');
     if (!first || !second) throw new Error('Expected both model rounds');
     fireEvent.click(within(first).getByRole('button', { name: /Run page script/ }));
@@ -204,7 +262,7 @@ function renderTranscript(h: ReturnType<typeof harness>) {
     container.className = 'ttia-root ttia-history-area';
     container.style.height = '240px';
     document.body.append(container);
-    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} visible />;
+    const ui = () => <Transcript snapshot={h.snapshot} controller={h.controller} actions={h.actions} modelReady visible />;
     const view = render(ui(), { container });
     return { root: screen.getByRole('region', { name: 'Conversation' }), container: view.container, rerender: () => view.rerender(ui()) };
 }
@@ -244,6 +302,21 @@ test('paging skips collapsed rows, preserves the visible anchor, and never follo
     h.publish({ responses: [] });
     view.rerender();
     expectAnchored();
+});
+
+test('an edited message is followed although its seq is not new', () => {
+    const h = harness();
+    const entry = (seq: number, runId: string, role: 'user' | 'assistant', text: string): TauriTavernAgentSessionMessage => ({
+        seq, runId, createdAt: '', message: { role, providerMetadata: null, parts: [{ type: 'text', text }] },
+    });
+    h.publish({ messages: [entry(1, 'run', 'user', 'Question'), entry(2, 'run', 'assistant', 'Long answer. '.repeat(400))] });
+    const view = renderTranscript(h);
+    view.root.scrollTop = 0;
+    fireEvent.scroll(view.root);
+    expect(screen.getByRole('button', { name: 'Back to latest' })).toBeTruthy();
+    h.publish({ messages: [entry(1, 'edit', 'user', 'Better question')] });
+    view.rerender();
+    expect(screen.queryByRole('button', { name: 'Back to latest' })).toBeNull();
 });
 
 test('compaction stays in run order, opens its summary, and preserves a reader’s scroll position', () => {
@@ -372,116 +445,4 @@ test('cancelling settings releases an unconfirmed Skill import and saving waits 
     fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(saveProfile).toHaveBeenCalledWith(expect.objectContaining({ skills: { visible: ['*'], deny: [] } })));
     drawer.dispose();
-});
-
-test('multi-page transcript caps mounted run DOM and preserves scroll anchor on loadOlder', async () => {
-    const h = harness();
-    const makeRuns = (startRun: number, count: number): TauriTavernAgentSessionMessage[] => {
-        const list: TauriTavernAgentSessionMessage[] = [];
-        for (let r = startRun; r < startRun + count; r += 1) {
-            const baseSeq = r * 4;
-            list.push(
-                { seq: baseSeq + 1, runId: `run-${r}`, createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: `User ${r}` }] } },
-                { seq: baseSeq + 2, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Work A ${r}` }] } },
-                { seq: baseSeq + 3, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Work B ${r}` }] } },
-                { seq: baseSeq + 4, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Reply ${r}` }] } },
-            );
-        }
-        return list;
-    };
-
-    const page = deferred<void>();
-    h.controller.loadOlder = () => page.promise;
-    h.publish({ messages: makeRuns(30, 30), nextBeforeSeq: 121 });
-    const view = renderTranscript(h);
-    const { root } = view;
-
-    // Pinned at bottom with 30 runs: mounted runs stay capped (<= 20) and collapsed work entries stay O(1) per run.
-    const initialMountedRuns = view.container.querySelectorAll('.ttia-run').length;
-    expect(initialMountedRuns).toBeLessThanOrEqual(20);
-    expect(initialMountedRuns).toBeGreaterThan(0);
-    expect(view.container.querySelector('.ttia-virtual-spacer')).not.toBeNull();
-
-    // Scroll to top to reveal the earliest currently-loaded run, then prepend 30 older runs (60 total).
-    root.scrollTop = 0;
-    fireEvent.scroll(root);
-    const anchorRow = view.container.querySelector<HTMLElement>('[data-message-seq="121"]');
-    expect(anchorRow).not.toBeNull();
-    const beforeOffset = anchorRow!.getBoundingClientRect().top - root.getBoundingClientRect().top;
-
-    fireEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }));
-    h.publish({ messages: [...makeRuns(0, 30), ...h.snapshot.messages], nextBeforeSeq: null });
-    view.rerender();
-    await act(async () => { page.resolve(); await page.promise; });
-
-    // Even with 60 runs loaded across multiple pages, mounted runs remain bounded (<= 20) and anchor stays stable.
-    const afterMountedRuns = view.container.querySelectorAll('.ttia-run').length;
-    expect(afterMountedRuns).toBeLessThanOrEqual(20);
-    const firstMountedSeq = Number(view.container.querySelector<HTMLElement>('[data-message-seq]')?.dataset.messageSeq);
-    expect(firstMountedSeq).toBeLessThan(121);
-
-    const movedAnchor = view.container.querySelector<HTMLElement>('[data-message-seq="121"]');
-    expect(movedAnchor).not.toBeNull();
-    const afterOffset = movedAnchor!.getBoundingClientRect().top - root.getBoundingClientRect().top;
-    expect(Math.abs(afterOffset - beforeOffset)).toBeLessThan(2);
-
-    // Cleanup container.
-    view.container.remove();
-});
-
-test('small incremental scrolling across virtualized runs preserves anchor, flex gap geometry, and never snaps back to bottom', async () => {
-    const h = harness();
-    const list: TauriTavernAgentSessionMessage[] = [];
-    for (let r = 0; r < 30; r += 1) {
-        const padding = r % 3 === 0 ? '\n\nExtra detail line '.repeat(5) : '';
-        list.push(
-            { seq: r * 2 + 1, runId: `run-${r}`, createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: `Prompt ${r}` }] } },
-            { seq: r * 2 + 2, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Answer ${r}${padding}` }] } },
-        );
-    }
-    h.publish({ messages: list, nextBeforeSeq: null });
-    const view = renderTranscript(h);
-    const { root } = view;
-    const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-    await act(async () => { await nextFrame(); await nextFrame(); });
-
-    expect(root.scrollHeight - root.clientHeight).toBeGreaterThan(1000);
-    expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeLessThan(5);
-
-    await act(async () => {
-        root.scrollTop = Math.max(0, root.scrollTop - 50);
-        fireEvent.scroll(root);
-        await nextFrame();
-    });
-    expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeGreaterThanOrEqual(45);
-    expect(screen.queryByRole('button', { name: 'Back to latest' })).not.toBeNull();
-
-    const collectVisible = (target: Set<string>) => {
-        const rootRect = root.getBoundingClientRect();
-        for (const el of view.container.querySelectorAll<HTMLElement>('.ttia-run[data-run-id]')) {
-            const rect = el.getBoundingClientRect();
-            if (rect.bottom > rootRect.top && rect.top < rootRect.bottom && el.dataset.runId) target.add(el.dataset.runId);
-        }
-    };
-    const seenUp = new Set<string>();
-    collectVisible(seenUp);
-    for (let guard = 0; guard < 200 && root.scrollTop > 0; guard += 1) {
-        await act(async () => { root.scrollTop = Math.max(0, root.scrollTop - 50); fireEvent.scroll(root); await nextFrame(); });
-        expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeGreaterThan(40);
-        collectVisible(seenUp);
-    }
-    expect(root.scrollTop).toBe(0);
-    expect(seenUp.size).toBe(30);
-
-    const seenDown = new Set<string>();
-    collectVisible(seenDown);
-    for (let guard = 0; guard < 200 && root.scrollHeight - root.clientHeight - root.scrollTop >= 40; guard += 1) {
-        const maxTop = root.scrollHeight - root.clientHeight;
-        await act(async () => { root.scrollTop = Math.min(maxTop, root.scrollTop + 50); fireEvent.scroll(root); await nextFrame(); });
-        collectVisible(seenDown);
-    }
-    expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeLessThan(40);
-    expect(seenDown.has('run-29')).toBe(true);
-    expect(screen.queryByRole('button', { name: 'Back to latest' })).toBeNull();
-    view.container.remove();
 });

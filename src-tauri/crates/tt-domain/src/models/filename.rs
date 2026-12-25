@@ -1,6 +1,6 @@
 pub const MAX_SANITIZED_FILENAME_BYTES: usize = 255;
 
-pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+pub fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
         return value;
     }
@@ -71,7 +71,27 @@ pub fn sanitize_filename(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_filename;
+    use super::{sanitize_filename, truncate_utf8_bytes};
+
+    #[test]
+    fn truncate_utf8_bytes_preserves_utf8_char_boundaries() {
+        assert_eq!(truncate_utf8_bytes("", 10), "");
+        assert_eq!(truncate_utf8_bytes("hello", 0), "");
+        assert_eq!(truncate_utf8_bytes("hello", 5), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 3), "hel");
+
+        // 3-byte CJK characters: max_bytes inside a character stops at the previous boundary.
+        assert_eq!(truncate_utf8_bytes("中文测试", 2), "");
+        assert_eq!(truncate_utf8_bytes("中文测试", 3), "中");
+        assert_eq!(truncate_utf8_bytes("中文测试", 5), "中");
+        assert_eq!(truncate_utf8_bytes("中文测试", 6), "中文");
+
+        // 4-byte emoji characters mixed with ASCII.
+        assert_eq!(truncate_utf8_bytes("a😀b", 4), "a");
+        assert_eq!(truncate_utf8_bytes("a😀b", 5), "a😀");
+        assert_eq!(truncate_utf8_bytes("a😀b", 6), "a😀b");
+    }
 
     #[test]
     fn sanitize_filename_removes_illegal_characters() {

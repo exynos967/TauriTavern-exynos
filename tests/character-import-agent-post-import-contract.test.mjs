@@ -3,31 +3,16 @@ import test from 'node:test';
 
 import { importCharacterFromForm } from '../src/scripts/tauri/ipc/character-ipc.js';
 
-test('importCharacterFromForm returns character data, lorebook adoption and Agent post-import hints', async () => {
-    const imported = {
-        name: 'Alice',
-        avatar: 'Alice.png',
-        data: {
-            extensions: {
-                tauritavern: {
-                    agentProfiles: 0,
-                },
-            },
-        },
-        extensions: {
-            tauritavern: {
-                skills: {
-                    version: 1,
-                    items: [],
-                },
-            },
-        },
-    };
+test('importCharacterFromForm returns the file name, lorebook adoption and Agent assets', async () => {
+    const agentAssets = { skills: { version: 1, items: [] } };
     let invalidated = false;
     const deps = {
         materializeUploadFile: async () => ({ filePath: '/tmp/Alice.png', cleanup: async () => {} }),
-        safeInvoke: async () => ({ character: imported, lorebook: { status: 'none' } }),
-        normalizeCharacter: character => character,
+        safeInvoke: async () => ({
+            character_id: 'Alice',
+            lorebook: { status: 'none' },
+            agent_assets: agentAssets,
+        }),
         invalidateCharacterCache: () => {
             invalidated = true;
         },
@@ -42,26 +27,20 @@ test('importCharacterFromForm returns character data, lorebook adoption and Agen
     assert.deepEqual(result, {
         file_name: 'Alice',
         replaced: false,
-        character: imported,
         lorebook: { status: 'none' },
-        post_import: {
-            has_agent_profiles: true,
-            has_agent_skills: true,
-        },
+        agent_assets: agentAssets,
     });
     assert.equal(invalidated, true);
 });
 
 test('importCharacterFromForm uses the explicit replacement command for an existing exact avatar', async () => {
     const calls = [];
-    const imported = { name: 'Updated Alice', avatar: 'Alice.png' };
     const deps = {
         materializeUploadFile: async () => ({ filePath: '/tmp/update.png', cleanup: async () => {} }),
         safeInvoke: async (command, args) => {
             calls.push({ command, args });
-            return { character: imported, lorebook: { status: 'none' } };
+            return { character_id: 'Alice', lorebook: { status: 'none' }, agent_assets: null };
         },
-        normalizeCharacter: character => character,
         invalidateCharacterCache: () => {},
     };
 
@@ -109,7 +88,6 @@ test('importCharacterFromForm replaces from a host-staged file by path and relea
 
 test('importCharacterFromForm preserves an exact name when there is no character to replace', async () => {
     const calls = [];
-    const imported = { name: 'Alice', avatar: 'Alice.png' };
     const deps = {
         materializeUploadFile: async () => ({ filePath: '/tmp/Alice.png', cleanup: async () => {} }),
         safeInvoke: async (command, args) => {
@@ -117,9 +95,8 @@ test('importCharacterFromForm preserves an exact name when there is no character
             if (command === 'replace_character') {
                 throw new Error('Not found: Character not found: Alice');
             }
-            return { character: imported, lorebook: { status: 'none' } };
+            return { character_id: 'Alice', lorebook: { status: 'none' }, agent_assets: null };
         },
-        normalizeCharacter: character => character,
         invalidateCharacterCache: () => {},
     };
 

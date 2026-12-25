@@ -8,6 +8,7 @@ import {
     duplicateCharacterByAvatar,
     editCharacterAvatar,
     mergeCharacterAttributes,
+    renameCharacterByAvatar,
 } from '../src/scripts/tauri/ipc/character-ipc.js';
 import { createCharacterCreateService } from '../src/tauri/main/services/characters/character-create-service.js';
 import { buildCharacterCard, payloadToCreateCharacterDto } from '../src/tauri/main/services/characters/character-create-mapper.js';
@@ -57,8 +58,6 @@ test('character form edit preserves the embedded lorebook while updating ordinar
     const calls = [];
     const service = createCharacterFormService({
         safeInvoke: async (command, args) => calls.push({ command, args }),
-        resolveCharacterId: async () => 'Alice',
-        resolveExistingCharacterId: async () => 'Alice',
         materializeUploadFile: async () => {
             throw new Error('materializeUploadFile should not be called');
         },
@@ -92,8 +91,6 @@ test('character form edit keeps blank alternate greetings', async () => {
     const calls = [];
     const service = createCharacterFormService({
         safeInvoke: async (command, args) => calls.push({ command, args }),
-        resolveCharacterId: async () => 'Alice',
-        resolveExistingCharacterId: async () => 'Alice',
         materializeUploadFile: async () => {
             throw new Error('materializeUploadFile should not be called');
         },
@@ -126,8 +123,6 @@ test('character form ignores malformed optional card JSON and saves owned fields
     const calls = [];
     const service = createCharacterFormService({
         safeInvoke: async (command, args) => calls.push({ command, args }),
-        resolveCharacterId: async () => 'Alice',
-        resolveExistingCharacterId: async () => 'Alice',
         materializeUploadFile: async () => {
             throw new Error('materializeUploadFile should not be called');
         },
@@ -155,7 +150,7 @@ test('createCharacter accepts upstream JSON character payloads', async () => {
         },
         createCharacterFromPayload: async (payload) => {
             calls.push({ type: 'payload', payload });
-            return { character: { avatar: 'Alice.png' }, warnings: [] };
+            return { character_id: 'Alice', warnings: [] };
         },
         invalidateCharacterCache: () => calls.push({ type: 'invalidate' }),
     };
@@ -172,7 +167,7 @@ test('createCharacter accepts upstream JSON character payloads', async () => {
 
     assert.deepEqual(result, {
         avatar: 'Alice.png',
-        character: { avatar: 'Alice.png' },
+        character_id: 'Alice',
         warnings: [],
     });
     assert.deepEqual(calls, [
@@ -191,7 +186,7 @@ test('createCharacter returns avatar and exposes avatar fallback warnings', asyn
         createCharacterFromForm: async (formData, url) => {
             calls.push({ type: 'form', formData, url });
             return {
-                character: { avatar: 'Alice.png' },
+                character_id: 'Alice',
                 warnings: [warning],
             };
         },
@@ -216,22 +211,72 @@ test('createCharacter returns avatar and exposes avatar fallback warnings', asyn
     ]);
 });
 
-test('duplicateCharacterByAvatar rejects path-like avatar_url before resolving characters', async () => {
+test('duplicateCharacterByAvatar rejects path-like avatar_url before backend work', async () => {
     const deps = {
-        resolveExistingCharacterId: async () => {
-            throw new Error('resolveExistingCharacterId should not be called');
-        },
         safeInvoke: async () => {
             throw new Error('safeInvoke should not be called');
         },
-        normalizeCharacter: (character) => character,
-        getAllCharacters: async () => [],
     };
 
     await assert.rejects(
         () => duplicateCharacterByAvatar({ avatar_url: '../Alice.png' }, deps),
         (error) => error?.status === 400 && error?.message === 'invalid avatar_url',
     );
+});
+
+test('duplicateCharacterByAvatar and renameCharacterByAvatar return compact identities without pre-reading get_character', async () => {
+    const calls = [];
+    let invalidations = 0;
+    const deps = {
+        safeInvoke: async (command, args) => {
+            calls.push({ command, args });
+            if (command === 'duplicate_character') return 'Alice_1';
+            if (command === 'rename_character') return 'Bob';
+            throw new Error(`unexpected command: ${command}`);
+        },
+        invalidateCharacterCache: () => {
+            invalidations += 1;
+        },
+    };
+
+    assert.deepEqual(await duplicateCharacterByAvatar({ avatar_url: 'Alice.png' }, deps), {
+        path: 'Alice_1.png',
+    });
+    assert.deepEqual(await renameCharacterByAvatar({ avatar_url: 'Alice.png', new_name: 'Bob' }, deps), {
+        avatar: 'Bob.png',
+    });
+    assert.equal(invalidations, 2);
+    assert.deepEqual(calls, [
+        { command: 'duplicate_character', args: { dto: { name: 'Alice' } } },
+        { command: 'rename_character', args: { dto: { old_name: 'Alice', new_name: 'Bob' } } },
+    ]);
+});
+
+test('editCharacterAvatarFromForm invokes update_avatar directly without pre-reading get_character', async () => {
+    const calls = [];
+    let cleanedUp = false;
+    const service = createCharacterFormService({
+        safeInvoke: async (command, args) => {
+            calls.push({ command, args });
+        },
+        materializeUploadFile: async () => ({
+            filePath: '/tmp/avatar.png',
+            cleanup: async () => {
+                cleanedUp = true;
+            },
+        }),
+    });
+    const body = new FormData();
+    body.set('avatar_url', 'Alice.png');
+    body.set('avatar', new Blob(['png-bytes'], { type: 'image/png' }), 'avatar.png');
+
+    await service.editCharacterAvatarFromForm(body, new URL('http://localhost/api/characters/edit-avatar'));
+
+    assert.equal(cleanedUp, true);
+    assert.deepEqual(calls, [{
+        command: 'update_avatar',
+        args: { dto: { name: 'Alice', avatar_path: '/tmp/avatar.png', crop: null } },
+    }]);
 });
 
 
@@ -303,7 +348,7 @@ test('character create service uses default avatar when upload materialization f
                 if (command !== 'create_character') {
                     throw new Error(`unexpected command: ${command}`);
                 }
-                return { avatar: 'Assistant.png' };
+                return { character_id: 'Assistant', warnings: [] };
             },
             materializeUploadFile: async (file, options) => {
                 assert.ok(file instanceof Blob);
@@ -323,7 +368,7 @@ test('character create service uses default avatar when upload materialization f
         );
 
         assert.deepEqual(outcome, {
-            character: { avatar: 'Assistant.png' },
+            character_id: 'Assistant',
             warnings: [{
                 code: CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED,
                 message: 'Failed to stage upload: simulated temp write failure',

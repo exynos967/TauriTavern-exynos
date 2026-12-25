@@ -8,8 +8,10 @@ use tauri::Manager;
 use uuid::Uuid;
 
 use crate::infrastructure::paths::RuntimePaths;
+use tt_adapter_media::persona_cards::migrate_personas;
 use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::validate_user_settings_blocking;
+use tt_adapter_storage_userdata::SqliteAgentRepository;
 use tt_domain::errors::DomainError;
 use tt_ports::data_archive::{
     DataArchiveFileGateway, ExportArchiveExecutionRequest, ImportArchiveExecutionRequest,
@@ -20,11 +22,15 @@ const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Runs on an archive's staged files: settings the app could not load never replace the target's.
 pub(crate) fn prepare_imported_user_data(
-    user_root: &Path,
-    target_user_root: &Path,
+    staged_root: &Path,
+    target_root: &Path,
 ) -> Result<(), DomainError> {
-    validate_user_settings_blocking(user_root)?;
-    tt_adapter_media::persona_cards::migrate_personas(user_root, target_user_root)
+    let staged = DataDirectory::new(staged_root.to_path_buf());
+    let target = DataDirectory::new(target_root.to_path_buf());
+    validate_user_settings_blocking(staged.default_user())?;
+    migrate_personas(staged.default_user(), target.default_user())?;
+    let staged_agent_workspaces = staged.root().join("_tauritavern").join("agent-workspaces");
+    SqliteAgentRepository::strip_prompt_snapshots_in_dir(&staged_agent_workspaces)
 }
 
 pub(crate) struct TauriDataArchiveFileGateway {
@@ -438,5 +444,30 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert!(!missing_workspace.join("import.archive").exists());
+    }
+
+    #[test]
+    fn prepare_imported_user_data_strips_staged_agent_prompt_snapshots() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let staged_root = temp.path().join("staged");
+        let target_root = temp.path().join("target");
+        let snapshot_path = staged_root
+            .join("_tauritavern/agent-workspaces/sessions/s1/runs/r1/input/prompt_snapshot.json");
+        fs::create_dir_all(staged_root.join("default-user")).unwrap();
+        fs::create_dir_all(target_root.join("default-user")).unwrap();
+        fs::create_dir_all(snapshot_path.parent().unwrap()).unwrap();
+        fs::write(
+            &snapshot_path,
+            r#"{"chatCompletionPayload":{"model":"m","messages":[{"role":"user","content":"hi"}]}}"#,
+        )
+        .unwrap();
+
+        prepare_imported_user_data(&staged_root, &target_root)
+            .expect("prepare_imported_user_data strips staged snapshots");
+
+        let stripped: serde_json::Value =
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+        assert_eq!(stripped["chatCompletionPayload"]["model"], "m");
+        assert!(stripped["chatCompletionPayload"].get("messages").is_none());
     }
 }

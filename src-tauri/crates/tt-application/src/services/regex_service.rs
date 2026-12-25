@@ -457,13 +457,23 @@ mod tests {
 
     #[async_trait]
     impl CharacterRepository for StubCharacterRepo {
-        async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+        async fn find_by_name(
+            &self,
+            name: &str,
+        ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError>
+        {
             self.characters
                 .get(name)
                 .cloned()
+                .map(
+                    |character| tt_ports::repositories::character_repository::StoredCharacter {
+                        character,
+                        card_json: String::new(),
+                    },
+                )
                 .ok_or_else(|| DomainError::NotFound(format!("character not found: {name}")))
         }
-        async fn find_all(&self, _: bool) -> Result<Vec<Character>, DomainError> {
+        async fn find_all(&self) -> Result<Vec<Character>, DomainError> {
             Ok(self.characters.values().cloned().collect())
         }
         async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
@@ -478,20 +488,21 @@ mod tests {
             _: &str,
             _: Option<&Path>,
             _: Option<ImageCrop>,
-        ) -> Result<Character, DomainError> {
+        ) -> Result<(), DomainError> {
             unimplemented!()
         }
-        async fn rename(&self, _: &str, _: &str) -> Result<Character, DomainError> {
+        async fn rename(&self, _: &str, _: &str) -> Result<String, DomainError> {
             unimplemented!()
         }
-        async fn duplicate(&self, _: &str) -> Result<Character, DomainError> {
+        async fn duplicate(&self, _: &str) -> Result<String, DomainError> {
             unimplemented!()
         }
         async fn import_character(
             &self,
             _: &Path,
             _: Option<String>,
-        ) -> Result<Character, DomainError> {
+        ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError>
+        {
             unimplemented!()
         }
         async fn replace_character(
@@ -499,7 +510,8 @@ mod tests {
             _: &Path,
             _: &str,
             _: &str,
-        ) -> Result<Character, DomainError> {
+        ) -> Result<tt_ports::repositories::character_repository::StoredCharacter, DomainError>
+        {
             unimplemented!()
         }
         async fn read_character_card_json(&self, _: &str) -> Result<String, DomainError> {

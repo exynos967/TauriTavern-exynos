@@ -1,10 +1,9 @@
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
 import { streamResponse, textResponse, toRequest } from '../http-utils.js';
 import { createAbortError } from '../kernel/abort-error.js';
-import { encodeIpcByteBody } from '../services/files/ipc-byte-body.js';
+import { encodeIpcByteBody, encodeIpcHeaderArgs } from '../services/files/ipc-byte-body.js';
 import { createByteStreamService } from '../services/files/byte-stream-service.js';
 
-const REQUEST_HEADER = 'cors-proxy-request';
 let fallbackRequestSeq = 0;
 
 function abortErrorForSignal(signal) {
@@ -81,7 +80,7 @@ export function registerCorsProxyRoutes(router, context) {
         };
 
         const invokePromise = context.invokeTransport('send_cors_proxy_request', body, {
-            headers: { ...headers, [REQUEST_HEADER]: encodeURIComponent(JSON.stringify(metadata)) },
+            headers: { ...headers, ...encodeIpcHeaderArgs(metadata) },
         });
 
         let response;

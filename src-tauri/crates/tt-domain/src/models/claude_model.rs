@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 /// Shared Claude model-id helpers that are intentionally provider-agnostic.
 ///
 /// Google Vertex AI exposes Anthropic partner models as `claude-*` ids, but
@@ -34,6 +36,12 @@ pub fn supports_one_hour_prompt_cache(model_id: &str) -> bool {
         && !model.starts_with("claude-3-opus")
 }
 
+pub fn thinking_binding_beta(request: &Value) -> Option<&'static str> {
+    request
+        .pointer("/thinking/block_binding")
+        .map(|_| "thinking-binding-controls-2026-08-01")
+}
+
 /// Extracts the Anthropic model identifier from a Vertex AI Claude `rawPredict` or
 /// `streamRawPredict` endpoint path (`publishers/anthropic/models/{model}:{method}`).
 pub fn parse_vertex_ai_claude_endpoint_model(endpoint_path: &str) -> Option<&str> {
@@ -50,9 +58,11 @@ pub fn parse_vertex_ai_claude_endpoint_model(endpoint_path: &str) -> Option<&str
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::{
         normalize_vertex_ai_claude_model_id, parse_vertex_ai_claude_endpoint_model,
-        supports_one_hour_prompt_cache,
+        supports_one_hour_prompt_cache, thinking_binding_beta,
     };
 
     #[test]
@@ -97,5 +107,23 @@ mod tests {
             parse_vertex_ai_claude_endpoint_model("/generateContent"),
             None
         );
+    }
+
+    #[test]
+    fn returns_thinking_binding_beta_only_when_block_binding_is_present() {
+        assert_eq!(
+            thinking_binding_beta(&json!({
+                "thinking": {
+                    "type": "adaptive",
+                    "block_binding": { "prefix_mismatch_behavior": "drop_block" }
+                }
+            })),
+            Some("thinking-binding-controls-2026-08-01")
+        );
+        assert_eq!(
+            thinking_binding_beta(&json!({ "thinking": { "type": "adaptive" } })),
+            None
+        );
+        assert_eq!(thinking_binding_beta(&json!({})), None);
     }
 }

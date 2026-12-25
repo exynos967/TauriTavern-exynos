@@ -355,6 +355,7 @@ import { yieldIfNeeded } from './scripts/util/main-thread-yield.js';
 import { initPopupMenu } from './scripts/popup-menu.js';
 import { createGenerationIdleGate } from './scripts/util/generation-idle-gate.js';
 import { shouldEmitCharacterMessageEvents, shouldUnblockGenerationAfterUnhandledError } from './scripts/util/generation-lifecycle.js';
+import { GenerationError, appendApiError } from './scripts/util/generation-error.js';
 import { addChatBackupsBrowser, releaseChatBackups } from './scripts/chat-backups.js';
 import { createStartupStatusOverlay, showStartupFailure } from './scripts/tauri/startup/startup-status-overlay.js';
 import { loadUserStylesheet, settleSafeModePrompt } from './scripts/tauri/startup/safe-mode.js';
@@ -3322,7 +3323,7 @@ async function generateFromChatInput() {
         const message = agentErrorMessage(error);
         if (routeToAgentMode || message.startsWith('agent.')) {
             toastr.error(message, t`Agent Mode`);
-        } else if (!isAbortError(error) && !isCommandCancelled(error)) {
+        } else if (!isAbortError(error) && !isCommandCancelled(error) && !(error instanceof GenerationError)) {
             const userMessage = getCommandErrorMessage(error) || extractErrorText(error);
             toastr.error(
                 userMessage || t`Generation failed. Check logs for details.`,
@@ -4582,7 +4583,8 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 currentProcessor.firstMessageText = '';
             }
 
-            currentProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound });
+            currentProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound, showErrors: false })
+                .catch(showApiError);
             if (!isSameActiveChatSession(generationSessionGuard)) {
                 currentProcessor.abortedBySessionChange = true;
                 currentProcessor.isStopped = true;
@@ -4593,7 +4595,8 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             }
 
             hideSwipeButtons();
-            let getMessage = await currentProcessor.generate();
+            let getMessage = await currentProcessor.generate()
+                .catch(error => showApiError(error, currentProcessor));
             if (currentProcessor.abortedBySessionChange || !isSameActiveChatSession(generationSessionGuard)) {
                 if (streamingProcessor === currentProcessor) streamingProcessor = null;
                 unblockGeneration(type);
@@ -4683,11 +4686,47 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 });
             }
         } else {
-            return await sendGenerationRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound });
+            return await sendGenerationRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound, showErrors: false })
+                .catch(showApiError);
         }
     }
 
     return finishGenerating().then(onSuccess, onError);
+
+    /** Shows an API error as the reply; the generation still rejects, as in SillyTavern. */
+    async function showApiError(error, startedReply = null) {
+        if (error instanceof GenerationError) {
+            const { message, code, category } = error;
+            const apiError = {
+                message,
+                ...(code ? { code } : {}),
+                ...(category ? { category } : {}),
+            };
+            if (isImpersonate || type === 'quiet') {
+                if (type === 'quiet' || isSameActiveChatSession(generationSessionGuard)) {
+                    toastr.error(message, t`API Error`, { preventDuplicates: true });
+                }
+            } else if (startedReply) {
+                if (!startedReply.abortedBySessionChange && isSameActiveChatSession(generationSessionGuard)) {
+                    await startedReply.onApiError(apiError);
+                }
+            } else if (isSameActiveChatSession(generationSessionGuard)) {
+                const continueBase = isContinue ? ((turnSessionGuard?.targetMessage ?? chat.at(-1))?.mes ?? '') : '';
+                const replyRes = await saveReply({
+                    type: isContinue ? 'appendFinal' : type,
+                    getMessage: appendApiError(continueBase, apiError),
+                    apiError,
+                    compiledTurnState,
+                    generationSessionGuard: turnSessionGuard,
+                    abortSignal: generationAbortSignal,
+                });
+                if (!replyRes?.abortedBySessionChange && isSameActiveChatSession(generationSessionGuard)) {
+                    await saveChatConditional(CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+                }
+            }
+        }
+        throw error;
+    }
 
     /**
      * Handles the successful response from the generation API.
@@ -4711,16 +4750,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         let messageChunk = '';
         /** @type {ChatMessage|null} */
         let toolTurnOwner = null;
-
-        // if an error was returned in data (textgenwebui), show it and throw it
-        if (data.error) {
-            unblockGeneration(type);
-
-            if (data?.response) {
-                toastr.error(data.response, t`API Error`, { preventDuplicates: true });
-            }
-            throw new Error(data?.response);
-        }
 
         if (quietToolRequest) {
             return await quietToolRequest.onResponse(data, abortController.signal);
@@ -5602,6 +5631,7 @@ function syncLastInContextMessageMarker() {
  * @property {JsonSchema} [jsonSchema]
  * @property {boolean} [allowToolCalls]
  * @property {object|null} [legacyMcpToolRound] Private MCP tools for this Legacy generation round.
+ * @property {boolean} [showErrors=true] Whether an API error shows a toast.
  */
 
 /**
@@ -5662,12 +5692,13 @@ export function getGenerateUrl(api) {
  * @property {object?} [providerReplay] Original response text and request connection for provider replay
  * @property {{ input_tokens: number, cached_tokens: number }?} [promptCache] Prompt cache usage for this request
  * @property {boolean} [hasToolCalls] Whether the message owns tool calls
+ * @property {ApiErrorInfo?} [apiError] The API error this reply shows
  *
  * @typedef {object} SaveReplyResult
  * @property {string} type Type of generation
  * @property {string} getMessage Generated message
  */
-export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], reasoning = '', imageUrls = [], reasoningSignature = null, native = null, providerReplay = null, promptCache = null, hasToolCalls = false, compiledTurnState = null, generationSessionGuard = null, abortSignal = null }) {
+export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], reasoning = '', imageUrls = [], reasoningSignature = null, native = null, providerReplay = null, promptCache = null, hasToolCalls = false, apiError = null, compiledTurnState = null, generationSessionGuard = null, abortSignal = null }) {
     // Backward compatibility
     if (arguments.length > 1 && typeof arguments[0] !== 'object') {
         console.trace('saveReply called with positional arguments. Please use an object instead.');
@@ -5739,6 +5770,11 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             lastMessage.extra.reasoning_duration = null;
             lastMessage.extra.reasoning_signature = reasoningSignature;
             lastMessage.extra.prompt_cache = promptCache ?? undefined;
+            if (apiError) {
+                lastMessage.extra.api_error = apiError;
+            } else {
+                delete lastMessage.extra.api_error;
+            }
             delete lastMessage.extra.time_to_first_token;
             lastMessage.extra.native = native ?? undefined;
             lastMessage.extra.provider_replay = replayMetadata;
@@ -5785,6 +5821,11 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         lastMessage.extra.reasoning_duration = null;
         lastMessage.extra.reasoning_signature = reasoningSignature;
         lastMessage.extra.prompt_cache = promptCache ?? undefined;
+        if (apiError) {
+            lastMessage.extra.api_error = apiError;
+        } else {
+            delete lastMessage.extra.api_error;
+        }
         delete lastMessage.extra.time_to_first_token;
         lastMessage.extra.native = native ?? undefined;
         lastMessage.extra.provider_replay = replayMetadata;
@@ -5826,6 +5867,11 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         lastMessage.extra.reasoning += reasoning;
         lastMessage.extra.reasoning_signature = reasoningSignature;
         lastMessage.extra.prompt_cache = promptCache ?? undefined;
+        if (apiError) {
+            lastMessage.extra.api_error = apiError;
+        } else {
+            delete lastMessage.extra.api_error;
+        }
         delete lastMessage.extra.time_to_first_token;
         lastMessage.extra.native = native ?? undefined;
         lastMessage.extra.provider_replay = replayMetadata;
@@ -5874,6 +5920,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
                 reasoning_duration: null,
                 reasoning_signature: reasoningSignature,
                 ...(promptCache ? { prompt_cache: promptCache } : {}),
+                ...(apiError ? { api_error: apiError } : {}),
                 ...(native !== null && native !== undefined ? { native } : {}),
                 ...(replayMetadata ? { provider_replay: replayMetadata } : {}),
             },
@@ -5986,7 +6033,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
 
     statMesProcess(item, type, characters, this_chid, oldMessage);
     let persistedCheckpoint = false;
-    if (!fromStreaming && item && !abortSignal?.aborted && isSameActiveChatSession(sessionGuard)) {
+    if (!fromStreaming && !apiError && item && !abortSignal?.aborted && isSameActiveChatSession(sessionGuard)) {
         const targetIndex = chat.indexOf(item);
         if (targetIndex >= 0) {
             const sideEffectContent = swipeChangedDuringEvents
@@ -8864,8 +8911,7 @@ async function importCharacter(file, { preserveFileName = '', replacement = fals
                 enqueueImportedCharacterAgentAssetScan({
                     avatarFileName,
                     label: String(data.file_name).replace('.png', ''),
-                    character: data.character,
-                    postImport: data.post_import,
+                    agentAssets: data.agent_assets,
                 });
             } catch (error) {
                 console.warn('Character imported, but its Agent assets could not be inspected:', error);
@@ -10247,8 +10293,22 @@ jQuery(async function () {
     //Select chat
 
     //**************************CHARACTER IMPORT EXPORT*************************//
-    $('#character_import_button').on('click', function () {
-        $('#character_import_file').trigger('click');
+    $('#character_import_button').on('click', async function () {
+        if (hostPlatform() !== 'android') {
+            $('#character_import_file').trigger('click');
+            return;
+        }
+
+        let files;
+        try {
+            files = await window.__TAURITAVERN__.api.characterCards.pickFiles({ multiple: true });
+        } catch (error) {
+            toastr.error(error?.message, t`Could not import character`);
+            return;
+        }
+        if (files) {
+            await processDroppedFiles(files);
+        }
     });
 
     $('#character_import_file').on('change', async function (e) {

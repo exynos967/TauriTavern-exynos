@@ -10,6 +10,7 @@ import { PromptReasoning, ReasoningHandler, parseReasoningInSwipes } from '../re
 import { replaceTransientMesTextHtmlWithRuntimePolicy } from '../tauri/message/mes-text-write.js';
 import { getStreamingRenderInterval, normalizeStreamingFps } from '../tauri/perf/streaming-render-policy.js';
 import { getTokenCountAsync } from '../tokenizers.js';
+import { GenerationError, appendApiError } from '../util/generation-error.js';
 import { shouldEmitCharacterMessageEvents } from '../util/generation-lifecycle.js';
 import { getPromptCacheUsage } from '../util/prompt-cache-usage.js';
 import { Stopwatch, delay } from '../utils.js';
@@ -87,6 +88,8 @@ export class StreamingProcessor {
         this.native = null;
         /** @type {any} */
         this.promptCache = null;
+        /** @type {import('../util/generation-error.js').ApiErrorInfo | null} */
+        this.apiError = null;
         /** @type {boolean} */
         this.appendedNewMessage = false;
         /** @type {number | undefined} */
@@ -288,6 +291,10 @@ export class StreamingProcessor {
             await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
             if (this.abortIfSessionInvalidated()) {
                 return;
+            }
+            if (this.apiError) {
+                rt.chat[messageId].mes = appendApiError(rt.chat[messageId].mes, this.apiError);
+                rt.chat[messageId].extra.api_error = this.apiError;
             }
             processedText = rt.chat[messageId].mes;
 
@@ -568,6 +575,24 @@ export class StreamingProcessor {
         }
     }
 
+    /**
+     * @param {import('../util/generation-error.js').ApiErrorInfo} apiError
+     */
+    async onApiError(apiError) {
+        const rt = getScriptRuntime();
+        if (this.messageId < 0 || this.abortIfSessionInvalidated()) {
+            this.markUIGenStopped();
+            return;
+        }
+        this.apiError = apiError;
+        this.isFinished = true;
+        const finalized = await this.finalizeIntermediaryMessage(this.messageId, this.continueMessage + this.result, { unlockUI: true });
+        if (!finalized || this.abortedBySessionChange || !rt.isSameActiveChatSession(this.sessionGuard)) {
+            return;
+        }
+        await rt.saveChatConditional(CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+    }
+
     async onErrorStreaming() {
         this.abortController.abort();
         this.isStopped = true;
@@ -706,6 +731,10 @@ export class StreamingProcessor {
         } catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished && !this.abortedBySessionChange) {
+                if (err instanceof GenerationError) {
+                    this.abortController.abort();
+                    throw err;
+                }
                 console.error(err);
                 await this.onErrorStreaming();
             } else {

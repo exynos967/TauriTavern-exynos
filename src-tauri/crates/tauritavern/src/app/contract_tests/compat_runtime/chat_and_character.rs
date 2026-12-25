@@ -948,11 +948,11 @@ async fn character_auto_suffixed_rename_locks_actual_resolved_target_stem() {
     );
 
     barrier.release();
-    let renamed_dto = rename_handle
+    let renamed_id = rename_handle
         .await
         .expect("auto rename join")
         .expect("auto rename completes cleanly after barrier release");
-    assert_eq!(renamed_dto.avatar, format!("{auto_bob1}.png"));
+    assert_eq!(renamed_id, auto_bob1);
     assert!(
         try_lock_host_variable_scope_now(
             &fixture.host_scope_coordinator,

@@ -59,6 +59,10 @@ impl ProviderRequest {
         Ok(())
     }
 
+    pub(crate) fn header_value(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
     pub(crate) fn query(&mut self, name: &str, value: &str) {
         self.url.query_pairs_mut().append_pair(name, value);
     }
@@ -141,11 +145,6 @@ impl ProviderRequest {
     #[cfg(test)]
     pub(crate) fn url(&self) -> &Url {
         &self.url
-    }
-
-    #[cfg(test)]
-    pub(crate) fn header_value(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(|value| value.to_str().ok())
     }
 }
 

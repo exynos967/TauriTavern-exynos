@@ -382,7 +382,7 @@ test('cors-proxy-routes: in-flight abort, mid-stream abort, and response body ca
 
         await invokeStarted.promise;
         const sendCall = calls.find((call) => call.command === 'send_cors_proxy_request');
-        const sentMeta = JSON.parse(decodeURIComponent(sendCall.options.headers['cors-proxy-request']));
+        const sentMeta = JSON.parse(decodeURIComponent(sendCall.options.headers['command-args']));
 
         controller.abort(new DOMException('In-flight abort', 'AbortError'));
         await assert.rejects(pending, (err) => err?.name === 'AbortError');

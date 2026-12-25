@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn character_service_returns_raw_json_and_v2_data_metadata_from_real_png() {
+async fn character_service_reads_the_card_text_and_lists_v2_data_metadata() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
     let service = character_service(root).await;
@@ -21,18 +21,14 @@ async fn character_service_returns_raw_json_and_v2_data_metadata_from_real_png()
     .expect("write character png");
 
     let dto = service.get_character("Alice").await.expect("get character");
-    let raw_json: Value =
-        serde_json::from_str(&dto.json_data.expect("raw json data")).expect("parse raw json");
+    assert_eq!(dto.avatar, "Alice.png");
+    let raw_json: Value = serde_json::from_str(&dto.json_data).expect("parse raw json");
     assert_eq!(raw_json.pointer("/unknownTop/kept"), Some(&json!(true)));
-    assert_eq!(dto.creator, "data creator");
-    assert_eq!(dto.creator_notes, "data notes");
-    assert_eq!(dto.character_version, "data version");
 
-    let listed = service
-        .get_all_characters(true)
-        .await
-        .expect("list characters");
+    let listed = service.get_all_characters().await.expect("list characters");
     assert_eq!(listed[0].creator, "data creator");
+    assert_eq!(listed[0].creator_notes, "data notes");
+    assert_eq!(listed[0].character_version, "data version");
 }
 
 #[tokio::test]
@@ -347,8 +343,7 @@ async fn character_service_replacement_adopts_the_new_lorebook_and_keeps_local_e
         })
         .await
         .expect("replace character");
-    assert_eq!(imported.character.name, "Updated Alice");
-    assert_eq!(imported.character.avatar, "Alice.png");
+    assert_eq!(imported.character_id, "Alice");
     let CharacterLorebookAdoptionDto::Decision {
         world,
         target,
@@ -361,10 +356,10 @@ async fn character_service_replacement_adopts_the_new_lorebook_and_keeps_local_e
     assert_eq!(world, "Lore v1");
     assert_eq!(target, "Lore v2");
     assert!(!can_update);
+    let stored = read_stored_card(root, "Alice").await;
+    assert_eq!(stored.pointer("/name"), Some(&json!("Updated Alice")));
     assert_eq!(
-        read_stored_card(root, "Alice")
-            .await
-            .pointer("/data/extensions/world"),
+        stored.pointer("/data/extensions/world"),
         Some(&json!("Lore v1"))
     );
     assert!(
@@ -462,7 +457,11 @@ async fn character_service_import_auto_links_embedded_lorebook_without_dropping_
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
     let (service, world_repository) = character_service_with_world_repository(root).await;
-    let mut card = character_card("Alice", json!({ "custom": "kept" }));
+    let agent_assets = json!({ "skills": { "version": 1, "items": [] } });
+    let mut card = character_card(
+        "Alice",
+        json!({ "custom": "kept", "tauritavern": agent_assets }),
+    );
     card["data"]["character_book"] = json!({
         "name": "Embedded Lore",
         "entries": [{
@@ -487,8 +486,8 @@ async fn character_service_import_auto_links_embedded_lorebook_without_dropping_
         .await
         .expect("import character");
 
-    let stem = imported.character.avatar.trim_end_matches(".png");
-    let stored_card = read_stored_card(root, stem).await;
+    assert_eq!(imported.agent_assets, Some(agent_assets));
+    let stored_card = read_stored_card(root, &imported.character_id).await;
     assert_eq!(
         stored_card.pointer("/data/extensions/world"),
         Some(&json!("Embedded Lore"))
@@ -522,7 +521,7 @@ async fn character_service_import_auto_links_embedded_lorebook_without_dropping_
         })
         .await
         .expect("import new character with a prescribed file name");
-    assert_eq!(named_import.character.avatar, "Named.png");
+    assert_eq!(named_import.character_id, "Named");
     let named_stored_card = read_stored_card(root, "Named").await;
     assert_eq!(
         named_stored_card.pointer("/data/extensions/world"),
@@ -535,6 +534,31 @@ async fn character_service_import_auto_links_embedded_lorebook_without_dropping_
             .expect("read named import world info")
             .is_some()
     );
+
+    // Legacy V1 card storing top-level `extensions.tauritavern` must also populate `agent_assets`.
+    let legacy_assets = json!({
+        "agentProfiles": { "version": 1, "items": [{ "profile": { "id": "legacy-prof" } }] }
+    });
+    let legacy_card = json!({
+        "name": "LegacyAgentCard",
+        "description": "v1 card",
+        "extensions": { "tauritavern": legacy_assets }
+    });
+    let legacy_path = root.join("legacy-agent.json");
+    fs::write(
+        &legacy_path,
+        serde_json::to_vec(&legacy_card).expect("serialize legacy card"),
+    )
+    .await
+    .expect("write legacy card");
+    let legacy_imported = service
+        .import_character(ImportCharacterDto {
+            file_path: legacy_path.to_string_lossy().to_string(),
+            preserve_file_name: None,
+        })
+        .await
+        .expect("import legacy card with top-level extensions.tauritavern");
+    assert_eq!(legacy_imported.agent_assets, Some(legacy_assets));
 }
 
 #[tokio::test]
@@ -561,14 +585,13 @@ async fn character_service_import_keeps_unrecognized_embedded_lorebook_data() {
         imported.lorebook,
         CharacterLorebookAdoptionDto::Failed
     ));
-    let stem = imported.character.avatar.trim_end_matches(".png");
-    let stored = read_stored_card(root, stem).await;
+    let stored = read_stored_card(root, &imported.character_id).await;
     assert_eq!(
         stored.pointer("/data/character_book/entries"),
         Some(&json!("not a supported entry set"))
     );
     service
-        .adopt_character_lorebook(stem)
+        .adopt_character_lorebook(&imported.character_id)
         .await
         .expect_err("standalone adoption reports the invalid lorebook as an error");
 }
@@ -747,14 +770,10 @@ async fn character_service_replaces_an_unreadable_existing_card() {
         .await
         .expect("replace unreadable card");
 
-    assert_eq!(replaced.character.avatar, "Broken.png");
-    assert_eq!(replaced.character.name, "Recovered");
-    assert_eq!(
-        read_stored_card(root, "Broken")
-            .await
-            .pointer("/data/extensions/world"),
-        Some(&json!(""))
-    );
+    assert_eq!(replaced.character_id, "Broken");
+    let stored = read_stored_card(root, "Broken").await;
+    assert_eq!(stored.pointer("/name"), Some(&json!("Recovered")));
+    assert_eq!(stored.pointer("/data/extensions/world"), Some(&json!("")));
 }
 
 #[tokio::test]
@@ -900,8 +919,7 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
                     .get_character(name)
                     .await
                     .expect("get character")
-                    .json_data
-                    .expect("sqlite json_data");
+                    .json_data;
                 assert_eq!(json_extensions_raw(&stored_json), expected_sqlite);
                 let exported_png = svc
                     .export_character_content(ExportCharacterContentDto {
@@ -936,8 +954,7 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         .get_character("Alice")
         .await
         .expect("get character")
-        .json_data
-        .expect("stored card json");
+        .json_data;
     service
         .update_character_card_data(
             "Alice",
@@ -1029,27 +1046,15 @@ async fn character_service_import_supports_json_png_and_uppercase_extensions_wit
                 panic!("importing {file_name} with preserve_file_name=None failed: {err}")
             });
 
-        assert_eq!(imported.character.name, char_name);
-        assert!(
-            imported.character.avatar.ends_with(".png"),
-            "stored avatar for {file_name} must normalize to .png, got {}",
-            imported.character.avatar
-        );
-        let stem = imported
-            .character
-            .avatar
-            .trim_end_matches(".png")
-            .to_string();
+        let stem = imported.character_id;
 
         let fetched = service
             .get_character(&stem)
             .await
             .expect("read imported character back from SQLite");
-        assert_eq!(fetched.name, char_name);
         assert_eq!(fetched.avatar, format!("{stem}.png"));
         let fetched_json: Value =
-            serde_json::from_str(&fetched.json_data.expect("fetched json_data from SQLite"))
-                .expect("parse fetched json_data");
+            serde_json::from_str(&fetched.json_data).expect("parse fetched json_data");
         assert_eq!(fetched_json.pointer("/data/name"), Some(&json!(char_name)));
         assert_eq!(
             fetched_json.pointer("/data/first_mes"),
@@ -1072,7 +1077,7 @@ async fn character_service_import_supports_json_png_and_uppercase_extensions_wit
     }
 
     let listed = service
-        .get_all_characters(false)
+        .get_all_characters()
         .await
         .expect("list all imported characters");
     assert_eq!(listed.len(), 4);
@@ -1101,6 +1106,7 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
     use tt_domain::models::character::Character;
     use tt_ports::repositories::character_repository::{
         CharacterChat, CharacterCreateResult, CharacterExportSnapshot, CharacterRepository,
+        StoredCharacter,
     };
     use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
 
@@ -1112,11 +1118,11 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
 
     #[async_trait]
     impl CharacterRepository for ExportRaceCharacterRepo {
-        async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+        async fn find_by_name(&self, name: &str) -> Result<StoredCharacter, DomainError> {
             self.inner.find_by_name(name).await
         }
-        async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
-            self.inner.find_all(shallow).await
+        async fn find_all(&self) -> Result<Vec<Character>, DomainError> {
+            self.inner.find_all().await
         }
         async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
             self.inner.list_avatar_filenames().await
@@ -1130,22 +1136,22 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
             character_card_json: &str,
             avatar_path: Option<&Path>,
             crop: Option<tt_ports::avatar_images::ImageCrop>,
-        ) -> Result<Character, DomainError> {
+        ) -> Result<(), DomainError> {
             self.inner
                 .write_character_card_json(name, character_card_json, avatar_path, crop)
                 .await
         }
-        async fn rename(&self, old_name: &str, new_name: &str) -> Result<Character, DomainError> {
+        async fn rename(&self, old_name: &str, new_name: &str) -> Result<String, DomainError> {
             self.inner.rename(old_name, new_name).await
         }
-        async fn duplicate(&self, name: &str) -> Result<Character, DomainError> {
+        async fn duplicate(&self, name: &str) -> Result<String, DomainError> {
             self.inner.duplicate(name).await
         }
         async fn import_character(
             &self,
             file_path: &Path,
             preserve_file_name: Option<String>,
-        ) -> Result<Character, DomainError> {
+        ) -> Result<StoredCharacter, DomainError> {
             self.inner
                 .import_character(file_path, preserve_file_name)
                 .await
@@ -1155,7 +1161,7 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
             file_path: &Path,
             name: &str,
             primary_lorebook: &str,
-        ) -> Result<Character, DomainError> {
+        ) -> Result<StoredCharacter, DomainError> {
             self.inner
                 .replace_character(file_path, name, primary_lorebook)
                 .await
@@ -1259,6 +1265,7 @@ async fn character_service_png_export_never_mixes_stale_card_json_with_newer_syn
     let sqlite_character_repository = Arc::new(SqliteCharacterRepository::new(
         Arc::clone(&library),
         characters_dir.clone(),
+        default_user.join("user/images"),
         default_avatar,
         Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
     ));

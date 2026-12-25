@@ -570,7 +570,9 @@ impl AgentRuntimeService {
             .target
             .session_id()
             .expect("Session invocation target");
-        let history = self.read_session_tail(session_id, holds_context).await?;
+        let history = self
+            .read_session_tail(session_id, None, holds_context)
+            .await?;
         let current = session_context(&history)?;
         let entries = current
             .iter()
@@ -634,6 +636,7 @@ impl AgentRuntimeService {
         let record = self
             .record_session_message(
                 session_id,
+                None,
                 NewAgentSessionMessage {
                     run_id: run_id.to_owned(),
                     message: summary_message,
@@ -716,6 +719,7 @@ mod tests {
             message: serde_json::from_value(message).unwrap(),
             origin: None,
             compaction: None,
+            forked: false,
         })
         .collect::<Vec<_>>();
 

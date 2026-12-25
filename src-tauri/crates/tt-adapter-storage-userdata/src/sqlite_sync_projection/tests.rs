@@ -2257,6 +2257,11 @@ async fn character_sync_projection_handles_push_pull_sprite_boundary_and_delete(
     let src_repo = SqliteCharacterRepository::new(
         Arc::clone(&src_lib),
         src_chars_dir.clone(),
+        src_dir
+            .path()
+            .join("default-user")
+            .join("user")
+            .join("images"),
         src_default_avatar,
         Arc::new(NoopAvatarProcessor),
     );

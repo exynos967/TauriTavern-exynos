@@ -182,6 +182,11 @@ test('upstream models enforce context limits and image/video/audio media inlinin
             expect(openai.isVideoInliningSupported(c.settings), `${c.label}: video`).toBe(c.video);
             expect(openai.isAudioInliningSupported(c.settings), `${c.label}: audio`).toBe(c.audio);
         }
+
+        // Video inlining capability badge includes Moonshot in its data-source list.
+        expect(
+            $('#openai_video_inlining_supported').attr('data-source')?.split(','),
+        ).toContain('moonshot');
     } finally {
         script.cancelPendingSettingsSave();
     }
@@ -211,11 +216,20 @@ test('GoogleNativeTtsProvider defaults and api-forms-renderer / caption catalogs
         opt => opt.getAttribute('value'),
     );
     expect(optionValues('#model_openai_select')).toContain('gpt-6.3-astra');
+    expect(optionValues('#model_claude_select')).toContain('claude-opus-5-6');
+    expect(optionValues('#model_claude_select')).toContain('claude-sonnet-5-6');
     expect(optionValues('#model_google_select')).toContain('gemini-helium');
     expect(optionValues('#model_vertexai_select')).toContain('gemini-helium');
+    expect(optionValues('#model_vertexai_select')).toContain('claude-opus-5-6');
+    expect(optionValues('#model_vertexai_select')).toContain('claude-sonnet-5-6');
+    expect(optionValues('#model_aws_bedrock_select')).toContain('us.anthropic.claude-opus-5-6');
+    expect(optionValues('#model_aws_bedrock_select')).toContain('us.anthropic.claude-sonnet-5-6');
+    expect(optionValues('#model_aws_bedrock_select')).toContain('global.anthropic.claude-opus-5-6');
+    expect(optionValues('#model_aws_bedrock_select')).toContain('global.anthropic.claude-sonnet-5-6');
     expect(optionValues('#model_cohere_select')).toContain('command-a-plus-05-2026');
     expect(optionValues('#model_minimax_select')).toContain('MiniMax-M4');
     expect(optionValues('#model_minimax_select')).toContain('MiniMax-M4-Highspeed');
+    expect(optionValues('#model_moonshot_select')).toContain('kimi-k3.2-flash');
 
     // 3. Caption extension settings.html exposes the multimodal models under their matching data-type providers
     const captionHtml = await frontendText('scripts/extensions/caption/settings.html');
@@ -224,6 +238,8 @@ test('GoogleNativeTtsProvider defaults and api-forms-renderer / caption catalogs
         captionDoc.querySelectorAll(`option[data-type="${provider}"]`),
         opt => opt.getAttribute('value'),
     );
+    expect(captionOptions('anthropic')).toContain('claude-opus-5-6');
+    expect(captionOptions('anthropic')).toContain('claude-sonnet-5-6');
     expect(captionOptions('cohere')).toContain('command-a-plus-05-2026');
     expect(captionOptions('openai')).toContain('gpt-6.3-astra');
     expect(captionOptions('google')).toContain('gemini-helium');

@@ -55,6 +55,7 @@ pub(super) fn mock_app(
             c::image_metadata_commands::image_metadata_handle,
             c::background_commands::get_all_background_metadata,
             c::extension_store_commands::open_extension_store_entry,
+            c::extension_store_commands::write_extension_store_entry,
             c::byte_reader_commands::read_bytes,
             c::chunked_commit::begin_chunked_commit,
             c::chunked_commit::append_chunked_commit_chunk,

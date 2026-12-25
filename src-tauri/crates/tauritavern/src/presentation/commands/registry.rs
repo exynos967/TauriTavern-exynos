@@ -63,6 +63,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chunked_commit::abort_chunked_commit,
         // Extension store commands (global extension persistence)
         super::extension_store_commands::open_extension_store_entry,
+        super::extension_store_commands::write_extension_store_entry,
         super::extension_store_commands::rename_extension_store_key,
         super::extension_store_commands::delete_extension_store_entry,
         super::extension_store_commands::list_extension_store_keys,

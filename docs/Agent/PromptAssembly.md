@@ -16,7 +16,8 @@ TauriTavern 已将普通聊天生成、RequestInspector 预览、Chat Agent（�
 
 - **Chat Agent 启动**：`startRunFromLegacyGenerate()` 与不传 `promptSnapshot` 的 `startRunWithPromptSnapshot()` 直接调用 Rust `agent_run_handle:start_run`，在进程内调用 `ContextCompilerService::compile_agent_invocation(...)`；仅当调用方显式传入完整 `promptSnapshot` 时才沿既有入口接纳手工快照。
 - **委派（SubAgent）与交接（Handoff）**：目标 Profile 的提示词、模型连接、工具与 Skill 目录全部在 Rust 进程内由 `ContextCompilerService::compile_agent_invocation(...)` 独立编译，不发出 `prompt_assembly_requested`，也不挂起等待前端回传。
-- **持续 Session 与上下文压缩**：`sessions.send()` 与 `sessions.compact()` 直接调用 `agent_session_handle:start_run`，由 Rust 选取历史并按工具协议成组，经 `ContextCompilerService::compile_session_context(...)` 进程内完成初始编译与压缩后重组。
+- **持续 Session 与上下文压缩**：`sessions.send()` 与 `sessions.compact()` 直接调用 `agent_session_handle:start_run`，由 Rust 选取历史（支持编辑消息时的 `beforeSeq` 截断前缀）并按工具协议成组，经 `ContextCompilerService::compile_session_context(...)` 进程内完成初始编译与压缩后重组。
+- **提示词快照不落盘组装消息**：运行期间内存保留最终消息和组装请求供压缩后重组；持久化写入 Run 工作区 `input/prompt_snapshot.json`（及子 Invocation 快照）前会剥离组装好的 `messages`，仅保留 `generationParameters`、`contextLimits`、`cacheAnchors`、`frozenRunInputSnapshot` 与 `provenance` 等元数据。
 
 ## 一种组装一个 live 例外
 

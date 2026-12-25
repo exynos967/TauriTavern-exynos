@@ -254,7 +254,7 @@ const CLAUDE_STATIC_MODELS = [{
     options: [
         'claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5',
         'claude-mythos-5-2', 'claude-mythos-5-1', 'claude-mythos-5',
-        'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5',
+        'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5',
         'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5', 'claude-opus-4-5-20251101',
         'claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4-5-20250929',
         'claude-haiku-4-5', 'claude-haiku-4-5-20251001',
@@ -297,7 +297,7 @@ const GOOGLE_STATIC_MODELS = [
 
 const VERTEX_CLAUDE_MODELS = [
     'claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5',
-    'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5',
+    'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5',
     'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6',
     'claude-opus-4-5@20251101', 'claude-sonnet-4-5@20250929', 'claude-haiku-4-5@20251001',
 ].map((id) => /** @type {[string, string, Record<string, string>]} */ ([id, id, { 'data-mode': 'full' }]));
@@ -326,8 +326,8 @@ const BEDROCK_STATIC_MODELS = [
     {
         group: 'Cross-region inference profiles — US (recommended for Claude 4.x/5.x)',
         options: [
-            'us.anthropic.claude-fable-5-2', 'us.anthropic.claude-fable-5-1', 'us.anthropic.claude-sonnet-5', 'us.anthropic.claude-fable-5',
-            'us.anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5', 'us.anthropic.claude-haiku-5-5',
+            'us.anthropic.claude-fable-5-2', 'us.anthropic.claude-fable-5-1', 'us.anthropic.claude-sonnet-5-6', 'us.anthropic.claude-sonnet-5', 'us.anthropic.claude-fable-5',
+            'us.anthropic.claude-opus-5-6', 'us.anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5', 'us.anthropic.claude-haiku-5-5',
             'us.anthropic.claude-opus-4-8', 'us.anthropic.claude-opus-4-7', 'us.anthropic.claude-opus-4-6-v1',
             'us.anthropic.claude-opus-4-5-20251101-v1:0', 'us.anthropic.claude-opus-4-1-20250805-v1:0', 'us.anthropic.claude-opus-4-20250514-v1:0',
             'us.anthropic.claude-sonnet-4-6', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'us.anthropic.claude-sonnet-4-20250514-v1:0',
@@ -337,9 +337,9 @@ const BEDROCK_STATIC_MODELS = [
     {
         group: 'Cross-region inference profiles — Global',
         options: [
-            'global.anthropic.claude-fable-5-2', 'global.anthropic.claude-fable-5-1', 'global.anthropic.claude-sonnet-5-5',
+            'global.anthropic.claude-fable-5-2', 'global.anthropic.claude-fable-5-1', 'global.anthropic.claude-sonnet-5-6', 'global.anthropic.claude-sonnet-5-5',
             'global.anthropic.claude-sonnet-5', 'global.anthropic.claude-fable-5',
-            'global.anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5', 'global.anthropic.claude-haiku-5-5',
+            'global.anthropic.claude-opus-5-6', 'global.anthropic.claude-opus-5-5', 'global.anthropic.claude-opus-5', 'global.anthropic.claude-haiku-5-5',
             'global.anthropic.claude-opus-4-8', 'global.anthropic.claude-opus-4-7', 'global.anthropic.claude-opus-4-6-v1',
             'global.anthropic.claude-opus-4-5-20251101-v1:0', 'global.anthropic.claude-sonnet-4-6',
             'global.anthropic.claude-sonnet-4-5-20250929-v1:0', 'global.anthropic.claude-haiku-4-5-20251001-v1:0',
@@ -387,7 +387,7 @@ const COHERE_STATIC_MODELS = [
 
 const MOONSHOT_STATIC_MODELS = [
     'kimi-k2.5', 'kimi-k2.6', 'kimi-k2.7-code', 'kimi-k2.7-code-highspeed',
-    'kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed',
+    'kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3.2-flash',
 ];
 
 const ZAI_STATIC_MODELS = [

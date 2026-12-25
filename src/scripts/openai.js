@@ -103,6 +103,7 @@ import { SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
 import { toUserFacingErrorText } from './util/user-facing-error.js';
+import { GenerationError } from './util/generation-error.js';
 import {
     capturePresetRevisions,
     captureSinglePresetRevision,
@@ -2718,7 +2719,7 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
     if (data.error || typeof data.message === 'string' || data.detail) {
         const message = typeof data.message === 'string' ? data.message : getChatCompletionErrorMessage(data, response);
         !quiet && toastr.error(message, 'Chat Completion API');
-        throw new Error(message);
+        throw new GenerationError(message, data.error);
     }
 }
 
@@ -4376,7 +4377,7 @@ export function createCurrentGenerationParameters(type, messages, { jsonSchema =
  * @returns {Promise<unknown>}
  * @throws {Error}
  */
-async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, allowToolCalls = true, toolData = undefined, legacyMcpToolRound = null, tauriContext = null } = {}) {
+async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, allowToolCalls = true, toolData = undefined, legacyMcpToolRound = null, tauriContext = null, showErrors = true } = {}) {
     // Provide default abort signal
     if (!signal) {
         signal = new AbortController().signal;
@@ -4400,8 +4401,8 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
     });
 
     if (!response.ok) {
-        tryParseStreamingError(response, await response.text());
-        throw new Error(`Got response status ${response.status}`);
+        tryParseStreamingError(response, await response.text(), { quiet: !showErrors });
+        throw new GenerationError(`Got response status ${response.status}`);
     }
     if (stream) {
         const eventStream = getEventSourceStream();
@@ -4415,55 +4416,59 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
             const claudeNative = isClaudeMessagesRequest
                 ? new ClaudeNativeStreamAccumulator()
                 : null;
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    claudeNative?.finish();
-                    return;
-                }
-                const rawData = value.data;
-                if (rawData === '[DONE]') {
-                    claudeNative?.finish();
-                    return;
-                }
-                tryParseStreamingError(response, rawData);
-                const parsed = JSON.parse(rawData);
-
-                // Usage updates are cumulative snapshots, including metadata-only terminal chunks.
-                Object.assign(state.usage, parsed.message?.usage, parsed.usageMetadata, parsed.usage);
-
-                const nativeDelta = claudeNative?.consume(parsed)
-                    ?? parsed?.choices?.[0]?.delta?.native;
-                const stopStatus = claudeNative && nativeDelta
-                    ? getClaudeStopStatus(nativeDelta.claude?.stop_reason, nativeDelta.claude?.stop_details)
-                    : null;
-                if (nativeDelta && (!claudeNative || hasClaudeToolUse(nativeDelta))) {
-                    state.native = nativeDelta;
-                }
-
-                if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
-                    const swipeIndex = parsed.choices[0].index - 1;
-                    // FIXME: state.reasoning should be an array to support multi-swipe
-                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { ...requestContext, overrideShowThoughts: false });
-                } else {
-                    text += getStreamingReply(parsed, state, requestContext);
-                }
-
-                ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
-                if (stopStatus) {
-                    toolCalls.length = 0;
-                    state.native = null;
-                }
-                if (stopStatus?.code === 'model.provider_refusal') {
-                    toastr.error(stopStatus.message, t`Claude refused the response`);
-                    if (type !== 'impersonate' && !jsonSchema) {
-                        text = appendClaudeRefusalWarning(text, stopStatus.message);
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        claudeNative?.finish();
+                        return;
                     }
-                } else if (stopStatus) {
-                    toastr.error(stopStatus.message, t`Claude response truncated`);
-                }
+                    const rawData = value.data;
+                    if (rawData === '[DONE]') {
+                        claudeNative?.finish();
+                        return;
+                    }
+                    tryParseStreamingError(response, rawData, { quiet: !showErrors });
+                    const parsed = JSON.parse(rawData);
 
-                yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
+                    // Usage updates are cumulative snapshots, including metadata-only terminal chunks.
+                    Object.assign(state.usage, parsed.message?.usage, parsed.usageMetadata, parsed.usage);
+
+                    const nativeDelta = claudeNative?.consume(parsed)
+                        ?? parsed?.choices?.[0]?.delta?.native;
+                    const stopStatus = claudeNative && nativeDelta
+                        ? getClaudeStopStatus(nativeDelta.claude?.stop_reason, nativeDelta.claude?.stop_details)
+                        : null;
+                    if (nativeDelta && (!claudeNative || hasClaudeToolUse(nativeDelta))) {
+                        state.native = nativeDelta;
+                    }
+
+                    if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
+                        const swipeIndex = parsed.choices[0].index - 1;
+                        // FIXME: state.reasoning should be an array to support multi-swipe
+                        swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { ...requestContext, overrideShowThoughts: false });
+                    } else {
+                        text += getStreamingReply(parsed, state, requestContext);
+                    }
+
+                    ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
+                    if (stopStatus) {
+                        toolCalls.length = 0;
+                        state.native = null;
+                    }
+                    if (stopStatus?.code === 'model.provider_refusal') {
+                        toastr.error(stopStatus.message, t`Claude refused the response`);
+                        if (type !== 'impersonate' && !jsonSchema) {
+                            text = appendClaudeRefusalWarning(text, stopStatus.message);
+                        }
+                    } else if (stopStatus) {
+                        toastr.error(stopStatus.message, t`Claude response truncated`);
+                    }
+
+                    yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
+                }
+            } finally {
+                await reader.cancel().catch(() => {});
             }
         };
     }
@@ -4476,8 +4481,8 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
 
         if (data.error) {
             const message = getChatCompletionErrorMessage(data, response);
-            toastr.error(message, t`API returned an error`);
-            throw new Error(message);
+            showErrors && toastr.error(message, t`API returned an error`);
+            throw new GenerationError(message, data.error);
         }
 
         const stopStatus = isClaudeMessagesRequest
@@ -7848,6 +7853,8 @@ export function isVideoInliningSupported(settings = oai_settings) {
             return videoSupportedModels.some(model => settings.vertexai_model.includes(model));
         case chat_completion_sources.OPENROUTER:
             return (Array.isArray(model_list) && model_list.find(m => m.id === settings.openrouter_model)?.architecture?.input_modalities?.includes('video'));
+        case chat_completion_sources.MOONSHOT:
+            return Boolean(Array.isArray(model_list) && model_list.find(model => model.id === settings.moonshot_model)?.supports_video_in);
         case chat_completion_sources.ZAI:
             return videoSupportedModels.some(model => settings.zai_model.includes(model));
         case chat_completion_sources.MINIMAX:

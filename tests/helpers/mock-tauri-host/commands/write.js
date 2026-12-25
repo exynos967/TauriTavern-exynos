@@ -1,5 +1,4 @@
 import { characterAvatarFileNameFromStem } from '/tauri/main/services/characters/character-identity.js';
-import { readCharacter } from './read.js';
 
 export function createWriteCommands(backend) {
     const { request } = backend;
@@ -29,11 +28,9 @@ export function createWriteCommands(backend) {
             }
             for (const greeting of data.alternate_greetings ?? []) entries.push(['alternate_greetings', greeting]);
             request('/api/characters/edit', { kind: 'form', entries });
-            return readCharacter(backend, name);
         },
         merge_character_card_data: ({ name, dto }) => {
             request('/api/characters/merge-attributes', JSON.stringify({ ...JSON.parse(dto.update_json), avatar: characterAvatarFileNameFromStem(name) }));
-            return readCharacter(backend, name);
         },
     };
 }

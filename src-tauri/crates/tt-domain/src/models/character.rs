@@ -53,12 +53,6 @@ pub struct Character {
     pub date_added: i64,
     #[serde(skip)]
     pub date_last_chat: i64,
-    #[serde(skip)]
-    pub json_data: Option<String>,
-    #[serde(skip)]
-    pub has_raw_spec: bool,
-    #[serde(skip)]
-    pub shallow: bool,
 }
 
 /// Backend projection of the V2/V3 `data` object.
@@ -84,6 +78,24 @@ pub struct CharacterData {
 
     pub character_book: Option<Box<RawValue>>,
 }
+
+/// Rust sees only these members of `data.extensions`. The card's raw JSON text
+/// keeps all other third-party extension blobs untouched, avoiding large allocations
+/// and tolerating lone UTF-16 surrogates inside extensions Rust does not read.
+pub const PROJECTED_EXTENSIONS: &[&str] = &[
+    "talkativeness",
+    "fav",
+    "world",
+    "tauritavern",
+    "depth_prompt",
+    "regex_scripts",
+    "tavern_helper",
+    "TavernHelper_characterScriptVariables",
+    "extra_books",
+    "initial_variables",
+    "initvar",
+    "init_vars",
+];
 
 /// Open SillyTavern/third-party extension object.
 ///
@@ -363,7 +375,7 @@ impl CharacterData {
 
 impl Character {
     /// Conservative in-memory estimate for this `Character` including inline struct storage,
-    /// all projected fields, `data.extensions`, greeting/tag containers, and raw `json_data`.
+    /// all projected fields, `data.extensions`, and greeting/tag containers.
     pub fn estimated_memory_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>();
         for field in [
@@ -387,10 +399,6 @@ impl Character {
         if let Some(file_name) = &self.file_name {
             total =
                 total.saturating_add(estimate_string_heap_bytes(file_name, file_name.capacity()));
-        }
-        if let Some(json_data) = &self.json_data {
-            total =
-                total.saturating_add(estimate_string_heap_bytes(json_data, json_data.capacity()));
         }
         total
             .saturating_add(estimate_string_vec_heap_bytes(
@@ -434,7 +442,6 @@ impl Character {
             talkativeness: projected_number(field("talkativeness")).unwrap_or(0.0),
             fav: projected_bool(field("fav")),
             data: CharacterData::from_card_value(field("data"), field("alternate_greetings")),
-            has_raw_spec: object.contains_key("spec"),
             ..Default::default()
         })
     }
@@ -534,9 +541,6 @@ impl Character {
         }
 
         self.data.character_book = None;
-        self.json_data = None;
-        self.has_raw_spec = false;
-        self.shallow = true;
 
         self
     }
@@ -569,11 +573,13 @@ mod tests {
             "regex_scripts".to_string(),
             serde_json::json!([{ "replaceString": "x".repeat(1024) }]),
         );
-        character.json_data = Some("{\"huge\":true}".to_string());
+        character
+            .data
+            .extensions
+            .insert("tauritavern", serde_json::json!({ "skills": {} }));
 
         let shallow = character.into_shallow();
 
-        assert!(shallow.shallow);
         assert_eq!(shallow.name, "Alice");
         assert_eq!(shallow.data.name, "Alice");
 
@@ -585,8 +591,8 @@ mod tests {
         assert!(shallow.data.alternate_greetings.is_empty());
         assert!(shallow.data.group_only_greetings.is_empty());
         assert!(shallow.data.extensions.get("regex_scripts").is_none());
+        assert!(shallow.data.extensions.get("tauritavern").is_none());
         assert!(shallow.data.character_book.is_none());
-        assert!(shallow.json_data.is_none());
     }
 
     #[test]

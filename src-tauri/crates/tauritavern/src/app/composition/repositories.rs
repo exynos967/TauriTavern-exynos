@@ -265,6 +265,7 @@ pub(super) async fn build(
     let sqlite_character_repository = Arc::new(SqliteCharacterRepository::new(
         Arc::clone(&sqlite_library),
         data_directory.characters().to_path_buf(),
+        default_user_dir.join("user").join("images"),
         data_directory.default_avatar().to_path_buf(),
         Arc::new(MediaAvatarImageProcessor),
     ));
@@ -398,9 +399,26 @@ pub(super) async fn build(
     let mcp_server_repository: Arc<dyn McpServerRepository> =
         Arc::new(SqliteMcpServerRepository::new(Arc::clone(&sqlite_library)));
 
+    let agent_workspaces = data_directory.agent_workspaces().to_path_buf();
+    let strip_workspaces = agent_workspaces.clone();
+    let strip_library = Arc::clone(&sqlite_library);
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        if let Err(error) = SqliteAgentRepository::migrate_prompt_snapshots(&strip_workspaces) {
+            tracing::warn!(%error, "Agent disk prompt snapshots were not migrated");
+        }
+        if let Err(error) = SqliteAgentRepository::strip_sqlite_run_prompt_snapshots(&strip_library)
+        {
+            tracing::warn!(%error, "SQLite agent_runs prompt snapshots were not migrated");
+        }
+    })
+    .await
+    {
+        tracing::warn!(%error, "Agent prompt snapshot migration task failed");
+    }
+
     let sqlite_agent_repository = Arc::new(SqliteAgentRepository::new(
         Arc::clone(&sqlite_library),
-        data_root.join("_tauritavern").join("agent-workspaces"),
+        agent_workspaces,
     ));
     let agent_run_repository: Arc<dyn AgentRunRepository> = sqlite_agent_repository.clone();
     let agent_session_repository: Arc<dyn AgentSessionRepository> = sqlite_agent_repository.clone();

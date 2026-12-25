@@ -310,7 +310,7 @@ pub(super) fn apply_character_upsert_in_tx(
     }
 
     let card_json = read_character_data_from_png(bytes)?;
-    let mut decoded = decode_character(card_json.clone())?;
+    let mut decoded = decode_character(&card_json)?;
     let pure_avatar = strip_character_data_from_png(bytes)?;
 
     let avatar = canonical_character_avatar(stem);

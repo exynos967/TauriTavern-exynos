@@ -51,7 +51,7 @@ const AGENT_RUN_STATUSES = new Set([
  *   invocationId?: string;
  *   includeTimelineProjection?: boolean;
  * }} ReadEventsInput
- * @typedef {{ runId: string; path: string }} WorkspaceReadInput
+ * @typedef {TauriTavernAgentWorkspacePath} WorkspaceReadInput
  * @typedef {{ runId: string; taskId: string; includeResult?: boolean }} ReadTaskDetailInput
  * @typedef {{ runId: string; invocationId?: string; round: number; maxChars?: number }} ReadModelTurnInput
  * @typedef {{
@@ -273,10 +273,13 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
 
 /** @param {WorkspaceReadInput} input */
 function workspaceReadInput(input) {
-    const runId = requireRunId(input?.runId);
+    const rawSessionId = input && typeof input === 'object' && 'sessionId' in input ? input.sessionId : undefined;
+    const rawRunId = input && typeof input === 'object' && 'runId' in input ? input.runId : undefined;
+    const sessionId = String(rawSessionId || '').trim();
+    const owner = sessionId ? { sessionId } : { runId: requireRunId(rawRunId) };
     const path = String(input?.path || '').trim();
     if (!path) throw new Error('path is required');
-    return { runId, path };
+    return { ...owner, path };
 }
 
 /**

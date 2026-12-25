@@ -153,6 +153,7 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
     let repo = SqliteCharacterRepository::new(
         Arc::clone(&lib),
         chars_dir.clone(),
+        temp.path().join("default-user/user/images"),
         temp.path().join("missing-default.png"),
         Arc::new(PassThroughAvatarProcessor),
     );
@@ -173,7 +174,7 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
         .create_with_avatar("Alice", &card_json, None, None)
         .await
         .expect("create character");
-    assert_eq!(created.character.avatar, "Alice.png");
+    assert_eq!(created.character_id, "Alice");
 
     // Seed a chat row directly in SQLite for Alice and verify SQL aggregation works with zero ChatRepository coupling.
     lib.write_async(|conn| {
@@ -201,7 +202,7 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
     assert_eq!(chats[0].chat_items, 5);
     assert_eq!(chats[0].last_message, "Full last line");
 
-    // Mark row with a sentinel timestamp so we prove `find_all(true)` serves directly
+    // Mark row with a sentinel timestamp so we prove `find_all()` serves directly
     // from `shallow_json` without re-parsing the PNG or rewriting the `characters` row.
     lib.write_async(|conn| {
         conn.execute(
@@ -214,9 +215,8 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
     .await
     .expect("update sentinel");
 
-    let shallow_list = repo.find_all(true).await.expect("find all shallow");
+    let shallow_list = repo.find_all().await.expect("find all shallow");
     assert_eq!(shallow_list.len(), 1);
-    assert!(shallow_list[0].shallow);
     assert_eq!(shallow_list[0].chat_size, 2048);
     assert_eq!(shallow_list[0].date_last_chat, 1_700_000_000_000);
 
@@ -234,7 +234,7 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
         .expect("read sentinel");
     assert_eq!(
         updated_at, 42,
-        "find_all(true) must hit SQLite shallow_json without rewriting characters"
+        "find_all() must hit SQLite shallow_json without rewriting characters"
     );
 
     // Verify disk PNG is a pure avatar (no chara/ccv3 chunks) and export round-trips metadata.
@@ -262,8 +262,9 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
 
     // Rename moves chats to new owner_key atomically.
     let renamed = repo.rename("Alice", "Bob").await.expect("rename");
-    assert_eq!(renamed.avatar, "Bob.png");
-    assert_eq!(renamed.chat_size, 2048);
+    assert_eq!(renamed, "Bob");
+    let reloaded_bob = repo.find_by_name("Bob").await.expect("load Bob").character;
+    assert_eq!(reloaded_bob.chat_size, 2048);
     assert!(
         repo.get_character_chats("Alice", false)
             .await
@@ -277,7 +278,7 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
 
     // Duplicate & delete with cascade chats.
     let dup = repo.duplicate("Bob").await.expect("duplicate");
-    assert_eq!(dup.avatar, "Bob_1.png");
+    assert_eq!(dup, "Bob_1");
     repo.delete("Bob", true).await.expect("delete with chats");
     assert!(
         repo.get_character_chats("Bob", false)
@@ -297,6 +298,7 @@ async fn sqlite_character_rename_recovers_failed_old_avatar_delete_via_outbox() 
     let repo = SqliteCharacterRepository::new(
         Arc::clone(&lib),
         chars_dir.clone(),
+        temp.path().join("default-user").join("user").join("images"),
         temp.path().join("default-user").join("default_avatar.png"),
         Arc::new(PassThroughAvatarProcessor),
     );
@@ -341,13 +343,15 @@ async fn sqlite_character_rename_recovers_failed_old_avatar_delete_via_outbox() 
     let restarted = SqliteCharacterRepository::new(
         Arc::clone(&lib),
         chars_dir.clone(),
+        temp.path().join("default-user").join("user").join("images"),
         temp.path().join("default-user").join("default_avatar.png"),
         Arc::new(PassThroughAvatarProcessor),
     );
     let loaded = restarted
         .find_by_name("Beta")
         .await
-        .expect("Beta is readable and triggers restart outbox reconciliation");
+        .expect("Beta is readable and triggers restart outbox reconciliation")
+        .character;
     assert_eq!(loaded.avatar, "Beta.png");
     assert!(
         !old_png.exists(),
@@ -365,6 +369,7 @@ async fn sqlite_character_rename_avoids_retained_chat_collision_and_rolls_back_p
     let repo = SqliteCharacterRepository::new(
         Arc::clone(&lib),
         chars_dir.clone(),
+        temp.path().join("default-user/user/images"),
         temp.path().join("missing-default.png"),
         Arc::new(PassThroughAvatarProcessor),
     );
@@ -425,7 +430,7 @@ async fn sqlite_character_rename_avoids_retained_chat_collision_and_rolls_back_p
         .rename("Alice", "Bob")
         .await
         .expect("rename avoiding retained chat collision");
-    assert_eq!(renamed.avatar, "Bob1.png");
+    assert_eq!(renamed, "Bob1");
     assert!(!chars_dir.join("Alice.png").exists());
     assert!(chars_dir.join("Bob1.png").is_file());
     assert_eq!(
@@ -571,8 +576,11 @@ async fn sqlite_agent_repository_handles_sessions_runs_events_and_persistent_wor
         title: None,
         created_at: Utc::now(),
         last_used_at: None,
+        forked_from: None,
     };
-    repo.create_session(&session).await.expect("create session");
+    repo.create_session(&session, None)
+        .await
+        .expect("create session");
     let sess_run = AgentRun {
         id: "run_sess_1".to_string(),
         workspace_id: "sess_1".to_string(),
@@ -590,6 +598,7 @@ async fn sqlite_agent_repository_handles_sessions_runs_events_and_persistent_wor
     for i in 0..3 {
         repo.append_session_message(
             "sess_1",
+            None,
             NewAgentSessionMessage {
                 run_id: "run_sess_1".to_string(),
                 message: AgentModelMessage {

@@ -1,6 +1,14 @@
 import { BYTE_HEADERS } from '/tauri/main/kernel/byte-protocol.js';
 import { decodeBase64ToBytes } from '/tauri/main/binary-utils.js';
 
+export function readByteBody(body, { headers }) {
+    return headers[BYTE_HEADERS.encoding] === 'base64' ? decodeBase64ToBytes(body.data) : body;
+}
+
+export function readHeaderArgs({ headers }) {
+    return JSON.parse(decodeURIComponent(headers[BYTE_HEADERS.args]));
+}
+
 export function createByteCommits() {
     const maxFrameBytes = 1024 * 1024;
     const sessions = new Map();
@@ -17,7 +25,7 @@ export function createByteCommits() {
         },
         append(body, { headers }) {
             const value = get(headers[BYTE_HEADERS.sessionId]);
-            const bytes = headers[BYTE_HEADERS.encoding] === 'base64' ? decodeBase64ToBytes(body.data) : body;
+            const bytes = readByteBody(body, { headers });
             if (Number(headers[BYTE_HEADERS.offset]) !== value.size || bytes.byteLength > maxFrameBytes) {
                 throw { BadRequest: 'Invalid byte commit chunk' };
             }

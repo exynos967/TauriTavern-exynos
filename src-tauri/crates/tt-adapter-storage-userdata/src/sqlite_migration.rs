@@ -47,7 +47,8 @@ use crate::repositories::character_card_codec::{
     decode_character, file_ctime_millis, file_modified_millis,
 };
 use crate::repositories::{
-    CharacterDbRow, META_CHARACTERS_SQLITE_TRUTH_MIGRATED, SqliteCharacterRepository,
+    CharacterDbRow, META_CHARACTERS_SQLITE_TRUTH_MIGRATED, SqliteAgentRepository,
+    SqliteCharacterRepository,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
@@ -758,7 +759,7 @@ fn migrate_userdata_flat_data_with_avatars_in_tx(
             let png_size = pure_avatar.len() as i64;
             let png_mtime_ms = file_modified_millis(&meta);
             let png_ctime_ms = file_ctime_millis(&meta).unwrap_or(png_mtime_ms);
-            let shallow_json = match decode_character(card_json.clone()) {
+            let shallow_json = match decode_character(&card_json) {
                 Ok(mut decoded) => {
                     if png_ctime_ms > 0 {
                         decoded.date_added = png_ctime_ms;
@@ -1180,7 +1181,12 @@ fn import_agent_runs_dir_in_tx(
         let checkpoint_json = optional_json_file(&checkpoint_path, source_root, migrated_files)?;
         let manifest_json = optional_json_file(&manifest_path, source_root, migrated_files)?;
         let input_prompt_json =
-            optional_json_file(&input_prompt_path, source_root, migrated_files)?;
+            optional_json_file(&input_prompt_path, source_root, migrated_files)?.map(|raw| {
+                SqliteAgentRepository::strip_prompt_snapshot_json_best_effort(
+                    &raw,
+                    &input_prompt_path.display().to_string(),
+                )
+            });
         let input_profile_json =
             optional_json_file(&input_profile_path, source_root, migrated_files)?;
         let input_persist_json =
@@ -1418,6 +1424,15 @@ mod tests {
             "{\"seq\":1,\"kind\":\"started\"}\n",
         )
         .unwrap();
+        fs::create_dir_all(root.join("_tauritavern/agent-workspaces/sessions/s1/runs/r1/input"))
+            .unwrap();
+        fs::write(
+            root.join(
+                "_tauritavern/agent-workspaces/sessions/s1/runs/r1/input/prompt_snapshot.json",
+            ),
+            r#"{"generationParameters":{"model":"m"},"messages":[{"role":"user","content":"secret"}]}"#,
+        )
+        .unwrap();
 
         let library = SqliteLibrary::open(root).expect("open library");
         let report = run_full_flat_migration_if_needed(&library)
@@ -1506,6 +1521,27 @@ mod tests {
 
         // Verify physical PNG file untouched.
         assert!(user.join("characters/Alice.png").is_file());
+        // Verify migrated input_prompt_json stripped prompt messages while cleaning up the source file.
+        let stored_prompt: String = library
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT input_prompt_json FROM agent_runs WHERE run_id = 'r1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read migrated input_prompt_json", e))
+            })
+            .unwrap();
+        let stored_prompt_val: Value = serde_json::from_str(&stored_prompt).unwrap();
+        assert!(stored_prompt_val.get("messages").is_none());
+        assert_eq!(stored_prompt_val["generationParameters"]["model"], "m");
+        assert!(
+            !root
+                .join(
+                    "_tauritavern/agent-workspaces/sessions/s1/runs/r1/input/prompt_snapshot.json"
+                )
+                .exists()
+        );
 
         // Second call is an O(1) no-op.
         assert!(

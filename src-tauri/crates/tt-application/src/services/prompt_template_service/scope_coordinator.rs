@@ -376,7 +376,7 @@ pub async fn resolve_registered_character_stem(
 
     // Fallback: match by unique registered display name so callers passing `name2` still resolve
     // cleanly without risking cross-character miswrites on duplicate display names.
-    let all = character_repository.find_all(true).await?;
+    let all = character_repository.find_all().await?;
     let mut matches: Vec<String> = all
         .into_iter()
         .filter(|ch| ch.name == trimmed)

@@ -3668,9 +3668,10 @@ async fn p1_02_persisted_empty_chat_forces_read_only_zero_side_effects_while_swi
         .get_character(char_name)
         .await
         .expect("reload character");
-    let char_vars_after_empty = char_after_empty
-        .extensions
-        .as_ref()
+    let char_card_after_empty: Value =
+        serde_json::from_str(&char_after_empty.json_data).expect("parse character card json");
+    let char_vars_after_empty = char_card_after_empty
+        .pointer("/data/extensions")
         .and_then(Value::as_object)
         .map(extract_character_tavern_variables)
         .unwrap_or_default();

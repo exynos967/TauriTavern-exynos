@@ -83,7 +83,7 @@ impl ContentService {
                     .or_else(|| extension_for_file_name(&served))
                     .ok_or_else(|| {
                         ApplicationError::ValidationError(format!(
-                            "Only PNG and JSON files can be imported: {served}"
+                            "Only PNG, JSON and CHARX files can be imported: {served}"
                         ))
                     })?;
                 Ok(DownloadedContent {
@@ -100,7 +100,7 @@ impl ContentService {
                 downloader
                     .fetch_to_file(image, destination, sources)
                     .await?;
-                self.card_embedder.embed(destination, &card_json).await?;
+                self.card_embedder.embed(destination, card_json).await?;
                 Ok(DownloadedContent {
                     kind: ContentKind::Character,
                     extension: "png",
@@ -113,7 +113,7 @@ impl ContentService {
 
 pub struct DownloadedContent {
     pub kind: ContentKind,
-    /// `png` or `json`: the file format.
+    /// `png`, `json` or `charx`: the file format.
     pub extension: &'static str,
     pub name: String,
 }
@@ -124,6 +124,8 @@ fn extension_for_content_type(content_type: &str) -> Option<&'static str> {
         Some("png")
     } else if essence.eq_ignore_ascii_case("application/json") {
         Some("json")
+    } else if essence.eq_ignore_ascii_case("application/charx") {
+        Some("charx")
     } else {
         None
     }
@@ -138,6 +140,7 @@ fn extension_for_file_name(name: &str) -> Option<&'static str> {
     {
         "png" => Some("png"),
         "json" => Some("json"),
+        "charx" => Some("charx"),
         _ => None,
     }
 }
@@ -274,6 +277,20 @@ mod tests {
                 None,
                 ("png", "Alice.png"),
             ),
+            (
+                "https://example.com/Alice.charx",
+                None,
+                Some("application/zip"),
+                None,
+                ("charx", "Alice.charx"),
+            ),
+            (
+                "https://example.com/download/99",
+                None,
+                Some("application/charx"),
+                None,
+                ("charx", "99.charx"),
+            ),
         ] {
             let (extension, name) = download(url, label, content_type, disposition)
                 .await
@@ -345,7 +362,7 @@ mod tests {
 
     #[async_trait]
     impl CharacterCardEmbedder for TestCardEmbedder {
-        async fn embed(&self, _image: &Path, _card_json: &str) -> Result<(), DomainError> {
+        async fn embed(&self, _image: &Path, _card_json: String) -> Result<(), DomainError> {
             unimplemented!("not used by these tests")
         }
     }

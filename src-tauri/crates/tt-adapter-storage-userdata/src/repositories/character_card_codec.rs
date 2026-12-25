@@ -11,7 +11,7 @@ use serde_json::{Map, Number, Value, json};
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
-use tt_domain::models::character::Character;
+use tt_domain::models::character::{Character, PROJECTED_EXTENSIONS};
 use tt_domain::models::chat::{
     humanized_date as humanized_chat_date,
     normalize_chat_file_stem as normalize_domain_chat_file_stem, truncate_chat_file_stem_prefix,
@@ -155,8 +155,8 @@ pub(crate) fn normalize_character_file_stem(name: &str) -> Result<String, Domain
     Ok(normalized)
 }
 
-pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainError> {
-    let (raw_value, raw_character_book) = parse_card_keeping_raw_book(&json_data)?;
+pub(crate) fn decode_character(json_data: &str) -> Result<Character, DomainError> {
+    let (raw_value, raw_character_book) = parse_card_keeping_raw_book(json_data)?;
     let mut character = Character::from_card_value(&raw_value).ok_or_else(|| {
         DomainError::InvalidData("Character payload must be a JSON object".to_string())
     })?;
@@ -166,7 +166,6 @@ pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainErr
     sync_canonical_data_fields(&mut character, &raw_value);
     normalize_imported_character(&mut character)?;
     character.data_size = calculate_character_data_size(&raw_value, &character);
-    character.json_data = Some(json_data);
 
     Ok(character)
 }
@@ -174,6 +173,96 @@ pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainErr
 fn parse_card_keeping_raw_book(
     json_data: &str,
 ) -> Result<(Value, Option<Box<RawValue>>), DomainError> {
+    struct ExtensionsFieldSeed;
+
+    impl<'de> DeserializeSeed<'de> for ExtensionsFieldSeed {
+        type Value = Value;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(ExtensionsFieldVisitor)
+        }
+    }
+
+    struct ExtensionsFieldVisitor;
+
+    impl<'de> Visitor<'de> for ExtensionsFieldVisitor {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any valid JSON value for character data.extensions")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+            Ok(Value::Bool(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+            Ok(Value::Number(value.into()))
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+            Ok(Value::Number(value.into()))
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<Value, E>
+        where
+            E: de::Error,
+        {
+            Number::from_f64(value)
+                .map(Value::Number)
+                .ok_or_else(|| de::Error::custom("invalid JSON float"))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+            Ok(Value::String(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Value, E> {
+            Ok(Value::String(value))
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(elem) = seq.next_element::<Value>()? {
+                vec.push(elem);
+            }
+            Ok(Value::Array(vec))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut ext_map = Map::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if PROJECTED_EXTENSIONS.contains(&key.as_ref()) {
+                    let value = map.next_value::<Value>()?;
+                    ext_map.insert(key.into_owned(), value);
+                } else {
+                    // Skip unprojected third-party extension blobs zero-copy; `&'de RawValue`
+                    // scans tokens without unescaping strings so lone UTF-16 surrogates inside
+                    // unprojected extensions pass through cleanly with zero allocation.
+                    let _raw: &'de RawValue = map.next_value()?;
+                }
+            }
+            Ok(Value::Object(ext_map))
+        }
+    }
+
     struct CardDataFieldSeed<'a> {
         raw_book: &'a mut Option<Box<RawValue>>,
     }
@@ -281,6 +370,9 @@ fn parse_card_keeping_raw_book(
                         *self.raw_book = Some(data_raw.to_owned());
                         data_map.insert(data_key, parsed);
                     }
+                } else if data_key == "extensions" {
+                    let parsed = map.next_value_seed(ExtensionsFieldSeed)?;
+                    data_map.insert(data_key, parsed);
                 } else {
                     let parsed = map.next_value::<Value>()?;
                     data_map.insert(data_key, parsed);
@@ -549,7 +641,14 @@ pub(crate) fn parse_imported_character_json(
         ))
     };
 
-    let raw_value: Value = serde_json::from_str(&normalized_json).map_err(invalid_json)?;
+    let (raw_value, raw_character_book) =
+        parse_card_keeping_raw_book(&normalized_json).map_err(|error| match error {
+            DomainError::InvalidData(message) => DomainError::InvalidData(message.replace(
+                "Failed to parse character data:",
+                "Failed to parse imported character JSON:",
+            )),
+            other => other,
+        })?;
     let has_talkativeness = raw_value.get("talkativeness").is_some()
         || raw_value
             .pointer("/data/extensions/talkativeness")
@@ -558,6 +657,9 @@ pub(crate) fn parse_imported_character_json(
     let mut character = Character::from_card_value(&raw_value).ok_or_else(|| {
         DomainError::InvalidData("Imported character payload must be a JSON object".to_string())
     })?;
+    if let Some(book) = raw_character_book {
+        character.data.character_book = Some(book);
+    }
 
     apply_legacy_aliases(&mut character, &raw_value);
     sync_canonical_data_fields(&mut character, &raw_value);
@@ -1156,5 +1258,123 @@ mod tests {
 
         assert!(parse_card_keeping_raw_book(r#"[1,2,3]"#).is_err());
         assert!(parse_card_keeping_raw_book(r#"{"name":"ok"} trailing"#).is_err());
+    }
+
+    #[test]
+    fn single_pass_codec_projects_whitelisted_extensions_skips_surrogates_and_keeps_raw_book() {
+        let card = concat!(
+            r#"{"spec":"chara_card_v3","spec_version":"3.0","name":"Alice","data":{"name":"Alice","#,
+            r#""character_book":{"name":"RawLore","entries":[{"id":1,"content":"unchanged"}]},"#,
+            r#""extensions":{"#,
+            r#""talkativeness":0.75,"#,
+            r#""fav":true,"#,
+            r#""world":"MainWorld","#,
+            r#""tauritavern":{"skills":{"version":1,"items":[]}},"#,
+            r#""depth_prompt":{"prompt":"stay in character","depth":4,"role":"system"},"#,
+            r#""regex_scripts":[{"id":"r1","scriptName":"clean"}],"#,
+            r#""tavern_helper":{"variables":{"hp":100}},"#,
+            r#""TavernHelper_characterScriptVariables":{"gold":50},"#,
+            r#""extra_books":["AuxWorld"],"#,
+            r#""initial_variables":{"a":1},"#,
+            r#""initvar":{"b":2},"#,
+            r#""init_vars":{"c":3},"#,
+            r#""unprojected_blob":{"nested":["\ud83d",{"lone":"\udc00"}],"huge":"skip-me"},"#,
+            r#""third_party_lone_surrogate":"\ud83d""#,
+            r#"}}}"#
+        );
+
+        let decoded = decode_character(card).expect("decode card with projected extensions");
+        for key in PROJECTED_EXTENSIONS {
+            assert!(
+                decoded.data.extensions.get(key).is_some(),
+                "projected extension key `{key}` must be preserved"
+            );
+        }
+        assert_eq!(decoded.data.extensions.talkativeness(), 0.75);
+        assert!(decoded.data.extensions.fav());
+        assert_eq!(decoded.data.extensions.world(), "MainWorld");
+        assert_eq!(
+            decoded.data.extensions.get("depth_prompt").unwrap()["depth"],
+            4
+        );
+        assert_eq!(
+            decoded.data.extensions.get("regex_scripts").unwrap()[0]["id"],
+            "r1"
+        );
+        assert_eq!(
+            decoded.data.extensions.get("tavern_helper").unwrap()["variables"]["hp"],
+            100
+        );
+        assert_eq!(
+            decoded
+                .data
+                .extensions
+                .get("TavernHelper_characterScriptVariables")
+                .unwrap()["gold"],
+            50
+        );
+        assert_eq!(
+            decoded.data.extensions.get("extra_books").unwrap()[0],
+            "AuxWorld"
+        );
+        assert!(decoded.data.extensions.get("unprojected_blob").is_none());
+        assert!(
+            decoded
+                .data
+                .extensions
+                .get("third_party_lone_surrogate")
+                .is_none()
+        );
+        assert_eq!(
+            decoded
+                .data
+                .character_book
+                .as_ref()
+                .expect("raw character_book")
+                .get(),
+            r#"{"name":"RawLore","entries":[{"id":1,"content":"unchanged"}]}"#
+        );
+
+        // Non-object `data.extensions` preserves the raw Value shape and decodes cleanly.
+        for (non_obj, expected_ext) in [
+            (
+                r#"{"spec":"chara_card_v3","name":"Alice","data":{"name":"Alice","extensions":null}}"#,
+                Value::Null,
+            ),
+            (
+                r#"{"spec":"chara_card_v3","name":"Alice","data":{"name":"Alice","extensions":["raw",1]}}"#,
+                serde_json::json!(["raw", 1]),
+            ),
+            (
+                r#"{"spec":"chara_card_v3","name":"Alice","data":{"name":"Alice","extensions":"opaque"}}"#,
+                serde_json::json!("opaque"),
+            ),
+        ] {
+            let (parsed, _) =
+                parse_card_keeping_raw_book(non_obj).expect("non-object extensions parse");
+            assert_eq!(parsed["data"]["extensions"], expected_ext);
+            let fallback = decode_character(non_obj).expect("non-object extensions fallback");
+            assert_eq!(fallback.name, "Alice");
+            assert_eq!(fallback.data.extensions.talkativeness(), 0.5);
+            assert!(!fallback.data.extensions.fav());
+            assert_eq!(fallback.data.extensions.world(), "");
+        }
+
+        // A lone surrogate outside unprojected extensions must still fail decode_character.
+        let invalid = r#"{"name":"Alice","data":{"name":"Alice","creator":"\ud83d"}}"#;
+        assert!(decode_character(invalid).is_err());
+
+        // `parse_imported_character_json` also preserves raw character_book and projected extensions.
+        let imported = parse_imported_character_json(card).expect("import single-pass");
+        assert_eq!(imported.character.data.extensions.world(), "MainWorld");
+        assert!(
+            imported
+                .character
+                .data
+                .extensions
+                .get("unprojected_blob")
+                .is_none()
+        );
+        assert!(imported.character.data.character_book.is_some());
     }
 }

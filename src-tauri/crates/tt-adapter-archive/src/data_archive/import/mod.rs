@@ -134,10 +134,7 @@ fn run_import_data_archive_inner(
             validate(&staged_sqlite_path)?;
         }
     } else {
-        prepare_user_data(
-            &normalized_root.join(IMPORT_TARGET_USER_HANDLE),
-            &data_root.join(IMPORT_TARGET_USER_HANDLE),
-        )?;
+        prepare_user_data(&normalized_root, data_root)?;
     }
 
     report_progress("applying", 92.0, "Merging data directory");

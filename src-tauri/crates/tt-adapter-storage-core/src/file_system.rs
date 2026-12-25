@@ -13,6 +13,7 @@ pub struct DataDirectory {
     root: PathBuf,
     default_user: PathBuf,
     tauritavern: PathBuf,
+    agent_workspaces: PathBuf,
     extension_sources: PathBuf,
     local_extension_sources: PathBuf,
     global_extension_sources: PathBuf,
@@ -32,6 +33,7 @@ impl DataDirectory {
     pub fn new(root: PathBuf) -> Self {
         let default_user = root.join("default-user");
         let tauritavern = root.join("_tauritavern");
+        let agent_workspaces = tauritavern.join("agent-workspaces");
         let extension_sources = tauritavern.join("extension-sources");
         let local_extension_sources = extension_sources.join("local");
         let global_extension_sources = extension_sources.join("global");
@@ -51,6 +53,7 @@ impl DataDirectory {
             root,
             default_user,
             tauritavern,
+            agent_workspaces,
             extension_sources,
             local_extension_sources,
             global_extension_sources,
@@ -137,6 +140,11 @@ impl DataDirectory {
     /// Get the data root directory
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Get the agent workspaces directory
+    pub fn agent_workspaces(&self) -> &Path {
+        &self.agent_workspaces
     }
 
     /// Get the extension source state root directory
@@ -644,7 +652,7 @@ pub fn write_json_file_blocking<T: Serialize + ?Sized>(
     path: &Path,
     data: &T,
 ) -> Result<(), DomainError> {
-    persist_written_blocking(path, false, |writer| {
+    write_staged_blocking(path, false, |writer| {
         serde_json::to_writer_pretty(writer, data).map_err(|error| {
             DomainError::InvalidData(format!("Failed to serialize {}: {error}", path.display()))
         })
@@ -656,7 +664,7 @@ pub fn persist_json_file_blocking<T: Serialize + ?Sized>(
     path: &Path,
     data: &T,
 ) -> Result<(), DomainError> {
-    persist_written_blocking(path, true, |writer| {
+    write_staged_blocking(path, true, |writer| {
         serde_json::to_writer_pretty(writer, data).map_err(|error| {
             DomainError::InvalidData(format!("Failed to serialize {}: {error}", path.display()))
         })
@@ -665,14 +673,22 @@ pub fn persist_json_file_blocking<T: Serialize + ?Sized>(
 
 /// Write bytes into a staging file, sync it, then publish by atomic replacement.
 pub fn persist_bytes_file_blocking(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
-    persist_written_blocking(path, true, |writer| {
+    write_staged_blocking(path, true, |writer| {
         io::Write::write_all(writer, bytes).map_err(|error| {
             DomainError::InternalError(format!("Failed to write {}: {error}", path.display()))
         })
     })
 }
 
-fn persist_written_blocking(
+/// Write with atomic replacement, without forcing a disk sync.
+pub fn write_file_blocking(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> Result<(), DomainError>,
+) -> Result<(), DomainError> {
+    write_staged_blocking(path, false, write)
+}
+
+fn write_staged_blocking(
     path: &Path,
     sync_to_disk: bool,
     write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> Result<(), DomainError>,

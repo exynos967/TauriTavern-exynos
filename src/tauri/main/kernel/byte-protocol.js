@@ -5,6 +5,7 @@ export const BYTE_HEADERS = Object.freeze({
     offset: 'offset',
     encoding: 'chunk-encoding',
     commitDomain: 'commit-domain',
+    args: 'command-args',
 });
 
 // Native Tauri delivers a byte response as an ArrayBuffer; in-process test hosts deliver a Uint8Array.

@@ -1,25 +1,21 @@
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64, write::EncoderWriter};
 use serde_json::Value;
-use std::borrow::Cow;
-use std::io::{Cursor, Write};
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use tt_adapter_storage_core::png_metadata::write_chunk;
-#[cfg(test)]
+use tt_adapter_storage_core::file_system::write_file_blocking;
 use tt_adapter_storage_core::png_metadata::{
-    CHUNK_TYPE_IEND, CHUNK_TYPE_ITXT, CHUNK_TYPE_ZTXT, read_next_png_chunk,
-};
-use tt_adapter_storage_core::png_metadata::{
-    PNG_SIGNATURE, read_preferred_text_chunk, replace_text_chunks, replace_text_chunks_with,
-    write_text_chunk,
+    PNG_SIGNATURE, read_preferred_text_chunk, replace_text_chunks, write_text_chunk,
 };
 pub use tt_adapter_storage_core::png_metadata::{TextChunk, read_text_chunks_from_png};
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_ports::avatar_images::AvatarImageProcessor;
 use tt_ports::external_import::CharacterCardEmbedder;
+
+use crate::blocking::run_blocking;
 
 /// PNG text keys used for character data.
 const CHUNK_NAME_V2: &str = "chara";
@@ -39,18 +35,26 @@ pub enum CharacterPngReadOutcome {
     CorruptCard(String),
 }
 
+/// Streaming reader: V3 takes precedence; once found, unrelated metadata cannot invalidate the card.
+pub fn read_character_data_from_png_reader(
+    source: impl Read + Seek,
+) -> Result<String, DomainError> {
+    let chunk =
+        read_preferred_text_chunk(source, &[CHUNK_NAME_V3, CHUNK_NAME_V2])?.ok_or_else(|| {
+            DomainError::InvalidData("PNG metadata does not contain character data".into())
+        })?;
+    decode_base64(chunk.text)
+}
+
 /// V3 takes precedence; once found, unrelated metadata cannot invalidate the card.
 pub fn read_character_data_from_png(image_data: &[u8]) -> Result<String, DomainError> {
-    decode_character_chunk(read_preferred_text_chunk(
-        Cursor::new(image_data),
-        &[CHUNK_NAME_V3, CHUNK_NAME_V2],
-    )?)
+    read_character_data_from_png_reader(Cursor::new(image_data))
 }
 
 /// Classifies in-memory PNG bytes into card JSON, pure avatar, or corrupt card.
 pub fn read_character_data_from_png_classified(image_data: &[u8]) -> CharacterPngReadOutcome {
     match read_preferred_text_chunk(Cursor::new(image_data), &[CHUNK_NAME_V3, CHUNK_NAME_V2]) {
-        Ok(Some(chunk)) => match decode_base64(&chunk.text) {
+        Ok(Some(chunk)) => match decode_base64(chunk.text) {
             Ok(json) => CharacterPngReadOutcome::CardJson(json),
             Err(error) => CharacterPngReadOutcome::CorruptCard(error.to_string()),
         },
@@ -62,20 +66,7 @@ pub fn read_character_data_from_png_classified(image_data: &[u8]) -> CharacterPn
 /// Read metadata without loading or decoding image pixels.
 pub async fn read_character_data_from_png_file(path: &Path) -> Result<String, DomainError> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to open character PNG {}: {error}",
-                path.display()
-            ))
-        })?;
-        decode_character_chunk(read_preferred_text_chunk(
-            file,
-            &[CHUNK_NAME_V3, CHUNK_NAME_V2],
-        )?)
-    })
-    .await
-    .map_err(|error| DomainError::InternalError(error.to_string()))?
+    run_blocking(move || read_character_data_from_png_reader(open_png(&path)?)).await
 }
 
 /// Classified file reader for legacy character migration (P1-05):
@@ -87,9 +78,9 @@ pub async fn read_character_data_from_png_file_classified(
     path: &Path,
 ) -> Result<CharacterPngReadOutcome, DomainError> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+    run_blocking(move || {
+        let file = File::open(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
                 DomainError::NotFound(format!("Character PNG not found: {}", path.display()))
             } else {
                 DomainError::InternalError(format!(
@@ -99,7 +90,7 @@ pub async fn read_character_data_from_png_file_classified(
             }
         })?;
         match read_preferred_text_chunk(file, &[CHUNK_NAME_V3, CHUNK_NAME_V2]) {
-            Ok(Some(chunk)) => match decode_base64(&chunk.text) {
+            Ok(Some(chunk)) => match decode_base64(chunk.text) {
                 Ok(json) => Ok(CharacterPngReadOutcome::CardJson(json)),
                 Err(error) => Ok(CharacterPngReadOutcome::CorruptCard(error.to_string())),
             },
@@ -111,52 +102,83 @@ pub async fn read_character_data_from_png_file_classified(
         }
     })
     .await
-    .map_err(|error| DomainError::InternalError(error.to_string()))?
 }
 
-fn decode_character_chunk(chunk: Option<TextChunk>) -> Result<String, DomainError> {
-    let chunk = chunk.ok_or_else(|| {
-        DomainError::InvalidData("PNG metadata does not contain character data".into())
-    })?;
-    decode_base64(&chunk.text)
-}
-
-/// Writes character data to PNG metadata.
+/// Streams character data into PNG metadata on `output`.
 ///
 /// Performs a chunk-level rewrite: preserves all existing chunks except the character metadata
-/// chunks (`tEXt` `chara` / `ccv3`), and injects new metadata before `IEND`.
+/// chunks (`chara` / `ccv3`), and streams new `tEXt` metadata directly before `IEND` without
+/// building intermediate Base64 or V3 JSON buffers.
+pub fn write_character_data_to_png_writer(
+    image: impl Read + Seek,
+    card_json: &str,
+    output: &mut dyn Write,
+) -> Result<(), DomainError> {
+    replace_text_chunks(image, &[CHUNK_NAME_V2, CHUNK_NAME_V3], output, |output| {
+        write_card_chunk(output, CHUNK_NAME_V2, |output| {
+            output.write_all(card_json.as_bytes())
+        })?;
+        match v3_card(card_json) {
+            Some(card) => write_card_chunk(output, CHUNK_NAME_V3, |output| {
+                Ok(serde_json::to_writer(output, &card)?)
+            }),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Writes character data to in-memory PNG bytes.
 ///
-/// Character chunks are emitted as `tEXt`: `chara` (V2) and, when possible, `ccv3` (V3),
-/// matching upstream SillyTavern behavior.
+/// Convenience wrapper over [`write_character_data_to_png_writer`] for byte-slice callers.
 pub fn write_character_data_to_png(
     image_data: &[u8],
     character_data: &str,
 ) -> Result<Vec<u8>, DomainError> {
     tracing::debug!("Writing character data to PNG");
+    let mut output = Vec::with_capacity(estimated_card_png_len(
+        image_data.len(),
+        character_data.len(),
+    ));
+    write_character_data_to_png_writer(Cursor::new(image_data), character_data, &mut output)?;
+    Ok(output)
+}
 
-    let v2_payload = encode_base64(character_data);
-    let v3_payload = build_v3_payload_or_reuse(character_data, &v2_payload);
-    let replacement_len = (12 + CHUNK_NAME_V2.len() + 1 + v2_payload.len())
-        + v3_payload
-            .as_ref()
-            .map_or(0, |payload| 12 + CHUNK_NAME_V3.len() + 1 + payload.len());
-    replace_text_chunks_with(
-        image_data,
-        &[CHUNK_NAME_V2, CHUNK_NAME_V3],
-        replacement_len,
-        |output| {
-            write_text_chunk(output, CHUNK_NAME_V2, &v2_payload);
-            if let Some(payload) = v3_payload.as_deref() {
-                write_text_chunk(output, CHUNK_NAME_V3, payload);
-            }
-        },
-    )
+pub(crate) fn estimated_card_png_len(image_len: usize, card_json_len: usize) -> usize {
+    let chunks = base64::encoded_len(card_json_len, true)
+        .and_then(|len| len.checked_mul(2))
+        .and_then(|len| len.checked_add(64))
+        .unwrap_or(0);
+    image_len.saturating_add(chunks)
 }
 
 /// Strips embedded SillyTavern character metadata chunks (`chara` / `ccv3` across
 /// `tEXt`, `zTXt`, and `iTXt`) from PNG bytes, returning a pure avatar PNG.
 pub fn strip_character_data_from_png(image_data: &[u8]) -> Result<Vec<u8>, DomainError> {
-    replace_text_chunks(image_data, &[CHUNK_NAME_V2, CHUNK_NAME_V3], &[])
+    let mut pure_avatar = Vec::new();
+    replace_text_chunks(
+        Cursor::new(image_data),
+        &[CHUNK_NAME_V2, CHUNK_NAME_V3],
+        &mut pure_avatar,
+        |_| Ok(()),
+    )?;
+    Ok(pure_avatar)
+}
+
+/// Streams a PNG file from disk and strips embedded SillyTavern character metadata chunks
+/// (`chara` / `ccv3` across `tEXt`, `zTXt`, and `iTXt`) without reading skipped metadata into RAM.
+pub async fn strip_character_data_from_png_file(path: &Path) -> Result<Vec<u8>, DomainError> {
+    let path = path.to_path_buf();
+    run_blocking(move || {
+        let mut pure_avatar = Vec::new();
+        replace_text_chunks(
+            open_png(&path)?,
+            &[CHUNK_NAME_V2, CHUNK_NAME_V3],
+            &mut pure_avatar,
+            |_| Ok(()),
+        )?;
+        Ok(pure_avatar)
+    })
+    .await
 }
 
 pub(crate) fn is_png_bytes(image_data: &[u8]) -> bool {
@@ -175,23 +197,63 @@ impl PngCharacterCardEmbedder {
 
 #[async_trait]
 impl CharacterCardEmbedder for PngCharacterCardEmbedder {
-    async fn embed(&self, image: &Path, card_json: &str) -> Result<(), DomainError> {
+    async fn embed(&self, image: &Path, card_json: String) -> Result<(), DomainError> {
         let image_data = tokio::fs::read(image).await.map_err(|error| {
             DomainError::InternalError(format!("Failed to read card image: {error}"))
         })?;
         let png = self.avatar_images.process(image_data, None).await?;
-        let card = write_character_data_to_png(&png, card_json)?;
-        tokio::fs::write(image, card).await.map_err(|error| {
-            DomainError::InternalError(format!("Failed to write character card: {error}"))
+        let path = image.to_path_buf();
+        run_blocking(move || {
+            write_file_blocking(&path, |output| {
+                write_character_data_to_png_writer(Cursor::new(&png), &card_json, output)
+            })
         })
+        .await
     }
 }
 
-fn encode_base64(data: impl AsRef<[u8]>) -> String {
-    BASE64.encode(data)
+/// Runs `write_card` twice: a chunk declares its length before its data.
+fn write_card_chunk(
+    output: &mut dyn Write,
+    keyword: &str,
+    write_card: impl Fn(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut card_length = ByteCount(0);
+    write_card(&mut card_length)?;
+    let length = base64::encoded_len(card_length.0, true)
+        .ok_or_else(|| io::Error::other("Character card is too large"))?;
+    write_text_chunk(output, keyword, length, |output| {
+        let mut encoder = EncoderWriter::new(output, &BASE64);
+        write_card(&mut encoder)?;
+        encoder.finish()?;
+        Ok(())
+    })
 }
 
-fn decode_base64(data: &str) -> Result<String, DomainError> {
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::other("Character card is too large"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn v3_card(card_json: &str) -> Option<JsonDocument> {
+    let mut card = JsonDocument::parse(card_json.as_bytes()).ok()?;
+    card.set("spec", &Value::from("chara_card_v3"));
+    card.set("spec_version", &Value::from("3.0"));
+    Some(card)
+}
+
+fn decode_base64(data: String) -> Result<String, DomainError> {
     let bytes = BASE64
         .decode(data.trim())
         .map_err(|e| DomainError::InvalidData(format!("Failed to decode base64: {}", e)))?;
@@ -200,84 +262,32 @@ fn decode_base64(data: &str) -> Result<String, DomainError> {
         .map_err(|e| DomainError::InvalidData(format!("Failed to convert from UTF-8: {}", e)))
 }
 
-/// Zero-allocation `Write` sink that verifies whether serialized bytes equal `expected`
-/// byte-for-byte, letting already-compact V3 character cards reuse the V2 Base64 encoding
-/// without allocating a second JSON `Vec<u8>` or running Base64 twice.
-struct ByteEqualityWriter<'a> {
-    expected: &'a [u8],
-    pos: usize,
-    matched: bool,
-}
-
-impl<'a> ByteEqualityWriter<'a> {
-    fn new(expected: &'a [u8]) -> Self {
-        Self {
-            expected,
-            pos: 0,
-            matched: true,
-        }
-    }
-
-    fn is_exact_match(&self) -> bool {
-        self.matched && self.pos == self.expected.len()
-    }
-}
-
-impl Write for ByteEqualityWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.matched {
-            let end = self.pos.saturating_add(buf.len());
-            if end <= self.expected.len() && &self.expected[self.pos..end] == buf {
-                self.pos = end;
-            } else {
-                self.matched = false;
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn build_v3_payload_or_reuse<'a>(
-    character_data: &str,
-    v2_payload: &'a str,
-) -> Option<Cow<'a, str>> {
-    let mut card = JsonDocument::parse(character_data.as_bytes()).ok()?;
-    let already_v3 = card
-        .get_raw("spec")
-        .is_some_and(|raw| raw.get() == "\"chara_card_v3\"")
-        && card
-            .get_raw("spec_version")
-            .is_some_and(|raw| raw.get() == "\"3.0\"");
-    if already_v3 {
-        let mut eq = ByteEqualityWriter::new(character_data.as_bytes());
-        if serde_json::to_writer(&mut eq, &card).is_ok() && eq.is_exact_match() {
-            return Some(Cow::Borrowed(v2_payload));
-        }
-        return Some(Cow::Owned(encode_base64(card.to_vec())));
-    }
-    card.set("spec", &Value::from("chara_card_v3"));
-    card.set("spec_version", &Value::from("3.0"));
-    Some(Cow::Owned(encode_base64(card.to_vec())))
+fn open_png(path: &Path) -> Result<File, DomainError> {
+    File::open(path)
+        .map_err(|error| DomainError::file_io("Open image", path.display().to_string(), error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_TYPE_IEND, CHUNK_TYPE_ITXT, CHUNK_TYPE_ZTXT, PNG_SIGNATURE, decode_base64,
-        encode_base64, read_character_data_from_png, read_character_data_from_png_file,
-        read_next_png_chunk, read_text_chunks_from_png, strip_character_data_from_png,
-        write_character_data_to_png, write_chunk, write_text_chunk,
+        BASE64, CharacterPngReadOutcome, read_character_data_from_png,
+        read_character_data_from_png_file, read_character_data_from_png_file_classified,
+        read_text_chunks_from_png, strip_character_data_from_png,
+        strip_character_data_from_png_file, write_character_data_to_png,
+        write_character_data_to_png_writer,
     };
+    use base64::Engine as _;
     use flate2::{Compression, write::ZlibEncoder};
     use image::{DynamicImage, ImageFormat, RgbaImage};
     use serde_json::Value;
     use std::io::{Cursor, Write};
     use std::path::Path;
     use tokio::fs;
+    use tt_adapter_storage_core::png_metadata::{
+        CHUNK_TYPE_IEND, CHUNK_TYPE_ITXT, CHUNK_TYPE_TEXT, CHUNK_TYPE_ZTXT, PNG_SIGNATURE,
+        replace_text_chunks, write_chunk,
+    };
+    use tt_domain::errors::DomainError;
 
     fn build_minimal_png() -> Vec<u8> {
         let image = DynamicImage::ImageRgba8(RgbaImage::new(1, 1));
@@ -289,10 +299,7 @@ mod tests {
         output
     }
 
-    async fn read_streamed_temp(
-        dir: &Path,
-        png: &[u8],
-    ) -> Result<String, tt_domain::errors::DomainError> {
+    async fn read_streamed_temp(dir: &Path, png: &[u8]) -> Result<String, DomainError> {
         let path = dir.join("card.png");
 
         fs::write(&path, png).await.expect("write png");
@@ -300,23 +307,41 @@ mod tests {
     }
 
     fn inject_raw_chunks_before_iend(base_png: &[u8], raw_chunks: &[Vec<u8>]) -> Vec<u8> {
-        let mut output = Vec::new();
-        output.extend_from_slice(&PNG_SIGNATURE);
+        let mut png = Vec::new();
+        replace_text_chunks(Cursor::new(base_png), &[], &mut png, |output| {
+            raw_chunks
+                .iter()
+                .try_for_each(|chunk| output.write_all(chunk))
+        })
+        .expect("inject chunks");
+        png
+    }
 
+    fn encode_base64(text: impl AsRef<[u8]>) -> String {
+        BASE64.encode(text)
+    }
+
+    fn raw_chunk(chunk_type: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        write_chunk(&mut chunk, chunk_type, data).expect("write chunk");
+        chunk
+    }
+
+    fn build_text_chunk(keyword: &str, text: &str) -> Vec<u8> {
+        raw_chunk(CHUNK_TYPE_TEXT, format!("{keyword}\0{text}").as_bytes())
+    }
+
+    fn list_chunk_types(png: &[u8]) -> Vec<[u8; 4]> {
+        assert!(png.starts_with(&PNG_SIGNATURE));
         let mut offset = PNG_SIGNATURE.len();
-        while let Some(chunk) = read_next_png_chunk(base_png, &mut offset).expect("read chunk") {
-            if chunk.chunk_type == CHUNK_TYPE_IEND {
-                for extra in raw_chunks {
-                    output.extend_from_slice(extra);
-                }
-                output.extend_from_slice(chunk.raw);
-                break;
-            }
-
-            output.extend_from_slice(chunk.raw);
+        let mut types = Vec::new();
+        while offset + 8 <= png.len() {
+            let len = u32::from_be_bytes(png[offset..offset + 4].try_into().unwrap()) as usize;
+            let chunk_type: [u8; 4] = png[offset + 4..offset + 8].try_into().unwrap();
+            types.push(chunk_type);
+            offset += 12 + len;
         }
-
-        output
+        types
     }
 
     fn build_ztxt_chunk(keyword: &str, text: &str) -> Vec<u8> {
@@ -332,9 +357,7 @@ mod tests {
         data.push(0);
         data.extend_from_slice(&compressed);
 
-        let mut chunk = Vec::new();
-        write_chunk(&mut chunk, CHUNK_TYPE_ZTXT, &data);
-        chunk
+        raw_chunk(CHUNK_TYPE_ZTXT, &data)
     }
 
     fn build_itxt_chunk(keyword: &str, text: &str) -> Vec<u8> {
@@ -347,9 +370,7 @@ mod tests {
         data.push(0);
         data.extend_from_slice(text.as_bytes());
 
-        let mut chunk = Vec::new();
-        write_chunk(&mut chunk, CHUNK_TYPE_ITXT, &data);
-        chunk
+        raw_chunk(CHUNK_TYPE_ITXT, &data)
     }
 
     #[tokio::test]
@@ -374,10 +395,8 @@ mod tests {
     #[tokio::test]
     async fn valid_v3_does_not_decode_later_broken_v2_metadata() {
         let json = r#"{"spec":"chara_card_v3","spec_version":"3.0","name":"Keep"}"#;
-        let mut preferred = Vec::new();
-        write_text_chunk(&mut preferred, "ccv3", &encode_base64(json));
-        let mut broken = Vec::new();
-        write_chunk(&mut broken, CHUNK_TYPE_ZTXT, b"chara\0\0broken");
+        let preferred = build_text_chunk("ccv3", &encode_base64(json));
+        let broken = raw_chunk(CHUNK_TYPE_ZTXT, b"chara\0\0broken");
         let png = inject_raw_chunks_before_iend(&build_minimal_png(), &[preferred, broken]);
         let temp = tempfile::tempdir().expect("create temp dir");
         assert_eq!(read_streamed_temp(temp.path(), &png).await.unwrap(), json);
@@ -476,13 +495,8 @@ mod tests {
         let new_json =
             r#"{"spec":"chara_card_v2","spec_version":"2.0","name":"Seraphina","chat":"new-chat"}"#;
 
-        let old_payload = encode_base64(old_json);
-        let new_payload = encode_base64(new_json);
-
-        let mut first_chunk = Vec::new();
-        write_text_chunk(&mut first_chunk, "chara", &old_payload);
-        let mut second_chunk = Vec::new();
-        write_text_chunk(&mut second_chunk, "chara", &new_payload);
+        let first_chunk = build_text_chunk("chara", &encode_base64(old_json));
+        let second_chunk = build_text_chunk("chara", &encode_base64(new_json));
 
         let png_with_duplicates =
             inject_raw_chunks_before_iend(&base_png, &[first_chunk, second_chunk]);
@@ -492,12 +506,6 @@ mod tests {
         let parsed: Value = serde_json::from_str(&decoded).expect("valid json");
 
         assert_eq!(parsed.get("chat").and_then(Value::as_str), Some("old-chat"));
-
-        // Sanity check: base64 helper roundtrip.
-        assert_eq!(
-            decode_base64(&encode_base64(new_json)).expect("decode"),
-            new_json
-        );
     }
 
     #[test]
@@ -534,11 +542,7 @@ mod tests {
         );
         assert!(stripped.starts_with(&PNG_SIGNATURE));
 
-        let mut offset = PNG_SIGNATURE.len();
-        let mut chunk_types = Vec::new();
-        while let Some(chunk) = read_next_png_chunk(&stripped, &mut offset).expect("read chunk") {
-            chunk_types.push(chunk.chunk_type);
-        }
+        let chunk_types = list_chunk_types(&stripped);
         assert!(chunk_types.contains(b"IHDR"), "IHDR preserved");
         assert!(chunk_types.contains(b"IDAT"), "IDAT preserved");
         assert_eq!(chunk_types.last(), Some(&CHUNK_TYPE_IEND), "IEND preserved");
@@ -554,8 +558,61 @@ mod tests {
         assert_eq!(decoded.height(), 1);
     }
 
+    #[tokio::test]
+    async fn strip_file_matches_in_memory_strip_and_classified_file_reader_preserves_outcomes() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let base_png = build_minimal_png();
+        let json = r#"{"spec":"chara_card_v3","spec_version":"3.0","name":"StreamedFile"}"#;
+        let card_png = write_character_data_to_png(&base_png, json).expect("embed card");
+
+        let card_path = temp.path().join("card.png");
+        fs::write(&card_path, &card_png).await.expect("write card");
+        let stripped_from_file = strip_character_data_from_png_file(&card_path)
+            .await
+            .expect("stream strip from file");
+        assert_eq!(
+            stripped_from_file,
+            strip_character_data_from_png(&card_png).expect("in-memory strip")
+        );
+        assert_eq!(
+            read_character_data_from_png_file_classified(&card_path)
+                .await
+                .expect("classify card"),
+            CharacterPngReadOutcome::CardJson(json.to_string())
+        );
+
+        let pure_path = temp.path().join("pure.png");
+        fs::write(&pure_path, &stripped_from_file)
+            .await
+            .expect("write pure avatar");
+        assert_eq!(
+            read_character_data_from_png_file_classified(&pure_path)
+                .await
+                .expect("classify pure avatar"),
+            CharacterPngReadOutcome::PureAvatar
+        );
+
+        let corrupt_path = temp.path().join("corrupt.png");
+        fs::write(&corrupt_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0aIDAT\x01")
+            .await
+            .expect("write corrupt png");
+        assert!(matches!(
+            read_character_data_from_png_file_classified(&corrupt_path)
+                .await
+                .expect("classify corrupt png"),
+            CharacterPngReadOutcome::CorruptCard(_)
+        ));
+
+        let missing_err =
+            read_character_data_from_png_file_classified(&temp.path().join("missing.png"))
+                .await
+                .expect_err("missing file must return NotFound");
+        assert!(matches!(missing_err, DomainError::NotFound(_)));
+    }
+
     #[test]
-    fn write_character_data_to_png_fast_path_is_byte_identical_for_compact_and_pretty_v3_and_v2() {
+    fn write_character_data_to_png_direct_v3_encoding_is_byte_identical_for_compact_pretty_and_v2()
+    {
         let base_png = build_minimal_png();
 
         for (label, card_json) in [
@@ -573,17 +630,31 @@ mod tests {
             ),
         ] {
             let actual = write_character_data_to_png(&base_png, card_json).expect(label);
+            let mut streamed = Vec::new();
+            write_character_data_to_png_writer(Cursor::new(&base_png), card_json, &mut streamed)
+                .expect(label);
+            assert_eq!(
+                actual, streamed,
+                "byte-slice and streaming writers must be identical for {label}"
+            );
 
-            // Reference implementation using explicit JsonDocument serialization + replace_text_chunks.
+            // Reference implementation using explicit JsonDocument serialization + raw chunks.
             let mut card = super::JsonDocument::parse(card_json.as_bytes()).unwrap();
             card.set("spec", &Value::from("chara_card_v3"));
             card.set("spec_version", &Value::from("3.0"));
-            let mut expected_chunks = Vec::new();
-            write_text_chunk(&mut expected_chunks, "chara", &encode_base64(card_json));
-            write_text_chunk(&mut expected_chunks, "ccv3", &encode_base64(card.to_vec()));
-            let expected =
-                super::replace_text_chunks(&base_png, &["chara", "ccv3"], &expected_chunks)
-                    .unwrap();
+            let v2_chunk = build_text_chunk("chara", &encode_base64(card_json));
+            let v3_chunk = build_text_chunk("ccv3", &encode_base64(card.to_vec()));
+            let mut expected = Vec::new();
+            replace_text_chunks(
+                Cursor::new(&base_png),
+                &["chara", "ccv3"],
+                &mut expected,
+                |output| {
+                    output.write_all(&v2_chunk)?;
+                    output.write_all(&v3_chunk)
+                },
+            )
+            .unwrap();
 
             assert_eq!(
                 actual, expected,

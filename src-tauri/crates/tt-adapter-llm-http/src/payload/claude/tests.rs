@@ -130,7 +130,17 @@ fn claude_model_contract_builds_supported_requests() {
             json!({"/output_config/format": {"type": "json_schema", "schema": {"type": "object"}}}),
         ),
         (
+            "claude-opus-5-6",
+            json!({"json_schema": {"value": {"type": "object"}}}),
+            json!({"/output_config/format": {"type": "json_schema", "schema": {"type": "object"}}}),
+        ),
+        (
             "claude-sonnet-5-5",
+            json!({"json_schema": {"value": {"type": "object"}}}),
+            json!({"/output_config/format": {"type": "json_schema", "schema": {"type": "object"}}}),
+        ),
+        (
+            "claude-sonnet-5-6",
             json!({"json_schema": {"value": {"type": "object"}}}),
             json!({"/output_config/format": {"type": "json_schema", "schema": {"type": "object"}}}),
         ),

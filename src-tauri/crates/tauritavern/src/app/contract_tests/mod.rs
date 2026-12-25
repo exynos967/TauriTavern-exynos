@@ -400,6 +400,7 @@ async fn character_service_with_repositories(
     let sqlite_character_repository = Arc::new(SqliteCharacterRepository::new(
         Arc::clone(&library),
         characters,
+        default_user.join("user/images"),
         default_avatar,
         Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
     ));
@@ -522,6 +523,7 @@ fn agent_runtime_fixture_with_shell(
     > = Arc::new(SqliteCharacterRepository::new(
         Arc::clone(&library),
         default_user.join("characters"),
+        default_user.join("user/images"),
         default_avatar,
         Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
     ));

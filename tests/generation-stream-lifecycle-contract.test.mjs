@@ -117,7 +117,7 @@ test('consumeGenerationStream rejects skipped, duplicate, out-of-order, and non-
     );
 });
 
-test('serveGenerationStream encodes multi-line SSE frames and emits errorChunk + [DONE] on non-silent stream errors', async (t) => {
+test('serveGenerationStream encodes multi-line SSE frames and emits a final error frame without [DONE] on stream errors', async (t) => {
     installWindowShim(t);
 
     // 1. Multi-line chunk encoding across \n, \r\n, and \r separators.
@@ -144,8 +144,6 @@ test('serveGenerationStream encodes multi-line SSE frames and emits errorChunk +
                 throw new Error(`Unexpected command: ${command}`);
             },
             start: async (streamId) => { startedId = streamId; },
-            errorChunk: (text) => ({ error_text: text }),
-            quiet: false,
             lifecycle,
         });
 
@@ -157,10 +155,10 @@ test('serveGenerationStream encodes multi-line SSE frames and emits errorChunk +
         await flushMicrotasks();
         assert.deepEqual(closedIds, [startedId]);
         assert.deepEqual(chunks, ['first\nsecond\r\nthird\rfourth']);
-        assert.deepEqual(finishes, [{ success: true, errorMessage: '', notifyFailure: false }]);
+        assert.deepEqual(finishes, [{ success: true, errorMessage: undefined, notifyFailure: false }]);
     }
 
-    // 2. Non-silent stream error event emits errorChunk + [DONE], closes session, and notifies failure.
+    // 2. Stream error event emits a final {"error":...} frame without [DONE], closes session, and notifies failure.
     {
         const closedIds = [];
         const { lifecycle, finishes } = createMockLifecycle();
@@ -189,8 +187,6 @@ test('serveGenerationStream encodes multi-line SSE frames and emits errorChunk +
                 throw new Error(`Unexpected command: ${command}`);
             },
             start: async (streamId) => { startedId = streamId; },
-            errorChunk: (assistantText) => ({ choices: [{ delta: { content: assistantText } }] }),
-            quiet: false,
             lifecycle,
         });
 
@@ -198,19 +194,19 @@ test('serveGenerationStream encodes multi-line SSE frames and emits errorChunk +
         await flushMicrotasks();
 
         const frames = body.trim().split('\n\n');
-        assert.equal(frames.length, 3);
+        assert.equal(frames.length, 2);
         assert.equal(frames[0], 'data: {"delta":"partial"}');
         const errorFrame = JSON.parse(frames[1].replace(/^data: /, ''));
-        assert.match(errorFrame.choices[0].delta.content, /upstream rate limit/);
-        assert.equal(frames[2], 'data: [DONE]');
+        assert.deepEqual(errorFrame, { error: { message: 'upstream rate limit' } });
+        assert.equal(body.includes('[DONE]'), false);
         assert.deepEqual(closedIds, [startedId]);
         assert.equal(finishes.length, 1);
         assert.equal(finishes[0].success, false);
         assert.equal(finishes[0].notifyFailure, true);
-        assert.match(finishes[0].errorMessage, /upstream rate limit/);
+        assert.equal(finishes[0].errorMessage, 'upstream rate limit');
     }
 
-    // 3. Non-silent stream sequence error also emits errorChunk + [DONE] and closes session.
+    // 3. Stream sequence error also emits a final {"error":...} frame without [DONE] and closes session.
     {
         const closedIds = [];
         const { lifecycle, finishes } = createMockLifecycle();
@@ -231,15 +227,14 @@ test('serveGenerationStream encodes multi-line SSE frames and emits errorChunk +
                 throw new Error(`Unexpected command: ${command}`);
             },
             start: async (streamId) => { startedId = streamId; },
-            errorChunk: (assistantText) => ({ error: assistantText }),
-            quiet: false,
             lifecycle,
         });
 
         const body = await response.text();
         await flushMicrotasks();
-        assert.match(body, /Invalid generation stream sequence/);
-        assert.match(body, /data: \[DONE\]\n\n$/);
+        assert.equal(body.includes('[DONE]'), false);
+        const errorFrame = JSON.parse(body.trim().replace(/^data: /, ''));
+        assert.match(errorFrame.error.message, /Invalid generation stream sequence/);
         assert.deepEqual(closedIds, [startedId]);
         assert.equal(finishes[0].success, false);
         assert.equal(finishes[0].notifyFailure, true);
@@ -261,8 +256,6 @@ test('serveGenerationStream closes the Rust session without spurious failure not
             serveGenerationStream({
                 safeInvoke: async () => { closed = true; },
                 start: async () => { started = true; },
-                errorChunk: (text) => ({ text }),
-                quiet: false,
                 signal: preAborted.signal,
                 lifecycle,
             }),
@@ -293,8 +286,6 @@ test('serveGenerationStream closes the Rust session without spurious failure not
                 startedId = streamId;
                 await startGate.promise;
             },
-            errorChunk: (text) => ({ text }),
-            quiet: false,
             signal: controller.signal,
             lifecycle,
         });
@@ -307,7 +298,7 @@ test('serveGenerationStream closes the Rust session without spurious failure not
         assert.deepEqual(finishes, []);
     }
 
-    // 3. Abort mid-stream closes the Rust session once without emitting errorChunk or failure notification.
+    // 3. Abort mid-stream closes the Rust session once without emitting an error frame or failure notification.
     {
         const controller = new AbortController();
         const readEntered = Promise.withResolvers();
@@ -331,8 +322,6 @@ test('serveGenerationStream closes the Rust session without spurious failure not
                 throw new Error(`Unexpected command: ${command}`);
             },
             start: async (streamId) => { startedId = streamId; },
-            errorChunk: (text) => ({ error: text }),
-            quiet: false,
             signal: controller.signal,
             lifecycle,
         });
@@ -348,7 +337,7 @@ test('serveGenerationStream closes the Rust session without spurious failure not
 
         assert.equal(body, '');
         assert.deepEqual(closedIds, [startedId]);
-        assert.deepEqual(finishes, [{ success: false, errorMessage: '', notifyFailure: false }]);
+        assert.deepEqual(finishes, [{ success: false, errorMessage: undefined, notifyFailure: false }]);
     }
 
     // 4. ReadableStream.cancel() closes the Rust session without failure notification.
@@ -374,8 +363,6 @@ test('serveGenerationStream closes the Rust session without spurious failure not
                 throw new Error(`Unexpected command: ${command}`);
             },
             start: async (streamId) => { startedId = streamId; },
-            errorChunk: (text) => ({ error: text }),
-            quiet: false,
             lifecycle,
         });
 
@@ -386,7 +373,7 @@ test('serveGenerationStream closes the Rust session without spurious failure not
         await flushMicrotasks();
 
         assert.deepEqual(closedIds, [startedId]);
-        assert.deepEqual(finishes, [{ success: false, errorMessage: '', notifyFailure: false }]);
+        assert.deepEqual(finishes, [{ success: false, errorMessage: undefined, notifyFailure: false }]);
     }
 });
 

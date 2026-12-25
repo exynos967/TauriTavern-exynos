@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::avatar_images::ImageCrop;
 pub use tt_contracts::character::{
     CHARACTER_CREATE_WARNING_AVATAR_IMPORT_FAILED, CharacterChat, CharacterCreateResult,
-    CharacterCreateWarning,
+    CharacterCreateWarning, StoredCharacter,
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::character::Character;
@@ -25,15 +25,17 @@ pub struct CharacterExportSnapshot {
 #[async_trait]
 pub trait CharacterRepository: Send + Sync {
     /// Find a character by its file name (without extension)
-    async fn find_by_name(&self, name: &str) -> Result<Character, DomainError>;
+    async fn find_by_name(&self, name: &str) -> Result<StoredCharacter, DomainError>;
 
     /// Find a shared reference to a character by its file name.
     async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
-        self.find_by_name(name).await.map(Arc::new)
+        self.find_by_name(name)
+            .await
+            .map(|stored| Arc::new(stored.character))
     }
 
-    /// Find all characters in the repository
-    async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError>;
+    /// Shallow projections of all characters.
+    async fn find_all(&self) -> Result<Vec<Character>, DomainError>;
 
     /// List stored character avatar filenames without reading card metadata.
     async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError>;
@@ -48,10 +50,10 @@ pub trait CharacterRepository: Send + Sync {
         character_card_json: &str,
         avatar_path: Option<&Path>,
         crop: Option<ImageCrop>,
-    ) -> Result<Character, DomainError>;
+    ) -> Result<(), DomainError>;
 
-    /// Rename a character
-    async fn rename(&self, old_name: &str, new_name: &str) -> Result<Character, DomainError>;
+    /// Returns the new file name (without extension).
+    async fn rename(&self, old_name: &str, new_name: &str) -> Result<String, DomainError>;
 
     /// Resolve the actual storage stem that `rename(old_name, new_name)` will target (including
     /// any collision auto-suffix like `Bob1`), so callers can lock the exact target owner before
@@ -70,24 +72,25 @@ pub trait CharacterRepository: Send + Sync {
 
     /// Rename a character strictly into `exact_target_stem`, failing with `Conflict` if the target
     /// stem became occupied before commit instead of silently drifting to another suffix (P2-R8-01).
+    /// Returns the new file name (without extension).
     async fn rename_to_exact_stem(
         &self,
         old_name: &str,
         new_display_name: &str,
         _exact_target_stem: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<String, DomainError> {
         self.rename(old_name, new_display_name).await
     }
 
-    /// Duplicate a character card file from the stored source PNG bytes.
-    async fn duplicate(&self, name: &str) -> Result<Character, DomainError>;
+    /// Returns the copy's file name (without extension).
+    async fn duplicate(&self, name: &str) -> Result<String, DomainError>;
 
     /// Import a character from a file
     async fn import_character(
         &self,
         file_path: &Path,
         preserve_file_name: Option<String>,
-    ) -> Result<Character, DomainError>;
+    ) -> Result<StoredCharacter, DomainError>;
 
     /// Replace an existing character while optionally preserving its local primary lorebook.
     async fn replace_character(
@@ -95,7 +98,7 @@ pub trait CharacterRepository: Send + Sync {
         file_path: &Path,
         name: &str,
         primary_lorebook: &str,
-    ) -> Result<Character, DomainError>;
+    ) -> Result<StoredCharacter, DomainError>;
 
     /// Read the raw character card JSON payload as stored (PNG metadata, preferring V3 when available).
     async fn read_character_card_json(&self, name: &str) -> Result<String, DomainError>;

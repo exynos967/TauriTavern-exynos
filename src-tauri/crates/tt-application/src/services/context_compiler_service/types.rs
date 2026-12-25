@@ -452,7 +452,6 @@ impl CompiledContext {
             .collect();
         Ok(json!({
             "contextPolicy": context_policy,
-            "messages": &self.messages,
             "generationParameters": &self.generation_parameters,
             "acceptsImages": self.accepts_images,
             "contextLimits": {

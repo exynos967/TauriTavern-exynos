@@ -19,6 +19,7 @@ use tt_ports::repositories::agent_workspace_lifecycle_repository::{
 };
 use tt_ports::repositories::character_repository::{
     CharacterChat, CharacterCreateResult, CharacterExportSnapshot, CharacterRepository,
+    StoredCharacter,
 };
 use tt_ports::repositories::chat_repository::{
     CharacterChatIdentity, ChatBackupCatalogEntry, ChatRepository, ChatSearchResult,
@@ -89,12 +90,15 @@ impl InMemoryCharacterRepo {
 
 #[async_trait]
 impl CharacterRepository for InMemoryCharacterRepo {
-    async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
-        if self.cards.lock().unwrap().contains_key(name) {
-            Ok(Character {
-                name: name.to_string(),
-                avatar: format!("{name}.png"),
-                ..Default::default()
+    async fn find_by_name(&self, name: &str) -> Result<StoredCharacter, DomainError> {
+        if let Some(card_json) = self.cards.lock().unwrap().get(name).cloned() {
+            Ok(StoredCharacter {
+                character: Character {
+                    name: name.to_string(),
+                    avatar: format!("{name}.png"),
+                    ..Default::default()
+                },
+                card_json,
             })
         } else {
             Err(DomainError::NotFound(format!(
@@ -103,7 +107,7 @@ impl CharacterRepository for InMemoryCharacterRepo {
         }
     }
 
-    async fn find_all(&self, _: bool) -> Result<Vec<Character>, DomainError> {
+    async fn find_all(&self) -> Result<Vec<Character>, DomainError> {
         Ok(self
             .avatars
             .lock()
@@ -140,29 +144,25 @@ impl CharacterRepository for InMemoryCharacterRepo {
         character_card_json: &str,
         _: Option<&Path>,
         _: Option<ImageCrop>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<(), DomainError> {
         self.cards
             .lock()
             .unwrap()
             .insert(name.to_string(), character_card_json.to_string());
-        Ok(Character {
-            name: name.to_string(),
-            avatar: format!("{name}.png"),
-            ..Default::default()
-        })
+        Ok(())
     }
 
-    async fn rename(&self, _: &str, _: &str) -> Result<Character, DomainError> {
+    async fn rename(&self, _: &str, _: &str) -> Result<String, DomainError> {
         unimplemented!()
     }
-    async fn duplicate(&self, _: &str) -> Result<Character, DomainError> {
+    async fn duplicate(&self, _: &str) -> Result<String, DomainError> {
         unimplemented!()
     }
     async fn import_character(
         &self,
         _: &Path,
         _: Option<String>,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<StoredCharacter, DomainError> {
         unimplemented!()
     }
     async fn replace_character(
@@ -170,7 +170,7 @@ impl CharacterRepository for InMemoryCharacterRepo {
         _: &Path,
         _: &str,
         _: &str,
-    ) -> Result<Character, DomainError> {
+    ) -> Result<StoredCharacter, DomainError> {
         unimplemented!()
     }
 

@@ -105,7 +105,7 @@ test('generation stream advances afterSeq and closes the Rust session via ai-gen
     assert.equal(streamCalls[0].args.streamId, streamCalls[3].args.streamId);
 });
 
-test('quiet streaming errors fail the readable body and still close the Rust session', async () => {
+test('mid-stream errors emit a final error frame without [DONE], preserve partial chunks, and close the Rust session', async () => {
     installBrowserShims();
     const { createAiGenerationIpc } = await import('../src/scripts/tauri/ipc/ai-generation-ipc.js');
     let closedStreamId = null;
@@ -137,6 +137,9 @@ test('quiet streaming errors fail the readable body and still close the Rust ses
 
     const response = await client.generateChatCompletion({ stream: true, type: 'quiet' });
     assert.equal(response.status, 200);
-    await assert.rejects(response.text(), /upstream dropped connection/);
+    assert.equal(
+        await response.text(),
+        'data: {"choices":[{"delta":{"content":"first"}}]}\n\ndata: {"error":{"message":"upstream dropped connection"}}\n\n',
+    );
     assert.equal(typeof closedStreamId, 'string');
 });

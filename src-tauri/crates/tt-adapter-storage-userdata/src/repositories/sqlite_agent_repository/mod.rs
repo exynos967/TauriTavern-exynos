@@ -2,13 +2,24 @@ mod chat_state_store;
 mod fs_tree;
 mod lifecycle_store;
 mod persistent_store;
+pub mod prompt_snapshot_migration;
 mod run_store;
 mod session_store;
 mod workspace_fs;
 mod workspace_store;
 
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)]
+// Re-exported for crate-root wiring in `repositories/mod.rs` & `lib.rs`.
+pub use prompt_snapshot_migration::{
+    migrate_agent_prompt_snapshots, strip_agent_prompt_snapshots_in_dir,
+    strip_sqlite_agent_run_prompt_snapshots,
+};
+
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use serde::de::DeserializeOwned;
@@ -41,6 +52,26 @@ impl SqliteAgentRepository {
             persist_lock: Mutex::new(()),
             workspace_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn migrate_prompt_snapshots(agent_workspaces_dir: &Path) -> Result<(), DomainError> {
+        prompt_snapshot_migration::migrate_agent_prompt_snapshots(agent_workspaces_dir)
+    }
+
+    pub fn strip_prompt_snapshots_in_dir(agent_workspaces_dir: &Path) -> Result<(), DomainError> {
+        prompt_snapshot_migration::strip_agent_prompt_snapshots_in_dir(agent_workspaces_dir)
+    }
+
+    pub fn strip_sqlite_run_prompt_snapshots(library: &SqliteLibrary) -> Result<(), DomainError> {
+        prompt_snapshot_migration::strip_sqlite_agent_run_prompt_snapshots(library)
+    }
+
+    pub fn strip_sqlite_run_prompt_snapshots_on_file(db_path: &Path) -> Result<(), DomainError> {
+        prompt_snapshot_migration::strip_sqlite_agent_run_prompt_snapshots_on_file(db_path)
+    }
+
+    pub(crate) fn strip_prompt_snapshot_json_best_effort(raw: &str, label: &str) -> String {
+        prompt_snapshot_migration::strip_prompt_snapshot_json_best_effort(raw, label)
     }
 
     pub(super) fn run_dir(&self, run: &AgentRun) -> Result<PathBuf, DomainError> {

@@ -384,15 +384,14 @@ test('share-target-bridge buffers when zero subscribers, flushes once via splice
 // 2. agent-profiles/embedded-import.js
 // ============================================================================
 
-test('agent-profiles embedded import forbids overwriting default-writer, strips local connection bindings, validates version, and supports dual character paths', () => {
+test('agent-profiles embedded import forbids overwriting default-writer, strips local connection bindings, validates version, and handles character embedded payloads', async () => {
     const {
         extractPresetEmbeddedProfiles,
-        extractCharacterEmbeddedProfiles,
+        maybePromptForCharacterEmbeddedProfiles,
     } = profilesImportModule;
 
     // Missing embedded payload returns []
     assert.deepEqual(extractPresetEmbeddedProfiles({}), []);
-    assert.deepEqual(extractCharacterEmbeddedProfiles({}), []);
 
     // Forbids overwriting built-in default-writer (including trimmed variants)
     for (const badId of ['default-writer', ' default-writer ']) {
@@ -409,21 +408,33 @@ test('agent-profiles embedded import forbids overwriting default-writer, strips 
             }),
             /cannot replace built-in profile: default-writer/,
         );
-        assert.throws(
-            () => extractCharacterEmbeddedProfiles({
-                data: {
-                    extensions: {
-                        tauritavern: {
-                            agentProfiles: {
-                                version: 1,
-                                items: [{ profile: { id: badId } }],
+        await withEmbeddedEnv({
+            hostAbi: {
+                api: {
+                    agent: {
+                        profiles: {
+                            load: async () => ({ profile: null }),
+                            save: async () => {
+                                throw new Error('save must not be called for default-writer');
                             },
                         },
                     },
                 },
-            }),
-            /cannot replace built-in profile: default-writer/,
-        );
+            },
+            onPopup: async () => 1,
+        }, async ({ toastrCalls }) => {
+            await maybePromptForCharacterEmbeddedProfiles({
+                avatarFileName: 'Alice.png',
+                label: 'Alice',
+                embedded: {
+                    version: 1,
+                    items: [{ profile: { id: badId } }],
+                },
+            });
+            assert.equal(popupInvocations.length, 0);
+            assert.equal(toastrCalls.error.length, 1);
+            assert.match(String(toastrCalls.error[0][0]), /cannot replace built-in profile: default-writer/);
+        });
     }
 
     // Validates schema version === 1 and item structure
@@ -488,44 +499,33 @@ test('agent-profiles embedded import forbids overwriting default-writer, strips 
     ]);
     assert.equal(sourceProfile.model.mode, 'connectionRef', 'source object must not be mutated');
 
-    // Dual-path character extraction: prefers data.extensions over top-level extensions, falls back to top-level
-    const dualChar = {
-        data: {
-            extensions: {
-                tauritavern: {
-                    agentProfiles: {
-                        version: 1,
-                        items: [{ profile: { id: 'from-v2-data' } }],
+    // Character embedded prompt accepts backend-extracted `agent_assets.agentProfiles` directly
+    const savedCharProfiles = [];
+    await withEmbeddedEnv({
+        hostAbi: {
+            api: {
+                agent: {
+                    profiles: {
+                        load: async () => ({ profile: null }),
+                        save: async ({ profile }) => {
+                            savedCharProfiles.push(profile);
+                        },
                     },
                 },
             },
         },
-        extensions: {
-            tauritavern: {
-                agentProfiles: {
-                    version: 1,
-                    items: [{ profile: { id: 'from-legacy-root' } }],
-                },
+        onPopup: async () => 1,
+    }, async () => {
+        await maybePromptForCharacterEmbeddedProfiles({
+            avatarFileName: 'Alice.png',
+            label: 'Alice',
+            embedded: {
+                version: 1,
+                items: [{ profile: { id: 'from-agent-assets' } }],
             },
-        },
-    };
-    assert.deepEqual(extractCharacterEmbeddedProfiles(dualChar), [
-        { index: 0, profile: { id: 'from-v2-data' } },
-    ]);
-
-    const legacyChar = {
-        extensions: {
-            tauritavern: {
-                agentProfiles: {
-                    version: 1,
-                    items: [{ profile: { id: 'from-legacy-root' } }],
-                },
-            },
-        },
-    };
-    assert.deepEqual(extractCharacterEmbeddedProfiles(legacyChar), [
-        { index: 0, profile: { id: 'from-legacy-root' } },
-    ]);
+        });
+        assert.deepEqual(savedCharProfiles, [{ id: 'from-agent-assets' }]);
+    });
 });
 
 test('maybePromptForPresetEmbeddedProfiles detects new/same/different conflicts, honors popup choices, and suppresses repeat prompts via reminder', async () => {
@@ -643,10 +643,10 @@ test('maybePromptForPresetEmbeddedProfiles detects new/same/different conflicts,
 // 3. agent-skills/embedded-import.js & embedded-import-shared.js
 // ============================================================================
 
-test('agent-skills embedded import validates bundleFormats, prevents source spoofing, and rejects path-like .png avatar names', () => {
+test('agent-skills embedded import validates bundleFormats, prevents source spoofing, and rejects path-like .png avatar names', async () => {
     const {
         extractPresetEmbeddedSkills,
-        extractCharacterEmbeddedSkills,
+        maybePromptForCharacterEmbeddedSkills,
     } = skillsImportModule;
 
     // Validates inline-files-v1 and ttskill-archive-base64-v1; fallback source kind/id overrides untrusted item.source
@@ -736,32 +736,68 @@ test('agent-skills embedded import validates bundleFormats, prevents source spoo
         /contentBase64 is required/,
     );
 
-    // Character extraction: valid .png avatar strips extension; path-like / forbidden .png avatar names throw
-    const charCard = {
-        name: 'Alice',
-        data: {
-            extensions: {
-                tauritavern: {
-                    skills: {
-                        version: 1,
-                        items: [{
-                            bundleFormat: 'inline-files-v1',
-                            files: [{ path: 'SKILL.md', content: 'hi' }],
-                        }],
+    // Character embedded prompt: valid .png avatar strips extension; path-like / forbidden .png avatar names fail closed
+    const embeddedSkills = {
+        version: 1,
+        items: [{
+            bundleFormat: 'inline-files-v1',
+            files: [{ path: 'SKILL.md', content: 'hi' }],
+        }],
+    };
+    const seenPreviewCalls = [];
+    await withEmbeddedEnv({
+        hostAbi: {
+            api: {
+                skill: {
+                    previewImport: async (req) => {
+                        seenPreviewCalls.push(req);
+                        return {
+                            skill: { name: 'hi', fileCount: 1, totalBytes: 2 },
+                            conflict: { kind: 'new' },
+                            files: [{ path: 'SKILL.md', sizeBytes: 2 }],
+                        };
                     },
+                    installImport: async () => ({ action: 'installed' }),
                 },
             },
         },
-    };
-    const okCharItems = extractCharacterEmbeddedSkills(charCard, { label: 'Alice', avatarFileName: 'Alice.png' });
-    assert.equal(okCharItems[0].input.source.id, 'character:Alice');
+        onPopup: async () => 1,
+    }, async () => {
+        await maybePromptForCharacterEmbeddedSkills({
+            avatarFileName: 'Alice.png',
+            label: 'Alice',
+            embedded: embeddedSkills,
+        });
+        assert.equal(seenPreviewCalls.length, 1);
+        assert.equal(seenPreviewCalls[0].input.source.id, 'character:Alice');
+        assert.deepEqual(seenPreviewCalls[0].targetScope, { kind: 'character', characterId: 'Alice' });
+    });
 
     for (const badAvatar of ['../evil.png', 'sub/Alice.png', 'sub\\Alice.png', 'Alice?.png', 'Alice*.png', 'Alice\0.png']) {
-        assert.throws(
-            () => extractCharacterEmbeddedSkills(charCard, { label: 'Alice', avatarFileName: badAvatar }),
-            /Bad request: invalid character avatar/,
-            `must reject path-like avatar: ${badAvatar}`,
-        );
+        let previewCalled = false;
+        await withEmbeddedEnv({
+            hostAbi: {
+                api: {
+                    skill: {
+                        previewImport: async () => {
+                            previewCalled = true;
+                            return { skill: {}, conflict: { kind: 'new' }, files: [] };
+                        },
+                        installImport: async () => ({ action: 'installed' }),
+                    },
+                },
+            },
+            onPopup: async () => 1,
+        }, async ({ toastrCalls }) => {
+            await maybePromptForCharacterEmbeddedSkills({
+                avatarFileName: badAvatar,
+                label: 'Alice',
+                embedded: embeddedSkills,
+            });
+            assert.equal(previewCalled, false, `must not preview path-like avatar: ${badAvatar}`);
+            assert.equal(toastrCalls.error.length, 1, `must report error for path-like avatar: ${badAvatar}`);
+            assert.match(String(toastrCalls.error[0][0]), /invalid avatarFileName/);
+        });
     }
 });
 

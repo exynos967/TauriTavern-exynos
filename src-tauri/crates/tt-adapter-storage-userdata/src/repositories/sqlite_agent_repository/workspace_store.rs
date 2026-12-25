@@ -260,6 +260,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
         Ok(Arc::new(self.open_run_files(run_id).await?))
     }
 
+    async fn open_session_filesystem(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<dyn WorkspaceFs>, DomainError> {
+        Ok(Arc::new(self.open_session_files(session_id).await?))
+    }
+
     async fn commit_persistent_changes(
         &self,
         run_id: &str,

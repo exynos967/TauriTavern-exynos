@@ -1001,6 +1001,7 @@ mod tests {
         let character_repository = Arc::new(SqliteCharacterRepository::new(
             Arc::clone(&library),
             characters_dir,
+            default_user.join("user/images"),
             default_avatar,
             Arc::new(MediaAvatarImageProcessor),
         ));

@@ -3,12 +3,12 @@ mod lorebook_adoption;
 mod lorebook_codec;
 
 use crate::dto::character_dto::{
-    BulkMergeCharacterCardDataDto, BulkMergeCharacterCardDataResultDto, CharacterChatDto,
-    CharacterDto, CharacterLorebookAdoptionDto, CreateCharacterDto,
-    CreateCharacterWithAvatarResultDto, CreateWithAvatarDto, DeleteCharacterDto,
-    DuplicateCharacterDto, ExportCharacterContentDto, ExportCharacterContentResultDto,
-    GetCharacterChatsDto, ImportCharacterDto, ImportCharacterResultDto, MergeCharacterCardDataDto,
-    RenameCharacterDto, ReplaceCharacterDto, UpdateAvatarDto, UpdateCharacterCardDataDto,
+    BulkMergeCharacterCardDataDto, BulkMergeCharacterCardDataResultDto, CharacterCardDto,
+    CharacterChatDto, CharacterDto, CharacterLorebookAdoptionDto, CreateCharacterDto,
+    CreateCharacterResultDto, CreateWithAvatarDto, DeleteCharacterDto, DuplicateCharacterDto,
+    ExportCharacterContentDto, ExportCharacterContentResultDto, GetCharacterChatsDto,
+    ImportCharacterDto, ImportCharacterResultDto, MergeCharacterCardDataDto, RenameCharacterDto,
+    ReplaceCharacterDto, UpdateAvatarDto, UpdateCharacterCardDataDto,
 };
 use crate::errors::ApplicationError;
 use crate::services::agent_workspace_lifecycle_service::{
@@ -24,10 +24,9 @@ use std::sync::Arc;
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
-use tt_domain::models::character::Character;
 use tt_domain::models::chat::humanized_date;
 use tt_ports::avatar_images::ImageCrop;
-use tt_ports::repositories::character_repository::{CharacterCreateResult, CharacterRepository};
+use tt_ports::repositories::character_repository::{CharacterRepository, StoredCharacter};
 use tt_ports::repositories::chat_repository::ChatRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
@@ -71,52 +70,44 @@ impl CharacterService {
     }
 
     /// Get all characters
-    pub async fn get_all_characters(
-        &self,
-        shallow: bool,
-    ) -> Result<Vec<CharacterDto>, ApplicationError> {
+    pub async fn get_all_characters(&self) -> Result<Vec<CharacterDto>, ApplicationError> {
         tracing::debug!("Getting all characters");
-        let characters = self.repository.find_all(shallow).await?;
+        let characters = self.repository.find_all().await?;
         Ok(characters.into_iter().map(CharacterDto::from).collect())
     }
 
     /// Get a character by name
-    pub async fn get_character(&self, name: &str) -> Result<CharacterDto, ApplicationError> {
+    pub async fn get_character(&self, name: &str) -> Result<CharacterCardDto, ApplicationError> {
         tracing::debug!("Getting character: {}", name);
-        let character = self.repository.find_by_name(name).await?;
-        Ok(CharacterDto::from(character))
+        Ok(self.repository.find_by_name(name).await?.into())
     }
 
-    /// Get a serialized `CharacterDto` JSON string for IPC directly from the repository.
-    pub async fn get_character_json(&self, name: &str) -> Result<Arc<String>, ApplicationError> {
+    /// Get a pre-allocated serialized `CharacterCardDto` JSON string for IPC.
+    pub async fn get_character_json(&self, name: &str) -> Result<String, ApplicationError> {
         tracing::debug!("Getting character (json): {}", name);
-        let shared = self.repository.find_shared_by_name(name).await?;
-        let json = CharacterDto::serialize_from_ref(&shared).map_err(|error| {
+        let card = CharacterCardDto::from(self.repository.find_by_name(name).await?);
+        card.to_preallocated_json().map_err(|error| {
             ApplicationError::InternalError(format!("Failed to serialize character: {error}"))
-        })?;
-        Ok(Arc::new(json))
+        })
     }
 
     /// Create a new character
     pub async fn create_character(
         &self,
         dto: CreateCharacterDto,
-    ) -> Result<CharacterDto, ApplicationError> {
-        let created = self.create_character_card(dto, None, None).await?;
-        Ok(CharacterDto::from(created.character))
+    ) -> Result<CreateCharacterResultDto, ApplicationError> {
+        self.create_character_card(dto, None, None).await
     }
 
     /// Create a character with an avatar
     pub async fn create_with_avatar(
         &self,
         dto: CreateWithAvatarDto,
-    ) -> Result<CreateCharacterWithAvatarResultDto, ApplicationError> {
+    ) -> Result<CreateCharacterResultDto, ApplicationError> {
         let avatar_path = dto.avatar_path.as_deref().map(Path::new);
         let crop = dto.crop.map(ImageCrop::from);
-        let created = self
-            .create_character_card(dto.character, avatar_path, crop)
-            .await?;
-        Ok(CreateCharacterWithAvatarResultDto::from(created))
+        self.create_character_card(dto.character, avatar_path, crop)
+            .await
     }
 
     async fn create_character_card(
@@ -124,7 +115,7 @@ impl CharacterService {
         dto: CreateCharacterDto,
         avatar_path: Option<&Path>,
         crop: Option<ImageCrop>,
-    ) -> Result<CharacterCreateResult, ApplicationError> {
+    ) -> Result<CreateCharacterResultDto, ApplicationError> {
         let mut card = card_contract::parse_character_card_json(&dto.card_json)?;
         let name = card
             .get::<String>(&["name"])
@@ -165,10 +156,11 @@ impl CharacterService {
             .unwrap_or(&name);
         let card_json = card_contract::into_character_card_json(card);
 
-        self.repository
+        let created = self
+            .repository
             .create_with_avatar(file_name, &card_json, avatar_path, crop)
-            .await
-            .map_err(Into::into)
+            .await?;
+        Ok(created.into())
     }
 
     /// Update a character card using upstream-compatible raw card JSON semantics.
@@ -176,7 +168,7 @@ impl CharacterService {
         &self,
         name: &str,
         dto: UpdateCharacterCardDataDto,
-    ) -> Result<CharacterDto, ApplicationError> {
+    ) -> Result<(), ApplicationError> {
         tracing::debug!("Updating character card data: {}", name);
 
         let UpdateCharacterCardDataDto {
@@ -198,11 +190,8 @@ impl CharacterService {
                 error
             );
         }
-        let updated = self
-            .write_character_card(name, card, avatar_path, crop)
-            .await?;
-
-        Ok(CharacterDto::from(updated))
+        self.write_character_card(name, card, avatar_path, crop)
+            .await
     }
 
     /// Merge raw attributes into a stored character card using upstream-compatible deep merge semantics.
@@ -210,22 +199,22 @@ impl CharacterService {
         &self,
         name: &str,
         dto: MergeCharacterCardDataDto,
-    ) -> Result<CharacterDto, ApplicationError> {
+    ) -> Result<(), ApplicationError> {
         tracing::debug!("Merging character card data: {}", name);
 
         let raw_json = self.repository.read_character_card_json(name).await?;
         let mut card = card_contract::parse_character_card_json(&raw_json)?;
+        drop(raw_json);
         let update = card_contract::parse_character_card_json(&dto.update_json)?;
         card.merge_with_unset(update)
             .map_err(card_contract::invalid_character_card_json)?;
         let card_json = card_contract::into_character_card_json(card);
         card_contract::validate_character_card_schema(&card_json)?;
-        let updated = self
-            .repository
+        self.repository
             .write_character_card_json(name, &card_json, None, None)
             .await?;
 
-        Ok(CharacterDto::from(updated))
+        Ok(())
     }
 
     /// Merge raw attributes into many stored character cards using upstream-compatible bulk semantics.
@@ -377,7 +366,7 @@ impl CharacterService {
     pub async fn rename_character(
         &self,
         dto: RenameCharacterDto,
-    ) -> Result<CharacterDto, ApplicationError> {
+    ) -> Result<String, ApplicationError> {
         self.validate_character_name(&dto.new_name)?;
 
         tracing::debug!("Renaming character: {} -> {}", dto.old_name, dto.new_name);
@@ -406,7 +395,7 @@ impl CharacterService {
         // and the exact resolved target stem before committing via `rename_to_exact_stem`.
         const MAX_TARGET_STEM_RETRIES: usize = 4;
         let mut attempt = 0usize;
-        let (character, target_stem) = loop {
+        let (character_id, target_stem) = loop {
             attempt += 1;
             let resolved_target_stem = self
                 .repository
@@ -453,12 +442,12 @@ impl CharacterService {
             self.chat_history_coordinator
                 .invalidate_character(&resolved_target_stem)
                 .await;
-            let character = match self
+            let new_stem = match self
                 .repository
                 .rename_to_exact_stem(&dto.old_name, &dto.new_name, &resolved_target_stem)
                 .await
             {
-                Ok(ch) => ch,
+                Ok(stem) => stem,
                 Err(tt_domain::errors::DomainError::Conflict(_))
                     if attempt < MAX_TARGET_STEM_RETRIES
                         && self
@@ -471,20 +460,20 @@ impl CharacterService {
                 }
                 Err(err) => return Err(err.into()),
             };
-            let new_stem = character
-                .avatar
-                .strip_suffix(".png")
-                .or_else(|| character.avatar.strip_suffix(".PNG"))
-                .unwrap_or(&resolved_target_stem);
+            let revision_stem = if new_stem.is_empty() {
+                resolved_target_stem.as_str()
+            } else {
+                new_stem.as_str()
+            };
             if !frozen_old_stem.is_empty() {
                 self.host_scope_coordinator
                     .advance_scope_revision(&format!("character:{frozen_old_stem}"));
             }
-            if !new_stem.is_empty() {
+            if !revision_stem.is_empty() {
                 self.host_scope_coordinator
-                    .advance_scope_revision(&format!("character:{new_stem}"));
+                    .advance_scope_revision(&format!("character:{revision_stem}"));
             }
-            break (character, resolved_target_stem);
+            break (new_stem, resolved_target_stem);
         };
         self.chat_history_coordinator
             .invalidate_character(&dto.old_name)
@@ -496,17 +485,16 @@ impl CharacterService {
             .invalidate_character(&target_stem)
             .await;
         drop(execution_guard);
-        Ok(CharacterDto::from(character))
+        Ok(character_id)
     }
 
     /// Duplicate a character using upstream file-copy semantics.
     pub async fn duplicate_character(
         &self,
         dto: DuplicateCharacterDto,
-    ) -> Result<CharacterDto, ApplicationError> {
+    ) -> Result<String, ApplicationError> {
         tracing::debug!("Duplicating character: {}", dto.name);
-        let character = self.repository.duplicate(&dto.name).await?;
-        Ok(CharacterDto::from(character))
+        Ok(self.repository.duplicate(&dto.name).await?)
     }
 
     /// Import a character and adopt its embedded lorebook without replacing existing worlds.
@@ -538,11 +526,11 @@ impl CharacterService {
             }
             None => None,
         };
-        let character = self
+        let stored = self
             .repository
             .import_character(Path::new(&dto.file_path), dto.preserve_file_name)
             .await?;
-        Ok(self.finish_character_import(character, "").await)
+        Ok(self.finish_character_import(stored, "").await)
     }
 
     /// Replace a stored character and adopt its embedded lorebook.
@@ -604,7 +592,7 @@ impl CharacterService {
         } else {
             None
         };
-        let character = self
+        let stored = self
             .repository
             .replace_character(Path::new(&dto.file_path), &dto.name, &primary_lorebook)
             .await?;
@@ -614,16 +602,17 @@ impl CharacterService {
         }
 
         Ok(self
-            .finish_character_import(character, &primary_lorebook)
+            .finish_character_import(stored, &primary_lorebook)
             .await)
     }
 
     async fn finish_character_import(
         &self,
-        mut character: Character,
+        stored: StoredCharacter,
         previous: &str,
     ) -> ImportCharacterResultDto {
-        let lorebook = match self.adopt_embedded_lorebook(&mut character, previous).await {
+        let character = &stored.character;
+        let lorebook = match self.adopt_embedded_lorebook(&stored, previous).await {
             Ok(lorebook) => lorebook,
             Err(error) => {
                 tracing::error!(
@@ -636,8 +625,56 @@ impl CharacterService {
             }
         };
         ImportCharacterResultDto {
-            character: CharacterDto::from(character),
+            character_id: character.get_file_name(),
             lorebook,
+            agent_assets: Self::extract_character_agent_assets(&stored),
+        }
+    }
+
+    /// Reads `data.extensions.tauritavern` first and fills any missing/null `agentProfiles`
+    /// or `skills` key from top-level `extensions.tauritavern` in `card_json`, matching
+    /// per-field fallback semantics for upgraded legacy/V1 cards.
+    fn extract_character_agent_assets(stored: &StoredCharacter) -> Option<Value> {
+        let primary = stored
+            .character
+            .data
+            .extensions
+            .get("tauritavern")
+            .filter(|value| !value.is_null());
+        let needs_top_level = match primary.and_then(Value::as_object) {
+            Some(map) => {
+                map.get("agentProfiles").is_none_or(Value::is_null)
+                    || map.get("skills").is_none_or(Value::is_null)
+            }
+            None => true,
+        };
+        let top_level = if needs_top_level && stored.card_json.contains("tauritavern") {
+            JsonDocument::parse(stored.card_json.as_bytes())
+                .ok()
+                .and_then(|doc| {
+                    doc.get::<Value>(&["extensions", "tauritavern"])
+                        .ok()
+                        .flatten()
+                })
+                .filter(|value| !value.is_null())
+        } else {
+            None
+        };
+        match (primary, top_level) {
+            (Some(Value::Object(primary_map)), Some(Value::Object(top_map))) => {
+                let mut merged = primary_map.clone();
+                for key in ["agentProfiles", "skills"] {
+                    if merged.get(key).is_none_or(Value::is_null)
+                        && let Some(val) = top_map.get(key).filter(|v| !v.is_null())
+                    {
+                        merged.insert(key.to_string(), val.clone());
+                    }
+                }
+                Some(Value::Object(merged))
+            }
+            (Some(value), _) => Some(value.clone()),
+            (None, Some(value)) => Some(value),
+            (None, None) => None,
         }
     }
 
@@ -656,13 +693,16 @@ impl CharacterService {
 
         const MAX_EXPORT_CONSISTENCY_ATTEMPTS: usize = 4;
         for attempt in 0..MAX_EXPORT_CONSISTENCY_ATTEMPTS {
-            let snapshot = self
+            let mut snapshot = self
                 .repository
                 .read_character_export_snapshot(&dto.name)
                 .await?;
             let card = self
                 .build_export_card_from_raw(&dto.name, &snapshot.card_json)
                 .await?;
+            // Free the raw snapshot JSON before serializing and encoding the export PNG;
+            // a card can be hundreds of megabytes.
+            snapshot.card_json = String::new();
 
             if format == "json" {
                 match self
@@ -684,9 +724,11 @@ impl CharacterService {
                 }
             }
 
+            let card_json = card.to_string();
+            drop(card);
             match self
                 .repository
-                .export_character_png_bytes_from_snapshot(&dto.name, &snapshot, &card.to_string())
+                .export_character_png_bytes_from_snapshot(&dto.name, &snapshot, &card_json)
                 .await
             {
                 Ok(png_bytes) => {
@@ -792,6 +834,7 @@ impl CharacterService {
     ) -> Result<bool, ApplicationError> {
         let raw_json = self.repository.read_character_card_json(name).await?;
         let mut card = card_contract::parse_character_card_json(&raw_json)?;
+        drop(raw_json);
 
         if let Some(path) = filter_path
             && card
@@ -815,7 +858,7 @@ impl CharacterService {
         card: JsonDocument,
         avatar_path: Option<&Path>,
         crop: Option<ImageCrop>,
-    ) -> Result<Character, ApplicationError> {
+    ) -> Result<(), ApplicationError> {
         let card_json = card_contract::into_character_card_json(card);
 
         self.repository

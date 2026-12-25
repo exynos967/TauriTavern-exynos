@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64, write::EncoderWriter};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::fs;
@@ -867,11 +867,24 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
             .read_world_info_json(name)
             .await?
             .ok_or_else(|| DomainError::NotFound(format!("World info '{name}' not found")))?;
-        let encoded = BASE64.encode(&json_bytes);
+        let encoded_len = base64::encoded_len(json_bytes.len(), true)
+            .ok_or_else(|| DomainError::InvalidData("World info payload is too large".into()))?;
         let container = base_png.unwrap_or(MINIMAL_1X1_PNG);
-        let mut chunks = Vec::new();
-        write_text_chunk(&mut chunks, "naidata", &encoded);
-        replace_text_chunks(container, &["naidata"], &chunks)
+        let mut png = Vec::with_capacity(container.len().saturating_add(encoded_len + 24));
+        replace_text_chunks(
+            std::io::Cursor::new(container),
+            &["naidata"],
+            &mut png,
+            |output| {
+                write_text_chunk(output, "naidata", encoded_len, |output| {
+                    let mut encoder = EncoderWriter::new(output, &BASE64);
+                    std::io::Write::write_all(&mut encoder, &json_bytes)?;
+                    encoder.finish()?;
+                    Ok(())
+                })
+            },
+        )?;
+        Ok(png)
     }
 
     async fn replace_book_edges(
@@ -2405,5 +2418,50 @@ mod tests {
                 .await,
             Err(DomainError::Conflict(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_export_png_embeds_and_replaces_naidata_chunk() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+
+        let v1_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["alpha"], "content": "world-v1", "disable": false } }
+        });
+        let v2_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["beta"], "content": "world-v2", "disable": false } }
+        });
+
+        repo.write_world_info_json("LorePng", serde_json::to_vec(&v1_doc).unwrap())
+            .await
+            .expect("write v1");
+        let png_v1 = repo
+            .export_world_info_png("LorePng", None)
+            .await
+            .expect("export v1 png");
+        let decoded_v1 =
+            SqliteWorldInfoRepository::parse_world_info_png(&png_v1).expect("parse v1 png");
+        assert!(String::from_utf8(decoded_v1).unwrap().contains("world-v1"));
+
+        repo.write_world_info_json("LorePng", serde_json::to_vec(&v2_doc).unwrap())
+            .await
+            .expect("write v2");
+        let png_v2 = repo
+            .export_world_info_png("LorePng", Some(&png_v1))
+            .await
+            .expect("export v2 png replacing existing naidata");
+        let naidata_chunks = read_text_chunks_from_png(&png_v2)
+            .expect("read text chunks")
+            .into_iter()
+            .filter(|chunk| chunk.keyword.eq_ignore_ascii_case("naidata"))
+            .count();
+        assert_eq!(naidata_chunks, 1);
+        let decoded_v2 =
+            SqliteWorldInfoRepository::parse_world_info_png(&png_v2).expect("parse v2 png");
+        let decoded_v2_str = String::from_utf8(decoded_v2).unwrap();
+        assert!(decoded_v2_str.contains("world-v2"));
+        assert!(!decoded_v2_str.contains("world-v1"));
     }
 }

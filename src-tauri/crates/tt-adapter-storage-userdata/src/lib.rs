@@ -2,6 +2,7 @@ pub mod png_card_metadata;
 pub mod sqlite_migration;
 pub mod sqlite_sync_projection;
 
+mod blocking;
 mod hashing;
 mod repositories;
 mod zipkit;

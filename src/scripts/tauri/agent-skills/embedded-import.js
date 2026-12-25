@@ -123,37 +123,11 @@ export function extractPresetEmbeddedSkills(preset, source) {
 }
 
 /**
- * @param {any} character
- * @param {{ label: string; avatarFileName?: string; characterId?: string }} source
- */
-export function extractCharacterEmbeddedSkills(character, source) {
-    const embedded = character?.data?.extensions?.tauritavern?.skills
-        ?? character?.extensions?.tauritavern?.skills;
-    const label = String(source.label || character?.name || character?.data?.name || '').trim() || t`Imported character`;
-    return normalizeEmbeddedSkills(embedded, {
-        kind: 'character',
-        id: buildCharacterSkillSourceId(source.avatarFileName || source.characterId || label),
-        label,
-    });
-}
-
-/**
  * @param {unknown} apiId
  * @param {unknown} name
  */
 function buildPresetSkillSourceId(apiId, name) {
     return `preset:${requireNonEmptyString(apiId, 'apiId')}:${requireNonEmptyString(name, 'preset name')}`;
-}
-
-/**
- * @param {unknown} value
- */
-function buildCharacterSkillSourceId(value) {
-    const text = String(value ?? '');
-    const characterId = text.endsWith('.png')
-        ? characterStemFromAvatarFileName(text, 'character avatar', { required: true })
-        : requireNonEmptyString(value, 'character id');
-    return `character:${characterId}`;
 }
 
 function getSkillApi() {
@@ -444,18 +418,24 @@ export async function maybePromptForPresetEmbeddedSkills({ apiId, name, preset }
 }
 
 /**
- * @param {{ avatarFileName: string; label: string; loadCharacter: () => Promise<any> }} options
+ * @param {{ avatarFileName: string; label: string; embedded: unknown }} options
  */
-export async function maybePromptForCharacterEmbeddedSkills({ avatarFileName, label, loadCharacter }) {
+export async function maybePromptForCharacterEmbeddedSkills({ avatarFileName, label, embedded }) {
     return maybePromptForCharacterEmbeddedImport({
         getApi: getSkillApi,
         reportError: reportEmbeddedSkillError,
         avatarFileName,
         label,
-        loadCharacter,
-        extensionKey: 'skills',
+        embedded,
         reminderPrefix: 'AlertSkillCharacter',
-        extractItems: character => extractCharacterEmbeddedSkills(character, { label, avatarFileName }),
+        extractItems: () => {
+            const characterId = characterIdFromAvatarName(avatarFileName);
+            return normalizeEmbeddedSkills(embedded, {
+                kind: 'character',
+                id: `character:${characterId}`,
+                label,
+            });
+        },
         prompt: options => previewAndPromptEmbeddedSkills({
             ...options,
             targetScope: { kind: 'character', characterId: characterIdFromAvatarName(avatarFileName) },
