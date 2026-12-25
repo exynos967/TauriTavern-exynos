@@ -48,7 +48,7 @@ use macros_and_ejs::{ChatVariableSnapshots, derive_seed};
 use messages::{
     extract_moonshot_prefill_reasoning, prepare_preset_entry_fields, tool_definition_from_entry,
 };
-use preset::resolve_context_limits;
+use preset::resolve_context_limits_with_overrides;
 use types::{PromptAssemblyState, ReasoningPromptConfig, ResolvedCardFields};
 
 pub(crate) use preset::current_preset_ref;
@@ -159,7 +159,12 @@ impl ContextCompilerService {
             .prepare_chat_generation_parameters(&preset_doc, &request)
             .await?;
         let accepts_images = request.accepts_images.unwrap_or(false);
-        let context_limits = resolve_context_limits(&preset_doc, &generation_parameters);
+        let context_limits = resolve_context_limits_with_overrides(
+            &preset_doc,
+            &generation_parameters,
+            request.max_context,
+            request.max_response_tokens,
+        );
 
         // 2. Load Character (direct character chat OR speaking character in group chat) and Chat history.
         let (character, character_storage_stem) = self.load_chat_character(&request).await?;

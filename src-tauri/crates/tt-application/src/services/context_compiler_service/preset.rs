@@ -273,13 +273,22 @@ pub(super) fn resolve_context_limits(
     preset: &PresetDocument,
     params: &Map<String, Value>,
 ) -> ContextLimits {
-    let context = preset
-        .openai_max_context
+    resolve_context_limits_with_overrides(preset, params, None, None)
+}
+
+pub(super) fn resolve_context_limits_with_overrides(
+    preset: &PresetDocument,
+    params: &Map<String, Value>,
+    max_context_override: Option<usize>,
+    max_response_tokens_override: Option<usize>,
+) -> ContextLimits {
+    let context = max_context_override
         .filter(|&n| n > 0)
+        .or_else(|| preset.openai_max_context.filter(|&n| n > 0))
         .unwrap_or(DEFAULT_CONTEXT_LIMIT);
-    let response = preset
-        .openai_max_tokens
+    let response = max_response_tokens_override
         .filter(|&n| n > 0 && n < context)
+        .or_else(|| preset.openai_max_tokens.filter(|&n| n > 0 && n < context))
         .unwrap_or_else(|| DEFAULT_RESPONSE_TOKENS.min(context / 2).max(1));
     let tokenizer_model = params
         .get("model")
@@ -351,5 +360,39 @@ mod tests {
             Some("gpt-4o-mini")
         );
         assert_eq!(resolve_connection_model_id(Some("   "), &Map::new()), None);
+    }
+
+    #[test]
+    fn resolve_context_limits_with_overrides_prefers_valid_live_overrides() {
+        let preset = PresetDocument {
+            openai_max_context: Some(8_192),
+            openai_max_tokens: Some(512),
+            ..Default::default()
+        };
+        let mut params = Map::new();
+        params.insert("model".to_string(), json!("claude-sonnet-4"));
+
+        let live =
+            resolve_context_limits_with_overrides(&preset, &params, Some(32_768), Some(4_096));
+        assert_eq!(live.context, 32_768);
+        assert_eq!(live.response, 4_096);
+        assert_eq!(live.tokenizer_model, "claude-sonnet-4");
+
+        // Zero or out-of-range overrides fall back to preset values.
+        let fallback_to_preset =
+            resolve_context_limits_with_overrides(&preset, &params, Some(0), Some(8_192));
+        assert_eq!(fallback_to_preset.context, 8_192);
+        assert_eq!(fallback_to_preset.response, 512);
+
+        // When live max_context shrinks below preset.openai_max_tokens, response falls back safely.
+        let shrunk = resolve_context_limits_with_overrides(&preset, &params, Some(256), None);
+        assert_eq!(shrunk.context, 256);
+        assert_eq!(shrunk.response, 128);
+
+        // Without overrides or preset limits, defaults apply.
+        let defaults = resolve_context_limits(&PresetDocument::default(), &Map::new());
+        assert_eq!(defaults.context, DEFAULT_CONTEXT_LIMIT);
+        assert_eq!(defaults.response, DEFAULT_RESPONSE_TOKENS);
+        assert_eq!(defaults.tokenizer_model, DEFAULT_TOKENIZER_MODEL);
     }
 }

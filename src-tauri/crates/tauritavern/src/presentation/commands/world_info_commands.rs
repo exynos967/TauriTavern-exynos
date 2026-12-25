@@ -886,7 +886,7 @@ mod tests {
     use async_trait::async_trait;
     use tt_adapter_http::HttpClientPool;
     use tt_adapter_media::MediaAvatarImageProcessor;
-    use tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator;
+    use tt_adapter_prompt_template::{QuickJsPromptTemplateEvaluator, QuickJsRegexFallback};
     use tt_adapter_storage_core::sqlite::SqliteLibrary;
     use tt_adapter_storage_core::{
         SqliteChatRepository, SqliteLlmConnectionRepository, SqlitePresetRepository,
@@ -1032,11 +1032,14 @@ mod tests {
             embedding_service,
             tokenization_service.clone(),
         ));
-        let regex_service = Arc::new(RegexService::new(
-            settings_repository.clone(),
-            character_repository.clone(),
-            preset_repository.clone(),
-        ));
+        let regex_service = Arc::new(
+            RegexService::new(
+                settings_repository.clone(),
+                character_repository.clone(),
+                preset_repository.clone(),
+            )
+            .with_js_regex_fallback(Arc::new(QuickJsRegexFallback::new())),
+        );
         let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
         let prompt_template_service = Arc::new(
             PromptTemplateService::new(

@@ -19,6 +19,7 @@ import {
 import { getCodeHighlightCoordinator } from './scripts/tauri/perf/code-highlight-coordinator.js';
 import { installModalSelectionRelease } from './scripts/tauri/perf/modal-selection.js';
 import { assertRequiredChatSurfaceParticipants, ChatSurfaceMissingParticipantError } from './tauri/main/services/chat-surface/capability-gate.js';
+import { createChatScrollGestureTracker } from './tauri/main/adapters/chat-surface/chat-scroll-gesture-tracker.js';
 import { installChatSurfaceRuntime } from './tauri/main/services/chat-surface/install.js';
 import {
     initializeChatVirtualization,
@@ -84,7 +85,7 @@ import {
     importCharacterChatFromForm,
     renameCharacterChatFile,
 } from './scripts/tauri/ipc/chat-ops-ipc.js';
-import { extractErrorText } from './scripts/util/command-error-utils.js';
+import { extractErrorText, getCommandErrorMessage, isCommandCancelled } from './scripts/util/command-error-utils.js';
 import { getActiveChatSnapshot } from './tauri/main/adapters/st/active-chat-ref.js';
 import { chatCompletionSources } from './tauri/main/adapters/st/host-availability.js';
 import { extension_prompt_roles, extension_prompt_types, isWorldInfoInjection } from './scripts/extension-prompts.js';
@@ -122,6 +123,7 @@ import {
     resumeImportedCharacterAgentAssetQueue,
 } from './scripts/tauri/agent-import-postprocess.js';
 import { StagedFile } from './tauri/main/services/files/staged-file.js';
+import { isAbortError } from './tauri/main/kernel/abort-error.js';
 import { isRemoteSource } from './tauri/main/kernel/remote-source.js';
 import { buildThumbnailUrl } from './tauri/main/context/asset-path-helpers.js';
 import {
@@ -606,8 +608,8 @@ registerScriptRuntime({
     set pendingBranchStateRealignment(v) { pendingBranchStateRealignment = v; },
     get recentSwipes() { return recentSwipes; },
     set recentSwipes(v) { recentSwipes = v; },
+    get isChatScrollUserInteracting() { return isChatScrollUserInteracting; },
     get scrollLock() { return scrollLock; },
-    set scrollLock(v) { scrollLock = v; },
     get swipeState() { return swipeState; },
     set swipeState(v) { swipeState = v; },
     get swipeableMessageId() { return swipeableMessageId; },
@@ -1348,6 +1350,7 @@ let crop_data = undefined;
 let is_delete_mode = false;
 let fav_ch_checked = false;
 let scrollLock = false;
+let isChatScrollUserInteracting = false;
 export let abortStatusCheck = new AbortController();
 // Automatic status checks are UI side effects; batch connection updates suspend them until the final state is coherent.
 let connectionValidationSuspensionDepth = 0;
@@ -3309,11 +3312,23 @@ async function generateFromChatInput() {
             await newAssistantChat({ temporary: false });
         }
 
+        if (!isChatScrollUserInteracting && !power_user.waifuMode) {
+            scrollLock = false;
+            chatSurface?.resumeTailFollow?.();
+        }
+
         return await Generate(generateType, agentOptions);
     } catch (error) {
         const message = agentErrorMessage(error);
         if (routeToAgentMode || message.startsWith('agent.')) {
             toastr.error(message, t`Agent Mode`);
+        } else if (!isAbortError(error) && !isCommandCancelled(error)) {
+            const userMessage = getCommandErrorMessage(error) || extractErrorText(error);
+            toastr.error(
+                userMessage || t`Generation failed. Check logs for details.`,
+                t`Generation Failed`,
+                { preventDuplicates: true },
+            );
         }
         throw error;
     } finally {
@@ -4198,7 +4213,17 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             || identifier.startsWith('1_wi_') || identifier.startsWith('outlet_')
             || identifier.startsWith('custom_wi_')
             || (typeof entry.filter === 'function' && !await entry.filter())) continue;
-        extensionPrompts.push({ identifier, value: substituteParams(entry.value), position: entry.position, depth: entry.depth ?? 0, role: entry.role ?? 0, scan: Boolean(entry.scan) });
+        const posNum = Number(entry.position);
+        const depthNum = Number(entry.depth);
+        const roleNum = Number(entry.role);
+        extensionPrompts.push({
+            identifier,
+            value: String(substituteParams(entry.value) ?? ''),
+            position: Number.isFinite(posNum) ? Math.trunc(posNum) : 0,
+            depth: Number.isFinite(depthNum) && depthNum >= 0 ? Math.trunc(depthNum) : 0,
+            role: Number.isFinite(roleNum) && roleNum >= 0 ? Math.min(255, Math.trunc(roleNum)) : 0,
+            scan: Boolean(entry.scan),
+        });
     }
 
     // Flush pending settings, metadata, and chat writes AFTER prompt events/macro substitutions
@@ -4366,6 +4391,14 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         }
         : null;
 
+    const toOptionalInteger = (raw, minValue) => {
+        if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+        if (typeof raw === 'string' && raw.trim() === '') return null;
+        const num = Number(raw);
+        if (!Number.isFinite(num) || num < minValue) return null;
+        return Math.trunc(num);
+    };
+
     const compiled = await invoke('compile_chat_context', {
         dto: {
             chatRef,
@@ -4373,6 +4406,8 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             generationType: type || 'normal',
             userName: name1,
             presetName: frozenPresetName,
+            maxContext: toOptionalInteger(getMaxContextTokens(), 1),
+            maxResponseTokens: toOptionalInteger(getMaxResponseTokens(), 1),
             personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
             extraWorldBooks: authoritativeGlobalWorldBooks,
             extensionPrompts,
@@ -4408,7 +4443,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             reasoningSuffix: power_user.reasoning?.suffix ?? null,
             reasoningSeparator: power_user.reasoning?.separator ?? null,
             reasoningAddToPrompts: typeof power_user.reasoning?.add_to_prompts === 'boolean' ? power_user.reasoning.add_to_prompts : null,
-            reasoningMaxAdditions: Number.isFinite(Number(power_user.reasoning?.max_additions)) ? Number(power_user.reasoning.max_additions) : null,
+            reasoningMaxAdditions: toOptionalInteger(power_user.reasoning?.max_additions, 0),
         },
     });
 
@@ -9563,22 +9598,71 @@ jQuery(async function () {
     }
 
     const chatElementScroll = document.getElementById('chat');
+    let lastChatScrollTop = chatElementScroll.scrollTop;
+    let lastSeenProgrammaticScrollSeq = 0;
+    const lockChatAutoScroll = () => {
+        scrollLock = true;
+        cancelChatBottomFrame();
+    };
+    const isChatAtBottom = () => (chatElementScroll.scrollHeight - chatElementScroll.clientHeight - chatElementScroll.scrollTop) < 5;
+    const chatScrollGestures = createChatScrollGestureTracker({
+        root: chatElementScroll,
+        isAtEnd: isChatAtBottom,
+        onDisengage: lockChatAutoScroll,
+        onResumeAtEnd() {
+            if (scrollLock && !power_user.waifuMode) {
+                scrollLock = false;
+            }
+        },
+        onInteractingChange(interacting) {
+            isChatScrollUserInteracting = interacting;
+            if (interacting) {
+                cancelChatBottomFrame();
+            }
+        },
+    });
+
     const chatScrollHandler = function () {
+        const currentTop = chatElementScroll.scrollTop;
+        const prevTop = lastChatScrollTop;
+        lastChatScrollTop = currentTop;
+
+        const prog = chatSurface?.scroll?.readProgrammaticScroll?.() ?? null;
+        const isProgrammaticEcho = prog !== null
+            && prog.seq !== lastSeenProgrammaticScrollSeq
+            && prog.top !== null
+            && Math.abs(currentTop - prog.top) < 1.5;
+        if (prog !== null) {
+            lastSeenProgrammaticScrollSeq = prog.seq;
+        }
+
         if (power_user.waifuMode) {
-            scrollLock = true;
+            lockChatAutoScroll();
             return;
         }
 
-        const scrollIsAtBottom = Math.abs(chatElementScroll.scrollHeight - chatElementScroll.clientHeight - chatElementScroll.scrollTop) < 5;
-
-        // Resume autoscroll if the user scrolls to the bottom
-        if (scrollLock && scrollIsAtBottom) {
-            scrollLock = false;
+        if (isProgrammaticEcho) {
+            return;
         }
 
-        // Cancel autoscroll if the user scrolls up
-        if (!scrollLock && !scrollIsAtBottom) {
-            scrollLock = true;
+        const distanceFromBottom = Math.max(0, chatElementScroll.scrollHeight - chatElementScroll.clientHeight - currentTop);
+        const scrollIsAtBottom = distanceFromBottom < 5;
+        const scrolledUpAwayFromBottom = currentTop < prevTop - 0.5 && distanceFromBottom > 0.5;
+        const scrolledDown = currentTop > prevTop + 0.5;
+        const scrollMoved = Math.abs(currentTop - prevTop) > 0.5;
+        chatScrollGestures.recordScrollMovement({ scrolledUp: scrolledUpAwayFromBottom, scrolledDown });
+
+        // Immediately lock on any upward movement away from bottom (even within the <5px bottom zone)
+        // so queued streaming frames cannot pull the viewport back down mid-gesture, while ignoring
+        // zero-delta scroll echoes after streaming growth.
+        if (scrolledUpAwayFromBottom || (!scrollLock && !scrollIsAtBottom && scrollMoved)) {
+            lockChatAutoScroll();
+            return;
+        }
+
+        // Resume autoscroll only when scroll actively moves down to the bottom outside an upward gesture.
+        if (scrollLock && scrollIsAtBottom && !isChatScrollUserInteracting && scrolledDown) {
+            scrollLock = false;
         }
     };
     chatElementScroll.addEventListener('scroll', chatScrollHandler, { passive: true });

@@ -10,6 +10,7 @@ import {
     CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS,
     computeInitialMaterializationCandidates,
 } from '../../kernel/chat-surface/virtualization-config.js';
+import { createBoundedTailFollow } from './bounded-tail-follow.js';
 import { errorWithCause } from './fault-authority.js';
 
 /**
@@ -20,7 +21,13 @@ import { errorWithCause } from './fault-authority.js';
  *   controller: ReturnType<import('./chat-surface-controller.js').createChatSurfaceController>;
  *   domAdapter: ReturnType<import('../../adapters/chat-surface/chat-dom-adapter.js').createChatDomAdapter>;
  *   getMessages: () => any[];
- *   createVirtualAdapter: (input: { root: HTMLElement; scrollToFn: import('@tanstack/virtual-core').VirtualizerOptions<HTMLElement, HTMLElement>['scrollToFn']; onGeometryChange: (change: { scrolling: boolean; programmatic: boolean }) => void }) => ReturnType<import('../../adapters/chat-surface/tanstack-virtual-adapter.js').createTanStackVirtualAdapter>;
+ *   createVirtualAdapter: (input: {
+ *     root: HTMLElement;
+ *     scrollToFn: import('@tanstack/virtual-core').VirtualizerOptions<HTMLElement, HTMLElement>['scrollToFn'];
+ *     readProgrammaticScroll: () => Readonly<{ top: number | null; seq: number }>;
+ *     onGeometryChange: (change: { scrolling: boolean; programmatic: boolean }) => void;
+ *     onScrollOffsetChange: (change: { offset: number; previousOffset: number | null; scrolling: boolean; programmatic: boolean; atEnd: boolean; domDistanceFromEnd: number }) => void;
+ *   }) => ReturnType<import('../../adapters/chat-surface/tanstack-virtual-adapter.js').createTanStackVirtualAdapter>;
  *   onProjectionCommitted: (messageIds: readonly number[]) => void;
  *   onFault: (error: Error) => void;
  * }} deps
@@ -53,33 +60,39 @@ export function createBoundedChatSurface({
     let projectionDeferred = false;
     let runtimeSuspended = false;
     let measurementRefreshPending = false;
-    let followingTail = false;
     /** @type {number[]} */
     let runtimeDemand = [];
+    const isInteractiveState = () => !committing && state !== 'inactive' && state !== 'bootstrapping' && state !== 'jumping' && state !== 'faulted' && state !== 'disposed';
+
     const virtual = createVirtualAdapter({
         root: domAdapter.root,
         scrollToFn: controller.scroll.virtualScrollTo,
+        readProgrammaticScroll: controller.scroll.readProgrammaticScroll,
         onGeometryChange(change) {
             pendingGeometry = change;
-            if (committing || state === 'inactive' || state === 'bootstrapping' || state === 'jumping' || state === 'faulted' || state === 'disposed') {
-                return;
-            }
+            if (!isInteractiveState()) return;
             if (!change.programmatic) {
                 if (change.scrolling) state = 'gesture-scrolling';
-                followingTail = change.scrolling ? followingTail && virtual.isAtEnd() : virtual.isAtEnd();
+                tailFollow.onGeometryChangeCheck();
             }
             scheduleGeometryCommit();
         },
+        onScrollOffsetChange(change) {
+            if (isInteractiveState()) tailFollow.onScrollOffsetChange(change);
+        },
+    });
+
+    const tailFollow = createBoundedTailFollow({
+        root: domAdapter.root,
+        isActive: () => state !== 'inactive' && state !== 'disposed' && state !== 'faulted',
+        isAtEnd: () => virtual.isAtEnd(),
+        onEnabledChange: enabled => virtual.setTailFollowEnabled(enabled),
     });
 
     function assertOperational() {
-        if (state === 'disposed') {
-            throw new Error('Bounded ChatSurface is disposed');
-        }
+        if (state === 'disposed') throw new Error('Bounded ChatSurface is disposed');
         const fault = controller.getFault();
-        if (fault) {
-            throw errorWithCause('Bounded ChatSurface is faulted', fault);
-        }
+        if (fault) throw errorWithCause('Bounded ChatSurface is faulted', fault);
     }
 
     /** @param {Error} error */
@@ -91,17 +104,12 @@ export function createBoundedChatSurface({
             scheduledCommit = null;
         }
         domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
-        if (wasActive) {
-            onFault(error);
-        }
+        if (wasActive) onFault(error);
     }
 
     const unsubscribeFault = controller.subscribeFault(acceptControllerFault);
-
     /** @param {unknown} error */
-    function fail(error) {
-        return controller.fault(error);
-    }
+    const fail = error => controller.fault(error);
 
     /** @param {ReturnType<typeof virtual.geometry>} geometry */
     function layoutFromGeometry(geometry) {
@@ -201,7 +209,7 @@ export function createBoundedChatSurface({
     }
 
     function commitMeasurementRefresh() {
-        const anchor = captureMeasurementAnchor(virtual.geometry(), followingTail);
+        const anchor = captureMeasurementAnchor(virtual.geometry(), tailFollow.canAutoScroll());
         virtual.invalidateMeasurements();
         if (!anchor) {
             commitCurrentGeometry();
@@ -223,7 +231,7 @@ export function createBoundedChatSurface({
             commitCurrentGeometry({ skipUnchanged: true, onlyUnmeasured: true });
             restore();
         }
-        followingTail = anchor.atEnd;
+        tailFollow.finishMeasurementRefresh(anchor.atEnd);
         pendingGeometry = null;
     }
 
@@ -254,7 +262,7 @@ export function createBoundedChatSurface({
                     commitMeasurementRefresh();
                 } else {
                     commitCurrentGeometry({ skipUnchanged: true, onlyUnmeasured: true });
-                    if (followingTail) virtual.scrollToEnd();
+                    if (tailFollow.canAutoScroll()) virtual.scrollToEnd();
                 }
                 state = 'settled';
             } catch (error) {
@@ -287,10 +295,10 @@ export function createBoundedChatSurface({
             committing = true;
             commitStructure({ messages, materializeOptionsByMessageId });
             virtual.scrollToEnd();
-            followingTail = true;
+            tailFollow.setFollowing(true);
             virtual.setMode('normal');
             commitCurrentGeometry({ materializeOptionsByMessageId, onlyUnmeasured: true, skipMetricsRefresh: true });
-            if (followingTail) virtual.scrollToEnd();
+            if (tailFollow.canAutoScroll()) virtual.scrollToEnd();
             commitCurrentGeometry({ materializeOptionsByMessageId, skipUnchanged: true, onlyUnmeasured: true, skipMetricsRefresh: true });
             pendingGeometry = null;
             domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
@@ -315,7 +323,7 @@ export function createBoundedChatSurface({
             committing = true;
             virtual.setMode('normal');
             commitStructure(options, wasGestureScrolling);
-            if (followingTail && !wasGestureScrolling) virtual.scrollToEnd();
+            if (tailFollow.canAutoScroll() && !wasGestureScrolling) virtual.scrollToEnd();
             if (wasGestureScrolling) {
                 pendingGeometry = pendingBeforeStructure;
             }
@@ -364,7 +372,7 @@ export function createBoundedChatSurface({
                 throw new Error(`Bounded ChatSurface jump target ${messageId} is outside the viewport`);
             }
             pendingGeometry = null;
-            followingTail = virtual.isAtEnd();
+            tailFollow.setFollowing(virtual.isAtEnd());
             state = 'settled';
             return element;
         } catch (error) {
@@ -396,7 +404,7 @@ export function createBoundedChatSurface({
             projectionHeld = false;
             projectionDeferred = false;
             measurementRefreshPending = false;
-            followingTail = false;
+            tailFollow.reset();
             state = 'inactive';
         } finally {
             committing = false;
@@ -456,7 +464,7 @@ export function createBoundedChatSurface({
             geometry: state === 'inactive' || state === 'disposed' ? null : virtual.geometry(),
             runtimeDemand: Object.freeze(runtimeDemand.slice()),
             runtimeSuspended,
-            followingTail,
+            followingTail: tailFollow.isFollowing(),
             projectionHeld,
             projectionDeferred,
             fault: controller.getFault(),
@@ -464,13 +472,10 @@ export function createBoundedChatSurface({
     }
 
     function dispose() {
-        if (state === 'disposed') {
-            return;
-        }
+        if (state === 'disposed') return;
         runtimeSuspended = false;
-        if (state !== 'inactive') {
-            resetEpoch();
-        }
+        if (state !== 'inactive') resetEpoch();
+        tailFollow.dispose();
         virtual.dispose();
         unsubscribeFault();
         state = 'disposed';
@@ -483,6 +488,7 @@ export function createBoundedChatSurface({
         jumpToMessage,
         resetEpoch,
         refreshLayoutMetrics,
+        resumeTailFollow: () => { if (state !== 'inactive' && state !== 'disposed' && state !== 'faulted') tailFollow.setFollowing(true); },
         setProjectionHeld,
         setRuntimeAdmissionSuspended,
         snapshot,

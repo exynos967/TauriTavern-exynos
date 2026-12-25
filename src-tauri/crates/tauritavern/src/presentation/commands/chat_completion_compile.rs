@@ -113,6 +113,10 @@ pub struct CompileChatContextDto {
     pub reasoning_add_to_prompts: Option<bool>,
     #[serde(default)]
     pub reasoning_max_additions: Option<usize>,
+    #[serde(default)]
+    pub max_context: Option<usize>,
+    #[serde(default)]
+    pub max_response_tokens: Option<usize>,
 }
 
 fn default_generation_type() -> String {
@@ -184,6 +188,8 @@ pub(crate) fn into_compile_request(
         reasoning_separator: dto.reasoning_separator,
         reasoning_add_to_prompts: dto.reasoning_add_to_prompts,
         reasoning_max_additions: dto.reasoning_max_additions,
+        max_context: dto.max_context,
+        max_response_tokens: dto.max_response_tokens,
     }
 }
 
@@ -235,6 +241,7 @@ pub(crate) async fn commit_compiled_context_state_and_scopes(
         .runtime
         .compiled_turn_coordinator
         .commit_compiled_context_state_and_scopes(stable_chat_id, preview, compiled)
-        .await?;
+        .await
+        .map_err(map_command_error("Failed to commit compiled chat context"))?;
     Ok((outcome.state_commit, outcome.committed_scopes))
 }

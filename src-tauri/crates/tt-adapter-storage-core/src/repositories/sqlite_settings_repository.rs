@@ -1593,6 +1593,19 @@ impl SettingsRepository for SqliteSettingsRepository {
                             now,
                         )?;
                     } else {
+                        if !stored[idx].is_empty()
+                            && let Ok(mut existing) = JsonDocument::parse(&stored[idx])
+                        {
+                            existing
+                                .merge(std::mem::take(&mut split_sections[idx]))
+                                .map_err(|e| {
+                                    DomainError::InvalidData(format!(
+                                        "Invalid settings section {}: {e}",
+                                        SECTION_KEYS[idx]
+                                    ))
+                                })?;
+                            split_sections[idx] = existing;
+                        }
                         let bytes = split_sections[idx].to_vec();
                         Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &bytes, now)?;
                         texts[idx] = bytes;
@@ -3589,5 +3602,304 @@ mod tests {
         repo.store_cached_user_settings(epoch_v1, &first);
         let after_stale = repo.load_shared_user_settings().await.expect("still v2");
         assert!(Arc::ptr_eq(&v2, &after_stale));
+    }
+
+    #[tokio::test]
+    async fn partial_legacy_fields_in_core_merge_without_wiping_existing_presets_section() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let presets_raw = r#"{
+            "oai_settings": {
+                "custom_url": "https://custom-relay.example/v1",
+                "chat_completion_source": "custom",
+                "custom_model": "gpt-4o"
+            },
+            "extension_settings": {
+                "connectionManager": {
+                    "selectedProfile": "old-prof",
+                    "selectedItem": "keep-item"
+                }
+            }
+        }"#;
+        let core_raw = r#"{
+            "main_api": "openai",
+            "extension_settings": {
+                "connectionManager": {
+                    "selectedProfile": "prof-1"
+                },
+                "disabledExtensions": []
+            }
+        }"#;
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('presets', ?1, ?2, 100), ('core', ?3, ?4, 100)",
+                    params![
+                        presets_raw,
+                        sha256_hex(presets_raw.as_bytes()),
+                        core_raw,
+                        sha256_hex(core_raw.as_bytes()),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("seed presets and partial legacy core", e))?;
+                Ok(())
+            })
+            .expect("seed sections");
+
+        let repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            temp.path().join("default-user"),
+            JsonDocument::parse(b"{}").unwrap(),
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        let loaded = repo.load_user_settings().await.expect("load user settings");
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "custom_url"])
+                .unwrap()
+                .as_deref(),
+            Some("https://custom-relay.example/v1")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "chat_completion_source"])
+                .unwrap()
+                .as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "custom_model"])
+                .unwrap()
+                .as_deref(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["main_api"])
+                .unwrap()
+                .as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["extension_settings", "connectionManager", "selectedProfile"])
+                .unwrap()
+                .as_deref(),
+            Some("prof-1")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["extension_settings", "connectionManager", "selectedItem"])
+                .unwrap()
+                .as_deref(),
+            Some("keep-item")
+        );
+
+        let (persisted_core_raw, persisted_presets_raw) = library
+            .with_read(|conn| {
+                let core: String = conn
+                    .query_row(
+                        "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated core", e))?;
+                let presets: String = conn
+                    .query_row(
+                        "SELECT raw_json FROM settings_sections WHERE section = 'presets'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated presets", e))?;
+                Ok((core, presets))
+            })
+            .expect("read persisted sections");
+
+        let persisted_core = JsonDocument::parse(persisted_core_raw.as_bytes()).unwrap();
+        assert!(persisted_core.get_raw("main_api").is_none());
+        assert_eq!(
+            persisted_core
+                .get::<String>(&["extension_settings", "connectionManager", "selectedProfile"])
+                .unwrap(),
+            None
+        );
+        assert!(
+            UserSettingsSections::split(persisted_core)
+                .unwrap()
+                .presets
+                .is_empty()
+        );
+
+        let persisted_presets = JsonDocument::parse(persisted_presets_raw.as_bytes()).unwrap();
+        assert_eq!(
+            persisted_presets
+                .get::<String>(&["oai_settings", "custom_url"])
+                .unwrap()
+                .as_deref(),
+            Some("https://custom-relay.example/v1")
+        );
+        assert_eq!(
+            persisted_presets
+                .get::<String>(&["extension_settings", "connectionManager", "selectedProfile"])
+                .unwrap()
+                .as_deref(),
+            Some("prof-1")
+        );
+
+        // Subsequent reads stay on the clean read-only path with migrated fields preserved.
+        repo.clear_user_settings_cache();
+        let epoch_after_migration = library.mutation_epoch();
+        let reloaded = repo
+            .load_user_settings()
+            .await
+            .expect("subsequent read after migration");
+        assert_eq!(library.mutation_epoch(), epoch_after_migration);
+        assert_eq!(
+            reloaded
+                .settings
+                .get::<String>(&["oai_settings", "custom_url"])
+                .unwrap()
+                .as_deref(),
+            Some("https://custom-relay.example/v1")
+        );
+        assert_eq!(
+            reloaded
+                .settings
+                .get::<String>(&["oai_settings", "chat_completion_source"])
+                .unwrap()
+                .as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            reloaded
+                .settings
+                .get::<String>(&["extension_settings", "connectionManager", "selectedProfile"])
+                .unwrap()
+                .as_deref(),
+            Some("prof-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_flat_core_fields_override_existing_presets_while_preserving_unmentioned_keys() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let presets_raw = r#"{
+            "amount_gen": 512,
+            "oai_settings": {
+                "custom_url": "https://old-relay.example/v1",
+                "chat_completion_source": "custom",
+                "custom_model": "gpt-4o",
+                "reverse_proxy": "https://keep-proxy.example/v1"
+            }
+        }"#;
+        let core_raw = r#"{
+            "main_api": "openai",
+            "oai_settings": {
+                "custom_url": "https://flat-override.example/v1",
+                "chat_completion_source": "custom"
+            },
+            "extension_settings": {
+                "disabledExtensions": []
+            }
+        }"#;
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('presets', ?1, ?2, 100), ('core', ?3, ?4, 100)",
+                    params![
+                        presets_raw,
+                        sha256_hex(presets_raw.as_bytes()),
+                        core_raw,
+                        sha256_hex(core_raw.as_bytes()),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("seed presets and legacy flat core", e))?;
+                Ok(())
+            })
+            .expect("seed sections");
+
+        let repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            temp.path().join("default-user"),
+            JsonDocument::parse(b"{}").unwrap(),
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        let loaded = repo.load_user_settings().await.expect("load user settings");
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "custom_url"])
+                .unwrap()
+                .as_deref(),
+            Some("https://flat-override.example/v1")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "chat_completion_source"])
+                .unwrap()
+                .as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "custom_model"])
+                .unwrap()
+                .as_deref(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["oai_settings", "reverse_proxy"])
+                .unwrap()
+                .as_deref(),
+            Some("https://keep-proxy.example/v1")
+        );
+        assert_eq!(
+            loaded.settings.get::<i64>(&["amount_gen"]).unwrap(),
+            Some(512)
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .get::<String>(&["main_api"])
+                .unwrap()
+                .as_deref(),
+            Some("openai")
+        );
+
+        let persisted_core_raw = library
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| map_sqlite_error("read migrated core", e))
+            })
+            .expect("read persisted core");
+        let persisted_core = JsonDocument::parse(persisted_core_raw.as_bytes()).unwrap();
+        assert!(persisted_core.get_raw("oai_settings").is_none());
+        assert!(persisted_core.get_raw("main_api").is_none());
     }
 }

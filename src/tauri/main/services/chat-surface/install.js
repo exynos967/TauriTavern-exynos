@@ -321,6 +321,11 @@ export function installChatSurfaceRuntime({
         render,
         rerenderMessage,
         resetEpoch,
+        resumeTailFollow: () => {
+            if (isBoundedView() && bounded.snapshot().state !== 'inactive') {
+                bounded.resumeTailFollow();
+            }
+        },
         scroll: activeController.scroll,
         setProjectionHeld,
         setRuntimeAdmissionSuspended,

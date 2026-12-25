@@ -20,7 +20,9 @@ use tt_domain::models::preset::{
     INJECTION_POSITION_ATTACH_EXISTING, PROMPT_ROLE_TOOL_DEFINITION, PresetDocument,
     PresetPromptEntry,
 };
-use tt_domain::models::regex_script::{RegexExecutionOptions, RegexPlacement, RegexScript};
+use tt_domain::models::regex_script::{
+    JsRegexFallback, RegexExecutionOptions, RegexPlacement, RegexScript,
+};
 use tt_domain::models::tool::{ToolArguments, ToolId, ToolInvocation};
 
 use super::ContextCompilerService;
@@ -45,6 +47,7 @@ struct HistoryRenderOptions<'a> {
     reasoning_cfg: &'a ReasoningPromptConfig,
     macros: &'a MacroEngine,
     regex_scripts: &'a [RegexScript],
+    js_regex_fallback: Option<&'a dyn JsRegexFallback>,
 }
 
 impl ContextCompilerService {
@@ -140,6 +143,7 @@ impl ContextCompilerService {
         }
 
         // 3. Precompute PromptReasoning overlays (reverse scan, newest -> oldest).
+        let js_regex_fallback = self.regex_service.js_regex_fallback();
         let reasoning_overlays = compute_reasoning_overlays(
             &filtered,
             is_group,
@@ -148,6 +152,7 @@ impl ContextCompilerService {
             reasoning_cfg,
             &history_macros,
             regex_scripts,
+            js_regex_fallback,
         )?;
 
         let render_opts = HistoryRenderOptions {
@@ -159,6 +164,7 @@ impl ContextCompilerService {
             reasoning_cfg,
             macros: &history_macros,
             regex_scripts,
+            js_regex_fallback,
         };
 
         // 4. Convert retained records into `AgentModelMessage`s (handling legacy `tool_invocations`).
@@ -1088,6 +1094,7 @@ fn strip_old_tool_turns(filtered: Vec<(usize, &Value)>) -> Vec<(usize, &Value)> 
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_reasoning_overlays(
     filtered: &[(usize, &Value)],
     is_group: bool,
@@ -1096,6 +1103,7 @@ fn compute_reasoning_overlays(
     cfg: &ReasoningPromptConfig,
     macros: &MacroEngine,
     regex_scripts: &[RegexScript],
+    js_regex_fallback: Option<&dyn JsRegexFallback>,
 ) -> Result<HashMap<usize, (String, bool)>, ApplicationError> {
     let mut overlays = HashMap::new();
     if filtered.is_empty() {
@@ -1143,7 +1151,7 @@ fn compute_reasoning_overlays(
 
         if !raw_reasoning.is_empty() && raw_reasoning != REASONING_PLACEHOLDER {
             let depth = (total - 1 - pos) as i32 - i32::from(is_continue);
-            let regexed = RegexService::apply_preloaded_scripts(
+            let regexed = RegexService::apply_preloaded_scripts_with_fallback(
                 regex_scripts,
                 raw_reasoning,
                 RegexExecutionOptions {
@@ -1154,6 +1162,7 @@ fn compute_reasoning_overlays(
                     depth: Some(depth),
                 },
                 Some(macros),
+                js_regex_fallback,
             )?;
             if !regexed.is_empty() && regexed != REASONING_PLACEHOLDER {
                 overlays.insert(pos, (regexed, is_prefix));
@@ -1602,7 +1611,7 @@ fn convert_chat_record_to_model_message(
     };
 
     let mut rendered_mes = if let Some(placement) = placement {
-        RegexService::apply_preloaded_scripts(
+        RegexService::apply_preloaded_scripts_with_fallback(
             regex_scripts,
             &macro_rendered,
             RegexExecutionOptions {
@@ -1613,6 +1622,7 @@ fn convert_chat_record_to_model_message(
                 depth: Some(depth),
             },
             Some(macros),
+            opts.js_regex_fallback,
         )?
     } else {
         macro_rendered
@@ -2204,6 +2214,7 @@ mod tests {
             reasoning_cfg: &cfg,
             macros: &macros,
             regex_scripts: &[],
+            js_regex_fallback: None,
         };
 
         let assistant_record = json!({
@@ -2423,6 +2434,7 @@ mod tests {
             reasoning_cfg: &cfg,
             macros: &macros,
             regex_scripts: &[],
+            js_regex_fallback: None,
         };
         let comp_msg =
             convert_chat_record_to_model_message(&msg, 0, 0, Some(&overlay), &completion_opts)

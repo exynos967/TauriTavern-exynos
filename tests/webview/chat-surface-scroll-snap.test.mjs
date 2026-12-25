@@ -300,3 +300,171 @@ test('upward scroll within the same visible range after a programmatic scroll du
         style.remove();
     }
 });
+
+test('bounded chat stops tail snapping immediately on upward wheel or touch swipe during streaming growth and resumes at bottom', async () => {
+    const messages = Array.from({ length: 12 }, (_, id) => ({ mes: `msg-${id}`, height: id === 11 ? 900 : 250 }));
+    const style = document.createElement('style');
+    style.textContent = '#chat[data-tt-chat-surface="bounded"] > tt-chat-spacer { display: block; flex-shrink: 0; }';
+    document.head.append(style);
+    const root = document.createElement('div');
+    root.id = 'chat';
+    root.style.cssText = 'width: 800px; height: 700px; overflow-y: scroll';
+    document.body.append(root);
+
+    const domAdapter = createChatDomAdapter({
+        root,
+        guardUnauthorizedMutations: false,
+        onUnauthorizedMutation(error) { throw error; },
+    });
+    const scrollAdapter = createChatScrollAdapter(root);
+    const controller = createChatSurfaceController({
+        getMessages: () => messages,
+        materializeMessage({ message, messageId }) {
+            const element = document.createElement('div');
+            element.className = 'mes';
+            element.setAttribute('mesid', String(messageId));
+            element.style.height = `${message.height}px`;
+            element.innerHTML = '<div class="mes_text"></div>';
+            element.firstElementChild.textContent = message.mes;
+            return element;
+        },
+        domAdapter,
+        scrollAdapter,
+        participantRegistry: createChatSurfaceParticipantRegistry(),
+    });
+    const bounded = createBoundedChatSurface({
+        controller,
+        domAdapter,
+        getMessages: () => messages,
+        createVirtualAdapter: options => createTanStackVirtualAdapter({
+            ...options,
+            virtualCore: libs,
+        }),
+        onProjectionCommitted() {},
+        onFault(error) { throw error; },
+    });
+
+    const settleFrames = async () => {
+        for (let i = 0; i < 4; i++) await nextFrame();
+    };
+    const distanceFromBottom = () => (root.scrollHeight - root.clientHeight) - root.scrollTop;
+    const dispatchTouch = (type, clientY, activeCount) => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'touches', {
+            value: activeCount > 0 ? [{ clientY }] : [],
+        });
+        root.dispatchEvent(event);
+    };
+
+    try {
+        controller.configureRuntimeAdmission({ mode: 'managed' });
+        bounded.open({ messages });
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+        const tailEl = controller.getMessageElement(11);
+        const initialBottom = root.scrollTop;
+
+        // 1. Upward wheel BEFORE native scroll event arrives: streaming tail growth must NOT pull viewport down.
+        root.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true, cancelable: true }));
+        expect(bounded.snapshot().followingTail).toBe(false);
+        tailEl.style.height = '1200px';
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(Math.abs(root.scrollTop - initialBottom)).toBeLessThan(2);
+
+        // User scrolls upward 200px; continued tail growth keeps scrollTop pinned to reading position.
+        const readingPos = Math.max(0, initialBottom - 200);
+        root.scrollTop = readingPos;
+        root.dispatchEvent(new Event('scroll'));
+        tailEl.style.height = '1500px';
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(Math.abs(root.scrollTop - readingPos)).toBeLessThan(2);
+
+        // 2. User scrolls back down to the bottom: followingTail resumes cleanly.
+        root.scrollTop = root.scrollHeight - root.clientHeight;
+        root.dispatchEvent(new Event('scroll'));
+        root.dispatchEvent(new Event('scrollend'));
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+        expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+
+        // 3. Touch hold + downward finger drag (scrolling chat UP) during streaming growth must NOT snap back.
+        const beforeTouchTop = root.scrollTop;
+        dispatchTouch('touchstart', 400, 1);
+        // Even before moving finger, streaming growth during touch hold must not hijack scrollTop.
+        tailEl.style.height = '1700px';
+        await settleFrames();
+        expect(Math.abs(root.scrollTop - beforeTouchTop)).toBeLessThan(2);
+
+        // Finger drags downward by +20px (scrolling chat upward), even with tiny <5px scrollTop movement.
+        dispatchTouch('touchmove', 420, 1);
+        const tinyUpPos = Math.max(0, beforeTouchTop - 3);
+        root.scrollTop = tinyUpPos;
+        root.dispatchEvent(new Event('scroll'));
+        tailEl.style.height = '1950px';
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(Math.abs(root.scrollTop - tinyUpPos)).toBeLessThan(2);
+
+        // Lifting finger after upward drag keeps followingTail disengaged during further streaming growth.
+        dispatchTouch('touchend', 420, 0);
+        tailEl.style.height = '2200px';
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(Math.abs(root.scrollTop - tinyUpPos)).toBeLessThan(2);
+
+        // 4. Touch swipe back down to bottom and release resumes followingTail.
+        dispatchTouch('touchstart', 420, 1);
+        dispatchTouch('touchmove', 300, 1);
+        root.scrollTop = root.scrollHeight - root.clientHeight;
+        root.dispatchEvent(new Event('scroll'));
+        dispatchTouch('touchend', 300, 0);
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+        expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+
+        // 5. Programmatic setTop write followed by upward wheel before async scroll event fires
+        //    must NOT resurrect followingTail, and programmatic writes keep state settled.
+        tailEl.style.height = '2400px';
+        scrollAdapter.setTop(root.scrollHeight);
+        root.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true, cancelable: true }));
+        root.dispatchEvent(new Event('scroll'));
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(bounded.snapshot().state).toBe('settled');
+
+        // 6. Plain tap at bottom does NOT unlock auto-follow, while wheeling down at bottom resumes it,
+        //    and tail shrink clamping scrollTop upward keeps followingTail=true.
+        dispatchTouch('touchstart', 300, 1);
+        dispatchTouch('touchend', 300, 0);
+        expect(bounded.snapshot().followingTail).toBe(false);
+
+        root.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, bubbles: true, cancelable: true }));
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+
+        // Shrink tail (reasoning auto-collapse / MVU strip) and dispatch scroll BEFORE ResizeObserver.
+        tailEl.style.height = '900px';
+        root.dispatchEvent(new Event('scroll'));
+        expect(bounded.snapshot().followingTail).toBe(true);
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+        expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+
+        // Upward wheel inside a scrollable nested code block does NOT disengage chat followingTail.
+        const nestedScroller = document.createElement('div');
+        nestedScroller.style.cssText = 'height: 80px; overflow-y: auto;';
+        nestedScroller.innerHTML = '<div style="height: 300px;">code</div>';
+        tailEl.appendChild(nestedScroller);
+        nestedScroller.scrollTop = 100;
+        nestedScroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, bubbles: true, cancelable: true }));
+        expect(bounded.snapshot().followingTail).toBe(true);
+        nestedScroller.remove();
+    } finally {
+        bounded.dispose();
+        domAdapter.dispose();
+        root.remove();
+        style.remove();
+    }
+});

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::preset::PresetType;
 use tt_domain::models::regex_script::{
-    RegexExecutionOptions, RegexScript, RegexScriptScope, apply_regex_scripts,
+    JsRegexFallback, RegexExecutionOptions, RegexScript, RegexScriptScope,
+    apply_regex_scripts_with_fallback,
 };
 use tt_ports::repositories::character_repository::CharacterRepository;
 use tt_ports::repositories::preset_repository::PresetRepository;
@@ -31,6 +32,7 @@ pub struct RegexService {
     settings_repository: Arc<dyn SettingsRepository>,
     character_repository: Arc<dyn CharacterRepository>,
     preset_repository: Arc<dyn PresetRepository>,
+    js_regex_fallback: Option<Arc<dyn JsRegexFallback>>,
 }
 
 impl RegexService {
@@ -43,7 +45,17 @@ impl RegexService {
             settings_repository,
             character_repository,
             preset_repository,
+            js_regex_fallback: None,
         }
+    }
+
+    pub fn with_js_regex_fallback(mut self, js_regex_fallback: Arc<dyn JsRegexFallback>) -> Self {
+        self.js_regex_fallback = Some(js_regex_fallback);
+        self
+    }
+
+    pub fn js_regex_fallback(&self) -> Option<&dyn JsRegexFallback> {
+        self.js_regex_fallback.as_deref()
     }
 
     /// Checks SillyTavern's authoritative `extension_settings.character_allowed_regex` allowlist
@@ -220,6 +232,23 @@ impl RegexService {
         Ok(out)
     }
 
+    /// Fast synchronous entry using this service's configured JS regex fallback (if any).
+    pub fn apply_scripts(
+        &self,
+        scripts: &[RegexScript],
+        text: &str,
+        options: RegexExecutionOptions,
+        macros: Option<&MacroEngine>,
+    ) -> Result<String, ApplicationError> {
+        Self::apply_preloaded_scripts_with_fallback(
+            scripts,
+            text,
+            options,
+            macros,
+            self.js_regex_fallback.as_deref(),
+        )
+    }
+
     /// Fast synchronous entry for `ContextCompilerService` using scripts loaded once per compile.
     pub fn apply_preloaded_scripts(
         scripts: &[RegexScript],
@@ -227,10 +256,22 @@ impl RegexService {
         options: RegexExecutionOptions,
         macros: Option<&MacroEngine>,
     ) -> Result<String, ApplicationError> {
+        Self::apply_preloaded_scripts_with_fallback(scripts, text, options, macros, None)
+    }
+
+    /// Applies preloaded scripts with an optional ECMAScript regex fallback engine.
+    pub fn apply_preloaded_scripts_with_fallback(
+        scripts: &[RegexScript],
+        text: &str,
+        options: RegexExecutionOptions,
+        macros: Option<&MacroEngine>,
+        js_fallback: Option<&dyn JsRegexFallback>,
+    ) -> Result<String, ApplicationError> {
         if scripts.is_empty() || text.is_empty() {
             return Ok(text.to_string());
         }
-        apply_regex_scripts(scripts, text, options, macros).map_err(ApplicationError::from)
+        apply_regex_scripts_with_fallback(scripts, text, options, macros, js_fallback)
+            .map_err(ApplicationError::from)
     }
 }
 

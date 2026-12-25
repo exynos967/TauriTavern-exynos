@@ -1,6 +1,7 @@
 // @ts-check
 
 import { invoke } from '../../../../tauri-bridge.js';
+import { extractErrorText } from '../../../../scripts/util/command-error-utils.js';
 import { trimFrontendLogEntriesInPlace } from './frontend-log-retention.js';
 
 const CONSOLE_CAPTURE_STORAGE_KEY = 'tt:devConsoleCapture';
@@ -352,32 +353,34 @@ async function flushPending() {
     }
 }
 
+/** @param {unknown} value */
+function formatCapturedErrorValue(value) {
+    if (value && typeof value === 'object') {
+        const obj = /** @type {any} */ (value);
+        if (typeof obj.stack === 'string' && obj.stack) return obj.stack;
+        if (typeof obj.message === 'string' && obj.message) return obj.message;
+        try {
+            const extracted = extractErrorText(value);
+            if (extracted && extracted !== '[object Object]') return extracted;
+        } catch {
+            // Fall through to structured preview if host i18n or formatting fails.
+        }
+        return formatConsoleArgPreview(value, MAX_MESSAGE_CHARS);
+    }
+    return String(value);
+}
+
 function captureWindowErrors() {
     globalThis.addEventListener('error', (event) => {
         const message = String(event?.message || 'Unknown error');
-        const errorStack = event?.error && typeof event.error === 'object' ? event.error.stack : null;
-        const errorMessage = event?.error && typeof event.error === 'object' ? event.error.message : null;
-        const details = typeof errorStack === 'string'
-            ? `\n${errorStack}`
-            : typeof errorMessage === 'string'
-                ? `\n${errorMessage}`
-                : '';
+        const detail = event?.error && typeof event.error === 'object' ? formatCapturedErrorValue(event.error) : '';
+        const details = detail ? `\n${detail}` : '';
         push('error', `${message}${details}`, detectLogTargetFromError(event?.error));
     });
 
     globalThis.addEventListener('unhandledrejection', (event) => {
         const reason = event?.reason;
-        const stack = reason && typeof reason === 'object' ? reason.stack : null;
-        const message = reason && typeof reason === 'object' ? reason.message : null;
-        if (typeof stack === 'string' && stack) {
-            push('error', `Unhandled rejection: ${stack}`, detectLogTargetFromError(reason));
-            return;
-        }
-        if (typeof message === 'string' && message) {
-            push('error', `Unhandled rejection: ${message}`, detectLogTargetFromError(reason));
-            return;
-        }
-        push('error', `Unhandled rejection: ${String(reason)}`, detectLogTargetFromError(reason));
+        push('error', `Unhandled rejection: ${formatCapturedErrorValue(reason)}`, detectLogTargetFromError(reason));
     });
 }
 

@@ -165,6 +165,10 @@ pub struct CompileChatContextInput {
     pub reasoning_separator: Option<String>,
     pub reasoning_add_to_prompts: Option<bool>,
     pub reasoning_max_additions: Option<usize>,
+    /// Optional live context token limit override (takes precedence over `preset.openai_max_context`).
+    pub max_context: Option<usize>,
+    /// Optional live response token limit override (takes precedence over `preset.openai_max_tokens`).
+    pub max_response_tokens: Option<usize>,
 }
 
 impl Default for CompileChatContextInput {
@@ -220,6 +224,8 @@ impl Default for CompileChatContextInput {
             reasoning_separator: None,
             reasoning_add_to_prompts: None,
             reasoning_max_additions: None,
+            max_context: None,
+            max_response_tokens: None,
         }
     }
 }

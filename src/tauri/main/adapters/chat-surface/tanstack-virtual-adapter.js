@@ -7,65 +7,15 @@ import {
     CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX,
     CHAT_VIRTUAL_SCROLL_RESET_DELAY_MS,
 } from '../../kernel/chat-surface/virtualization-config.js';
-
-/** @param {unknown} value @param {string} label */
-function requirePixelValue(value, label) {
-    const number = Number.parseFloat(String(value ?? '0'));
-    if (!Number.isFinite(number) || number < 0) {
-        throw new Error(`Chat virtualizer ${label} must be a non-negative pixel value`);
-    }
-    return number;
-}
-
-/** @param {HTMLElement} root */
-function readLayoutMetrics(root) {
-    const style = getComputedStyle(root);
-    return Object.freeze({
-        paddingStart: requirePixelValue(style.paddingBlockStart || style.paddingTop, 'padding start'),
-        paddingEnd: requirePixelValue(style.paddingBlockEnd || style.paddingBottom, 'padding end'),
-        gap: style.rowGap === 'normal' ? 0 : requirePixelValue(style.rowGap, 'row gap'),
-    });
-}
-
-/** @param {HTMLElement} element */
-function hasInlineBlockMargin(element) {
-    const s = element.style;
-    return Boolean(s.margin || s.marginTop || s.marginBottom || s.marginBlock || s.marginBlockStart || s.marginBlockEnd);
-}
-
-/** @param {HTMLElement} element */
-function readMessageMargin(element) {
-    const style = getComputedStyle(element);
-    return requirePixelValue(style.marginBlockStart || style.marginTop, 'message margin start')
-        + requirePixelValue(style.marginBlockEnd || style.marginBottom, 'message margin end');
-}
-
-/** @param {number} value @param {number} min @param {number} max */
-function clamp(value, min, max) {
-    return Math.min(Math.max(value, min), max);
-}
-
-/** @param {number} count @param {number} center @param {number} maxItems */
-function windowAround(count, center, maxItems) {
-    if (count === 0) return [];
-    const length = Math.min(count, maxItems);
-    const start = clamp(center - Math.floor(length / 2), 0, count - length);
-    return Array.from({ length }, (_value, offset) => start + offset);
-}
-
-/** @param {{ startIndex: number; endIndex: number; overscan: number; count: number }} range @param {number} maxItems @param {(range: any) => number[]} extract */
-function cappedViewportRange(range, maxItems, extract) {
-    const extracted = extract(range);
-    if (extracted.length <= maxItems) return extracted;
-    return windowAround(range.count, Math.floor((range.startIndex + range.endIndex) / 2), maxItems);
-}
-
-/** @param {any} instance */
-function clearNonSmoothScrollState(instance) {
-    if (instance?.scrollState && instance.scrollState.behavior !== 'smooth') {
-        instance.scrollState = null;
-    }
-}
+import {
+    cappedViewportRange,
+    clearNonSmoothScrollState,
+    hasInlineBlockMargin,
+    readLayoutMetrics,
+    readMessageMargin,
+    requirePixelValue,
+    windowAround,
+} from './tanstack-virtual-metrics.js';
 
 /**
  * The only module allowed to touch TanStack's framework-adapter lifecycle.
@@ -74,6 +24,14 @@ function clearNonSmoothScrollState(instance) {
  * @param {{
  *   root: HTMLElement;
  *   onGeometryChange: (change: { scrolling: boolean; programmatic: boolean }) => void;
+ *   onScrollOffsetChange?: (change: {
+ *     offset: number;
+ *     previousOffset: number | null;
+ *     scrolling: boolean;
+ *     programmatic: boolean;
+ *     atEnd: boolean;
+ *     domDistanceFromEnd: number;
+ *   }) => void;
  *   virtualCore: {
  *     Virtualizer: typeof import('@tanstack/virtual-core').Virtualizer;
  *     defaultRangeExtractor: typeof import('@tanstack/virtual-core').defaultRangeExtractor;
@@ -81,14 +39,17 @@ function clearNonSmoothScrollState(instance) {
  *     observeElementRect: typeof import('@tanstack/virtual-core').observeElementRect;
  *   };
  *   scrollToFn: import('@tanstack/virtual-core').VirtualizerOptions<HTMLElement, HTMLElement>['scrollToFn'];
+ *   readProgrammaticScroll?: () => Readonly<{ top: number | null; seq: number }>;
  *   maxViewportItems?: number;
  * }} deps
  */
 export function createTanStackVirtualAdapter({
     root,
     onGeometryChange,
+    onScrollOffsetChange,
     virtualCore,
     scrollToFn,
+    readProgrammaticScroll,
     maxViewportItems = CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS,
 }) {
     if (!(root instanceof HTMLElement)) throw new TypeError('Chat virtualizer requires an HTMLElement scroll root');
@@ -129,6 +90,19 @@ export function createTanStackVirtualAdapter({
     let lastObservedWidth = -1;
     let lastObservedHeight = 0;
     let metricsInitialized = false;
+    let tailFollowEnabled = true;
+    /** @type {number | null} */
+    let lastObservedOffset = null;
+    let lastSeenProgrammaticSeq = 0;
+
+    /** @param {number} offset */
+    function matchesProgrammaticWrite(offset) {
+        if (pendingProgrammaticOffset !== null && Math.abs(offset - pendingProgrammaticOffset) < 1.5) {
+            return true;
+        }
+        const prog = readProgrammaticScroll?.() ?? null;
+        return prog !== null && prog.seq !== lastSeenProgrammaticSeq && prog.top !== null && Math.abs(offset - prog.top) < 1.5;
+    }
 
     /** @type {typeof observeElementRect} */
     const trackingObserveElementRect = (instance, cb) => observeElementRect(instance, (rect) => {
@@ -140,9 +114,25 @@ export function createTanStackVirtualAdapter({
     /** @type {typeof observeElementOffset} */
     const trackingObserveElementOffset = (instance, cb) => observeElementOffset(instance, (offset, isScrolling) => {
         const pendingBefore = pendingProgrammaticOffset;
-        if (pendingBefore !== null && Math.abs(offset - pendingBefore) >= 1.5) pendingProgrammaticOffset = null;
+        const prog = readProgrammaticScroll?.() ?? null;
+        const matchedVirtual = pendingBefore !== null && Math.abs(offset - pendingBefore) < 1.5;
+        const matchedAdapter = prog !== null && prog.seq !== lastSeenProgrammaticSeq && prog.top !== null && Math.abs(offset - prog.top) < 1.5;
+        const matchedProgrammatic = matchedVirtual || matchedAdapter;
+        if (pendingBefore !== null && !matchedVirtual) pendingProgrammaticOffset = null;
+        const previousOffset = lastObservedOffset;
+        lastObservedOffset = offset;
         cb(offset, isScrolling);
         if (pendingBefore !== null && pendingProgrammaticOffset === pendingBefore) pendingProgrammaticOffset = null;
+        if (prog !== null) lastSeenProgrammaticSeq = prog.seq;
+        const domDistanceFromEnd = Math.max(0, (root.scrollHeight - root.clientHeight) - offset);
+        onScrollOffsetChange?.(Object.freeze({
+            offset,
+            previousOffset,
+            scrolling: isScrolling,
+            programmatic: matchedProgrammatic || /** @type {any} */ (instance).scrollState?.behavior === 'smooth',
+            atEnd: computeAtEndFromVirtualState(),
+            domDistanceFromEnd,
+        }));
     });
 
     function computeAtEndFromVirtualState() {
@@ -175,6 +165,7 @@ export function createTanStackVirtualAdapter({
         // Record the browser's actual clamped offset (skipping no-ops) and drop non-smooth
         // `scrollState` so >1.01px fractional-DPI clamping cannot trap TanStack's 5s rAF loop.
         if (after !== before) pendingProgrammaticOffset = after;
+        lastObservedOffset = after;
         clearNonSmoothScrollState(instance);
     };
 
@@ -229,8 +220,8 @@ export function createTanStackVirtualAdapter({
             scrollMargin: 0,
             indexAttribute: 'data-tt-virtual-index',
             anchorTo: 'end',
-            followOnAppend: 'auto',
-            scrollEndThreshold: CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX,
+            followOnAppend: tailFollowEnabled ? 'auto' : false,
+            scrollEndThreshold: tailFollowEnabled ? CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX : -1,
             isScrollingResetDelay: CHAT_VIRTUAL_SCROLL_RESET_DELAY_MS,
             useScrollendEvent: true,
             useAnimationFrameWithResizeObserver: false,
@@ -239,10 +230,7 @@ export function createTanStackVirtualAdapter({
             scrollToFn: trackedScrollToFn,
             measureElement: measureMessage,
             onChange(/** @type {any} */ _instance, /** @type {boolean} */ sync) {
-                const matchedProgrammaticWrite = sync
-                    && pendingProgrammaticOffset !== null
-                    && Math.abs(root.scrollTop - pendingProgrammaticOffset) < 1.5;
-                if (sync) pendingProgrammaticOffset = null;
+                const matchedProgrammaticWrite = sync && matchesProgrammaticWrite(root.scrollTop);
                 onGeometryChange(Object.freeze({
                     scrolling: _instance.isScrolling,
                     programmatic: matchedProgrammaticWrite || _instance.scrollState?.behavior === 'smooth',
@@ -414,11 +402,21 @@ export function createTanStackVirtualAdapter({
         return geometry();
     }
 
+    /** @param {boolean} enabled */
+    function setTailFollowEnabled(enabled) {
+        const next = Boolean(enabled);
+        if (tailFollowEnabled === next) return;
+        tailFollowEnabled = next;
+        virtualizer.options.followOnAppend = tailFollowEnabled ? 'auto' : false;
+        virtualizer.options.scrollEndThreshold = tailFollowEnabled ? CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX : -1;
+    }
+
     function scrollToEnd() {
         const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
         if (Math.abs(root.scrollTop - maxTop) > 0.5) {
             trackedScrollToFn(maxTop, { behavior: 'auto' }, virtualizer);
         } else {
+            lastObservedOffset = root.scrollTop;
             clearNonSmoothScrollState(virtualizer);
         }
         virtualizer.scrollOffset = root.scrollTop;
@@ -451,18 +449,14 @@ export function createTanStackVirtualAdapter({
     }
 
     function dispose() {
-        if (!mounted) {
-            return;
-        }
+        if (!mounted) return;
         mounted = false;
         unmount?.();
         unmount = null;
     }
 
     function reset() {
-        if (mounted) {
-            throw new Error('Chat virtualizer must be unmounted before reset');
-        }
+        if (mounted) throw new Error('Chat virtualizer must be unmounted before reset');
         keys = Object.freeze([]);
         mode = 'tail';
         forcedIndex = null;
@@ -475,6 +469,9 @@ export function createTanStackVirtualAdapter({
         metricsInitialized = false;
         latestRange = null;
         pendingProgrammaticOffset = null;
+        tailFollowEnabled = true;
+        lastObservedOffset = null;
+        lastSeenProgrammaticSeq = readProgrammaticScroll?.().seq ?? 0;
         virtualizer.setOptions(createOptions(keys));
         virtualizer.measure();
     }
@@ -485,6 +482,7 @@ export function createTanStackVirtualAdapter({
         refreshMetrics,
         invalidateMeasurements,
         setMode,
+        setTailFollowEnabled,
         force,
         geometry,
         measure,

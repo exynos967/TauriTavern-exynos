@@ -999,7 +999,7 @@ impl WorldInfoEngineService {
                 )
                 .await?;
             let wi_macros = ctx.template_session.macro_engine_snapshot();
-            let rendered = match RegexService::apply_preloaded_scripts(
+            let rendered = match RegexService::apply_preloaded_scripts_with_fallback(
                 ctx.regex_scripts,
                 &tracked.rendered,
                 RegexExecutionOptions {
@@ -1010,6 +1010,7 @@ impl WorldInfoEngineService {
                     depth: None,
                 },
                 Some(&wi_macros),
+                ctx.js_regex_fallback,
             ) {
                 Ok(text) => text,
                 Err(err) => {

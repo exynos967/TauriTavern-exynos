@@ -9,7 +9,7 @@ use tt_contracts::observability::{
 };
 use tt_contracts::world_info::{WorldCatalogItemDto, WorldEntrySearchHitDto};
 use tt_domain::models::chat_state::TimedWorldInfoState;
-use tt_domain::models::regex_script::RegexScript;
+use tt_domain::models::regex_script::{JsRegexFallback, RegexScript};
 use tt_domain::models::world_info::matcher::{GreenLightConfig, GreenLightScanContext};
 use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
 use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
@@ -46,6 +46,7 @@ pub(super) const GLOBAL_DYNAMIC_SHARE_PCT: usize = 40;
 pub(crate) struct WorldInfoRenderContext<'a> {
     pub template_session: &'a TemplateSession,
     pub regex_scripts: &'a [RegexScript],
+    pub js_regex_fallback: Option<&'a dyn JsRegexFallback>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

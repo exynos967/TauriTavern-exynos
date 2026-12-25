@@ -21,6 +21,14 @@ use tt_application::dto::chat_completion_dto::{
 use tt_application::dto::dev_observability_dto::ChatCompletionRequestPreviewDto;
 use tt_contracts::context_compiler::CompileChatContextResultDto;
 
+fn is_status_check_bypassable(dto: &ChatCompletionStatusRequestDto) -> bool {
+    dto.bypass_status_check
+        || dto
+            .chat_completion_source
+            .trim()
+            .eq_ignore_ascii_case("custom")
+}
+
 #[tauri::command]
 pub async fn get_chat_completions_status(
     dto: ChatCompletionStatusRequestDto,
@@ -43,13 +51,27 @@ pub async fn get_chat_completions_status(
     )
     .await?;
 
-    app_state
+    let status_check_bypassable = is_status_check_bypassable(&dto);
+    let result = app_state
         .services
         .providers
         .chat_completion_service
         .get_status(dto)
-        .await
-        .map_err(map_command_error("Failed to get chat completions status"))
+        .await;
+
+    if status_check_bypassable {
+        result.map_err(|error| {
+            tracing::warn!(
+                target: crate::observability_targets::COMMAND,
+                context = "Failed to get chat completions status",
+                error = %error,
+                "Best-effort status check failed for bypassable source",
+            );
+            error.into()
+        })
+    } else {
+        result.map_err(map_command_error("Failed to get chat completions status"))
+    }
 }
 
 #[tauri::command]
@@ -186,8 +208,11 @@ pub async fn compile_chat_context(
         .runtime
         .context_compiler_service
         .compile_chat_context(into_compile_request(dto, preview))
-        .await?;
-    let messages = compiled.to_openai_messages()?;
+        .await
+        .map_err(map_command_error("Failed to compile chat context"))?;
+    let messages = compiled
+        .to_openai_messages()
+        .map_err(map_command_error("Failed to compile chat context"))?;
     let entries: Vec<_> = compiled
         .world_info
         .static_constant_entries
@@ -227,8 +252,54 @@ pub async fn compile_chat_context(
         settings_revision_transition: committed.settings_revision_transition,
         chat_revision: committed.chat_revision,
         next_scene_working_set: serde_json::to_value(compiled.next_scene_working_set)
-            .map_err(|e| tt_application::errors::ApplicationError::InternalError(e.to_string()))?,
+            .map_err(|e| tt_application::errors::ApplicationError::InternalError(e.to_string()))
+            .map_err(map_command_error("Failed to compile chat context"))?,
         committed_scopes,
         preset_tool_definitions: compiled.preset_tool_definitions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_status_check_bypassable;
+    use tt_application::dto::chat_completion_dto::ChatCompletionStatusRequestDto;
+
+    #[test]
+    fn is_status_check_bypassable_matches_flag_or_custom_source() {
+        assert!(is_status_check_bypassable(
+            &ChatCompletionStatusRequestDto {
+                bypass_status_check: true,
+                chat_completion_source: "openai".to_string(),
+                ..Default::default()
+            }
+        ));
+        assert!(is_status_check_bypassable(
+            &ChatCompletionStatusRequestDto {
+                bypass_status_check: false,
+                chat_completion_source: "custom".to_string(),
+                ..Default::default()
+            }
+        ));
+        assert!(is_status_check_bypassable(
+            &ChatCompletionStatusRequestDto {
+                bypass_status_check: false,
+                chat_completion_source: "  CuStOm  ".to_string(),
+                ..Default::default()
+            }
+        ));
+        assert!(!is_status_check_bypassable(
+            &ChatCompletionStatusRequestDto {
+                bypass_status_check: false,
+                chat_completion_source: "openai".to_string(),
+                ..Default::default()
+            }
+        ));
+        assert!(!is_status_check_bypassable(
+            &ChatCompletionStatusRequestDto {
+                bypass_status_check: false,
+                chat_completion_source: String::new(),
+                ..Default::default()
+            }
+        ));
+    }
 }

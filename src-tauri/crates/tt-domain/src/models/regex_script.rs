@@ -180,13 +180,53 @@ pub fn is_regex_script_active(script: &RegexScript, options: RegexExecutionOptio
     true
 }
 
+/// A single ECMAScript regex match returned by a [`JsRegexFallback`] engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsRegexMatch {
+    /// UTF-8 byte range `[start, end)` in the input string.
+    pub start: usize,
+    pub end: usize,
+    /// Capture groups starting at group 0 (full match); `None` for unmatched optional groups.
+    pub numbered_groups: Vec<Option<String>>,
+    /// Matched named capture groups (`?<name>`).
+    pub named_groups: HashMap<String, String>,
+}
+
+/// Fallback ECMAScript regex engine invoked only when `regex` and `fancy-regex` cannot compile
+/// a valid JavaScript pattern (e.g. variable-length lookbehinds with nested lookaheads used by
+/// SillyTavern MVU / community regex scripts).
+pub trait JsRegexFallback: Send + Sync {
+    fn validate(&self, pattern: &str, flags: &str) -> Result<(), DomainError>;
+
+    fn find_matches(
+        &self,
+        pattern: &str,
+        flags: &str,
+        input: &str,
+    ) -> Result<Vec<JsRegexMatch>, DomainError>;
+}
+
 #[derive(Debug, Clone)]
 struct ParsedRegexLiteral {
     pattern: String,
+    raw_js_pattern: String,
     global: bool,
     case_insensitive: bool,
     multi_line: bool,
     dot_all: bool,
+    js_flags: String,
+    sticky: bool,
+    unicode_sets: bool,
+}
+
+fn canonical_js_flags(raw_flags: &str) -> String {
+    let mut out = String::with_capacity(raw_flags.len());
+    for flag in ['g', 'i', 'm', 's', 'u', 'v', 'y'] {
+        if raw_flags.contains(flag) {
+            out.push(flag);
+        }
+    }
+    out
 }
 
 /// Parses either `/pattern/flags` or a raw regex pattern, matching SillyTavern `regexFromString`.
@@ -200,21 +240,30 @@ fn parse_regex_literal(raw: &str) -> ParsedRegexLiteral {
             .chars()
             .all(|ch| matches!(ch, 'g' | 'i' | 'm' | 's' | 'u' | 'y' | 'd' | 'v'));
         if valid_flags {
+            let js_flags = canonical_js_flags(flags);
             return ParsedRegexLiteral {
                 pattern: unescape_forward_slashes(pattern),
+                raw_js_pattern: pattern.to_string(),
                 global: flags.contains('g'),
                 case_insensitive: flags.contains('i'),
                 multi_line: flags.contains('m'),
                 dot_all: flags.contains('s'),
+                sticky: flags.contains('y'),
+                unicode_sets: flags.contains('v'),
+                js_flags,
             };
         }
     }
     ParsedRegexLiteral {
         pattern: raw.to_string(),
+        raw_js_pattern: raw.to_string(),
         global: true,
         case_insensitive: false,
         multi_line: false,
         dot_all: false,
+        js_flags: "g".to_string(),
+        sticky: false,
+        unicode_sets: false,
     }
 }
 
@@ -245,14 +294,20 @@ fn unescape_forward_slashes(pattern: &str) -> String {
 enum CompiledRegex {
     Standard(Regex),
     Fancy(FancyRegex),
+    JsFallback { pattern: String, flags: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RegexCacheKey {
     pattern: String,
+    raw_js_pattern: String,
     case_insensitive: bool,
     multi_line: bool,
     dot_all: bool,
+    js_flags: String,
+    sticky: bool,
+    unicode_sets: bool,
+    has_js_fallback: bool,
 }
 
 struct CachedRegexEntry {
@@ -277,7 +332,11 @@ impl CompiledRegexCache {
         self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
-    fn get_or_compile(&self, key: RegexCacheKey) -> Result<Arc<CompiledRegex>, DomainError> {
+    fn get_or_compile(
+        &self,
+        key: RegexCacheKey,
+        js_fallback: Option<&dyn JsRegexFallback>,
+    ) -> Result<Arc<CompiledRegex>, DomainError> {
         {
             let guard = self
                 .entries
@@ -290,7 +349,7 @@ impl CompiledRegexCache {
         }
 
         // Compile outside the lock so expensive NFA/DFA construction never blocks concurrent readers.
-        let compiled = Arc::new(compile_regex_uncached(&key)?);
+        let compiled = Arc::new(compile_regex_uncached(&key, js_fallback)?);
 
         let mut guard = self
             .entries
@@ -330,7 +389,20 @@ fn compiled_regex_cache() -> &'static CompiledRegexCache {
     CACHE.get_or_init(CompiledRegexCache::new)
 }
 
-fn compile_regex_uncached(key: &RegexCacheKey) -> Result<CompiledRegex, DomainError> {
+fn compile_regex_uncached(
+    key: &RegexCacheKey,
+    js_fallback: Option<&dyn JsRegexFallback>,
+) -> Result<CompiledRegex, DomainError> {
+    if (key.sticky || key.unicode_sets)
+        && let Some(engine) = js_fallback
+    {
+        engine.validate(&key.raw_js_pattern, &key.js_flags)?;
+        return Ok(CompiledRegex::JsFallback {
+            pattern: key.raw_js_pattern.clone(),
+            flags: key.js_flags.clone(),
+        });
+    }
+
     let std_attempt = RegexBuilder::new(&key.pattern)
         .case_insensitive(key.case_insensitive)
         .multi_line(key.multi_line)
@@ -356,24 +428,51 @@ fn compile_regex_uncached(key: &RegexCacheKey) -> Result<CompiledRegex, DomainEr
     }
     prefixed.push_str(&key.pattern);
 
-    let fancy = FancyRegexBuilder::new(&prefixed)
+    match FancyRegexBuilder::new(&prefixed)
         .backtrack_limit(MAX_REGEX_BACKTRACKS)
         .build()
-        .map_err(|err| {
-            DomainError::InvalidData(format!("Invalid regex pattern `{}`: {err}", key.pattern))
-        })?;
-    Ok(CompiledRegex::Fancy(fancy))
+    {
+        Ok(fancy) => Ok(CompiledRegex::Fancy(fancy)),
+        Err(fancy_err) => {
+            if let Some(engine) = js_fallback {
+                engine
+                    .validate(&key.raw_js_pattern, &key.js_flags)
+                    .map_err(|js_err| {
+                        DomainError::InvalidData(format!(
+                            "Invalid regex pattern `{}`: {fancy_err}; JS regex fallback failed: {js_err}",
+                            key.raw_js_pattern
+                        ))
+                    })?;
+                return Ok(CompiledRegex::JsFallback {
+                    pattern: key.raw_js_pattern.clone(),
+                    flags: key.js_flags.clone(),
+                });
+            }
+            Err(DomainError::InvalidData(format!(
+                "Invalid regex pattern `{}`: {fancy_err}",
+                key.pattern
+            )))
+        }
+    }
 }
 
-fn compile_regex(parsed: ParsedRegexLiteral) -> Result<(Arc<CompiledRegex>, bool), DomainError> {
+fn compile_regex(
+    parsed: ParsedRegexLiteral,
+    js_fallback: Option<&dyn JsRegexFallback>,
+) -> Result<(Arc<CompiledRegex>, bool), DomainError> {
     let global = parsed.global;
     let key = RegexCacheKey {
         pattern: parsed.pattern,
+        raw_js_pattern: parsed.raw_js_pattern,
         case_insensitive: parsed.case_insensitive,
         multi_line: parsed.multi_line,
         dot_all: parsed.dot_all,
+        js_flags: parsed.js_flags,
+        sticky: parsed.sticky,
+        unicode_sets: parsed.unicode_sets,
+        has_js_fallback: js_fallback.is_some(),
     };
-    let compiled = compiled_regex_cache().get_or_compile(key)?;
+    let compiled = compiled_regex_cache().get_or_compile(key, js_fallback)?;
     Ok((compiled, global))
 }
 
@@ -477,13 +576,25 @@ pub fn run_regex_script(
     input: &str,
     macros: Option<&MacroEngine>,
 ) -> Result<String, DomainError> {
-    run_regex_script_cow(script, input, macros).map(Cow::into_owned)
+    run_regex_script_with_fallback(script, input, macros, None)
+}
+
+/// Applies a single regex script to `input`, using `js_fallback` only for valid ECMAScript
+/// patterns unsupported by Rust `regex` / `fancy-regex`.
+pub fn run_regex_script_with_fallback(
+    script: &RegexScript,
+    input: &str,
+    macros: Option<&MacroEngine>,
+    js_fallback: Option<&dyn JsRegexFallback>,
+) -> Result<String, DomainError> {
+    run_regex_script_cow(script, input, macros, js_fallback).map(Cow::into_owned)
 }
 
 fn run_regex_script_cow<'a>(
     script: &RegexScript,
     input: &'a str,
     macros: Option<&MacroEngine>,
+    js_fallback: Option<&dyn JsRegexFallback>,
 ) -> Result<Cow<'a, str>, DomainError> {
     if script.disabled || script.find_regex.is_empty() {
         return Ok(Cow::Borrowed(input));
@@ -514,7 +625,7 @@ fn run_regex_script_cow<'a>(
     };
 
     let parsed = parse_regex_literal(&resolved_find);
-    let (compiled, global) = compile_regex(parsed)?;
+    let (compiled, global) = compile_regex(parsed, js_fallback)?;
 
     let mut resolved_trims = Vec::with_capacity(script.trim_strings.len());
     for trim in &script.trim_strings {
@@ -541,6 +652,22 @@ fn run_regex_script_cow<'a>(
             global,
             macros,
         ),
+        CompiledRegex::JsFallback { pattern, flags } => {
+            let Some(engine) = js_fallback else {
+                return Err(DomainError::InvalidData(format!(
+                    "Regex pattern `{pattern}` requires JS regex fallback engine"
+                )));
+            };
+            apply_js_fallback_regex(
+                engine,
+                pattern,
+                flags,
+                input,
+                &script.replace_string,
+                &resolved_trims,
+                macros,
+            )
+        }
     }
 }
 
@@ -758,6 +885,66 @@ fn apply_fancy_regex<'a>(
     Ok(Cow::Owned(out))
 }
 
+fn apply_js_fallback_regex<'a>(
+    engine: &dyn JsRegexFallback,
+    pattern: &str,
+    flags: &str,
+    input: &'a str,
+    template: &str,
+    trim_strings: &[String],
+    macros: Option<&MacroEngine>,
+) -> Result<Cow<'a, str>, DomainError> {
+    let matches = engine.find_matches(pattern, flags, input)?;
+    if matches.is_empty() {
+        return Ok(Cow::Borrowed(input));
+    }
+
+    let normalized = replace_match_placeholder(template);
+    let has_captures = normalized.contains('$');
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0;
+
+    for matched in matches {
+        if matched.start < last_end
+            || matched.start > matched.end
+            || matched.end > input.len()
+            || !input.is_char_boundary(matched.start)
+            || !input.is_char_boundary(matched.end)
+        {
+            return Err(DomainError::InvalidData(format!(
+                "JS regex fallback returned invalid match span {}..{} for input length {}",
+                matched.start,
+                matched.end,
+                input.len()
+            )));
+        }
+
+        out.push_str(&input[last_end..matched.start]);
+        if has_captures {
+            let replaced = expand_replacement_template(
+                &normalized,
+                &|idx| matched.numbered_groups.get(idx).cloned().flatten(),
+                &|name| matched.named_groups.get(name).cloned(),
+                trim_strings,
+                macros,
+            )?;
+            out.push_str(&replaced);
+        } else if !normalized.is_empty() {
+            let replaced = render_macro_readonly(macros, &normalized)?;
+            out.push_str(&replaced);
+        }
+        if out.len() > MAX_REGEX_OUTPUT_BYTES {
+            return Err(DomainError::InvalidData(
+                "Regex replacement output exceeded 4 MiB safety cap".to_string(),
+            ));
+        }
+        last_end = matched.end;
+    }
+
+    out.push_str(&input[last_end..]);
+    Ok(Cow::Owned(out))
+}
+
 /// Applies an ordered list of regex scripts (Global -> Preset -> Scoped) to `input`.
 pub fn apply_regex_scripts(
     scripts: &[RegexScript],
@@ -765,12 +952,26 @@ pub fn apply_regex_scripts(
     options: RegexExecutionOptions,
     macros: Option<&MacroEngine>,
 ) -> Result<String, DomainError> {
+    apply_regex_scripts_with_fallback(scripts, input, options, macros, None)
+}
+
+/// Applies an ordered list of regex scripts (Global -> Preset -> Scoped) to `input`, using
+/// `js_fallback` for valid ECMAScript patterns unsupported by Rust `regex` / `fancy-regex`.
+pub fn apply_regex_scripts_with_fallback(
+    scripts: &[RegexScript],
+    input: &str,
+    options: RegexExecutionOptions,
+    macros: Option<&MacroEngine>,
+    js_fallback: Option<&dyn JsRegexFallback>,
+) -> Result<String, DomainError> {
     let mut current = Cow::Borrowed(input);
     for script in scripts {
         if !is_regex_script_active(script, options) {
             continue;
         }
-        if let Cow::Owned(next) = run_regex_script_cow(script, current.as_ref(), macros)? {
+        if let Cow::Owned(next) =
+            run_regex_script_cow(script, current.as_ref(), macros, js_fallback)?
+        {
             current = Cow::Owned(next);
         }
     }
@@ -1000,6 +1201,140 @@ mod tests {
         assert_eq!(
             run_regex_script(&insensitive, "@FOO @foo", None).expect("post-eviction"),
             "@X @X"
+        );
+    }
+
+    #[test]
+    fn js_fallback_delegates_unsupported_patterns_and_enforces_span_and_size_guards() {
+        struct StubJsFallback {
+            matches: Vec<JsRegexMatch>,
+        }
+        impl JsRegexFallback for StubJsFallback {
+            fn validate(&self, _pattern: &str, _flags: &str) -> Result<(), DomainError> {
+                Ok(())
+            }
+            fn find_matches(
+                &self,
+                _pattern: &str,
+                _flags: &str,
+                _input: &str,
+            ) -> Result<Vec<JsRegexMatch>, DomainError> {
+                Ok(self.matches.clone())
+            }
+        }
+
+        // Variable-length lookbehind with nested lookahead is rejected by `fancy-regex`.
+        let unsupported = r#"/(?<!<skip>(?:(?!</skip>).)*)<tag>(\w+)</tag>/gs"#;
+        let script = sample_script(unsupported, "[$1]");
+
+        // Without fallback, compilation still fails fast with InvalidData.
+        assert!(matches!(
+            run_regex_script(&script, "<tag>ok</tag>", None),
+            Err(DomainError::InvalidData(_))
+        ));
+
+        // With fallback, match spans and capture expansion reuse domain replacement guards.
+        let valid_fallback = StubJsFallback {
+            matches: vec![JsRegexMatch {
+                start: 0,
+                end: "<tag>ok</tag>".len(),
+                numbered_groups: vec![Some("<tag>ok</tag>".to_string()), Some("ok".to_string())],
+                named_groups: HashMap::new(),
+            }],
+        };
+        let rendered =
+            run_regex_script_with_fallback(&script, "<tag>ok</tag>!", None, Some(&valid_fallback))
+                .expect("fallback render");
+        assert_eq!(rendered, "[ok]!");
+
+        // Out-of-bounds / non-char-boundary spans from fallback are rejected cleanly.
+        let bad_span = StubJsFallback {
+            matches: vec![JsRegexMatch {
+                start: 1, // inside 3-byte UTF-8 char '你'
+                end: 2,
+                numbered_groups: vec![Some("x".to_string())],
+                named_groups: HashMap::new(),
+            }],
+        };
+        assert!(matches!(
+            run_regex_script_with_fallback(&script, "你好", None, Some(&bad_span)),
+            Err(DomainError::InvalidData(_))
+        ));
+
+        // Replacement exceeding 4 MiB safety cap is rejected on the JS fallback path too.
+        let huge = "x".repeat(MAX_REGEX_OUTPUT_BYTES + 1);
+        let huge_script = sample_script(unsupported, &huge);
+        assert!(matches!(
+            run_regex_script_with_fallback(&huge_script, "<tag>ok</tag>", None, Some(&valid_fallback)),
+            Err(DomainError::InvalidData(ref msg)) if msg.contains("4 MiB")
+        ));
+    }
+
+    #[test]
+    fn js_fallback_cache_key_isolates_callers_and_preserves_unicode_sets_escaped_slash() {
+        use std::sync::Mutex;
+
+        struct RecordingFallback {
+            seen_patterns: Mutex<Vec<(String, String)>>,
+        }
+        impl JsRegexFallback for RecordingFallback {
+            fn validate(&self, pattern: &str, flags: &str) -> Result<(), DomainError> {
+                self.seen_patterns
+                    .lock()
+                    .unwrap()
+                    .push((pattern.to_string(), flags.to_string()));
+                Ok(())
+            }
+            fn find_matches(
+                &self,
+                _pattern: &str,
+                _flags: &str,
+                _input: &str,
+            ) -> Result<Vec<JsRegexMatch>, DomainError> {
+                Ok(Vec::new())
+            }
+        }
+
+        // First compile `/sticky_iso/y` without fallback (caches Standard), then with fallback
+        // (must not reuse Standard entry), and vice versa with `/sticky_rev/y`.
+        let fallback = RecordingFallback {
+            seen_patterns: Mutex::new(Vec::new()),
+        };
+        let sticky_none_first = sample_script("/sticky_iso/y", "X");
+        let without =
+            run_regex_script(&sticky_none_first, "barsticky_iso", None).expect("without fallback");
+        assert_eq!(without, "barX");
+        let with = run_regex_script_with_fallback(
+            &sticky_none_first,
+            "barsticky_iso",
+            None,
+            Some(&fallback),
+        )
+        .expect("with fallback");
+        assert_eq!(with, "barsticky_iso");
+
+        let sticky_some_first = sample_script("/sticky_rev/y", "X");
+        let with_first = run_regex_script_with_fallback(
+            &sticky_some_first,
+            "barsticky_rev",
+            None,
+            Some(&fallback),
+        )
+        .expect("with fallback first");
+        assert_eq!(with_first, "barsticky_rev");
+        let without_second = run_regex_script(&sticky_some_first, "barsticky_rev", None)
+            .expect("without fallback after fallback cache warm");
+        assert_eq!(without_second, "barX");
+
+        // `/v` unicodeSets character classes must keep `\/` intact for JS fallback.
+        let v_script = sample_script(r#"/[a\/b]/v"#, "Z");
+        let _ = run_regex_script_with_fallback(&v_script, "a/b", None, Some(&fallback))
+            .expect("/v script");
+        let seen = fallback.seen_patterns.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|(pat, flags)| pat == r#"[a\/b]"# && flags == "v"),
+            "expected preserved escaped slash for /v pattern, got: {seen:?}"
         );
     }
 }

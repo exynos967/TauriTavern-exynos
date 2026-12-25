@@ -1,8 +1,11 @@
 //! Thin QuickJS sandbox runtime shared by workspace JavaScript and prompt template evaluators.
 
+pub mod js_regex;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use js_regex::{DEFAULT_JS_REGEX_TIMEOUT, QuickJsRegexFallback};
 pub use rquickjs;
 use rquickjs::{Coerced, Context, Ctx, FromJs, Runtime};
 use tokio::sync::{Semaphore, SemaphorePermit, watch};

@@ -14,7 +14,7 @@ use crate::app::{
 use tt_adapter_external_import::{HttpExternalImportDownloader, SiteImportContentResolver};
 use tt_adapter_llm_http::ProviderWirePayloadBuilder;
 use tt_adapter_mcp::RmcpMcpGateway;
-use tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator;
+use tt_adapter_prompt_template::{QuickJsPromptTemplateEvaluator, QuickJsRegexFallback};
 use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
@@ -245,11 +245,14 @@ pub(super) async fn build(
         embedding_service,
         tokenization_service.clone(),
     ));
-    let regex_service = Arc::new(RegexService::new(
-        repositories.settings_repository.clone(),
-        repositories.character_repository.clone(),
-        repositories.preset_repository.clone(),
-    ));
+    let regex_service = Arc::new(
+        RegexService::new(
+            repositories.settings_repository.clone(),
+            repositories.character_repository.clone(),
+            repositories.preset_repository.clone(),
+        )
+        .with_js_regex_fallback(Arc::new(QuickJsRegexFallback::new())),
+    );
     let prompt_template_service = Arc::new(
         PromptTemplateService::new(
             Arc::new(QuickJsPromptTemplateEvaluator::new()),

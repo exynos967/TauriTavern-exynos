@@ -149,11 +149,17 @@ class PresetManager {
         this.drawerId = drawerId;
     }
 
-    hasMountedSelectOptions() {
+    hasConnectedSelect() {
         return Boolean(
             this.select
             && this.select.length > 0
-            && this.select[0]?.isConnected
+            && this.select[0]?.isConnected,
+        );
+    }
+
+    hasMountedSelectOptions() {
+        return Boolean(
+            this.hasConnectedSelect()
             && this.select.find('option').length > 0,
         );
     }
@@ -505,19 +511,32 @@ class PresetManager {
      */
     updateList(name, preset) {
         const { presets, preset_names } = this.getPresetList();
-        const presetExists = this.isKeyedApi() ? preset_names.includes(name) : Object.keys(preset_names).includes(name);
+        const presetExists = this.isKeyedApi() ? preset_names.includes(name) : Object.prototype.hasOwnProperty.call(preset_names, name);
+        const mounted = this.hasConnectedSelect();
 
         if (presetExists) {
             if (this.isKeyedApi()) {
                 presets[preset_names.indexOf(name)] = preset;
-                $(this.select).find(`option[value="${name}"]`).prop('selected', true);
-                $(this.select).val(name).trigger('change');
+                if (mounted) {
+                    const optionSelector = `option[value="${CSS.escape(String(name))}"]`;
+                    if ($(this.select).find(optionSelector).length === 0) {
+                        $(this.select).append($('<option></option>', { value: name, text: name }));
+                    }
+                    $(this.select).find(optionSelector).prop('selected', true);
+                    $(this.select).val(name).trigger('change');
+                }
             }
             else {
                 const value = preset_names[name];
                 presets[value] = preset;
-                $(this.select).find(`option[value="${value}"]`).prop('selected', true);
-                $(this.select).val(value).trigger('change');
+                if (mounted) {
+                    const optionSelector = `option[value="${value}"]`;
+                    if ($(this.select).find(optionSelector).length === 0) {
+                        $(this.select).append($('<option></option>', { value: value, text: name }));
+                    }
+                    $(this.select).find(optionSelector).prop('selected', true);
+                    $(this.select).val(value).trigger('change');
+                }
             }
         }
         else {
@@ -526,14 +545,28 @@ class PresetManager {
 
             if (this.isKeyedApi()) {
                 preset_names[value] = name;
-                const option = $('<option></option>', { value: name, text: name, selected: true });
-                $(this.select).append(option);
-                $(this.select).val(name).trigger('change');
+                if (mounted) {
+                    const option = $('<option></option>', { value: name, text: name, selected: true });
+                    $(this.select).append(option);
+                    $(this.select).val(name).trigger('change');
+                }
             } else {
                 preset_names[name] = value;
-                const option = $('<option></option>', { value: value, text: name, selected: true });
-                $(this.select).append(option);
-                $(this.select).val(value).trigger('change');
+                if (mounted) {
+                    const option = $('<option></option>', { value: value, text: name, selected: true });
+                    $(this.select).append(option);
+                    $(this.select).val(value).trigger('change');
+                }
+            }
+        }
+
+        if (!mounted) {
+            if (this.apiId === 'openai') {
+                oai_settings.preset_settings_openai = name;
+                saveSettingsDebounced();
+            } else if (this.apiId === 'reasoning') {
+                power_user.reasoning.name = name;
+                saveSettingsDebounced();
             }
         }
     }
@@ -614,6 +647,8 @@ class PresetManager {
         const { preset_names, presets } = this.getPresetList();
         const value = name ? (this.isKeyedApi() ? this.findPreset(name) : name) : this.getSelectedPreset();
         const nameToDelete = name || this.getSelectedPresetName();
+        // Evaluate before removing the <option>, otherwise DOM selection already shifts away from `name`.
+        const switchPresets = !name || this.getSelectedPresetName() == name;
 
         if (value == 'gui') {
             toastr.info(t`Cannot delete GUI preset`);
@@ -621,24 +656,51 @@ class PresetManager {
         }
 
         if (this.isKeyedApi()) {
-            $(this.select).find(`option[value="${value}"]`).remove();
+            if (value !== undefined) {
+                $(this.select).find(`option[value="${CSS.escape(String(value))}"]`).remove();
+            }
             const index = preset_names.indexOf(nameToDelete);
-            preset_names.splice(index, 1);
-            presets.splice(index, 1);
+            if (index >= 0) {
+                preset_names.splice(index, 1);
+                presets.splice(index, 1);
+            }
         } else {
             const index = preset_names[nameToDelete];
-            $(this.select).find(`option[value="${index}"]`).remove();
+            if (index !== undefined) {
+                $(this.select).find(`option[value="${index}"]`).remove();
+            }
             delete preset_names[nameToDelete];
         }
 
-        // switch in UI only when deleting currently selected preset
-        const switchPresets = !name || this.getSelectedPresetName() == name;
-
-        if (Object.keys(preset_names).length && switchPresets) {
-            const nextPresetName = Object.keys(preset_names)[0];
-            const newValue = preset_names[nextPresetName];
-            $(this.select).find(`option[value="${newValue}"]`).attr('selected', 'true');
-            $(this.select).trigger('change');
+        if (switchPresets) {
+            if (this.isKeyedApi()) {
+                const nextPresetName = preset_names.length ? preset_names[0] : '';
+                if (nextPresetName && this.hasMountedSelectOptions()) {
+                    $(this.select).find(`option[value="${CSS.escape(String(nextPresetName))}"]`).prop('selected', true);
+                    $(this.select).val(nextPresetName).trigger('change');
+                } else if (this.apiId === 'reasoning') {
+                    power_user.reasoning.name = nextPresetName;
+                    saveSettingsDebounced();
+                }
+            } else {
+                const remainingNames = Object.keys(preset_names);
+                if (remainingNames.length) {
+                    const nextPresetName = remainingNames[0];
+                    const newValue = preset_names[nextPresetName];
+                    if (this.hasMountedSelectOptions()) {
+                        $(this.select).find(`option[value="${newValue}"]`).prop('selected', true);
+                        $(this.select).val(String(newValue)).trigger('change');
+                    } else {
+                        if (this.apiId === 'openai') {
+                            oai_settings.preset_settings_openai = nextPresetName;
+                            saveSettingsDebounced();
+                        }
+                    }
+                } else if (this.apiId === 'openai') {
+                    oai_settings.preset_settings_openai = null;
+                    saveSettingsDebounced();
+                }
+            }
         }
 
         try {

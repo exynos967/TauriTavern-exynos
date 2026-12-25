@@ -6014,7 +6014,11 @@ function syncOpenAIDomInScope(scopeEl) {
     }
 
     if ($presetSelect.length) {
-        $s(`#settings_preset_openai option[value="${openai_setting_names[oai_settings.preset_settings_openai]}"]`).prop('selected', true);
+        const selectedPresetIndex = openai_setting_names[oai_settings.preset_settings_openai];
+        if (selectedPresetIndex !== undefined) {
+            $presetSelect.val(String(selectedPresetIndex));
+            $s(`#settings_preset_openai option[value="${selectedPresetIndex}"]`).prop('selected', true);
+        }
         $s('#bind_preset_to_connection').prop('checked', oai_settings.bind_preset_to_connection);
         $s('#openai_logit_bias_preset').empty();
         for (const preset of Object.keys(oai_settings.bias_presets)) {
@@ -6065,10 +6069,24 @@ function loadOpenAISettings(data, settings) {
     });
     openai_setting_names = settingNames;
 
-    const settingsMigrated = migrateChatCompletionSettings(settings);
+    let settingsMigrated = migrateChatCompletionSettings(settings);
 
     for (const key of Object.keys(default_settings)) {
         oai_settings[key] = settings[key] ?? default_settings[key];
+    }
+
+    const activePresetName = typeof oai_settings.preset_settings_openai === 'string'
+        ? oai_settings.preset_settings_openai
+        : '';
+    if (!activePresetName.trim() || !Object.prototype.hasOwnProperty.call(openai_setting_names, activePresetName)) {
+        const fallbackPresetName = Object.prototype.hasOwnProperty.call(openai_setting_names, 'Default')
+            ? 'Default'
+            : (Object.keys(openai_setting_names)[0] ?? 'Default');
+        if (oai_settings.preset_settings_openai !== fallbackPresetName) {
+            console.warn(`OpenAI preset "${oai_settings.preset_settings_openai}" does not exist; falling back to "${fallbackPresetName}".`);
+            oai_settings.preset_settings_openai = fallbackPresetName;
+            settingsMigrated = true;
+        }
     }
 
     for (const preset of Object.keys(oai_settings.bias_presets)) {
@@ -6184,6 +6202,7 @@ async function getStatusOpen() {
         reverse_proxy: oai_settings.reverse_proxy,
         proxy_password: oai_settings.proxy_password,
         chat_completion_source: oai_settings.chat_completion_source,
+        bypass_status_check: Boolean(oai_settings.chat_completion_source === chat_completion_sources.OPENAI && oai_settings.bypass_status_check),
     };
     const secretKey = resolveSecretKey();
     const activeSecret = Array.isArray(secret_state[secretKey]) ? secret_state[secretKey].find(secret => secret.active) : null;
@@ -6374,20 +6393,41 @@ async function persistOpenAIPreset(name, presetBody, triggerUi = true, options =
 
     const data = saved.data;
 
-    if (Object.keys(openai_setting_names).includes(data.name)) {
+    if (Object.prototype.hasOwnProperty.call(openai_setting_names, data.name)) {
         oai_settings.preset_settings_openai = data.name;
         const value = openai_setting_names[data.name];
         Object.assign(openai_settings[value], presetBody);
-        $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
-        if (triggerUi) $('#settings_preset_openai').trigger('change');
+        const $select = $('#settings_preset_openai');
+        if ($select.length) {
+            $select.find(`option[value="${value}"]`).prop('selected', true);
+            $select.val(String(value));
+            if (triggerUi) $select.trigger('change');
+        } else if (triggerUi) {
+            saveSettingsDebounced();
+        }
     } else {
         openai_settings.push(presetBody);
-        openai_setting_names[data.name] = openai_settings.length - 1;
-        const option = document.createElement('option');
-        option.selected = true;
-        option.value = String(openai_settings.length - 1);
-        option.innerText = data.name;
-        if (triggerUi) $('#settings_preset_openai').append(option).trigger('change');
+        const newIndex = openai_settings.length - 1;
+        openai_setting_names[data.name] = newIndex;
+        const $select = $('#settings_preset_openai');
+        if ($select.length) {
+            const option = document.createElement('option');
+            option.selected = true;
+            option.value = String(newIndex);
+            option.innerText = data.name;
+            $select.append(option);
+            $select.val(String(newIndex));
+            if (triggerUi) {
+                $select.trigger('change');
+            } else {
+                oai_settings.preset_settings_openai = data.name;
+            }
+        } else {
+            oai_settings.preset_settings_openai = data.name;
+            if (triggerUi) {
+                saveSettingsDebounced();
+            }
+        }
     }
 
     return data;
@@ -6735,8 +6775,11 @@ async function onDeletePresetClick() {
     if (Object.keys(openai_setting_names).length) {
         oai_settings.preset_settings_openai = Object.keys(openai_setting_names)[0];
         const newValue = openai_setting_names[oai_settings.preset_settings_openai];
-        $(`#settings_preset_openai option[value="${newValue}"]`).prop('selected', true);
-        $('#settings_preset_openai').trigger('change');
+        const $select = $('#settings_preset_openai');
+        if ($select.length) {
+            $select.find(`option[value="${newValue}"]`).prop('selected', true);
+            $select.val(String(newValue)).trigger('change');
+        }
     }
 
     let deleted = false;
@@ -7967,6 +8010,21 @@ function syncProxyPresetsDom() {
     $('#openai_reverse_proxy_name').val(selected_proxy.name);
     $('#openai_reverse_proxy').val(oai_settings.reverse_proxy);
     $('#openai_proxy_access_key').val(oai_settings.proxy_password);
+    $('.reverse_proxy_warning').toggle(Boolean(oai_settings.reverse_proxy));
+}
+
+function upsertProxyPreset(name, url, password) {
+    const preset = proxies.find(p => p.name === name);
+    if (preset) {
+        preset.url = url;
+        preset.password = password;
+        selected_proxy = preset;
+    } else {
+        const new_proxy = { name, url, password };
+        proxies.push(new_proxy);
+        selected_proxy = new_proxy;
+    }
+    return selected_proxy;
 }
 
 export function loadProxyPresets(settings) {
@@ -7979,27 +8037,28 @@ export function loadProxyPresets(settings) {
     }
 
     proxyPresetsLoaded = true;
-    setProxyPreset(selected_proxy.name, selected_proxy.url, selected_proxy.password);
+    const presetName = selected_proxy?.name || 'None';
+    const presetUrl = selected_proxy?.url ?? '';
+    const presetPassword = selected_proxy?.password ?? '';
+    const shouldApplySelectedPreset = Boolean(presetUrl || presetPassword || presetName !== 'None');
+    if (shouldApplySelectedPreset) {
+        setProxyPreset(presetName, presetUrl, presetPassword);
+    } else {
+        upsertProxyPreset(presetName, presetUrl, presetPassword);
+        reconnectOpenAi();
+    }
     syncProxyPresetsDom();
 }
 
 function setProxyPreset(name, url, password) {
-    const preset = proxies.find(p => p.name === name);
-    if (preset) {
-        preset.url = url;
-        preset.password = password;
-        selected_proxy = preset;
-    } else {
-        let new_proxy = { name, url, password };
-        proxies.push(new_proxy);
-        selected_proxy = new_proxy;
-    }
+    upsertProxyPreset(name, url, password);
 
     $('#openai_reverse_proxy_name').val(name);
     oai_settings.reverse_proxy = url;
     $('#openai_reverse_proxy').val(oai_settings.reverse_proxy);
     oai_settings.proxy_password = password;
     $('#openai_proxy_access_key').val(oai_settings.proxy_password);
+    $('.reverse_proxy_warning').toggle(Boolean(oai_settings.reverse_proxy));
     reconnectOpenAi();
 }
 
@@ -8015,31 +8074,32 @@ function onProxyPresetChange() {
     saveSettingsDebounced();
 }
 
-$('#save_proxy').on('click', async function () {
-    const presetName = $('#openai_reverse_proxy_name').val();
-    const reverseProxy = $('#openai_reverse_proxy').val();
-    const proxyPassword = $('#openai_proxy_access_key').val();
+async function onSaveProxyClick() {
+    const presetName = String($('#openai_reverse_proxy_name').val() ?? '');
+    const reverseProxy = String($('#openai_reverse_proxy').val() ?? '');
+    const proxyPassword = String($('#openai_proxy_access_key').val() ?? '');
 
     setProxyPreset(presetName, reverseProxy, proxyPassword);
     saveSettingsDebounced();
     toastr.success(t`Proxy Saved`);
-    if ($('#openai_proxy_preset').val() !== presetName) {
+    const hasOption = $('#openai_proxy_preset option').toArray().some(opt => opt.value === presetName);
+    if (!hasOption) {
         const option = document.createElement('option');
-        option.text = String(presetName);
-        option.value = String(presetName);
+        option.text = presetName;
+        option.value = presetName;
 
         $('#openai_proxy_preset').append(option);
     }
     $('#openai_proxy_preset').val(presetName);
-});
+}
 
-$('#delete_proxy').on('click', async function () {
-    const presetName = $('#openai_reverse_proxy_name').val();
+async function onDeleteProxyClick() {
+    const presetName = String($('#openai_reverse_proxy_name').val() ?? '');
     const index = proxies.findIndex(preset => preset.name === presetName);
 
     if (index !== -1) {
         proxies.splice(index, 1);
-        $('#openai_proxy_preset option[value="' + presetName + '"]').remove();
+        $('#openai_proxy_preset option').filter((_, opt) => opt.value === presetName).remove();
 
         if (proxies.length > 0) {
             const newIndex = Math.max(0, index - 1);
@@ -8053,6 +8113,7 @@ $('#delete_proxy').on('click', async function () {
         $('#openai_reverse_proxy').val(selected_proxy.url);
         oai_settings.proxy_password = selected_proxy.password;
         $('#openai_proxy_access_key').val(selected_proxy.password);
+        $('.reverse_proxy_warning').toggle(Boolean(oai_settings.reverse_proxy));
 
         saveSettingsDebounced();
         $('#openai_proxy_preset').val(selected_proxy.name);
@@ -8060,7 +8121,7 @@ $('#delete_proxy').on('click', async function () {
     } else {
         toastr.error(t`Could not find proxy with name '${presetName}'`);
     }
-});
+}
 
 function runProxyCallback(_, value) {
     if (!value) {
@@ -8529,6 +8590,8 @@ export function initOpenAI() {
         $q('#openai_proxy_access_key_show').on('click', onProxyAccessKeyShowClick);
         $q('#customize_additional_parameters').on('click', onCustomizeParametersClick);
         $q('#openai_proxy_preset').on('change', onProxyPresetChange);
+        $q('#save_proxy').on('click', onSaveProxyClick);
+        $q('#delete_proxy').on('click', onDeleteProxyClick);
     }
 
     onDrawerHydrated('left-nav-panel', (panel) => {

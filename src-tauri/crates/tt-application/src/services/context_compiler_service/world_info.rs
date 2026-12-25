@@ -4,7 +4,6 @@ use serde_json::Value;
 
 use crate::errors::ApplicationError;
 use crate::services::prompt_template_service::TemplateSession;
-use crate::services::regex_service::RegexService;
 use crate::services::world_info_engine_service::{
     WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoActivationSession,
     WorldInfoRenderContext,
@@ -376,6 +375,7 @@ impl ContextCompilerService {
             let render_ctx = WorldInfoRenderContext {
                 template_session,
                 regex_scripts,
+                js_regex_fallback: self.regex_service.js_regex_fallback(),
             };
             self.world_info_engine
                 .admit_pre_preset_outlets(&mut session, &wi_macros, Some(&render_ctx))
@@ -405,6 +405,7 @@ impl ContextCompilerService {
         let render_ctx = WorldInfoRenderContext {
             template_session,
             regex_scripts,
+            js_regex_fallback: self.regex_service.js_regex_fallback(),
         };
         self.world_info_engine
             .admit_static_stage(world_info_session, &wi_macros, Some(&render_ctx))
@@ -469,6 +470,7 @@ impl ContextCompilerService {
         let render_ctx = WorldInfoRenderContext {
             template_session,
             regex_scripts,
+            js_regex_fallback: self.regex_service.js_regex_fallback(),
         };
         self.world_info_engine
             .admit_dynamic_stage(world_info_session, &wi_macros, Some(&render_ctx))
@@ -587,7 +589,7 @@ impl ContextCompilerService {
                 .evaluate_segment_in_book(&spec.content, &source_label, Some(&spec.book_name), None)
                 .await?;
             let wi_macros = template_session.macro_engine_snapshot();
-            let rendered = RegexService::apply_preloaded_scripts(
+            let rendered = self.regex_service.apply_scripts(
                 regex_scripts,
                 &evaluated,
                 RegexExecutionOptions {

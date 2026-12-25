@@ -555,11 +555,16 @@ fn agent_runtime_fixture_with_shell(
         embedding_service,
         tokenization_service.clone(),
     ));
-    let regex_service = Arc::new(tt_application::services::regex_service::RegexService::new(
-        settings_repository.clone(),
-        character_repository.clone(),
-        preset_repository.clone(),
-    ));
+    let regex_service = Arc::new(
+        tt_application::services::regex_service::RegexService::new(
+            settings_repository.clone(),
+            character_repository.clone(),
+            preset_repository.clone(),
+        )
+        .with_js_regex_fallback(Arc::new(
+            tt_adapter_prompt_template::QuickJsRegexFallback::new(),
+        )),
+    );
     let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
     let prompt_template_service = Arc::new(
         tt_application::services::prompt_template_service::PromptTemplateService::new(

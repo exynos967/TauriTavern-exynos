@@ -967,14 +967,19 @@ export function cancelChatBottomFrame() {
  * Scrolls the chat to the bottom if configured to do so.
  * @param {object} [options] Options
  * @param {boolean} [options.waitForFrame] If true, waits for the animation frame before scrolling
+ * @param {boolean} [options.respectScrollLock] If true, skips scrolling when the user locked or is actively interacting with chat scroll
  */
-export function scrollChatToBottom({ waitForFrame } = {}) {
+export function scrollChatToBottom({ waitForFrame, respectScrollLock = false } = {}) {
     if (!power_user.auto_scroll_chat_to_bottom) {
         return;
     }
 
     const doScroll = () => {
+        chatBottomFrame = null;
         const rt = getScriptRuntime();
+        if (respectScrollLock && (rt.scrollLock || rt.isChatScrollUserInteracting)) {
+            return;
+        }
         let position = rt.getChatScrollHeight();
 
         if (power_user.waifuMode) {
@@ -986,10 +991,16 @@ export function scrollChatToBottom({ waitForFrame } = {}) {
         }
 
         rt.setChatScrollTop(position);
-        chatBottomFrame = null;
     };
 
     cancelChatBottomFrame();
+
+    if (respectScrollLock) {
+        const rt = getScriptRuntime();
+        if (rt.scrollLock || rt.isChatScrollUserInteracting) {
+            return;
+        }
+    }
 
     if (!waitForFrame) {
         doScroll();

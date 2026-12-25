@@ -222,7 +222,7 @@ export class StreamingProcessor {
             this.markUIGenStarted();
         }
         rt.hideSwipeButtons({ hideCounters: true });
-        rt.scrollChatToBottom({ waitForFrame: true });
+        rt.scrollChatToBottom({ waitForFrame: true, respectScrollLock: true });
         return messageId;
     }
 
@@ -360,8 +360,8 @@ export class StreamingProcessor {
             this.setFirstSwipe(messageId, isFinal);
         }
 
-        if (!rt.scrollLock) {
-            rt.scrollChatToBottom({ waitForFrame: true });
+        if (!rt.scrollLock && !rt.isChatScrollUserInteracting) {
+            rt.scrollChatToBottom({ waitForFrame: true, respectScrollLock: true });
         }
     }
 
@@ -633,7 +633,6 @@ export class StreamingProcessor {
                 return this.result;
             }
             await delay(1); // delay for message to be rendered
-            rt.scrollLock = false;
         }
 
         // Stopping strings are expensive to calculate, especially with macros enabled. To remove stopping strings
