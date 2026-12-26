@@ -1,4 +1,5 @@
 import { invoke } from '../../../tauri-bridge.js';
+import { createAbortError } from '../../../tauri/main/kernel/abort-error.js';
 import { stripJsonl } from '../../../tauri/main/kernel/chat-utils.js';
 import {
     characterStemFromAvatarFileName,
@@ -60,25 +61,51 @@ export function buildGroupChatTarget(id) {
     return { kind: 'group', chatId };
 }
 
-async function loadChatPayload(target, allowNotFound) {
+function abortErrorForSignal(signal) {
+    return signal?.reason !== undefined ? signal.reason : createAbortError();
+}
+
+function closeReaderBestEffort(rid) {
+    if (rid === undefined || rid === null) return Promise.resolve();
+    return invoke('plugin:resources|close', { rid }).catch(() => {
+        // ignore cleanup errors on abort
+    });
+}
+
+async function loadChatPayload(target, allowNotFound, { signal = undefined } = {}) {
+    if (signal?.aborted) {
+        throw abortErrorForSignal(signal);
+    }
     const opened = await invoke('open_chat_payload_jsonl', { target, allowNotFound });
     if (opened === null || opened === undefined) {
+        if (signal?.aborted) {
+            throw abortErrorForSignal(signal);
+        }
         const payload = [];
         attachPayloadRevision(payload, target, 0);
         return payload;
     }
     const rid = typeof opened === 'object' ? opened.readerId : opened;
+    if (signal?.aborted) {
+        await closeReaderBestEffort(rid);
+        throw abortErrorForSignal(signal);
+    }
     const revision = typeof opened === 'object' && Number.isSafeInteger(opened.revision) && opened.revision >= 0
         ? opened.revision
         : undefined;
-    const payload = await jsonlStreamToPayload(createByteStream(rid));
+    const payload = await jsonlStreamToPayload(createByteStream(rid, { signal }), { signal });
+    if (signal?.aborted) {
+        throw abortErrorForSignal(signal);
+    }
     attachPayloadRevision(payload, target, revision);
     return payload;
 }
 
-export async function loadCharacterChatPayload({ characterName, avatarUrl, fileName, allowNotFound = false, coldSwipes = false }) {
+export async function loadCharacterChatPayload({ characterName, avatarUrl, fileName, allowNotFound = false, coldSwipes = false, signal = undefined }) {
     const target = buildCharacterChatTarget({ characterName, avatarUrl, fileName });
-    return coldSwipes ? loadColdChatPayload(target, allowNotFound) : loadChatPayload(target, allowNotFound);
+    return coldSwipes
+        ? loadColdChatPayload(target, allowNotFound, { signal })
+        : loadChatPayload(target, allowNotFound, { signal });
 }
 
 export async function saveCharacterChatPayload({ characterName, avatarUrl, fileName, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, expectedRevision = undefined, useActiveSessionRevision = true, revisionSession = undefined }) {
@@ -103,9 +130,11 @@ export async function saveCharacterChatMetadata({ characterName, avatarUrl, file
     });
 }
 
-export async function loadGroupChatPayload({ id, allowNotFound = false, coldSwipes = false }) {
+export async function loadGroupChatPayload({ id, allowNotFound = false, coldSwipes = false, signal = undefined }) {
     const target = buildGroupChatTarget(id);
-    return coldSwipes ? loadColdChatPayload(target, allowNotFound) : loadChatPayload(target, allowNotFound);
+    return coldSwipes
+        ? loadColdChatPayload(target, allowNotFound, { signal })
+        : loadChatPayload(target, allowNotFound, { signal });
 }
 
 export async function saveGroupChatPayload({ id, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, expectedRevision = undefined, useActiveSessionRevision = true, revisionSession = undefined }) {

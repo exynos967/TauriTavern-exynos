@@ -196,11 +196,14 @@ fn resolved_profile(preset: AgentPresetBinding) -> ResolvedAgentProfile {
 }
 
 mod p2_guidance_timeline_and_tool_catalog_tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
     use async_trait::async_trait;
+    use base64::Engine;
     use chrono::{TimeZone, Utc};
     use serde_json::{Map, Value, json};
     use tokio::sync::{Notify, watch};
@@ -212,7 +215,8 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
     use tt_domain::errors::DomainError;
     use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
     use tt_domain::models::agent::profile::{
-        AgentPresetBinding, AgentPresetBindingMode, AgentProfileDefinition, AgentProfileId,
+        AgentModelRetryPolicy, AgentPresetBinding, AgentPresetBindingMode, AgentProfileDefinition,
+        AgentProfileId,
     };
     use tt_domain::models::agent::session::{
         AgentSession, AgentSessionMessage, NewAgentSessionMessage,
@@ -220,9 +224,10 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
     use tt_domain::models::agent::{
         AgentChatRef, AgentChatRunTarget, AgentDelegationContinuation, AgentInvocation,
         AgentInvocationExitPolicy, AgentInvocationKind, AgentInvocationStatus,
-        AgentModelContentPart, AgentModelRequest, AgentModelRole, AgentRun, AgentRunEvent,
-        AgentRunEventLevel, AgentRunPresentation, AgentRunSkillScopeRefs, AgentRunStatus,
-        AgentRunSummaryProjection, AgentRunTarget, AgentTaskRecord, AgentTaskStatus,
+        AgentModelContentPart, AgentModelMessage, AgentModelRequest, AgentModelResponse,
+        AgentModelRole, AgentRun, AgentRunEvent, AgentRunEventLevel, AgentRunPresentation,
+        AgentRunSkillScopeRefs, AgentRunStatus, AgentRunSummaryProjection, AgentRunTarget,
+        AgentTaskRecord, AgentTaskStatus, AgentToolImage, AgentToolResult,
         ROOT_AGENT_INVOCATION_ID, WorkspaceManifest, WorkspacePath, WorkspacePersistentChangeSet,
     };
     use tt_domain::models::mcp::{
@@ -235,7 +240,10 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
         SkillReadResult, SkillScope, SkillScopeFilter, SkillScopeRetargetRequest,
         SkillScopeRetargetResult, SkillWriteRequest,
     };
-    use tt_domain::models::tool::{AgentToolScope, ToolChoice, ToolDescriptionOverride};
+    use tt_domain::models::tool::{
+        AgentToolScope, InvocationToolSnapshot, ToolChoice, ToolDescriptionOverride, ToolId,
+        ToolSnapshotId, ToolTurnContract,
+    };
     use tt_ports::extension_tools::ExtensionTools;
     use tt_ports::mcp::{McpCallOutcome, McpDiscoveryResult, McpGateway};
     use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
@@ -249,17 +257,21 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
     use tt_ports::repositories::mcp_server_repository::{McpRegistrationScan, McpServerRepository};
     use tt_ports::repositories::skill_repository::SkillRepository;
     use tt_ports::repositories::workspace_repository::WorkspaceRepository;
-    use tt_ports::tool_images::{StoredToolImage, ToolImageNormalizer, ToolImageRejection};
+    use tt_ports::tool_images::{
+        MAX_TOOL_IMAGE_BYTES, StoredToolImage, ToolImageNormalizer, ToolImageRejection,
+    };
     use tt_ports::workspace_fs::{
         WorkspaceAppendResult, WorkspaceDirectoryEntry, WorkspaceFs, WorkspaceMetadata,
         WorkspaceWriteGuard,
     };
-    use tt_ports::workspace_shell::{WorkspaceShell, WorkspaceShellRequest, WorkspaceShellResult};
+    use tt_ports::workspace_shell::{
+        WorkspaceShell, WorkspaceShellContext, WorkspaceShellRequest, WorkspaceShellResult,
+    };
 
-    use super::super::AgentRuntimeService;
     use super::super::guidance::{AgentGuidanceItem, AgentGuidanceMailbox};
     use super::super::scheduler::ActiveRunHandle;
     use super::super::timeline_projection::build_run_timeline_projection;
+    use super::super::{AgentRuntimeService, PreparedInvocation};
     use super::resolved_profile;
     use crate::dto::agent_dto::AgentSubmitGuidanceDto;
     use crate::errors::ApplicationError;
@@ -812,6 +824,16 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
         run_repo: Arc<TestRunRepo>,
         extension_tools: Vec<ExtensionTool>,
     ) -> Arc<AgentRuntimeService> {
+        let stub = Arc::new(RuntimeStubDeps);
+        make_runtime_service_with(run_repo, extension_tools, stub.clone(), stub)
+    }
+
+    fn make_runtime_service_with(
+        run_repo: Arc<TestRunRepo>,
+        extension_tools: Vec<ExtensionTool>,
+        workspace_repo: Arc<dyn WorkspaceRepository>,
+        model_gateway: Arc<dyn AgentModelGateway>,
+    ) -> Arc<AgentRuntimeService> {
         let noop = Arc::new(NoopDeps);
         let stub = Arc::new(RuntimeStubDeps);
         let tokenization = Arc::new(TokenizationService::new(noop.clone()));
@@ -863,11 +885,11 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
         Arc::new(AgentRuntimeService::new(
             run_repo,
             stub.clone(),
-            stub.clone(),
+            workspace_repo,
             noop.clone(),
             noop,
             skill_service,
-            stub.clone(),
+            model_gateway,
             profile_service,
             llm_connection_service,
             context_compiler,
@@ -912,14 +934,17 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
         service: &Arc<AgentRuntimeService>,
         run: &AgentRun,
     ) -> Arc<ActiveRunHandle> {
+        register_active_run_with_files(service, run, Arc::new(RuntimeStubDeps)).await
+    }
+
+    async fn register_active_run_with_files(
+        service: &Arc<AgentRuntimeService>,
+        run: &AgentRun,
+        files: Arc<dyn WorkspaceFs>,
+    ) -> Arc<ActiveRunHandle> {
         let (cancel_tx, _) = watch::channel(false);
         let handle = Arc::new(ActiveRunHandle::new(
-            service,
-            run,
-            Arc::new(RuntimeStubDeps),
-            cancel_tx,
-            None,
-            false,
+            service, run, files, cancel_tx, None, false,
         ));
         service
             .active_runs
@@ -1550,5 +1575,618 @@ mod p2_guidance_timeline_and_tool_catalog_tests {
             kept.input_schema["properties"]["q"]["description"],
             "Custom query help"
         );
+    }
+
+    #[derive(Default)]
+    struct CountingWorkspaceFs {
+        files: HashMap<String, Vec<u8>>,
+        read_calls: AtomicUsize,
+    }
+
+    impl CountingWorkspaceFs {
+        fn with_files(entries: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> Self {
+            Self {
+                files: entries
+                    .into_iter()
+                    .map(|(path, bytes)| (path.to_string(), bytes))
+                    .collect(),
+                read_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn read_calls(&self) -> usize {
+            self.read_calls.load(Ordering::SeqCst)
+        }
+
+        fn reset_read_calls(&self) {
+            self.read_calls.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceFs for CountingWorkspaceFs {
+        async fn read_file(
+            &self,
+            path: &WorkspacePath,
+            maximum_bytes: usize,
+        ) -> Result<Vec<u8>, DomainError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            let Some(bytes) = self.files.get(path.as_str()) else {
+                return Err(DomainError::NotFound(path.as_str().to_string()));
+            };
+            if bytes.len() > maximum_bytes {
+                return Err(DomainError::InvalidData(format!(
+                    "Workspace read exceeds {maximum_bytes} bytes: {}",
+                    path.as_str()
+                )));
+            }
+            Ok(bytes.clone())
+        }
+        async fn write_file(
+            &self,
+            _: &WorkspacePath,
+            _: &[u8],
+            _: WorkspaceWriteGuard,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn append_text(
+            &self,
+            _: &WorkspacePath,
+            _: &str,
+        ) -> Result<WorkspaceAppendResult, DomainError> {
+            unimplemented!()
+        }
+        async fn metadata(
+            &self,
+            _: Option<&WorkspacePath>,
+        ) -> Result<WorkspaceMetadata, DomainError> {
+            unimplemented!()
+        }
+        async fn create_dir(&self, _: &WorkspacePath, _: bool) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn read_dir(
+            &self,
+            _: Option<&WorkspacePath>,
+            _: usize,
+        ) -> Result<Vec<WorkspaceDirectoryEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn append_file(&self, _: &WorkspacePath, _: &[u8]) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: &WorkspacePath, _: bool) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename(&self, _: &WorkspacePath, _: &WorkspacePath) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn copy_file(&self, _: &WorkspacePath, _: &WorkspacePath) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Default)]
+    struct FailingWorkspaceRepo {
+        open_calls: AtomicUsize,
+    }
+
+    impl FailingWorkspaceRepo {
+        fn open_calls(&self) -> usize {
+            self.open_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceRepository for FailingWorkspaceRepo {
+        async fn validate_persistent_state(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn initialize_run(
+            &self,
+            _: &AgentRun,
+            _: &WorkspaceManifest,
+            _: &Value,
+            _: &tt_domain::models::agent::profile::ResolvedAgentProfile,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn read_manifest(&self, _: &str) -> Result<WorkspaceManifest, DomainError> {
+            unimplemented!()
+        }
+        async fn open_filesystem(&self, run_id: &str) -> Result<Arc<dyn WorkspaceFs>, DomainError> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            Err(DomainError::NotFound(format!(
+                "unexpected workspace open for {run_id}"
+            )))
+        }
+        async fn open_session_filesystem(
+            &self,
+            _: &str,
+        ) -> Result<Arc<dyn WorkspaceFs>, DomainError> {
+            unimplemented!()
+        }
+        async fn commit_persistent_changes(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<WorkspacePersistentChangeSet, DomainError> {
+            unimplemented!()
+        }
+        async fn save_invocation(&self, _: &AgentInvocation) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn load_invocation(&self, _: &str, _: &str) -> Result<AgentInvocation, DomainError> {
+            unimplemented!()
+        }
+        async fn try_load_invocation(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<AgentInvocation>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_invocations(&self, _: &str) -> Result<Vec<AgentInvocation>, DomainError> {
+            unimplemented!()
+        }
+        async fn save_task(&self, _: &AgentTaskRecord) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn load_task(&self, _: &str, _: &str) -> Result<AgentTaskRecord, DomainError> {
+            unimplemented!()
+        }
+        async fn list_tasks(&self, _: &str) -> Result<Vec<AgentTaskRecord>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    struct RecordingModelGateway {
+        requests: StdMutex<Vec<AgentModelRequest>>,
+        outcomes: StdMutex<VecDeque<Result<AgentModelExchange, ApplicationError>>>,
+    }
+
+    impl RecordingModelGateway {
+        fn new(
+            outcomes: impl IntoIterator<Item = Result<AgentModelExchange, ApplicationError>>,
+        ) -> Self {
+            Self {
+                requests: StdMutex::new(Vec::new()),
+                outcomes: StdMutex::new(outcomes.into_iter().collect()),
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<AgentModelRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AgentModelGateway for RecordingModelGateway {
+        async fn generate_with_cancel(
+            &self,
+            request: &AgentModelRequest,
+            _: Option<&mut (dyn FnMut(AgentModelStreamDelta) + Send)>,
+            _: watch::Receiver<bool>,
+        ) -> Result<AgentModelExchange, ApplicationError> {
+            self.requests.lock().unwrap().push(request.clone());
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("test gateway must have enough scripted outcomes")
+        }
+
+        async fn close_session(&self, _: &str) {}
+    }
+
+    fn dummy_model_exchange() -> AgentModelExchange {
+        AgentModelExchange {
+            response: AgentModelResponse {
+                message: AgentModelMessage {
+                    role: AgentModelRole::Assistant,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: "ok".to_string(),
+                    }],
+                    provider_metadata: Value::Null,
+                },
+                tool_calls: Vec::new(),
+                text: "ok".to_string(),
+                provider_metadata: Value::Null,
+                raw_response: Value::Null,
+            },
+            provider_state: Value::Null,
+        }
+    }
+
+    fn prepared_invocation_for_retry(
+        run_id: &str,
+        request: AgentModelRequest,
+        accepts_images: bool,
+    ) -> PreparedInvocation {
+        let now = Utc::now();
+        let mut profile = resolved_profile(AgentPresetBinding {
+            mode: AgentPresetBindingMode::CurrentPromptSnapshot,
+            ref_: None,
+            required: false,
+            reasoning_effort: None,
+        });
+        profile.run.model_retry = AgentModelRetryPolicy {
+            max_retries: 2,
+            interval_ms: 0,
+        };
+        let tool_snapshot =
+            InvocationToolSnapshot::try_new(ToolSnapshotId::parse("snap_1").unwrap(), Vec::new())
+                .unwrap();
+        let tool_turn = ToolTurnContract::all(&tool_snapshot, ToolChoice::Auto).unwrap();
+        PreparedInvocation {
+            runtime_context: Arc::new(WorkspaceShellContext::default()),
+            invocation: AgentInvocation {
+                id: ROOT_AGENT_INVOCATION_ID.to_string(),
+                run_id: run_id.to_string(),
+                parent_invocation_id: None,
+                profile_id: "writer".to_string(),
+                kind: AgentInvocationKind::Root,
+                status: AgentInvocationStatus::Running,
+                exit_policy: AgentInvocationExitPolicy::RunFinishAllowed,
+                created_at: now,
+                updated_at: now,
+            },
+            delegation_task_id: None,
+            profile,
+            tool_snapshot,
+            tool_turn,
+            request,
+            accepts_images,
+            effective_skills: Vec::new(),
+            active_world_books: Vec::new(),
+            activated_worldinfo_refs: Vec::new(),
+            session: None,
+        }
+    }
+
+    fn tool_result_part(
+        call_id: &str,
+        content: &str,
+        images: Vec<AgentToolImage>,
+    ) -> AgentModelContentPart {
+        let mut result = AgentToolResult::new(
+            call_id.to_string(),
+            ToolId::parse("builtin:workspace.read_file").unwrap(),
+            content.to_string(),
+            Value::Null,
+        );
+        result.images = images;
+        AgentModelContentPart::ToolResult { result }
+    }
+
+    #[tokio::test]
+    async fn hydrate_tool_images_borrows_text_only_request_without_workspace_access_and_reuses_across_retries()
+     {
+        let run_repo = Arc::new(TestRunRepo::default());
+        let workspace_repo = Arc::new(FailingWorkspaceRepo::default());
+        let gateway = Arc::new(RecordingModelGateway::new([
+            Err(ApplicationError::Transient("temporary glitch".to_string())),
+            Ok(dummy_model_exchange()),
+        ]));
+        let service = make_runtime_service_with(
+            Arc::clone(&run_repo),
+            Vec::new(),
+            workspace_repo.clone(),
+            gateway.clone(),
+        );
+
+        let request = AgentModelRequest {
+            payload: Map::from_iter([("model".to_string(), json!("gpt-test"))]),
+            messages: vec![
+                AgentModelMessage {
+                    role: AgentModelRole::User,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: "hello".to_string(),
+                    }],
+                    provider_metadata: Value::Null,
+                },
+                AgentModelMessage {
+                    role: AgentModelRole::Tool,
+                    parts: vec![tool_result_part("call_text", "plain result", Vec::new())],
+                    provider_metadata: Value::Null,
+                },
+            ],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            provider_state: Value::Null,
+        };
+
+        // Direct fast-path verification: no clone and no workspace access even for an unregistered run.
+        let hydrated = service
+            .hydrate_tool_images("unregistered_run", &request, true)
+            .await
+            .expect("text-only request must succeed without workspace access");
+        assert!(matches!(hydrated, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(hydrated.as_ref(), &request));
+        assert_eq!(workspace_repo.open_calls(), 0);
+
+        // Retry verification: model gateway receives identical requests across retry attempts with zero workspace reads.
+        let run = chat_run("run_text_retry", AgentRunStatus::CallingModel);
+        run_repo.insert_run(run.clone());
+        let files = Arc::new(CountingWorkspaceFs::default());
+        register_active_run_with_files(&service, &run, files.clone()).await;
+
+        let prepared = prepared_invocation_for_retry(&run.id, request.clone(), true);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        service
+            .generate_model_with_retry(&prepared, 1, &request, false, &mut cancel_rx)
+            .await
+            .expect("retry should succeed on second attempt");
+
+        let recorded = gateway.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].messages, request.messages);
+        assert_eq!(recorded[1].messages, request.messages);
+        assert_eq!(recorded[0].payload, request.payload);
+        assert_eq!(recorded[1].payload, request.payload);
+        assert_eq!(files.read_calls(), 0);
+        assert_eq!(workspace_repo.open_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn hydrate_tool_images_loads_media_in_order_propagates_errors_and_hydrates_once_across_retries()
+     {
+        let run_repo = Arc::new(TestRunRepo::default());
+        let workspace_repo = Arc::new(FailingWorkspaceRepo::default());
+        let gateway = Arc::new(RecordingModelGateway::new([
+            Err(ApplicationError::Transient("retry once".to_string())),
+            Ok(dummy_model_exchange()),
+        ]));
+        let service = make_runtime_service_with(
+            Arc::clone(&run_repo),
+            Vec::new(),
+            workspace_repo.clone(),
+            gateway.clone(),
+        );
+
+        let png_bytes = b"png-bytes-a".to_vec();
+        let jpg_bytes = b"jpg-bytes-b".to_vec();
+        let files = Arc::new(CountingWorkspaceFs::with_files([
+            ("tools/a.png", png_bytes.clone()),
+            ("tools/b.jpg", jpg_bytes.clone()),
+            ("tools/huge.png", vec![0_u8; MAX_TOOL_IMAGE_BYTES + 1]),
+        ]));
+        let run = chat_run("run_images_ok", AgentRunStatus::CallingModel);
+        run_repo.insert_run(run.clone());
+        register_active_run_with_files(&service, &run, files.clone()).await;
+
+        let request = AgentModelRequest {
+            payload: Map::new(),
+            messages: vec![
+                AgentModelMessage {
+                    role: AgentModelRole::User,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: "inspect".to_string(),
+                    }],
+                    provider_metadata: Value::Null,
+                },
+                AgentModelMessage {
+                    role: AgentModelRole::Tool,
+                    parts: vec![
+                        AgentModelContentPart::Text {
+                            text: "prefix".to_string(),
+                        },
+                        tool_result_part(
+                            "call_multi",
+                            "two captures",
+                            vec![
+                                AgentToolImage {
+                                    path: "tools/a.png".to_string(),
+                                    mime_type: "image/png".to_string(),
+                                },
+                                AgentToolImage {
+                                    path: "tools/b.jpg".to_string(),
+                                    mime_type: "image/jpeg".to_string(),
+                                },
+                            ],
+                        ),
+                        AgentModelContentPart::Text {
+                            text: "between".to_string(),
+                        },
+                        tool_result_part("call_empty", "no image", Vec::new()),
+                        tool_result_part(
+                            "call_single",
+                            "one capture",
+                            vec![AgentToolImage {
+                                path: "tools/a.png".to_string(),
+                                mime_type: "image/png".to_string(),
+                            }],
+                        ),
+                    ],
+                    provider_metadata: Value::Null,
+                },
+            ],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            provider_state: Value::Null,
+        };
+
+        let expected_png_media = AgentModelContentPart::Media {
+            mime_type: "image/png".to_string(),
+            value: json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+                    )
+                }
+            }),
+        };
+        let expected_jpg_media = AgentModelContentPart::Media {
+            mime_type: "image/jpeg".to_string(),
+            value: json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!(
+                        "data:image/jpeg;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&jpg_bytes)
+                    )
+                }
+            }),
+        };
+
+        let hydrated = service
+            .hydrate_tool_images(&run.id, &request, true)
+            .await
+            .expect("image hydration must succeed");
+        assert!(matches!(hydrated, Cow::Owned(_)));
+        assert_eq!(hydrated.messages[0], request.messages[0]);
+        assert_eq!(
+            hydrated.messages[1].parts,
+            vec![
+                request.messages[1].parts[0].clone(),
+                request.messages[1].parts[1].clone(),
+                expected_png_media.clone(),
+                expected_jpg_media.clone(),
+                request.messages[1].parts[2].clone(),
+                request.messages[1].parts[3].clone(),
+                request.messages[1].parts[4].clone(),
+                expected_png_media,
+            ]
+        );
+        assert_eq!(files.read_calls(), 3);
+
+        // Retry loop must hydrate once and reuse the hydrated request across attempts.
+        files.reset_read_calls();
+        let prepared = prepared_invocation_for_retry(&run.id, request.clone(), true);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        service
+            .generate_model_with_retry(&prepared, 1, &request, false, &mut cancel_rx)
+            .await
+            .expect("retry should succeed on second attempt");
+
+        assert_eq!(files.read_calls(), 3);
+        let recorded = gateway.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].messages, hydrated.messages);
+        assert_eq!(recorded[1].messages, hydrated.messages);
+
+        // Missing, oversized, and invalid-path images must propagate errors fail-fast.
+        for (path, expect_not_found) in [
+            ("tools/missing.png", true),
+            ("tools/huge.png", false),
+            ("../escape.png", false),
+        ] {
+            let bad_request = AgentModelRequest {
+                payload: Map::new(),
+                messages: vec![AgentModelMessage {
+                    role: AgentModelRole::Tool,
+                    parts: vec![tool_result_part(
+                        "call_bad",
+                        "capture",
+                        vec![AgentToolImage {
+                            path: path.to_string(),
+                            mime_type: "image/png".to_string(),
+                        }],
+                    )],
+                    provider_metadata: Value::Null,
+                }],
+                tools: Vec::new(),
+                tool_choice: ToolChoice::Auto,
+                provider_state: Value::Null,
+            };
+            let err = service
+                .hydrate_tool_images(&run.id, &bad_request, true)
+                .await
+                .expect_err(&format!("image path `{path}` must fail"));
+            if expect_not_found {
+                assert!(
+                    matches!(err, ApplicationError::NotFound(_)),
+                    "expected NotFound for {path}, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, ApplicationError::ValidationError(_)),
+                    "expected ValidationError for {path}, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_tool_images_appends_notice_per_image_without_workspace_access_when_model_rejects_images()
+     {
+        let run_repo = Arc::new(TestRunRepo::default());
+        let workspace_repo = Arc::new(FailingWorkspaceRepo::default());
+        let service = make_runtime_service_with(
+            run_repo,
+            Vec::new(),
+            workspace_repo.clone(),
+            Arc::new(RuntimeStubDeps),
+        );
+
+        let request = AgentModelRequest {
+            payload: Map::new(),
+            messages: vec![
+                AgentModelMessage {
+                    role: AgentModelRole::User,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: "hello".to_string(),
+                    }],
+                    provider_metadata: Value::Null,
+                },
+                AgentModelMessage {
+                    role: AgentModelRole::Tool,
+                    parts: vec![
+                        tool_result_part(
+                            "call_two_images",
+                            "Captured.",
+                            vec![
+                                AgentToolImage {
+                                    path: "tools/a.png".to_string(),
+                                    mime_type: "image/png".to_string(),
+                                },
+                                AgentToolImage {
+                                    path: "tools/b.jpg".to_string(),
+                                    mime_type: "image/jpeg".to_string(),
+                                },
+                            ],
+                        ),
+                        tool_result_part("call_no_images", "Plain text.", Vec::new()),
+                    ],
+                    provider_metadata: Value::Null,
+                },
+            ],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            provider_state: Value::Null,
+        };
+
+        let hydrated = service
+            .hydrate_tool_images("unregistered_run", &request, false)
+            .await
+            .expect("rejecting images must not require workspace access");
+        assert!(matches!(hydrated, Cow::Owned(_)));
+        assert_eq!(workspace_repo.open_calls(), 0);
+        assert_eq!(hydrated.messages[0], request.messages[0]);
+        assert_eq!(hydrated.messages[1].parts.len(), 2);
+        assert!(
+            hydrated.messages[1]
+                .parts
+                .iter()
+                .all(|part| !matches!(part, AgentModelContentPart::Media { .. }))
+        );
+
+        let AgentModelContentPart::ToolResult { result: two_img } = &hydrated.messages[1].parts[0]
+        else {
+            panic!("expected first ToolResult");
+        };
+        assert_eq!(
+            two_img.content,
+            "Captured.\n\n[The image is not shown: this model does not accept images.]\n\n[The image is not shown: this model does not accept images.]"
+        );
+
+        let AgentModelContentPart::ToolResult { result: no_img } = &hydrated.messages[1].parts[1]
+        else {
+            panic!("expected second ToolResult");
+        };
+        assert_eq!(no_img.content, "Plain text.");
     }
 }

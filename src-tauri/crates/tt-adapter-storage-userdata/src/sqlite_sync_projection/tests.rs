@@ -1563,9 +1563,16 @@ fn legacy_api_id_preset_upsert_deduplicates_delete_prevents_resurrection_and_exp
     );
 
     // 3. Structured export passes without `duplicate logical preset identity`.
-    let exported =
-        export_user_structured_files(&lib, temp.path(), false, |_| Ok(Personas::default()))
-            .expect("structured export must pass after legacy preset deduplication");
+    let mut export_sink = crate::test_support::VecStructuredExportSink::default();
+    export_user_structured_files(
+        &lib,
+        temp.path(),
+        false,
+        |_| Ok(Personas::default()),
+        &mut export_sink,
+    )
+    .expect("structured export must pass after legacy preset deduplication");
+    let exported = export_sink.entries;
     assert!(
         exported
             .iter()
@@ -1585,8 +1592,14 @@ fn legacy_api_id_preset_upsert_deduplicates_delete_prevents_resurrection_and_exp
         ))
     );
     assert_eq!(read_preset_watermark(&lib), Some(16));
-    export_user_structured_files(&lib, temp.path(), false, |_| Ok(Personas::default()))
-        .expect("structured export remains clean after recreate");
+    export_user_structured_files(
+        &lib,
+        temp.path(),
+        false,
+        |_| Ok(Personas::default()),
+        &mut crate::test_support::VecStructuredExportSink::default(),
+    )
+    .expect("structured export remains clean after recreate");
 }
 
 #[test]
@@ -2494,7 +2507,12 @@ fn character_sync_mid_batch_avatar_failure_blocks_projection_and_recovers_full_b
         "read_projected_file MUST block projection while Bob.png is pending"
     );
     assert!(
-        export_character_structured_files(&lib, &chars_dir).is_err(),
+        export_character_structured_files(
+            &lib,
+            &chars_dir,
+            &mut crate::test_support::VecStructuredExportSink::default(),
+        )
+        .is_err(),
         "user backup export MUST block while avatars are pending"
     );
 

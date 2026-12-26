@@ -9,6 +9,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{Value, value::RawValue};
 use tokio::sync::RwLock;
@@ -45,11 +46,384 @@ const SNIPPET_MAX_CHARS: usize = 200;
 const SNIPPET_CONTEXT_BEFORE: usize = 40;
 const MAX_QUERY_TOKENS: usize = 64;
 const MAX_BIGRAM_TOKENS_PER_SEGMENT: usize = 32;
+const SQLITE_IN_BATCH_SIZE: usize = 500;
 
-const CHAT_SUMMARY_COLS: &str = "owner_key, file_name, byte_size, message_count,
+const CHAT_SUMMARY_COLS_WITH_METADATA: &str = "owner_key, file_name, byte_size, message_count,
     last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw, revision";
+const CHAT_SUMMARY_COLS_WITHOUT_METADATA: &str = "owner_key, file_name, byte_size, message_count,
+    last_message_preview, updated_at_ms, chat_id_hash, NULL, revision";
 const CHAT_MESSAGES_SQL: &str =
     "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC";
+
+fn chat_summary_cols(include_metadata: bool) -> &'static str {
+    if include_metadata {
+        CHAT_SUMMARY_COLS_WITH_METADATA
+    } else {
+        CHAT_SUMMARY_COLS_WITHOUT_METADATA
+    }
+}
+
+fn sql_in_placeholders(len: usize) -> String {
+    debug_assert!(len > 0);
+    let mut out = String::with_capacity(len * 2 - 1);
+    for idx in 0..len {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
+pub(super) enum ChatScope {
+    AllCharacters,
+    CharacterOwner(String),
+    AllGroups,
+    GroupFiles(Vec<String>),
+}
+
+impl ChatScope {
+    pub(super) fn character(character_filter: Option<&str>) -> Self {
+        match character_filter {
+            Some(name) => Self::CharacterOwner(SqliteChatRepository::owner_key_for_character(name)),
+            None => Self::AllCharacters,
+        }
+    }
+
+    pub(super) fn group(chat_ids: Option<&[String]>) -> Self {
+        match chat_ids {
+            Some(ids) => {
+                let mut seen = HashSet::with_capacity(ids.len());
+                let mut stems = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let stem = strip_jsonl_extension(id);
+                    if seen.insert(stem) {
+                        stems.push(stem.to_owned());
+                    }
+                }
+                Self::GroupFiles(stems)
+            }
+            None => Self::AllGroups,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::AllCharacters | Self::CharacterOwner(_) => "character",
+            Self::AllGroups | Self::GroupFiles(_) => "group",
+        }
+    }
+
+    fn is_empty_allowlist(&self) -> bool {
+        matches!(self, Self::GroupFiles(stems) if stems.is_empty())
+    }
+
+    fn is_scoped(&self) -> bool {
+        !matches!(self, Self::AllCharacters)
+    }
+}
+
+struct ActiveChatIds {
+    sorted: Vec<i64>,
+    set: HashSet<i64>,
+}
+
+impl ActiveChatIds {
+    fn from_set(set: HashSet<i64>) -> Self {
+        let mut sorted: Vec<i64> = set.iter().copied().collect();
+        sorted.sort_unstable();
+        Self { sorted, set }
+    }
+
+    fn from_vec(mut sorted: Vec<i64>) -> Self {
+        sorted.sort_unstable();
+        sorted.dedup();
+        let set = sorted.iter().copied().collect();
+        Self { sorted, set }
+    }
+
+    fn len(&self) -> usize {
+        self.sorted.len()
+    }
+
+    fn contains(&self, id: i64) -> bool {
+        self.set.contains(&id)
+    }
+
+    fn as_slice(&self) -> &[i64] {
+        &self.sorted
+    }
+}
+
+fn resolve_scope_chat_ids(conn: &Connection, scope: &ChatScope) -> Result<Vec<i64>, DomainError> {
+    match scope {
+        ChatScope::AllCharacters => Ok(Vec::new()),
+        ChatScope::CharacterOwner(owner_key) => {
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM chats WHERE kind = 'character' AND owner_key = ?1")
+                .map_err(|e| map_sqlite_error("Prepare character scope chat_ids", e))?;
+            let rows = stmt
+                .query_map([owner_key], |r| r.get::<_, i64>(0))
+                .map_err(|e| map_sqlite_error("Query character scope chat_ids", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("Read character scope chat_id", e))
+        }
+        ChatScope::AllGroups => {
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM chats WHERE kind = 'group' AND owner_key = ''")
+                .map_err(|e| map_sqlite_error("Prepare group scope chat_ids", e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| map_sqlite_error("Query group scope chat_ids", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("Read group scope chat_id", e))
+        }
+        ChatScope::GroupFiles(stems) => {
+            let mut ids = Vec::with_capacity(stems.len());
+            for chunk in stems.chunks(SQLITE_IN_BATCH_SIZE) {
+                let placeholders = sql_in_placeholders(chunk.len());
+                let sql = format!(
+                    "SELECT id FROM chats WHERE kind = 'group' AND owner_key = '' AND file_name IN ({placeholders})"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| map_sqlite_error("Prepare group file scope chat_ids", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .map_err(|e| map_sqlite_error("Query group file scope chat_ids", e))?;
+                for row in rows {
+                    ids.push(
+                        row.map_err(|e| map_sqlite_error("Read group file scope chat_id", e))?,
+                    );
+                }
+            }
+            Ok(ids)
+        }
+    }
+}
+
+fn query_message_rowid_bounds(
+    conn: &Connection,
+    chat_ids: &[i64],
+) -> Result<Option<(i64, i64)>, DomainError> {
+    let mut min_id: Option<i64> = None;
+    let mut max_id: Option<i64> = None;
+    for chunk in chat_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_in_placeholders(chunk.len());
+        let sql =
+            format!("SELECT MIN(id), MAX(id) FROM chat_messages WHERE chat_id IN ({placeholders})");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_sqlite_error("Prepare scoped message rowid bounds", e))?;
+        let (chunk_min, chunk_max): (Option<i64>, Option<i64>) = stmt
+            .query_row(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| map_sqlite_error("Query scoped message rowid bounds", e))?;
+        if let (Some(lo), Some(hi)) = (chunk_min, chunk_max) {
+            min_id = Some(min_id.map_or(lo, |cur| cur.min(lo)));
+            max_id = Some(max_id.map_or(hi, |cur| cur.max(hi)));
+        }
+    }
+    Ok(min_id.zip(max_id))
+}
+
+fn query_fts_chat_ids_bounded(
+    conn: &Connection,
+    fts_query: &str,
+    min_id: i64,
+    max_id: i64,
+    scope_ids: &ActiveChatIds,
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    // CROSS JOIN keeps FTS5 as the driving loop with rowid range constraint (`BETWEEN`),
+    // avoiding full posting-list scans on scoped high-frequency terms and avoiding table scans
+    // on rare terms over wide interleaved spans. Exact `scope_ids` membership is still verified
+    // below because interleaved chats from other scopes may fall inside `[min_id, max_id]`.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT DISTINCT m.chat_id
+             FROM chat_messages_fts f
+             CROSS JOIN chat_messages m ON m.id = f.rowid
+             WHERE chat_messages_fts MATCH ?1
+               AND f.rowid BETWEEN ?2 AND ?3",
+        )
+        .map_err(|e| map_sqlite_error("Prepare bounded FTS chat search", e))?;
+    let rows = stmt
+        .query_map(params![fts_query, min_id, max_id], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_error("Execute bounded FTS chat search", e))?;
+    for row in rows {
+        let chat_id = row.map_err(|e| map_sqlite_error("Read bounded FTS chat_id", e))?;
+        if scope_ids.contains(chat_id) {
+            out.insert(chat_id);
+        }
+    }
+    Ok(())
+}
+
+fn query_fts_chat_ids_unbounded(
+    conn: &Connection,
+    fts_query: &str,
+    scope_ids: Option<&ActiveChatIds>,
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT DISTINCT m.chat_id
+             FROM chat_messages_fts f
+             CROSS JOIN chat_messages m ON m.id = f.rowid
+             WHERE chat_messages_fts MATCH ?1",
+        )
+        .map_err(|e| map_sqlite_error("Prepare FTS chat search", e))?;
+    let rows = stmt
+        .query_map([fts_query], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_error("Execute FTS chat search", e))?;
+    for row in rows {
+        let chat_id = row.map_err(|e| map_sqlite_error("Read FTS chat_id", e))?;
+        if scope_ids.is_none_or(|allowed| allowed.contains(chat_id)) {
+            out.insert(chat_id);
+        }
+    }
+    Ok(())
+}
+
+fn query_short_term_chat_ids_scoped(
+    conn: &Connection,
+    frag: &str,
+    chat_ids: &[i64],
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    for chunk in chat_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_in_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT DISTINCT chat_id FROM chat_messages
+             WHERE chat_id IN ({placeholders})
+               AND (INSTR(LOWER(mes), ?) > 0 OR INSTR(LOWER(name), ?) > 0)"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_sqlite_error("Prepare scoped short chat search", e))?;
+        let frag_val = ValueRef::Text(frag.as_bytes());
+        let args = chunk
+            .iter()
+            .map(|&id| ValueRef::Integer(id))
+            .chain([frag_val, frag_val]);
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))
+            .map_err(|e| map_sqlite_error("Execute scoped short chat search", e))?;
+        for row in rows {
+            out.insert(row.map_err(|e| map_sqlite_error("Read scoped short chat_id", e))?);
+        }
+    }
+    Ok(())
+}
+
+fn query_short_term_chat_ids_unscoped(
+    conn: &Connection,
+    frag: &str,
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT DISTINCT chat_id FROM chat_messages
+             WHERE INSTR(LOWER(mes), ?1) > 0 OR INSTR(LOWER(name), ?1) > 0",
+        )
+        .map_err(|e| map_sqlite_error("Prepare short chat search", e))?;
+    let rows = stmt
+        .query_map([frag], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_error("Execute short chat search", e))?;
+    for row in rows {
+        out.insert(row.map_err(|e| map_sqlite_error("Read short chat_id", e))?);
+    }
+    Ok(())
+}
+
+fn query_header_chat_ids_scoped(
+    conn: &Connection,
+    frag: &str,
+    chat_ids: &[i64],
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    for chunk in chat_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_in_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT id FROM chats
+             WHERE id IN ({placeholders})
+               AND (INSTR(LOWER(file_name), ?) > 0 OR INSTR(LOWER(header_raw), ?) > 0)"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_sqlite_error("Prepare scoped header chat search", e))?;
+        let frag_val = ValueRef::Text(frag.as_bytes());
+        let args = chunk
+            .iter()
+            .map(|&id| ValueRef::Integer(id))
+            .chain([frag_val, frag_val]);
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))
+            .map_err(|e| map_sqlite_error("Execute scoped header chat search", e))?;
+        for row in rows {
+            out.insert(row.map_err(|e| map_sqlite_error("Read scoped header chat_id", e))?);
+        }
+    }
+    Ok(())
+}
+
+fn query_header_chat_ids_unscoped(
+    conn: &Connection,
+    kind: &'static str,
+    frag: &str,
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id FROM chats
+             WHERE kind = ?1
+               AND (INSTR(LOWER(file_name), ?2) > 0 OR INSTR(LOWER(header_raw), ?2) > 0)",
+        )
+        .map_err(|e| map_sqlite_error("Prepare header chat search", e))?;
+    let rows = stmt
+        .query_map(params![kind, frag], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_error("Execute header chat search", e))?;
+    for row in rows {
+        out.insert(row.map_err(|e| map_sqlite_error("Read header chat_id", e))?);
+    }
+    Ok(())
+}
+
+fn load_summaries_by_ids(
+    conn: &Connection,
+    kind: &'static str,
+    chat_ids: &[i64],
+    include_metadata: bool,
+) -> Result<Vec<ChatSearchResult>, DomainError> {
+    if chat_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cols = chat_summary_cols(include_metadata);
+    let mut results = Vec::with_capacity(chat_ids.len());
+    for chunk in chat_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_in_placeholders(chunk.len());
+        let sql = format!("SELECT {cols} FROM chats WHERE kind = ? AND id IN ({placeholders})");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_sqlite_error("Prepare batched chat summaries", e))?;
+        let args = std::iter::once(ValueRef::Text(kind.as_bytes()))
+            .chain(chunk.iter().map(|&id| ValueRef::Integer(id)));
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                search_result_from_row(r, include_metadata)
+            })
+            .map_err(|e| map_sqlite_error("Query batched chat summaries", e))?;
+        for row in rows {
+            results.push(row.map_err(|e| map_sqlite_error("Read batched chat summary", e))?);
+        }
+    }
+    results.sort_by_key(|r| Reverse(r.date));
+    Ok(results)
+}
 
 fn require_chat_row<T>(
     conn: &Connection,
@@ -93,7 +467,12 @@ fn search_result_from_row(
     include_metadata: bool,
 ) -> rusqlite::Result<ChatSearchResult> {
     let file_stem: String = r.get(1)?;
-    let raw: Option<String> = r.get(7)?;
+    let chat_metadata = if include_metadata {
+        r.get::<_, Option<String>>(7)?
+            .and_then(|s| RawValue::from_string(s).ok())
+    } else {
+        None
+    };
     Ok(ChatSearchResult {
         character_name: r.get(0)?,
         file_name: format!("{file_stem}.jsonl"),
@@ -102,9 +481,7 @@ fn search_result_from_row(
         preview: r.get(4)?,
         date: r.get(5)?,
         chat_id: r.get(6)?,
-        chat_metadata: raw
-            .filter(|_| include_metadata)
-            .and_then(|s| RawValue::from_string(s).ok()),
+        chat_metadata,
         revision: Some(r.get(8)?),
     })
 }
@@ -446,10 +823,11 @@ impl SqliteChatRepository {
         stem: String,
         include_metadata: bool,
     ) -> Result<ChatSearchResult, DomainError> {
+        let cols = chat_summary_cols(include_metadata);
         self.library.read_async(move |conn| {
             query_optional(
                 conn,
-                &format!("SELECT {CHAT_SUMMARY_COLS} FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3"),
+                &format!("SELECT {cols} FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3"),
                 params![kind, owner_key, stem],
                 |r| search_result_from_row(r, include_metadata),
                 &format!("Query {kind} chat summary"),
@@ -480,48 +858,77 @@ impl SqliteChatRepository {
 
     pub(super) async fn list_summaries_internal(
         &self,
-        kind: &'static str,
-        owner_filter: Option<String>,
-        chat_ids: Option<Vec<String>>,
+        scope: ChatScope,
         include_metadata: bool,
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
+        if scope.is_empty_allowlist() {
+            return Ok(Vec::new());
+        }
+        let cols = chat_summary_cols(include_metadata);
         self.library
-            .read_async(move |conn| {
-                let (predicate, contexts) = if owner_filter.is_some() {
-                    (" AND owner_key = ?2", ["Prepare list_summaries by owner", "Query list_summaries by owner", "Read summary row"])
-                } else {
-                    ("", ["Prepare list_summaries", "Query list_summaries", "Read summary row"])
-                };
-                let sql = format!("SELECT {CHAT_SUMMARY_COLS} FROM chats WHERE kind = ?1{predicate} ORDER BY updated_at_ms DESC");
-                let args = std::iter::once(kind).chain(owner_filter.as_deref());
-                let allowed: Option<HashSet<&str>> = if owner_filter.is_none() {
-                    chat_ids
-                        .as_ref()
-                        .map(|ids| ids.iter().map(|id| strip_jsonl_extension(id)).collect())
-                } else {
-                    None
-                };
-                let mut stmt = conn
-                    .prepare_cached(&sql)
-                    .map_err(|e| map_sqlite_error(contexts[0], e))?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(args), |r| {
-                        if let Some(allowed) = &allowed {
-                            let stem: String = r.get(1)?;
-                            if !allowed.contains(strip_jsonl_extension(&stem)) {
-                                return Ok(None);
-                            }
-                        }
-                        search_result_from_row(r, include_metadata).map(Some)
-                    })
-                    .map_err(|e| map_sqlite_error(contexts[1], e))?;
-                let mut results = Vec::new();
-                for row in rows {
-                    if let Some(item) = row.map_err(|e| map_sqlite_error(contexts[2], e))? {
-                        results.push(item);
-                    }
+            .read_async(move |conn| match scope {
+                ChatScope::AllCharacters => {
+                    let sql = format!(
+                        "SELECT {cols} FROM chats WHERE kind = 'character' ORDER BY updated_at_ms DESC"
+                    );
+                    let mut stmt = conn
+                        .prepare_cached(&sql)
+                        .map_err(|e| map_sqlite_error("Prepare list_summaries", e))?;
+                    let rows = stmt
+                        .query_map([], |r| search_result_from_row(r, include_metadata))
+                        .map_err(|e| map_sqlite_error("Query list_summaries", e))?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error("Read summary row", e))
                 }
-                Ok(results)
+                ChatScope::CharacterOwner(owner_key) => {
+                    let sql = format!(
+                        "SELECT {cols} FROM chats WHERE kind = 'character' AND owner_key = ?1 ORDER BY updated_at_ms DESC"
+                    );
+                    let mut stmt = conn
+                        .prepare_cached(&sql)
+                        .map_err(|e| map_sqlite_error("Prepare list_summaries by owner", e))?;
+                    let rows = stmt
+                        .query_map([owner_key], |r| search_result_from_row(r, include_metadata))
+                        .map_err(|e| map_sqlite_error("Query list_summaries by owner", e))?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error("Read summary row", e))
+                }
+                ChatScope::AllGroups => {
+                    let sql = format!(
+                        "SELECT {cols} FROM chats WHERE kind = 'group' AND owner_key = '' ORDER BY updated_at_ms DESC"
+                    );
+                    let mut stmt = conn
+                        .prepare_cached(&sql)
+                        .map_err(|e| map_sqlite_error("Prepare list group summaries", e))?;
+                    let rows = stmt
+                        .query_map([], |r| search_result_from_row(r, include_metadata))
+                        .map_err(|e| map_sqlite_error("Query list group summaries", e))?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error("Read summary row", e))
+                }
+                ChatScope::GroupFiles(stems) => {
+                    let mut results = Vec::with_capacity(stems.len());
+                    for chunk in stems.chunks(SQLITE_IN_BATCH_SIZE) {
+                        let placeholders = sql_in_placeholders(chunk.len());
+                        let sql = format!(
+                            "SELECT {cols} FROM chats WHERE kind = 'group' AND owner_key = '' AND file_name IN ({placeholders})"
+                        );
+                        let mut stmt = conn
+                            .prepare(&sql)
+                            .map_err(|e| map_sqlite_error("Prepare scoped group summaries", e))?;
+                        let rows = stmt
+                            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                                search_result_from_row(r, include_metadata)
+                            })
+                            .map_err(|e| map_sqlite_error("Query scoped group summaries", e))?;
+                        for row in rows {
+                            results
+                                .push(row.map_err(|e| map_sqlite_error("Read summary row", e))?);
+                        }
+                    }
+                    results.sort_by_key(|r| Reverse(r.date));
+                    Ok(results)
+                }
             })
             .await
     }
@@ -534,12 +941,7 @@ impl SqliteChatRepository {
         pinned: &[PinnedCharacterChat],
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
         let all = self
-            .list_summaries_internal(
-                "character",
-                character_filter.map(Self::owner_key_for_character),
-                None,
-                include_metadata,
-            )
+            .list_summaries_internal(ChatScope::character(character_filter), include_metadata)
             .await?;
         let pinned_keys: HashSet<(String, String)> = pinned
             .iter()
@@ -571,12 +973,7 @@ impl SqliteChatRepository {
         pinned: &[PinnedGroupChat],
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
         let all = self
-            .list_summaries_internal(
-                "group",
-                None,
-                chat_ids.map(|s| s.to_vec()),
-                include_metadata,
-            )
+            .list_summaries_internal(ChatScope::group(chat_ids), include_metadata)
             .await?;
         let pinned_keys: HashSet<String> = pinned
             .iter()
@@ -590,120 +987,152 @@ impl SqliteChatRepository {
         ))
     }
 
-    /// Full-text search across chats using FTS5 trigram index (with LIKE fallback for 1-2 char terms).
+    /// Full-text search across chats using FTS5 trigram index (with scoped INSTR fallback for 1-2 char terms).
     pub(super) async fn search_chats_internal(
         &self,
-        kind: &'static str,
+        scope: ChatScope,
         query: &str,
-        owner_filter: Option<String>,
-        chat_ids: Option<Vec<String>>,
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
+        if scope.is_empty_allowlist() {
+            return Ok(Vec::new());
+        }
         let normalized = normalize_search_query(query);
-        let fragments: Vec<String> = normalized
+        let mut seen_frags = HashSet::new();
+        let mut fragments: Vec<String> = normalized
             .split_whitespace()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && seen_frags.insert(*s))
             .map(ToOwned::to_owned)
             .collect();
         if fragments.is_empty() {
-            return self
-                .list_summaries_internal(kind, owner_filter, chat_ids, false)
-                .await;
+            return self.list_summaries_internal(scope, false).await;
         }
+        // Evaluate FTS (>= 3 char) terms before short (< 3 char) scan terms, and longer terms
+        // first so selective terms narrow the candidate set before less selective scans.
+        fragments.sort_by_key(|frag| {
+            let chars = frag.chars().count();
+            (chars < 3, Reverse(chars))
+        });
 
         self.library
             .read_async(move |conn| {
-                let allowed_set: Option<HashSet<String>> = chat_ids.map(|ids| {
-                    ids.into_iter()
-                        .map(|id| strip_jsonl_extension(&id).to_owned())
-                        .collect()
-                });
+                let originally_scoped = scope.is_scoped();
+                let mut active: Option<ActiveChatIds> = if originally_scoped {
+                    let scoped = resolve_scope_chat_ids(conn, &scope)?;
+                    if scoped.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    Some(ActiveChatIds::from_vec(scoped))
+                } else {
+                    None
+                };
 
-                // Find candidate chat_ids via FTS5 for fragments >= 3 chars.
-                let mut candidate_ids: Option<HashSet<i64>> = None;
+                // Cache `(active_len, rowid_bounds)` inside this read snapshot: because `active`
+                // shrinks monotonically, an unchanged cardinality guarantees the exact same set.
+                let mut cached_bounds: Option<(usize, Option<(i64, i64)>)> = None;
+
                 for frag in &fragments {
                     let mut matched_for_frag = HashSet::new();
                     if frag.chars().count() >= 3 {
                         let fts_query = format!("\"{}\"", frag.replace('"', "\"\""));
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT DISTINCT m.chat_id
-                                 FROM chat_messages_fts f
-                                 JOIN chat_messages m ON m.id = f.rowid
-                                 WHERE chat_messages_fts MATCH ?1",
-                            )
-                            .map_err(|e| map_sqlite_error("Prepare FTS chat search", e))?;
-                        let rows = stmt
-                            .query_map([&fts_query], |r| r.get::<_, i64>(0))
-                            .map_err(|e| map_sqlite_error("Execute FTS chat search", e))?;
-                        for r in rows {
-                            matched_for_frag.insert(r.map_err(|e| map_sqlite_error("Read FTS chat_id", e))?);
+                        match active.as_ref() {
+                            Some(scope_ids)
+                                if originally_scoped || scope_ids.len() <= SQLITE_IN_BATCH_SIZE =>
+                            {
+                                let bounds = match cached_bounds {
+                                    Some((len, bounds)) if len == scope_ids.len() => bounds,
+                                    _ => {
+                                        let computed =
+                                            query_message_rowid_bounds(conn, scope_ids.as_slice())?;
+                                        cached_bounds = Some((scope_ids.len(), computed));
+                                        computed
+                                    }
+                                };
+                                if let Some((min_id, max_id)) = bounds {
+                                    query_fts_chat_ids_bounded(
+                                        conn,
+                                        &fts_query,
+                                        min_id,
+                                        max_id,
+                                        scope_ids,
+                                        &mut matched_for_frag,
+                                    )?;
+                                }
+                            }
+                            Some(scope_ids) => {
+                                query_fts_chat_ids_unbounded(
+                                    conn,
+                                    &fts_query,
+                                    Some(scope_ids),
+                                    &mut matched_for_frag,
+                                )?;
+                            }
+                            None => {
+                                query_fts_chat_ids_unbounded(
+                                    conn,
+                                    &fts_query,
+                                    None,
+                                    &mut matched_for_frag,
+                                )?;
+                            }
                         }
                     } else {
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT DISTINCT chat_id FROM chat_messages
-                                 WHERE INSTR(LOWER(mes), ?1) > 0 OR INSTR(LOWER(name), ?1) > 0",
-                            )
-                            .map_err(|e| map_sqlite_error("Prepare short chat search", e))?;
-                        let rows = stmt
-                            .query_map([frag], |r| r.get::<_, i64>(0))
-                            .map_err(|e| map_sqlite_error("Execute short chat search", e))?;
-                        for r in rows {
-                            matched_for_frag.insert(r.map_err(|e| map_sqlite_error("Read short chat_id", e))?);
+                        match active.as_ref() {
+                            Some(scope_ids) => {
+                                query_short_term_chat_ids_scoped(
+                                    conn,
+                                    frag,
+                                    scope_ids.as_slice(),
+                                    &mut matched_for_frag,
+                                )?;
+                            }
+                            None => {
+                                query_short_term_chat_ids_unscoped(
+                                    conn,
+                                    frag,
+                                    &mut matched_for_frag,
+                                )?;
+                            }
                         }
                     }
 
                     // Also match chat file_name or header_raw for compatibility with raw JSONL search.
-                    let mut hstmt = conn
-                        .prepare_cached(
-                            "SELECT id FROM chats
-                             WHERE kind = ?1
-                               AND (INSTR(LOWER(file_name), ?2) > 0 OR INSTR(LOWER(header_raw), ?2) > 0)",
-                        )
-                        .map_err(|e| map_sqlite_error("Prepare header chat search", e))?;
-                    let hrows = hstmt
-                        .query_map(params![kind, frag], |r| r.get::<_, i64>(0))
-                        .map_err(|e| map_sqlite_error("Execute header chat search", e))?;
-                    for r in hrows {
-                        matched_for_frag.insert(r.map_err(|e| map_sqlite_error("Read header chat_id", e))?);
+                    match active.as_ref() {
+                        Some(scope_ids) => {
+                            let unchecked: Vec<i64> = scope_ids
+                                .as_slice()
+                                .iter()
+                                .copied()
+                                .filter(|id| !matched_for_frag.contains(id))
+                                .collect();
+                            if !unchecked.is_empty() {
+                                query_header_chat_ids_scoped(
+                                    conn,
+                                    frag,
+                                    &unchecked,
+                                    &mut matched_for_frag,
+                                )?;
+                            }
+                        }
+                        None => {
+                            query_header_chat_ids_unscoped(
+                                conn,
+                                scope.kind(),
+                                frag,
+                                &mut matched_for_frag,
+                            )?;
+                        }
                     }
 
-                    candidate_ids = Some(match candidate_ids {
-                        None => matched_for_frag,
-                        Some(prev) => prev.intersection(&matched_for_frag).copied().collect(),
-                    });
-                    if candidate_ids.as_ref().is_some_and(HashSet::is_empty) {
+                    if matched_for_frag.is_empty() {
                         return Ok(Vec::new());
                     }
+                    active = Some(ActiveChatIds::from_set(matched_for_frag));
                 }
 
-                let ids = candidate_ids.unwrap_or_default();
-                let mut results = Vec::new();
-                let mut stmt = conn
-                    .prepare_cached(&format!("SELECT {CHAT_SUMMARY_COLS} FROM chats WHERE id = ?1 AND kind = ?2"))
-                    .map_err(|e| map_sqlite_error("Prepare matched chat summary", e))?;
-                for chat_id in ids {
-                    let row = stmt
-                        .query_row(params![chat_id, kind], |r| search_result_from_row(r, false))
-                        .optional()
-                        .map_err(|e| map_sqlite_error("Query matched chat summary", e))?;
-                    let Some(item) = row else {
-                        continue;
-                    };
-                    if let Some(ref filter) = owner_filter
-                        && &item.character_name != filter
-                    {
-                        continue;
-                    }
-                    if let Some(ref allowed) = allowed_set
-                        && !allowed.contains(strip_jsonl_extension(&item.file_name))
-                    {
-                        continue;
-                    }
-                    results.push(item);
-                }
-                results.sort_by_key(|r| Reverse(r.date));
-                Ok(results)
+                let Some(final_ids) = active else {
+                    return Ok(Vec::new());
+                };
+                load_summaries_by_ids(conn, scope.kind(), final_ids.as_slice(), false)
             })
             .await
     }
@@ -1099,13 +1528,17 @@ impl SqliteChatRepository {
                     })
                     .map_err(|e| map_sqlite_error("Query chat_messages search", e))?;
 
-                #[derive(PartialEq)]
                 struct ScoredHit {
                     score: f32,
                     index: usize,
                     role: ChatMessageRole,
                     text: String,
-                    snippet: String,
+                    first_pos: Option<usize>,
+                }
+                impl PartialEq for ScoredHit {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.cmp(other).is_eq()
+                    }
                 }
                 impl Eq for ScoredHit {}
                 impl PartialOrd for ScoredHit {
@@ -1121,7 +1554,8 @@ impl SqliteChatRepository {
                     }
                 }
 
-                let mut heap: BinaryHeap<Reverse<ScoredHit>> = BinaryHeap::new();
+                let mut heap: BinaryHeap<Reverse<ScoredHit>> =
+                    BinaryHeap::with_capacity(limit.min(1024));
                 for row in rows {
                     let (msg_idx, role_str, mes) =
                         row.map_err(|e| map_sqlite_error("Read search message row", e))?;
@@ -1142,19 +1576,26 @@ impl SqliteChatRepository {
                     if score <= 0.0 {
                         continue;
                     }
-                    let snippet = snippet_from_text(&text_to_search, first_pos);
+                    let index = msg_idx.max(0) as usize;
+                    if heap.len() == limit
+                        && let Some(Reverse(min_top)) = heap.peek()
+                        && score
+                            .total_cmp(&min_top.score)
+                            .then_with(|| index.cmp(&min_top.index))
+                            .is_le()
+                    {
+                        continue;
+                    }
                     let candidate = ScoredHit {
                         score,
-                        index: msg_idx.max(0) as usize,
+                        index,
                         role: Self::parse_role(&role_str),
                         text: text_to_search,
-                        snippet,
+                        first_pos,
                     };
                     if heap.len() < limit {
                         heap.push(Reverse(candidate));
-                    } else if let Some(min_top) = heap.peek()
-                        && candidate > min_top.0
-                    {
+                    } else {
                         heap.pop();
                         heap.push(Reverse(candidate));
                     }
@@ -1164,12 +1605,15 @@ impl SqliteChatRepository {
                 out.sort_by(|a, b| b.cmp(a));
                 Ok(out
                     .into_iter()
-                    .map(|h| ChatMessageSearchHit {
-                        index: h.index,
-                        score: h.score,
-                        snippet: h.snippet,
-                        role: h.role,
-                        text: h.text,
+                    .map(|h| {
+                        let snippet = snippet_from_text(&h.text, h.first_pos);
+                        ChatMessageSearchHit {
+                            index: h.index,
+                            score: h.score,
+                            snippet,
+                            role: h.role,
+                            text: h.text,
+                        }
                     })
                     .collect())
             })

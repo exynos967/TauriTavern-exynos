@@ -1,4 +1,5 @@
 import { invoke } from '../../../tauri-bridge.js';
+import { createAbortError } from '../../../tauri/main/kernel/abort-error.js';
 import { createByteStreamService } from '../../../tauri/main/services/files/byte-stream-service.js';
 import {
     acceptPendingPayloadRevision,
@@ -20,18 +21,29 @@ export function coldSwipesEnabled() {
     return enabled;
 }
 
+function abortErrorForSignal(signal) {
+    return signal?.reason !== undefined ? signal.reason : createAbortError();
+}
+
 function closeSource(sourceId) {
-    if (sourceId === undefined) return;
+    if (sourceId === undefined) return Promise.resolve();
     // Cleanup cannot invalidate a successfully loaded chat. Reload also closes page resources natively.
-    void invoke('plugin:resources|close', { rid: sourceId }).catch(error => {
+    return invoke('plugin:resources|close', { rid: sourceId }).catch(error => {
         console.warn('Failed to close cold swipe source', error);
+    });
+}
+
+function closeReaderBestEffort(readerId) {
+    if (readerId === undefined || readerId === null) return Promise.resolve();
+    return invoke('plugin:resources|close', { rid: readerId }).catch(() => {
+        // ignore cleanup errors on abort
     });
 }
 
 export function releaseCurrentSwipeSource() {
     const previous = currentSource;
     currentSource = undefined;
-    closeSource(previous);
+    void closeSource(previous);
 }
 
 export function acceptColdChatPayload(payload, target = undefined) {
@@ -39,38 +51,54 @@ export function acceptColdChatPayload(payload, target = undefined) {
     pendingSources.delete(payload);
     const previous = currentSource;
     currentSource = next;
-    if (previous !== next) closeSource(previous);
+    if (previous !== next) void closeSource(previous);
     acceptPendingPayloadRevision(payload, target);
 }
 
 export function discardColdChatPayload(payload) {
     const source = pendingSources.get(payload);
     pendingSources.delete(payload);
-    closeSource(source);
+    void closeSource(source);
     discardPayloadRevision(payload);
 }
 
-export async function loadColdChatPayload(target, allowNotFound) {
+export async function loadColdChatPayload(target, allowNotFound, { signal = undefined } = {}) {
+    if (signal?.aborted) {
+        throw abortErrorForSignal(signal);
+    }
     const opened = await invoke('open_cold_chat', { target, allowNotFound });
     if (!opened) {
+        if (signal?.aborted) {
+            throw abortErrorForSignal(signal);
+        }
         const payload = [];
         attachPayloadRevision(payload, target, 0);
         return payload;
+    }
+    if (signal?.aborted) {
+        await Promise.all([
+            closeReaderBestEffort(opened.readerId),
+            closeSource(opened.sourceId),
+        ]);
+        throw abortErrorForSignal(signal);
     }
     const revision = Number.isSafeInteger(opened.revision) && opened.revision >= 0
         ? opened.revision
         : undefined;
     try {
-        const payload = await jsonlStreamToPayload(createByteStream(opened.readerId));
+        const payload = await jsonlStreamToPayload(createByteStream(opened.readerId, { signal }), { signal });
+        if (signal?.aborted) {
+            throw abortErrorForSignal(signal);
+        }
+        attachPayloadRevision(payload, target, revision);
         if (payload.some((record, index) => index > 0 && record.tt_swipe_cold)) {
             pendingSources.set(payload, opened.sourceId);
         } else {
-            closeSource(opened.sourceId);
+            void closeSource(opened.sourceId);
         }
-        attachPayloadRevision(payload, target, revision);
         return payload;
     } catch (error) {
-        closeSource(opened.sourceId);
+        await closeSource(opened.sourceId);
         throw error;
     }
 }

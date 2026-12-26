@@ -2740,10 +2740,10 @@ const worldEntryKeyOptionsCache = [];
  * @param {boolean?} [options.reset=false] - Whether the cache should be reset. Reset will also not trigger update of the controls, as we expect them to be redrawn anyway
  */
 function updateWorldEntryKeyOptionsCache(keyOptions, { remove = false, reset = false } = {}) {
+    if (reset) worldEntryKeyOptionsCache.length = 0;
     if (!keyOptions.length) return;
     /** @type {Select2Option[]} */
     const options = keyOptions.map(x => typeof x === 'string' ? { id: getSelect2OptionId(x), text: x } : x);
-    if (reset) worldEntryKeyOptionsCache.length = 0;
     const cachedById = new Map(worldEntryKeyOptionsCache.map(option => [String(option.id), option]));
     options.forEach(option => {
         // Update the cache list

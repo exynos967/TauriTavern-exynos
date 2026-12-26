@@ -40,6 +40,7 @@ export {
     TAG_FOLDER_DEFAULT_TYPE,
     tags,
     tag_map,
+    createTagStateContext,
     filterByTagState,
     isBogusFolder,
     isBogusFolderOpen,
@@ -47,6 +48,7 @@ export {
     getTagBlock,
     loadTagsSettings,
     printTagFilters,
+    printTagFiltersBatch,
     getTagsList,
     printTagList,
     appendTagToList,
@@ -133,10 +135,16 @@ function getVisibleAvatarsForGroupContext(type, currentGroup) {
     switch (type) {
         case tag_filter_type.group_members_list:
             return currentGroup.members;
-        case tag_filter_type.group_candidates_list:
-            return characters
-                .filter(c => !currentGroup.members.includes(c.avatar))
-                .map(c => c.avatar);
+        case tag_filter_type.group_candidates_list: {
+            const memberSet = new Set(currentGroup.members);
+            const candidates = [];
+            for (const c of characters) {
+                if (!memberSet.has(c.avatar)) {
+                    candidates.push(c.avatar);
+                }
+            }
+            return candidates;
+        }
         default:
             console.warn('getVisibleAvatarsForGroupContext got invalid type, expected 1 or 2, got ', type);
             return [];
@@ -358,6 +366,109 @@ let tag_map = {};
  */
 let expanded_tags_cache = [];
 
+function getEntityTagIds(entity) {
+    const lookupValue = entity.type === 'character' ? entity.item.avatar : String(entity.id);
+    const assigned = tag_map[lookupValue];
+    return Array.isArray(assigned) ? assigned : null;
+}
+
+function isEntityInTagSet(entity, tagIdSet) {
+    if (tagIdSet.size === 0) return false;
+    const entityTagIds = getEntityTagIds(entity);
+    if (!entityTagIds) return false;
+    for (let i = 0; i < entityTagIds.length; i++) {
+        if (tagIdSet.has(entityTagIds[i])) return true;
+    }
+    return false;
+}
+
+function getActiveTagFilterSets() {
+    const filterData = entitiesFilter.getFilterData(FILTER_TYPES.TAG);
+    return {
+        selectedIds: new Set(filterData?.selected ?? []),
+        excludedIds: new Set(filterData?.excluded ?? []),
+    };
+}
+
+function collectActiveClosedFolderIds(entities, selectedIds = null, excludedIds = null) {
+    const closedIds = new Set();
+    for (let i = 0; i < entities.length; i++) {
+        const entity = entities[i];
+        if (entity.type !== 'tag') continue;
+        if (TAG_FOLDER_TYPES[entity.item.folder_type] !== TAG_FOLDER_TYPES.CLOSED) continue;
+        if (selectedIds?.has(entity.id) || excludedIds?.has(entity.id)) continue;
+        closedIds.add(entity.id);
+    }
+    return closedIds;
+}
+
+/**
+ * Builds a single-pass per-refresh context over an entity list snapshot so folder
+ * sub-entity buckets and closed-folder visibility are computed once instead of
+ * scanning all entities twice per folder.
+ *
+ * @param {Array<Object>} entities
+ */
+function createTagStateContext(entities) {
+    const { selectedIds, excludedIds } = getActiveTagFilterSets();
+    const activeClosedFolderIds = new Set();
+    const folderBuckets = new Map();
+
+    for (let i = 0; i < entities.length; i++) {
+        const entity = entities[i];
+        if (entity.type !== 'tag') continue;
+        const isClosed = TAG_FOLDER_TYPES[entity.item.folder_type] === TAG_FOLDER_TYPES.CLOSED;
+        if (isClosed && !selectedIds.has(entity.id) && !excludedIds.has(entity.id)) {
+            activeClosedFolderIds.add(entity.id);
+        }
+        folderBuckets.set(entity.id, {
+            isClosed,
+            unhiddenCount: 0,
+            visibleEntities: [],
+            lastEntityIndex: -1,
+        });
+    }
+
+    const hiddenEntities = activeClosedFolderIds.size > 0 ? new Set() : null;
+    if (folderBuckets.size > 0) {
+        for (let i = 0; i < entities.length; i++) {
+            const entity = entities[i];
+            if (entity.type === 'tag') continue;
+            const entityTagIds = getEntityTagIds(entity);
+            if (!entityTagIds || entityTagIds.length === 0) continue;
+
+            let inActiveClosedFolder = false;
+            if (hiddenEntities !== null) {
+                for (let j = 0; j < entityTagIds.length; j++) {
+                    if (activeClosedFolderIds.has(entityTagIds[j])) {
+                        inActiveClosedFolder = true;
+                        hiddenEntities.add(entity);
+                        break;
+                    }
+                }
+            }
+
+            for (let j = 0; j < entityTagIds.length; j++) {
+                const bucket = folderBuckets.get(entityTagIds[j]);
+                if (!bucket || bucket.lastEntityIndex === i) continue;
+                bucket.lastEntityIndex = i;
+                bucket.unhiddenCount += 1;
+                if (!inActiveClosedFolder || bucket.isClosed) {
+                    bucket.visibleEntities.push(entity);
+                }
+            }
+        }
+    }
+
+    return {
+        selectedIds,
+        excludedIds,
+        activeClosedFolderIds,
+        folderBuckets,
+        hiddenEntities,
+    };
+}
+
 /**
  * Applies the basic filter for the current state of the tags and their selection on an entity list.
  * @param {Array<Object>} entities List of entities for display, consisting of tags, characters and groups.
@@ -365,36 +476,50 @@ let expanded_tags_cache = [];
  * @param {Boolean} [param1.globalDisplayFilters] When enabled, applies the final filter for the global list. Icludes filtering out entities in closed/hidden folders and empty folders.
  * @param {Object} [param1.subForEntity] When given an entity, the list of entities gets filtered specifically for that one as a "sub list", filtering out other tags, elements not tagged for this and hidden elements.
  * @param {Boolean} [param1.filterHidden] Optional switch with which filtering out hidden items (from closed folders) can be disabled.
+ * @param {ReturnType<typeof createTagStateContext>} [param1.tagStateContext] Optional per-pass context computed by `createTagStateContext`.
  * @returns The filtered list of entities
  */
-function filterByTagState(entities, { globalDisplayFilters = false, subForEntity = undefined, filterHidden = true } = {}) {
-    const filterData = structuredClone(entitiesFilter.getFilterData(FILTER_TYPES.TAG));
+function filterByTagState(entities, { globalDisplayFilters = false, subForEntity = undefined, filterHidden = true, tagStateContext = undefined } = {}) {
+    const { selectedIds, excludedIds } = tagStateContext ?? getActiveTagFilterSets();
 
-    entities = entities.filter(entity => {
-        if (entity.type === 'tag') {
-            // Remove folders that are already filtered on
-            if (filterData.selected.includes(entity.id) || filterData.excluded.includes(entity.id)) {
-                return false;
+    if (selectedIds.size > 0 || excludedIds.size > 0) {
+        entities = entities.filter(entity => {
+            if (entity.type === 'tag') {
+                // Remove folders that are already filtered on
+                if (selectedIds.has(entity.id) || excludedIds.has(entity.id)) {
+                    return false;
+                }
             }
-        }
 
-        return true;
-    });
+            return true;
+        });
+    } else if (!globalDisplayFilters && (subForEntity === undefined || subForEntity.type !== 'tag')) {
+        return entities.slice();
+    }
 
     if (globalDisplayFilters) {
-        // Prepare some data for caching and performance
-        const closedFolders = entities.filter(x => x.type === 'tag' && TAG_FOLDER_TYPES[x.item.folder_type] === TAG_FOLDER_TYPES.CLOSED);
+        const activeClosedFolderIds = tagStateContext
+            ? tagStateContext.activeClosedFolderIds
+            : collectActiveClosedFolderIds(entities);
+        const hiddenEntities = tagStateContext?.hiddenEntities ?? null;
+        const hasSearchTerm = Boolean(entitiesFilter.getFilterData(FILTER_TYPES.SEARCH));
 
         entities = entities.filter(entity => {
             // Hide entities that are in a closed folder, unless that one is opened
-            if (filterHidden && entity.type !== 'tag' && closedFolders.some(f => entitiesFilter.isElementTagged(entity, f.id) && !filterData.selected.includes(f.id))) {
-                return false;
+            if (filterHidden && entity.type !== 'tag') {
+                if (hiddenEntities !== null) {
+                    if (hiddenEntities.has(entity)) {
+                        return false;
+                    }
+                } else if (isEntityInTagSet(entity, activeClosedFolderIds)) {
+                    return false;
+                }
             }
 
             // Hide folders that have 0 visible sub entities after the first filtering round, unless we are inside a search via search term.
             // Then we want to display folders that mach too, even if the chars inside don't match the search.
             if (entity.type === 'tag') {
-                return entity.entities.length > 0 || entitiesFilter.getFilterData(FILTER_TYPES.SEARCH);
+                return entity.entities.length > 0 || hasSearchTerm;
             }
 
             return true;
@@ -402,7 +527,10 @@ function filterByTagState(entities, { globalDisplayFilters = false, subForEntity
     }
 
     if (subForEntity !== undefined && subForEntity.type === 'tag') {
-        entities = filterTagSubEntities(subForEntity.item, entities, { filterHidden: filterHidden });
+        const activeClosedFolderIds = tagStateContext
+            ? tagStateContext.activeClosedFolderIds
+            : collectActiveClosedFolderIds(entities);
+        entities = filterTagSubEntities(subForEntity.item, entities, { filterHidden, activeClosedFolderIds });
     }
 
     return entities;
@@ -415,28 +543,41 @@ function filterByTagState(entities, { globalDisplayFilters = false, subForEntity
  * @param {object[]} entities - The list of possible entities (tag, group, folder) that should get filtered
  * @param {object} param2 - optional parameteres
  * @param {boolean} [param2.filterHidden] - Whether hidden entities should be filtered out too
+ * @param {Set<string>} [param2.activeClosedFolderIds] - Optional precomputed active closed folder IDs
  * @returns {object[]} The filtered list of entities that apply to the given tag
  */
-function filterTagSubEntities(tag, entities, { filterHidden = true } = {}) {
-    const filterData = structuredClone(entitiesFilter.getFilterData(FILTER_TYPES.TAG));
+function filterTagSubEntities(tag, entities, { filterHidden = true, activeClosedFolderIds = undefined } = {}) {
+    let closedFolderIds = activeClosedFolderIds;
+    if (closedFolderIds === undefined) {
+        const { selectedIds } = getActiveTagFilterSets();
+        closedFolderIds = collectActiveClosedFolderIds(entities, selectedIds);
+    }
 
-    const closedFolders = entities.filter(x => x.type === 'tag' && TAG_FOLDER_TYPES[x.item.folder_type] === TAG_FOLDER_TYPES.CLOSED);
+    const hideClosedMembers = filterHidden
+        && TAG_FOLDER_TYPES[tag.folder_type] !== TAG_FOLDER_TYPES.CLOSED
+        && closedFolderIds.size > 0;
 
-    entities = entities.filter(sub => {
-        // Filter out all tags and and all who isn't tagged for this item
-        if (sub.type === 'tag' || !entitiesFilter.isElementTagged(sub, tag.id)) {
+    return entities.filter(sub => {
+        // Filter out all tags and all who aren't tagged for this item
+        if (sub.type === 'tag') {
+            return false;
+        }
+        const entityTagIds = getEntityTagIds(sub);
+        if (!entityTagIds || !entityTagIds.includes(tag.id)) {
             return false;
         }
 
         // Hide entities that are in a closed folder, unless the closed folder is opened or we display a closed folder
-        if (filterHidden && sub.type !== 'tag' && TAG_FOLDER_TYPES[tag.folder_type] !== TAG_FOLDER_TYPES.CLOSED && closedFolders.some(f => entitiesFilter.isElementTagged(sub, f.id) && !filterData.selected.includes(f.id))) {
-            return false;
+        if (hideClosedMembers) {
+            for (let i = 0; i < entityTagIds.length; i++) {
+                if (closedFolderIds.has(entityTagIds[i])) {
+                    return false;
+                }
+            }
         }
 
         return true;
     });
-
-    return entities;
 }
 
 /**
@@ -1238,6 +1379,7 @@ function printTagList(element, { tags = undefined, addTag = undefined, forEntity
     // Counters for printed and hidden tags
     let additionalTagsPrinted = 0;
     let tagsSkipped = 0;
+    const inactiveTagSet = inactiveTags?.length > 0 ? new Set(inactiveTags) : null;
 
     for (const tag of printableTags) {
         // If we have a custom action selector, we override that tag options for each tag
@@ -1253,7 +1395,7 @@ function printTagList(element, { tags = undefined, addTag = undefined, forEntity
         // Check if we should print this tag
         if (shouldPrintTag(tag) || additionalTagsPrinted++ < availableSlotsForAdditionalTags) {
             // Check if this tag is in the inactive list
-            const isInactive = inactiveTags.includes(tag.id);
+            const isInactive = inactiveTagSet !== null && inactiveTagSet.has(tag.id);
             appendTagToList($element, tag, { ...tagOptions, isInactive });
         } else {
             tagsSkipped++;
@@ -1509,9 +1651,46 @@ function runTagFilters(listElement) {
     filterHelper.setFilterData(FILTER_TYPES.TAG, { excluded: excludedTagIds, selected: tagIds });
 }
 
-function printTagFilters(type = tag_filter_type.character) {
-    removeMissingTagFilters();
+function collectAssignedTagIds() {
+    const assignedTagIds = new Set();
+    for (const entry of Object.values(tag_map)) {
+        if (Array.isArray(entry)) {
+            for (let i = 0; i < entry.length; i++) {
+                assignedTagIds.add(entry[i]);
+            }
+        } else {
+            assignedTagIds.add(entry);
+        }
+    }
+    return assignedTagIds;
+}
 
+function createTagFilterRefreshContext() {
+    const validTagIds = new Set(tags.map(tag => tag.id));
+    const assignedTagIds = collectAssignedTagIds();
+    removeMissingTagFilters(validTagIds, assignedTagIds);
+
+    ACTIONABLE_TAGS.FOLDER.name = power_user.bogus_folders ? 'Show only folders' : 'Enable \'Tags as Folder\'\n\nAllows characters to be grouped in folders by their assigned tags.\nTags have to be explicitly chosen as folder to show up.\n\nClick here to start';
+    const allActionTags = Object.values(ACTIONABLE_TAGS);
+    const groupActionTags = filterActionableTagsForGroupContext(allActionTags);
+    const inListActionTags = Object.values(InListActionable);
+    const tagsToDisplay = tags
+        .filter(tag => assignedTagIds.has(tag.id))
+        .sort(compareTagsForSort);
+    const currentGroup = selected_group ? groups.find(group => group.id === selected_group) : null;
+    const navigatedTags = power_user.bogus_folders ? getOpenBogusFolders() : [];
+
+    return {
+        allActionTags,
+        groupActionTags,
+        inListActionTags,
+        tagsToDisplay,
+        currentGroup,
+        navigatedTags,
+    };
+}
+
+function renderTagFilters(type, context) {
     let FILTER_SELECTOR;
     switch (type) {
         case tag_filter_type.character:
@@ -1528,27 +1707,37 @@ function printTagFilters(type = tag_filter_type.character) {
             break;
     }
 
-    let actionTags = Object.values(ACTIONABLE_TAGS);
-    ACTIONABLE_TAGS.FOLDER.name = power_user.bogus_folders ? 'Show only folders' : 'Enable \'Tags as Folder\'\n\nAllows characters to be grouped in folders by their assigned tags.\nTags have to be explicitly chosen as folder to show up.\n\nClick here to start';
-    if (isGroupContext(type)) actionTags = filterActionableTagsForGroupContext(actionTags);
-    const inListActionTags = Object.values(InListActionable);
-    const characterTagIds = Object.values(tag_map).flat();
-    let tagsToDisplay = tags.filter(tag => characterTagIds.includes(tag.id)).sort(compareTagsForSort);
+    const targets = $(FILTER_SELECTOR);
+    if (!targets.length) {
+        return;
+    }
+
+    const isGroup = isGroupContext(type);
+    const actionTags = isGroup ? context.groupActionTags : context.allActionTags;
+    let tagsToDisplay = context.tagsToDisplay;
     let inactiveTags = [];
-    if (isGroupContext(type)) {
-        const currentGroup = selected_group ? groups.find(group => group.id === selected_group) : null;
-        const visibleAvatars = getVisibleAvatarsForGroupContext(type, currentGroup);
+    if (isGroup) {
+        const visibleAvatars = getVisibleAvatarsForGroupContext(type, context.currentGroup);
         if (visibleAvatars.length) {
-            const activeTagIds = new Set(visibleAvatars.flatMap(avatar => tag_map[avatar] || []));
+            const activeTagIds = new Set();
+            for (let i = 0; i < visibleAvatars.length; i++) {
+                const avatarTags = tag_map[visibleAvatars[i]];
+                if (Array.isArray(avatarTags)) {
+                    for (let j = 0; j < avatarTags.length; j++) {
+                        activeTagIds.add(avatarTags[j]);
+                    }
+                } else if (avatarTags) {
+                    activeTagIds.add(avatarTags);
+                }
+            }
             inactiveTags = tagsToDisplay.filter(tag => !activeTagIds.has(tag.id)).map(tag => tag.id);
         } else {
             tagsToDisplay = [];
         }
     }
-    const navigatedTags = power_user.bogus_folders ? getOpenBogusFolders() : [];
     const shouldShowTags = getTagFilterVisibility(type);
 
-    $(FILTER_SELECTOR).each((_, element) => {
+    targets.each((_, element) => {
         const list = $(element);
         const controls = list.closest('.rm_tag_controls');
         const bogusDrilldown = list.siblings('.rm_tag_bogus_drilldown');
@@ -1558,10 +1747,10 @@ function printTagFilters(type = tag_filter_type.character) {
             () => {
                 list.empty();
                 printTagList(list, { empty: false, sort: false, tags: actionTags, tagActionSelector: tag => tag.action, tagOptions: { isGeneralList: true } });
-                printTagList(list, { empty: false, sort: false, tags: inListActionTags, tagActionSelector: tag => tag.action, tagOptions: { isGeneralList: true } });
+                printTagList(list, { empty: false, sort: false, tags: context.inListActionTags, tagActionSelector: tag => tag.action, tagOptions: { isGeneralList: true } });
                 printTagList(list, { empty: false, sort: false, tags: tagsToDisplay, tagOptions: { isFilter: true, isGeneralList: true }, inactiveTags });
                 bogusDrilldown.empty();
-                if (navigatedTags.length) printTagList(bogusDrilldown, { tags: navigatedTags, tagOptions: { removable: true } });
+                if (context.navigatedTags.length) printTagList(bogusDrilldown, { tags: context.navigatedTags, tagOptions: { removable: true } });
 
                 const showTagListButton = controls.find('.showTagList');
                 setAriaRelation(showTagListButton[0], 'controls', list[0]);
@@ -1570,6 +1759,25 @@ function printTagFilters(type = tag_filter_type.character) {
             },
         );
     });
+}
+
+/**
+ * Reprints tag filters for multiple filter contexts within a single refresh pass,
+ * sharing the assigned-tag scan, missing-filter cleanup, and base sort order.
+ * @param {number[]} types
+ */
+function printTagFiltersBatch(types) {
+    if (!Array.isArray(types) || types.length === 0) {
+        return;
+    }
+    const context = createTagFilterRefreshContext();
+    for (const type of types) {
+        renderTagFilters(type, context);
+    }
+}
+
+function printTagFilters(type = tag_filter_type.character) {
+    printTagFiltersBatch([type]);
 }
 
 /**
@@ -1639,8 +1847,8 @@ function onGroupCreateClick() {
 export function applyTagsOnCharacterSelect(chid = null) {
     // If we are in create window, we cannot simply redraw, as there are no real persisted tags. Grab them, and pass them in
     if (menu_type === 'create') {
-        const currentTagIds = $('#tagList').find('.tag').map((_, el) => $(el).attr('id')).get();
-        const currentTags = tags.filter(x => currentTagIds.includes(x.id));
+        const currentTagIds = new Set($('#tagList').find('.tag').map((_, el) => $(el).attr('id')).get());
+        const currentTags = tags.filter(x => currentTagIds.has(x.id));
         printTagList($('#tagList'), { forEntityOrKey: undefined, tags: currentTags, tagOptions: { removable: true } });
         return;
     }
@@ -1649,19 +1857,23 @@ export function applyTagsOnCharacterSelect(chid = null) {
     printTagList($('#tagList'), { forEntityOrKey: chid, tagOptions: { removable: true } });
 }
 
-export function applyTagsOnGroupSelect(groupId = null) {
+export function applyTagsOnGroupSelect(groupId = null, { refreshFilters = true } = {}) {
     // If we are in create window, we explicitly have to tell the system to print for the new group, not the one selected in the background
     if (menu_type === 'group_create') {
-        const currentTagIds = $('#groupTagList').find('.tag').map((_, el) => $(el).attr('id')).get();
-        const currentTags = tags.filter(x => currentTagIds.includes(x.id));
+        const currentTagIds = new Set($('#groupTagList').find('.tag').map((_, el) => $(el).attr('id')).get());
+        const currentTags = tags.filter(x => currentTagIds.has(x.id));
         printTagList($('#groupTagList'), { forEntityOrKey: undefined, tags: currentTags, tagOptions: { removable: true } });
         return;
     }
 
     groupId = groupId ?? (selected_group ? Number(selected_group) : undefined);
     printTagList($('#groupTagList'), { forEntityOrKey: groupId, tagOptions: { removable: true } });
-    printTagFilters(tag_filter_type.group_candidates_list);
-    printTagFilters(tag_filter_type.group_members_list);
+    if (refreshFilters) {
+        printTagFiltersBatch([
+            tag_filter_type.group_candidates_list,
+            tag_filter_type.group_members_list,
+        ]);
+    }
 }
 
 /**
@@ -2274,13 +2486,13 @@ function printViewTagList(tagContainer, empty = true) {
     }
 }
 
-function removeMissingTagFilters() {
-    const tagIds = new Set(tags.map(tag => tag.id));
-    const assignedTagIds = new Set(Object.values(tag_map).flat());
+function removeMissingTagFilters(validTagIds = null, assignedTagIds = null) {
+    const tagIds = validTagIds ?? new Set(tags.map(tag => tag.id));
+    const assigned = assignedTagIds ?? collectAssignedTagIds();
     // Filter lists only print tags that are assigned to at least one entity. A filter on an unassigned
     // tag therefore has no element to toggle, and "Clear all filters" can't reset it either, because it
     // works by clicking the printed elements. Drop those filters instead of leaving them stuck.
-    const isUnclearable = (tagId) => !tagIds.has(tagId) || !assignedTagIds.has(tagId);
+    const isUnclearable = (tagId) => !tagIds.has(tagId) || !assigned.has(tagId);
 
     for (const helper of [groupCandidatesFilter, groupMembersFilter, entitiesFilter]) {
         const { selected, excluded } = helper.getFilterData(FILTER_TYPES.TAG);

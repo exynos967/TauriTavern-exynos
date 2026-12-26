@@ -1409,6 +1409,150 @@ test('worldInfoCache byte-budget LRU evicts older clean oversized books while pr
     }
 });
 
+test('deferred cache sizing avoids scanning sibling entries on edit, invalidates stale sizes on in-place growth, and preserves dirty protection and 409 conflict snapshots', async () => {
+    const chunk15M = 'x'.repeat(15 * 1024 * 1024);
+    const remote = new Map([
+        ['DeferredEditBook', {
+            revision: 1,
+            data: {
+                entries: {
+                    0: { uid: 0, key: ['alpha'], comment: 'title-0', content: 'tiny' },
+                    1: { uid: 1, key: ['beta'], comment: 'sibling', content: 'untouched' },
+                },
+                originalData: {
+                    entries: [
+                        { uid: 0, content: 'tiny' },
+                        { uid: 1, content: 'untouched' },
+                    ],
+                },
+            },
+        }],
+        ['PeerBigClean', {
+            revision: 1,
+            data: { entries: { 0: { uid: 0, key: ['peer'], content: chunk15M } } },
+        }],
+        ['PressureBigA', {
+            revision: 1,
+            data: { entries: { 0: { uid: 0, key: ['pa'], content: chunk15M } } },
+        }],
+        ['PressureBigB', {
+            revision: 1,
+            data: { entries: { 0: { uid: 0, key: ['pb'], content: chunk15M } } },
+        }],
+        ['TinyTrigger', {
+            revision: 1,
+            data: { entries: { 0: { uid: 0, key: ['trigger'], content: 'small' } } },
+        }],
+    ]);
+
+    installInvokeMock({
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const state = remote.get(dto.name);
+            return state ? { bytes: encodeJson(state.data), revision: state.revision } : null;
+        }),
+        world_info_engine_handle: ({ request }) => {
+            const state = remote.get(request.bookName);
+            if (request.expectedRevision !== undefined && request.expectedRevision !== state.revision) {
+                throw { Conflict: `Conflict on ${request.bookName}: expected ${request.expectedRevision}, current ${state.revision}` };
+            }
+            if (request.action === 'upsert_raw_entries') {
+                for (const item of request.entries) {
+                    state.data.entries[item.entryKey] = structuredClone(item.rawEntry);
+                }
+                if (request.originalDataEntries && Array.isArray(state.data.originalData?.entries)) {
+                    for (const [k, orig] of Object.entries(request.originalDataEntries)) {
+                        const idx = state.data.originalData.entries.findIndex((e) => String(e.uid) === String(k));
+                        if (idx >= 0) state.data.originalData.entries[idx] = structuredClone(orig);
+                    }
+                }
+                state.revision += 1;
+                return { entries: request.entries.map((i) => i.rawEntry), revision: state.revision };
+            }
+            throw { Unsupported: `Unexpected action ${request.action}` };
+        },
+    });
+
+    try {
+        // 1. Load peer + target so initial clean eviction evaluates DeferredEditBook as tiny,
+        //    then verify 10 in-place debounced entry edits never scan untouched sibling entries.
+        await persistence.loadWorldInfo('PeerBigClean');
+        const doc = await persistence.loadWorldInfo('DeferredEditBook');
+        assert.equal(persistence.worldInfoCache.has('PeerBigClean'), true);
+        assert.equal(persistence.worldInfoCache.has('DeferredEditBook'), true);
+
+        let siblingContentReads = 0;
+        Object.defineProperty(doc.entries[1], 'content', {
+            enumerable: true,
+            configurable: true,
+            get() {
+                siblingContentReads += 1;
+                return 'untouched';
+            },
+        });
+
+        for (let i = 1; i <= 10; i++) {
+            doc.entries[0].comment = `title-${i}`;
+            await persistence.saveWorldInfoEntry('DeferredEditBook', doc, 0, false);
+        }
+        assert.equal(siblingContentReads, 0, 'debounced entry edits must not scan untouched sibling entries for size estimation');
+
+        // Dirty book with pending mutations must stay protected under byte-budget pressure.
+        await persistence.loadWorldInfo('PressureBigA');
+        await persistence.loadWorldInfo('PressureBigB');
+        assert.equal(persistence.worldInfoCache.has('DeferredEditBook'), true);
+        assert.equal(persistence.worldInfoCache.has('PressureBigA'), false);
+        assert.equal(persistence.worldInfoCache.has('PressureBigB'), true);
+
+        // 2. Growing DeferredEditBook in place and committing cleanly recomputes its new size
+        //    during clean eviction and evicts the older clean PeerBigClean (> 24 MB combined).
+        await persistence.loadWorldInfo('PeerBigClean');
+        assert.equal(persistence.worldInfoCache.has('PeerBigClean'), true);
+
+        doc.entries[0].content = chunk15M;
+        await persistence.saveWorldInfoEntry('DeferredEditBook', doc, 0, true);
+        assert.equal(remote.get('DeferredEditBook').revision, 2);
+        assert.equal(persistence.worldInfoCache.has('DeferredEditBook'), true);
+        assert.equal(persistence.worldInfoCache.has('PeerBigClean'), false);
+
+        // 3. Direct cache object mutated in place (including originalData growth) must not keep
+        //    a stale tiny size estimate on subsequent clean eviction.
+        persistence.discardWorldInfoDocument('DeferredEditBook');
+        const directDoc = {
+            entries: { 0: { uid: 0, content: 'tiny' } },
+            originalData: { entries: [{ uid: 0, content: 'tiny' }] },
+        };
+        persistence.worldInfoCache.set('DirectMutatedBook', directDoc);
+        await persistence.loadWorldInfo('PeerBigClean');
+        assert.equal(persistence.worldInfoCache.has('DirectMutatedBook'), true);
+        assert.equal(persistence.worldInfoCache.has('PeerBigClean'), true);
+
+        directDoc.originalData.entries[0].content = chunk15M;
+        await persistence.loadWorldInfo('TinyTrigger');
+        assert.equal(persistence.worldInfoCache.has('DirectMutatedBook'), false);
+        assert.equal(persistence.worldInfoCache.has('PeerBigClean'), true);
+        assert.equal(persistence.worldInfoCache.has('TinyTrigger'), true);
+
+        // 4. CAS expectedRevision and 409 conflict localData snapshot remain intact after deferred sizing.
+        const editDoc = await persistence.loadWorldInfo('DeferredEditBook');
+        remote.get('DeferredEditBook').revision = 5;
+        editDoc.entries[0].comment = 'unsaved-local-title';
+        await persistence.saveWorldInfoEntry('DeferredEditBook', editDoc, 0, false);
+
+        await assert.rejects(
+            () => persistence.flushWorldInfoSaves('deferred_size_conflict', ['DeferredEditBook']),
+            (err) => persistence.isWorldInfoConflictError(err),
+        );
+        assert.equal(persistence.hasWorldInfoConflict('DeferredEditBook'), true);
+        const conflict = persistence.getWorldInfoConflict('DeferredEditBook');
+        assert.equal(conflict.expectedRevision, 2);
+        assert.equal(conflict.localData.entries[0].comment, 'unsaved-local-title');
+    } finally {
+        for (const name of [...remote.keys(), 'DirectMutatedBook']) {
+            persistence.discardWorldInfoDocument(name);
+        }
+    }
+});
+
 test('EventEmitter.listenerCount tracks on, once, makeFirst, makeLast, and removeListener accurately', async () => {
     const { EventEmitter } = await import('../src/lib/eventemitter.js');
     const previousLocalStorage = globalThis.localStorage;

@@ -183,3 +183,114 @@ test('A-03 (cold_swipes): parse failure or discarded cold read never mutates acc
         restore();
     }
 });
+
+test('aborted cold chat loads stop reading immediately, close reader and source once, and keep active source and revision intact', async () => {
+    const target = { kind: 'character', characterId: 'Alice', fileName: 'cold-abort' };
+    clearActiveChatRevision();
+    let nextSource = 0;
+    const streams = new Map();
+    const closed = [];
+    const readCounts = new Map();
+    let openCalls = 0;
+    let openGate = null;
+    let readGate = null;
+
+    const multiChunk = () => {
+        const text = `${JSON.stringify({ chat_metadata: {} })}\n${JSON.stringify(cold(nextSource))}`;
+        const bytes = new TextEncoder().encode(text);
+        const chunks = [];
+        for (let offset = 0; offset < bytes.length; offset += 8) {
+            chunks.push(bytes.subarray(offset, offset + 8));
+        }
+        chunks.push(new Uint8Array(0));
+        return chunks;
+    };
+
+    const restore = installHost(async (command, args) => {
+        if (command === 'open_cold_chat') {
+            openCalls += 1;
+            nextSource += 1;
+            const sourceId = nextSource;
+            const readerId = sourceId + 300;
+            streams.set(readerId, multiChunk());
+            if (openGate) {
+                const gate = openGate;
+                openGate = null;
+                gate.entered.resolve();
+                await gate.release.promise;
+            }
+            return { sourceId, readerId, revision: sourceId * 10 };
+        }
+        if (command === 'read_bytes') {
+            readCounts.set(args.rid, (readCounts.get(args.rid) ?? 0) + 1);
+            if (readGate && readGate.rid === args.rid) {
+                const gate = readGate;
+                readGate = null;
+                gate.entered.resolve();
+                await gate.release.promise;
+            }
+            return streams.get(args.rid)?.shift() ?? new Uint8Array(0);
+        }
+        if (command === 'plugin:resources|close') {
+            closed.push(args.rid);
+            return;
+        }
+        throw new Error(command);
+    });
+
+    try {
+        // 1. Accept an active cold chat (sourceId=1, revision=10).
+        const active = await loadColdChatPayload(target, false);
+        active.shift();
+        acceptColdChatPayload(active, target);
+        assert.equal(getActiveChatRevision(target), 10);
+        assert.deepEqual(closed, [301]);
+
+        // 2. Pre-aborted signal must not call open_cold_chat or read_bytes.
+        const preAborted = new AbortController();
+        preAborted.abort();
+        const opensBefore = openCalls;
+        await assert.rejects(
+            () => loadColdChatPayload(target, false, { signal: preAborted.signal }),
+            error => error?.name === 'AbortError',
+        );
+        assert.equal(openCalls, opensBefore);
+        assert.equal(getActiveChatRevision(target), 10);
+        assert.ok(!closed.includes(1));
+
+        // 3. Abort while open_cold_chat is in flight closes reader and source once with zero read_bytes.
+        const openAbortCtrl = new AbortController();
+        const openPendingGate = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+        openGate = openPendingGate;
+        const openPending = loadColdChatPayload(target, false, { signal: openAbortCtrl.signal });
+        await openPendingGate.entered.promise;
+        openAbortCtrl.abort();
+        openPendingGate.release.resolve();
+        await assert.rejects(() => openPending, error => error?.name === 'AbortError');
+        assert.equal(readCounts.get(302) ?? 0, 0);
+        assert.equal(closed.filter(id => id === 302).length, 1);
+        assert.equal(closed.filter(id => id === 2).length, 1);
+        assert.ok(!closed.includes(1));
+        assert.equal(getActiveChatRevision(target), 10);
+
+        // 4. Abort mid-stream during chunk 1 stops further read_bytes and closes reader & source once.
+        const streamAbortCtrl = new AbortController();
+        const gate = { rid: 303, entered: Promise.withResolvers(), release: Promise.withResolvers() };
+        readGate = gate;
+        const streamPending = loadColdChatPayload(target, false, { signal: streamAbortCtrl.signal });
+        await gate.entered.promise;
+        streamAbortCtrl.abort();
+        await assert.rejects(() => streamPending, error => error?.name === 'AbortError');
+        gate.release.resolve();
+        await Promise.resolve();
+        assert.equal(readCounts.get(303), 1);
+        assert.equal(closed.filter(id => id === 303).length, 1);
+        assert.equal(closed.filter(id => id === 3).length, 1);
+        assert.ok(!closed.includes(1));
+        assert.equal(getActiveChatRevision(target), 10);
+    } finally {
+        releaseCurrentSwipeSource();
+        clearActiveChatRevision();
+        restore();
+    }
+});

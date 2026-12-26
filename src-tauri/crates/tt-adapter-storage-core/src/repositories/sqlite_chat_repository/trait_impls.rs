@@ -17,7 +17,7 @@ use tt_ports::byte_reader::ByteReader;
 use tt_ports::repositories::chat_repository::ChatRepository;
 use tt_ports::repositories::group_chat_repository::GroupChatRepository;
 
-use super::{SqliteChatRepository, next_unique_chat_stem};
+use super::{ChatScope, SqliteChatRepository, next_unique_chat_stem};
 
 #[async_trait]
 impl ChatRepository for SqliteChatRepository {
@@ -206,13 +206,8 @@ impl ChatRepository for SqliteChatRepository {
         query: &str,
         character_filter: Option<&str>,
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
-        self.search_chats_internal(
-            "character",
-            query,
-            character_filter.map(Self::owner_key_for_character),
-            None,
-        )
-        .await
+        self.search_chats_internal(ChatScope::character(character_filter), query)
+            .await
     }
 
     async fn list_chat_summaries(
@@ -220,13 +215,8 @@ impl ChatRepository for SqliteChatRepository {
         character_filter: Option<&str>,
         include_metadata: bool,
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
-        self.list_summaries_internal(
-            "character",
-            character_filter.map(Self::owner_key_for_character),
-            None,
-            include_metadata,
-        )
-        .await
+        self.list_summaries_internal(ChatScope::character(character_filter), include_metadata)
+            .await
     }
 
     async fn list_recent_chat_summaries(
@@ -639,13 +629,8 @@ impl GroupChatRepository for SqliteChatRepository {
         chat_ids: Option<&[String]>,
         include_metadata: bool,
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
-        self.list_summaries_internal(
-            "group",
-            None,
-            chat_ids.map(|s| s.to_vec()),
-            include_metadata,
-        )
-        .await
+        self.list_summaries_internal(ChatScope::group(chat_ids), include_metadata)
+            .await
     }
 
     async fn list_recent_group_chat_summaries(
@@ -664,7 +649,7 @@ impl GroupChatRepository for SqliteChatRepository {
         query: &str,
         chat_ids: Option<&[String]>,
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
-        self.search_chats_internal("group", query, None, chat_ids.map(|s| s.to_vec()))
+        self.search_chats_internal(ChatScope::group(chat_ids), query)
             .await
     }
 
@@ -2212,5 +2197,691 @@ mod tests {
         assert_eq!(user_search.len(), 1);
         assert_eq!(user_search[0].index, 4);
         assert_eq!(user_search[0].role, ChatMessageRole::User);
+    }
+
+    #[tokio::test]
+    async fn scoped_chat_search_preserves_cross_message_and_interleaved_fts_bounds_header_only_and_group_scopes()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        let seed_char = |owner: &str, stem: &str, payload: &str, ts: i64| {
+            let repo = &repo;
+            let lib = Arc::clone(&lib);
+            let owner_owned = owner.to_string();
+            let stem_owned = stem.to_string();
+            let body = payload.as_bytes().to_vec();
+            async move {
+                commit_bytes(
+                    repo,
+                    ChatTarget::Character {
+                        character_id: owner_owned.clone(),
+                        file_name: stem_owned.clone(),
+                    },
+                    ChatCommitOperation::Payload {
+                        force: true,
+                        cold_source: None,
+                    },
+                    &body,
+                )
+                .await
+                .unwrap();
+                let normalized_owner = SqliteChatRepository::owner_key_for_character(&owner_owned);
+                lib.with_write(move |conn| {
+                    conn.execute(
+                        "UPDATE chats SET updated_at_ms = ?1 WHERE kind = 'character' AND owner_key = ?2 AND file_name = ?3",
+                        params![ts, normalized_owner, stem_owned],
+                    )
+                    .map_err(|e| map_sqlite_error("set character updated_at_ms", e))?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+        };
+
+        // Interleave Alice and Bob messages so Bob's message rowid falls strictly between Alice's
+        // first and last message rowids.
+        seed_char(
+            "Alice / One",
+            "alice_first",
+            concat!(
+                r#"{"user_name":"You","character_name":"Alice / One","chat_metadata":{"tag":"a1"}}"#,
+                "\n",
+                r#"{"name":"You","is_user":true,"mes":"commonword alpha_only"}"#,
+                "\n"
+            ),
+            1000,
+        )
+        .await;
+        seed_char(
+            "Bob",
+            "bob_interleaved",
+            concat!(
+                r#"{"user_name":"You","character_name":"Bob","chat_metadata":{"tag":"b1"}}"#,
+                "\n",
+                r#"{"name":"Bob","is_user":false,"mes":"commonword bobsecret qz"}"#,
+                "\n"
+            ),
+            2000,
+        )
+        .await;
+        seed_char(
+            "Alice / One",
+            "alice_cross_msg",
+            concat!(
+                r#"{"user_name":"You","character_name":"Alice / One","chat_metadata":{"tag":"a2"}}"#,
+                "\n",
+                r#"{"name":"You","is_user":true,"mes":"dragon_first commonword"}"#,
+                "\n",
+                r#"{"name":"Alice","is_user":false,"mes":"emerald_second"}"#,
+                "\n"
+            ),
+            3000,
+        )
+        .await;
+        seed_char(
+            "Alice / One",
+            "alice_header_mix",
+            concat!(
+                r#"{"user_name":"You","character_name":"Alice / One","chat_metadata":{"note":"header_token"}}"#,
+                "\n",
+                r#"{"name":"AI","is_user":false,"mes":"short_body"}"#,
+                "\n"
+            ),
+            4000,
+        )
+        .await;
+        // Zero-message character scope (MIN/MAX message rowid is NULL): header/filename search must still work.
+        seed_char(
+            "Carol",
+            "zero_msg_prologue",
+            r#"{"user_name":"You","character_name":"Carol","chat_metadata":{"chapter":"prologue_only"}}"#,
+            5000,
+        )
+        .await;
+
+        // Verify EXPLAIN QUERY PLAN for bounded FTS keeps chat_messages_fts as the driving loop.
+        lib.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT DISTINCT m.chat_id
+                     FROM chat_messages_fts f
+                     CROSS JOIN chat_messages m ON m.id = f.rowid
+                     WHERE chat_messages_fts MATCH ?1
+                       AND f.rowid BETWEEN ?2 AND ?3",
+                )
+                .map_err(|e| map_sqlite_error("prepare bounded FTS explain", e))?;
+            let plans: Vec<String> = stmt
+                .query_map(params!["\"commonword\"", 1i64, 100i64], |r| {
+                    r.get::<_, String>(3)
+                })
+                .map_err(|e| map_sqlite_error("query bounded FTS explain", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("read bounded FTS explain", e))?;
+            assert!(
+                plans.first().is_some_and(|detail| {
+                    detail.contains("VIRTUAL TABLE INDEX") && detail.contains("M2><")
+                }),
+                "bounded FTS query must drive from chat_messages_fts virtual table index with M2>< rowid bounds, got {plans:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // Interleaved Bob message falls inside Alice's [min_id, max_id] but MUST NOT leak into Alice's scope.
+        assert!(
+            repo.search_chats("bobsecret", Some("Alice / One"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let bob_only = repo.search_chats("bobsecret", Some("Bob")).await.unwrap();
+        assert_eq!(bob_only.len(), 1);
+        assert_eq!(bob_only[0].file_name, "bob_interleaved.jsonl");
+
+        // Common term inside Alice's scope returns ONLY Alice's chats in updated_at_ms DESC order.
+        let alice_common = repo
+            .search_chats("commonword", Some("Alice / One"))
+            .await
+            .unwrap();
+        let alice_common_files: Vec<&str> =
+            alice_common.iter().map(|r| r.file_name.as_str()).collect();
+        assert_eq!(
+            alice_common_files,
+            vec!["alice_cross_msg.jsonl", "alice_first.jsonl"]
+        );
+
+        // Cross-message AND: term 1 matches msg 0, term 2 matches msg 1.
+        let cross_msg = repo
+            .search_chats("dragon_first emerald_second", Some("Alice / One"))
+            .await
+            .unwrap();
+        assert_eq!(cross_msg.len(), 1);
+        assert_eq!(cross_msg[0].file_name, "alice_cross_msg.jsonl");
+
+        // Cross-source AND (header + 2-char short term in either order) and scoped short-term isolation.
+        let hdr_and_short_a = repo
+            .search_chats("header_token ai", Some("Alice / One"))
+            .await
+            .unwrap();
+        let hdr_and_short_b = repo
+            .search_chats("ai header_token", Some("Alice / One"))
+            .await
+            .unwrap();
+        assert_eq!(hdr_and_short_a.len(), 1);
+        assert_eq!(hdr_and_short_a[0].file_name, "alice_header_mix.jsonl");
+        assert_eq!(hdr_and_short_b.len(), 1);
+        assert_eq!(hdr_and_short_b[0].file_name, "alice_header_mix.jsonl");
+        assert!(
+            repo.search_chats("qz", Some("Alice / One"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let bob_short = repo.search_chats("qz", Some("Bob")).await.unwrap();
+        assert_eq!(bob_short.len(), 1);
+        assert_eq!(bob_short[0].file_name, "bob_interleaved.jsonl");
+
+        // Zero-message character scope: FTS skipped cleanly while header & filename still match.
+        let carol_hdr = repo
+            .search_chats("prologue_only", Some("Carol"))
+            .await
+            .unwrap();
+        assert_eq!(carol_hdr.len(), 1);
+        assert_eq!(carol_hdr[0].file_name, "zero_msg_prologue.jsonl");
+        let carol_file = repo.search_chats("zero_msg", Some("Carol")).await.unwrap();
+        assert_eq!(carol_file.len(), 1);
+        assert!(
+            repo.search_chats("commonword", Some("Carol"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // include_metadata = false projects NULL (None), while true returns parsed metadata JSON.
+        let no_meta = repo
+            .list_chat_summaries(Some("Alice / One"), false)
+            .await
+            .unwrap();
+        assert!(no_meta.iter().all(|item| item.chat_metadata.is_none()));
+        let with_meta = repo
+            .list_chat_summaries(Some("Alice / One"), true)
+            .await
+            .unwrap();
+        assert!(with_meta.iter().all(|item| item.chat_metadata.is_some()));
+        let single_no_meta = repo
+            .get_character_chat_summary("Alice / One", "alice_first", false)
+            .await
+            .unwrap();
+        assert!(single_no_meta.chat_metadata.is_none());
+        let single_with_meta = repo
+            .get_character_chat_summary("Alice / One", "alice_first", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            single_with_meta.chat_metadata.as_ref().unwrap().get(),
+            r#"{"tag":"a1"}"#
+        );
+
+        // Group scopes: None (all groups), Some(&[]) (empty allowlist), Some(subset with .jsonl normalization).
+        for (gid, ts, mes, meta_val) in [
+            ("g_one", 1000i64, "commonword group_shared", r#"{"g":1}"#),
+            ("g_two", 2000, "commonword group_shared", r#"{"g":2}"#),
+            ("g_three", 3000, "commonword group_shared", r#"{"g":3}"#),
+        ] {
+            let body = format!(
+                "{{\"chat_metadata\":{meta_val}}}\n{{\"name\":\"Member\",\"mes\":\"{mes}\"}}\n"
+            );
+            commit_bytes(
+                &repo,
+                ChatTarget::Group {
+                    chat_id: gid.to_string(),
+                },
+                ChatCommitOperation::Payload {
+                    force: true,
+                    cold_source: None,
+                },
+                body.as_bytes(),
+            )
+            .await
+            .unwrap();
+            let gid_owned = gid.to_string();
+            lib.with_write(move |conn| {
+                conn.execute(
+                    "UPDATE chats SET updated_at_ms = ?1 WHERE kind = 'group' AND owner_key = '' AND file_name = ?2",
+                    params![ts, gid_owned],
+                )
+                .map_err(|e| map_sqlite_error("set group updated_at_ms", e))?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Empty allow-list returns empty immediately for list, empty-query search, and term search.
+        let empty: Vec<String> = Vec::new();
+        assert!(
+            repo.list_group_chat_summaries(Some(&empty), true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.search_group_chats("", Some(&empty))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.search_group_chats("group_shared", Some(&empty))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // None searches all group chats and NEVER leaks character chats that also contain "commonword".
+        let all_groups = repo.search_group_chats("commonword", None).await.unwrap();
+        let all_group_names: Vec<&str> = all_groups.iter().map(|r| r.file_name.as_str()).collect();
+        assert_eq!(
+            all_group_names,
+            vec!["g_three.jsonl", "g_two.jsonl", "g_one.jsonl"]
+        );
+
+        // Subset allow-list handles mixed `.jsonl` and bare stems, and respects include_metadata flag.
+        let subset = vec!["g_one.jsonl".to_string(), "g_three".to_string()];
+        let subset_search = repo
+            .search_group_chats("group_shared", Some(&subset))
+            .await
+            .unwrap();
+        let subset_names: Vec<&str> = subset_search.iter().map(|r| r.file_name.as_str()).collect();
+        assert_eq!(subset_names, vec!["g_three.jsonl", "g_one.jsonl"]);
+        assert!(subset_search.iter().all(|r| r.chat_metadata.is_none()));
+
+        let subset_with_meta = repo
+            .list_group_chat_summaries(Some(&subset), true)
+            .await
+            .unwrap();
+        assert_eq!(subset_with_meta.len(), 2);
+        assert_eq!(subset_with_meta[0].file_name, "g_three.jsonl");
+        assert_eq!(
+            subset_with_meta[0].chat_metadata.as_ref().unwrap().get(),
+            r#"{"g":3}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_chat_summaries_and_search_handle_over_500_chats_in_descending_date_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        const BULK_COUNT: usize = 520;
+        let group_allowlist: Vec<String> = (0..BULK_COUNT)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("grp_{i:04}.jsonl")
+                } else {
+                    format!("grp_{i:04}")
+                }
+            })
+            .collect();
+
+        lib.with_tx(|tx| {
+            let mut chat_stmt = tx
+                .prepare(
+                    "INSERT INTO chats (
+                        kind, owner_key, file_name, header_raw, chat_metadata_raw,
+                        message_count, byte_size, revision, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 64, 1, ?6, ?6)",
+                )
+                .map_err(|e| map_sqlite_error("prepare bulk chat insert", e))?;
+            let mut msg_stmt = tx
+                .prepare(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                     VALUES (?1, 0, 'assistant', 'Bot', '2026-01-01', ?2, ?3)",
+                )
+                .map_err(|e| map_sqlite_error("prepare bulk msg insert", e))?;
+
+            for i in 0..BULK_COUNT {
+                let ts = 10_000 + i as i64;
+                let stem = format!("chat_{i:04}");
+                chat_stmt
+                    .execute(params![
+                        "character",
+                        "BulkOwner",
+                        stem,
+                        r#"{"chat_metadata":{"idx":1}}"#,
+                        r#"{"idx":1}"#,
+                        ts
+                    ])
+                    .map_err(|e| map_sqlite_error("insert bulk char chat", e))?;
+                let cid = tx.last_insert_rowid();
+                msg_stmt
+                    .execute(params![
+                        cid,
+                        "bulkmatch common payload",
+                        r#"{"name":"Bot","mes":"bulkmatch common payload"}"#
+                    ])
+                    .map_err(|e| map_sqlite_error("insert bulk char msg", e))?;
+
+                let gstem = format!("grp_{i:04}");
+                chat_stmt
+                    .execute(params![
+                        "group",
+                        "",
+                        gstem,
+                        r#"{"chat_metadata":{"grp":1}}"#,
+                        r#"{"grp":1}"#,
+                        ts
+                    ])
+                    .map_err(|e| map_sqlite_error("insert bulk group chat", e))?;
+                let gid = tx.last_insert_rowid();
+                msg_stmt
+                    .execute(params![
+                        gid,
+                        "bulkgroup shared payload",
+                        r#"{"name":"Bot","mes":"bulkgroup shared payload"}"#
+                    ])
+                    .map_err(|e| map_sqlite_error("insert bulk group msg", e))?;
+            }
+
+            // Extra chat outside BulkOwner to verify unscoped vs scoped counts.
+            chat_stmt
+                .execute(params![
+                    "character",
+                    "OtherOwner",
+                    "other_chat",
+                    r#"{"chat_metadata":{}}"#,
+                    "{}",
+                    99_999i64
+                ])
+                .map_err(|e| map_sqlite_error("insert other owner chat", e))?;
+            let other_id = tx.last_insert_rowid();
+            msg_stmt
+                .execute(params![
+                    other_id,
+                    "bulkmatch other payload",
+                    r#"{"name":"Bot","mes":"bulkmatch other payload"}"#
+                ])
+                .map_err(|e| map_sqlite_error("insert other owner msg", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let scoped = repo
+            .search_chats("bulkmatch", Some("BulkOwner"))
+            .await
+            .unwrap();
+        assert_eq!(scoped.len(), BULK_COUNT);
+        assert_eq!(
+            scoped[0].file_name,
+            format!("chat_{:04}.jsonl", BULK_COUNT - 1)
+        );
+        assert_eq!(scoped[BULK_COUNT - 1].file_name, "chat_0000.jsonl");
+        assert!(scoped.windows(2).all(|w| w[0].date >= w[1].date));
+        assert!(scoped.iter().all(|r| r.chat_metadata.is_none()));
+
+        let unscoped = repo.search_chats("bulkmatch", None).await.unwrap();
+        assert_eq!(unscoped.len(), BULK_COUNT + 1);
+        assert_eq!(unscoped[0].file_name, "other_chat.jsonl");
+        assert!(unscoped.windows(2).all(|w| w[0].date >= w[1].date));
+
+        let group_listed = repo
+            .list_group_chat_summaries(Some(&group_allowlist), false)
+            .await
+            .unwrap();
+        assert_eq!(group_listed.len(), BULK_COUNT);
+        assert_eq!(
+            group_listed[0].file_name,
+            format!("grp_{:04}.jsonl", BULK_COUNT - 1)
+        );
+        assert!(group_listed.windows(2).all(|w| w[0].date >= w[1].date));
+
+        let group_searched = repo
+            .search_group_chats("bulkgroup", Some(&group_allowlist))
+            .await
+            .unwrap();
+        assert_eq!(group_searched.len(), BULK_COUNT);
+        assert_eq!(
+            group_searched[0].file_name,
+            format!("grp_{:04}.jsonl", BULK_COUNT - 1)
+        );
+        assert!(group_searched.windows(2).all(|w| w[0].date >= w[1].date));
+    }
+
+    #[tokio::test]
+    async fn search_messages_defers_snippets_with_exact_tie_breaking_unicode_macros_and_filters() {
+        use tt_contracts::chat::{
+            ChatMessageRole, ChatMessageSearchFilters, ChatMessageSearchQuery,
+        };
+        use tt_domain::macro_engine::{MacroCompileInputs, MacroEngine};
+
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        // Build a 30-message chat covering equal-score tie-breaking, higher-score override,
+        // macro expansion, and Unicode case-length-changing characters ('İ' -> "i\u{0307}", 'ß', CJK).
+        let mut lines = vec![
+            r#"{"user_name":"You","character_name":"Starlight","chat_metadata":{}}"#.to_string(),
+        ];
+        // Index 0: higher score (matches both "needle" and "bonus") despite oldest index.
+        lines.push(
+            serde_json::json!({
+                "name": "Starlight",
+                "is_user": false,
+                "mes": "needle bonus best match at index zero"
+            })
+            .to_string(),
+        );
+        // Index 1: macro-rendered text with long padding so snippet truncation runs on rendered text.
+        let macro_prefix = "prefix ".repeat(15);
+        let macro_suffix = " suffix".repeat(40);
+        lines.push(
+            serde_json::json!({
+                "name": "Starlight",
+                "is_user": false,
+                "mes": format!("{macro_prefix}{{{{char}}}} macro_hit{macro_suffix}")
+            })
+            .to_string(),
+        );
+        // Index 2: Unicode case-folding length expansion ('İ' is 2 bytes, lowercased is 3 bytes)
+        // followed by CJK multibyte characters so lowered byte offset falls mid-CJK in original text.
+        let unicode_body = format!(
+            "{}汉字内容ß测试 TARGET_UNICODE {}",
+            "İ".repeat(55),
+            "星辰大海".repeat(70)
+        );
+        lines.push(
+            serde_json::json!({
+                "name": "You",
+                "is_user": true,
+                "mes": unicode_body
+            })
+            .to_string(),
+        );
+        // Index 3: CJK multibyte text without length-changing prefix so snippet window centers on match.
+        let cjk_body = format!(
+            "{}TARGET_CJK{}",
+            "星辰大海".repeat(20),
+            "山川湖海".repeat(60)
+        );
+        lines.push(
+            serde_json::json!({
+                "name": "You",
+                "is_user": true,
+                "mes": cjk_body
+            })
+            .to_string(),
+        );
+        // Indices 4..30: 26 messages with identical "needle" match to verify DESC tie-breaking & scan_limit.
+        for i in 4..30 {
+            lines.push(
+                serde_json::json!({
+                    "name": "You",
+                    "is_user": true,
+                    "mes": format!("entry {i} contains needle {}", "padding ".repeat(40))
+                })
+                .to_string(),
+            );
+        }
+        let payload = format!("{}\n", lines.join("\n"));
+
+        commit_bytes(
+            &repo,
+            ChatTarget::Character {
+                character_id: "Starlight".to_string(),
+                file_name: "msg-search".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: true,
+                cold_source: None,
+            },
+            payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        // 1. limit == 0 returns empty immediately.
+        let zero_limit = repo
+            .search_character_chat_messages(
+                "Starlight",
+                "msg-search",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "needle".to_string(),
+                    limit: 0,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(zero_limit.is_empty());
+
+        // 2. Equal-score tie-breaking keeps highest indices in descending order, while higher score wins first.
+        let top5 = repo
+            .search_character_chat_messages(
+                "Starlight",
+                "msg-search",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "needle bonus".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        let top5_indices: Vec<usize> = top5.iter().map(|h| h.index).collect();
+        assert_eq!(top5_indices, vec![0, 29, 28, 27, 26]);
+        assert!(top5[0].score > top5[1].score);
+        assert!(top5[1].snippet.contains("needle"));
+        assert!(top5[1].snippet.ends_with("..."));
+
+        // 3. scan_limit + start_index/end_index windowing unchanged.
+        let windowed = repo
+            .search_character_chat_messages(
+                "Starlight",
+                "msg-search",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "needle".to_string(),
+                    limit: 3,
+                    filters: Some(ChatMessageSearchFilters {
+                        role: Some(ChatMessageRole::User),
+                        start_index: Some(5),
+                        end_index: Some(25),
+                        scan_limit: Some(10), // total=30 -> scan_start=20 -> effective range 20..=25
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let windowed_indices: Vec<usize> = windowed.iter().map(|h| h.index).collect();
+        assert_eq!(windowed_indices, vec![25, 24, 23]);
+
+        // 4. Macro rendering expands `{{char}}` before scoring and snippet generation.
+        let macros = Arc::new(MacroEngine::from_compile_inputs(MacroCompileInputs {
+            char_name: "Starlight".to_string(),
+            ..Default::default()
+        }));
+        let macro_hits = repo
+            .search_character_chat_messages(
+                "Starlight",
+                "msg-search",
+                ChatMessageSearchQuery {
+                    macro_engine: Some(macros),
+                    query: "Starlight macro_hit".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(macro_hits.len(), 1);
+        assert_eq!(macro_hits[0].index, 1);
+        assert!(macro_hits[0].text.contains("Starlight macro_hit"));
+        assert!(macro_hits[0].snippet.contains("Starlight macro_hit"));
+        assert!(macro_hits[0].snippet.starts_with("..."));
+        assert!(macro_hits[0].snippet.ends_with("..."));
+
+        // 5. Unicode case-length-changing characters ('İ', 'ß', CJK) never panic and preserve exact
+        //    char-boundary-safe snippet window / fallback behavior.
+        let unicode_hits = repo
+            .search_character_chat_messages(
+                "Starlight",
+                "msg-search",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "target_unicode".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!unicode_hits.is_empty());
+        assert_eq!(unicode_hits[0].index, 2);
+        assert!((unicode_hits[0].score - 1.0).abs() < 1e-6);
+        assert!(unicode_hits[0].snippet.starts_with('İ'));
+        assert!(unicode_hits[0].snippet.ends_with("..."));
+        assert_eq!(unicode_hits[0].snippet.chars().count(), 203);
+
+        let cjk_hits = repo
+            .search_character_chat_messages(
+                "Starlight",
+                "msg-search",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "target_cjk".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!cjk_hits.is_empty());
+        assert_eq!(cjk_hits[0].index, 3);
+        assert!((cjk_hits[0].score - 1.0).abs() < 1e-6);
+        assert!(cjk_hits[0].snippet.starts_with("..."));
+        assert!(cjk_hits[0].snippet.contains("TARGET_CJK"));
+        assert!(cjk_hits[0].snippet.ends_with("..."));
+        assert_eq!(cjk_hits[0].snippet.chars().count(), 206);
     }
 }

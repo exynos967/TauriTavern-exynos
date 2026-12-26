@@ -261,13 +261,14 @@ import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.
 import {
     tag_map,
     tags,
+    createTagStateContext,
     filterByTagState,
     isBogusFolder,
     isBogusFolderOpen,
     chooseBogusFolder,
     getTagBlock,
     loadTagsSettings,
-    printTagFilters,
+    printTagFiltersBatch,
     getTagKeyForEntity,
     printTagList,
     createTagMapFromList,
@@ -957,13 +958,23 @@ let chatStateMutationEpoch = 0;
 let globalVariablesMutationEpoch = 0;
 let completedChatSaveSeq = 0;
 let nativeGenerationTurnSeq = 0;
+let activeCharacterChatLoadSeq = 0;
+/** @type {AbortController | null} */
+let activeCharacterChatLoadController = null;
 /** @type {import('./tauri/main/kernel/variable-projection.js').PendingBranchStateRealignment | null} */
 let pendingBranchStateRealignment = null;
+
+function abortActiveCharacterChatLoad() {
+    const controller = activeCharacterChatLoadController;
+    activeCharacterChatLoadController = null;
+    controller?.abort();
+}
 
 function bumpActiveChatSessionEpoch() {
     activeChatSessionEpoch += 1;
     chatStateMutationEpoch += 1;
     pendingBranchStateRealignment = null;
+    abortActiveCharacterChatLoad();
 }
 
 function isPendingBranchStateRealignmentForActiveSession() {
@@ -2362,13 +2373,15 @@ export async function printCharacters(fullRefresh = false) {
     verifyCharactersSearchSortRule();
 
     // We are actually always reprinting filters, as it "doesn't hurt", and this way they are always up to date
-    printTagFilters(tag_filter_type.character);
-    printTagFilters(tag_filter_type.group_members_list);
-    printTagFilters(tag_filter_type.group_candidates_list);
+    printTagFiltersBatch([
+        tag_filter_type.character,
+        tag_filter_type.group_members_list,
+        tag_filter_type.group_candidates_list,
+    ]);
 
     // We are also always reprinting the lists on character/group edit window, as these ones doesn't get updated otherwise
     applyTagsOnCharacterSelect();
-    applyTagsOnGroupSelect();
+    applyTagsOnGroupSelect(null, { refreshFilters: false });
 
     const entities = getEntitiesList({ doFilter: true });
 
@@ -2514,29 +2527,33 @@ export function getEntitiesList({ doFilter = false, doSort = true } = {}) {
         entities = filterByTagState(entities);
     }
 
-    // Run over all entities between first and second filter to save some states
-    for (const entity of entities) {
-        // For folders, we remember the sub entities so they can be displayed later, even if they might be filtered
-        // Those sub entities should be filtered and have the search filters applied too
-        if (entity.type === 'tag') {
-            let subEntities = filterByTagState(entities, { subForEntity: entity, filterHidden: false });
-            const subCount = subEntities.length;
-            subEntities = filterByTagState(entities, { subForEntity: entity });
-            if (doFilter) {
-                // sub entities filter "hacked" because folder filter should not be applied there, so even in "only folders" mode characters show up
-                subEntities = entitiesFilter.applyFilters(subEntities, { clearScoreCache: false, tempOverrides: { [FILTER_TYPES.FOLDER]: FILTER_STATES.UNDEFINED }, clearFuzzySearchCaches: false });
+    // Precompute folder sub-entity buckets and active closed-folder membership once for this pass
+    const tagStateContext = createTagStateContext(entities);
+    if (tagStateContext.folderBuckets.size > 0) {
+        // Run over all entities between first and second filter to save some states
+        for (const entity of entities) {
+            // For folders, we remember the sub entities so they can be displayed later, even if they might be filtered
+            // Those sub entities should be filtered and have the search filters applied too
+            if (entity.type === 'tag') {
+                const bucket = tagStateContext.folderBuckets.get(entity.id);
+                const subCount = bucket.unhiddenCount;
+                let subEntities = bucket.visibleEntities;
+                if (doFilter) {
+                    // sub entities filter "hacked" because folder filter should not be applied there, so even in "only folders" mode characters show up
+                    subEntities = entitiesFilter.applyFilters(subEntities, { clearScoreCache: false, tempOverrides: { [FILTER_TYPES.FOLDER]: FILTER_STATES.UNDEFINED }, clearFuzzySearchCaches: false });
+                }
+                if (doSort) {
+                    sortEntitiesList(subEntities, false);
+                }
+                entity.entities = subEntities;
+                entity.hidden = subCount - subEntities.length;
             }
-            if (doSort) {
-                sortEntitiesList(subEntities, false);
-            }
-            entity.entities = subEntities;
-            entity.hidden = subCount - subEntities.length;
         }
     }
 
     // Second run filters, hiding whatever should be filtered later
     if (doFilter) {
-        const beforeFinalEntities = filterByTagState(entities, { globalDisplayFilters: true });
+        const beforeFinalEntities = filterByTagState(entities, { globalDisplayFilters: true, tagStateContext });
         entities = entitiesFilter.applyFilters(beforeFinalEntities, { clearFuzzySearchCaches: false });
 
         // Magic for folder filter. If that one is enabled, and no folders are display anymore, we remove that filter to actually show the characters.
@@ -6159,6 +6176,7 @@ export function setExternalAbortController(controller) {
  * @param {number|string|undefined} value
  */
 export function setCharacterId(value) {
+    const previousChid = this_chid;
     switch (typeof value) {
         case 'bigint':
         case 'number':
@@ -6176,6 +6194,9 @@ export function setCharacterId(value) {
         default:
             console.error('Invalid character ID type:', value);
             break;
+    }
+    if (this_chid !== previousChid) {
+        abortActiveCharacterChatLoad();
     }
 }
 
@@ -7345,13 +7366,22 @@ export async function unshallowCharacter(characterId) {
 }
 
 export async function getChat({ allowNewChat = false } = {}) {
+    abortActiveCharacterChatLoad();
+    const loadSeq = ++activeCharacterChatLoadSeq;
+    const loadController = new AbortController();
+    activeCharacterChatLoadController = loadController;
+
     const inCurrentEpoch = chatSurface.captureEpoch();
     const startedChid = this_chid;
     const startedSelectedGroup = selected_group;
     let startedCharacter;
     let startedChatFile;
     let data;
-    const isStillSelected = () => inCurrentEpoch() && startedSelectedGroup === selected_group && startedChid === this_chid
+    const isStillSelected = () => loadSeq === activeCharacterChatLoadSeq
+        && !loadController.signal.aborted
+        && inCurrentEpoch()
+        && startedSelectedGroup === selected_group
+        && startedChid === this_chid
         && (startedCharacter === undefined || characters[startedChid]?.chat === startedChatFile);
 
     try {
@@ -7368,9 +7398,15 @@ export async function getChat({ allowNewChat = false } = {}) {
             avatarUrl: startedCharacter?.avatar,
             fileName: startedChatFile,
             allowNotFound: allowNewChat,
+            signal: loadController.signal,
         });
 
         if (!isStillSelected()) return;
+
+        // Payload streaming finished; detach before replaceChatContents bumps the session epoch.
+        if (activeCharacterChatLoadController === loadController) {
+            activeCharacterChatLoadController = null;
+        }
 
         /** @type {ChatHeader} */
         const chatHeader = data.shift();
@@ -7400,6 +7436,9 @@ export async function getChat({ allowNewChat = false } = {}) {
         toastr.error(t`Chat could not be loaded.`, t`Chat Load Failed`);
         throw error;
     } finally {
+        if (activeCharacterChatLoadController === loadController) {
+            activeCharacterChatLoadController = null;
+        }
         discardColdChatPayload(data);
     }
 }

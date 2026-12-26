@@ -28,8 +28,13 @@ const swipeReads = [];
 let swipeReadError;
 let swipeReadGate;
 let chatLoadGate;
+let readBytesHook;
 let onPrune;
 const loads = [];
+const closedResources = [];
+const readCountsByRid = new Map();
+const readerIdsByFile = new Map();
+const sourceIdsByFile = new Map();
 const writes = [];
 const commitBegins = [];
 const granularCalls = [];
@@ -157,7 +162,11 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             }
             const readerId = nextHandle++;
             handles.set(readerId, new window.TextEncoder().encode(projected.map(message => JSON.stringify(message)).join('\n')));
-            return { sourceId, readerId };
+            (readerIdsByFile.get(fileName) ?? readerIdsByFile.set(fileName, []).get(fileName)).push(readerId);
+            (sourceIdsByFile.get(fileName) ?? sourceIdsByFile.set(fileName, []).get(fileName)).push(sourceId);
+            return payloadRevisions.has(fileName)
+                ? { sourceId, readerId, revision: payloadRevisions.get(fileName) }
+                : { sourceId, readerId };
         }
         case 'open_cold_swipe_record': {
             if (swipeReadError) throw swipeReadError;
@@ -185,6 +194,7 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             const payload = payloads.get(fileName);
             const rid = nextHandle++;
             handles.set(rid, payload instanceof Error ? payload : new window.TextEncoder().encode(payload));
+            (readerIdsByFile.get(fileName) ?? readerIdsByFile.set(fileName, []).get(fileName)).push(rid);
             if (payloadRevisions.has(fileName)) {
                 return { readerId: rid, revision: payloadRevisions.get(fileName) };
             }
@@ -199,8 +209,13 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             return rid;
         }
         case 'read_bytes': {
+            readCountsByRid.set(args.rid, (readCountsByRid.get(args.rid) ?? 0) + 1);
+            if (readBytesHook) {
+                await readBytesHook(args.rid);
+            }
             const content = handles.get(args.rid);
             if (content instanceof Error) throw content;
+            if (!content) return new window.Uint8Array(0);
             const chunk = content.subarray(0, 64);
             handles.set(args.rid, content.subarray(chunk.length));
             return new window.Uint8Array(chunk);
@@ -495,6 +510,7 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             return;
         }
         case 'plugin:resources|close':
+            closedResources.push(args.rid);
             swipeSources.delete(args.rid);
             handles.delete(args.rid);
             return;
@@ -542,7 +558,11 @@ async function reset(kind) {
     coldSwipes.initializeColdSwipes({ cold_swipes_enabled:false });
     coldPayloads.clear();
     swipeReads.length = 0;
-    swipeReadError = swipeReadGate = onPrune = undefined;
+    swipeReadError = swipeReadGate = readBytesHook = onPrune = undefined;
+    closedResources.length = 0;
+    readCountsByRid.clear();
+    readerIdsByFile.clear();
+    sourceIdsByFile.clear();
     await main.clearChat({ clearData: true });
     main.setCharacterId(undefined);
     groupChats.resetSelectedGroup();
@@ -2062,3 +2082,119 @@ test('C2-R1-12: switch_chat_swipe clears send_date identically across frontend, 
     expect(hostAfter2[2].mes).toBe('host-s2-null-date');
     expect(Object.hasOwn(hostAfter2[2], 'send_date')).toBe(false);
 });
+
+for (const useColdSwipes of [false, true]) {
+    test(`rapid character switch aborts stale getChat stream immediately (${useColdSwipes ? 'cold swipes' : 'normal'})`, async () => {
+        await reset('character');
+        coldSwipes.initializeColdSwipes({ cold_swipes_enabled: useColdSwipes });
+        const transport = await load('scripts/chat-payload-transport.js');
+
+        const makeMultiChunkChat = (name, messages) => {
+            const records = [
+                { user_name: 'User', character_name: name, chat_metadata: { integrity: crypto.randomUUID() } },
+            ];
+            for (let i = 0; i < messages; i++) {
+                records.push({
+                    name,
+                    is_user: false,
+                    is_system: false,
+                    mes: `${name}-msg-${i}-${'payload'.repeat(16)}`,
+                    swipe_id: 1,
+                    swipes: [`${name}-old-${i}`, `${name}-msg-${i}-${'payload'.repeat(16)}`],
+                    swipe_info: [{ extra: {} }, { extra: {} }],
+                    send_date: '2026-01-01T12:00:00Z',
+                    extra: {},
+                });
+            }
+            return records;
+        };
+
+        const slowRecords = makeMultiChunkChat('SlowChar', 12);
+        const fastRecords = makeMultiChunkChat('FastChar', 2);
+        payloads.set('slow-chat', slowRecords.map(r => JSON.stringify(r)).join('\n'));
+        payloads.set('fast-chat', fastRecords.map(r => JSON.stringify(r)).join('\n'));
+        payloadRevisions.set('slow-chat', 7);
+        payloadRevisions.set('fast-chat', 12);
+
+        if (useColdSwipes) {
+            coldPayloads.set('slow-chat', slowRecords.map((r, idx) => idx === 0 ? r : {
+                ...r,
+                swipes: [null, r.swipes[1]],
+                swipe_info: [null, r.swipe_info[1]],
+                tt_swipe_cold: { sourceId: -1, record: idx },
+            }));
+            coldPayloads.set('fast-chat', fastRecords.map((r, idx) => idx === 0 ? r : {
+                ...r,
+                swipes: [null, r.swipes[1]],
+                swipe_info: [null, r.swipe_info[1]],
+                tt_swipe_cold: { sourceId: -1, record: idx },
+            }));
+        }
+
+        main.characters.splice(0, main.characters.length,
+            {
+                name: 'SlowChar', avatar: 'SlowChar.png', chat: 'slow-chat', shallow: false,
+                description: '', personality: '', first_mes: '', scenario: '', mes_example: '', creatorcomment: '',
+                create_date: '2026-01-01T12:00:00Z', json_data: '',
+                data: { extensions: {}, tags: [], creator_notes: '', creator: '' },
+            },
+            {
+                name: 'FastChar', avatar: 'FastChar.png', chat: 'fast-chat', shallow: false,
+                description: '', personality: '', first_mes: '', scenario: '', mes_example: '', creatorcomment: '',
+                create_date: '2026-01-01T12:00:00Z', json_data: '',
+                data: { extensions: {}, tags: [], creator_notes: '', creator: '' },
+            },
+        );
+
+        const loadedEvents = [];
+        const onChatLoaded = payload => loadedEvents.push(payload?.detail?.character?.avatar ?? null);
+        main.eventSource.on(main.event_types.CHAT_LOADED, onChatLoaded);
+
+        const slowReadEntered = Promise.withResolvers();
+        const releaseSlowRead = Promise.withResolvers();
+        let slowRid;
+        readBytesHook = async (rid) => {
+            if (slowRid === undefined && readerIdsByFile.get('slow-chat')?.includes(rid)) {
+                slowRid = rid;
+                slowReadEntered.resolve();
+                await releaseSlowRead.promise;
+            }
+        };
+
+        try {
+            main.setCharacterId(0);
+            const staleLoad = main.getChat();
+            await slowReadEntered.promise;
+
+            // Rapidly switch to character 1 while slow-chat is blocked mid-stream on chunk 1.
+            await main.selectCharacterById(1, { chatFile: 'fast-chat' });
+
+            // Release the original in-flight read_bytes promise after switching.
+            releaseSlowRead.resolve();
+            await staleLoad;
+
+            // Stale load stopped after chunk 1 (never drained the remaining ~25 chunks).
+            expect(readCountsByRid.get(slowRid)).toBe(1);
+            expect(closedResources.filter(rid => rid === slowRid)).toHaveLength(1);
+
+            if (useColdSwipes) {
+                const slowSourceId = sourceIdsByFile.get('slow-chat')[0];
+                const fastSourceId = sourceIdsByFile.get('fast-chat')[0];
+                expect(closedResources.filter(rid => rid === slowSourceId)).toHaveLength(1);
+                expect(closedResources).not.toContain(fastSourceId);
+                expect(swipeSources.has(fastSourceId)).toBe(true);
+            }
+
+            // No false error toast, CHAT_LOADED fired only for FastChar, active chat & revision belong to FastChar.
+            expect(errors).toEqual([]);
+            expect(loadedEvents).toEqual(['FastChar.png']);
+            expect(main.chat[0].name).toBe('FastChar');
+            expect(transport.getActiveChatRevision({ kind: 'character', characterId: 'FastChar', fileName: 'fast-chat' })).toBe(12);
+            expect(transport.getActiveChatRevision({ kind: 'character', characterId: 'SlowChar', fileName: 'slow-chat' })).toBeUndefined();
+        } finally {
+            releaseSlowRead.resolve();
+            readBytesHook = undefined;
+            main.eventSource.removeListener(main.event_types.CHAT_LOADED, onChatLoaded);
+        }
+    });
+}

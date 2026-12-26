@@ -11,6 +11,12 @@ use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, insert_personas};
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
+use tt_ports::data_archive::StructuredExportSink;
+
+const STRUCTURED_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+pub(crate) type StructuredExportStream<'a> =
+    &'a mut dyn FnMut(&mut dyn StructuredExportSink) -> Result<(), DomainError>;
 
 /// All 8 SillyTavern / `ttsync-core 2.6.0` preset directories owned by SQLite `presets`
 /// (2 active Chat Completion / Reasoning buckets + 6 retired Text Completion buckets).
@@ -57,12 +63,12 @@ pub(crate) fn run_export_user_backup_archive(
     user_root: &Path,
     output_path: &Path,
     include_secrets: bool,
-    structured_files: Option<Vec<(String, Vec<u8>)>>,
+    stream_structured: Option<StructuredExportStream<'_>>,
     report_progress: &mut dyn FnMut(&str, f32, &str),
     is_cancelled: &dyn Fn() -> bool,
     read_personas: ReadPersonas,
 ) -> Result<DataArchiveExportResult, DomainError> {
-    let sqlite_authoritative = structured_files.is_some();
+    let sqlite_authoritative = stream_structured.is_some();
     run_export_archive(
         user_root,
         output_path,
@@ -70,11 +76,151 @@ pub(crate) fn run_export_user_backup_archive(
         &|relative_path| {
             should_include_user_backup_entry(relative_path, include_secrets, sqlite_authoritative)
         },
-        structured_files,
+        stream_structured,
         report_progress,
         is_cancelled,
         read_personas,
     )
+}
+
+struct CancellableZipEntryWriter<'a, W: Write + Seek> {
+    writer: &'a mut ZipWriter<W>,
+    progress: &'a mut ByteProgress,
+    report_progress: &'a mut dyn FnMut(&str, f32, &str),
+    is_cancelled: &'a dyn Fn() -> bool,
+    bytes_since_cancel_check: usize,
+    sink_error: Option<DomainError>,
+}
+
+impl<W: Write + Seek> Write for CancellableZipEntryWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.bytes_since_cancel_check >= STRUCTURED_STREAM_CHUNK_BYTES {
+            if (self.is_cancelled)() {
+                self.sink_error = Some(DomainError::cancelled("Job cancelled"));
+                // Use ErrorKind::Other rather than Interrupted because `write_all`/`io::copy`
+                // retry Interrupted indefinitely.
+                return Err(std::io::Error::other("Job cancelled"));
+            }
+            self.bytes_since_cancel_check = 0;
+        }
+        let remaining_before_check = STRUCTURED_STREAM_CHUNK_BYTES - self.bytes_since_cancel_check;
+        let to_write = buf.len().min(remaining_before_check);
+        match self.writer.write(&buf[..to_write]) {
+            Ok(written) => {
+                self.bytes_since_cancel_check =
+                    self.bytes_since_cancel_check.saturating_add(written);
+                self.progress.advance(
+                    written as u64,
+                    "zipping",
+                    "Writing archive data",
+                    self.report_progress,
+                );
+                Ok(written)
+            }
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    self.sink_error = Some(internal_error(
+                        "Failed to write structured file to archive",
+                        &error,
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush().inspect_err(|error| {
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                self.sink_error = Some(internal_error(
+                    "Failed to flush structured file to archive",
+                    error,
+                ));
+            }
+        })
+    }
+}
+
+struct ZipStructuredExportSink<'a, W: Write + Seek> {
+    writer: &'a mut ZipWriter<W>,
+    archive_root_prefix: &'a str,
+    dir_options: FileOptions,
+    emitted_dirs: &'a mut HashSet<String>,
+    structured_paths: &'a mut HashSet<String>,
+    fs_bytes: u64,
+    estimated_structured_bytes: u64,
+    progress: &'a mut Option<ByteProgress>,
+    report_progress: &'a mut dyn FnMut(&str, f32, &str),
+    is_cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<W: Write + Seek> StructuredExportSink for ZipStructuredExportSink<'_, W> {
+    fn ensure_not_cancelled(&self) -> Result<(), DomainError> {
+        ensure_not_cancelled(self.is_cancelled)
+    }
+
+    fn add_estimated_bytes(&mut self, bytes: u64) {
+        self.estimated_structured_bytes = self.estimated_structured_bytes.saturating_add(bytes);
+    }
+
+    fn write_entry_with(
+        &mut self,
+        rel_path: &str,
+        write_body: &mut dyn FnMut(&mut dyn Write) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        ensure_not_cancelled(self.is_cancelled)?;
+        let clean_rel = rel_path.trim_start_matches('/');
+        if let Some((parent, _)) = clean_rel.rsplit_once('/') {
+            let mut prefix = String::new();
+            for segment in parent.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(segment);
+                let dir_entry = archive_entry_path(self.archive_root_prefix, &prefix);
+                if self.emitted_dirs.insert(dir_entry.clone()) {
+                    self.writer
+                        .add_directory(format!("{dir_entry}/"), self.dir_options)
+                        .map_err(|error| {
+                            internal_error("Failed to add structured directory to archive", error)
+                        })?;
+                }
+            }
+        }
+        let entry_path = archive_entry_path(self.archive_root_prefix, clean_rel);
+        let file_options = export_file_options(Path::new(clean_rel));
+        self.writer
+            .start_file(&entry_path, file_options)
+            .map_err(|error| internal_error("Failed to add structured file to archive", error))?;
+        self.structured_paths.insert(clean_rel.to_owned());
+
+        let progress = self.progress.get_or_insert_with(|| {
+            ByteProgress::new(
+                self.fs_bytes
+                    .saturating_add(self.estimated_structured_bytes),
+                3.0,
+                96.0,
+            )
+        });
+        let mut entry_writer = CancellableZipEntryWriter {
+            writer: self.writer,
+            progress,
+            report_progress: self.report_progress,
+            is_cancelled: self.is_cancelled,
+            bytes_since_cancel_check: 0,
+            sink_error: None,
+        };
+        let body_result = write_body(&mut entry_writer);
+        if let Some(sink_error) = entry_writer.sink_error.take() {
+            return Err(sink_error);
+        }
+        body_result?;
+        ensure_not_cancelled(self.is_cancelled)?;
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -83,7 +229,7 @@ fn run_export_archive(
     output_path: &Path,
     archive_root_prefix: &str,
     include_entry: &dyn Fn(&Path) -> bool,
-    structured_files: Option<Vec<(String, Vec<u8>)>>,
+    stream_structured: Option<StructuredExportStream<'_>>,
     report_progress: &mut dyn FnMut(&str, f32, &str),
     is_cancelled: &dyn Fn() -> bool,
     read_personas: ReadPersonas,
@@ -104,18 +250,7 @@ fn run_export_archive(
     }
 
     let normalized_archive_root_prefix = archive_root_prefix.trim_matches('/');
-    let structured_list = structured_files.unwrap_or_default();
-    let structured_bytes: u64 = structured_list
-        .iter()
-        .map(|(_, bytes)| bytes.len() as u64)
-        .sum();
-    let structured_paths: HashSet<String> = structured_list
-        .iter()
-        .map(|(rel, _)| rel.trim_start_matches('/').to_owned())
-        .collect();
-
     let fs_bytes = total_export_bytes(source_root, source_root, include_entry, is_cancelled)?;
-    let mut progress = ByteProgress::new(fs_bytes.saturating_add(structured_bytes), 3.0, 96.0);
     report_progress("zipping", 3.0, "Writing archive data");
 
     let dir_options = FileOptions::default()
@@ -127,79 +262,81 @@ fn run_export_archive(
         .create_new(true)
         .open(output_path)
         .map_err(|error| internal_error("Failed to create export archive file", error))?;
-    let buffered_output = BufWriter::with_capacity(FILE_IO_BUFFER_BYTES, output_file);
-    let mut writer = ZipWriter::new(buffered_output);
 
-    if !normalized_archive_root_prefix.is_empty() {
-        writer
-            .add_directory(format!("{}/", normalized_archive_root_prefix), dir_options)
-            .map_err(|error| internal_error("Failed to add archive root directory", error))?;
-    }
+    let write_result = (|| -> Result<(), DomainError> {
+        let buffered_output = BufWriter::with_capacity(FILE_IO_BUFFER_BYTES, output_file);
+        let mut writer = ZipWriter::new(buffered_output);
 
-    // Write SQLite-materialized structured files first (SillyTavern user backup compat).
-    let mut emitted_dirs = HashSet::<String>::new();
-    for (rel_path, bytes) in &structured_list {
-        ensure_not_cancelled(is_cancelled)?;
-        let clean_rel = rel_path.trim_start_matches('/');
-        if let Some((parent, _)) = clean_rel.rsplit_once('/') {
-            let mut prefix = String::new();
-            for segment in parent.split('/') {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(segment);
-                let dir_entry = archive_entry_path(normalized_archive_root_prefix, &prefix);
-                if emitted_dirs.insert(dir_entry.clone()) {
-                    writer
-                        .add_directory(format!("{dir_entry}/"), dir_options)
-                        .map_err(|error| {
-                            internal_error("Failed to add structured directory to archive", error)
-                        })?;
-                }
-            }
+        if !normalized_archive_root_prefix.is_empty() {
+            writer
+                .add_directory(format!("{}/", normalized_archive_root_prefix), dir_options)
+                .map_err(|error| internal_error("Failed to add archive root directory", error))?;
         }
-        let entry_path = archive_entry_path(normalized_archive_root_prefix, clean_rel);
-        let file_options = export_file_options(Path::new(clean_rel));
-        writer
-            .start_file(&entry_path, file_options)
-            .map_err(|error| internal_error("Failed to add structured file to archive", error))?;
-        writer
-            .write_all(bytes)
-            .map_err(|error| internal_error("Failed to write structured file to archive", error))?;
-        progress.advance(
-            bytes.len() as u64,
-            "zipping",
-            "Writing archive data",
+
+        let mut emitted_dirs = HashSet::<String>::new();
+        let mut structured_paths = HashSet::<String>::new();
+        let mut progress = None;
+
+        // Stream SQLite-backed structured files first (SillyTavern user backup compat).
+        if let Some(stream_structured) = stream_structured {
+            let mut sink = ZipStructuredExportSink {
+                writer: &mut writer,
+                archive_root_prefix: normalized_archive_root_prefix,
+                dir_options,
+                emitted_dirs: &mut emitted_dirs,
+                structured_paths: &mut structured_paths,
+                fs_bytes,
+                estimated_structured_bytes: 0,
+                progress: &mut progress,
+                report_progress,
+                is_cancelled,
+            };
+            stream_structured(&mut sink)?;
+        }
+
+        let mut progress = progress.unwrap_or_else(|| ByteProgress::new(fs_bytes, 3.0, 96.0));
+        let mut copy_buffer = vec![0u8; COPY_BUFFER_BYTES];
+        write_export_entries(
+            &mut writer,
+            source_root,
+            source_root,
+            normalized_archive_root_prefix,
+            include_entry,
+            &structured_paths,
+            &mut emitted_dirs,
+            dir_options,
+            &mut progress,
+            &mut copy_buffer,
             report_progress,
-        );
+            is_cancelled,
+            read_personas,
+        )?;
+        progress.complete("zipping", "Archive data written", report_progress);
+
+        let mut buffered_output = writer
+            .finish()
+            .map_err(|error| internal_error("Failed to finalize export archive", error))?;
+        buffered_output
+            .flush()
+            .map_err(|error| internal_error("Failed to flush export archive", error))?;
+
+        ensure_not_cancelled(is_cancelled)?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        if let Err(remove_error) = fs::remove_file(output_path)
+            && remove_error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %output_path.display(),
+                error = %remove_error,
+                "Failed to remove incomplete export archive after failure"
+            );
+        }
+        return Err(error);
     }
 
-    let mut copy_buffer = vec![0u8; COPY_BUFFER_BYTES];
-    write_export_entries(
-        &mut writer,
-        source_root,
-        source_root,
-        normalized_archive_root_prefix,
-        include_entry,
-        &structured_paths,
-        &mut emitted_dirs,
-        dir_options,
-        &mut progress,
-        &mut copy_buffer,
-        report_progress,
-        is_cancelled,
-        read_personas,
-    )?;
-    progress.complete("zipping", "Archive data written", report_progress);
-
-    let mut buffered_output = writer
-        .finish()
-        .map_err(|error| internal_error("Failed to finalize export archive", error))?;
-    buffered_output
-        .flush()
-        .map_err(|error| internal_error("Failed to flush export archive", error))?;
-
-    ensure_not_cancelled(is_cancelled)?;
     report_progress("finalizing", 100.0, "Export completed");
 
     Ok(DataArchiveExportResult {
@@ -755,14 +892,16 @@ mod tests {
         let sqlite_kept = br#"{"name":"Kept","temperature":0.9}"#.to_vec();
         let sqlite_layout = br#"{"name":"Layout","panel":"center"}"#.to_vec();
         let structured_output = temp.path().join("sqlite-user-backup.zip");
+        let mut stream_presets = |sink: &mut dyn StructuredExportSink| {
+            sink.write_entry("OpenAI Settings/Kept.json", &sqlite_kept)?;
+            sink.write_entry("movingUI/Layout.json", &sqlite_layout)?;
+            Ok(())
+        };
         run_export_user_backup_archive(
             &user_root,
             &structured_output,
             false,
-            Some(vec![
-                ("OpenAI Settings/Kept.json".to_string(), sqlite_kept.clone()),
-                ("movingUI/Layout.json".to_string(), sqlite_layout.clone()),
-            ]),
+            Some(&mut stream_presets),
             &mut |_, _, _| {},
             &|| false,
             |_| Ok(Personas::new()),
@@ -850,14 +989,14 @@ mod tests {
 
         let projected_alice = b"sqlite-projected-sillytavern-png".to_vec();
         let structured_output = temp.path().join("sqlite-chars-backup.zip");
+        let mut stream_alice = |sink: &mut dyn StructuredExportSink| {
+            sink.write_entry("characters/Alice.png", &projected_alice)
+        };
         run_export_user_backup_archive(
             &user_root,
             &structured_output,
             false,
-            Some(vec![(
-                "characters/Alice.png".to_string(),
-                projected_alice.clone(),
-            )]),
+            Some(&mut stream_alice),
             &mut |_, _, _| {},
             &|| false,
             |_| Ok(Personas::new()),
@@ -886,5 +1025,94 @@ mod tests {
         )
         .unwrap();
         assert_eq!(alice_bytes, projected_alice);
+    }
+
+    #[test]
+    fn mid_stream_cancellation_and_errors_clean_up_partial_output_archive() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let user_root = temp.path().join("default-user");
+        fs::create_dir_all(&user_root).unwrap();
+
+        // 1. Mid-entry cancellation inside a large single streamed entry stops promptly,
+        //    returns `DomainError::Cancelled("Job cancelled")`, and deletes the partial ZIP.
+        let cancelled_output = temp.path().join("cancelled.zip");
+        let cancel_flag = AtomicBool::new(false);
+        let chunks_emitted = AtomicUsize::new(0);
+        let mut progress_percents = Vec::new();
+        let mut stream_large = |sink: &mut dyn StructuredExportSink| {
+            sink.add_estimated_bytes((STRUCTURED_STREAM_CHUNK_BYTES * 8) as u64);
+            sink.write_entry_with("chats/Alice/huge.jsonl", &mut |writer| {
+                let chunk = vec![b'x'; STRUCTURED_STREAM_CHUNK_BYTES];
+                for _ in 0..8 {
+                    writer.write_all(&chunk).map_err(|error| {
+                        DomainError::InternalError(format!("write failed: {error}"))
+                    })?;
+                    chunks_emitted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+        };
+        let mut on_progress = |stage: &str, percent: f32, _msg: &str| {
+            if stage == "zipping" {
+                progress_percents.push(percent);
+                if percent > 20.0 {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                }
+            }
+        };
+        let cancel_err = run_export_user_backup_archive(
+            &user_root,
+            &cancelled_output,
+            false,
+            Some(&mut stream_large),
+            &mut on_progress,
+            &|| cancel_flag.load(Ordering::SeqCst),
+            |_| Ok(Personas::new()),
+        )
+        .expect_err("mid-stream cancellation must return error");
+        assert!(
+            matches!(&cancel_err, DomainError::Cancelled(msg) if msg == "Job cancelled"),
+            "expected Job cancelled error, got: {cancel_err:?}"
+        );
+        assert!(
+            chunks_emitted.load(Ordering::SeqCst) < 8,
+            "stream must abort before finishing all chunks, emitted={}",
+            chunks_emitted.load(Ordering::SeqCst)
+        );
+        assert!(
+            !cancelled_output.exists(),
+            "partial output archive must be deleted after cancellation"
+        );
+        assert!(
+            progress_percents.first().copied() == Some(3.0)
+                && progress_percents.iter().any(|&p| p > 20.0),
+            "progress must start immediately and advance during structured streaming: {progress_percents:?}"
+        );
+
+        // 2. Any domain error during structured streaming deletes the newly created partial ZIP.
+        let failed_output = temp.path().join("failed.zip");
+        let mut stream_failing = |sink: &mut dyn StructuredExportSink| {
+            sink.write_entry("settings.json", b"{}")?;
+            Err(DomainError::Conflict(
+                "simulated pending avatar failure".to_string(),
+            ))
+        };
+        let fail_err = run_export_user_backup_archive(
+            &user_root,
+            &failed_output,
+            false,
+            Some(&mut stream_failing),
+            &mut |_, _, _| {},
+            &|| false,
+            |_| Ok(Personas::new()),
+        )
+        .expect_err("streaming failure must propagate");
+        assert!(matches!(fail_err, DomainError::Conflict(_)));
+        assert!(
+            !failed_output.exists(),
+            "partial output archive must be deleted after structured streaming error"
+        );
     }
 }

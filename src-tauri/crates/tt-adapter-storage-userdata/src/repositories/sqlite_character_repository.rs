@@ -51,6 +51,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::character::Character;
 use tt_ports::avatar_images::{AvatarImageProcessor, ImageCrop};
+use tt_ports::data_archive::StructuredExportSink;
 use tt_ports::repositories::character_repository::{
     CHARACTER_CREATE_WARNING_AVATAR_IMPORT_FAILED, CharacterChat, CharacterCreateResult,
     CharacterCreateWarning, CharacterExportSnapshot, CharacterRepository, StoredCharacter,
@@ -96,54 +97,118 @@ fn avatar_import_warning(message: impl Into<String>) -> CharacterCreateWarning {
     }
 }
 
-/// Projects all authoritative SQLite character rows into SillyTavern-compatible PNG bytes
-/// (`characters/<stem>.png` with `chara` and `ccv3` `tEXt` chunks) for user backup archives.
+/// Cheaply estimates total pure-avatar PNG bytes across all SQLite character rows
+/// via the covering `idx_characters_sync_meta` index without reading disk files or
+/// `full_card_json` overflow pages.
+pub fn estimate_character_structured_bytes(library: &SqliteLibrary) -> Result<u64, DomainError> {
+    library.with_read(|conn| {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN png_size > 0 THEN png_size ELSE 0 END), 0) FROM characters",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("Estimate export character bytes", e))?;
+        Ok(total.max(0) as u64)
+    })
+}
+
+/// Streams all authoritative SQLite character rows as SillyTavern-compatible PNG cards
+/// (`characters/<stem>.png` with `chara` and `ccv3` `tEXt` chunks) directly into `sink`.
 ///
 /// Reconciles any durable pending avatar publishes first and fails closed if any remain
 /// unpublished so backup archives never combine new metadata with stale disk avatars.
 pub fn export_character_structured_files(
     library: &SqliteLibrary,
     characters_dir: &Path,
-) -> Result<Vec<(String, Vec<u8>)>, DomainError> {
+    sink: &mut dyn StructuredExportSink,
+) -> Result<(), DomainError> {
+    sink.ensure_not_cancelled()?;
     with_consistent_character_avatars_blocking(library, characters_dir, None, || {
-        let rows: Vec<(String, String)> = library.with_read(|conn| {
+        sink.ensure_not_cancelled()?;
+        library.with_read(|conn| {
             ensure_no_pending_character_avatars_in_conn(conn, None)?;
-            query_vec(
-                conn,
-                "SELECT avatar, full_card_json FROM characters ORDER BY avatar ASC",
-                [],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                [
-                    "Prepare export character rows",
-                    "Query export character rows",
-                    "Read export character row",
-                ],
-            )
-        })?;
+            let mut stmt = conn
+                .prepare("SELECT avatar, full_card_json FROM characters ORDER BY avatar ASC")
+                .map_err(|e| map_sqlite_error("Prepare export character rows", e))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_error("Query export character rows", e))?;
+            let mut seen_paths = BTreeSet::<String>::new();
 
-        let mut seen_paths = BTreeSet::<String>::new();
-        let mut files = Vec::with_capacity(rows.len());
-        for (avatar, full_card_json) in rows {
-            let stem = avatar_stem(&avatar);
-            if stem.is_empty() || !validate_path_segment(stem) {
-                tracing::warn!(
-                    avatar = %avatar,
-                    "Skipping character with invalid avatar stem during user backup export"
-                );
-                continue;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export character row", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let avatar: String = row
+                    .get(0)
+                    .map_err(|e| map_sqlite_error("Read export character row", e))?;
+                let stem = avatar_stem(&avatar);
+                if stem.is_empty() || !validate_path_segment(stem) {
+                    tracing::warn!(
+                        avatar = %avatar,
+                        "Skipping character with invalid avatar stem during user backup export"
+                    );
+                    continue;
+                }
+                let rel_path = format!("characters/{stem}.png");
+                if !seen_paths.insert(rel_path.clone()) {
+                    return Err(DomainError::Conflict(format!(
+                        "Duplicate case-variant character rows map to `{rel_path}` during backup export"
+                    )));
+                }
+                let full_card_json = row
+                    .get_ref(1)
+                    .and_then(|val| {
+                        val.as_str()
+                            .map_err(tt_adapter_storage_core::sqlite::rusqlite::Error::from)
+                    })
+                    .map_err(|e| map_sqlite_error("Read export character row", e))?;
+
+                sink.write_entry_with(&rel_path, &mut |writer| {
+                    stream_character_png_to_writer_blocking(
+                        characters_dir,
+                        stem,
+                        full_card_json,
+                        writer,
+                    )
+                })?;
             }
-            let rel_path = format!("characters/{stem}.png");
-            if !seen_paths.insert(rel_path.clone()) {
-                return Err(DomainError::Conflict(format!(
-                    "Duplicate case-variant character rows map to `{rel_path}` during backup export"
-                )));
-            }
-            let png_bytes =
-                project_character_png_bytes_blocking(characters_dir, stem, &full_card_json)?;
-            files.push((rel_path, png_bytes));
-        }
-        Ok(files)
+            Ok(())
+        })
     })
+}
+
+fn open_character_avatar_source_blocking(
+    characters_dir: &Path,
+    stem: &str,
+) -> Result<Option<std::fs::File>, DomainError> {
+    let disk_path = characters_dir.join(format!("{stem}.png"));
+    match std::fs::File::open(&disk_path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to read character avatar PNG {}: {error}",
+            disk_path.display()
+        ))),
+    }
+}
+
+fn stream_character_png_to_writer_blocking(
+    characters_dir: &Path,
+    stem: &str,
+    full_card_json: &str,
+    output: &mut dyn std::io::Write,
+) -> Result<(), DomainError> {
+    match open_character_avatar_source_blocking(characters_dir, stem)? {
+        Some(file) => write_character_data_to_png_writer(file, full_card_json, output),
+        None => write_character_data_to_png_writer(
+            std::io::Cursor::new(PLACEHOLDER_AVATAR_PNG),
+            full_card_json,
+            output,
+        ),
+    }
 }
 
 pub(crate) fn project_character_png_bytes_blocking(
@@ -151,10 +216,9 @@ pub(crate) fn project_character_png_bytes_blocking(
     stem: &str,
     full_card_json: &str,
 ) -> Result<Vec<u8>, DomainError> {
-    let disk_path = characters_dir.join(format!("{stem}.png"));
     let mut png = Vec::new();
-    match std::fs::File::open(&disk_path) {
-        Ok(file) => {
+    match open_character_avatar_source_blocking(characters_dir, stem)? {
+        Some(file) => {
             let avatar_len = file
                 .metadata()
                 .ok()
@@ -163,7 +227,7 @@ pub(crate) fn project_character_png_bytes_blocking(
             png.reserve(estimated_card_png_len(avatar_len, full_card_json.len()));
             write_character_data_to_png_writer(file, full_card_json, &mut png)?;
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        None => {
             png.reserve(estimated_card_png_len(
                 PLACEHOLDER_AVATAR_PNG.len(),
                 full_card_json.len(),
@@ -173,12 +237,6 @@ pub(crate) fn project_character_png_bytes_blocking(
                 full_card_json,
                 &mut png,
             )?;
-        }
-        Err(error) => {
-            return Err(DomainError::InternalError(format!(
-                "Failed to read character avatar PNG {}: {error}",
-                disk_path.display()
-            )));
         }
     }
     Ok(png)
@@ -3268,7 +3326,12 @@ mod sqlite_truth_tests {
             "export_character_png_bytes MUST fail closed while pending avatar B is unpublished"
         );
         assert!(
-            export_character_structured_files(&lib, &chars_dir).is_err(),
+            export_character_structured_files(
+                &lib,
+                &chars_dir,
+                &mut crate::test_support::VecStructuredExportSink::default(),
+            )
+            .is_err(),
             "export_character_structured_files MUST fail closed while pending avatar B is unpublished"
         );
 
@@ -3583,7 +3646,9 @@ mod sqlite_truth_tests {
         assert_eq!(found.avatar, "UpperHero.png");
         assert_eq!(found.description, "Uppercase extension card");
 
-        let backup_files = export_character_structured_files(&lib, &chars_dir).unwrap();
+        let mut backup_sink = crate::test_support::VecStructuredExportSink::default();
+        export_character_structured_files(&lib, &chars_dir, &mut backup_sink).unwrap();
+        let backup_files = backup_sink.entries;
         assert_eq!(backup_files.len(), 1);
         assert_eq!(backup_files[0].0, "characters/UpperHero.png");
         assert_eq!(
@@ -5424,5 +5489,82 @@ mod sqlite_truth_tests {
                 "user/images/Alice/pic.png",
             ]
         );
+    }
+
+    #[test]
+    fn export_character_structured_files_streams_pngs_and_honors_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let chars_dir = temp.path().join("default-user/characters");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+
+        let disk_avatar = make_solid_png(30, 120, 210);
+        std::fs::write(chars_dir.join("Alice.png"), &disk_avatar).unwrap();
+
+        let card_alice = sample_card("Alice", "Disk avatar character");
+        let card_bob = sample_card("Bob", "Placeholder fallback character");
+        lib.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO characters (avatar, name, chat_stem, shallow_json, full_card_json, png_size, png_mtime_ms, png_ctime_ms, updated_at_ms, revision)
+                 VALUES ('Alice.png', 'Alice', NULL, '{\"name\":\"Alice\"}', ?1, ?2, 100, 100, 100, 1),
+                        ('Bob.png', 'Bob', NULL, '{\"name\":\"Bob\"}', ?3, 50, 100, 100, 100, 2)",
+                params![&card_alice, disk_avatar.len() as i64, &card_bob],
+            )
+            .map_err(|e| map_sqlite_error("seed characters", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            estimate_character_structured_bytes(&lib).unwrap(),
+            disk_avatar.len() as u64 + 50
+        );
+
+        let mut sink = crate::test_support::VecStructuredExportSink::default();
+        export_character_structured_files(&lib, &chars_dir, &mut sink)
+            .expect("stream character backup entries");
+        assert_eq!(sink.entries.len(), 2);
+        assert_eq!(sink.entries[0].0, "characters/Alice.png");
+        assert_eq!(
+            sink.entries[0].1,
+            project_character_png_bytes_blocking(&chars_dir, "Alice", &card_alice).unwrap()
+        );
+        assert_eq!(sink.entries[1].0, "characters/Bob.png");
+        assert_eq!(
+            sink.entries[1].1,
+            project_character_png_bytes_blocking(&chars_dir, "Bob", &card_bob).unwrap()
+        );
+
+        struct CancelAfterOneSink {
+            written: AtomicUsize,
+        }
+        impl StructuredExportSink for CancelAfterOneSink {
+            fn ensure_not_cancelled(&self) -> Result<(), DomainError> {
+                if self.written.load(Ordering::SeqCst) >= 1 {
+                    return Err(DomainError::cancelled("Job cancelled"));
+                }
+                Ok(())
+            }
+            fn write_entry_with(
+                &mut self,
+                _rel_path: &str,
+                write_body: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<(), DomainError>,
+            ) -> Result<(), DomainError> {
+                let mut sink = std::io::sink();
+                write_body(&mut sink)?;
+                self.written.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut cancel_sink = CancelAfterOneSink {
+            written: AtomicUsize::new(0),
+        };
+        let err = export_character_structured_files(&lib, &chars_dir, &mut cancel_sink)
+            .expect_err("second character must abort on cancellation");
+        assert!(matches!(err, DomainError::Cancelled(ref msg) if msg == "Job cancelled"));
+        assert_eq!(cancel_sink.written.load(Ordering::SeqCst), 1);
     }
 }

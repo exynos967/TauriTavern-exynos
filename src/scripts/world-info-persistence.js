@@ -31,7 +31,7 @@ const ESTIMATED_WORLD_ENTRY_OVERHEAD = 256;
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
 /** Tracks internally owned document objects stored in `worldInfoCache` that were never exposed directly to callers. */
 const ownedCacheDocs = new WeakSet();
-/** Approximate estimated char-unit size keyed by cached document object (GC-tracked, zero drift). */
+/** Lazily computed estimated char-unit size keyed by owned cached document object (GC-tracked, invalidated on write). */
 const worldInfoCacheSizes = new WeakMap();
 /** Lazily captured pre-mutation full-document baseline per book while saves/conflicts are active. */
 const committedDocs = new Map();
@@ -276,10 +276,19 @@ function estimateWorldInfoDocumentSize(doc) {
     return size;
 }
 
+function invalidateWorldInfoCacheSize(doc) {
+    if (doc && typeof doc === 'object') {
+        worldInfoCacheSizes.delete(doc);
+    }
+}
+
 function getWorldInfoCacheEntrySize(name) {
     if (!worldInfoCache.has(name)) return 0;
     const doc = Map.prototype.get.call(worldInfoCache, name);
     if (!doc || typeof doc !== 'object') return 0;
+    if (!ownedCacheDocs.has(doc)) {
+        return estimateWorldInfoDocumentSize(doc);
+    }
     let size = worldInfoCacheSizes.get(doc);
     if (size === undefined) {
         size = estimateWorldInfoDocumentSize(doc);
@@ -296,17 +305,23 @@ function touchWorldInfoCacheKey(name) {
 }
 
 function setWorldInfoCacheEntry(name, value, { owned = false } = {}) {
+    const previous = Map.prototype.get.call(worldInfoCache, name);
+    invalidateWorldInfoCacheSize(previous);
     worldInfoCache.delete(name);
     worldInfoCache.set(name, value);
     if (value && typeof value === 'object') {
         if (owned) {
             ownedCacheDocs.add(value);
+        } else {
+            ownedCacheDocs.delete(value);
         }
-        worldInfoCacheSizes.set(value, estimateWorldInfoDocumentSize(value));
+        invalidateWorldInfoCacheSize(value);
     }
 }
 
 function deleteWorldInfoCacheEntry(name) {
+    const previous = Map.prototype.get.call(worldInfoCache, name);
+    invalidateWorldInfoCacheSize(previous);
     worldInfoCache.delete(name);
 }
 

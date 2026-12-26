@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -551,9 +551,6 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     UNIQUE(chat_id, msg_idx)
 );
 
-CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_idx
-    ON chat_messages(chat_id, msg_idx);
-
 CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
     mes,
     name,
@@ -906,7 +903,7 @@ pub(super) fn apply_migrations(
                     error,
                 )
             })?;
-    } else if (6..10).contains(&current_version) {
+    } else if (6..11).contains(&current_version) {
         ensure_v7_output_side_effects_schema_in_tx(&tx)?;
     }
 
@@ -917,9 +914,10 @@ pub(super) fn apply_migrations(
             })?;
     }
 
-    if (1..10).contains(&current_version) {
+    if (1..11).contains(&current_version) {
         ensure_v9_schema_in_tx(&tx)?;
         dropped_legacy_tables |= ensure_v10_sync_projection_cache_in_tx(&tx)?;
+        dropped_legacy_tables |= drop_redundant_chat_messages_chat_idx_in_tx(&tx)?;
     }
 
     tx.execute(
@@ -944,6 +942,123 @@ pub(super) fn apply_migrations(
     }
 
     Ok(dropped_legacy_tables)
+}
+
+/// Drops the redundant explicit `idx_chat_messages_chat_idx` index on `chat_messages(chat_id, msg_idx)`
+/// ONLY after confirming via SQLite catalog PRAGMAs that:
+/// 1. `idx_chat_messages_chat_idx` is a non-unique, non-partial explicit (`origin = 'c'`) index
+///    with key columns `[(chat_id, ASC, BINARY), (msg_idx, ASC, BINARY)]`, and
+/// 2. Another unique, non-partial index on `chat_messages` (e.g., the `UNIQUE(chat_id, msg_idx)`
+///    autoindex) covers the exact same key columns, sort directions, and collations.
+fn drop_redundant_chat_messages_chat_idx_in_tx(tx: &Transaction<'_>) -> Result<bool, DomainError> {
+    const TARGET_INDEX: &str = "idx_chat_messages_chat_idx";
+
+    if !sqlite_object_exists(tx, "table", "chat_messages")? {
+        return Ok(false);
+    }
+
+    struct IndexEntry {
+        name: String,
+        unique: i64,
+        origin: String,
+        partial: i64,
+    }
+
+    let indexes: Vec<IndexEntry> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT name, \"unique\", origin, partial FROM pragma_index_list('chat_messages')",
+            )
+            .map_err(|e| map_sqlite_error("Prepare pragma_index_list(chat_messages)", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(IndexEntry {
+                    name: r.get(0)?,
+                    unique: r.get(1)?,
+                    origin: r.get(2)?,
+                    partial: r.get(3)?,
+                })
+            })
+            .map_err(|e| map_sqlite_error("Query pragma_index_list(chat_messages)", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_error("Read pragma_index_list(chat_messages)", e))?
+    };
+
+    let Some(target) = indexes.iter().find(|entry| entry.name == TARGET_INDEX) else {
+        return Ok(false);
+    };
+
+    let read_key_columns =
+        |index_name: &str| -> Result<Vec<(Option<String>, i64, String)>, DomainError> {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT name, \"desc\", coll
+                 FROM pragma_index_xinfo(?1)
+                 WHERE \"key\" = 1
+                 ORDER BY seqno ASC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare pragma_index_xinfo", e))?;
+            let rows = stmt
+                .query_map([index_name], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| map_sqlite_error("Query pragma_index_xinfo", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("Read pragma_index_xinfo", e))
+        };
+
+    let is_chat_id_msg_idx_keys = |cols: &[(Option<String>, i64, String)]| -> bool {
+        cols.len() == 2
+            && cols[0].0.as_deref() == Some("chat_id")
+            && cols[0].1 == 0
+            && cols[0].2.eq_ignore_ascii_case("BINARY")
+            && cols[1].0.as_deref() == Some("msg_idx")
+            && cols[1].1 == 0
+            && cols[1].2.eq_ignore_ascii_case("BINARY")
+    };
+
+    let target_keys = read_key_columns(&target.name)?;
+    let target_is_expected = target.unique == 0
+        && target.partial == 0
+        && target.origin == "c"
+        && is_chat_id_msg_idx_keys(&target_keys);
+    if !target_is_expected {
+        tracing::warn!(
+            unique = target.unique,
+            partial = target.partial,
+            origin = %target.origin,
+            keys = ?target_keys,
+            "Keeping idx_chat_messages_chat_idx because its definition does not match the expected redundant index"
+        );
+        return Ok(false);
+    }
+
+    let mut has_equivalent_unique_index = false;
+    for candidate in &indexes {
+        if candidate.name == TARGET_INDEX || candidate.unique != 1 || candidate.partial != 0 {
+            continue;
+        }
+        let candidate_keys = read_key_columns(&candidate.name)?;
+        if is_chat_id_msg_idx_keys(&candidate_keys) {
+            has_equivalent_unique_index = true;
+            break;
+        }
+    }
+
+    if !has_equivalent_unique_index {
+        tracing::warn!(
+            "Keeping idx_chat_messages_chat_idx because no covering unique non-partial index on chat_messages(chat_id, msg_idx) was found"
+        );
+        return Ok(false);
+    }
+
+    tx.execute_batch("DROP INDEX IF EXISTS idx_chat_messages_chat_idx;")
+        .map_err(|e| map_sqlite_error("Drop redundant idx_chat_messages_chat_idx", e))?;
+    Ok(true)
 }
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, DomainError> {
@@ -1944,7 +2059,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 10);
+                assert_eq!(SCHEMA_VERSION, 11);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -2501,10 +2616,10 @@ mod tests {
             .expect("seed v9 state");
         }
 
-        let library = SqliteLibrary::open(temp.path()).expect("upgrade v9 to v10");
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v9 to current schema");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("10".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -2675,5 +2790,240 @@ mod tests {
                 Ok(())
             })
             .expect("verify retired script artifacts cleaned");
+    }
+
+    #[test]
+    fn fresh_v11_schema_omits_redundant_chat_messages_idx_and_uses_unique_autoindex() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open fresh v11 library");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("11".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, 11);
+
+                assert!(!sqlite_object_exists(
+                    tx,
+                    "index",
+                    "idx_chat_messages_chat_idx"
+                )?);
+
+                // Seed chat + message and confirm UNIQUE(chat_id, msg_idx) still enforces uniqueness.
+                tx.execute(
+                    "INSERT INTO chats (kind, owner_key, file_name, header_raw, created_at_ms, updated_at_ms)
+                     VALUES ('character', 'Alice', 'c1', '{}', 1000, 1000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert chat", e))?;
+                let chat_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                     VALUES (?1, 0, 'user', 'You', '', 'hi', '{}')",
+                    [chat_id],
+                )
+                .map_err(|e| map_sqlite_error("insert first chat_message", e))?;
+
+                let dup = tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                     VALUES (?1, 0, 'user', 'You', '', 'dup', '{}')",
+                    [chat_id],
+                );
+                assert!(
+                    dup.is_err(),
+                    "UNIQUE(chat_id, msg_idx) must reject duplicate (chat_id, msg_idx)"
+                );
+
+                // Both forward range scans and reverse tail scans must use the UNIQUE autoindex.
+                for query in [
+                    "EXPLAIN QUERY PLAN SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC",
+                    "EXPLAIN QUERY PLAN SELECT msg_idx, raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx DESC LIMIT 20",
+                ] {
+                    let mut stmt = tx
+                        .prepare(query)
+                        .map_err(|e| map_sqlite_error("prepare explain", e))?;
+                    let plans: Vec<String> = stmt
+                        .query_map([chat_id], |r| r.get::<_, String>(3))
+                        .map_err(|e| map_sqlite_error("query explain", e))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error("read explain", e))?;
+                    assert!(
+                        plans
+                            .iter()
+                            .any(|detail| detail.contains("sqlite_autoindex_chat_messages_1")),
+                        "expected sqlite_autoindex_chat_messages_1 for `{query}`, got {plans:?}"
+                    );
+                }
+
+                let integrity: String = tx
+                    .pragma_query_value(None, "integrity_check", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("integrity_check", e))?;
+                assert_eq!(integrity, "ok");
+                Ok(())
+            })
+            .expect("verify fresh v11 chat_messages index invariants");
+    }
+
+    #[test]
+    fn upgrades_v10_database_to_v11_dropping_redundant_chat_messages_idx_safely() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v10 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(
+                "CREATE INDEX idx_chat_messages_chat_idx ON chat_messages(chat_id, msg_idx);",
+            )
+            .expect("create legacy redundant idx_chat_messages_chat_idx");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            ensure_v10_sync_projection_cache_in_tx(&conn).expect("apply v10");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10');
+                 INSERT INTO chats (kind, owner_key, file_name, header_raw, message_count, created_at_ms, updated_at_ms)
+                 VALUES ('character', 'Alice', 'legacy_v10', '{}', 2, 1000, 1000);
+                 INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                 VALUES
+                    ((SELECT id FROM chats WHERE file_name = 'legacy_v10'), 0, 'user', 'You', '', 'first v10', '{}'),
+                    ((SELECT id FROM chats WHERE file_name = 'legacy_v10'), 1, 'assistant', 'Alice', '', 'second v10', '{}');
+                 PRAGMA user_version = 10;",
+            )
+            .expect("seed v10 db with redundant index");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v10 to v11");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("11".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, 11);
+
+                assert!(
+                    !sqlite_object_exists(tx, "index", "idx_chat_messages_chat_idx")?,
+                    "redundant idx_chat_messages_chat_idx must be dropped during v10->v11 migration"
+                );
+
+                // Preexisting rows survived intact and uniqueness is still enforced.
+                let chat_id: i64 = tx
+                    .query_row(
+                        "SELECT id FROM chats WHERE owner_key = 'Alice' AND file_name = 'legacy_v10'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated chat_id", e))?;
+                let count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM chat_messages WHERE chat_id = ?1",
+                        [chat_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count migrated messages", e))?;
+                assert_eq!(count, 2);
+
+                let dup = tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                     VALUES (?1, 0, 'user', 'You', '', 'dup', '{}')",
+                    [chat_id],
+                );
+                assert!(dup.is_err(), "UNIQUE(chat_id, msg_idx) must remain active");
+
+                let integrity: String = tx
+                    .pragma_query_value(None, "integrity_check", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("integrity_check", e))?;
+                assert_eq!(integrity, "ok");
+                Ok(())
+            })
+            .expect("verify v10->v11 migration");
+    }
+
+    #[test]
+    fn upgrades_v10_database_without_equivalent_unique_index_keeps_idx_chat_messages_chat_idx() {
+        // Test both (a) no unique index at all, and (b) only a partial unique index (not equivalent).
+        for add_partial_unique in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let db_path = library_db_path(temp.path());
+            fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+            {
+                let conn = Connection::open(&db_path).expect("open synthetic v10 db");
+                conn.execute_batch(
+                    "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10');
+                     CREATE TABLE chats (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         kind TEXT NOT NULL,
+                         owner_key TEXT NOT NULL,
+                         file_name TEXT NOT NULL,
+                         header_raw TEXT NOT NULL,
+                         message_count INTEGER NOT NULL DEFAULT 0,
+                         revision INTEGER NOT NULL DEFAULT 1,
+                         created_at_ms INTEGER NOT NULL,
+                         updated_at_ms INTEGER NOT NULL
+                     );
+                     CREATE TABLE chat_messages (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                         msg_idx INTEGER NOT NULL,
+                         role TEXT NOT NULL,
+                         name TEXT NOT NULL DEFAULT '',
+                         send_date TEXT NOT NULL DEFAULT '',
+                         mes TEXT NOT NULL DEFAULT '',
+                         raw_json TEXT NOT NULL
+                     );
+                     CREATE INDEX idx_chat_messages_chat_idx
+                         ON chat_messages(chat_id, msg_idx);
+                     PRAGMA user_version = 10;",
+                )
+                .expect("seed synthetic v10 db lacking UNIQUE(chat_id, msg_idx)");
+                if add_partial_unique {
+                    conn.execute_batch(
+                        "CREATE UNIQUE INDEX uq_chat_messages_partial
+                             ON chat_messages(chat_id, msg_idx)
+                             WHERE msg_idx >= 0;",
+                    )
+                    .expect("add non-equivalent partial unique index");
+                }
+            }
+
+            let library = SqliteLibrary::open(temp.path()).expect("upgrade synthetic v10 to v11");
+            assert_eq!(
+                library.get_meta("schema_version").expect("schema_version"),
+                Some("11".to_string())
+            );
+
+            library
+                .with_read(|conn| {
+                    let version: i64 = conn
+                        .pragma_query_value(None, "user_version", |r| r.get(0))
+                        .map_err(|e| map_sqlite_error("read user_version", e))?;
+                    assert_eq!(version, 11);
+                    assert!(
+                        sqlite_object_exists(conn, "index", "idx_chat_messages_chat_idx")?,
+                        "idx_chat_messages_chat_idx MUST NOT be dropped when no equivalent non-partial unique index exists (add_partial_unique={add_partial_unique})"
+                    );
+                    Ok(())
+                })
+                .expect("verify uncovered v10 preserves idx_chat_messages_chat_idx");
+        }
     }
 }

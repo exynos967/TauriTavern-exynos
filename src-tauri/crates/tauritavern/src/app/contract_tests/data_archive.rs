@@ -1018,3 +1018,358 @@ async fn archive_import_consumes_staged_input_only_and_protects_retained_legacy_
         retained_invalid_bytes
     );
 }
+
+#[test]
+fn streaming_user_backup_round_trip_supports_large_chats_characters_secrets_cancellation_and_fail_closed_cleanup()
+ {
+    use std::collections::BTreeMap;
+    use std::io::Read as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    use tt_adapter_storage_core::sqlite::rusqlite::params;
+    use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+    use tt_adapter_storage_userdata::png_card_metadata::read_character_data_from_png;
+    use tt_domain::errors::DomainError;
+    use tt_ports::data_archive::UserBackupArchiveExecutionRequest;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    let user_root = data_root.join("default-user");
+    let chars_dir = user_root.join("characters");
+    std::fs::create_dir_all(chars_dir.join("Alice")).unwrap();
+    std::fs::create_dir_all(user_root.join("backgrounds")).unwrap();
+
+    // Pure avatar PNG on disk + sprite subdirectory + background asset + stale disk shadow file
+    // that structured export must override/dedup.
+    let mut avatar_png = Vec::new();
+    DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([12, 120, 220, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut avatar_png), ImageFormat::Png)
+    .expect("encode avatar png");
+    std::fs::write(chars_dir.join("Alice.png"), &avatar_png).unwrap();
+    std::fs::write(chars_dir.join("Alice/smile.png"), b"sprite-smile").unwrap();
+    std::fs::write(user_root.join("backgrounds/sky.png"), b"bg-sky").unwrap();
+    std::fs::write(user_root.join("settings.json"), b"{\"stale\":\"disk\"}").unwrap();
+
+    let library = SqliteLibrary::open(&data_root).expect("open sqlite");
+
+    // Seed settings, secrets, world book, two chats (one large multi-chunk > 300 KiB),
+    // and an authoritative SQLite character row.
+    let large_chat_header = r#"{"chat_metadata":{"integrity":"large-chat-1"}}"#;
+    let mut expected_large_chat = String::new();
+    expected_large_chat.push_str(large_chat_header);
+    expected_large_chat.push('\n');
+    let large_msg_count = 160usize;
+    let alice_card_json = r#"{"spec":"chara_card_v2","spec_version":"2.0","name":"Alice","description":"Streaming hero"}"#;
+
+    library
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES ('core', '{\"username\":\"StreamUser\"}', 'h1', 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed settings", e))?;
+            tx.execute(
+                "INSERT INTO secrets (id, raw_json, updated_at_ms)
+                 VALUES (1, '{\"api_key_openai\":[{\"id\":\"k1\",\"value\":\"sk-stream\"}]}', 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed secrets", e))?;
+            tx.execute(
+                "INSERT INTO world_books (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES ('Atlas', 'Atlas', '{}', '[\"0\"]', 1, 1, 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed world book", e))?;
+            tx.execute(
+                "INSERT INTO world_entries (book_name, entry_key, uid, comment, content, content_sha256, keys_json, keys_text, updated_at_ms)
+                 VALUES ('Atlas', '0', 0, 'Tower', 'High spire', 'sha0', '[\"tower\"]', 'tower', 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed world entry", e))?;
+            tx.execute(
+                "INSERT INTO chats (kind, owner_key, file_name, header_raw, message_count, byte_size, created_at_ms, updated_at_ms)
+                 VALUES ('character', 'Alice', 'small', '{\"chat_metadata\":{}}', 1, 64, 100, 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed small chat", e))?;
+            let small_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                 VALUES (?1, 0, 'assistant', 'Alice', 'Hi', '{\"name\":\"Alice\",\"mes\":\"Hi\"}')",
+                [small_id],
+            )
+            .map_err(|e| map_sqlite_error("seed small msg", e))?;
+
+            let mut large_messages = Vec::with_capacity(large_msg_count);
+            let mut large_bytes = large_chat_header.len() + 1;
+            for idx in 0..large_msg_count {
+                let raw = format!(
+                    r#"{{"name":"Alice","is_user":false,"mes":"msg-{idx:04}-{}"}}"#,
+                    "m".repeat(2_048)
+                );
+                large_bytes += raw.len() + 1;
+                expected_large_chat.push_str(&raw);
+                expected_large_chat.push('\n');
+                large_messages.push(raw);
+            }
+            tx.execute(
+                "INSERT INTO chats (kind, owner_key, file_name, header_raw, message_count, byte_size, created_at_ms, updated_at_ms)
+                 VALUES ('character', 'Alice', 'large', ?1, ?2, ?3, 100, 100)",
+                params![large_chat_header, large_msg_count as i64, large_bytes as i64],
+            )
+            .map_err(|e| map_sqlite_error("seed large chat", e))?;
+            let large_id = tx.last_insert_rowid();
+            for (idx, raw) in large_messages.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                     VALUES (?1, ?2, 'assistant', 'Alice', '', ?3)",
+                    params![large_id, idx as i64, raw],
+                )
+                .map_err(|e| map_sqlite_error("seed large msg", e))?;
+            }
+
+            tx.execute(
+                "INSERT INTO characters (avatar, name, chat_stem, shallow_json, full_card_json, png_size, png_mtime_ms, png_ctime_ms, updated_at_ms, revision)
+                 VALUES ('Alice.png', 'Alice', NULL, '{\"name\":\"Alice\"}', ?1, ?2, 100, 100, 100, 1)",
+                params![alice_card_json, avatar_png.len() as i64],
+            )
+            .map_err(|e| map_sqlite_error("seed character", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let executor = build_file_archive_executor(Arc::clone(&library));
+
+    // 1. Export without secrets, verifying smooth monotonic progress, dedup, byte-for-byte chat
+    //    content, embedded character PNG metadata, and sprite/background retention.
+    let no_secrets_zip = temp.path().join("backup-no-secrets.zip");
+    let mut progress_log = Vec::<(String, f32)>::new();
+    executor
+        .export_user_backup(
+            UserBackupArchiveExecutionRequest {
+                user_root: user_root.clone(),
+                output_path: no_secrets_zip.clone(),
+                include_secrets: false,
+            },
+            &mut |stage, percent, _| progress_log.push((stage.to_string(), percent)),
+            &|| false,
+        )
+        .expect("export user backup without secrets");
+
+    assert_eq!(progress_log.first(), Some(&("preparing".to_string(), 0.0)));
+    assert_eq!(
+        progress_log.last(),
+        Some(&("finalizing".to_string(), 100.0))
+    );
+    for pair in progress_log.windows(2) {
+        assert!(
+            pair[1].1 >= pair[0].1 && (0.0..=100.0).contains(&pair[1].1),
+            "progress must remain monotonic within [0, 100]: {progress_log:?}"
+        );
+    }
+    assert!(
+        progress_log
+            .iter()
+            .any(|(stage, pct)| stage == "zipping" && *pct > 3.0 && *pct < 96.0),
+        "large chat streaming must emit intermediate zipping progress: {progress_log:?}"
+    );
+
+    let read_zip_entries = |zip_path: &std::path::Path| -> BTreeMap<String, Vec<u8>> {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).unwrap()).unwrap();
+        let mut entries = BTreeMap::new();
+        for idx in 0..archive.len() {
+            let mut file = archive.by_index(idx).unwrap();
+            if file.is_dir() {
+                continue;
+            }
+            let name = file.name().unwrap().into_owned();
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).unwrap();
+            assert!(
+                entries.insert(name.clone(), buf).is_none(),
+                "duplicate ZIP file entry: {name}"
+            );
+        }
+        entries
+    };
+
+    let entries = read_zip_entries(&no_secrets_zip);
+    assert!(!entries.contains_key("secrets.json"));
+    assert_eq!(
+        entries["chats/Alice/large.jsonl"],
+        expected_large_chat.as_bytes()
+    );
+    assert_eq!(
+        entries["chats/Alice/small.jsonl"],
+        b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"Hi\"}\n"
+    );
+    assert_eq!(entries["characters/Alice/smile.png"], b"sprite-smile");
+    assert_eq!(entries["backgrounds/sky.png"], b"bg-sky");
+    let exported_settings: serde_json::Value =
+        serde_json::from_slice(&entries["settings.json"]).unwrap();
+    assert_eq!(exported_settings["username"], "StreamUser");
+    assert!(
+        exported_settings.get("stale").is_none(),
+        "structured SQLite settings.json must win over stale disk shadow file"
+    );
+    let embedded_card: serde_json::Value = serde_json::from_str(
+        &read_character_data_from_png(&entries["characters/Alice.png"])
+            .expect("character PNG in backup must embed card metadata"),
+    )
+    .unwrap();
+    assert_eq!(embedded_card["name"], "Alice");
+    assert_eq!(embedded_card["description"], "Streaming hero");
+
+    // 2. Export with secrets=true includes secrets.json and round-trips into a fresh SQLite root.
+    let with_secrets_zip = temp.path().join("backup-with-secrets.zip");
+    executor
+        .export_user_backup(
+            UserBackupArchiveExecutionRequest {
+                user_root: user_root.clone(),
+                output_path: with_secrets_zip.clone(),
+                include_secrets: true,
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("export user backup with secrets");
+    let entries_with_secrets = read_zip_entries(&with_secrets_zip);
+    assert!(entries_with_secrets.contains_key("secrets.json"));
+
+    let restored_root = temp.path().join("restored");
+    std::fs::create_dir_all(restored_root.join("default-user")).unwrap();
+    let restored_lib = SqliteLibrary::open(&restored_root).expect("open restored sqlite");
+    build_file_archive_executor(Arc::clone(&restored_lib))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: restored_root.clone(),
+                archive_path: with_secrets_zip,
+                workspace_root: temp.path().join("ws-restore"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("restore user backup into fresh SQLite");
+
+    let (restored_msgs, restored_worlds, restored_secrets, restored_char_json): (
+        i64,
+        i64,
+        i64,
+        String,
+    ) = restored_lib
+        .with_read(|conn| {
+            let msgs = conn
+                .query_row("SELECT COUNT(*) FROM chat_messages", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_error("count msgs", e))?;
+            let worlds = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM world_books WHERE name = 'Atlas'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("count worlds", e))?;
+            let secrets = conn
+                .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_error("count secrets", e))?;
+            let char_json = conn
+                .query_row(
+                    "SELECT full_card_json FROM characters WHERE avatar = 'Alice.png'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read restored character", e))?;
+            Ok((msgs, worlds, secrets, char_json))
+        })
+        .unwrap();
+    assert_eq!(restored_msgs, (large_msg_count + 1) as i64);
+    assert_eq!(restored_worlds, 1);
+    assert_eq!(restored_secrets, 1);
+    let restored_card: serde_json::Value = serde_json::from_str(&restored_char_json).unwrap();
+    assert_eq!(restored_card["name"], "Alice");
+    assert_eq!(restored_card["description"], "Streaming hero");
+    assert_eq!(
+        std::fs::read(restored_root.join("default-user/characters/Alice.png")).unwrap(),
+        avatar_png,
+        "restored character disk PNG must retain pure avatar pixels"
+    );
+    assert_eq!(
+        std::fs::read(restored_root.join("default-user/characters/Alice/smile.png")).unwrap(),
+        b"sprite-smile"
+    );
+    assert_eq!(
+        std::fs::read(restored_root.join("default-user/backgrounds/sky.png")).unwrap(),
+        b"bg-sky"
+    );
+
+    // 3. Mid-write cancellation during the large single-chat SQLite stream aborts with
+    //    `Job cancelled` and deletes the newly created partial output ZIP.
+    let cancel_zip = temp.path().join("cancelled-streaming.zip");
+    let cancel_flag = AtomicBool::new(false);
+    let cancel_err = executor
+        .export_user_backup(
+            UserBackupArchiveExecutionRequest {
+                user_root: user_root.clone(),
+                output_path: cancel_zip.clone(),
+                include_secrets: false,
+            },
+            &mut |stage, percent, _| {
+                if stage == "zipping" && percent > 15.0 {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                }
+            },
+            &|| cancel_flag.load(Ordering::SeqCst),
+        )
+        .expect_err("mid-chat cancellation must abort export");
+    assert!(
+        matches!(&cancel_err, DomainError::Cancelled(msg) if msg == "Job cancelled"),
+        "expected Job cancelled, got: {cancel_err:?}"
+    );
+    assert!(
+        !cancel_zip.exists(),
+        "partial archive must be removed after mid-chat cancellation"
+    );
+
+    // 4. Fail-closed error during character streaming (corrupt/unreconcilable pending avatar op
+    //    against a non-regular directory path) must abort and remove the partial output ZIP.
+    let blocker_avatar = chars_dir.join("Blocked.png");
+    std::fs::create_dir_all(&blocker_avatar).unwrap();
+    library
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO pending_character_avatar_ops (avatar, op_seq, op_kind, avatar_bytes, expected_source_sha256, created_at_ms)
+                 VALUES ('Blocked.png', 1, 'write', ?1, NULL, 200)",
+                [avatar_png.as_slice()],
+            )
+            .map_err(|e| map_sqlite_error("seed blocked pending avatar", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let fail_closed_zip = temp.path().join("fail-closed-pending.zip");
+    let fail_closed_err = executor
+        .export_user_backup(
+            UserBackupArchiveExecutionRequest {
+                user_root,
+                output_path: fail_closed_zip.clone(),
+                include_secrets: false,
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect_err("pending unpublished avatar must fail closed");
+    assert!(
+        !matches!(fail_closed_err, DomainError::Cancelled(_)),
+        "expected storage error, got: {fail_closed_err:?}"
+    );
+    assert!(
+        !fail_closed_zip.exists(),
+        "partial archive must be removed after fail-closed character export error"
+    );
+}

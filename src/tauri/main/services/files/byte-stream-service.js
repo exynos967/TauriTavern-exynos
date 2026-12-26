@@ -1,5 +1,14 @@
 // @ts-check
+import { createAbortError } from '../../kernel/abort-error.js';
 import { readByteResponse } from '../../kernel/byte-protocol.js';
+
+/**
+ * @param {AbortSignal | null | undefined} signal
+ * @returns {unknown}
+ */
+function abortErrorForSignal(signal) {
+    return signal?.reason !== undefined ? signal.reason : createAbortError();
+}
 
 /**
  * Drains a `ReadableStream<Uint8Array>` into an array of chunks.
@@ -68,36 +77,76 @@ export function createByteStreamService({ invoke }) {
         throw new Error('Tauri invoke API is unavailable');
     }
 
-    /** @param {number} rid A host byte resource, drained with `read_bytes`. */
-    function createByteStream(rid) {
+    /**
+     * @param {number} rid A host byte resource, drained with `read_bytes`.
+     * @param {{ signal?: AbortSignal | null | undefined }} [options]
+     */
+    function createByteStream(rid, { signal = undefined } = {}) {
         let closed = false;
+        /** @type {Promise<unknown> | null} */
+        let closePromise = null;
+        /** @type {(() => void) | null} */
+        let detachAbort = null;
 
-        async function closeOnce() {
-            if (closed) {
-                return;
+        function closeOnce() {
+            if (!closed) {
+                closed = true;
+                detachAbort?.();
+                detachAbort = null;
+                try {
+                    closePromise = Promise.resolve(invoke('plugin:resources|close', { rid }));
+                } catch (error) {
+                    closePromise = Promise.reject(error);
+                }
             }
-
-            closed = true;
-            await invoke('plugin:resources|close', { rid });
+            return closePromise ?? Promise.resolve();
         }
 
         return new ReadableStream({
+            start(controller) {
+                if (!signal) {
+                    return;
+                }
+                const abortStream = () => {
+                    const reason = abortErrorForSignal(signal);
+                    void closeOnce()
+                        .catch(() => {})
+                        .finally(() => {
+                            try {
+                                controller.error(reason);
+                            } catch {
+                                // stream may already be closed or errored
+                            }
+                        });
+                };
+                if (signal.aborted) {
+                    abortStream();
+                    return;
+                }
+                signal.addEventListener('abort', abortStream, { once: true });
+                detachAbort = () => signal.removeEventListener('abort', abortStream);
+            },
             async pull(controller) {
                 if (closed) {
                     return;
                 }
+                if (signal?.aborted) {
+                    await closeOnce().catch(() => {});
+                    try {
+                        controller.error(abortErrorForSignal(signal));
+                    } catch {
+                        // stream may already be closed or errored
+                    }
+                    return;
+                }
 
+                let bytes;
                 try {
-                    const bytes = readByteResponse(await invoke('read_bytes', { rid }));
-                    if (closed) return;
-                    if (bytes.byteLength === 0) {
-                        await closeOnce();
-                        controller.close();
+                    bytes = readByteResponse(await invoke('read_bytes', { rid }));
+                } catch (error) {
+                    if (closed && signal?.aborted) {
                         return;
                     }
-
-                    controller.enqueue(bytes);
-                } catch (error) {
                     try {
                         await closeOnce();
                     } catch (closeError) {
@@ -105,6 +154,24 @@ export function createByteStreamService({ invoke }) {
                     }
                     throw error;
                 }
+
+                if (closed) return;
+                if (signal?.aborted) {
+                    await closeOnce().catch(() => {});
+                    try {
+                        controller.error(abortErrorForSignal(signal));
+                    } catch {
+                        // stream may already be closed or errored
+                    }
+                    return;
+                }
+                if (bytes.byteLength === 0) {
+                    await closeOnce();
+                    controller.close();
+                    return;
+                }
+
+                controller.enqueue(bytes);
             },
             async cancel() {
                 await closeOnce();

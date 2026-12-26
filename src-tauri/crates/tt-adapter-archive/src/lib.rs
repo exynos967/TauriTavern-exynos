@@ -4,4 +4,5 @@ mod zipkit;
 
 pub use archive_executor::{
     FileDataArchiveExecutor, ImportedStorageFinalizer, ImportedStoragePhase,
+    StructuredUserBackupExporter,
 };

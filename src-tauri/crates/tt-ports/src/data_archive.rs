@@ -1,8 +1,39 @@
 use async_trait::async_trait;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::{DataArchiveImportFailure, DataArchiveLocalMutationSummary};
+
+/// Streaming destination for SQLite-backed structured user backup entries.
+///
+/// Implemented by archive writers so storage adapters can stream entries (including
+/// large chat JSONL histories and character PNG cards) directly into an active archive
+/// with bounded memory, cooperative cancellation, and incremental progress without
+/// introducing cross-adapter crate dependencies.
+pub trait StructuredExportSink {
+    fn ensure_not_cancelled(&self) -> Result<(), DomainError>;
+
+    /// Adds a lightweight pre-stream byte estimate so byte-weighted progress stays smooth
+    /// without pre-materializing structured entries. Call before writing entries.
+    fn add_estimated_bytes(&mut self, _bytes: u64) {}
+
+    fn write_entry(&mut self, rel_path: &str, bytes: &[u8]) -> Result<(), DomainError> {
+        self.write_entry_with(rel_path, &mut |writer| {
+            writer.write_all(bytes).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to write structured entry `{rel_path}`: {error}"
+                ))
+            })
+        })
+    }
+
+    fn write_entry_with(
+        &mut self,
+        rel_path: &str,
+        write_body: &mut dyn FnMut(&mut dyn Write) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError>;
+}
 
 pub struct ImportArchiveExecutionRequest {
     pub data_root: PathBuf,

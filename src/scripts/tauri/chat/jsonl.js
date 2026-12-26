@@ -1,4 +1,9 @@
+import { createAbortError } from '../../../tauri/main/kernel/abort-error.js';
 import { textFragmentsToByteChunks } from '../../../tauri/main/kernel/utf8.js';
+
+function abortErrorForSignal(signal) {
+    return signal?.reason !== undefined ? signal.reason : createAbortError();
+}
 
 function isJsonWhitespace(code) {
     return code === 0x20 || code === 0x09 || code === 0x0A || code === 0x0D;
@@ -109,8 +114,32 @@ export function jsonlToPayload(text) {
     return payload;
 }
 
-export async function visitJsonlStream(stream, visit, { hasHeader = true } = {}) {
+export async function visitJsonlStream(stream, visit, { hasHeader = true, signal = undefined } = {}) {
     const reader = stream.getReader();
+    let cancelPromise = null;
+    const cancelReaderOnce = () => {
+        if (cancelPromise === null) {
+            cancelPromise = reader.cancel().catch(() => {
+                // ignore cancellation errors
+            });
+        }
+        return cancelPromise;
+    };
+
+    if (signal?.aborted) {
+        try {
+            await cancelReaderOnce();
+        } finally {
+            reader.releaseLock();
+        }
+        throw abortErrorForSignal(signal);
+    }
+
+    const onAbort = () => {
+        void cancelReaderOnce();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     // Preserve the BOM for the document parser; decoding must never repair invalid UTF-8.
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const lineFragments = [];
@@ -141,7 +170,13 @@ export async function visitJsonlStream(stream, visit, { hasHeader = true } = {})
 
     try {
         while (true) {
+            if (signal?.aborted) {
+                throw abortErrorForSignal(signal);
+            }
             const { done, value } = await reader.read();
+            if (signal?.aborted) {
+                throw abortErrorForSignal(signal);
+            }
             if (done) {
                 break;
             }
@@ -149,18 +184,18 @@ export async function visitJsonlStream(stream, visit, { hasHeader = true } = {})
             consumeText(decoder.decode(value, { stream: true }));
         }
 
+        if (signal?.aborted) {
+            throw abortErrorForSignal(signal);
+        }
         consumeText(decoder.decode());
         if (lineFragments.length > 0) {
             visitLine(lineFragments.join(''));
         }
     } catch (error) {
-        try {
-            await reader.cancel();
-        } catch {
-            // ignore cancellation errors
-        }
+        await cancelReaderOnce();
         throw error;
     } finally {
+        signal?.removeEventListener('abort', onAbort);
         reader.releaseLock();
     }
 }

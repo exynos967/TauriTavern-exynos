@@ -5,7 +5,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::DataArchiveImportFailure;
 use tt_ports::data_archive::{
     ArchiveExportExecutionReport, ArchiveImportExecutionReport, DataArchiveExecutor,
-    ExportArchiveExecutionRequest, ImportArchiveExecutionRequest,
+    ExportArchiveExecutionRequest, ImportArchiveExecutionRequest, StructuredExportSink,
     UserBackupArchiveExecutionRequest,
 };
 
@@ -13,8 +13,9 @@ use crate::data_archive::{
     run_export_data_archive, run_export_user_backup_archive, run_import_data_archive,
 };
 
-pub type StructuredUserBackupExporter =
-    Arc<dyn Fn(&Path, bool) -> Result<Vec<(String, Vec<u8>)>, DomainError> + Send + Sync>;
+pub type StructuredUserBackupExporter = Arc<
+    dyn Fn(&Path, bool, &mut dyn StructuredExportSink) -> Result<(), DomainError> + Send + Sync,
+>;
 pub type StagedSqliteValidator = Arc<dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync>;
 pub enum ImportedStoragePhase<'a> {
     /// Inspect a staged `normalized_root` BEFORE `apply_overlay` mutates live `data_root`,
@@ -112,15 +113,23 @@ impl DataArchiveExecutor for FileDataArchiveExecutor {
         report_progress: &mut dyn FnMut(&str, f32, &str),
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), DomainError> {
-        let structured_files = match &self.export_user_structured_files {
-            Some(exporter) => Some(exporter(&request.user_root, request.include_secrets)?),
-            None => None,
-        };
+        let mut stream_structured = self
+            .export_user_structured_files
+            .as_deref()
+            .map(|exporter| {
+                let user_root = request.user_root.as_path();
+                let include_secrets = request.include_secrets;
+                move |sink: &mut dyn StructuredExportSink| {
+                    exporter(user_root, include_secrets, sink)
+                }
+            });
         run_export_user_backup_archive(
             &request.user_root,
             &request.output_path,
             request.include_secrets,
-            structured_files,
+            stream_structured.as_mut().map(|callback| {
+                callback as &mut dyn FnMut(&mut dyn StructuredExportSink) -> Result<(), DomainError>
+            }),
             report_progress,
             is_cancelled,
             self.read_personas,

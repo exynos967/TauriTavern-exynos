@@ -23,6 +23,6 @@ pub(crate) use sqlite_character_repository::{
 };
 pub use sqlite_character_repository::{
     META_CHARACTERS_SQLITE_TRUTH_MIGRATED, SqliteCharacterRepository,
-    export_character_structured_files,
+    estimate_character_structured_bytes, export_character_structured_files,
 };
 pub use sqlite_world_info_repository::SqliteWorldInfoRepository;

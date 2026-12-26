@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
@@ -6,6 +7,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, insert_personas};
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
+use tt_ports::data_archive::StructuredExportSink;
 
 use crate::preset_file_naming::canonical_preset_file_stem;
 use crate::repositories::{
@@ -110,16 +112,70 @@ fn allocate_preset_archive_path(
 }
 
 const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_state", "core"];
+const CHAT_JSONL_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Materializes SillyTavern-compatible user backup files directly from `SqliteLibrary`
-/// via thin export codecs without creating temporary flat shadow files on disk.
+fn row_str<'a>(
+    row: &'a rusqlite::Row<'_>,
+    idx: usize,
+    context: &str,
+) -> Result<&'a str, DomainError> {
+    row.get_ref(idx)
+        .and_then(|val| val.as_str().map_err(rusqlite::Error::from))
+        .map_err(|e| map_sqlite_error(context, e))
+}
+
+fn row_blob<'a>(
+    row: &'a rusqlite::Row<'_>,
+    idx: usize,
+    context: &str,
+) -> Result<&'a [u8], DomainError> {
+    row.get_ref(idx)
+        .and_then(|val| val.as_blob().map_err(rusqlite::Error::from))
+        .map_err(|e| map_sqlite_error(context, e))
+}
+
+fn write_jsonl_line_buffered(
+    writer: &mut dyn Write,
+    chunk_buf: &mut Vec<u8>,
+    line: &[u8],
+) -> Result<(), DomainError> {
+    let needed = line.len().saturating_add(1);
+    if needed >= CHAT_JSONL_CHUNK_BYTES {
+        if !chunk_buf.is_empty() {
+            writer.write_all(chunk_buf).map_err(|error| {
+                DomainError::InternalError(format!("Failed to write chat export chunk: {error}"))
+            })?;
+            chunk_buf.clear();
+        }
+        writer.write_all(line).map_err(|error| {
+            DomainError::InternalError(format!("Failed to write chat export line: {error}"))
+        })?;
+        writer.write_all(b"\n").map_err(|error| {
+            DomainError::InternalError(format!("Failed to write chat export newline: {error}"))
+        })?;
+        return Ok(());
+    }
+    if chunk_buf.len() + needed > CHAT_JSONL_CHUNK_BYTES {
+        writer.write_all(chunk_buf).map_err(|error| {
+            DomainError::InternalError(format!("Failed to write chat export chunk: {error}"))
+        })?;
+        chunk_buf.clear();
+    }
+    chunk_buf.extend_from_slice(line);
+    chunk_buf.push(b'\n');
+    Ok(())
+}
+
+/// Streams SillyTavern-compatible user backup files directly from `SqliteLibrary` into
+/// `sink` via thin export codecs without buffering the full backup in memory or creating
+/// temporary flat shadow files on disk.
 ///
-/// Returned entries are `(relative_path_inside_user_dir, utf8_or_binary_bytes)`:
+/// Emitted entries are relative paths inside `default-user`:
 /// - `settings.json` (merged from `settings_sections` + decoupled `global_variables_v1` + prompt-manager repair + personas)
 /// - `tauritavern-settings.json` & `settings/dynamic-theme.json` (from `native_settings`)
-/// - `chats/<owner_key>/<file_name>.jsonl`
+/// - `chats/<owner_key>/<file_name>.jsonl` (streamed in bounded 64 KiB chunks)
 /// - `chats/<owner_key>/.tauritavern/<owner_identity>/<namespace>/<entry_key>.json`
-/// - `group chats/<file_name>.jsonl`
+/// - `group chats/<file_name>.jsonl` (streamed in bounded 64 KiB chunks)
 /// - `group chats/.tauritavern/<owner_identity>/<namespace>/<entry_key>.json`
 /// - `backups/<chat_backup>.jsonl[.zst]` & `backups/settings_*.json` / `snapshots/*.json`
 /// - `worlds/<name>.json`
@@ -134,12 +190,26 @@ pub fn export_user_structured_files(
     user_root: &Path,
     include_secrets: bool,
     read_personas: fn(&Path) -> Result<Personas, DomainError>,
-) -> Result<Vec<(String, Vec<u8>)>, DomainError> {
+    sink: &mut dyn StructuredExportSink,
+) -> Result<(), DomainError> {
+    sink.ensure_not_cancelled()?;
     let personas = read_personas(user_root)?;
+    sink.ensure_not_cancelled()?;
+
     library.with_read(|conn| {
-        let mut files = Vec::<(String, Vec<u8>)>::new();
+        let estimated_bytes: i64 = conn
+            .query_row(
+                "SELECT
+                    (SELECT COALESCE(SUM(CASE WHEN byte_size > 0 THEN byte_size ELSE 0 END), 0) FROM chats) +
+                    (SELECT COALESCE(SUM(CASE WHEN compressed_size > 0 THEN compressed_size ELSE 0 END), 0) FROM chat_backups)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("Estimate structured export bytes", e))?;
+        sink.add_estimated_bytes(estimated_bytes.max(0) as u64);
 
         // 1. Merged SillyTavern `settings.json`
+        sink.ensure_not_cancelled()?;
         let mut settings_doc = JsonDocument::default();
         let mut has_any_section = false;
         for section in SECTION_KEYS {
@@ -169,7 +239,8 @@ pub fn export_user_structured_files(
         if has_any_section || authoritative_globals.is_some() {
             repair_prompt_manager_settings(&mut settings_doc);
             insert_personas(&mut settings_doc, &personas)?;
-            files.push(("settings.json".to_owned(), settings_doc.to_pretty_vec()));
+            let bytes = settings_doc.to_pretty_vec();
+            sink.write_entry("settings.json", &bytes)?;
         }
 
         // 1b. Native settings stored under `default-user/`
@@ -177,6 +248,7 @@ pub fn export_user_structured_files(
             ("tauritavern", "tauritavern-settings.json"),
             ("dynamic_theme", "settings/dynamic-theme.json"),
         ] {
+            sink.ensure_not_cancelled()?;
             let raw: Option<String> = conn
                 .query_row(
                     "SELECT raw_json FROM native_settings WHERE key = ?1",
@@ -186,11 +258,11 @@ pub fn export_user_structured_files(
                 .optional()
                 .map_err(|e| map_sqlite_error("Export native_settings", e))?;
             if let Some(raw) = raw {
-                files.push((rel_path.to_owned(), raw.into_bytes()));
+                sink.write_entry(rel_path, raw.as_bytes())?;
             }
         }
 
-        // 2. Character & group chats as standard `.jsonl`
+        // 2. Character & group chats as standard `.jsonl`, streamed in bounded 64 KiB chunks.
         {
             let mut chat_stmt = conn
                 .prepare("SELECT id, kind, owner_key, file_name, header_raw FROM chats ORDER BY kind ASC, owner_key ASC, file_name ASC")
@@ -199,33 +271,31 @@ pub fn export_user_structured_files(
                 .prepare("SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC")
                 .map_err(|e| map_sqlite_error("Prepare export chat_messages", e))?;
 
-            let chat_rows = chat_stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })
+            let mut chat_rows = chat_stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export chats", e))?;
+            let mut chunk_buf = Vec::<u8>::with_capacity(CHAT_JSONL_CHUNK_BYTES);
 
-            for row in chat_rows {
-                let (chat_id, kind, owner_key, file_name, header_raw) =
-                    row.map_err(|e| map_sqlite_error("Read export chat row", e))?;
-                let mut out = String::with_capacity(header_raw.len() + 256);
-                out.push_str(&header_raw);
-                out.push('\n');
-
-                let msgs = msg_stmt
-                    .query_map([chat_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query export chat_messages", e))?;
-                for msg in msgs {
-                    let raw = msg.map_err(|e| map_sqlite_error("Read export chat message", e))?;
-                    out.push_str(&raw);
-                    out.push('\n');
-                }
+            while let Some(row) = chat_rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export chat row", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let chat_id: i64 = row
+                    .get(0)
+                    .map_err(|e| map_sqlite_error("Read export chat row", e))?;
+                let kind: String = row
+                    .get(1)
+                    .map_err(|e| map_sqlite_error("Read export chat row", e))?;
+                let owner_key: String = row
+                    .get(2)
+                    .map_err(|e| map_sqlite_error("Read export chat row", e))?;
+                let file_name: String = row
+                    .get(3)
+                    .map_err(|e| map_sqlite_error("Read export chat row", e))?;
+                let header_raw: String = row
+                    .get(4)
+                    .map_err(|e| map_sqlite_error("Read export chat row", e))?;
 
                 let jsonl_name = if file_name.ends_with(".jsonl") {
                     file_name
@@ -237,7 +307,32 @@ pub fn export_user_structured_files(
                 } else {
                     format!("chats/{owner_key}/{jsonl_name}")
                 };
-                files.push((rel_path, out.into_bytes()));
+
+                sink.write_entry_with(&rel_path, &mut |writer| {
+                    chunk_buf.clear();
+                    write_jsonl_line_buffered(writer, &mut chunk_buf, header_raw.as_bytes())?;
+
+                    let mut msgs = msg_stmt
+                        .query([chat_id])
+                        .map_err(|e| map_sqlite_error("Query export chat_messages", e))?;
+                    while let Some(msg_row) = msgs
+                        .next()
+                        .map_err(|e| map_sqlite_error("Read export chat message", e))?
+                    {
+                        let raw = row_str(msg_row, 0, "Read export chat message")?;
+                        write_jsonl_line_buffered(writer, &mut chunk_buf, raw.as_bytes())?;
+                    }
+
+                    if !chunk_buf.is_empty() {
+                        writer.write_all(&chunk_buf).map_err(|error| {
+                            DomainError::InternalError(format!(
+                                "Failed to write chat export chunk: {error}"
+                            ))
+                        })?;
+                        chunk_buf.clear();
+                    }
+                    Ok(())
+                })?;
             }
         }
 
@@ -250,27 +345,26 @@ pub fn export_user_structured_files(
                      ORDER BY scope_kind ASC, owner_key ASC, owner_identity ASC, namespace ASC, entry_key ASC",
                 )
                 .map_err(|e| map_sqlite_error("Prepare export chat_store_kv", e))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export chat_store_kv", e))?;
-            for row in rows {
-                let (scope_kind, owner_key, owner_identity, namespace, entry_key, raw) =
-                    row.map_err(|e| map_sqlite_error("Read export chat_store_kv", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export chat_store_kv", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let scope_kind = row_str(row, 0, "Read export chat_store_kv")?;
+                let owner_key = row_str(row, 1, "Read export chat_store_kv")?;
+                let owner_identity = row_str(row, 2, "Read export chat_store_kv")?;
+                let namespace = row_str(row, 3, "Read export chat_store_kv")?;
+                let entry_key = row_str(row, 4, "Read export chat_store_kv")?;
+                let raw = row_str(row, 5, "Read export chat_store_kv")?;
                 let rel_path = if scope_kind == "group" {
                     format!("group chats/.tauritavern/{owner_identity}/{namespace}/{entry_key}.json")
                 } else {
                     format!("chats/{owner_key}/.tauritavern/{owner_identity}/{namespace}/{entry_key}.json")
                 };
-                files.push((rel_path, raw.into_bytes()));
+                sink.write_entry(&rel_path, raw.as_bytes())?;
             }
         }
 
@@ -283,24 +377,23 @@ pub fn export_user_structured_files(
                      ORDER BY file_name ASC",
                 )
                 .map_err(|e| map_sqlite_error("Prepare export chat_backups", e))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                    ))
-                })
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export chat_backups", e))?;
-            for row in rows {
-                let (file_name, format, payload) =
-                    row.map_err(|e| map_sqlite_error("Read export chat_backup", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export chat_backup", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let file_name = row_str(row, 0, "Read export chat_backup")?;
+                let format = row_str(row, 1, "Read export chat_backup")?;
+                let payload = row_blob(row, 2, "Read export chat_backup")?;
                 let rel_path = if format == "zstd" && !file_name.ends_with(".zst") {
                     format!("backups/{file_name}.zst")
                 } else {
                     format!("backups/{file_name}")
                 };
-                files.push((rel_path, payload));
+                sink.write_entry(&rel_path, payload)?;
             }
         }
 
@@ -313,12 +406,16 @@ pub fn export_user_structured_files(
                      ORDER BY id ASC",
                 )
                 .map_err(|e| map_sqlite_error("Prepare export settings_snapshots", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export settings_snapshots", e))?;
-            for row in rows {
-                let (id, raw) =
-                    row.map_err(|e| map_sqlite_error("Read export settings_snapshot", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export settings_snapshot", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let id = row_str(row, 0, "Read export settings_snapshot")?;
+                let raw = row_str(row, 1, "Read export settings_snapshot")?;
                 let rel_path = if id.starts_with("settings_") && id.ends_with(".json") {
                     format!("backups/{id}")
                 } else if id.ends_with(".json") {
@@ -326,19 +423,21 @@ pub fn export_user_structured_files(
                 } else {
                     format!("snapshots/{id}.json")
                 };
-                files.push((rel_path, raw.into_bytes()));
+                sink.write_entry(&rel_path, raw.as_bytes())?;
             }
         }
 
         // 3. World infos (`worlds/<name>.json`, losslessly reconstructed from `world_books` + `world_entries`)
         {
+            sink.ensure_not_cancelled()?;
             let books = super::world_info_sql::list_world_books_meta_conn(conn)?;
             for meta in books {
+                sink.ensure_not_cancelled()?;
                 let entries = super::world_info_sql::read_world_entries_for_book(conn, &meta.name)?;
                 let raw = tt_domain::models::world_info::codec::serialize_world_book_json(
                     &meta, &entries,
                 )?;
-                files.push((format!("worlds/{}.json", meta.name), raw));
+                sink.write_entry(&format!("worlds/{}.json", meta.name), &raw)?;
             }
         }
 
@@ -347,12 +446,17 @@ pub fn export_user_structured_files(
             let mut stmt = conn
                 .prepare("SELECT id, raw_json FROM groups ORDER BY id ASC")
                 .map_err(|e| map_sqlite_error("Prepare export groups", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export groups", e))?;
-            for row in rows {
-                let (id, raw) = row.map_err(|e| map_sqlite_error("Read export group", e))?;
-                files.push((format!("groups/{id}.json"), raw.into_bytes()));
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export group", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let id = row_str(row, 0, "Read export group")?;
+                let raw = row_str(row, 1, "Read export group")?;
+                sink.write_entry(&format!("groups/{id}.json"), raw.as_bytes())?;
             }
         }
 
@@ -361,12 +465,17 @@ pub fn export_user_structured_files(
             let mut stmt = conn
                 .prepare("SELECT name, raw_json FROM themes ORDER BY name ASC")
                 .map_err(|e| map_sqlite_error("Prepare export themes", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export themes", e))?;
-            for row in rows {
-                let (name, raw) = row.map_err(|e| map_sqlite_error("Read export theme", e))?;
-                files.push((format!("themes/{name}.json"), raw.into_bytes()));
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export theme", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let name = row_str(row, 0, "Read export theme")?;
+                let raw = row_str(row, 1, "Read export theme")?;
+                sink.write_entry(&format!("themes/{name}.json"), raw.as_bytes())?;
             }
         }
 
@@ -375,13 +484,17 @@ pub fn export_user_structured_files(
             let mut stmt = conn
                 .prepare("SELECT name, raw_json FROM quick_replies ORDER BY name ASC")
                 .map_err(|e| map_sqlite_error("Prepare export quick_replies", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export quick_replies", e))?;
-            for row in rows {
-                let (name, raw) =
-                    row.map_err(|e| map_sqlite_error("Read export quick_reply", e))?;
-                files.push((format!("QuickReplies/{name}.json"), raw.into_bytes()));
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export quick_reply", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let name = row_str(row, 0, "Read export quick_reply")?;
+                let raw = row_str(row, 1, "Read export quick_reply")?;
+                sink.write_entry(&format!("QuickReplies/{name}.json"), raw.as_bytes())?;
             }
         }
 
@@ -390,47 +503,54 @@ pub fn export_user_structured_files(
             let mut stmt = conn
                 .prepare("SELECT name, raw_json FROM moving_ui_presets ORDER BY name ASC")
                 .map_err(|e| map_sqlite_error("Prepare export moving_ui_presets", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            let mut rows = stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export moving_ui_presets", e))?;
-            for row in rows {
-                let (name, raw) =
-                    row.map_err(|e| map_sqlite_error("Read export moving_ui_preset", e))?;
-                files.push((format!("movingUI/{name}.json"), raw.into_bytes()));
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export moving_ui_preset", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let name = row_str(row, 0, "Read export moving_ui_preset")?;
+                let raw = row_str(row, 1, "Read export moving_ui_preset")?;
+                sink.write_entry(&format!("movingUI/{name}.json"), raw.as_bytes())?;
             }
         }
 
         // 7. Presets (`<SyncPresetBucket::dir_name>/<unique_stem>.json`)
+        // Plan disambiguated archive paths using metadata only, then stream one payload at a time.
         {
-            struct StagedExportPreset {
+            struct StagedExportPresetMeta {
                 bucket: &'static SyncPresetBucket,
+                raw_preset_type: String,
                 name: String,
-                bytes: Vec<u8>,
                 base_stem: Option<String>,
             }
 
-            let mut stmt = conn
+            let mut meta_stmt = conn
                 .prepare(
-                    "SELECT preset_type, name, raw_json
+                    "SELECT preset_type, name
                      FROM presets
                      ORDER BY preset_type ASC, name ASC",
                 )
                 .map_err(|e| map_sqlite_error("Prepare export presets", e))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
+            let mut rows = meta_stmt
+                .query([])
                 .map_err(|e| map_sqlite_error("Query export presets", e))?;
 
-            let mut staged = Vec::<StagedExportPreset>::new();
+            let mut staged = Vec::<StagedExportPresetMeta>::new();
             let mut seen_logical_identities = HashSet::<(&'static str, String)>::new();
-            for row in rows {
-                let (raw_preset_type, name, raw) =
-                    row.map_err(|e| map_sqlite_error("Read export preset", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| map_sqlite_error("Read export preset", e))?
+            {
+                sink.ensure_not_cancelled()?;
+                let raw_preset_type: String = row
+                    .get(0)
+                    .map_err(|e| map_sqlite_error("Read export preset", e))?;
+                let name: String = row
+                    .get(1)
+                    .map_err(|e| map_sqlite_error("Read export preset", e))?;
                 let bucket = sync_preset_bucket_from_db_type(&raw_preset_type).ok_or_else(|| {
                     DomainError::InvalidData(format!(
                         "Cannot export preset '{name}' with unknown preset_type '{raw_preset_type}'"
@@ -443,24 +563,11 @@ pub fn export_user_structured_files(
                         bucket.dir_name, name
                     )));
                 }
-                let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|error| {
-                    DomainError::InvalidData(format!(
-                        "Invalid preset JSON for '{raw_preset_type}/{name}': {error}"
-                    ))
-                })?;
-                let has_matching_name =
-                    doc.get::<String>(&["name"]).ok().flatten().as_deref() == Some(name.as_str());
-                let bytes = if has_matching_name {
-                    raw.into_bytes()
-                } else {
-                    doc.set("name", &serde_json::Value::from(name.as_str()));
-                    doc.to_pretty_vec()
-                };
                 let base_stem = canonical_preset_file_stem(&name).ok();
-                staged.push(StagedExportPreset {
+                staged.push(StagedExportPresetMeta {
                     bucket,
+                    raw_preset_type,
                     name,
-                    bytes,
                     base_stem,
                 });
             }
@@ -487,7 +594,7 @@ pub fn export_user_structured_files(
             });
 
             let mut used_lower_paths = HashSet::<String>::new();
-            let mut preset_files = Vec::<(String, Vec<u8>)>::with_capacity(staged.len());
+            let mut planned = Vec::<(String, String, String)>::with_capacity(staged.len());
             for item in staged {
                 let dir = item.bucket.dir_name;
                 let ext = item.bucket.extension();
@@ -506,24 +613,48 @@ pub fn export_user_structured_files(
                     base_stem_collides,
                     &mut used_lower_paths,
                 );
-                preset_files.push((rel_path, item.bytes));
+                planned.push((rel_path, item.raw_preset_type, item.name));
             }
-            preset_files.sort_by(|a, b| a.0.cmp(&b.0));
-            files.extend(preset_files);
+            planned.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut body_stmt = conn
+                .prepare("SELECT raw_json FROM presets WHERE preset_type = ?1 AND name = ?2")
+                .map_err(|e| map_sqlite_error("Prepare export preset body", e))?;
+            for (rel_path, raw_preset_type, name) in planned {
+                sink.ensure_not_cancelled()?;
+                let raw: String = body_stmt
+                    .query_row([&raw_preset_type, &name], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("Read export preset body", e))?;
+                let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|error| {
+                    DomainError::InvalidData(format!(
+                        "Invalid preset JSON for '{raw_preset_type}/{name}': {error}"
+                    ))
+                })?;
+                let has_matching_name =
+                    doc.get::<String>(&["name"]).ok().flatten().as_deref() == Some(name.as_str());
+                if has_matching_name {
+                    sink.write_entry(&rel_path, raw.as_bytes())?;
+                } else {
+                    doc.set("name", &serde_json::Value::from(name.as_str()));
+                    let bytes = doc.to_pretty_vec();
+                    sink.write_entry(&rel_path, &bytes)?;
+                }
+            }
         }
 
         // 8. Secrets (`secrets.json`, only if explicitly requested)
         if include_secrets {
+            sink.ensure_not_cancelled()?;
             let raw: Option<String> = conn
                 .query_row("SELECT raw_json FROM secrets WHERE id = 1", [], |r| r.get(0))
                 .optional()
                 .map_err(|e| map_sqlite_error("Export secrets", e))?;
             if let Some(raw) = raw {
-                files.push(("secrets.json".to_owned(), raw.into_bytes()));
+                sink.write_entry("secrets.json", raw.as_bytes())?;
             }
         }
 
-        Ok(files)
+        Ok(())
     })
 }
 
@@ -540,9 +671,48 @@ mod tests {
     use tt_domain::models::preset::PresetType;
     use tt_ports::repositories::preset_repository::PresetRepository;
 
-    use super::export_user_structured_files;
+    use super::{CHAT_JSONL_CHUNK_BYTES, export_user_structured_files};
     use crate::repositories::SqlitePresetRepository;
     use crate::sqlite::{SqliteLibrary, map_sqlite_error};
+    use tt_ports::data_archive::StructuredExportSink;
+
+    #[derive(Default)]
+    struct VecStructuredExportSink {
+        entries: Vec<(String, Vec<u8>)>,
+    }
+
+    impl StructuredExportSink for VecStructuredExportSink {
+        fn ensure_not_cancelled(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn write_entry_with(
+            &mut self,
+            rel_path: &str,
+            write_body: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<(), DomainError>,
+        ) -> Result<(), DomainError> {
+            let mut bytes = Vec::new();
+            write_body(&mut bytes)?;
+            self.entries.push((rel_path.to_owned(), bytes));
+            Ok(())
+        }
+    }
+
+    fn collect_user_structured_files(
+        library: &SqliteLibrary,
+        user_root: &std::path::Path,
+        include_secrets: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>, DomainError> {
+        let mut sink = VecStructuredExportSink::default();
+        export_user_structured_files(
+            library,
+            user_root,
+            include_secrets,
+            empty_personas,
+            &mut sink,
+        )?;
+        Ok(sink.entries)
+    }
 
     fn empty_personas(_: &std::path::Path) -> Result<Personas, DomainError> {
         Ok(Personas::default())
@@ -606,9 +776,8 @@ mod tests {
             })
             .unwrap();
 
-        let exported_vec =
-            export_user_structured_files(&library, temp.path(), false, empty_personas)
-                .expect("export structured files");
+        let exported_vec = collect_user_structured_files(&library, temp.path(), false)
+            .expect("export structured files");
 
         // Every exported path must be case-insensitively unique.
         let mut lower_paths = HashSet::new();
@@ -767,7 +936,7 @@ mod tests {
             })
             .unwrap();
 
-        let err = export_user_structured_files(&library, temp.path(), false, empty_personas)
+        let err = collect_user_structured_files(&library, temp.path(), false)
             .expect_err("legacy api_id + canonical directory_name collision must fail fast");
         assert!(
             matches!(err, DomainError::InvalidData(_))
@@ -810,7 +979,7 @@ mod tests {
                 })
                 .unwrap();
 
-            let err = export_user_structured_files(&library, temp.path(), false, empty_personas)
+            let err = collect_user_structured_files(&library, temp.path(), false)
                 .expect_err(&format!("expected InvalidData for case {label}"));
             assert!(
                 matches!(err, DomainError::InvalidData(_)),
@@ -847,7 +1016,7 @@ mod tests {
             .unwrap();
 
         let exported: BTreeMap<String, Vec<u8>> =
-            export_user_structured_files(&library, temp.path(), false, empty_personas)
+            collect_user_structured_files(&library, temp.path(), false)
                 .expect("export structured files")
                 .into_iter()
                 .collect();
@@ -885,15 +1054,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let exported_only_globals: BTreeMap<String, Vec<u8>> = export_user_structured_files(
-            &library_only_globals,
-            temp_only_globals.path(),
-            false,
-            empty_personas,
-        )
-        .expect("export globals-only structured files")
-        .into_iter()
-        .collect();
+        let exported_only_globals: BTreeMap<String, Vec<u8>> =
+            collect_user_structured_files(&library_only_globals, temp_only_globals.path(), false)
+                .expect("export globals-only structured files")
+                .into_iter()
+                .collect();
         let solo_json: Value = serde_json::from_slice(
             exported_only_globals
                 .get("settings.json")
@@ -916,13 +1081,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let err = export_user_structured_files(
-            &library_only_globals,
-            temp_only_globals.path(),
-            false,
-            empty_personas,
-        )
-        .expect_err("corrupt global_variables_v1 must fail export");
+        let err =
+            collect_user_structured_files(&library_only_globals, temp_only_globals.path(), false)
+                .expect_err("corrupt global_variables_v1 must fail export");
         assert!(
             matches!(err, DomainError::InvalidData(_)),
             "expected InvalidData on corrupt global_variables_v1, got: {err:?}"
@@ -958,7 +1119,7 @@ mod tests {
             .unwrap();
 
         let exported: BTreeMap<String, Vec<u8>> =
-            export_user_structured_files(&library, temp.path(), false, empty_personas)
+            collect_user_structured_files(&library, temp.path(), false)
                 .expect("export pre-migration legacy globals")
                 .into_iter()
                 .collect();
@@ -991,7 +1152,7 @@ mod tests {
             })
             .unwrap();
         let exported_empty: BTreeMap<String, Vec<u8>> =
-            export_user_structured_files(&library, temp.path(), false, empty_personas)
+            collect_user_structured_files(&library, temp.path(), false)
                 .expect("export after explicit empty global_variables_v1")
                 .into_iter()
                 .collect();
@@ -1020,15 +1181,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let exported_orphan: BTreeMap<String, Vec<u8>> = export_user_structured_files(
-            &lib_only_legacy,
-            temp_only_legacy.path(),
-            false,
-            empty_personas,
-        )
-        .expect("export orphan template_global_vars")
-        .into_iter()
-        .collect();
+        let exported_orphan: BTreeMap<String, Vec<u8>> =
+            collect_user_structured_files(&lib_only_legacy, temp_only_legacy.path(), false)
+                .expect("export orphan template_global_vars")
+                .into_iter()
+                .collect();
         let orphan_json: Value = serde_json::from_slice(
             exported_orphan
                 .get("settings.json")
@@ -1038,6 +1195,126 @@ mod tests {
         assert_eq!(
             orphan_json["extension_settings"]["variables"]["global"]["orphan"],
             123
+        );
+    }
+
+    #[test]
+    fn streams_large_chat_jsonl_in_bounded_chunks_including_oversized_messages() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let header = r#"{"chat_metadata":{"integrity":"chunk-test"}}"#;
+        let normal_line = format!(r#"{{"name":"Alice","mes":"{}"}}"#, "a".repeat(2_000));
+        let oversized_line = format!(
+            r#"{{"name":"Alice","mes":"{}"}}"#,
+            "z".repeat(CHAT_JSONL_CHUNK_BYTES + 4_096)
+        );
+        let tail_line = r#"{"name":"Bob","mes":"final"}"#;
+
+        let mut expected = String::new();
+        expected.push_str(header);
+        expected.push('\n');
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO chats (kind, owner_key, file_name, header_raw, message_count, byte_size, created_at_ms, updated_at_ms)
+                     VALUES ('character', 'Alice', 'large', ?1, 82, 250000, 100, 100)",
+                    [header],
+                )
+                .map_err(|e| map_sqlite_error("insert chat", e))?;
+                let chat_id = tx.last_insert_rowid();
+                for idx in 0..80i64 {
+                    tx.execute(
+                        "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                         VALUES (?1, ?2, 'assistant', 'Alice', '', ?3)",
+                        params![chat_id, idx, &normal_line],
+                    )
+                    .map_err(|e| map_sqlite_error("insert normal message", e))?;
+                    expected.push_str(&normal_line);
+                    expected.push('\n');
+                }
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                     VALUES (?1, 80, 'assistant', 'Alice', '', ?2)",
+                    params![chat_id, &oversized_line],
+                )
+                .map_err(|e| map_sqlite_error("insert oversized message", e))?;
+                expected.push_str(&oversized_line);
+                expected.push('\n');
+
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                     VALUES (?1, 81, 'user', 'Bob', 'final', ?2)",
+                    params![chat_id, tail_line],
+                )
+                .map_err(|e| map_sqlite_error("insert tail message", e))?;
+                expected.push_str(tail_line);
+                expected.push('\n');
+                Ok(())
+            })
+            .unwrap();
+
+        struct RecordingChunkSink {
+            entries: BTreeMap<String, Vec<u8>>,
+            write_calls: usize,
+            estimated_bytes: u64,
+        }
+
+        impl StructuredExportSink for RecordingChunkSink {
+            fn ensure_not_cancelled(&self) -> Result<(), DomainError> {
+                Ok(())
+            }
+
+            fn add_estimated_bytes(&mut self, bytes: u64) {
+                self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+            }
+
+            fn write_entry_with(
+                &mut self,
+                rel_path: &str,
+                write_body: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<(), DomainError>,
+            ) -> Result<(), DomainError> {
+                struct CountingWriter<'a> {
+                    buf: Vec<u8>,
+                    writes: &'a mut usize,
+                }
+                impl std::io::Write for CountingWriter<'_> {
+                    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                        *self.writes += 1;
+                        self.buf.extend_from_slice(data);
+                        Ok(data.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut writer = CountingWriter {
+                    buf: Vec::new(),
+                    writes: &mut self.write_calls,
+                };
+                write_body(&mut writer)?;
+                self.entries.insert(rel_path.to_owned(), writer.buf);
+                Ok(())
+            }
+        }
+
+        let mut sink = RecordingChunkSink {
+            entries: BTreeMap::new(),
+            write_calls: 0,
+            estimated_bytes: 0,
+        };
+        export_user_structured_files(&library, temp.path(), false, empty_personas, &mut sink)
+            .expect("stream large chat");
+
+        assert_eq!(sink.estimated_bytes, 250_000);
+        assert!(
+            sink.write_calls >= 4,
+            "expected multi-chunk writes for large chat, got {}",
+            sink.write_calls
+        );
+        assert_eq!(
+            sink.entries["chats/Alice/large.jsonl"],
+            expected.into_bytes()
         );
     }
 }

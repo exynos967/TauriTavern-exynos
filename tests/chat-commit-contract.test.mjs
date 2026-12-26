@@ -1755,3 +1755,126 @@ test('R9 P0-2: attachHostCommitBridge advances active chat revision on output_si
         clearActiveChatRevision();
     }
 });
+
+test('loadCharacterChatPayload aborts mid-stream without extra read_bytes, closes reader once, and keeps active revision intact', async () => {
+    const activeTarget = { kind: 'character', characterId: 'Alice', fileName: 'ActiveStory' };
+    clearActiveChatRevision();
+
+    const encoder = new TextEncoder();
+    const streams = new Map();
+    const readCounts = new Map();
+    const closed = [];
+    let openCalls = 0;
+    let nextRid = 800;
+    let readGate = null;
+    let openGate = null;
+    let failOnNextRead = false;
+
+    const makeChunks = (label, chunkCount = 12) => {
+        const lines = [JSON.stringify({ chat_metadata: { integrity: `int-${label}` } })];
+        for (let i = 0; i < chunkCount; i++) {
+            lines.push(JSON.stringify({ mes: `${label}-message-${i}-${'x'.repeat(40)}` }));
+        }
+        const bytes = encoder.encode(lines.join('\n'));
+        const chunks = [];
+        for (let offset = 0; offset < bytes.length; offset += 64) {
+            chunks.push(bytes.subarray(offset, offset + 64));
+        }
+        chunks.push(new Uint8Array(0));
+        return chunks;
+    };
+
+    const restore = installRuntime(HOSTS.macos, async (command, args) => {
+        if (command === 'open_chat_payload_jsonl') {
+            openCalls += 1;
+            const rid = nextRid++;
+            streams.set(rid, makeChunks(args.target.fileName));
+            if (openGate) {
+                const gate = openGate;
+                openGate = null;
+                gate.entered.resolve(rid);
+                await gate.release.promise;
+            }
+            return { readerId: rid, revision: openCalls === 1 ? 5 : 99 };
+        }
+        if (command === 'read_bytes') {
+            readCounts.set(args.rid, (readCounts.get(args.rid) ?? 0) + 1);
+            if (failOnNextRead) {
+                failOnNextRead = false;
+                throw new Error('disk read failure');
+            }
+            if (readGate && readGate.rid === args.rid) {
+                const gate = readGate;
+                readGate = null;
+                gate.entered.resolve();
+                await gate.release.promise;
+            }
+            return streams.get(args.rid)?.shift() ?? new Uint8Array(0);
+        }
+        if (command === 'plugin:resources|close') {
+            closed.push(args.rid);
+            return undefined;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+    });
+
+    try {
+        const active = await loadCharacterChatPayload({ characterName: 'Alice', fileName: 'ActiveStory' });
+        acceptActiveChatRevision(activeTarget, active);
+        assert.equal(getActiveChatRevision(activeTarget), 5);
+        assert.deepEqual(closed, [800]);
+
+        // 1. Pre-aborted signal performs zero host IPC calls.
+        const preAborted = new AbortController();
+        preAborted.abort();
+        const opensBefore = openCalls;
+        await assert.rejects(
+            () => loadCharacterChatPayload({ characterName: 'Alice', fileName: 'ActiveStory', signal: preAborted.signal }),
+            error => error?.name === 'AbortError',
+        );
+        assert.equal(openCalls, opensBefore);
+        assert.equal(getActiveChatRevision(activeTarget), 5);
+
+        // 2. Abort while open_chat_payload_jsonl is in flight closes reader once with zero read_bytes.
+        const openAbortCtrl = new AbortController();
+        const openPendingGate = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+        openGate = openPendingGate;
+        const openPending = loadCharacterChatPayload({ characterName: 'Alice', fileName: 'ActiveStory', signal: openAbortCtrl.signal });
+        const openRid = await openPendingGate.entered.promise;
+        openAbortCtrl.abort();
+        openPendingGate.release.resolve();
+        await assert.rejects(() => openPending, error => error?.name === 'AbortError');
+        assert.equal(readCounts.get(openRid) ?? 0, 0);
+        assert.equal(closed.filter(id => id === openRid).length, 1);
+        assert.equal(getActiveChatRevision(activeTarget), 5);
+
+        // 3. Abort mid-stream stops after chunk 1, closes reader once, and never mutates active revision.
+        const streamAbortCtrl = new AbortController();
+        const expectedRid = nextRid;
+        const gate = { rid: expectedRid, entered: Promise.withResolvers(), release: Promise.withResolvers() };
+        readGate = gate;
+        const streamPending = loadCharacterChatPayload({ characterName: 'Alice', fileName: 'ActiveStory', signal: streamAbortCtrl.signal });
+        await gate.entered.promise;
+        streamAbortCtrl.abort();
+        await assert.rejects(() => streamPending, error => error?.name === 'AbortError');
+        gate.release.resolve();
+        await Promise.resolve();
+        assert.equal(readCounts.get(expectedRid), 1);
+        assert.equal(closed.filter(id => id === expectedRid).length, 1);
+        assert.equal(getActiveChatRevision(activeTarget), 5);
+
+        // 4. Non-aborted read failure still propagates normally and closes reader once.
+        const normalCtrl = new AbortController();
+        const errorRid = nextRid;
+        failOnNextRead = true;
+        await assert.rejects(
+            () => loadCharacterChatPayload({ characterName: 'Alice', fileName: 'ActiveStory', signal: normalCtrl.signal }),
+            /disk read failure/,
+        );
+        assert.equal(closed.filter(id => id === errorRid).length, 1);
+        assert.equal(getActiveChatRevision(activeTarget), 5);
+    } finally {
+        clearActiveChatRevision();
+        restore();
+    }
+});

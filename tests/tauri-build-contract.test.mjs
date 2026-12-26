@@ -8,6 +8,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { IMPORTMAP_MARKER } from '../scripts/build/inject-importmap.mjs';
 import { REQUIRED_RUNTIME_PATHS, stageFrontendDist } from '../scripts/stage-frontend-dist.mjs';
+import { prepareTauriInvocation } from '../scripts/tauri-app.mjs';
 import { injectDevScripts } from '../scripts/tauri-dev-server.mjs';
 import { importWithRetry, resolveRetrySpecifier } from '../src/init.js';
 
@@ -121,9 +122,11 @@ test('frontend build hook honors the explicit portable skip request and still re
     await rm(path.join(stageDir, 'index.html'), { force: true });
 
     const hookPath = path.join(REPO_ROOT, 'scripts/tauri-before-build.mjs');
+    const env = { ...process.env, TAURITAVERN_SKIP_WEB_BUILD: '1' };
+    delete env.TAURITAVERN_FRONTEND_STAGED;
     const result = spawnSync(process.execPath, [hookPath], {
         cwd: REPO_ROOT,
-        env: { ...process.env, TAURITAVERN_SKIP_WEB_BUILD: '1' },
+        env,
         encoding: 'utf8',
     });
 
@@ -132,6 +135,122 @@ test('frontend build hook honors the explicit portable skip request and still re
     for (const runtimePath of REQUIRED_RUNTIME_PATHS) {
         await access(path.join(stageDir, runtimePath));
     }
+});
+
+test('frontend build hook reuses same-invocation staged dist without re-staging and fails fast on missing assets', async () => {
+    const stageDir = path.join(REPO_ROOT, 'dist-frontend');
+    const hookPath = path.join(REPO_ROOT, 'scripts/tauri-before-build.mjs');
+    const sentinelPath = path.join(stageDir, '.test-same-invocation-sentinel');
+    const indexPath = path.join(stageDir, 'index.html');
+    const originalIndexHtml = await readFile(indexPath, 'utf8');
+
+    await writeFile(sentinelPath, 'keep');
+    try {
+        // 1. Same-invocation handoff verifies staged assets without replacing dist-frontend.
+        const reuseResult = spawnSync(process.execPath, [hookPath], {
+            cwd: REPO_ROOT,
+            env: {
+                ...process.env,
+                TAURITAVERN_SKIP_WEB_BUILD: '1',
+                TAURITAVERN_FRONTEND_STAGED: '1',
+            },
+            encoding: 'utf8',
+        });
+
+        assert.equal(reuseResult.status, 0, reuseResult.stderr);
+        await access(sentinelPath);
+
+        // 2. If staged output is missing/corrupt, same-invocation handoff fails fast instead of re-staging.
+        await rm(indexPath, { force: true });
+        const brokenResult = spawnSync(process.execPath, [hookPath], {
+            cwd: REPO_ROOT,
+            env: {
+                ...process.env,
+                TAURITAVERN_SKIP_WEB_BUILD: '1',
+                TAURITAVERN_FRONTEND_STAGED: '1',
+            },
+            encoding: 'utf8',
+        });
+
+        assert.notEqual(brokenResult.status, 0);
+        assert.match(brokenResult.stderr, /missing required runtime asset: index\.html/i);
+        await assert.rejects(access(indexPath), (error) => error?.code === 'ENOENT');
+    } finally {
+        await writeFile(indexPath, originalIndexHtml, 'utf8');
+        await rm(sentinelPath, { force: true });
+    }
+});
+
+test('tauri-app prepareTauriInvocation separates non-dev staged handoff from dev and direct invocations', () => {
+    // 1. Non-dev --prepare-frontend runs the hook once with any inherited staged marker cleared,
+    //    then sets TAURITAVERN_FRONTEND_STAGED=1 and TAURITAVERN_SKIP_WEB_BUILD=1 for Tauri CLI.
+    const seenHookEnvs = [];
+    const preparedBuild = prepareTauriInvocation(
+        ['--prepare-frontend', 'build', '--no-bundle'],
+        { PATH: process.env.PATH ?? '', TAURITAVERN_FRONTEND_STAGED: '1', TAURITAVERN_SKIP_WEB_BUILD: '0' },
+        {
+            runFrontendBuildHook: (hookEnv) => {
+                seenHookEnvs.push({ ...hookEnv });
+                return { status: 0 };
+            },
+        },
+    );
+    assert.equal(preparedBuild.exitStatus, 0);
+    assert.deepEqual(preparedBuild.args, ['build', '--no-bundle']);
+    assert.equal(seenHookEnvs.length, 1);
+    assert.equal(seenHookEnvs[0].TAURITAVERN_FRONTEND_STAGED, undefined);
+    assert.equal(preparedBuild.env.TAURITAVERN_FRONTEND_STAGED, '1');
+    assert.equal(preparedBuild.env.TAURITAVERN_SKIP_WEB_BUILD, '1');
+
+    // 2. Hook failure propagates status and does not mark frontend as staged.
+    const failedBuild = prepareTauriInvocation(
+        ['--prepare-frontend', 'build'],
+        { PATH: process.env.PATH ?? '' },
+        { runFrontendBuildHook: () => ({ status: 2 }) },
+    );
+    assert.equal(failedBuild.exitStatus, 2);
+    assert.equal(failedBuild.env.TAURITAVERN_FRONTEND_STAGED, undefined);
+
+    // 3. Dev commands never run the build hook and never set (and strip inherited) staged marker.
+    for (const devArgs of [
+        ['--prepare-frontend', 'dev'],
+        ['--prepare-frontend', 'android', 'dev'],
+        ['--prepare-frontend', 'ios', 'dev'],
+        ['--prepare-frontend', 'ohos', 'dev'],
+    ]) {
+        let hookCalled = false;
+        const preparedDev = prepareTauriInvocation(
+            devArgs,
+            { PATH: process.env.PATH ?? '', TAURITAVERN_FRONTEND_STAGED: '1' },
+            {
+                runFrontendBuildHook: () => {
+                    hookCalled = true;
+                    return { status: 0 };
+                },
+            },
+        );
+        assert.equal(hookCalled, false, `hook must not run for ${devArgs.join(' ')}`);
+        assert.equal(preparedDev.exitStatus, 0);
+        assert.equal(preparedDev.env.TAURITAVERN_FRONTEND_STAGED, undefined);
+        assert.equal(preparedDev.env.TAURITAVERN_SKIP_WEB_BUILD, '1');
+    }
+
+    // 4. Direct/portable invocation without --prepare-frontend preserves external skip without staged marker.
+    let directHookCalled = false;
+    const directPortable = prepareTauriInvocation(
+        ['build', '--no-bundle', '--features', 'portable'],
+        { PATH: process.env.PATH ?? '', TAURITAVERN_SKIP_WEB_BUILD: '1' },
+        {
+            runFrontendBuildHook: () => {
+                directHookCalled = true;
+                return { status: 0 };
+            },
+        },
+    );
+    assert.equal(directHookCalled, false);
+    assert.equal(directPortable.exitStatus, 0);
+    assert.equal(directPortable.env.TAURITAVERN_SKIP_WEB_BUILD, '1');
+    assert.equal(directPortable.env.TAURITAVERN_FRONTEND_STAGED, undefined);
 });
 
 test('stageFrontendDist rejects unsafe staging destinations', async () => {

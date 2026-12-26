@@ -13,7 +13,9 @@ use tt_adapter_storage_core::sqlite::{
     SqliteLibrary, merge_legacy_unverified_cleanup_paths_on_file, verify_sqlite_file_integrity,
 };
 use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
-use tt_adapter_storage_userdata::{SqliteAgentRepository, export_character_structured_files};
+use tt_adapter_storage_userdata::{
+    SqliteAgentRepository, estimate_character_structured_bytes, export_character_structured_files,
+};
 use tt_application::services::data_archive_service::{DataArchiveJobRegistry, DataArchiveService};
 use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_domain::errors::DomainError;
@@ -108,18 +110,18 @@ pub(in crate::app) fn build_file_archive_executor(
     FileDataArchiveExecutor {
         prepare_user_data: prepare_imported_user_data,
         read_personas: tt_adapter_media::persona_cards::read_personas,
-        export_user_structured_files: Some(Arc::new(move |user_root, include_secrets| {
-            let mut files = export_user_structured_files(
+        export_user_structured_files: Some(Arc::new(move |user_root, include_secrets, sink| {
+            sink.ensure_not_cancelled()?;
+            sink.add_estimated_bytes(estimate_character_structured_bytes(&export_lib)?);
+            export_user_structured_files(
                 &export_lib,
                 user_root,
                 include_secrets,
                 tt_adapter_media::persona_cards::read_personas,
+                sink,
             )?;
-            files.extend(export_character_structured_files(
-                &export_lib,
-                &user_root.join("characters"),
-            )?);
-            Ok(files)
+            export_character_structured_files(&export_lib, &user_root.join("characters"), sink)?;
+            Ok(())
         })),
         validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
         finalize_imported_storage: Some(build_archive_storage_finalizer(sqlite_library)),
