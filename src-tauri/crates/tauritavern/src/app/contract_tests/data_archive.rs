@@ -1386,8 +1386,9 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     use tt_adapter_storage_core::sqlite::rusqlite::params;
     use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
     use tt_application::dto::data_archive_dto::{
-        DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_STATE_CANCELLED,
-        DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED, DATA_ARCHIVE_STATE_RUNNING,
+        DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED,
+        DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED,
+        DATA_ARCHIVE_STATE_RUNNING,
     };
     use tt_application::services::data_archive_service::{
         DataArchiveJobRegistry, DataArchiveService,
@@ -1433,6 +1434,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     struct RealFsTestFileGateway {
         data_root: PathBuf,
         output_path: Mutex<PathBuf>,
+        last_protected_paths: Mutex<Vec<PathBuf>>,
     }
 
     #[async_trait]
@@ -1453,8 +1455,9 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
         fn prepare_export_archive(
             &self,
             _job_id: &str,
-            _protected_paths: &[PathBuf],
+            protected_paths: &[PathBuf],
         ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            *self.last_protected_paths.lock().unwrap() = protected_paths.to_vec();
             Ok(ExportArchiveExecutionRequest {
                 data_root: self.data_root.clone(),
                 output_path: self.output_path.lock().unwrap().clone(),
@@ -1466,8 +1469,9 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
             &self,
             handle: &str,
             include_secrets: bool,
-            _protected_paths: &[PathBuf],
+            protected_paths: &[PathBuf],
         ) -> Result<UserBackupArchiveTarget, DomainError> {
+            *self.last_protected_paths.lock().unwrap() = protected_paths.to_vec();
             Ok(UserBackupArchiveTarget {
                 file_name: format!("{handle}-backup.zip"),
                 request: UserBackupArchiveExecutionRequest {
@@ -1621,6 +1625,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     let gateway = Arc::new(RealFsTestFileGateway {
         data_root: data_root.clone(),
         output_path: Mutex::new(existing_output.clone()),
+        last_protected_paths: Mutex::new(Vec::new()),
     });
     let service = Arc::new(DataArchiveService::new(
         Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
@@ -1846,4 +1851,94 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     service
         .finish_export_delivery(&completed_job_id)
         .expect("finish delivery");
+
+    // 5. `discard_export_job` on a real completed user backup deletes its unclaimed ZIP on disk
+    //    and drops it from `protected_export_artifact_paths()` without affecting another completed
+    //    backup's ZIP.
+    let kept_output = temp.path().join("kept-completed-backup.zip");
+    *gateway.output_path.lock().unwrap() = kept_output.clone();
+    let kept_job_id = service
+        .start_user_backup_export("default-user".to_string(), false)
+        .expect("start kept user backup export");
+    wait_terminal(
+        service.clone(),
+        kept_job_id.clone(),
+        DATA_ARCHIVE_STATE_COMPLETED,
+    )
+    .await;
+
+    let discarded_output = temp.path().join("discarded-completed-backup.zip");
+    *gateway.output_path.lock().unwrap() = discarded_output.clone();
+    let discarded_job_id = service
+        .start_user_backup_export("default-user".to_string(), false)
+        .expect("start discarded user backup export");
+    wait_terminal(
+        service.clone(),
+        discarded_job_id.clone(),
+        DATA_ARCHIVE_STATE_COMPLETED,
+    )
+    .await;
+    assert!(kept_output.exists());
+    assert!(discarded_output.exists());
+
+    service
+        .discard_export_job(&discarded_job_id)
+        .expect("discard completed user backup export");
+
+    assert!(
+        !discarded_output.exists(),
+        "discard_export_job must delete the discarded job's unclaimed ZIP on disk"
+    );
+    assert!(
+        kept_output.exists(),
+        "discard_export_job must not delete another completed backup's ZIP"
+    );
+    let discarded_status = service
+        .get_status(&discarded_job_id)
+        .expect("discarded job status");
+    assert_eq!(discarded_status.state, DATA_ARCHIVE_STATE_COMPLETED);
+    assert_eq!(
+        discarded_status
+            .result
+            .as_ref()
+            .and_then(|r| r.artifact_state.as_deref()),
+        Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
+    );
+    assert!(service.claim_export_artifact(&discarded_job_id).is_err());
+
+    // Starting another backup passes `jobs.protected_export_artifact_paths()` to the gateway:
+    // verify the discarded path was dropped while the other completed backup remains protected.
+    let probe_output = temp.path().join("probe-after-discard.zip");
+    *gateway.output_path.lock().unwrap() = probe_output.clone();
+    let probe_job_id = service
+        .start_user_backup_export("default-user".to_string(), false)
+        .expect("start probe user backup export");
+    let observed_protected = gateway.last_protected_paths.lock().unwrap().clone();
+    assert!(
+        observed_protected.contains(&kept_output),
+        "other completed backup must remain in protected_export_artifact_paths(): {observed_protected:?}"
+    );
+    assert!(
+        !observed_protected.contains(&discarded_output),
+        "discarded backup must be removed from protected_export_artifact_paths(): {observed_protected:?}"
+    );
+    wait_terminal(
+        service.clone(),
+        probe_job_id.clone(),
+        DATA_ARCHIVE_STATE_COMPLETED,
+    )
+    .await;
+    service
+        .discard_export_job(&probe_job_id)
+        .expect("clean up probe backup");
+    assert!(!probe_output.exists());
+
+    let kept_claimed = service
+        .claim_export_artifact(&kept_job_id)
+        .expect("kept backup must remain claimable");
+    assert_eq!(kept_claimed.archive_path, kept_output);
+    assert!(kept_output.exists());
+    service
+        .finish_export_delivery(&kept_job_id)
+        .expect("finish kept backup delivery");
 }

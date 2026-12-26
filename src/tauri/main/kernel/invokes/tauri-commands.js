@@ -55,6 +55,7 @@ export {};
  *   | 'delete_sprite'
  *   | 'delete_theme'
  *   | 'delete_world_info'
+ *   | 'discard_export_data_archive'
  *   | 'duplicate_character'
  *   | 'download_asset'
  *   | 'download_skill_import_url'

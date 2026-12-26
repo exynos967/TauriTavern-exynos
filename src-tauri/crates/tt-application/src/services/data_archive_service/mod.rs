@@ -6,7 +6,7 @@ mod ports;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio::runtime::Handle as TokioRuntimeHandle;
 use uuid::Uuid;
@@ -40,23 +40,27 @@ pub(super) enum RegistryRetention {
 }
 
 struct UnregisterJobOnDrop {
-    jobs: Arc<DataArchiveJobRegistry>,
+    jobs: Weak<DataArchiveJobRegistry>,
     job_id: String,
 }
 
 impl Drop for UnregisterJobOnDrop {
     fn drop(&mut self) {
-        self.jobs.remove(&self.job_id);
+        if let Some(jobs) = self.jobs.upgrade() {
+            jobs.remove(&self.job_id);
+        }
     }
 }
 
 struct PruneTerminalJobsOnDrop {
-    jobs: Arc<DataArchiveJobRegistry>,
+    jobs: Weak<DataArchiveJobRegistry>,
 }
 
 impl Drop for PruneTerminalJobsOnDrop {
     fn drop(&mut self) {
-        self.jobs.prune_evictable_terminal_jobs();
+        if let Some(jobs) = self.jobs.upgrade() {
+            jobs.prune_evictable_terminal_jobs();
+        }
     }
 }
 
@@ -116,7 +120,7 @@ impl DataArchiveService {
         let files = self.files.clone();
         let reconciler = self.reconciler.clone();
         let runtime = self.runtime.clone();
-        let jobs = self.jobs.clone();
+        let jobs = Arc::downgrade(&self.jobs);
 
         runtime.clone().spawn(async move {
             let _prune_on_drop = PruneTerminalJobsOnDrop { jobs };
@@ -278,7 +282,7 @@ impl DataArchiveService {
         let storage_maintenance = self.storage_maintenance.clone();
         let files = self.files.clone();
         let runtime = self.runtime.clone();
-        let jobs = self.jobs.clone();
+        let jobs = Arc::downgrade(&self.jobs);
         let task_job = job.clone();
 
         let task_handle = runtime.clone().spawn(async move {

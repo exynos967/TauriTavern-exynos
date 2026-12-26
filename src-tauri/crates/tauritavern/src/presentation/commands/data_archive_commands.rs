@@ -134,6 +134,21 @@ pub async fn save_export_data_archive(
     Ok(delivery?.into())
 }
 
+#[tauri::command]
+pub async fn discard_export_data_archive(
+    app_state: State<'_, Arc<AppState>>,
+    job_id: String,
+) -> Result<(), CommandError> {
+    log_command(format!("discard_export_data_archive {job_id}"));
+    let service = app_state.services.sync.data_archive_service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.discard_export_job(&job_id))
+        .await
+        .map_err(|error| {
+            CommandError::InternalServerError(format!("Export discard task failed: {error}"))
+        })?
+        .map_err(map_command_error("Failed to discard export data archive"))
+}
+
 #[derive(Serialize)]
 pub struct StartUserBackupExportResult {
     job_id: String,

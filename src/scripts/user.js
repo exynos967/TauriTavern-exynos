@@ -4,6 +4,7 @@ import { humanFileSize } from './utils.js';
 import { extractErrorText } from './util/command-error-utils.js';
 import {
     cancelDataArchiveJob,
+    discardExportDataArchive,
     getDataArchiveJobStatus,
     saveExportDataArchive,
     startExportUserBackupArchive,
@@ -96,8 +97,11 @@ async function closeProgressPopup(popup, popupPromise) {
  * @returns {Promise<void>}
  */
 export async function backupUserData(handle = getCurrentUserHandle(), callback = () => {}) {
+    let activeJobId = '';
+    let jobHandled = false;
     try {
         const { job_id: jobId, includes_secrets: includesSecrets } = await startExportUserBackupArchive(handle);
+        activeJobId = jobId;
 
         const content = document.createElement('div');
         const heading = document.createElement('h3');
@@ -173,6 +177,7 @@ export async function backupUserData(handle = getCurrentUserHandle(), callback =
 
         if (finalStatus?.state === 'completed') {
             const saveResult = await saveExportDataArchive(jobId);
+            jobHandled = true;
             if (includesSecrets === false) {
                 toastr.warning('The backup will not include secrets because Allow Keys Exposure is disabled in TauriTavern Settings.', 'Secrets Not Included');
             }
@@ -183,12 +188,22 @@ export async function backupUserData(handle = getCurrentUserHandle(), callback =
         }
 
         if (finalStatus?.state === 'cancelled') {
+            jobHandled = true;
             toastr.info('User backup cancelled.', 'Backup Cancelled');
             return;
         }
 
+        if (finalStatus?.state === 'failed') {
+            jobHandled = true;
+        }
+
         throw new Error(finalStatus?.error || 'Unknown error');
     } catch (error) {
+        if (activeJobId && !jobHandled) {
+            await discardExportDataArchive(activeJobId).catch((discardError) => {
+                console.warn('Failed to discard abandoned user backup job:', discardError);
+            });
+        }
         const errorMessage = extractErrorText(error) || 'Unknown error';
         toastr.error(errorMessage, 'Failed to backup user data');
         console.error('Error backing up user data:', error);

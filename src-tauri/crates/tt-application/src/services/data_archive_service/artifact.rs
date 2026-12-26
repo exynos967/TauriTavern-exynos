@@ -11,14 +11,20 @@ use super::{
 };
 
 struct CancelJobOnDrop {
+    job_id: String,
     job: Arc<DataArchiveJobHandle>,
     files: Arc<dyn DataArchiveFileGateway>,
     armed: bool,
 }
 
 impl CancelJobOnDrop {
-    fn new(job: Arc<DataArchiveJobHandle>, files: Arc<dyn DataArchiveFileGateway>) -> Self {
+    fn new(
+        job_id: String,
+        job: Arc<DataArchiveJobHandle>,
+        files: Arc<dyn DataArchiveFileGateway>,
+    ) -> Self {
         Self {
+            job_id,
             job,
             files,
             armed: true,
@@ -35,7 +41,7 @@ impl Drop for CancelJobOnDrop {
         if !self.armed {
             return;
         }
-        if let Some(completed_path) = self.job.cancel_or_claim_completed_artifact() {
+        if let Ok(Some(completed_path)) = self.job.discard_export_or_cancel(&self.job_id) {
             let _ = self.files.cleanup_export(&completed_path);
         }
     }
@@ -57,6 +63,16 @@ impl DataArchiveService {
         Ok(())
     }
 
+    /// Cancels an active export job or disposes and cleans up an unclaimed completed export.
+    pub fn discard_export_job(&self, job_id: &str) -> Result<(), DomainError> {
+        let job = self.jobs.get(job_id)?;
+        if let Some(completed_path) = job.discard_export_or_cancel(job_id)? {
+            let _ = self.files.cleanup_export(&completed_path);
+        }
+        self.jobs.prune_evictable_terminal_jobs();
+        Ok(())
+    }
+
     pub async fn export_user_backup(
         &self,
         handle: String,
@@ -72,9 +88,13 @@ impl DataArchiveService {
         .await?;
 
         let job_id = Uuid::new_v4().simple().to_string();
-        let spawned =
-            self.spawn_user_backup_export_job(job_id, target, RegistryRetention::RemoveOnFinish)?;
-        let mut cancel_on_drop = CancelJobOnDrop::new(spawned.job.clone(), self.files.clone());
+        let spawned = self.spawn_user_backup_export_job(
+            job_id.clone(),
+            target,
+            RegistryRetention::RemoveOnFinish,
+        )?;
+        let mut cancel_on_drop =
+            CancelJobOnDrop::new(job_id, spawned.job.clone(), self.files.clone());
 
         let result = spawned.task_handle.await;
         cancel_on_drop.disarm();

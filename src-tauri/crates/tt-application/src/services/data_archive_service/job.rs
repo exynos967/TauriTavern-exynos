@@ -402,28 +402,37 @@ impl DataArchiveJobHandle {
         })
     }
 
-    /// Atomically cancels an active job OR claims and disposes an already-completed export
-    /// artifact for drop cleanup under the single job lock.
-    pub(super) fn cancel_or_claim_completed_artifact(&self) -> Option<PathBuf> {
-        let mut inner = self.inner.lock().ok()?;
+    /// Atomically cancels an active export job OR claims and disposes an unclaimed completed
+    /// export artifact under the single job lock.
+    pub(super) fn discard_export_or_cancel(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<PathBuf>, DomainError> {
+        let mut inner = self.lock_inner()?;
+        if inner.status.kind != DATA_ARCHIVE_KIND_EXPORT {
+            return Err(DomainError::InvalidData(format!(
+                "Job is not an export job: {job_id}"
+            )));
+        }
         match inner.status.state.as_str() {
             DATA_ARCHIVE_STATE_PENDING | DATA_ARCHIVE_STATE_RUNNING => {
                 inner.cancel_requested = true;
                 self.cancel_requested_flag.store(true, Ordering::Release);
                 inner.status.message = "Cancellation requested".to_string();
-                None
+                Ok(None)
             }
             DATA_ARCHIVE_STATE_COMPLETED => {
                 let claimed = inner.export_artifact_path.take();
-                if let Some(result) = inner.status.result.as_mut()
+                if claimed.is_some()
+                    && let Some(result) = inner.status.result.as_mut()
                     && result.artifact_state.as_deref() != Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
                 {
                     result.artifact_state = Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string());
                     inner.terminal_seq = Some(next_terminal_seq());
                 }
-                claimed
+                Ok(claimed)
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 

@@ -1548,7 +1548,7 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
     assert_eq!(claimed.archive_path, cancel_after_path);
     assert_eq!(claimed.file_name, "export.zip");
 
-    // Verify atomic `cancel_or_claim_completed_artifact` arbitration for `CancelJobOnDrop`.
+    // Verify atomic `discard_export_or_cancel` arbitration for `CancelJobOnDrop` and `discard_export_job`.
     let running_drop = DataArchiveJobHandle::new_export(
         "job-drop-running",
         PathBuf::from("/tmp/drop-running.zip"),
@@ -1556,7 +1556,12 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
     running_drop
         .mark_running("zipping", "Writing archive")
         .expect("mark running");
-    assert_eq!(running_drop.cancel_or_claim_completed_artifact(), None);
+    assert_eq!(
+        running_drop
+            .discard_export_or_cancel("job-drop-running")
+            .expect("discard running export"),
+        None
+    );
     assert!(running_drop.is_cancel_requested());
     assert!(
         !running_drop
@@ -1583,10 +1588,17 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
             .expect("complete before drop")
     );
     assert_eq!(
-        completed_drop.cancel_or_claim_completed_artifact(),
+        completed_drop
+            .discard_export_or_cancel("job-drop-completed")
+            .expect("discard completed export"),
         Some(completed_drop_path)
     );
-    assert_eq!(completed_drop.cancel_or_claim_completed_artifact(), None);
+    assert_eq!(
+        completed_drop
+            .discard_export_or_cancel("job-drop-completed")
+            .expect("idempotent discard"),
+        None
+    );
     assert_eq!(
         completed_drop
             .snapshot()
@@ -2081,4 +2093,508 @@ async fn public_polling_jobs_bound_terminal_retention_without_evicting_active_or
     for recent_id in &ids[5..] {
         assert!(e2e_service.get_status(recent_id).is_ok());
     }
+}
+
+struct DeterministicCancelWaitExecutor {
+    maintenance_lock: Arc<tokio::sync::RwLock<()>>,
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    finished: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    lock_held_on_entry: std::sync::atomic::AtomicBool,
+}
+
+impl DeterministicCancelWaitExecutor {
+    fn new(
+        maintenance_lock: Arc<tokio::sync::RwLock<()>>,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<bool>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                maintenance_lock,
+                started: Mutex::new(Some(started_tx)),
+                finished: Mutex::new(Some(finished_tx)),
+                lock_held_on_entry: std::sync::atomic::AtomicBool::new(false),
+            },
+            started_rx,
+            finished_rx,
+        )
+    }
+
+    fn wait_for_cancel(&self, is_cancelled: &dyn Fn() -> bool) -> bool {
+        self.lock_held_on_entry.store(
+            self.maintenance_lock.try_read().is_err(),
+            std::sync::atomic::Ordering::Release,
+        );
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !is_cancelled() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let cancelled = is_cancelled();
+        if let Some(tx) = self.finished.lock().unwrap().take() {
+            let _ = tx.send(cancelled);
+        }
+        cancelled
+    }
+}
+
+impl DataArchiveExecutor for DeterministicCancelWaitExecutor {
+    fn import_full_data(
+        &self,
+        _request: ImportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+        if self.wait_for_cancel(is_cancelled) {
+            Err(DataArchiveImportFailure::new(
+                DomainError::cancelled("Job cancelled"),
+                DataArchiveLocalMutationSummary::default(),
+            ))
+        } else {
+            Err(DataArchiveImportFailure::new(
+                DomainError::InternalError("timed out waiting for cancellation".to_string()),
+                DataArchiveLocalMutationSummary::default(),
+            ))
+        }
+    }
+
+    fn export_full_data(
+        &self,
+        _request: ExportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveExportExecutionReport, DomainError> {
+        unreachable!()
+    }
+
+    fn export_user_backup(
+        &self,
+        _request: UserBackupArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), DomainError> {
+        if self.wait_for_cancel(is_cancelled) {
+            Err(DomainError::cancelled("Job cancelled"))
+        } else {
+            Err(DomainError::InternalError(
+                "timed out waiting for cancellation".to_string(),
+            ))
+        }
+    }
+}
+
+async fn wait_for_job_terminal_yielding(
+    service: &DataArchiveService,
+    job_id: &str,
+    expected_state: &str,
+) -> DataArchiveJobStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = service.get_status(job_id).expect("job status");
+        if matches!(
+            status.state.as_str(),
+            DATA_ARCHIVE_STATE_COMPLETED | DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED
+        ) {
+            assert_eq!(status.state, expected_state);
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {job_id} did not reach terminal state {expected_state}, last status: {status:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_data_archive_service_cancels_active_background_jobs_and_releases_lock() {
+    // 1. Active `start_user_backup_export`: background task must hold only `Weak` registry refs
+    //    so dropping the last external `DataArchiveService` immediately runs `DataArchiveJobRegistry::drop`.
+    let export_jobs = Arc::new(DataArchiveJobRegistry::new());
+    let export_jobs_weak = Arc::downgrade(&export_jobs);
+    let export_hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let export_maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            export_hook.clone(),
+        ),
+    );
+    let (export_executor, export_started_rx, export_finished_rx) =
+        DeterministicCancelWaitExecutor::new(export_hook.lock.clone());
+    let export_executor = Arc::new(export_executor);
+    let export_files = Arc::new(UserBackupFiles {
+        target_output_path: PathBuf::from("/tmp/.drop-service-user-backup.zip"),
+        file_name: "alice-drop-service.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let export_service = DataArchiveService::new(
+        export_maintenance,
+        export_jobs,
+        tokio::runtime::Handle::current(),
+        export_executor.clone(),
+        export_files,
+        TestReconciler::unused(),
+    );
+
+    let _export_job_id = export_service
+        .start_user_backup_export("alice".to_string(), false)
+        .expect("start user backup export");
+    tokio::time::timeout(Duration::from_secs(5), export_started_rx)
+        .await
+        .expect("export executor must enter blocking execution")
+        .expect("export started signal");
+    assert!(
+        export_executor
+            .lock_held_on_entry
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(export_hook.lock.try_read().is_err());
+    assert_eq!(
+        export_jobs_weak.strong_count(),
+        1,
+        "spawned export task must not hold a strong Arc<DataArchiveJobRegistry>"
+    );
+
+    drop(export_service);
+    assert!(
+        export_jobs_weak.upgrade().is_none(),
+        "dropping DataArchiveService must immediately drop DataArchiveJobRegistry"
+    );
+
+    let export_cancelled = tokio::time::timeout(Duration::from_secs(5), export_finished_rx)
+        .await
+        .expect("export executor must unblock promptly after service drop")
+        .expect("export finished signal");
+    assert!(
+        export_cancelled,
+        "dropping DataArchiveService must flip is_cancelled() to true"
+    );
+    let _export_lock_guard = tokio::time::timeout(Duration::from_secs(5), export_hook.lock.read())
+        .await
+        .expect("maintenance lock must be released promptly after export cancel");
+    drop(_export_lock_guard);
+
+    // 2. Active `start_import`: same registry drop cancellation + workspace cleanup without panic.
+    let import_jobs = Arc::new(DataArchiveJobRegistry::new());
+    let import_jobs_weak = Arc::downgrade(&import_jobs);
+    let import_hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let import_maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            import_hook.clone(),
+        ),
+    );
+    let (import_executor, import_started_rx, import_finished_rx) =
+        DeterministicCancelWaitExecutor::new(import_hook.lock.clone());
+    let import_executor = Arc::new(import_executor);
+    let workspace_root = PathBuf::from("/tmp/tauritavern-drop-service-import-workspace");
+    let import_files = Arc::new(RecordingFiles::with_import(ImportArchiveExecutionRequest {
+        data_root: PathBuf::from("/tmp/tauritavern-drop-service-data-root"),
+        archive_path: PathBuf::from("/tmp/drop-service-import.archive"),
+        workspace_root: workspace_root.clone(),
+    }));
+    let import_service = DataArchiveService::new(
+        import_maintenance,
+        import_jobs,
+        tokio::runtime::Handle::current(),
+        import_executor.clone(),
+        import_files.clone(),
+        TestReconciler::unused(),
+    );
+
+    let _import_job_id = import_service
+        .start_import(Path::new("/tmp/source-drop-service.archive"), true)
+        .expect("start import");
+    tokio::time::timeout(Duration::from_secs(5), import_started_rx)
+        .await
+        .expect("import executor must enter blocking execution")
+        .expect("import started signal");
+    assert!(
+        import_executor
+            .lock_held_on_entry
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(import_hook.lock.try_read().is_err());
+    assert_eq!(
+        import_jobs_weak.strong_count(),
+        1,
+        "spawned import task must not hold a strong Arc<DataArchiveJobRegistry>"
+    );
+
+    drop(import_service);
+    assert!(
+        import_jobs_weak.upgrade().is_none(),
+        "dropping DataArchiveService must immediately drop DataArchiveJobRegistry for import"
+    );
+
+    let import_cancelled = tokio::time::timeout(Duration::from_secs(5), import_finished_rx)
+        .await
+        .expect("import executor must unblock promptly after service drop")
+        .expect("import finished signal");
+    assert!(
+        import_cancelled,
+        "dropping DataArchiveService must flip is_cancelled() to true for import"
+    );
+    let _import_lock_guard = tokio::time::timeout(Duration::from_secs(5), import_hook.lock.read())
+        .await
+        .expect("maintenance lock must be released promptly after import cancel");
+    drop(_import_lock_guard);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        import_files.cleanup_finished.notified(),
+    )
+    .await
+    .expect("import workspace cleanup must still finish cleanly after registry drop");
+    assert_eq!(
+        *import_files.cleaned_directories.lock().unwrap(),
+        vec![workspace_root]
+    );
+}
+
+#[tokio::test]
+async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flight_and_rejects_import()
+ {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let unrelated_path = PathBuf::from("/tmp/unrelated-completed-export.zip");
+    let unrelated_job = Arc::new(DataArchiveJobHandle::new_export(
+        "unrelated-export",
+        unrelated_path.clone(),
+    ));
+    assert!(
+        unrelated_job
+            .try_complete_export("unrelated.zip".to_string(), unrelated_path.clone())
+            .expect("complete unrelated export")
+    );
+    jobs.insert("unrelated-export", unrelated_job)
+        .expect("insert unrelated export");
+
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let running_path = PathBuf::from("/tmp/running-discard-export.zip");
+    let files = Arc::new(UserBackupFiles {
+        target_output_path: running_path.clone(),
+        file_name: "running-discard.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (executor, started_rx, finished_rx) =
+        DeterministicCancelWaitExecutor::new(hook.lock.clone());
+    let executor = Arc::new(executor);
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor.clone(),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    // 1. Discarding a RUNNING export job cancels it, releases maintenance lock & protected path,
+    //    and leaves unrelated export files untouched.
+    let running_job_id = service
+        .start_user_backup_export("alice".to_string(), false)
+        .expect("start running user backup export");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("running export should enter executor")
+        .expect("started signal");
+    assert!(hook.lock.try_read().is_err());
+    let protected_while_running = jobs.protected_export_artifact_paths().unwrap();
+    assert!(protected_while_running.contains(&running_path));
+    assert!(protected_while_running.contains(&unrelated_path));
+
+    service
+        .discard_export_job(&running_job_id)
+        .expect("discard running export");
+
+    let running_cancelled = tokio::time::timeout(Duration::from_secs(5), finished_rx)
+        .await
+        .expect("running export must exit after discard")
+        .expect("finished signal");
+    assert!(
+        running_cancelled,
+        "discard_export_job while running must flip is_cancelled() to true"
+    );
+    let _lock_guard = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+        .await
+        .expect("maintenance lock must be released after discarding running export");
+    drop(_lock_guard);
+
+    let running_status =
+        wait_for_job_terminal_yielding(&service, &running_job_id, DATA_ARCHIVE_STATE_CANCELLED)
+            .await;
+    assert!(running_status.result.is_none());
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "running discard must not call cleanup_export on unrelated files"
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![unrelated_path.clone()]
+    );
+
+    // 2. Discarding a COMPLETED + AVAILABLE export atomically marks DISPOSED, cleans ONLY its
+    //    own archive, drops it from protected paths, and makes it evictable.
+    //    (Note: `running_job_id` is already 1 evictable cancelled job, so fill up to the cap.)
+    for idx in 0..(MAX_RETAINED_TERMINAL_JOBS - 1) {
+        let id = format!("older-evict-{idx:03}");
+        let job = Arc::new(DataArchiveJobHandle::new(&id, DATA_ARCHIVE_KIND_IMPORT));
+        job.mark_completed_import(vec!["alice".to_string()], "alice".to_string())
+            .expect("complete import");
+        jobs.insert(&id, job).expect("insert evictable job");
+    }
+    let completed_path = PathBuf::from("/tmp/completed-discard-export.zip");
+    let completed_job = Arc::new(DataArchiveJobHandle::new_export(
+        "completed-discard",
+        completed_path.clone(),
+    ));
+    assert!(
+        completed_job
+            .try_complete_export("completed-discard.zip".to_string(), completed_path.clone())
+            .expect("complete export")
+    );
+    jobs.insert("completed-discard", completed_job)
+        .expect("insert completed export");
+
+    assert!(
+        service.get_status(&running_job_id).is_ok(),
+        "oldest evictable job should remain before completed export becomes evictable"
+    );
+    let protected_before_discard = jobs.protected_export_artifact_paths().unwrap();
+    assert!(protected_before_discard.contains(&completed_path));
+    assert!(protected_before_discard.contains(&unrelated_path));
+
+    service
+        .discard_export_job("completed-discard")
+        .expect("discard completed export");
+
+    let discarded_status = service
+        .get_status("completed-discard")
+        .expect("just-disposed export stays retained with newest seq");
+    assert_eq!(discarded_status.state, DATA_ARCHIVE_STATE_COMPLETED);
+    assert_eq!(
+        discarded_status
+            .result
+            .as_ref()
+            .and_then(|r| r.artifact_state.as_deref()),
+        Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
+    );
+    assert_eq!(
+        *files.cleaned_exports.lock().unwrap(),
+        vec![completed_path],
+        "discard_export_job must clean ONLY the discarded job's archive"
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![unrelated_path.clone()],
+        "discarded completed export must leave protected paths without affecting other exports"
+    );
+    assert!(service.claim_export_artifact("completed-discard").is_err());
+    assert!(
+        matches!(
+            service.get_status(&running_job_id),
+            Err(DomainError::NotFound(_))
+        ),
+        "discard_export_job must make the disposed export evictable and prune oldest terminal job"
+    );
+
+    // Repeating discard on an already-disposed export is an idempotent no-op.
+    service
+        .discard_export_job("completed-discard")
+        .expect("idempotent discard on disposed export");
+    assert_eq!(files.cleaned_exports.lock().unwrap().len(), 1);
+
+    // Filling `MAX_RETAINED_TERMINAL_JOBS` newer evictable jobs must evict `completed-discard`
+    // while keeping `unrelated-export` (still AVAILABLE) protected and retained.
+    for idx in 0..MAX_RETAINED_TERMINAL_JOBS {
+        let id = format!("newer-evict-{idx:03}");
+        let job = Arc::new(DataArchiveJobHandle::new_export(
+            &id,
+            PathBuf::from(format!("/tmp/newer-failed-{idx}.zip")),
+        ));
+        job.mark_failed("failed").expect("mark failed");
+        jobs.insert(&id, job).expect("insert newer failed job");
+    }
+    assert!(
+        matches!(
+            service.get_status("completed-discard"),
+            Err(DomainError::NotFound(_))
+        ),
+        "disposed export job must be evictable by prune_evictable_terminal_jobs()"
+    );
+    assert!(service.get_status("unrelated-export").is_ok());
+
+    // 3. Discarding while delivery is ALREADY in flight (`claim_export_artifact` already claimed
+    //    the path) must NOT call `cleanup_export`, must NOT flip to DISPOSED, and must NOT drop
+    //    protection until `finish_export_delivery` completes.
+    let claimed = service
+        .claim_export_artifact("unrelated-export")
+        .expect("claim unrelated export for in-flight delivery");
+    assert_eq!(claimed.archive_path, unrelated_path);
+    files.cleaned_exports.lock().unwrap().clear();
+
+    service
+        .discard_export_job("unrelated-export")
+        .expect("discard during in-flight delivery is a safe no-op");
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "discard_export_job must not clean up an already-claimed in-flight delivery"
+    );
+    assert_eq!(
+        service
+            .get_status("unrelated-export")
+            .expect("in-flight export remains available")
+            .result
+            .as_ref()
+            .and_then(|r| r.artifact_state.as_deref()),
+        Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE)
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![unrelated_path]
+    );
+    service
+        .finish_export_delivery("unrelated-export")
+        .expect("finish in-flight delivery");
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+
+    // 4. Rejects non-export (import) jobs without mutating them, and returns NotFound for unknown IDs.
+    let import_job = Arc::new(DataArchiveJobHandle::new(
+        "import-job",
+        DATA_ARCHIVE_KIND_IMPORT,
+    ));
+    import_job
+        .mark_running("extracting", "Importing")
+        .expect("mark import running");
+    jobs.insert("import-job", import_job.clone())
+        .expect("insert import job");
+
+    let non_export_err = service
+        .discard_export_job("import-job")
+        .expect_err("discard_export_job must reject import jobs");
+    assert!(
+        matches!(
+            non_export_err,
+            DomainError::InvalidData(ref msg) if msg.contains("Job is not an export job: import-job")
+        ),
+        "unexpected error for import job: {non_export_err:?}"
+    );
+    assert!(!import_job.is_cancel_requested());
+    assert_eq!(
+        service.get_status("import-job").unwrap().state,
+        DATA_ARCHIVE_STATE_RUNNING
+    );
+    assert!(matches!(
+        service.discard_export_job("missing-export-job"),
+        Err(DomainError::NotFound(_))
+    ));
 }

@@ -6,6 +6,7 @@ import { createHostInvokePolicies } from '../src/tauri/main/kernel/invokes/invok
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
 import {
     cancelDataArchiveJob,
+    discardExportDataArchive,
     exportUserBackupArchive,
     getDataArchiveJobStatus,
     saveExportDataArchive,
@@ -150,6 +151,9 @@ test('archive-export IPC supports cancellable user backup job lifecycle wrappers
         if (command === 'cancel_data_archive_job') {
             return undefined;
         }
+        if (command === 'discard_export_data_archive') {
+            return undefined;
+        }
         if (command === 'save_export_data_archive') {
             return { delivered: args.job_id === 'backup-job-7' };
         }
@@ -166,6 +170,10 @@ test('archive-export IPC supports cancellable user backup job lifecycle wrappers
     );
     await assert.rejects(
         () => cancelDataArchiveJob('', invokeFn),
+        (err) => err?.status === 400 && /job id is required/i.test(err?.message),
+    );
+    await assert.rejects(
+        () => discardExportDataArchive('   ', invokeFn),
         (err) => err?.status === 400 && /job id is required/i.test(err?.message),
     );
     await assert.rejects(
@@ -209,4 +217,7 @@ test('archive-export IPC supports cancellable user backup job lifecycle wrappers
     const notDelivered = await saveExportDataArchive('other-job', invokeFn);
     assert.deepEqual(notDelivered, { delivered: false });
     assert.deepEqual(calls[5], { command: 'save_export_data_archive', args: { job_id: 'other-job' } });
+
+    await discardExportDataArchive('  backup-job-7  ', invokeFn);
+    assert.deepEqual(calls[6], { command: 'discard_export_data_archive', args: { job_id: 'backup-job-7' } });
 });

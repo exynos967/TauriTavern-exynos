@@ -138,6 +138,18 @@ export async function cancelDataArchiveJob(jobId, invokeFn = hostInvoke) {
 }
 
 /**
+ * Explicitly abandons an export job whose consumer is exiting without claiming delivery
+ * (cancels an active job, or disposes and removes an already-completed unclaimed archive).
+ * @param {string} jobId
+ * @param {(command: string, args?: Record<string, any>) => Promise<any>} [invokeFn=hostInvoke]
+ * @returns {Promise<void>}
+ */
+export async function discardExportDataArchive(jobId, invokeFn = hostInvoke) {
+    const normalizedJobId = normalizeArchiveJobId(jobId);
+    await invokeFn('discard_export_data_archive', { job_id: normalizedJobId });
+}
+
+/**
  * Saves/delivers the completed archive artifact for an export job.
  * @param {string} jobId
  * @param {(command: string, args?: Record<string, any>) => Promise<any>} [invokeFn=hostInvoke]
