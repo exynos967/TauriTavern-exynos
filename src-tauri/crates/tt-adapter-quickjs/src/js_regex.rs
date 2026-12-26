@@ -1,6 +1,5 @@
-//! QuickJS-backed ECMAScript `RegExp` fallback for SillyTavern regex scripts that use valid JS
-//! features unsupported by Rust `regex` / `fancy-regex` (such as variable-length lookbehinds with
-//! nested lookaheads common in MVU variable-update scripts).
+//! Bounded ECMAScript fallback for unsupported SillyTavern regex patterns and
+//! matches that exceed the native backtracking budget.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -531,6 +530,39 @@ mod tests {
             max_depth: None,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn retries_backtrack_limit_from_the_original_input_with_js_flags_and_captures() {
+        let fallback = QuickJsRegexFallback::new();
+        let input = format!("前<OK>\n{}\n<ok>后", "a".repeat(17));
+        let mut script = make_script(r"/(<ok>)|^(?:a(?=a)|a)+b/gim", "[$1]");
+        script.trim_strings = vec!["<".into(), ">".into()];
+        let result = run_regex_script_with_fallback(&script, &input, None, Some(&fallback))
+            .expect("a late backtracking failure must not abort the whole prompt");
+        assert_eq!(result, format!("前[OK]\n{}\n[ok]后", "a".repeat(17)));
+
+        let strip = make_script(r"/^(?:a(?=a)|a)+b|<ok>/im", "");
+        let input = format!("{}\n<OK><ok>后", "a".repeat(17));
+        let result = run_regex_script_with_fallback(&strip, &input, None, Some(&fallback))
+            .expect("non-global replacement");
+        assert_eq!(result, format!("{}\n<ok>后", "a".repeat(17)));
+    }
+
+    #[test]
+    fn backtrack_retry_stays_bounded_and_identifies_the_failing_script() {
+        let fallback = QuickJsRegexFallback::with_timeout(Duration::from_millis(40));
+        let script = make_script("/^(?:a(?=a)|a)+b/", "x");
+        let input = format!("{} private message", "a".repeat(32));
+        let error = run_regex_script_with_fallback(&script, &input, None, Some(&fallback))
+            .expect_err("a slow retry must not silently skip the script");
+        let DomainError::InvalidData(detail) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(detail.contains("timed out"), "{detail}");
+        assert!(detail.contains(&script.script_name));
+        assert!(!detail.contains("private message"));
+        assert!(!detail.contains(&script.find_regex));
     }
 
     #[test]

@@ -192,9 +192,7 @@ pub struct JsRegexMatch {
     pub named_groups: HashMap<String, String>,
 }
 
-/// Fallback ECMAScript regex engine invoked only when `regex` and `fancy-regex` cannot compile
-/// a valid JavaScript pattern (e.g. variable-length lookbehinds with nested lookaheads used by
-/// SillyTavern MVU / community regex scripts).
+/// Bounded ECMAScript engine for unsupported patterns and native backtrack-limit failures.
 pub trait JsRegexFallback: Send + Sync {
     fn validate(&self, pattern: &str, flags: &str) -> Result<(), DomainError>;
 
@@ -579,8 +577,7 @@ pub fn run_regex_script(
     run_regex_script_with_fallback(script, input, macros, None)
 }
 
-/// Applies a single regex script to `input`, using `js_fallback` only for valid ECMAScript
-/// patterns unsupported by Rust `regex` / `fancy-regex`.
+/// Applies a single regex script to `input` with an optional ECMAScript fallback.
 pub fn run_regex_script_with_fallback(
     script: &RegexScript,
     input: &str,
@@ -635,7 +632,18 @@ fn run_regex_script_cow<'a>(
         resolved_trims.push(render_macro_readonly(macros, trim)?);
     }
 
-    match compiled.as_ref() {
+    let apply_js = |engine: &dyn JsRegexFallback, pattern: &str, flags: &str| {
+        apply_js_fallback_regex(
+            engine,
+            pattern,
+            flags,
+            input,
+            &script.replace_string,
+            &resolved_trims,
+            macros,
+        )
+    };
+    let result = match compiled.as_ref() {
         CompiledRegex::Standard(re) => apply_standard_regex(
             re,
             input,
@@ -644,31 +652,53 @@ fn run_regex_script_cow<'a>(
             global,
             macros,
         ),
-        CompiledRegex::Fancy(re) => apply_fancy_regex(
+        CompiledRegex::Fancy(re) => match apply_fancy_regex(
             re,
             input,
             &script.replace_string,
             &resolved_trims,
             global,
             macros,
-        ),
+        ) {
+            Ok(output) => Ok(output),
+            Err(FancyApplyError::Replacement(err)) => Err(err),
+            Err(FancyApplyError::Match(err)) => match (err, js_fallback) {
+                (
+                    fancy_regex::Error::RuntimeError(
+                        fancy_regex::RuntimeError::BacktrackLimitExceeded,
+                    ),
+                    Some(engine),
+                ) => {
+                    // A global search may have replaced earlier matches. Discard that
+                    // partial output and retry this script (not the pipeline) exactly once.
+                    let parsed = parse_regex_literal(&resolved_find);
+                    apply_js(engine, &parsed.raw_js_pattern, &parsed.js_flags)
+                }
+                (err, _) => Err(DomainError::InvalidData(format!(
+                    "Regex execution failed: {err}"
+                ))),
+            },
+        },
         CompiledRegex::JsFallback { pattern, flags } => {
             let Some(engine) = js_fallback else {
                 return Err(DomainError::InvalidData(format!(
                     "Regex pattern `{pattern}` requires JS regex fallback engine"
                 )));
             };
-            apply_js_fallback_regex(
-                engine,
-                pattern,
-                flags,
-                input,
-                &script.replace_string,
-                &resolved_trims,
-                macros,
-            )
+            apply_js(engine, pattern, flags)
         }
-    }
+    };
+    result.map_err(|err| match err {
+        DomainError::InvalidData(detail) => {
+            let name = if script.script_name.trim().is_empty() {
+                &script.id
+            } else {
+                &script.script_name
+            };
+            DomainError::InvalidData(format!("Regex script {name:?}: {detail}"))
+        }
+        other => other,
+    })
 }
 
 /// Substitutes macros inside a pattern while escaping only the substituted macro values.
@@ -770,6 +800,14 @@ fn apply_standard_regex<'a>(
     Ok(Cow::Owned(out))
 }
 
+#[derive(Debug, thiserror::Error)]
+enum FancyApplyError {
+    #[error(transparent)]
+    Match(#[from] fancy_regex::Error),
+    #[error(transparent)]
+    Replacement(#[from] DomainError),
+}
+
 fn apply_fancy_regex<'a>(
     re: &FancyRegex,
     input: &'a str,
@@ -777,14 +815,10 @@ fn apply_fancy_regex<'a>(
     trim_strings: &[String],
     global: bool,
     macros: Option<&MacroEngine>,
-) -> Result<Cow<'a, str>, DomainError> {
+) -> Result<Cow<'a, str>, FancyApplyError> {
     let normalized = replace_match_placeholder(template);
     if !normalized.contains('$') {
-        let first_match = re.find_from_pos(input, 0).map_err(|err| {
-            DomainError::InvalidData(format!(
-                "Regex execution failed (possible backtracking): {err}"
-            ))
-        })?;
+        let first_match = re.find_from_pos(input, 0)?;
         let Some(mut match_opt) = first_match.map(Some) else {
             return Ok(Cow::Borrowed(input));
         };
@@ -800,7 +834,8 @@ fn apply_fancy_regex<'a>(
             if out.len() > MAX_REGEX_OUTPUT_BYTES {
                 return Err(DomainError::InvalidData(
                     "Regex replacement output exceeded 4 MiB safety cap".to_string(),
-                ));
+                )
+                .into());
             }
             last_end = m.end();
             if !global {
@@ -818,21 +853,13 @@ fn apply_fancy_regex<'a>(
             if search_from > input.len() {
                 break;
             }
-            match_opt = re.find_from_pos(input, search_from).map_err(|err| {
-                DomainError::InvalidData(format!(
-                    "Regex execution failed (possible backtracking): {err}"
-                ))
-            })?;
+            match_opt = re.find_from_pos(input, search_from)?;
         }
         out.push_str(&input[last_end..]);
         return Ok(Cow::Owned(out));
     }
 
-    let first_caps = re.captures_from_pos(input, 0).map_err(|err| {
-        DomainError::InvalidData(format!(
-            "Regex execution failed (possible backtracking): {err}"
-        ))
-    })?;
+    let first_caps = re.captures_from_pos(input, 0)?;
     let Some(mut caps_opt) = first_caps.map(Some) else {
         return Ok(Cow::Borrowed(input));
     };
@@ -856,7 +883,8 @@ fn apply_fancy_regex<'a>(
         if out.len() > MAX_REGEX_OUTPUT_BYTES {
             return Err(DomainError::InvalidData(
                 "Regex replacement output exceeded 4 MiB safety cap".to_string(),
-            ));
+            )
+            .into());
         }
         last_end = m.end();
         if !global {
@@ -874,11 +902,7 @@ fn apply_fancy_regex<'a>(
         if search_from > input.len() {
             break;
         }
-        caps_opt = re.captures_from_pos(input, search_from).map_err(|err| {
-            DomainError::InvalidData(format!(
-                "Regex execution failed (possible backtracking): {err}"
-            ))
-        })?;
+        caps_opt = re.captures_from_pos(input, search_from)?;
     }
 
     out.push_str(&input[last_end..]);
@@ -955,8 +979,7 @@ pub fn apply_regex_scripts(
     apply_regex_scripts_with_fallback(scripts, input, options, macros, None)
 }
 
-/// Applies an ordered list of regex scripts (Global -> Preset -> Scoped) to `input`, using
-/// `js_fallback` for valid ECMAScript patterns unsupported by Rust `regex` / `fancy-regex`.
+/// Applies ordered regex scripts (Global -> Preset -> Scoped) with an optional ECMAScript fallback.
 pub fn apply_regex_scripts_with_fallback(
     scripts: &[RegexScript],
     input: &str,
