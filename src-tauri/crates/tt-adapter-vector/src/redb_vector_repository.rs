@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use tt_domain::errors::DomainError;
 use tt_ports::database::PrimaryStorageMaintenance;
@@ -34,7 +34,7 @@ pub struct RedbVectorStore {
     database_path: PathBuf,
     cache_size_bytes: usize,
     maintenance: Arc<RwLock<()>>,
-    database: AsyncMutex<Option<Arc<Database>>>,
+    database: Arc<AsyncMutex<Option<Arc<Database>>>>,
 }
 
 impl RedbVectorStore {
@@ -47,7 +47,7 @@ impl RedbVectorStore {
             database_path,
             cache_size_bytes,
             maintenance: Arc::new(RwLock::new(())),
-            database: AsyncMutex::new(None),
+            database: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -56,12 +56,27 @@ impl RedbVectorStore {
     /// Sync or Archive operations can safely read or replace `vectors-v2.redb`
     /// without file-lock failures on Windows or stale unlinked inodes on Unix.
     ///
+    /// When a live handle must be closed on the blocking pool, the exclusive write
+    /// guard is moved into that blocking task so dropping/cancelling the outer
+    /// future cannot release the lock before `redb::Database` finishes closing.
+    ///
     /// Subsequent vector operations transparently reopen the database after the
     /// returned guard is dropped.
     pub async fn prepare_maintenance_async(
         &self,
         non_blocking: bool,
     ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        self.prepare_maintenance_inner(non_blocking, drop).await
+    }
+
+    async fn prepare_maintenance_inner<F>(
+        &self,
+        non_blocking: bool,
+        close_database: F,
+    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError>
+    where
+        F: FnOnce(Arc<Database>) + Send + 'static,
+    {
         let guard = if non_blocking {
             self.maintenance.clone().try_write_owned().map_err(|_| {
                 DomainError::InvalidData(
@@ -74,13 +89,14 @@ impl RedbVectorStore {
 
         let previous = self.database.lock().await.take();
         if let Some(database) = previous {
-            tokio::task::spawn_blocking(move || drop(database))
-                .await
-                .map_err(|error| {
-                    DomainError::InternalError(format!(
-                        "Vector database close task failed: {error}"
-                    ))
-                })?;
+            return tokio::task::spawn_blocking(move || {
+                close_database(database);
+                guard
+            })
+            .await
+            .map_err(|error| {
+                DomainError::InternalError(format!("Vector database close task failed: {error}"))
+            });
         }
         Ok(guard)
     }
@@ -125,10 +141,11 @@ impl RedbVectorStore {
         let marker_key = format!("legacy_file_migrated:{namespace}:{file_name}");
         let suppressed_key = legacy_migration_suppressed_key(&namespace);
         let maint_guard = self.maintenance.clone().read_owned().await;
-        let database = self.database().await?;
+        let (database, maint_guard) = self.database_with_guard(maint_guard).await?;
 
         tokio::task::spawn_blocking(move || {
             let _maint_guard = maint_guard;
+            let database = database;
             {
                 let read_tx = database
                     .begin_read()
@@ -176,14 +193,20 @@ impl RedbVectorStore {
         })?
     }
 
-    async fn database(&self) -> Result<Arc<Database>, DomainError> {
-        let mut slot = self.database.lock().await;
+    async fn database_with_guard(
+        &self,
+        maint_guard: OwnedRwLockReadGuard<()>,
+    ) -> Result<(Arc<Database>, OwnedRwLockReadGuard<()>), DomainError> {
+        let slot = self.database.clone().lock_owned().await;
         if let Some(existing) = slot.as_ref() {
-            return Ok(Arc::clone(existing));
+            let opened = Arc::clone(existing);
+            drop(slot);
+            return Ok((opened, maint_guard));
         }
         let database_path = self.database_path.clone();
         let cache_size_bytes = self.cache_size_bytes;
-        let opened = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            let mut slot = slot;
             if let Some(parent) = database_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|error| storage_error("create vector storage directory", error))?;
@@ -241,16 +264,17 @@ impl RedbVectorStore {
                 })?;
             }
 
-            Ok::<Arc<Database>, DomainError>(Arc::new(database))
+            let opened = Arc::new(database);
+            *slot = Some(Arc::clone(&opened));
+            drop(slot);
+            Ok::<(Arc<Database>, OwnedRwLockReadGuard<()>), DomainError>((opened, maint_guard))
         })
         .await
         .map_err(|error| {
             DomainError::InternalError(format!(
                 "Vector database initialization task failed: {error}"
             ))
-        })??;
-        *slot = Some(Arc::clone(&opened));
-        Ok(opened)
+        })?
     }
 
     async fn run_blocking<T, F>(&self, operation: F) -> Result<T, DomainError>
@@ -259,7 +283,7 @@ impl RedbVectorStore {
         F: FnOnce(Arc<Database>) -> Result<T, DomainError> + Send + 'static,
     {
         let maint_guard = self.maintenance.clone().read_owned().await;
-        let database = self.database().await?;
+        let (database, maint_guard) = self.database_with_guard(maint_guard).await?;
         tokio::task::spawn_blocking(move || {
             let _maint_guard = maint_guard;
             operation(database)
@@ -1827,5 +1851,163 @@ mod tests {
         let mut persisted = reopened.list_hashes(&scope).await.unwrap();
         persisted.sort();
         assert_eq!(persisted, vec![200, 300]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_maintenance_keeps_exclusive_lock_until_blocking_close_completes() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let repo = store.namespaced("st_vectors");
+        let scope = VectorScope {
+            collection_id: "cancel-safety-close".to_string(),
+            source: "local".to_string(),
+            profile: "bge-small".to_string(),
+        };
+
+        repo.upsert(&scope, vec![record(42, "seeded-vector", vec![1.0, 0.0])])
+            .await
+            .expect("seed vector record");
+        assert!(store.database.lock().await.is_some());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+
+        // Cancel after `take()` while the real `redb::Database` is still open inside `spawn_blocking`.
+        {
+            let mut cancelable = Box::pin(store.prepare_maintenance_inner(false, move |db| {
+                started_tx.send(()).expect("signal close started");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("receive close release");
+                drop(db);
+                closed_tx.send(()).expect("signal close completed");
+            }));
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    res = started_rx => res.expect("started channel open"),
+                    res = &mut cancelable => {
+                        panic!("prepare_maintenance_inner unexpectedly completed before release: {res:?}");
+                    }
+                }
+            })
+            .await
+            .expect("blocking close task must start promptly");
+            // Dropping `cancelable` here simulates `tokio::select!` cancellation mid-close.
+        }
+
+        // While `drop(db)` is still blocked, the exclusive maintenance lock MUST remain held.
+        assert!(store.database.lock().await.is_none());
+        assert!(store.maintenance.try_read().is_err());
+        assert!(store.maintenance.try_write().is_err());
+
+        let busy_maint = store
+            .prepare_maintenance(true, true)
+            .await
+            .expect_err("non-blocking maintenance must fail with busy while close is in-flight");
+        assert!(
+            matches!(busy_maint, DomainError::InvalidData(_))
+                && busy_maint.to_string().contains("busy"),
+            "expected busy InvalidData error, got: {busy_maint}"
+        );
+
+        let busy_sync = store
+            .prepare_sync_maintenance(true)
+            .await
+            .expect_err("sync maintenance must fail with busy while close is in-flight");
+        assert!(
+            matches!(busy_sync, DomainError::InvalidData(_))
+                && busy_sync.to_string().contains("busy"),
+            "expected busy InvalidData error, got: {busy_sync}"
+        );
+
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        let mut waiting_maint = Box::pin(store.prepare_maintenance(true, false));
+        assert!(
+            waiting_maint.as_mut().poll(&mut noop_cx).is_pending(),
+            "blocking maintenance must stay pending until cancelled close completes"
+        );
+
+        let mut waiting_read = Box::pin(repo.list_hashes(&scope));
+        assert!(
+            waiting_read.as_mut().poll(&mut noop_cx).is_pending(),
+            "vector read must stay pending and must not reopen still-closing redb"
+        );
+
+        // Release the blocking close task and wait until `redb::Database` has finished dropping.
+        release_tx.send(()).expect("release close task");
+        tokio::time::timeout(Duration::from_secs(5), closed_rx)
+            .await
+            .expect("blocking close task must finish")
+            .expect("closed channel open");
+
+        // Waiting maintenance acquires cleanly once the cancelled close releases the lock.
+        let next_guard = tokio::time::timeout(Duration::from_secs(5), waiting_maint)
+            .await
+            .expect("waiting maintenance must acquire after cancelled close completes")
+            .expect("waiting maintenance succeeds");
+        assert!(store.database.lock().await.is_none());
+        drop(next_guard);
+
+        // Waiting vector read now reopens `vectors-v2.redb` cleanly and observes the seeded hash.
+        let hashes = tokio::time::timeout(Duration::from_secs(5), waiting_read)
+            .await
+            .expect("waiting vector read must complete after maintenance drops")
+            .expect("list_hashes succeeds after reopen");
+        assert_eq!(hashes, vec![42]);
+        assert!(store.database.lock().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_maintenance_before_lock_acquisition_preserves_live_database_handle() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let repo = store.namespaced("st_vectors");
+        let scope = VectorScope {
+            collection_id: "cancel-before-lock".to_string(),
+            source: "local".to_string(),
+            profile: "bge-small".to_string(),
+        };
+
+        repo.upsert(&scope, vec![record(7, "active-vector", vec![1.0, 0.0])])
+            .await
+            .expect("seed vector record");
+        assert!(store.database.lock().await.is_some());
+
+        let read_guard = store.maintenance.clone().read_owned().await;
+
+        {
+            let mut pending_maint = Box::pin(store.prepare_maintenance(true, false));
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(
+                pending_maint.as_mut().poll(&mut noop_cx).is_pending(),
+                "blocking maintenance must wait while read guard is held"
+            );
+            // Drop (cancel) before lock acquisition.
+        }
+
+        // Live DB handle must remain untouched while reader is still active.
+        assert!(store.database.lock().await.is_some());
+
+        // Dropping the reader must leave the maintenance lock unwedged.
+        drop(read_guard);
+        let guard = store
+            .prepare_maintenance(true, true)
+            .await
+            .expect("maintenance lock must not be wedged after cancelling blocked waiter");
+        assert!(store.database.lock().await.is_none());
+        drop(guard);
+
+        assert_eq!(repo.list_hashes(&scope).await.unwrap(), vec![7]);
     }
 }

@@ -3583,26 +3583,23 @@ async fn shutdown_discard_exports_waits_for_in_flight_background_reload_cleanup_
 
     // 2. Normal shutdown starts while background deletion is still blocked: it MUST wait and
     //    must NOT return before physical deletion finishes.
-    let (shutdown_entered_tx, shutdown_entered_rx) = mpsc::channel();
+    let (wait_entered_tx, wait_entered_rx) = mpsc::channel();
     let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
     let shutdown_service = Arc::clone(&service);
     let shutdown_thread = std::thread::spawn(move || {
-        let _ = shutdown_entered_tx.send(());
-        shutdown_service.shutdown_discard_exports();
+        shutdown_service.shutdown_discard_exports_with_wait_hook(move || {
+            let _ = wait_entered_tx.send(());
+        });
         let _ = shutdown_done_tx.send(());
     });
-    shutdown_entered_rx
+    wait_entered_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("shutdown thread started");
-    // Give the shutdown thread scheduling turns without sleep; it must remain blocked on Condvar.
-    for _ in 0..32 {
-        std::thread::yield_now();
-    }
+        .expect("shutdown_discard_exports must enter Condvar::wait_while for unfinished cleanup");
+    assert!(!deleted.load(Ordering::Acquire));
     assert!(
         matches!(shutdown_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "shutdown_discard_exports must not return before in-flight background deletion finishes"
     );
-    assert!(!deleted.load(Ordering::Acquire));
 
     // 3. Release blocked deletion -> shutdown completes promptly only after deletion succeeded.
     release_tx
@@ -3679,20 +3676,24 @@ async fn shutdown_discard_exports_waits_for_in_flight_background_reload_cleanup_
         "background deletion has not even been submitted yet"
     );
 
-    let (handoff_shutdown_entered_tx, handoff_shutdown_entered_rx) = mpsc::channel();
+    let (handoff_wait_entered_tx, handoff_wait_entered_rx) = mpsc::channel();
     let (handoff_shutdown_done_tx, handoff_shutdown_done_rx) = mpsc::channel();
     let handoff_shutdown_service = Arc::clone(&service);
     let handoff_shutdown_thread = std::thread::spawn(move || {
-        let _ = handoff_shutdown_entered_tx.send(());
-        handoff_shutdown_service.shutdown_discard_exports();
+        handoff_shutdown_service.shutdown_discard_exports_with_wait_hook(move || {
+            let _ = handoff_wait_entered_tx.send(());
+        });
         let _ = handoff_shutdown_done_tx.send(());
     });
-    handoff_shutdown_entered_rx
+    handoff_wait_entered_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("handoff shutdown thread started");
-    for _ in 0..32 {
-        std::thread::yield_now();
-    }
+        .expect(
+            "shutdown_discard_exports must enter Condvar::wait_while during pre-spawn handoff window",
+        );
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "background deletion has still not run while handoff is paused"
+    );
     assert!(
         matches!(
             handoff_shutdown_done_rx.try_recv(),
@@ -3718,4 +3719,806 @@ async fn shutdown_discard_exports_waits_for_in_flight_background_reload_cleanup_
         vec![handoff_path],
         "handoff path must be physically deleted before shutdown_discard_exports returns"
     );
+}
+
+#[tokio::test]
+async fn shutdown_discard_exports_waits_for_in_flight_explicit_discard_export_job_and_propagates_errors()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    struct BlockingExplicitDiscardGateway {
+        started_tx: Mutex<Option<mpsc::Sender<PathBuf>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<Result<(), DomainError>>>>,
+        finished: Arc<AtomicBool>,
+        cleaned_exports: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for BlockingExplicitDiscardGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            _handle: &str,
+            _include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            unreachable!()
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            self.cleaned_exports
+                .lock()
+                .unwrap()
+                .push(archive_path.to_path_buf());
+            if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                let _ = tx.send(archive_path.to_path_buf());
+            }
+            let result = if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("test must release blocked explicit discard cleanup")
+            } else {
+                Ok(())
+            };
+            self.finished.store(true, Ordering::Release);
+            result
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let finished = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let files = Arc::new(BlockingExplicitDiscardGateway {
+        started_tx: Mutex::new(Some(started_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        finished: Arc::clone(&finished),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let service = Arc::new(DataArchiveService::new(
+        test_storage_maintenance(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(RecordingExecutor::default()),
+        files.clone(),
+        TestReconciler::unused(),
+    ));
+
+    // Seed an unrelated in-flight claimed delivery that must never be touched.
+    let claimed_path = PathBuf::from("/tmp/explicit-discard-claimed-intact.zip");
+    let claimed_job = Arc::new(DataArchiveJobHandle::new_export(
+        "claimed-delivery",
+        claimed_path.clone(),
+    ));
+    assert_eq!(
+        claimed_job
+            .try_complete_export("claimed.zip".to_string(), claimed_path.clone())
+            .expect("complete claimed delivery"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("claimed-delivery", claimed_job)
+        .expect("insert claimed delivery");
+    let claimed_artifact = service
+        .claim_export_artifact("claimed-delivery")
+        .expect("claim delivery");
+    assert_eq!(claimed_artifact.archive_path, claimed_path);
+
+    // 1. Explicit `discard_export_job` blocked in `cleanup_export`: shutdown must wait until
+    //    physical deletion completes while leaving the unrelated claimed delivery untouched.
+    let ok_path = PathBuf::from("/tmp/explicit-discard-ok.zip");
+    let ok_job = Arc::new(DataArchiveJobHandle::new_export(
+        "explicit-discard-ok",
+        ok_path.clone(),
+    ));
+    assert_eq!(
+        ok_job
+            .try_complete_export("ok.zip".to_string(), ok_path.clone())
+            .expect("complete ok export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("explicit-discard-ok", ok_job)
+        .expect("insert ok export");
+
+    let discard_service = Arc::clone(&service);
+    let discard_thread =
+        std::thread::spawn(move || discard_service.discard_export_job("explicit-discard-ok"));
+    assert_eq!(
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit discard must enter cleanup_export"),
+        ok_path
+    );
+    assert!(!finished.load(Ordering::Acquire));
+
+    let (wait_entered_tx, wait_entered_rx) = mpsc::channel();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+    let shutdown_service = Arc::clone(&service);
+    let shutdown_thread = std::thread::spawn(move || {
+        shutdown_service.shutdown_discard_exports_with_wait_hook(move || {
+            let _ = wait_entered_tx.send(());
+        });
+        let _ = shutdown_done_tx.send(());
+    });
+    wait_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown must enter Condvar::wait_while for explicit discard_export_job");
+    assert!(!finished.load(Ordering::Acquire));
+    assert!(
+        matches!(shutdown_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "shutdown must not return while explicit discard_export_job is still deleting"
+    );
+
+    release_tx
+        .send(Ok(()))
+        .expect("release explicit discard cleanup");
+    shutdown_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown must unblock once explicit discard deletion finishes");
+    shutdown_thread.join().expect("join shutdown thread");
+    discard_thread
+        .join()
+        .expect("join discard thread")
+        .expect("explicit discard succeeds");
+    assert!(finished.load(Ordering::Acquire));
+    assert_eq!(*files.cleaned_exports.lock().unwrap(), vec![ok_path]);
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![claimed_path.clone()]
+    );
+
+    // 2. Non-NotFound error from blocked `discard_export_job` still propagates to the caller
+    //    while `shutdown_discard_exports` still waits for the cleanup call to finish.
+    let err_path = PathBuf::from("/tmp/explicit-discard-err.zip");
+    let err_job = Arc::new(DataArchiveJobHandle::new_export(
+        "explicit-discard-err",
+        err_path.clone(),
+    ));
+    assert_eq!(
+        err_job
+            .try_complete_export("err.zip".to_string(), err_path.clone())
+            .expect("complete err export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("explicit-discard-err", err_job)
+        .expect("insert err export");
+
+    finished.store(false, Ordering::Release);
+    let (err_started_tx, err_started_rx) = mpsc::channel();
+    let (err_release_tx, err_release_rx) = mpsc::channel();
+    *files.started_tx.lock().unwrap() = Some(err_started_tx);
+    *files.release_rx.lock().unwrap() = Some(err_release_rx);
+
+    let err_discard_service = Arc::clone(&service);
+    let err_discard_thread =
+        std::thread::spawn(move || err_discard_service.discard_export_job("explicit-discard-err"));
+    assert_eq!(
+        err_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failing explicit discard must enter cleanup_export"),
+        err_path
+    );
+    assert!(!finished.load(Ordering::Acquire));
+
+    let (err_wait_entered_tx, err_wait_entered_rx) = mpsc::channel();
+    let (err_shutdown_done_tx, err_shutdown_done_rx) = mpsc::channel();
+    let err_shutdown_service = Arc::clone(&service);
+    let err_shutdown_thread = std::thread::spawn(move || {
+        err_shutdown_service.shutdown_discard_exports_with_wait_hook(move || {
+            let _ = err_wait_entered_tx.send(());
+        });
+        let _ = err_shutdown_done_tx.send(());
+    });
+    err_wait_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown must enter Condvar::wait_while for failing explicit discard_export_job");
+    assert!(!finished.load(Ordering::Acquire));
+    assert!(
+        matches!(
+            err_shutdown_done_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ),
+        "shutdown must wait until failing explicit discard cleanup returns"
+    );
+
+    err_release_tx
+        .send(Err(DomainError::InternalError(
+            "permission denied removing explicit discard archive".to_string(),
+        )))
+        .expect("deliver error to blocked explicit discard");
+    err_shutdown_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown must unblock after failing explicit discard finishes");
+    err_shutdown_thread
+        .join()
+        .expect("join error shutdown thread");
+    let discard_err = err_discard_thread
+        .join()
+        .expect("join error discard thread")
+        .expect_err("non-NotFound cleanup error must propagate to discard_export_job caller");
+    assert!(
+        matches!(
+            discard_err,
+            DomainError::InternalError(ref msg)
+                if msg.contains("permission denied removing explicit discard archive")
+        ),
+        "unexpected discard error: {discard_err:?}"
+    );
+    assert!(finished.load(Ordering::Acquire));
+    assert!(
+        !files
+            .cleaned_exports
+            .lock()
+            .unwrap()
+            .contains(&claimed_path),
+        "unrelated claimed delivery must never be cleaned up"
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![claimed_path]
+    );
+    service
+        .finish_export_delivery("claimed-delivery")
+        .expect("finish claimed delivery");
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_discard_exports_waits_for_in_flight_late_cancel_cleanup_without_touching_claimed()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    struct BlockingLateCancelCleanupGateway {
+        export_request: Mutex<Option<ExportArchiveExecutionRequest>>,
+        cleanup_started: Mutex<Option<tokio::sync::oneshot::Sender<PathBuf>>>,
+        cleanup_release: Mutex<Option<mpsc::Receiver<Result<(), DomainError>>>>,
+        deleted: Arc<AtomicBool>,
+        cleaned_exports: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for BlockingLateCancelCleanupGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            self.export_request
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| DomainError::InternalError("missing export request".to_string()))
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            _handle: &str,
+            _include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            unreachable!()
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            self.cleaned_exports
+                .lock()
+                .unwrap()
+                .push(archive_path.to_path_buf());
+            if let Some(tx) = self.cleanup_started.lock().unwrap().take() {
+                let _ = tx.send(archive_path.to_path_buf());
+            }
+            let result = if let Some(rx) = self.cleanup_release.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("test must release blocked late-cancel cleanup")
+            } else {
+                Ok(())
+            };
+            self.deleted.store(true, Ordering::Release);
+            result
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let export_path = PathBuf::from("/tmp/late-cancel-shutdown-wait.zip");
+    let claimed_path = PathBuf::from("/tmp/late-cancel-shutdown-claimed.zip");
+    let deleted = Arc::new(AtomicBool::new(false));
+    let (cleanup_started_tx, cleanup_started_rx) = tokio::sync::oneshot::channel();
+    let (cleanup_release_tx, cleanup_release_rx) = mpsc::channel();
+    let files = Arc::new(BlockingLateCancelCleanupGateway {
+        export_request: Mutex::new(Some(ExportArchiveExecutionRequest {
+            data_root: PathBuf::from("/tmp/data-root"),
+            output_path: export_path.clone(),
+            file_name: "late-cancel-shutdown.zip".to_string(),
+        })),
+        cleanup_started: Mutex::new(Some(cleanup_started_tx)),
+        cleanup_release: Mutex::new(Some(cleanup_release_rx)),
+        deleted: Arc::clone(&deleted),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let service = Arc::new(DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(LateCancelExportExecutor {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        }),
+        files.clone(),
+        TestReconciler::unused(),
+    ));
+
+    // Seed an unrelated claimed delivery that must remain untouched.
+    let claimed_job = Arc::new(DataArchiveJobHandle::new_export(
+        "claimed-export",
+        claimed_path.clone(),
+    ));
+    assert_eq!(
+        claimed_job
+            .try_complete_export("claimed.zip".to_string(), claimed_path.clone())
+            .expect("complete claimed export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("claimed-export", claimed_job)
+        .expect("insert claimed export");
+    let claimed_artifact = service
+        .claim_export_artifact("claimed-export")
+        .expect("claim delivery");
+    assert_eq!(claimed_artifact.archive_path, claimed_path);
+
+    // Trigger late-cancel (`CancelledNeedsCleanup`) and pause inside `cleanup_export`.
+    let job_id = service.start_export().expect("start late-cancel export");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("export executor must start")
+        .expect("started signal");
+    assert!(
+        hook.lock.try_read().is_err(),
+        "maintenance lock must be held during export execution"
+    );
+
+    service.cancel(&job_id).expect("request late cancel");
+    release_tx
+        .send(())
+        .expect("release executor to hit try_complete_export");
+
+    let cleaning_path = tokio::time::timeout(Duration::from_secs(5), cleanup_started_rx)
+        .await
+        .expect("late-cancel cleanup must enter gateway")
+        .expect("cleanup path");
+    assert_eq!(cleaning_path, export_path);
+    assert!(
+        hook.lock.try_read().is_ok(),
+        "DB maintenance lock must be dropped before late-cancel physical cleanup runs"
+    );
+    let status_while_cleaning = service
+        .get_status(&job_id)
+        .expect("status while late-cancel cleaning");
+    assert_eq!(status_while_cleaning.state, DATA_ARCHIVE_STATE_RUNNING);
+    assert_eq!(status_while_cleaning.stage, "cancelling");
+    assert!(!deleted.load(Ordering::Acquire));
+
+    // Shutdown starts while late-cancel cleanup is blocked: must enter Condvar::wait_while
+    // and remain blocked until physical deletion finishes.
+    let (wait_entered_tx, wait_entered_rx) = mpsc::channel();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+    let shutdown_service = Arc::clone(&service);
+    let shutdown_thread = std::thread::spawn(move || {
+        shutdown_service.shutdown_discard_exports_with_wait_hook(move || {
+            let _ = wait_entered_tx.send(());
+        });
+        let _ = shutdown_done_tx.send(());
+    });
+    wait_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown must enter Condvar::wait_while for late-cancel cleanup");
+    assert!(!deleted.load(Ordering::Acquire));
+    assert!(
+        matches!(shutdown_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "shutdown must not return before late-cancel cleanup finishes"
+    );
+
+    cleanup_release_tx
+        .send(Ok(()))
+        .expect("release late-cancel cleanup");
+    shutdown_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown must unblock once late-cancel cleanup completes");
+    shutdown_thread.join().expect("join shutdown thread");
+
+    assert!(deleted.load(Ordering::Acquire));
+    let cancelled_status =
+        wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(cancelled_status.result.is_none());
+    assert!(cancelled_status.error.is_none());
+    assert_eq!(*files.cleaned_exports.lock().unwrap(), vec![export_path]);
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![claimed_path]
+    );
+    service
+        .finish_export_delivery("claimed-export")
+        .expect("finish claimed delivery");
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_export_and_user_backup_offload_preparation_support_cancel_during_prepare_and_propagate_prepare_errors()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    type ExportPrepareOutcome = Result<ExportArchiveExecutionRequest, DomainError>;
+    type BackupPrepareOutcome = Result<UserBackupArchiveTarget, DomainError>;
+
+    #[derive(Default)]
+    struct BlockingPrepareGateway {
+        export_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        export_release: Mutex<Option<mpsc::Receiver<ExportPrepareOutcome>>>,
+        export_exited: Mutex<Option<mpsc::Sender<()>>>,
+        backup_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        backup_release: Mutex<Option<mpsc::Receiver<BackupPrepareOutcome>>>,
+        backup_exited: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for BlockingPrepareGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            if let Some(tx) = self.export_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let outcome = self
+                .export_release
+                .lock()
+                .unwrap()
+                .take()
+                .expect("export prepare release receiver")
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test must release prepare_export_archive");
+            if let Some(tx) = self.export_exited.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            outcome
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            _handle: &str,
+            _include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            if let Some(tx) = self.backup_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let outcome = self
+                .backup_release
+                .lock()
+                .unwrap()
+                .take()
+                .expect("backup prepare release receiver")
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test must release prepare_user_backup_archive");
+            if let Some(tx) = self.backup_exited.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            outcome
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, _archive_path: &Path) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct CountingUnusedExecutor {
+        invocations: AtomicUsize,
+    }
+
+    impl DataArchiveExecutor for CountingUnusedExecutor {
+        fn import_full_data(
+            &self,
+            _request: ImportArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            unreachable!()
+        }
+
+        fn export_full_data(
+            &self,
+            _request: ExportArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveExportExecutionReport, DomainError> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Err(DomainError::InternalError(
+                "export executor must not run when prepare is cancelled or fails".to_string(),
+            ))
+        }
+
+        fn export_user_backup(
+            &self,
+            _request: UserBackupArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), DomainError> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Err(DomainError::InternalError(
+                "user backup executor must not run when prepare is cancelled or fails".to_string(),
+            ))
+        }
+    }
+
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let files = Arc::new(BlockingPrepareGateway::default());
+    let executor = Arc::new(CountingUnusedExecutor {
+        invocations: AtomicUsize::new(0),
+    });
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor.clone(),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    // 1. `start_export()` returns `Ok(job_id)` immediately before `prepare_export_archive`
+    //    unblocks; cancelling while blocked immediately marks CANCELLED and never acquires the
+    //    maintenance lock or invokes the executor even after prepare returns.
+    let (export_started_tx, export_started_rx) = tokio::sync::oneshot::channel();
+    let (export_release_tx, export_release_rx) = mpsc::channel();
+    let (export_exited_tx, export_exited_rx) = mpsc::channel();
+    *files.export_started.lock().unwrap() = Some(export_started_tx);
+    *files.export_release.lock().unwrap() = Some(export_release_rx);
+    *files.export_exited.lock().unwrap() = Some(export_exited_tx);
+
+    let export_job_id = service
+        .start_export()
+        .expect("start_export must return immediately while prepare_export_archive is blocked");
+    tokio::time::timeout(Duration::from_secs(5), export_started_rx)
+        .await
+        .expect("prepare_export_archive must run on background worker")
+        .expect("export prepare started");
+    assert!(hook.calls.lock().unwrap().is_empty());
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+
+    service
+        .cancel(&export_job_id)
+        .expect("cancel export while prepare_export_archive is blocked");
+    let export_status =
+        wait_for_job_state(&service, &export_job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(export_status.result.is_none());
+
+    export_release_tx
+        .send(Ok(ExportArchiveExecutionRequest {
+            data_root: PathBuf::from("/tmp/data-root"),
+            output_path: PathBuf::from("/tmp/cancelled-during-prepare-export.zip"),
+            file_name: "cancelled-prepare.zip".to_string(),
+        }))
+        .expect("release blocked prepare_export_archive");
+    export_exited_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("prepare_export_archive blocking call must finish cleanly");
+    assert!(hook.calls.lock().unwrap().is_empty());
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+
+    // 2. `start_user_backup_export()` returns `Ok(job_id)` immediately before
+    //    `prepare_user_backup_archive` unblocks; cancelling while blocked immediately marks
+    //    CANCELLED and never acquires the maintenance lock or invokes the executor.
+    let (backup_started_tx, backup_started_rx) = tokio::sync::oneshot::channel();
+    let (backup_release_tx, backup_release_rx) = mpsc::channel();
+    let (backup_exited_tx, backup_exited_rx) = mpsc::channel();
+    *files.backup_started.lock().unwrap() = Some(backup_started_tx);
+    *files.backup_release.lock().unwrap() = Some(backup_release_rx);
+    *files.backup_exited.lock().unwrap() = Some(backup_exited_tx);
+
+    let backup_job_id = service
+        .start_user_backup_export("alice".to_string(), false)
+        .expect("start_user_backup_export must return immediately while prepare is blocked");
+    tokio::time::timeout(Duration::from_secs(5), backup_started_rx)
+        .await
+        .expect("prepare_user_backup_archive must run on background worker")
+        .expect("backup prepare started");
+    assert!(hook.calls.lock().unwrap().is_empty());
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+
+    service
+        .cancel(&backup_job_id)
+        .expect("cancel user backup while prepare_user_backup_archive is blocked");
+    let backup_status =
+        wait_for_job_state(&service, &backup_job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(backup_status.result.is_none());
+
+    backup_release_tx
+        .send(Ok(UserBackupArchiveTarget {
+            file_name: "alice-cancelled-prepare.zip".to_string(),
+            request: UserBackupArchiveExecutionRequest {
+                user_root: PathBuf::from("/tmp/user-root"),
+                output_path: PathBuf::from("/tmp/cancelled-during-prepare-backup.zip"),
+                include_secrets: false,
+            },
+        }))
+        .expect("release blocked prepare_user_backup_archive");
+    backup_exited_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("prepare_user_backup_archive blocking call must finish cleanly");
+    assert!(hook.calls.lock().unwrap().is_empty());
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+
+    // 3. Dropping `export_user_backup(...).await` while `prepare_user_backup_archive` is blocked
+    //    cancels via `CancelJobOnDrop` and unregisters without touching maintenance lock/executor.
+    let baseline_jobs = jobs.len();
+    let (drop_started_tx, drop_started_rx) = tokio::sync::oneshot::channel();
+    let (drop_release_tx, drop_release_rx) = mpsc::channel();
+    let (drop_exited_tx, drop_exited_rx) = mpsc::channel();
+    *files.backup_started.lock().unwrap() = Some(drop_started_tx);
+    *files.backup_release.lock().unwrap() = Some(drop_release_rx);
+    *files.backup_exited.lock().unwrap() = Some(drop_exited_tx);
+
+    {
+        let export_fut = service.export_user_backup("alice".to_string(), false);
+        tokio::pin!(export_fut);
+        tokio::select! {
+            res = &mut export_fut => panic!("export_user_backup finished unexpectedly while prepare was blocked: {res:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), drop_started_rx) => {
+                started
+                    .expect("prepare_user_backup_archive must start for export_user_backup")
+                    .expect("drop prepare started signal");
+            }
+        }
+        assert_eq!(jobs.len(), baseline_jobs + 1);
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while jobs.len() != baseline_jobs {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropped export_user_backup must cancel and unregister while prepare is blocked");
+
+    drop_release_tx
+        .send(Ok(UserBackupArchiveTarget {
+            file_name: "alice-dropped-prepare.zip".to_string(),
+            request: UserBackupArchiveExecutionRequest {
+                user_root: PathBuf::from("/tmp/user-root"),
+                output_path: PathBuf::from("/tmp/dropped-during-prepare-backup.zip"),
+                include_secrets: false,
+            },
+        }))
+        .expect("release dropped prepare_user_backup_archive");
+    drop_exited_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dropped prepare_user_backup_archive call must finish cleanly");
+    assert!(hook.calls.lock().unwrap().is_empty());
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+
+    // 4. Failing `prepare_user_backup_archive` marks `start_user_backup_export` FAILED with the
+    //    error message AND causes `export_user_backup(...).await` to return `Err(error)` directly.
+    let (fail_release_tx, fail_release_rx) = mpsc::channel();
+    fail_release_tx
+        .send(Err(DomainError::NotFound(
+            "User not found: ghost".to_string(),
+        )))
+        .expect("enqueue prepare failure");
+    *files.backup_release.lock().unwrap() = Some(fail_release_rx);
+
+    let fail_job_id = service
+        .start_user_backup_export("ghost".to_string(), false)
+        .expect("start_user_backup_export returns job_id even when background prepare will fail");
+    let fail_status = wait_for_job_state(&service, &fail_job_id, DATA_ARCHIVE_STATE_FAILED).await;
+    assert!(
+        fail_status
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("User not found: ghost")),
+        "expected prepare error message on failed job, got: {:?}",
+        fail_status.error
+    );
+
+    let (compat_release_tx, compat_release_rx) = mpsc::channel();
+    compat_release_tx
+        .send(Err(DomainError::NotFound(
+            "User not found: ghost-compat".to_string(),
+        )))
+        .expect("enqueue compat prepare failure");
+    *files.backup_release.lock().unwrap() = Some(compat_release_rx);
+
+    let compat_err = service
+        .export_user_backup("ghost-compat".to_string(), false)
+        .await
+        .expect_err("export_user_backup must propagate prepare_user_backup_archive error");
+    assert!(
+        matches!(
+            compat_err,
+            DomainError::NotFound(ref msg) if msg.contains("User not found: ghost-compat")
+        ),
+        "unexpected compat error: {compat_err:?}"
+    );
+    assert!(hook.calls.lock().unwrap().is_empty());
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
 }

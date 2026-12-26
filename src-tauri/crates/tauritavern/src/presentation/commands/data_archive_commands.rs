@@ -172,17 +172,41 @@ fn sweep_stale_page_export_leases(table: &mut ResourceTable) {
     }
 }
 
-fn discard_export_after_startup_race(service: &DataArchiveService, job_id: &str) {
-    match service.discard_export_job(job_id) {
-        Ok(()) | Err(DomainError::NotFound(_)) => {}
+fn discard_export_after_startup_race(
+    service: &DataArchiveService,
+    job_id: &str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    match service.discard_export_job_nonblocking(job_id) {
+        Ok(handle) => handle,
+        Err(DomainError::NotFound(_)) => None,
         Err(error) => {
             tracing::warn!(
                 job_id = %job_id,
                 error = %error,
                 "Failed to discard export job after page reloaded during startup"
             );
+            None
         }
     }
+}
+
+fn bind_or_discard_started_export_with_cleanup(
+    service: &DataArchiveService,
+    lease: &PageExportJobLeaseResource,
+    page_guard: Option<(&PageGeneration, u64)>,
+    job_id: String,
+) -> Result<String, (CommandError, Option<tokio::task::JoinHandle<()>>)> {
+    let generation_still_valid =
+        page_guard.is_none_or(|(generation, expected)| generation.current() == expected);
+    if generation_still_valid && lease.bind(job_id.clone()) {
+        return Ok(job_id);
+    }
+    lease.release_without_discard();
+    let cleanup_handle = discard_export_after_startup_race(service, &job_id);
+    Err((
+        CommandError::Cancelled("Page reloaded before export started".to_string()),
+        cleanup_handle,
+    ))
 }
 
 fn bind_or_discard_started_export(
@@ -191,16 +215,8 @@ fn bind_or_discard_started_export(
     page_guard: Option<(&PageGeneration, u64)>,
     job_id: String,
 ) -> Result<String, CommandError> {
-    let generation_still_valid =
-        page_guard.is_none_or(|(generation, expected)| generation.current() == expected);
-    if generation_still_valid && lease.bind(job_id.clone()) {
-        return Ok(job_id);
-    }
-    lease.release_without_discard();
-    discard_export_after_startup_race(service, &job_id);
-    Err(CommandError::Cancelled(
-        "Page reloaded before export started".to_string(),
-    ))
+    bind_or_discard_started_export_with_cleanup(service, lease, page_guard, job_id)
+        .map_err(|(error, _cleanup_handle)| error)
 }
 
 fn start_page_scoped_export_in_table<G, F>(
@@ -341,8 +357,9 @@ pub async fn import_data_archive_from_picker(
     })
 }
 
-/// Registers the page lease synchronously on IPC dispatch so no `tokio::spawn` scheduling gap
-/// can let a page reload sweep pass before registration.
+/// Captures `PageGeneration`, registers the page lease, and registers the in-memory export job
+/// synchronously on IPC dispatch so no `tokio::spawn` scheduling gap can let a page reload sweep
+/// pass before registration; blocking filesystem preparation runs off the IPC thread.
 #[tauri::command]
 pub fn start_export_data_archive(
     app_state: State<'_, Arc<AppState>>,
@@ -427,8 +444,9 @@ pub struct StartUserBackupExportResult {
     includes_secrets: bool,
 }
 
-/// Registers the page lease synchronously on IPC dispatch so no `tokio::spawn` scheduling gap
-/// can let a page reload sweep pass before registration.
+/// Captures `PageGeneration`, registers the page lease, and registers the in-memory export job
+/// synchronously on IPC dispatch so no `tokio::spawn` scheduling gap can let a page reload sweep
+/// pass before registration; blocking filesystem preparation runs off the IPC thread.
 #[tauri::command]
 pub fn start_export_user_backup_archive(
     app_state: State<'_, Arc<AppState>>,
@@ -500,7 +518,7 @@ pub async fn export_user_backup_archive(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -551,6 +569,54 @@ mod tests {
     struct RealFsLeaseTestGateway {
         next_output_path: Mutex<PathBuf>,
         last_protected_paths: Mutex<Vec<PathBuf>>,
+        prepare_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        prepare_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        prepare_finished: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl RealFsLeaseTestGateway {
+        fn new(initial_output: PathBuf) -> Self {
+            Self {
+                next_output_path: Mutex::new(initial_output),
+                last_protected_paths: Mutex::new(Vec::new()),
+                prepare_started: Mutex::new(None),
+                prepare_release: Mutex::new(None),
+                prepare_finished: Mutex::new(None),
+            }
+        }
+
+        fn arm_prepare_pause(
+            &self,
+            output_path: PathBuf,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            *self.next_output_path.lock().unwrap() = output_path;
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            *self.prepare_started.lock().unwrap() = Some(started_tx);
+            *self.prepare_release.lock().unwrap() = Some(release_rx);
+            *self.prepare_finished.lock().unwrap() = Some(finished_tx);
+            (started_rx, release_tx, finished_rx)
+        }
+
+        fn wait_prepare_gate(&self) -> PathBuf {
+            if let Some(tx) = self.prepare_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.prepare_release.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("test must release blocking prepare gateway");
+            }
+            let output_path = self.next_output_path.lock().unwrap().clone();
+            if let Some(tx) = self.prepare_finished.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            output_path
+        }
     }
 
     #[async_trait]
@@ -574,7 +640,7 @@ mod tests {
             protected_paths: &[PathBuf],
         ) -> Result<ExportArchiveExecutionRequest, DomainError> {
             *self.last_protected_paths.lock().unwrap() = protected_paths.to_vec();
-            let output_path = self.next_output_path.lock().unwrap().clone();
+            let output_path = self.wait_prepare_gate();
             Ok(ExportArchiveExecutionRequest {
                 data_root: output_path.parent().unwrap().to_path_buf(),
                 file_name: output_path
@@ -593,7 +659,7 @@ mod tests {
             protected_paths: &[PathBuf],
         ) -> Result<UserBackupArchiveTarget, DomainError> {
             *self.last_protected_paths.lock().unwrap() = protected_paths.to_vec();
-            let output_path = self.next_output_path.lock().unwrap().clone();
+            let output_path = self.wait_prepare_gate();
             Ok(UserBackupArchiveTarget {
                 file_name: format!("{handle}-backup.zip"),
                 request: UserBackupArchiveExecutionRequest {
@@ -641,6 +707,7 @@ mod tests {
         release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         fail_next: AtomicBool,
         observed_cancelled: AtomicBool,
+        invocations: AtomicUsize,
     }
 
     impl ControlledExportExecutor {
@@ -650,6 +717,7 @@ mod tests {
                 release: Mutex::new(None),
                 fail_next: AtomicBool::new(false),
                 observed_cancelled: AtomicBool::new(false),
+                invocations: AtomicUsize::new(0),
             }
         }
 
@@ -672,6 +740,7 @@ mod tests {
             output_path: &Path,
             is_cancelled: &dyn Fn() -> bool,
         ) -> Result<(), DomainError> {
+            self.invocations.fetch_add(1, Ordering::AcqRel);
             if let Some(tx) = self.started.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -778,10 +847,7 @@ mod tests {
             lock: Arc::new(tokio::sync::RwLock::new(())),
         });
         let jobs = Arc::new(DataArchiveJobRegistry::new());
-        let gateway = Arc::new(RealFsLeaseTestGateway {
-            next_output_path: Mutex::new(temp.path().join("init.zip")),
-            last_protected_paths: Mutex::new(Vec::new()),
-        });
+        let gateway = Arc::new(RealFsLeaseTestGateway::new(temp.path().join("init.zip")));
         let executor = Arc::new(ControlledExportExecutor::immediate());
         let service = Arc::new(DataArchiveService::new(
             Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
@@ -835,7 +901,8 @@ mod tests {
         assert!(!startup_running_path.exists());
 
         // 1b. Startup race where fast export ALREADY completed on disk before bind ran:
-        //     `bind_or_discard_started_export` disposes and deletes the unclaimed ZIP on disk.
+        //     `bind_or_discard_started_export_with_cleanup` synchronously marks DISPOSED and
+        //     schedules non-blocking deletion of the unclaimed ZIP on disk.
         let startup_done_path = temp.path().join("startup-race-completed.zip");
         *gateway.next_output_path.lock().unwrap() = startup_done_path.clone();
         let done_lease = Arc::new(PageExportJobLeaseResource::new(service.clone()));
@@ -845,7 +912,7 @@ mod tests {
         wait_terminal(&service, &startup_done_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
         assert!(startup_done_path.exists());
 
-        let done_race_err = bind_or_discard_started_export(
+        let (done_race_err, done_cleanup_handle) = bind_or_discard_started_export_with_cleanup(
             &service,
             &done_lease,
             None,
@@ -853,10 +920,6 @@ mod tests {
         )
         .expect_err("closed pending lease must discard already-completed export");
         assert!(matches!(done_race_err, CommandError::Cancelled(_)));
-        assert!(
-            !startup_done_path.exists(),
-            "startup-race discard must remove already-completed ZIP on disk"
-        );
         assert_eq!(
             service
                 .get_status(&startup_done_job_id)
@@ -864,6 +927,17 @@ mod tests {
                 .result
                 .and_then(|r| r.artifact_state),
             Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
+        );
+        let done_cleanup_handle = done_cleanup_handle.expect(
+            "startup-race discard of already-completed export must schedule non-blocking cleanup",
+        );
+        tokio::time::timeout(Duration::from_secs(5), done_cleanup_handle)
+            .await
+            .expect("startup-race background discard cleanup must finish")
+            .expect("startup-race cleanup task join");
+        assert!(
+            !startup_done_path.exists(),
+            "startup-race discard must remove already-completed ZIP on disk"
         );
 
         // Seed an unrelated completed live export to verify page-close cleanup never deletes it.
@@ -947,14 +1021,15 @@ mod tests {
             "unrelated live completed export ZIP must remain intact"
         );
 
-        // Probe protected paths by starting and immediately cleaning up a fast check export.
+        // Probe protected paths by starting and waiting for a fast check export to complete
+        // (`prepare_export_archive` runs asynchronously in the export task).
         let probe_path = temp.path().join("probe-protected.zip");
         *gateway.next_output_path.lock().unwrap() = probe_path.clone();
         let probe_job_id = service.start_export().expect("start probe export");
+        wait_terminal(&service, &probe_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
         let observed_protected = gateway.last_protected_paths.lock().unwrap().clone();
         assert!(observed_protected.contains(&kept_path));
         assert!(!observed_protected.contains(&abandoned_path));
-        wait_terminal(&service, &probe_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
         service
             .discard_export_job(&probe_job_id)
             .expect("discard probe export");
@@ -1042,10 +1117,7 @@ mod tests {
             lock: Arc::new(tokio::sync::RwLock::new(())),
         });
         let jobs = Arc::new(DataArchiveJobRegistry::new());
-        let gateway = Arc::new(RealFsLeaseTestGateway {
-            next_output_path: Mutex::new(temp.path().join("init.zip")),
-            last_protected_paths: Mutex::new(Vec::new()),
-        });
+        let gateway = Arc::new(RealFsLeaseTestGateway::new(temp.path().join("init.zip")));
         let executor = Arc::new(ControlledExportExecutor::immediate());
         let service = Arc::new(DataArchiveService::new(
             Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
@@ -1186,5 +1258,116 @@ mod tests {
                 .and_then(|r| r.artifact_state),
             Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn start_page_scoped_export_does_not_block_on_prepare_and_cancels_on_reload_during_prepare()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let hook = Arc::new(TestMaintenanceHook {
+            lock: Arc::new(tokio::sync::RwLock::new(())),
+        });
+        let jobs = Arc::new(DataArchiveJobRegistry::new());
+        let gateway = Arc::new(RealFsLeaseTestGateway::new(temp.path().join("init.zip")));
+        let executor = Arc::new(ControlledExportExecutor::immediate());
+        let service = Arc::new(DataArchiveService::new(
+            Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
+                hook.clone(),
+            )),
+            jobs,
+            tokio::runtime::Handle::current(),
+            executor.clone(),
+            gateway.clone(),
+            Arc::new(NoopReconciler),
+        ));
+
+        let page_generation = PageGeneration::default();
+        let table = Mutex::new(ResourceTable::default());
+
+        for (label, file_name, use_user_backup) in [
+            (
+                "user backup export",
+                "blocked-prepare-user-backup.zip",
+                true,
+            ),
+            (
+                "full data archive export",
+                "blocked-prepare-full-export.zip",
+                false,
+            ),
+        ] {
+            let output_path = temp.path().join(file_name);
+            let (started_rx, release_tx, finished_rx) =
+                gateway.arm_prepare_pause(output_path.clone());
+            let expected_gen = page_generation.current();
+            let job_id = start_page_scoped_export_in_table(
+                || table.lock().unwrap(),
+                Some((&page_generation, expected_gen)),
+                service.clone(),
+                "Failed to start export",
+                |service| {
+                    if use_user_backup {
+                        service.start_user_backup_export("alice".to_string(), false)
+                    } else {
+                        service.start_export()
+                    }
+                },
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{label}: start_page_scoped_export_in_table must return immediately without blocking on prepare: {err:?}"
+                )
+            });
+            assert_eq!(
+                count_page_export_leases(&table.lock().unwrap()),
+                1,
+                "{label}: bound lease must exist in ResourceTable"
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{label}: prepare must start in background blocking task")
+                })
+                .expect("prepare started signal");
+
+            // Simulate page reload while prepare is still blocked in the background pool.
+            page_generation.advance();
+            close_all_page_export_leases(&mut table.lock().unwrap());
+            assert_eq!(
+                count_page_export_leases(&table.lock().unwrap()),
+                0,
+                "{label}: reload must clear bound lease from ResourceTable"
+            );
+
+            // Job must transition to CANCELLED immediately BEFORE releasing prepare.
+            wait_terminal(&service, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+
+            release_tx
+                .send(())
+                .unwrap_or_else(|_| panic!("{label}: release blocked prepare"));
+            tokio::time::timeout(Duration::from_secs(5), finished_rx)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: blocked prepare must finish after release"))
+                .expect("prepare finished signal");
+            let _lock = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{label}: maintenance lock must not remain held after cancel during prepare"
+                    )
+                });
+            drop(_lock);
+
+            assert_eq!(
+                executor.invocations.load(Ordering::Acquire),
+                0,
+                "{label}: executor must never be invoked when cancelled during prepare"
+            );
+            assert!(
+                !output_path.exists(),
+                "{label}: no archive file may be created on disk when cancelled during prepare"
+            );
+        }
     }
 }

@@ -1915,12 +1915,19 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     assert!(service.claim_export_artifact(&discarded_job_id).is_err());
 
     // Starting another backup passes `jobs.protected_export_artifact_paths()` to the gateway:
-    // verify the discarded path was dropped while the other completed backup remains protected.
+    // wait for completion (prepare runs asynchronously in the export task), then verify the
+    // discarded path was dropped while the other completed backup remains protected.
     let probe_output = temp.path().join("probe-after-discard.zip");
     *gateway.output_path.lock().unwrap() = probe_output.clone();
     let probe_job_id = service
         .start_user_backup_export("default-user".to_string(), false)
         .expect("start probe user backup export");
+    wait_terminal(
+        service.clone(),
+        probe_job_id.clone(),
+        DATA_ARCHIVE_STATE_COMPLETED,
+    )
+    .await;
     let observed_protected = gateway.last_protected_paths.lock().unwrap().clone();
     assert!(
         observed_protected.contains(&kept_output),
@@ -1930,12 +1937,6 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
         !observed_protected.contains(&discarded_output),
         "discarded backup must be removed from protected_export_artifact_paths(): {observed_protected:?}"
     );
-    wait_terminal(
-        service.clone(),
-        probe_job_id.clone(),
-        DATA_ARCHIVE_STATE_COMPLETED,
-    )
-    .await;
     service
         .discard_export_job(&probe_job_id)
         .expect("clean up probe backup");

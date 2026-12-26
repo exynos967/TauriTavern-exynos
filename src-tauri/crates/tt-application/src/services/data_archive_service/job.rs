@@ -163,14 +163,6 @@ pub(crate) struct DataArchiveJobHandle {
 
 impl DataArchiveJobHandle {
     pub(crate) fn new(job_id: &str, kind: &str) -> Self {
-        Self::with_artifact_path(job_id, kind, None)
-    }
-
-    pub(crate) fn new_export(job_id: &str, artifact_path: PathBuf) -> Self {
-        Self::with_artifact_path(job_id, DATA_ARCHIVE_KIND_EXPORT, Some(artifact_path))
-    }
-
-    fn with_artifact_path(job_id: &str, kind: &str, export_artifact_path: Option<PathBuf>) -> Self {
         Self {
             is_export: kind == DATA_ARCHIVE_KIND_EXPORT,
             inner: Mutex::new(JobInner {
@@ -188,13 +180,31 @@ impl DataArchiveJobHandle {
                     started_at: Utc::now().to_rfc3339(),
                     finished_at: None,
                 },
-                export_artifact_path,
+                export_artifact_path: None,
                 cancel_requested: false,
                 terminal_seq: None,
             }),
             cancel_requested_flag: AtomicBool::new(false),
             cancel_token: CancellationToken::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_export(job_id: &str, artifact_path: PathBuf) -> Self {
+        let handle = Self::new(job_id, DATA_ARCHIVE_KIND_EXPORT);
+        let _ = handle.set_export_artifact_path(artifact_path);
+        handle
+    }
+
+    pub(crate) fn set_export_artifact_path(
+        &self,
+        artifact_path: PathBuf,
+    ) -> Result<(), DomainError> {
+        let mut inner = self.lock_inner()?;
+        if !is_terminal_state(&inner.status.state) && !inner.cancel_requested {
+            inner.export_artifact_path = Some(artifact_path);
+        }
+        Ok(())
     }
 
     pub(crate) fn is_export(&self) -> bool {
