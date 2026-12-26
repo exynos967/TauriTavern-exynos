@@ -2598,3 +2598,154 @@ async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flig
         Err(DomainError::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn discard_export_job_propagates_non_not_found_cleanup_errors_and_ignores_not_found() {
+    struct CleanupResultGateway {
+        fail_path: PathBuf,
+        missing_path: PathBuf,
+        cleaned_exports: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for CleanupResultGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            _handle: &str,
+            _include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            unreachable!()
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            self.cleaned_exports
+                .lock()
+                .unwrap()
+                .push(archive_path.to_path_buf());
+            if archive_path == self.fail_path {
+                return Err(DomainError::InternalError(
+                    "permission denied removing archive".to_string(),
+                ));
+            }
+            if archive_path == self.missing_path {
+                return Err(DomainError::NotFound(
+                    "Export archive file not found".to_string(),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let fail_path = PathBuf::from("/tmp/locked-discard-export.zip");
+    let missing_path = PathBuf::from("/tmp/already-missing-discard-export.zip");
+    let files = Arc::new(CleanupResultGateway {
+        fail_path: fail_path.clone(),
+        missing_path: missing_path.clone(),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (executor, _started_rx, _finished_rx) =
+        DeterministicCancelWaitExecutor::new(hook.lock.clone());
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(executor),
+        files.clone(),
+        Arc::new(RecordingReconciler::default()),
+    );
+
+    // Fill registry to the evictable terminal cap so we also prove pruning still executes even
+    // when physical file deletion returns an error.
+    for idx in 0..MAX_RETAINED_TERMINAL_JOBS {
+        let id = format!("cap-terminal-{idx:03}");
+        let job = Arc::new(DataArchiveJobHandle::new(&id, DATA_ARCHIVE_KIND_IMPORT));
+        job.mark_completed_import(vec!["alice".to_string()], "alice".to_string())
+            .expect("complete cap job");
+        jobs.insert(&id, job).expect("insert cap job");
+    }
+
+    let failing_job = Arc::new(DataArchiveJobHandle::new_export(
+        "failing-cleanup",
+        fail_path.clone(),
+    ));
+    assert!(
+        failing_job
+            .try_complete_export("locked.zip".to_string(), fail_path.clone())
+            .expect("complete failing-cleanup job")
+    );
+    jobs.insert("failing-cleanup", failing_job)
+        .expect("insert failing-cleanup job");
+
+    let missing_job = Arc::new(DataArchiveJobHandle::new_export(
+        "missing-cleanup",
+        missing_path.clone(),
+    ));
+    assert!(
+        missing_job
+            .try_complete_export("missing.zip".to_string(), missing_path.clone())
+            .expect("complete missing-cleanup job")
+    );
+    jobs.insert("missing-cleanup", missing_job)
+        .expect("insert missing-cleanup job");
+
+    // 1. Non-NotFound physical cleanup failure MUST propagate (never silently return Ok), while
+    //    still pruning the oldest evictable terminal job.
+    let err = service
+        .discard_export_job("failing-cleanup")
+        .expect_err("non-NotFound cleanup failure must propagate");
+    assert!(
+        matches!(err, DomainError::InternalError(ref msg) if msg.contains("permission denied")),
+        "expected InternalError propagation, got: {err:?}"
+    );
+    assert!(
+        matches!(
+            service.get_status("cap-terminal-000"),
+            Err(DomainError::NotFound(_))
+        ),
+        "registry pruning must still execute when cleanup_export returns an error"
+    );
+
+    // 2. NotFound cleanup error is treated as idempotent success.
+    service
+        .discard_export_job("missing-cleanup")
+        .expect("NotFound during discard cleanup must succeed idempotently");
+    assert_eq!(
+        *files.cleaned_exports.lock().unwrap(),
+        vec![fail_path, missing_path]
+    );
+}

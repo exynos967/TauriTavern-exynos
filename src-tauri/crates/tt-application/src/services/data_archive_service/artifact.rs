@@ -41,8 +41,16 @@ impl Drop for CancelJobOnDrop {
         if !self.armed {
             return;
         }
-        if let Ok(Some(completed_path)) = self.job.discard_export_or_cancel(&self.job_id) {
-            let _ = self.files.cleanup_export(&completed_path);
+        if let Ok(Some(completed_path)) = self.job.discard_export_or_cancel(&self.job_id)
+            && let Err(error) = self.files.cleanup_export(&completed_path)
+            && !matches!(error, DomainError::NotFound(_))
+        {
+            tracing::warn!(
+                job_id = %self.job_id,
+                path = %completed_path.display(),
+                error = %error,
+                "Failed to remove completed export archive after dropped backup future"
+            );
         }
     }
 }
@@ -66,11 +74,24 @@ impl DataArchiveService {
     /// Cancels an active export job or disposes and cleans up an unclaimed completed export.
     pub fn discard_export_job(&self, job_id: &str) -> Result<(), DomainError> {
         let job = self.jobs.get(job_id)?;
-        if let Some(completed_path) = job.discard_export_or_cancel(job_id)? {
-            let _ = self.files.cleanup_export(&completed_path);
-        }
+        let cleanup_result = if let Some(completed_path) = job.discard_export_or_cancel(job_id)? {
+            match self.files.cleanup_export(&completed_path) {
+                Ok(()) | Err(DomainError::NotFound(_)) => Ok(()),
+                Err(error) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        path = %completed_path.display(),
+                        error = %error,
+                        "Failed to remove discarded export archive"
+                    );
+                    Err(error)
+                }
+            }
+        } else {
+            Ok(())
+        };
         self.jobs.prune_evictable_terminal_jobs();
-        Ok(())
+        cleanup_result
     }
 
     pub async fn export_user_backup(
