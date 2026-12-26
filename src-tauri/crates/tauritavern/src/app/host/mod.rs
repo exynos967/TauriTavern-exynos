@@ -18,7 +18,7 @@ mod window;
 use std::sync::Arc;
 
 use tauri::Manager;
-use tt_adapter_storage_core::commit_stage::PageGeneration;
+pub(crate) use tt_adapter_storage_core::commit_stage::PageGeneration;
 
 use crate::infrastructure::agent_extension_tools::AgentExtensionTools;
 use crate::presentation::commands::agent_live_projection::AgentRunLiveProjectionResource;

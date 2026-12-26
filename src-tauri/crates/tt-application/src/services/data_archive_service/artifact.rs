@@ -125,6 +125,38 @@ impl DataArchiveService {
         }
     }
 
+    /// Cancels all active export jobs and synchronously disposes and deletes all unclaimed
+    /// completed export archives. Already-claimed in-flight deliveries and non-export jobs are
+    /// left untouched. Idempotent across repeated calls (e.g., window destruction followed by
+    /// process exit).
+    pub fn shutdown_discard_exports(&self) {
+        for (job_id, job) in self.jobs.export_job_entries() {
+            match job.discard_export_or_cancel(&job_id) {
+                Ok(Some(completed_path)) => {
+                    if let Err(error) = self.files.cleanup_export(&completed_path)
+                        && !matches!(error, DomainError::NotFound(_))
+                    {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            path = %completed_path.display(),
+                            error = %error,
+                            "Failed to remove completed export archive during shutdown"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error = %error,
+                        "Failed to discard export job during shutdown"
+                    );
+                }
+            }
+        }
+        self.jobs.prune_evictable_terminal_jobs();
+    }
+
     pub async fn export_user_backup(
         &self,
         handle: String,

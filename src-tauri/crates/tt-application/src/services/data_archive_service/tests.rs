@@ -3245,3 +3245,189 @@ async fn late_cancel_cleanup_arbitrates_before_publishing_terminal_state_and_sur
         vec![unrelated_path]
     );
 }
+
+#[tokio::test]
+async fn shutdown_discard_exports_cancels_running_and_synchronously_deletes_unclaimed_without_touching_claimed()
+ {
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let running_path = PathBuf::from("/tmp/shutdown-running-export.zip");
+    let unclaimed_path = PathBuf::from("/tmp/shutdown-unclaimed-export.zip");
+    let claimed_path = PathBuf::from("/tmp/shutdown-claimed-export.zip");
+
+    let files = Arc::new(RecordingFiles::with_export(ExportArchiveExecutionRequest {
+        data_root: PathBuf::from("/tmp/shutdown-data-root"),
+        output_path: running_path.clone(),
+        file_name: "shutdown-running.zip".to_string(),
+    }));
+    let (executor, started_rx, release_tx) = BlockingCancelExecutor::for_export();
+    let executor = Arc::new(executor);
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor.clone(),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    // (a) Active RUNNING export holding the maintenance lock inside the executor.
+    let running_job_id = service.start_export().expect("start running export");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("running export must enter executor")
+        .expect("running export started signal");
+    assert!(
+        hook.lock.try_read().is_err(),
+        "running export must hold maintenance lock before shutdown"
+    );
+
+    // (b) Unclaimed COMPLETED + AVAILABLE export job.
+    let unclaimed_job_id = "shutdown-unclaimed-job";
+    let unclaimed_job = Arc::new(DataArchiveJobHandle::new_export(
+        unclaimed_job_id,
+        unclaimed_path.clone(),
+    ));
+    assert_eq!(
+        unclaimed_job
+            .try_complete_export("unclaimed.zip".to_string(), unclaimed_path.clone())
+            .expect("complete unclaimed export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert(unclaimed_job_id, unclaimed_job)
+        .expect("insert unclaimed export");
+
+    // (c) In-flight claimed export job (`claim_export_artifact` already called).
+    let claimed_job_id = "shutdown-claimed-job";
+    let claimed_job = Arc::new(DataArchiveJobHandle::new_export(
+        claimed_job_id,
+        claimed_path.clone(),
+    ));
+    assert_eq!(
+        claimed_job
+            .try_complete_export("claimed.zip".to_string(), claimed_path.clone())
+            .expect("complete claimed export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert(claimed_job_id, claimed_job)
+        .expect("insert claimed export");
+    let claimed_artifact = service
+        .claim_export_artifact(claimed_job_id)
+        .expect("claim in-flight export");
+    assert_eq!(claimed_artifact.archive_path, claimed_path);
+
+    // (d) Active import job (must be completely untouched by export shutdown cleanup).
+    let import_job_id = "shutdown-active-import-job";
+    let import_job = Arc::new(DataArchiveJobHandle::new(
+        import_job_id,
+        DATA_ARCHIVE_KIND_IMPORT,
+    ));
+    import_job
+        .mark_running("importing", "Importing archive")
+        .expect("mark import running");
+    jobs.insert(import_job_id, import_job.clone())
+        .expect("insert active import");
+
+    // Execute synchronous shutdown export cleanup.
+    service.shutdown_discard_exports();
+
+    // Immediate synchronous post-conditions (no async yield/sleep):
+    let running_handle = jobs.get(&running_job_id).expect("running export handle");
+    assert!(
+        running_handle.is_cancel_requested(),
+        "running export must be marked cancelled synchronously"
+    );
+
+    assert_eq!(
+        *files.cleaned_exports.lock().expect("cleaned exports"),
+        vec![unclaimed_path.clone()],
+        "unclaimed completed export must be synchronously passed to cleanup_export before return"
+    );
+    assert_eq!(
+        service
+            .get_status(unclaimed_job_id)
+            .expect("unclaimed status")
+            .result
+            .and_then(|r| r.artifact_state),
+        Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
+    );
+    assert!(service.claim_export_artifact(unclaimed_job_id).is_err());
+
+    let protected_immediately = jobs
+        .protected_export_artifact_paths()
+        .expect("protected paths");
+    assert!(
+        !protected_immediately.contains(&unclaimed_path),
+        "unclaimed export must be removed from protected paths immediately"
+    );
+    assert!(
+        protected_immediately.contains(&claimed_path),
+        "claimed in-flight export must remain protected until finish_export_delivery"
+    );
+    assert_eq!(
+        service
+            .get_status(claimed_job_id)
+            .expect("claimed status")
+            .result
+            .and_then(|r| r.artifact_state),
+        Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE.to_string())
+    );
+
+    assert!(
+        !import_job.is_cancel_requested(),
+        "active import job must not be cancelled by shutdown_discard_exports"
+    );
+    assert_eq!(
+        service
+            .get_status(import_job_id)
+            .expect("import status")
+            .state,
+        DATA_ARCHIVE_STATE_RUNNING
+    );
+
+    // Calling a second time (simulating WindowEvent::Destroyed -> RunEvent::Exit) is an idempotent no-op.
+    service.shutdown_discard_exports();
+    assert_eq!(
+        *files.cleaned_exports.lock().expect("cleaned exports"),
+        vec![unclaimed_path],
+        "second shutdown_discard_exports must not double-delete"
+    );
+    assert!(!import_job.is_cancel_requested());
+
+    // Release running export executor and verify prompt cancellation and maintenance lock release.
+    release_tx
+        .send(())
+        .expect("release running export executor");
+    wait_for_job_state(&service, &running_job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(
+        executor
+            .observed_cancelled
+            .load(std::sync::atomic::Ordering::Acquire),
+        "running export must observe cancellation"
+    );
+    let _guard = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+        .await
+        .expect("maintenance lock must be released promptly after shutdown cancel");
+    drop(_guard);
+
+    assert_eq!(
+        jobs.protected_export_artifact_paths()
+            .expect("protected paths after running cancel"),
+        vec![claimed_path],
+        "only the claimed in-flight export should remain protected"
+    );
+
+    service
+        .finish_export_delivery(claimed_job_id)
+        .expect("finish claimed delivery");
+    assert!(
+        jobs.protected_export_artifact_paths()
+            .expect("protected paths after finish_export_delivery")
+            .is_empty()
+    );
+}

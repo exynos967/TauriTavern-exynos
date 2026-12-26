@@ -42,7 +42,7 @@ iOS 的 Share Sheet 交接文件本身，接收方按文件名命名，不采用
 - 宿主下载使用 `Download` 配置（含用户的请求代理），不带页面的 Cookie 与 Referer。导入用的下载受[导入来源](UserEndpointAccess.md#导入来源)授权约束，保存图片不受。
 - 写入失败的暂存文件由写入方删除。页面区与宿主区在宿主启动时清空，暂存后未进入交付的文件随之回收；归档暂存沿用过期清扫。
 - 归档单独暂存：Android 的数据根与 cache 不在同一个卷，大型归档要放在数据卷上，才能直接移动进任务工作区。
-- 归档导出任务绑定页面生命周期：由页面启动的导出任务（数据归档导出 `start_export_data_archive` 与用户备份后台任务 `start_export_user_backup_archive`）在宿主绑定页面资源租约；页面重载或关闭（含启动响应在途）时，由宿主原子取消运行中任务或处置未领取的 `AVAILABLE` 归档，不影响已被 `save_export_data_archive` 领取、正在交付的归档。
+- 归档导出任务生命周期与回收：由页面启动的导出任务（`start_export_data_archive`、`start_export_user_backup_archive`）在同步命令入口校验 `PageGeneration` 并绑定页面资源租约。页面重载（`on_page_load(Started)`）时由宿主同步取消运行中任务并原子处置未领取的 `AVAILABLE` 归档，物理删除在后台线程执行；正常窗口销毁（主窗口 `WindowEvent::Destroyed`）与退出（`RunEvent::Exit`）阶段由宿主同步取消活跃导出并同步删除未领取归档；进程异常终止后的残留文件沿用后续过期清扫回收。上述路径均不影响已被 `save_export_data_archive` 领取、正在交付的归档。
 
 ## 4. 入口
 

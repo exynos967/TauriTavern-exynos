@@ -40,6 +40,14 @@ pub(crate) fn exit_for_safe_mode(app_handle: &tauri::AppHandle) {
 #[cfg(mobile)]
 pub(crate) fn exit_for_safe_mode(_app_handle: &tauri::AppHandle) {}
 
+fn cleanup_exports_on_host_close(state: &AppState) {
+    state
+        .services
+        .sync
+        .data_archive_service
+        .shutdown_discard_exports();
+}
+
 pub(super) fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunEvent) {
     if let tauri::RunEvent::ExitRequested {
         code: None, api, ..
@@ -73,6 +81,17 @@ pub(super) fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunE
         });
     }
 
+    if let tauri::RunEvent::WindowEvent {
+        label,
+        event: tauri::WindowEvent::Destroyed,
+        ..
+    } = &event
+        && label == MAIN_WINDOW_LABEL
+        && let Some(state) = app_handle.try_state::<Arc<AppState>>()
+    {
+        cleanup_exports_on_host_close(&state);
+    }
+
     // AppState may not exist if startup failed or the user exits during async
     // initialization, so this must remain `try_state` rather than `state`.
     if matches!(
@@ -95,6 +114,7 @@ pub(super) fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunE
             }
         });
         if matches!(event, tauri::RunEvent::Exit) {
+            cleanup_exports_on_host_close(&state);
             state.shutdown_storage();
         }
     }

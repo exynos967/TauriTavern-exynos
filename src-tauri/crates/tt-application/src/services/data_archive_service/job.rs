@@ -83,6 +83,16 @@ impl DataArchiveJobRegistry {
             .ok_or_else(|| DomainError::NotFound(format!("Data archive job not found: {}", job_id)))
     }
 
+    pub(crate) fn export_job_entries(&self) -> Vec<(String, Arc<DataArchiveJobHandle>)> {
+        let Ok(jobs) = self.jobs.lock() else {
+            return Vec::new();
+        };
+        jobs.iter()
+            .filter(|(_, job)| job.is_export())
+            .map(|(id, job)| (id.clone(), job.clone()))
+            .collect()
+    }
+
     pub(crate) fn protected_export_artifact_paths(&self) -> Result<Vec<PathBuf>, DomainError> {
         let jobs = self
             .jobs
@@ -141,6 +151,7 @@ pub(crate) enum ExportCompletionDecision {
 }
 
 pub(crate) struct DataArchiveJobHandle {
+    is_export: bool,
     inner: Mutex<JobInner>,
     // Lock-free mirror of `inner.cancel_requested` for hot streaming loops;
     // written ONLY while holding `inner` (`Release`) and read via `Acquire`.
@@ -161,6 +172,7 @@ impl DataArchiveJobHandle {
 
     fn with_artifact_path(job_id: &str, kind: &str, export_artifact_path: Option<PathBuf>) -> Self {
         Self {
+            is_export: kind == DATA_ARCHIVE_KIND_EXPORT,
             inner: Mutex::new(JobInner {
                 status: DataArchiveJobStatus {
                     job_id: job_id.to_string(),
@@ -183,6 +195,10 @@ impl DataArchiveJobHandle {
             cancel_requested_flag: AtomicBool::new(false),
             cancel_token: CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn is_export(&self) -> bool {
+        self.is_export
     }
 
     pub(crate) fn snapshot(&self) -> Result<DataArchiveJobStatus, DomainError> {
