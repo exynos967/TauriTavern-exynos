@@ -1606,7 +1606,7 @@ impl SqliteChatRepository {
                 Ok(out
                     .into_iter()
                     .map(|h| {
-                        let snippet = snippet_from_text(&h.text, h.first_pos);
+                        let snippet = snippet_from_text(&h.text, h.first_pos, needs_lower);
                         ChatMessageSearchHit {
                             index: h.index,
                             score: h.score,
@@ -2186,13 +2186,49 @@ fn score_text(text: &str, tokens: &[String], needs_lower: bool) -> (f32, Option<
     }
 }
 
-fn snippet_from_text(text: &str, match_byte: Option<usize>) -> String {
+fn char_index_for_lowercased_byte_offset(text: &str, lowered_byte_offset: usize) -> usize {
+    if text.is_ascii() {
+        return if lowered_byte_offset <= text.len() {
+            lowered_byte_offset
+        } else {
+            0
+        };
+    }
+    let mut acc = 0usize;
+    let mut total_chars = 0usize;
+    for (char_idx, ch) in text.chars().enumerate() {
+        acc += if ch.is_ascii() {
+            1
+        } else {
+            ch.to_lowercase().map(char::len_utf8).sum::<usize>()
+        };
+        if lowered_byte_offset < acc {
+            return char_idx;
+        }
+        total_chars = char_idx + 1;
+    }
+    if lowered_byte_offset == acc {
+        total_chars
+    } else {
+        0
+    }
+}
+
+fn snippet_from_text(
+    text: &str,
+    match_byte: Option<usize>,
+    match_byte_is_lowercased: bool,
+) -> String {
     let total_chars = text.chars().count();
     if total_chars <= SNIPPET_MAX_CHARS {
         return text.to_string();
     }
     if let Some(byte_index) = match_byte {
-        let prefix_chars = text.get(..byte_index).unwrap_or_default().chars().count();
+        let prefix_chars = if match_byte_is_lowercased {
+            char_index_for_lowercased_byte_offset(text, byte_index)
+        } else {
+            text.get(..byte_index).unwrap_or_default().chars().count()
+        };
         let start = prefix_chars.saturating_sub(SNIPPET_CONTEXT_BEFORE);
         let end = (start + SNIPPET_MAX_CHARS).min(total_chars);
         let core: String = text.chars().skip(start).take(end - start).collect();

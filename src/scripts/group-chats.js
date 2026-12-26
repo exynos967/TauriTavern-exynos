@@ -712,9 +712,13 @@ async function getFirstCharacterMessage(character) {
     return mes;
 }
 
-function resetSelectedGroup() {
+function resetSelectedGroup({ clearEditor = true } = {}) {
     selected_group = null;
     is_group_generating = false;
+    if (clearEditor) {
+        openGroupId = null;
+        newGroupMembers = [];
+    }
 }
 
 function tryCaptureGroupRevisionSession(chatId) {
@@ -1535,6 +1539,9 @@ async function deleteGroup(id) {
     if (deleted) {
         await clearChat();
         selected_group = null;
+        if (openGroupId == id) {
+            openGroupId = null;
+        }
         delete tag_map[id];
         resetChatState();
         await withChatSurfaceRuntimeAdmissionSuspended(async () => {
@@ -1736,17 +1743,22 @@ async function onGroupNameInput() {
 }
 
 /**
- * Checks if a character with the given avatar ID is a member of the group.
- * @param {Group} group Group object
- * @param {string} avatarId Avatar ID to check
- * @returns {boolean} True if the avatar is a member of the group, false otherwise
+ * Returns the authoritative member avatar list for the active group editor context:
+ * - `newGroupMembers` while creating a new group (`menu_type === 'group_create'`).
+ * - The open group's `members` array when an existing group is open in the editor (`openGroupId`).
+ * - `null` when no group is open or being created.
+ *
+ * @returns {string[] | null}
  */
-function isGroupMember(group, avatarId) {
-    if (group && Array.isArray(group.members)) {
-        return group.members.includes(avatarId);
-    } else {
-        return newGroupMembers.includes(avatarId);
+export function getGroupEditorMembers() {
+    if (menu_type === 'group_create') {
+        return newGroupMembers;
     }
+    const openGroup = openGroupId ? groups.find((x) => x.id == openGroupId) : null;
+    if (openGroup && Array.isArray(openGroup.members)) {
+        return openGroup.members;
+    }
+    return null;
 }
 
 /**
@@ -1768,9 +1780,7 @@ function getGroupCharacters({ doFilter = false, onlyMembers = false } = {}) {
         return filtered;
     }
 
-    function handleMembers(results, thisGroup) {
-        const membersArray = thisGroup?.members ?? newGroupMembers;
-
+    function handleMembers(results, membersArray) {
         // Create index map for O(1) lookups in member sort function
         // (separate from characterIndexMap which maps character objects to their array indices)
         const memberIndexMap = new Map(membersArray.map((avatar, index) => [avatar, index]));
@@ -1797,14 +1807,15 @@ function getGroupCharacters({ doFilter = false, onlyMembers = false } = {}) {
         return filtered;
     }
 
-    const thisGroup = openGroupId && groups.find((x) => x.id == openGroupId);
+    const membersArray = getGroupEditorMembers() ?? [];
+    const memberSet = new Set(membersArray);
 
     // Create index map for O(1) lookups when mapping characters to their array indices
     // (separate from memberIndexMap used later for sorting members by their group order)
     const characterIndexMap = new Map(characters.map((char, index) => [char, index]));
 
     const results = characters
-        .filter((x) => isGroupMember(thisGroup, x.avatar) == onlyMembers)
+        .filter((x) => memberSet.has(x.avatar) === onlyMembers)
         .map((x) => ({ item: x, id: characterIndexMap.get(x), type: 'character' }));
 
     // Early return for candidates (non-members)
@@ -1813,7 +1824,7 @@ function getGroupCharacters({ doFilter = false, onlyMembers = false } = {}) {
     }
 
     // Handle members with manual sort capability
-    return handleMembers(results, thisGroup);
+    return handleMembers(results, membersArray);
 }
 
 function printGroupCandidates(pageNumber = undefined) {
@@ -2234,7 +2245,7 @@ export async function openGroupById(groupId, { chatId } = {}) {
             groupChatQueueOrder = new Map();
             setCharacterId(undefined);
             setCharacterName('');
-            resetSelectedGroup();
+            resetSelectedGroup({ clearEditor: false });
             await clearChat({ clearData: true });
             cancelTtsPlay();
             selected_group = groupId;

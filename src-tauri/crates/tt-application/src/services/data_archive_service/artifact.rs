@@ -1,10 +1,56 @@
+use std::sync::Arc;
+
+use uuid::Uuid;
+
 use crate::dto::data_archive_dto::{
     DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT,
     DATA_ARCHIVE_STATE_COMPLETED, UserBackupArchiveResult,
 };
 use tt_domain::errors::DomainError;
 
-use super::{CompletedExportArchive, DataArchiveService, run_blocking};
+use super::{
+    CompletedExportArchive, DataArchiveFileGateway, DataArchiveJobHandle, DataArchiveService,
+    run_blocking,
+};
+
+struct CancelJobOnDrop {
+    job: Arc<DataArchiveJobHandle>,
+    files: Arc<dyn DataArchiveFileGateway>,
+    armed: bool,
+}
+
+impl CancelJobOnDrop {
+    fn new(job: Arc<DataArchiveJobHandle>, files: Arc<dyn DataArchiveFileGateway>) -> Self {
+        Self {
+            job,
+            files,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelJobOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.job.request_cancel();
+        // If the export finished and published `COMPLETED` right before the caller dropped the
+        // future, claim and dispose the newly created artifact so neither the file nor its
+        // protected registry path leaks.
+        if let Ok(status) = self.job.snapshot()
+            && status.state == DATA_ARCHIVE_STATE_COMPLETED
+            && let Ok(Some(completed_path)) = self.job.claim_export_artifact_path()
+        {
+            let _ = self.job.mark_export_artifact_disposed();
+            let _ = self.files.cleanup_export(&completed_path);
+        }
+    }
+}
 
 impl DataArchiveService {
     /// Removes the artifact from the available set before opening a native dialog.
@@ -57,37 +103,40 @@ impl DataArchiveService {
         handle: String,
         include_secrets: bool,
     ) -> Result<UserBackupArchiveResult, DomainError> {
-        let guard = self.storage_maintenance.prepare_archive(false).await?;
-        let executor = self.executor.clone();
-        let files = self.files.clone();
         let protected_paths = self.jobs.protected_export_artifact_paths()?;
-        run_blocking(
+        let files = self.files.clone();
+        let target = run_blocking(
             self.runtime.clone(),
-            "User backup export task join error",
-            move || {
-                let _guard = guard;
-                let target = files.prepare_user_backup_archive(
-                    &handle,
-                    include_secrets,
-                    &protected_paths,
-                )?;
-                let output_path = target.request.output_path.clone();
-                let mut report_progress = |_stage: &str, _progress_percent: f32, _message: &str| {};
-                let is_cancelled = || false;
-
-                if let Err(error) =
-                    executor.export_user_backup(target.request, &mut report_progress, &is_cancelled)
-                {
-                    let _ = files.cleanup_export(&output_path);
-                    return Err(error);
-                }
-
-                Ok(UserBackupArchiveResult {
-                    file_name: target.file_name,
-                    archive_path: output_path.to_string_lossy().to_string(),
-                })
-            },
+            "User backup preparation task join error",
+            move || files.prepare_user_backup_archive(&handle, include_secrets, &protected_paths),
         )
-        .await
+        .await?;
+
+        let job_id = Uuid::new_v4().simple().to_string();
+        let spawned = self.spawn_user_backup_export_job(job_id, target)?;
+        let mut cancel_on_drop = CancelJobOnDrop::new(spawned.job.clone(), self.files.clone());
+
+        let result = spawned.task_handle.await;
+        cancel_on_drop.disarm();
+
+        match result {
+            Ok(Ok(report)) => {
+                let _ = spawned.job.mark_export_artifact_disposed();
+                Ok(UserBackupArchiveResult {
+                    file_name: report.file_name,
+                    archive_path: report.archive_path.to_string_lossy().to_string(),
+                })
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                let _ = spawned
+                    .job
+                    .mark_failed(&format!("User backup export task join error: {error}"));
+                let _ = spawned.job.clear_export_artifact_path();
+                Err(DomainError::InternalError(format!(
+                    "User backup export task join error: {error}"
+                )))
+            }
+        }
     }
 }

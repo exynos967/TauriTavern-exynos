@@ -984,6 +984,10 @@ impl GroupChatRepository for SqliteChatRepository {
 mod tests {
     use std::sync::Arc;
 
+    use super::super::{
+        SNIPPET_CONTEXT_BEFORE, SNIPPET_MAX_CHARS, char_index_for_lowercased_byte_offset,
+        snippet_from_text,
+    };
     use super::*;
     use crate::sqlite::SqliteLibrary;
     use tt_contracts::chat::ChatTarget;
@@ -2841,8 +2845,8 @@ mod tests {
         assert!(macro_hits[0].snippet.starts_with("..."));
         assert!(macro_hits[0].snippet.ends_with("..."));
 
-        // 5. Unicode case-length-changing characters ('İ', 'ß', CJK) never panic and preserve exact
-        //    char-boundary-safe snippet window / fallback behavior.
+        // 5. Unicode case-length-changing characters ('İ', 'ß', CJK) map the lowered byte offset
+        //    back to the exact original character index and center the snippet on the match.
         let unicode_hits = repo
             .search_character_chat_messages(
                 "Starlight",
@@ -2859,9 +2863,13 @@ mod tests {
         assert!(!unicode_hits.is_empty());
         assert_eq!(unicode_hits[0].index, 2);
         assert!((unicode_hits[0].score - 1.0).abs() < 1e-6);
-        assert!(unicode_hits[0].snippet.starts_with('İ'));
+        assert!(unicode_hits[0].snippet.starts_with("..."));
+        assert!(unicode_hits[0].snippet.contains("TARGET_UNICODE"));
         assert!(unicode_hits[0].snippet.ends_with("..."));
-        assert_eq!(unicode_hits[0].snippet.chars().count(), 203);
+        assert_eq!(
+            unicode_hits[0].snippet.chars().count(),
+            SNIPPET_MAX_CHARS + 6
+        );
 
         let cjk_hits = repo
             .search_character_chat_messages(
@@ -2882,6 +2890,195 @@ mod tests {
         assert!(cjk_hits[0].snippet.starts_with("..."));
         assert!(cjk_hits[0].snippet.contains("TARGET_CJK"));
         assert!(cjk_hits[0].snippet.ends_with("..."));
-        assert_eq!(cjk_hits[0].snippet.chars().count(), 206);
+        assert_eq!(cjk_hits[0].snippet.chars().count(), SNIPPET_MAX_CHARS + 6);
+    }
+
+    #[tokio::test]
+    async fn search_messages_maps_lowercased_byte_offsets_accurately_for_unicode_snippets() {
+        use tt_contracts::chat::ChatMessageSearchQuery;
+
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        // Index 0: 300 × 'İ' (2 -> 3 bytes when lowercased) + "needle" + 400 × 'z'.
+        // In `text`, "needle" is at byte 600 (char 300), whereas in `text.to_lowercase()` it is at
+        // byte 900 — which is still a valid UTF-8 boundary inside the trailing 'z's!
+        let expanding_body = format!("{}needle{}", "İ".repeat(300), "z".repeat(400));
+        // Index 1: 600 × 'ẞ' (3 -> 2 bytes when lowercased) + "cobalt" + 400 × 'z'.
+        let shrinking_body = format!("{}cobalt{}", "ẞ".repeat(600), "z".repeat(400));
+        // Index 2: short 'İ' prefix + CJK so match char index <= SNIPPET_CONTEXT_BEFORE (start == 0).
+        let short_prefix_body = format!("{}汉字内容PRISM{}", "İ".repeat(10), "星辰大海".repeat(70));
+        // Index 3: long 'İ' prefix + pure CJK query (needs_lower == false, raw byte offset).
+        let raw_cjk_body = format!("{}量子星门{}", "İ".repeat(600), "z".repeat(400));
+
+        let payload = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            r#"{"user_name":"You","character_name":"UnicodeChar","chat_metadata":{}}"#,
+            serde_json::json!({"name": "You", "is_user": true, "mes": expanding_body}),
+            serde_json::json!({"name": "You", "is_user": true, "mes": shrinking_body}),
+            serde_json::json!({"name": "You", "is_user": true, "mes": short_prefix_body}),
+            serde_json::json!({"name": "You", "is_user": true, "mes": raw_cjk_body}),
+        );
+
+        commit_bytes(
+            &repo,
+            ChatTarget::Character {
+                character_id: "UnicodeChar".to_string(),
+                file_name: "unicode-snippets".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: true,
+                cold_source: None,
+            },
+            payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Expanding case-fold ('İ' × 300) centers directly on "needle".
+        let expanding_hits = repo
+            .search_character_chat_messages(
+                "UnicodeChar",
+                "unicode-snippets",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "needle".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(expanding_hits.len(), 1);
+        assert_eq!(expanding_hits[0].index, 0);
+        assert!(expanding_hits[0].snippet.contains("needle"));
+        assert!(
+            expanding_hits[0]
+                .snippet
+                .starts_with(&format!("...{}needle", "İ".repeat(SNIPPET_CONTEXT_BEFORE)))
+        );
+        assert!(expanding_hits[0].snippet.ends_with("..."));
+        assert_eq!(
+            expanding_hits[0].snippet.chars().count(),
+            SNIPPET_MAX_CHARS + 6
+        );
+
+        // 2. Shrinking case-fold ('ẞ' × 600) centers directly on "cobalt".
+        let shrinking_hits = repo
+            .search_character_chat_messages(
+                "UnicodeChar",
+                "unicode-snippets",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "cobalt".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(shrinking_hits.len(), 1);
+        assert_eq!(shrinking_hits[0].index, 1);
+        assert!(shrinking_hits[0].snippet.contains("cobalt"));
+        assert!(
+            shrinking_hits[0]
+                .snippet
+                .starts_with(&format!("...{}cobalt", "ẞ".repeat(SNIPPET_CONTEXT_BEFORE)))
+        );
+        assert!(shrinking_hits[0].snippet.ends_with("..."));
+        assert_eq!(
+            shrinking_hits[0].snippet.chars().count(),
+            SNIPPET_MAX_CHARS + 6
+        );
+
+        // 3. Short 'İ' prefix + CJK keeps start == 0 (no leading ellipsis) and contains the match.
+        let short_hits = repo
+            .search_character_chat_messages(
+                "UnicodeChar",
+                "unicode-snippets",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "prism".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_hits.len(), 1);
+        assert_eq!(short_hits[0].index, 2);
+        assert!(short_hits[0].snippet.starts_with(&"İ".repeat(10)));
+        assert!(short_hits[0].snippet.contains("汉字内容PRISM"));
+        assert!(short_hits[0].snippet.ends_with("..."));
+        assert_eq!(short_hits[0].snippet.chars().count(), SNIPPET_MAX_CHARS + 3);
+
+        // 4. Non-lowercased CJK query after 600 × 'İ' preserves exact raw byte offset mapping.
+        let raw_cjk_hits = repo
+            .search_character_chat_messages(
+                "UnicodeChar",
+                "unicode-snippets",
+                ChatMessageSearchQuery {
+                    macro_engine: None,
+                    query: "量子星门".to_string(),
+                    limit: 5,
+                    filters: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw_cjk_hits.len(), 1);
+        assert_eq!(raw_cjk_hits[0].index, 3);
+        assert!(raw_cjk_hits[0].snippet.contains("量子星门"));
+        assert!(raw_cjk_hits[0].snippet.starts_with(&format!(
+            "...{}量子星门",
+            "İ".repeat(SNIPPET_CONTEXT_BEFORE)
+        )));
+        assert!(raw_cjk_hits[0].snippet.ends_with("..."));
+        assert_eq!(
+            raw_cjk_hits[0].snippet.chars().count(),
+            SNIPPET_MAX_CHARS + 6
+        );
+
+        // 5. Direct helper edge cases: None offset, out-of-bounds offset, Greek sigma,
+        //    mid-expansion offset inside 'İ' -> "i\u{307}", ASCII fast path, and short text.
+        let none_snippet = snippet_from_text(&expanding_body, None, true);
+        assert_eq!(
+            none_snippet,
+            format!("{}...", "İ".repeat(SNIPPET_MAX_CHARS))
+        );
+        assert_eq!(none_snippet.chars().count(), SNIPPET_MAX_CHARS + 3);
+
+        let oob_snippet = snippet_from_text(&expanding_body, Some(usize::MAX), true);
+        assert_eq!(oob_snippet, format!("{}...", "İ".repeat(SNIPPET_MAX_CHARS)));
+
+        let short_text = "İ短文本needle";
+        assert_eq!(snippet_from_text(short_text, Some(12), true), short_text);
+        assert_eq!(snippet_from_text(short_text, None, true), short_text);
+
+        // Greek final vs non-final Sigma ('Σ' -> 'ς'/'σ', both 2 UTF-8 bytes) stays aligned.
+        let sigma_text = "Σ Σneedle";
+        let sigma_lowered = sigma_text.to_lowercase();
+        let sigma_needle_byte = sigma_lowered.find("needle").unwrap();
+        assert_eq!(
+            char_index_for_lowercased_byte_offset(sigma_text, sigma_needle_byte),
+            3
+        );
+
+        // Offset landing on combining dot '\u{307}' inside 'İ'.to_lowercase() maps to 'İ' (char 0).
+        assert_eq!(char_index_for_lowercased_byte_offset("İabc", 1), 0);
+        assert_eq!(char_index_for_lowercased_byte_offset("İabc", 3), 1);
+        assert_eq!(char_index_for_lowercased_byte_offset("İabc", 6), 4);
+        assert_eq!(char_index_for_lowercased_byte_offset("İabc", 7), 0);
+
+        // ASCII fast path matches exact indices, end-of-string, and out-of-bounds fallback.
+        assert_eq!(char_index_for_lowercased_byte_offset("abcdef", 3), 3);
+        assert_eq!(char_index_for_lowercased_byte_offset("abcdef", 6), 6);
+        assert_eq!(char_index_for_lowercased_byte_offset("abcdef", 7), 0);
     }
 }

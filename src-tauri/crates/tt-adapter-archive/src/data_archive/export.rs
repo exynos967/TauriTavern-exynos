@@ -223,6 +223,43 @@ impl<W: Write + Seek> StructuredExportSink for ZipStructuredExportSink<'_, W> {
     }
 }
 
+struct PartialArchiveFileGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> PartialArchiveFileGuard<'a> {
+    fn create_new(path: &'a Path) -> Result<(Self, File), DomainError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| internal_error("Failed to create export archive file", error))?;
+        Ok((Self { path, armed: true }, file))
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialArchiveFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(remove_error) = fs::remove_file(self.path)
+            && remove_error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %remove_error,
+                "Failed to remove incomplete export archive after failure"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_export_archive(
     source_root: &Path,
@@ -257,13 +294,13 @@ fn run_export_archive(
         .compression_method(CompressionMethod::Stored)
         .unix_permissions(0o755);
 
-    let output_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_path)
-        .map_err(|error| internal_error("Failed to create export archive file", error))?;
+    // Bind `partial_file_guard` before `output_file` so the OS file handle always drops and closes
+    // before `PartialArchiveFileGuard::drop` unlinks `output_path` (including on Windows and on
+    // panic unwinding). The guard is only constructed once `create_new(true)` succeeds, so a
+    // pre-existing file at `output_path` is never deleted on collision.
+    let (mut partial_file_guard, output_file) = PartialArchiveFileGuard::create_new(output_path)?;
 
-    let write_result = (|| -> Result<(), DomainError> {
+    {
         let buffered_output = BufWriter::with_capacity(FILE_IO_BUFFER_BYTES, output_file);
         let mut writer = ZipWriter::new(buffered_output);
 
@@ -319,23 +356,10 @@ fn run_export_archive(
         buffered_output
             .flush()
             .map_err(|error| internal_error("Failed to flush export archive", error))?;
-
-        ensure_not_cancelled(is_cancelled)?;
-        Ok(())
-    })();
-
-    if let Err(error) = write_result {
-        if let Err(remove_error) = fs::remove_file(output_path)
-            && remove_error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %output_path.display(),
-                error = %remove_error,
-                "Failed to remove incomplete export archive after failure"
-            );
-        }
-        return Err(error);
     }
+
+    ensure_not_cancelled(is_cancelled)?;
+    partial_file_guard.disarm();
 
     report_progress("finalizing", 100.0, "Export completed");
 
@@ -1113,6 +1137,29 @@ mod tests {
         assert!(
             !failed_output.exists(),
             "partial output archive must be deleted after structured streaming error"
+        );
+
+        // 3. Panic unwinding mid-write still closes the file handle and deletes the partial ZIP.
+        let panicked_output = temp.path().join("panicked.zip");
+        let panic_result = std::panic::catch_unwind(|| {
+            let mut stream_panicking = |sink: &mut dyn StructuredExportSink| {
+                sink.write_entry("settings.json", b"{}")?;
+                panic!("simulated mid-export panic");
+            };
+            let _ = run_export_user_backup_archive(
+                &user_root,
+                &panicked_output,
+                false,
+                Some(&mut stream_panicking),
+                &mut |_, _, _| {},
+                &|| false,
+                |_| Ok(Personas::new()),
+            );
+        });
+        assert!(panic_result.is_err(), "panic must propagate");
+        assert!(
+            !panicked_output.exists(),
+            "PartialArchiveFileGuard must delete partial ZIP during panic unwinding"
         );
     }
 }

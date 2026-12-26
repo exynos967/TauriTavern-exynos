@@ -1,5 +1,5 @@
-import { afterAll, expect, test } from '@rstest/core';
-import { createFrontend } from '../helpers/frontend.mjs';
+import { afterAll, expect, onTestFinished, test } from '@rstest/core';
+import { captureBrowserErrors, createFrontend } from '../helpers/frontend.mjs';
 
 const { window, load, startHost, initializeChatRendering, close } = await createFrontend();
 const handles = new Map();
@@ -365,4 +365,182 @@ test('folder mode single-pass scan preserves OPEN + overlapping CLOSED folders, 
     expect(emptySearch.map(e => `${e.type}:${e.id}`)).toEqual(['tag:f-empty']);
     expect(emptySearch[0].entities).toEqual([]);
     expect(emptySearch[0].hidden).toBe(0);
+});
+
+test('group editor tag filters use active editor members across group create, background selected_group, and existing openGroupId', async () => {
+    const app = await createFrontend();
+    onTestFinished(app.close);
+    const { errors, failed } = captureBrowserErrors(app.window);
+
+    const groupHandles = new Map();
+    let nextGroupRid = 1000;
+    const baseInvoke = app.window.__TAURI_INTERNALS__.invoke;
+    app.window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'open_chat_payload_jsonl' && args?.target?.kind === 'group') {
+            const rid = nextGroupRid++;
+            groupHandles.set(rid, new app.window.TextEncoder().encode(`${JSON.stringify({ chat_metadata: { integrity: 'grp-int' } })}\n`));
+            return { readerId: rid, revision: 1 };
+        }
+        if (command === 'read_bytes' && groupHandles.has(args?.rid)) {
+            const buf = groupHandles.get(args.rid);
+            groupHandles.set(args.rid, new app.window.Uint8Array(0));
+            return buf;
+        }
+        if (command === 'plugin:resources|close' && groupHandles.has(args?.rid)) {
+            groupHandles.delete(args.rid);
+            return;
+        }
+        if (command === 'group_handle' && args?.request?.action === 'update') {
+            return { ok: true };
+        }
+        return baseInvoke(command, args, options);
+    };
+
+    await app.startHost();
+    const appMain = await app.load('script.js');
+    const appEvents = await app.load('scripts/events.js');
+    const appTags = await app.load('scripts/tags.js');
+    const appFilters = await app.load('scripts/filters.js');
+    const appGroups = await app.load('scripts/group-chats.js');
+    const appPowerUser = await app.load('scripts/power-user.js');
+
+    const started = [
+        appEvents.event_types.APP_READY,
+        appEvents.event_types.SETTINGS_UPDATED,
+        appEvents.event_types.EXTENSION_SETTINGS_LOADED,
+        appEvents.event_types.CHAT_CHANGED,
+    ].map(event => new Promise(resolve => appEvents.eventSource.once(event, resolve)));
+    app.window.jQuery.holdReady(false);
+    await Promise.race([Promise.all(started), failed]);
+
+    for (const helper of [appMain.entitiesFilter, appGroups.groupCandidatesFilter, appGroups.groupMembersFilter]) {
+        helper.setFilterData(appFilters.FILTER_TYPES.TAG, { selected: [], excluded: [] }, true);
+        helper.setFilterData(appFilters.FILTER_TYPES.SEARCH, '', true);
+        helper.setFilterData(appFilters.FILTER_TYPES.FOLDER, appFilters.FILTER_STATES.UNDEFINED, true);
+        helper.setFilterData(appFilters.FILTER_TYPES.FAV, appFilters.FILTER_STATES.UNDEFINED, true);
+        helper.setFilterData(appFilters.FILTER_TYPES.GROUP, appFilters.FILTER_STATES.UNDEFINED, true);
+    }
+    appPowerUser.power_user.show_tag_filters = true;
+    appPowerUser.power_user.show_tag_filters_group_candidates = true;
+    appPowerUser.power_user.show_tag_filters_group_members = true;
+
+    const alice = makeCharacter('Alice');
+    const bob = makeCharacter('Bob');
+    const carol = makeCharacter('Carol');
+    appMain.characters.splice(0, appMain.characters.length, alice, bob, carol);
+
+    const groupA = {
+        id: 'grp-a',
+        name: 'Group A',
+        chat_id: 'grp-a-chat',
+        chats: ['grp-a-chat'],
+        members: ['Alice.png'],
+        disabled_members: [],
+    };
+    const groupB = {
+        id: 'grp-b',
+        name: 'Group B',
+        chat_id: 'grp-b-chat',
+        chats: ['grp-b-chat'],
+        members: ['Carol.png'],
+        disabled_members: [],
+    };
+    appGroups.applyGroupsSnapshot([groupA, groupB]);
+
+    const tagAlice = { id: 't-alice', name: 'AliceTag', folder_type: appTags.TAG_FOLDER_DEFAULT_TYPE, sort_order: 1, color: '', color2: '' };
+    const tagBob = { id: 't-bob', name: 'BobTag', folder_type: appTags.TAG_FOLDER_DEFAULT_TYPE, sort_order: 2, color: '', color2: '' };
+    const tagCarol = { id: 't-carol', name: 'CarolTag', folder_type: appTags.TAG_FOLDER_DEFAULT_TYPE, sort_order: 3, color: '', color2: '' };
+    appTags.loadTagsSettings({
+        tags: [tagAlice, tagBob, tagCarol],
+        tag_map: {
+            'Alice.png': ['t-alice'],
+            'Bob.png': ['t-bob'],
+            'Carol.png': ['t-carol'],
+        },
+    });
+
+    const membersFilterEl = app.window.document.querySelector('.rm_group_members_header ~ .rm_tag_controls .rm_tag_filter');
+    const candidatesFilterEl = app.window.document.querySelector('#rm_group_add_members_header ~ .rm_tag_controls .rm_tag_filter');
+    const filterTagIds = el => Array.from(el.querySelectorAll('.tag:not(.actionable)')).map(node => node.id);
+    const absentTagIds = el => Array.from(el.querySelectorAll('.tag.tag-absent')).map(node => node.id);
+
+    async function clickMemberAction(containerSelector, chid, action) {
+        const updated = new Promise(resolve => appEvents.eventSource.once(appEvents.event_types.GROUP_UPDATED, resolve));
+        const button = app.window.document.querySelector(`${containerSelector} .group_member[data-chid="${chid}"] [data-action="${action}"]`);
+        expect(button).not.toBeNull();
+        app.window.jQuery(button).trigger('click');
+        await Promise.race([updated, failed]);
+    }
+
+    // 1. Creating a new group when selected_group is null:
+    // candidates list shows all ordinary tags as active; members list starts empty and updates via newGroupMembers.
+    appGroups.resetSelectedGroup();
+    appGroups.select_group_chats(null, true);
+    expect(appGroups.selected_group).toBeNull();
+    expect(appGroups.getGroupEditorMembers()).toEqual([]);
+    expect(filterTagIds(candidatesFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual([]);
+    expect(filterTagIds(membersFilterEl)).toEqual([]);
+
+    // Add Bob (chid 1) to newGroupMembers.
+    await clickMemberAction('#rm_group_add_members', 1, 'add');
+    expect(appGroups.getGroupEditorMembers()).toEqual(['Bob.png']);
+    expect(filterTagIds(membersFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(membersFilterEl)).toEqual(['t-alice', 't-carol']);
+    expect(filterTagIds(candidatesFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual(['t-bob']);
+
+    // Remove Bob from newGroupMembers -> members list clears back to empty, candidates restore all active tags.
+    await clickMemberAction('#rm_group_members', 1, 'remove');
+    expect(appGroups.getGroupEditorMembers()).toEqual([]);
+    expect(filterTagIds(membersFilterEl)).toEqual([]);
+    expect(filterTagIds(candidatesFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual([]);
+
+    // 2. Creating a new group while background group A (Alice) is still selected_group:
+    // candidates & members tag filters must track newGroupMembers, NOT background group A.
+    await appGroups.openGroupById('grp-a', { chatId: 'grp-a-chat' });
+    expect(appGroups.selected_group).toBe('grp-a');
+    expect(absentTagIds(membersFilterEl)).toEqual(['t-bob', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual(['t-alice']);
+
+    appGroups.select_group_chats(null, true);
+    expect(appGroups.selected_group).toBe('grp-a');
+    expect(appGroups.openGroupId).toBeNull();
+    expect(appGroups.getGroupEditorMembers()).toEqual([]);
+    expect(filterTagIds(membersFilterEl)).toEqual([]);
+    expect(filterTagIds(candidatesFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual([]);
+
+    await clickMemberAction('#rm_group_add_members', 1, 'add');
+    expect(appGroups.selected_group).toBe('grp-a');
+    expect(appGroups.getGroupEditorMembers()).toEqual(['Bob.png']);
+    expect(absentTagIds(membersFilterEl)).toEqual(['t-alice', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual(['t-bob']);
+
+    // A full printCharacters refresh while creating must keep reflecting newGroupMembers, not background group A.
+    await appMain.printCharacters();
+    expect(absentTagIds(membersFilterEl)).toEqual(['t-alice', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual(['t-bob']);
+
+    // 3. Editing an existing group B (openGroupId = 'grp-b') while selected_group is still 'grp-a' (or null):
+    // tag filters must reflect group B's members (Carol), not selected_group (Alice).
+    appGroups.select_group_chats('grp-b', true);
+    expect(appGroups.selected_group).toBe('grp-a');
+    expect(appGroups.openGroupId).toBe('grp-b');
+    expect(appGroups.getGroupEditorMembers()).toEqual(['Carol.png']);
+    expect(filterTagIds(membersFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(membersFilterEl)).toEqual(['t-alice', 't-bob']);
+    expect(filterTagIds(candidatesFilterEl)).toEqual(['t-alice', 't-bob', 't-carol']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual(['t-carol']);
+
+    // Also works when editing group B with selected_group unset.
+    appGroups.resetSelectedGroup();
+    appGroups.select_group_chats('grp-b', true);
+    expect(appGroups.selected_group).toBeNull();
+    expect(appGroups.openGroupId).toBe('grp-b');
+    expect(absentTagIds(membersFilterEl)).toEqual(['t-alice', 't-bob']);
+    expect(absentTagIds(candidatesFilterEl)).toEqual(['t-carol']);
+
+    expect(errors).toEqual([]);
 });

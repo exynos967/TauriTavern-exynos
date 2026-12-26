@@ -17,7 +17,7 @@ import {
 } from '../script.js';
 import { FILTER_TYPES, FILTER_STATES, DEFAULT_FILTER_STATE, isFilterState, FilterHelper } from './filters.js';
 
-import { groupCandidatesFilter, groupMembersFilter, groups, selected_group } from './group-chats.js';
+import { getGroupEditorMembers, groupCandidatesFilter, groupMembersFilter, groups, selected_group } from './group-chats.js';
 import { download, onlyUnique, parseJsonFile, uuidv4, getSortableDelay, flashHighlight, equalsIgnoreCaseAndAccents, includesIgnoreCaseAndAccents, removeFromArray, getFreeName, debounce, findChar, escapeHtml } from './utils.js';
 import { power_user } from './power-user.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -124,19 +124,19 @@ function isGroupContext(type) {
 /**
  * Gets visible character avatars for a group context.
  * @param {tag_filter_type} type - The filter type
- * @param {object} currentGroup - The current group object
+ * @param {string[] | null} groupMembers - Active group editor member avatars
  * @returns {string[]} Array of visible character avatars
  */
-function getVisibleAvatarsForGroupContext(type, currentGroup) {
-    if (!currentGroup || !Array.isArray(currentGroup.members)) {
+function getVisibleAvatarsForGroupContext(type, groupMembers) {
+    if (!Array.isArray(groupMembers)) {
         return [];
     }
 
     switch (type) {
         case tag_filter_type.group_members_list:
-            return currentGroup.members;
+            return groupMembers;
         case tag_filter_type.group_candidates_list: {
-            const memberSet = new Set(currentGroup.members);
+            const memberSet = new Set(groupMembers);
             const candidates = [];
             for (const c of characters) {
                 if (!memberSet.has(c.avatar)) {
@@ -1677,7 +1677,7 @@ function createTagFilterRefreshContext() {
     const tagsToDisplay = tags
         .filter(tag => assignedTagIds.has(tag.id))
         .sort(compareTagsForSort);
-    const currentGroup = selected_group ? groups.find(group => group.id === selected_group) : null;
+    const activeGroupMembers = getGroupEditorMembers();
     const navigatedTags = power_user.bogus_folders ? getOpenBogusFolders() : [];
 
     return {
@@ -1685,7 +1685,7 @@ function createTagFilterRefreshContext() {
         groupActionTags,
         inListActionTags,
         tagsToDisplay,
-        currentGroup,
+        activeGroupMembers,
         navigatedTags,
     };
 }
@@ -1717,7 +1717,7 @@ function renderTagFilters(type, context) {
     let tagsToDisplay = context.tagsToDisplay;
     let inactiveTags = [];
     if (isGroup) {
-        const visibleAvatars = getVisibleAvatarsForGroupContext(type, context.currentGroup);
+        const visibleAvatars = getVisibleAvatarsForGroupContext(type, context.activeGroupMembers);
         if (visibleAvatars.length) {
             const activeTagIds = new Set();
             for (let i = 0; i < visibleAvatars.length; i++) {
@@ -1863,11 +1863,11 @@ export function applyTagsOnGroupSelect(groupId = null, { refreshFilters = true }
         const currentTagIds = new Set($('#groupTagList').find('.tag').map((_, el) => $(el).attr('id')).get());
         const currentTags = tags.filter(x => currentTagIds.has(x.id));
         printTagList($('#groupTagList'), { forEntityOrKey: undefined, tags: currentTags, tagOptions: { removable: true } });
-        return;
+    } else {
+        groupId = groupId ?? (selected_group ? Number(selected_group) : undefined);
+        printTagList($('#groupTagList'), { forEntityOrKey: groupId, tagOptions: { removable: true } });
     }
 
-    groupId = groupId ?? (selected_group ? Number(selected_group) : undefined);
-    printTagList($('#groupTagList'), { forEntityOrKey: groupId, tagOptions: { removable: true } });
     if (refreshFilters) {
         printTagFiltersBatch([
             tag_filter_type.group_candidates_list,

@@ -427,17 +427,35 @@ pub fn export_user_structured_files(
             }
         }
 
-        // 3. World infos (`worlds/<name>.json`, losslessly reconstructed from `world_books` + `world_entries`)
+        // 3. World infos (`worlds/<name>.json`, losslessly reconstructed one book at a time from
+        //    `world_books` + `world_entries` without loading all `book_meta_raw` blobs into memory
+        //    or running the unused `SUM(token_count)` subquery)
         {
             sink.ensure_not_cancelled()?;
-            let books = super::world_info_sql::list_world_books_meta_conn(conn)?;
-            for meta in books {
+            let book_names: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM world_books ORDER BY name ASC")
+                    .map_err(|e| map_sqlite_error("Prepare export world_books names", e))?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("Query export world_books names", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("Read export world_book name", e))?
+            };
+            for book_name in book_names {
                 sink.ensure_not_cancelled()?;
-                let entries = super::world_info_sql::read_world_entries_for_book(conn, &meta.name)?;
-                let raw = tt_domain::models::world_info::codec::serialize_world_book_json(
-                    &meta, &entries,
+                let Some(raw) =
+                    super::world_info_sql::read_world_book_raw_for_sync(conn, &book_name)?
+                else {
+                    continue;
+                };
+                let bytes = tt_domain::models::world_info::codec::serialize_world_book_raw_json(
+                    &book_name,
+                    &raw.book_meta_raw,
+                    &raw.entry_key_order,
+                    &raw.entries,
                 )?;
-                sink.write_entry(&format!("worlds/{}.json", meta.name), &raw)?;
+                sink.write_entry(&format!("worlds/{book_name}.json"), &bytes)?;
             }
         }
 
@@ -1316,5 +1334,129 @@ mod tests {
             sink.entries["chats/Alice/large.jsonl"],
             expected.into_bytes()
         );
+    }
+
+    #[test]
+    fn exports_world_books_one_at_a_time_losslessly_and_cancels_before_reading_next_book() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::sqlite::world_info_sql::{
+            list_world_books_meta_conn, read_world_entries_for_book,
+            upsert_world_book_from_json_in_tx,
+        };
+        use tt_domain::models::world_info::codec::serialize_world_book_json;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let alpha_blob = "A".repeat(128 * 1024);
+        let beta_blob = "B".repeat(128 * 1024);
+        let alpha_raw = format!(
+            r#"{{"name":"Alpha Lore","extensions":{{"tag":"alpha"}},"originalData":{{"blob":"{alpha_blob}"}},"entries":{{"10":{{"uid":10,"comment":"Second","key":["k2"],"content":"Body 2","extra":true}},"2":{{"uid":2,"comment":"First","key":["k1"],"content":"Body 1"}}}}}}"#
+        );
+        let beta_raw = format!(
+            r#"{{"name":"Beta Lore","originalData":{{"blob":"{beta_blob}"}},"entries":{{"0":{{"uid":0,"comment":"Citadel","key":["citadel"],"content":"High walls"}}}}}}"#
+        );
+
+        library
+            .with_tx(|tx| {
+                upsert_world_book_from_json_in_tx(tx, "01_Alpha", alpha_raw.as_bytes(), 100)?;
+                upsert_world_book_from_json_in_tx(tx, "02_Beta", beta_raw.as_bytes(), 200)?;
+                Ok(())
+            })
+            .expect("seed world books");
+
+        // 1. Lossless export matches full `serialize_world_book_json` byte-for-byte.
+        let expected_by_name: BTreeMap<String, Vec<u8>> = library
+            .with_read(|conn| {
+                let mut out = BTreeMap::new();
+                for meta in list_world_books_meta_conn(conn)? {
+                    let entries = read_world_entries_for_book(conn, &meta.name)?;
+                    let bytes = serialize_world_book_json(&meta, &entries)?;
+                    out.insert(format!("worlds/{}.json", meta.name), bytes);
+                }
+                Ok(out)
+            })
+            .expect("compute reference world book bytes");
+
+        let exported: BTreeMap<String, Vec<u8>> =
+            collect_user_structured_files(&library, temp.path(), false)
+                .expect("export world books")
+                .into_iter()
+                .collect();
+        assert_eq!(exported.len(), 2);
+        assert_eq!(
+            exported["worlds/01_Alpha.json"],
+            expected_by_name["worlds/01_Alpha.json"]
+        );
+        assert_eq!(
+            exported["worlds/02_Beta.json"],
+            expected_by_name["worlds/02_Beta.json"]
+        );
+        let alpha_json: serde_json::Value =
+            serde_json::from_slice(&exported["worlds/01_Alpha.json"]).expect("valid alpha json");
+        assert_eq!(alpha_json["originalData"]["blob"], alpha_blob);
+        assert_eq!(alpha_json["extensions"]["tag"], "alpha");
+        let alpha_entry_keys: Vec<&String> = alpha_json["entries"]
+            .as_object()
+            .expect("entries object")
+            .keys()
+            .collect();
+        assert_eq!(alpha_entry_keys, vec!["10", "2"]);
+
+        // 2. Replace `02_Beta`'s `book_meta_raw` with a SQLite BLOB (which fails `row.get::<_, String>`
+        //    if eagerly fetched) and cancel right after `worlds/01_Alpha.json` is written.
+        //    Export must return `Cancelled` without ever reading `02_Beta`'s `book_meta_raw`.
+        library
+            .with_write(|conn| {
+                conn.execute(
+                    "UPDATE world_books SET book_meta_raw = X'deadbeef' WHERE name = '02_Beta'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("poison second book_meta_raw with blob", e))?;
+                Ok(())
+            })
+            .expect("poison second book");
+
+        struct CancelAfterFirstWorldSink {
+            cancelled: AtomicBool,
+            emitted_paths: Vec<String>,
+        }
+
+        impl StructuredExportSink for CancelAfterFirstWorldSink {
+            fn ensure_not_cancelled(&self) -> Result<(), DomainError> {
+                if self.cancelled.load(Ordering::Acquire) {
+                    return Err(DomainError::cancelled("Job cancelled"));
+                }
+                Ok(())
+            }
+
+            fn write_entry_with(
+                &mut self,
+                rel_path: &str,
+                write_body: &mut dyn FnMut(&mut dyn std::io::Write) -> Result<(), DomainError>,
+            ) -> Result<(), DomainError> {
+                let mut bytes = Vec::new();
+                write_body(&mut bytes)?;
+                self.emitted_paths.push(rel_path.to_owned());
+                if rel_path == "worlds/01_Alpha.json" {
+                    self.cancelled.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+
+        let mut sink = CancelAfterFirstWorldSink {
+            cancelled: AtomicBool::new(false),
+            emitted_paths: Vec::new(),
+        };
+        let err =
+            export_user_structured_files(&library, temp.path(), false, empty_personas, &mut sink)
+                .expect_err("export must stop with Cancelled after first world book");
+        assert!(
+            matches!(err, DomainError::Cancelled(_)),
+            "expected Cancelled before reading poisoned 02_Beta book_meta_raw, got: {err:?}"
+        );
+        assert_eq!(sink.emitted_paths, vec!["worlds/01_Alpha.json".to_string()]);
     }
 }

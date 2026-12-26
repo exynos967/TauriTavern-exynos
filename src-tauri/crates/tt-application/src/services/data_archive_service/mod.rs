@@ -18,16 +18,23 @@ use tt_domain::errors::DomainError;
 
 pub(crate) use job::DataArchiveJobHandle;
 pub use job::DataArchiveJobRegistry;
+pub(crate) use ports::{ArchiveExportExecutionReport, UserBackupArchiveTarget};
 #[cfg(test)]
 pub(crate) use ports::{
-    ArchiveExportExecutionReport, ArchiveImportExecutionReport, ExportArchiveExecutionRequest,
-    ImportArchiveExecutionRequest, UserBackupArchiveExecutionRequest, UserBackupArchiveTarget,
+    ArchiveImportExecutionReport, ExportArchiveExecutionRequest, ImportArchiveExecutionRequest,
+    UserBackupArchiveExecutionRequest,
 };
 pub use ports::{DataArchiveExecutor, DataArchiveFileGateway};
 
 pub struct CompletedExportArchive {
     pub archive_path: PathBuf,
     pub file_name: String,
+}
+
+pub(super) struct SpawnedExportJob {
+    pub(super) job: Arc<DataArchiveJobHandle>,
+    pub(super) task_handle:
+        tokio::task::JoinHandle<Result<ArchiveExportExecutionReport, DomainError>>,
 }
 
 pub struct DataArchiveService {
@@ -168,33 +175,112 @@ impl DataArchiveService {
             .files
             .prepare_export_archive(&job_id, &protected_paths)?;
         let output_path = request.output_path.clone();
-        let job = Arc::new(DataArchiveJobHandle::new_export(
-            &job_id,
+        let executor = self.executor.clone();
+        let _ = self.spawn_export_job(
+            job_id.clone(),
+            output_path,
+            move |report_progress, is_cancelled| {
+                executor.export_full_data(request, report_progress, is_cancelled)
+            },
+        )?;
+        Ok(job_id)
+    }
+
+    pub fn start_user_backup_export(
+        &self,
+        handle: String,
+        include_secrets: bool,
+    ) -> Result<String, DomainError> {
+        let protected_paths = self.jobs.protected_export_artifact_paths()?;
+        let target =
+            self.files
+                .prepare_user_backup_archive(&handle, include_secrets, &protected_paths)?;
+        let job_id = Uuid::new_v4().simple().to_string();
+        let _ = self.spawn_user_backup_export_job(job_id.clone(), target)?;
+        Ok(job_id)
+    }
+
+    pub(super) fn spawn_user_backup_export_job(
+        &self,
+        job_id: String,
+        target: UserBackupArchiveTarget,
+    ) -> Result<SpawnedExportJob, DomainError> {
+        let output_path = target.request.output_path.clone();
+        let file_name = target.file_name;
+        let request = target.request;
+        let executor = self.executor.clone();
+        self.spawn_export_job(
+            job_id,
             output_path.clone(),
-        ));
+            move |report_progress, is_cancelled| {
+                executor.export_user_backup(request, report_progress, is_cancelled)?;
+                Ok(ArchiveExportExecutionReport {
+                    file_name,
+                    archive_path: output_path,
+                })
+            },
+        )
+    }
+
+    fn spawn_export_job(
+        &self,
+        job_id: String,
+        output_path: PathBuf,
+        run_export: impl FnOnce(
+            &mut dyn FnMut(&str, f32, &str),
+            &dyn Fn() -> bool,
+        ) -> Result<ArchiveExportExecutionReport, DomainError>
+        + Send
+        + 'static,
+    ) -> Result<SpawnedExportJob, DomainError> {
+        let job = Arc::new(DataArchiveJobHandle::new_export(&job_id, output_path));
         self.jobs.insert(&job_id, job.clone())?;
 
-        let executor = self.executor.clone();
         let storage_maintenance = self.storage_maintenance.clone();
         let files = self.files.clone();
         let runtime = self.runtime.clone();
+        let task_job = job.clone();
 
-        runtime.clone().spawn(async move {
-            let _ = job.mark_running("starting", "Export job started");
+        let task_handle = runtime.clone().spawn(async move {
+            let _ = task_job.mark_running("starting", "Export job started");
+            if task_job.is_cancel_requested() {
+                let _ = task_job.mark_cancelled();
+                let _ = task_job.clear_export_artifact_path();
+                return Err(DomainError::cancelled("Job cancelled"));
+            }
+
             let guard = match storage_maintenance.prepare_archive(false).await {
                 Ok(guard) => guard,
                 Err(error) => {
-                    let _ = job.mark_failed(&error.to_string());
-                    let _ = files.cleanup_export(&output_path);
-                    let _ = job.clear_export_artifact_path();
-                    return;
+                    let cancelled = task_job.is_cancel_requested() || is_cancelled_error(&error);
+                    if cancelled {
+                        let _ = task_job.mark_cancelled();
+                    } else {
+                        let _ = task_job.mark_failed(&error.to_string());
+                    }
+                    let _ = task_job.clear_export_artifact_path();
+                    return Err(if cancelled {
+                        DomainError::cancelled("Job cancelled")
+                    } else {
+                        error
+                    });
                 }
             };
 
-            let blocking_job = job.clone();
+            if task_job.is_cancel_requested() {
+                drop(guard);
+                let _ = task_job.mark_cancelled();
+                let _ = task_job.clear_export_artifact_path();
+                return Err(DomainError::cancelled("Job cancelled"));
+            }
+
+            let blocking_job = task_job.clone();
             let blocking_result = runtime
                 .spawn_blocking(move || {
                     let _guard = guard;
+                    if blocking_job.is_cancel_requested() {
+                        return Err(DomainError::cancelled("Job cancelled"));
+                    }
                     let progress_job = blocking_job.clone();
                     let mut report_progress =
                         move |stage: &str, progress_percent: f32, message: &str| {
@@ -204,33 +290,68 @@ impl DataArchiveService {
                     let cancel_job = blocking_job.clone();
                     let is_cancelled = move || cancel_job.is_cancel_requested();
 
-                    executor.export_full_data(request, &mut report_progress, &is_cancelled)
+                    run_export(&mut report_progress, &is_cancelled)
                 })
                 .await;
 
             match blocking_result {
-                Ok(Ok(result)) => {
-                    let _ = job.mark_completed_export(result.file_name, result.archive_path);
+                Ok(Ok(report)) => {
+                    if task_job.is_cancel_requested() {
+                        // Safe: `run_export` succeeded, so this job exclusively created `report.archive_path`.
+                        let _ = files.cleanup_export(&report.archive_path);
+                        let _ = task_job.mark_cancelled();
+                        let _ = task_job.clear_export_artifact_path();
+                        return Err(DomainError::cancelled("Job cancelled"));
+                    }
+                    let _ = task_job.mark_completed_export(
+                        report.file_name.clone(),
+                        report.archive_path.clone(),
+                    );
+                    if task_job.is_cancel_requested()
+                        && let Ok(Some(claimed_path)) = task_job.claim_export_artifact_path()
+                    {
+                        let _ = files.cleanup_export(&claimed_path);
+                        let _ = task_job.mark_cancelled();
+                        let _ = task_job.clear_export_artifact_path();
+                        return Err(DomainError::cancelled("Job cancelled"));
+                    }
+                    Ok(report)
                 }
                 Ok(Err(error)) => {
-                    if job.is_cancel_requested() || is_cancelled_error(&error) {
-                        let _ = job.mark_cancelled();
+                    // Do not call `files.cleanup_export` on failure: the archive writer owns
+                    // cleaning up any partial file it created via `PartialArchiveFileGuard`,
+                    // preserving any pre-existing file on `create_new` collision.
+                    let cancelled = task_job.is_cancel_requested() || is_cancelled_error(&error);
+                    if cancelled {
+                        let _ = task_job.mark_cancelled();
                     } else {
-                        let _ = job.mark_failed(&error.to_string());
+                        let _ = task_job.mark_failed(&error.to_string());
                     }
-
-                    let _ = files.cleanup_export(&output_path);
-                    let _ = job.clear_export_artifact_path();
+                    let _ = task_job.clear_export_artifact_path();
+                    Err(if cancelled {
+                        DomainError::cancelled("Job cancelled")
+                    } else {
+                        error
+                    })
                 }
                 Err(error) => {
-                    let _ = job.mark_failed(&format!("Export task join error: {}", error));
-                    let _ = files.cleanup_export(&output_path);
-                    let _ = job.clear_export_artifact_path();
+                    let cancelled = task_job.is_cancel_requested();
+                    if cancelled {
+                        let _ = task_job.mark_cancelled();
+                    } else {
+                        let _ = task_job.mark_failed(&format!("Export task join error: {}", error));
+                    }
+                    let _ = task_job.clear_export_artifact_path();
+                    Err(if cancelled {
+                        DomainError::cancelled("Job cancelled")
+                    } else {
+                        DomainError::InternalError(format!("Export task join error: {}", error))
+                    })
                 }
             }
         });
 
-        Ok(job_id)
+        Ok(SpawnedExportJob { job, task_handle })
     }
 
     pub fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {

@@ -1373,3 +1373,438 @@ fn streaming_user_backup_round_trip_supports_large_chats_characters_secrets_canc
         "partial archive must be removed after fail-closed character export error"
     );
 }
+
+#[tokio::test]
+async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_exports_end_to_end()
+{
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use tt_adapter_storage_core::sqlite::rusqlite::params;
+    use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+    use tt_application::dto::data_archive_dto::{
+        DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED,
+        DATA_ARCHIVE_STATE_RUNNING,
+    };
+    use tt_application::services::data_archive_service::{
+        DataArchiveJobRegistry, DataArchiveService,
+    };
+    use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::data_archive::DataArchiveImportFailure;
+    use tt_ports::data_archive::{
+        ArchiveExportExecutionReport, ArchiveImportExecutionReport, DataArchiveFileGateway,
+        ExportArchiveExecutionRequest, UserBackupArchiveExecutionRequest, UserBackupArchiveTarget,
+    };
+    use tt_ports::database::PrimaryStorageMaintenance;
+    use tt_ports::sync::DataChangeReconciler;
+
+    struct TestMaintenanceHook {
+        lock: Arc<tokio::sync::RwLock<()>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl PrimaryStorageMaintenance for TestMaintenanceHook {
+        async fn prepare_maintenance(
+            &self,
+            _close_connections: bool,
+            _non_blocking: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            if self.fail {
+                return Err(DomainError::InternalError(
+                    "injected prepare_archive failure".to_string(),
+                ));
+            }
+            Ok(self.lock.clone().write_owned().await)
+        }
+
+        async fn prepare_sync_maintenance(
+            &self,
+            _receiving: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct RealFsTestFileGateway {
+        data_root: PathBuf,
+        output_path: Mutex<PathBuf>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for RealFsTestFileGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            Ok(ExportArchiveExecutionRequest {
+                data_root: self.data_root.clone(),
+                output_path: self.output_path.lock().unwrap().clone(),
+                file_name: "full-export.zip".to_string(),
+            })
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            handle: &str,
+            include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            Ok(UserBackupArchiveTarget {
+                file_name: format!("{handle}-backup.zip"),
+                request: UserBackupArchiveExecutionRequest {
+                    user_root: self.data_root.join(handle),
+                    output_path: self.output_path.lock().unwrap().clone(),
+                    include_secrets,
+                },
+            })
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            std::fs::remove_file(archive_path).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to remove {}: {error}",
+                    archive_path.display()
+                ))
+            })
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct NoopReconciler;
+
+    #[async_trait]
+    impl DataChangeReconciler for NoopReconciler {
+        async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct PausingExportExecutor {
+        inner: FileDataArchiveExecutor,
+        writing_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        observed_cancelled: Arc<AtomicBool>,
+    }
+
+    impl DataArchiveExecutor for PausingExportExecutor {
+        fn import_full_data(
+            &self,
+            request: ImportArchiveExecutionRequest,
+            report_progress: &mut dyn FnMut(&str, f32, &str),
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+            self.inner
+                .import_full_data(request, report_progress, is_cancelled)
+        }
+
+        fn export_full_data(
+            &self,
+            request: ExportArchiveExecutionRequest,
+            report_progress: &mut dyn FnMut(&str, f32, &str),
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveExportExecutionReport, DomainError> {
+            self.inner
+                .export_full_data(request, report_progress, is_cancelled)
+        }
+
+        fn export_user_backup(
+            &self,
+            request: UserBackupArchiveExecutionRequest,
+            report_progress: &mut dyn FnMut(&str, f32, &str),
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), DomainError> {
+            let mut paused = false;
+            let mut wrapped_progress = |stage: &str, pct: f32, msg: &str| {
+                report_progress(stage, pct, msg);
+                if stage == "zipping" && pct > 3.0 && !paused {
+                    paused = true;
+                    if let Some(tx) = self.writing_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !is_cancelled() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    self.observed_cancelled
+                        .store(is_cancelled(), Ordering::Release);
+                }
+            };
+            self.inner
+                .export_user_backup(request, &mut wrapped_progress, is_cancelled)
+        }
+    }
+
+    let wait_terminal =
+        |service: Arc<DataArchiveService>, job_id: String, expected: &'static str| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = service.get_status(&job_id).expect("job status");
+                if matches!(
+                    status.state.as_str(),
+                    DATA_ARCHIVE_STATE_COMPLETED
+                        | DATA_ARCHIVE_STATE_FAILED
+                        | DATA_ARCHIVE_STATE_CANCELLED
+                ) {
+                    assert_eq!(status.state, expected, "unexpected status: {status:?}");
+                    return status;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for job {job_id} to reach {expected}: {status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    let user_root = data_root.join("default-user");
+    std::fs::create_dir_all(&user_root).unwrap();
+
+    let library = SqliteLibrary::open(&data_root).expect("open sqlite");
+    library
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO chats (kind, owner_key, file_name, header_raw, message_count, byte_size, created_at_ms, updated_at_ms)
+                 VALUES ('character', 'Alice', 'stream', '{\"chat_metadata\":{}}', 120, 260000, 100, 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed chat", e))?;
+            let chat_id = tx.last_insert_rowid();
+            let body = format!(r#"{{"name":"Alice","mes":"{}"}}"#, "m".repeat(2_048));
+            for idx in 0..120i64 {
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                     VALUES (?1, ?2, 'assistant', 'Alice', '', ?3)",
+                    params![chat_id, idx, &body],
+                )
+                .map_err(|e| map_sqlite_error("seed msg", e))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Pre-existing file at `output_path` must NEVER be deleted when `export_user_backup`,
+    //    `start_user_backup_export`, or `start_export` fails at `create_new(true)` OR before
+    //    writing (`prepare_archive` failure).
+    let existing_output = temp.path().join("preexisting.zip");
+    std::fs::write(&existing_output, b"precious-preexisting-archive").unwrap();
+
+    let ok_hook = Arc::new(TestMaintenanceHook {
+        lock: Arc::new(tokio::sync::RwLock::new(())),
+        fail: false,
+    });
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let gateway = Arc::new(RealFsTestFileGateway {
+        data_root: data_root.clone(),
+        output_path: Mutex::new(existing_output.clone()),
+    });
+    let service = Arc::new(DataArchiveService::new(
+        Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
+            ok_hook.clone(),
+        )),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(build_file_archive_executor(Arc::clone(&library))),
+        gateway.clone(),
+        Arc::new(NoopReconciler),
+    ));
+
+    let err = service
+        .export_user_backup("default-user".to_string(), false)
+        .await
+        .expect_err("export_user_backup must fail when output_path already exists");
+    assert!(
+        err.to_string()
+            .contains("Failed to create export archive file"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_output).unwrap(),
+        b"precious-preexisting-archive",
+        "export_user_backup must not delete pre-existing file"
+    );
+
+    let full_job_id = service.start_export().expect("start_export");
+    wait_terminal(service.clone(), full_job_id, DATA_ARCHIVE_STATE_FAILED).await;
+    assert_eq!(
+        std::fs::read(&existing_output).unwrap(),
+        b"precious-preexisting-archive",
+        "start_export must not delete pre-existing file on create_new collision"
+    );
+
+    let backup_job_id = service
+        .start_user_backup_export("default-user".to_string(), false)
+        .expect("start_user_backup_export");
+    wait_terminal(service.clone(), backup_job_id, DATA_ARCHIVE_STATE_FAILED).await;
+    assert_eq!(
+        std::fs::read(&existing_output).unwrap(),
+        b"precious-preexisting-archive",
+        "start_user_backup_export must not delete pre-existing file on create_new collision"
+    );
+
+    let failing_maint_service = Arc::new(DataArchiveService::new(
+        Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
+            Arc::new(TestMaintenanceHook {
+                lock: Arc::new(tokio::sync::RwLock::new(())),
+                fail: true,
+            }),
+        )),
+        Arc::new(DataArchiveJobRegistry::new()),
+        tokio::runtime::Handle::current(),
+        Arc::new(build_file_archive_executor(Arc::clone(&library))),
+        gateway.clone(),
+        Arc::new(NoopReconciler),
+    ));
+    let prewrite_job_id = failing_maint_service.start_export().expect("start_export");
+    wait_terminal(
+        failing_maint_service.clone(),
+        prewrite_job_id,
+        DATA_ARCHIVE_STATE_FAILED,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&existing_output).unwrap(),
+        b"precious-preexisting-archive",
+        "prepare_archive failure must not delete pre-existing file"
+    );
+
+    // 2. `start_user_backup_export` + `cancel(&job_id)` mid-flight against real ZIP streaming:
+    //    transitions to cancelled, deletes partial ZIP via `PartialArchiveFileGuard`, and releases
+    //    the maintenance guard.
+    let cancel_output = temp.path().join("cancel-mid-flight.zip");
+    *gateway.output_path.lock().unwrap() = cancel_output.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let cancel_observed = Arc::new(AtomicBool::new(false));
+    let pausing_service = Arc::new(DataArchiveService::new(
+        Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
+            ok_hook.clone(),
+        )),
+        Arc::new(DataArchiveJobRegistry::new()),
+        tokio::runtime::Handle::current(),
+        Arc::new(PausingExportExecutor {
+            inner: build_file_archive_executor(Arc::clone(&library)),
+            writing_started: Mutex::new(Some(started_tx)),
+            observed_cancelled: Arc::clone(&cancel_observed),
+        }),
+        gateway.clone(),
+        Arc::new(NoopReconciler),
+    ));
+
+    let job_id = pausing_service
+        .start_user_backup_export("default-user".to_string(), false)
+        .expect("start cancellable user backup");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("real streaming backup must reach zipping stage")
+        .expect("started signal");
+    assert!(
+        cancel_output.exists(),
+        "real partial ZIP must exist on disk while writing"
+    );
+    assert!(
+        ok_hook.lock.try_read().is_err(),
+        "maintenance lock must be held while streaming"
+    );
+    let running_status = pausing_service.get_status(&job_id).expect("running status");
+    assert_eq!(running_status.state, DATA_ARCHIVE_STATE_RUNNING);
+    assert_eq!(running_status.stage, "zipping");
+    assert!(running_status.progress_percent > 3.0);
+
+    pausing_service.cancel(&job_id).expect("cancel job");
+    wait_terminal(
+        pausing_service.clone(),
+        job_id,
+        DATA_ARCHIVE_STATE_CANCELLED,
+    )
+    .await;
+    assert!(cancel_observed.load(Ordering::Acquire));
+    assert!(
+        !cancel_output.exists(),
+        "partial ZIP must be removed after mid-flight cancel"
+    );
+    assert!(
+        ok_hook.lock.try_read().is_ok(),
+        "maintenance lock must be released after mid-flight cancel"
+    );
+
+    // 3. Dropping `export_user_backup` future mid-flight triggers real cancellation inside the
+    //    streaming archive writer, removes the partial ZIP, and releases the maintenance lock.
+    let drop_output = temp.path().join("drop-mid-flight.zip");
+    *gateway.output_path.lock().unwrap() = drop_output.clone();
+    let (drop_started_tx, drop_started_rx) = tokio::sync::oneshot::channel();
+    let drop_observed = Arc::new(AtomicBool::new(false));
+    let drop_service = DataArchiveService::new(
+        Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
+            ok_hook.clone(),
+        )),
+        Arc::new(DataArchiveJobRegistry::new()),
+        tokio::runtime::Handle::current(),
+        Arc::new(PausingExportExecutor {
+            inner: build_file_archive_executor(Arc::clone(&library)),
+            writing_started: Mutex::new(Some(drop_started_tx)),
+            observed_cancelled: Arc::clone(&drop_observed),
+        }),
+        gateway,
+        Arc::new(NoopReconciler),
+    );
+
+    {
+        let export_fut = drop_service.export_user_backup("default-user".to_string(), false);
+        tokio::pin!(export_fut);
+        tokio::select! {
+            res = &mut export_fut => panic!("export unexpectedly finished before drop: {res:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), drop_started_rx) => {
+                started
+                    .expect("real streaming backup must reach zipping stage")
+                    .expect("started signal");
+            }
+        }
+        assert!(
+            drop_output.exists(),
+            "real partial ZIP must exist on disk before future drop"
+        );
+        assert!(ok_hook.lock.try_read().is_err());
+        // Dropping `export_fut` triggers `CancelJobOnDrop`.
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while ok_hook.lock.try_read().is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropped export_user_backup did not abort and release lock promptly"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        drop_observed.load(Ordering::Acquire),
+        "dropping export_user_backup future must trigger is_cancelled() == true in executor"
+    );
+    assert!(
+        !drop_output.exists(),
+        "partial ZIP must be removed when export_user_backup future is dropped"
+    );
+}

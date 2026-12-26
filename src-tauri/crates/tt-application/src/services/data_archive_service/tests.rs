@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use crate::dto::data_archive_dto::{
     DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT, DATA_ARCHIVE_STATE_CANCELLED,
-    DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED,
+    DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED, DATA_ARCHIVE_STATE_RUNNING,
 };
 use crate::services::data_change_reconciler::DataChangeReconciler;
 use tt_domain::errors::DomainError;
@@ -234,6 +234,29 @@ async fn wait_for_job_cleanup(
     let status = service.get_status(job_id).expect("job status");
     assert_eq!(status.state, expected_state);
     status
+}
+
+async fn wait_for_job_state(
+    service: &DataArchiveService,
+    job_id: &str,
+    expected_state: &str,
+) -> DataArchiveJobStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = service.get_status(job_id).expect("job status");
+        if matches!(
+            status.state.as_str(),
+            DATA_ARCHIVE_STATE_COMPLETED | DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED
+        ) {
+            assert_eq!(status.state, expected_state);
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {job_id} did not reach terminal state {expected_state}, last status: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
@@ -501,7 +524,7 @@ async fn partial_import_failure_reports_reconcile_error() {
 }
 
 #[tokio::test]
-async fn start_export_cleans_partial_archive_on_failure() {
+async fn start_export_failure_releases_protected_path_without_calling_gateway_cleanup() {
     let jobs = Arc::new(DataArchiveJobRegistry::new());
     let output_path = PathBuf::from("/tmp/partial-tauritavern-data.zip");
     let files = Arc::new(RecordingFiles::with_export(ExportArchiveExecutionRequest {
@@ -511,7 +534,7 @@ async fn start_export_cleans_partial_archive_on_failure() {
     }));
     let service = DataArchiveService::new(
         test_storage_maintenance(),
-        jobs,
+        jobs.clone(),
         tokio::runtime::Handle::current(),
         Arc::new(RecordingExecutor::export_error(DomainError::InternalError(
             "boom".to_string(),
@@ -522,11 +545,19 @@ async fn start_export_cleans_partial_archive_on_failure() {
 
     let job_id = service.start_export().expect("start export");
 
-    let status = wait_for_job_cleanup(&service, &files, &job_id, DATA_ARCHIVE_STATE_FAILED).await;
+    let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_FAILED).await;
     assert_eq!(status.error.as_deref(), Some("Internal error: boom"));
-    assert_eq!(
-        *files.cleaned_exports.lock().expect("cleaned exports"),
-        vec![output_path]
+    assert!(
+        files
+            .cleaned_exports
+            .lock()
+            .expect("cleaned exports")
+            .is_empty(),
+        "service must not unconditionally call cleanup_export on failed export"
+    );
+    assert!(
+        jobs.protected_export_artifact_paths().unwrap().is_empty(),
+        "failed export must release its protected artifact path"
     );
 }
 
@@ -956,15 +987,17 @@ async fn cancel_active_export_cleans_up_export_and_releases_protected_paths() {
     service.cancel(&job_id).expect("request export cancel");
     release_tx.send(()).expect("release export executor");
 
-    let status =
-        wait_for_job_cleanup(&service, &files, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
     assert!(status.result.is_none());
     assert!(
         executor
             .observed_cancelled
             .load(std::sync::atomic::Ordering::Acquire)
     );
-    assert_eq!(*files.cleaned_exports.lock().unwrap(), vec![output_path]);
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "archive writer owns partial output cleanup on cancellation"
+    );
     assert!(
         jobs.protected_export_artifact_paths().unwrap().is_empty(),
         "cancelled export must release its protected artifact path"
@@ -1012,7 +1045,8 @@ async fn start_import_cleans_up_workspace_when_prepare_archive_fails() {
 }
 
 #[tokio::test]
-async fn export_user_backup_acquires_maintenance_lock_and_cleans_up_on_failure() {
+async fn export_user_backup_acquires_maintenance_lock_and_does_not_call_gateway_cleanup_on_failure()
+{
     let jobs = Arc::new(DataArchiveJobRegistry::new());
     let existing_export = PathBuf::from("/tmp/protected-export.zip");
     let existing_job = Arc::new(DataArchiveJobHandle::new_export(
@@ -1041,7 +1075,7 @@ async fn export_user_backup_acquires_maintenance_lock_and_cleans_up_on_failure()
     });
     let service = DataArchiveService::new(
         maintenance,
-        jobs,
+        jobs.clone(),
         tokio::runtime::Handle::current(),
         executor.clone(),
         files.clone(),
@@ -1066,7 +1100,359 @@ async fn export_user_backup_acquires_maintenance_lock_and_cleans_up_on_failure()
     );
     assert_eq!(
         *files.observed_protected_paths.lock().unwrap(),
-        vec![existing_export]
+        vec![existing_export.clone()]
     );
-    assert_eq!(*files.cleaned_exports.lock().unwrap(), vec![backup_path]);
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "service must not call cleanup_export on executor failure (writer owns partial cleanup)"
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![existing_export],
+        "failed user backup must clear its own protected path without disturbing other exports"
+    );
+}
+
+#[tokio::test]
+async fn start_export_prepare_archive_failure_does_not_call_gateway_cleanup() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let output_path = PathBuf::from("/tmp/preexisting-export.zip");
+    let files = Arc::new(RecordingFiles::with_export(ExportArchiveExecutionRequest {
+        data_root: PathBuf::from("/tmp/data-root"),
+        output_path,
+        file_name: "tauritavern-data.zip".to_string(),
+    }));
+    let failing_hook = Arc::new(RecordingMaintenanceHook::new(true));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            failing_hook,
+        ),
+    );
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(RecordingExecutor::default()),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    let job_id = service.start_export().expect("start export");
+    let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_FAILED).await;
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("maintenance prepare failed"))
+    );
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "prepare_archive failure must never call cleanup_export"
+    );
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+}
+
+struct CancellableUserBackupExecutor {
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    observed_cancelled: std::sync::atomic::AtomicBool,
+    maintenance_lock: Arc<tokio::sync::RwLock<()>>,
+    lock_held_during_export: std::sync::atomic::AtomicBool,
+}
+
+impl CancellableUserBackupExecutor {
+    fn new(
+        maintenance_lock: Arc<tokio::sync::RwLock<()>>,
+    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                started: Mutex::new(Some(tx)),
+                observed_cancelled: std::sync::atomic::AtomicBool::new(false),
+                maintenance_lock,
+                lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
+            },
+            rx,
+        )
+    }
+}
+
+impl DataArchiveExecutor for CancellableUserBackupExecutor {
+    fn import_full_data(
+        &self,
+        _request: ImportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+        unreachable!()
+    }
+
+    fn export_full_data(
+        &self,
+        _request: ExportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveExportExecutionReport, DomainError> {
+        unreachable!()
+    }
+
+    fn export_user_backup(
+        &self,
+        _request: UserBackupArchiveExecutionRequest,
+        report_progress: &mut dyn FnMut(&str, f32, &str),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), DomainError> {
+        self.lock_held_during_export.store(
+            self.maintenance_lock.try_read().is_err(),
+            std::sync::atomic::Ordering::Release,
+        );
+        report_progress("zipping", 42.0, "Writing user backup");
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !is_cancelled() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cancelled = is_cancelled();
+        self.observed_cancelled
+            .store(cancelled, std::sync::atomic::Ordering::Release);
+        if cancelled {
+            Err(DomainError::cancelled("Job cancelled"))
+        } else {
+            Err(DomainError::InternalError(
+                "timed out waiting for cancellation".to_string(),
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn start_user_backup_export_reports_progress_cancels_mid_flight_and_releases_lock() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let backup_path = PathBuf::from("/tmp/.user-backup-cancel-job.zip");
+    let files = Arc::new(UserBackupFiles {
+        target_output_path: backup_path.clone(),
+        file_name: "alice-backup.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (executor, started_rx) = CancellableUserBackupExecutor::new(hook.lock.clone());
+    let executor = Arc::new(executor);
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor.clone(),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    let job_id = service
+        .start_user_backup_export("alice".to_string(), false)
+        .expect("start user backup export");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("user backup executor should start")
+        .expect("started signal");
+
+    let running_status = service.get_status(&job_id).expect("running status");
+    assert_eq!(running_status.kind, DATA_ARCHIVE_KIND_EXPORT);
+    assert_eq!(running_status.state, DATA_ARCHIVE_STATE_RUNNING);
+    assert_eq!(running_status.stage, "zipping");
+    assert_eq!(running_status.progress_percent, 42.0);
+    assert!(hook.lock.try_read().is_err());
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![backup_path]
+    );
+
+    service.cancel(&job_id).expect("cancel user backup job");
+
+    let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(status.result.is_none());
+    assert!(
+        executor
+            .observed_cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(
+        executor
+            .lock_held_during_export
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(
+        hook.lock.try_read().is_ok(),
+        "maintenance lock must be released after user backup cancel"
+    );
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+    assert!(files.cleaned_exports.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_user_backup_export_completes_and_supports_artifact_delivery_lifecycle() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let backup_path = PathBuf::from("/tmp/.user-backup-complete.zip");
+    let files = Arc::new(UserBackupFiles {
+        target_output_path: backup_path.clone(),
+        file_name: "alice-2026.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let executor = Arc::new(UserBackupExecutor {
+        maintenance_lock: hook.lock.clone(),
+        lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
+        fail: false,
+    });
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor,
+        files,
+        TestReconciler::unused(),
+    );
+
+    let job_id = service
+        .start_user_backup_export("alice".to_string(), true)
+        .expect("start user backup export");
+    let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
+    let result = status.result.expect("completed user backup result");
+    assert_eq!(result.file_name.as_deref(), Some("alice-2026.zip"));
+    assert_eq!(
+        result.archive_path.as_deref(),
+        Some(backup_path.to_string_lossy().as_ref())
+    );
+
+    let artifact = service
+        .claim_export_artifact(&job_id)
+        .expect("claim user backup artifact");
+    assert_eq!(artifact.file_name, "alice-2026.zip");
+    assert_eq!(artifact.archive_path, backup_path);
+    assert!(service.claim_export_artifact(&job_id).is_err());
+
+    service
+        .finish_export_delivery(&job_id)
+        .expect("finish user backup delivery");
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn export_user_backup_cancels_executor_and_releases_lock_when_future_is_dropped() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let backup_path = PathBuf::from("/tmp/.user-backup-drop-cancel.zip");
+    let files = Arc::new(UserBackupFiles {
+        target_output_path: backup_path.clone(),
+        file_name: "alice-drop.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (executor, started_rx) = CancellableUserBackupExecutor::new(hook.lock.clone());
+    let executor = Arc::new(executor);
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor.clone(),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    {
+        let export_fut = service.export_user_backup("alice".to_string(), false);
+        tokio::pin!(export_fut);
+        tokio::select! {
+            res = &mut export_fut => panic!("export unexpectedly finished before drop: {res:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), started_rx) => {
+                started
+                    .expect("user backup executor should start")
+                    .expect("started signal");
+            }
+        }
+        assert!(hook.lock.try_read().is_err());
+        assert_eq!(
+            jobs.protected_export_artifact_paths().unwrap(),
+            vec![backup_path]
+        );
+        // `export_fut` drops here, firing `CancelJobOnDrop`.
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hook.lock.try_read().is_err()
+        || !jobs.protected_export_artifact_paths().unwrap().is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropped export_user_backup did not release lock and protected path promptly"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(
+        executor
+            .observed_cancelled
+            .load(std::sync::atomic::Ordering::Acquire),
+        "dropping export_user_backup future must flip is_cancelled() to true in executor"
+    );
+    assert!(files.cleaned_exports.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn export_user_backup_success_returns_result_and_clears_protected_path() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let backup_path = PathBuf::from("/tmp/.user-backup-ok.zip");
+    let files = Arc::new(UserBackupFiles {
+        target_output_path: backup_path.clone(),
+        file_name: "alice-ok.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let executor = Arc::new(UserBackupExecutor {
+        maintenance_lock: hook.lock.clone(),
+        lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
+        fail: false,
+    });
+    let service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor,
+        files,
+        TestReconciler::unused(),
+    );
+
+    let result = service
+        .export_user_backup("alice".to_string(), true)
+        .await
+        .expect("user backup succeeds");
+    assert_eq!(result.file_name, "alice-ok.zip");
+    assert_eq!(result.archive_path, backup_path.to_string_lossy());
+    assert!(hook.lock.try_read().is_ok());
+    assert!(
+        jobs.protected_export_artifact_paths().unwrap().is_empty(),
+        "completed export_user_backup must not leak a stale protected artifact path"
+    );
 }
