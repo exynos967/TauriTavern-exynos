@@ -33,4 +33,5 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }

@@ -14,11 +14,15 @@ use super::{
 };
 
 type CleanupCompletionSignal = Arc<(Mutex<bool>, Condvar)>;
+#[cfg(test)]
+type ShutdownWaitHook = Box<dyn FnMut() + Send>;
 
 #[derive(Default)]
 pub(super) struct PendingExportCleanups {
     next_id: AtomicU64,
     in_flight: Mutex<HashMap<u64, CleanupCompletionSignal>>,
+    #[cfg(test)]
+    on_wait_enter: Mutex<Option<ShutdownWaitHook>>,
 }
 
 impl PendingExportCleanups {
@@ -44,10 +48,7 @@ impl PendingExportCleanups {
     }
 
     fn wait_all(&self) {
-        self.wait_all_with_hook(|| {});
-    }
-
-    fn wait_all_with_hook(&self, mut on_wait_enter: impl FnMut()) {
+        #[cfg(test)]
         let mut notified = false;
         loop {
             let pending: Vec<CleanupCompletionSignal> = {
@@ -65,9 +66,17 @@ impl PendingExportCleanups {
                     .0
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                #[cfg(test)]
                 if !*guard && !notified {
                     notified = true;
-                    on_wait_enter();
+                    if let Some(hook) = self
+                        .on_wait_enter
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_mut()
+                    {
+                        hook();
+                    }
                 }
                 let _guard = done
                     .1
@@ -75,6 +84,22 @@ impl PendingExportCleanups {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct ShutdownWaitHookGuard {
+    tracker: Arc<PendingExportCleanups>,
+}
+
+#[cfg(test)]
+impl Drop for ShutdownWaitHookGuard {
+    fn drop(&mut self) {
+        *self
+            .tracker
+            .on_wait_enter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -106,7 +131,7 @@ impl PendingExportCleanupGuard {
         }
     }
 
-    pub(super) fn run_result(mut self) -> Result<(), DomainError> {
+    pub(super) fn run_result(&mut self) -> Result<(), DomainError> {
         let Some(path) = self.path.take() else {
             return Ok(());
         };
@@ -227,9 +252,9 @@ impl DataArchiveService {
                 }
             }
         } else {
-            drop(cleanup_guard);
             Ok(())
         };
+        drop(cleanup_guard);
         self.jobs.prune_evictable_terminal_jobs();
         cleanup_result
     }
@@ -278,20 +303,11 @@ impl DataArchiveService {
     }
 
     /// Cancels all active export jobs, synchronously disposes and deletes all unclaimed completed
-    /// export archives, and waits for any in-flight tracked export cleanups to finish physical
-    /// deletion before returning. Already-claimed in-flight deliveries and non-export jobs are
+    /// export archives, and waits for any in-flight export executions or tracked export cleanups
+    /// to finish before returning. Already-claimed in-flight deliveries and non-export jobs are
     /// left untouched. Idempotent across repeated calls (e.g., window destruction followed by
     /// process exit).
     pub fn shutdown_discard_exports(&self) {
-        self.shutdown_discard_exports_inner(None);
-    }
-
-    #[cfg(test)]
-    pub(super) fn shutdown_discard_exports_with_wait_hook(&self, mut on_wait_enter: impl FnMut()) {
-        self.shutdown_discard_exports_inner(Some(&mut on_wait_enter));
-    }
-
-    fn shutdown_discard_exports_inner(&self, on_wait_enter: Option<&mut dyn FnMut()>) {
         for (job_id, job) in self.jobs.export_job_entries() {
             let mut cleanup_guard = self
                 .pending_export_cleanups
@@ -320,11 +336,23 @@ impl DataArchiveService {
                 }
             }
         }
-        match on_wait_enter {
-            Some(hook) => self.pending_export_cleanups.wait_all_with_hook(hook),
-            None => self.pending_export_cleanups.wait_all(),
-        }
+        self.pending_export_cleanups.wait_all();
         self.jobs.prune_evictable_terminal_jobs();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_shutdown_wait_hook(
+        &self,
+        hook: impl FnMut() + Send + 'static,
+    ) -> ShutdownWaitHookGuard {
+        *self
+            .pending_export_cleanups
+            .on_wait_enter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+        ShutdownWaitHookGuard {
+            tracker: Arc::clone(&self.pending_export_cleanups),
+        }
     }
 
     pub async fn export_user_backup(

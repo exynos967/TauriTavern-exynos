@@ -466,10 +466,12 @@ impl DataArchiveService {
 
             let blocking_job = task_job.clone();
             let blocking_job_id = job_id.clone();
-            let blocking_files = files.clone();
-            let blocking_cleanups = pending_export_cleanups.clone();
             let cleanup_started = Arc::new(AtomicBool::new(false));
             let blocking_cleanup_started = cleanup_started.clone();
+            // Register in `pending_export_cleanups` BEFORE entering `spawn_blocking` so a
+            // concurrent `shutdown_discard_exports()` waits both while `run_export` unwinds
+            // `PartialArchiveFileGuard` and across the post-write pre-arbitration handoff.
+            let mut cleanup_guard = pending_export_cleanups.begin(job_id.clone(), files.clone());
 
             let blocking_result = runtime
                 .spawn_blocking(move || {
@@ -493,11 +495,6 @@ impl DataArchiveService {
 
                     let report = export_result?;
 
-                    // Register in `pending_export_cleanups` BEFORE `try_complete_export` so a
-                    // concurrent `shutdown_discard_exports()` observing `CancelledNeedsCleanup`
-                    // is guaranteed to wait for physical deletion to finish.
-                    let mut cleanup_guard =
-                        blocking_cleanups.begin(blocking_job_id.clone(), blocking_files.clone());
                     match blocking_job
                         .try_complete_export(report.file_name.clone(), report.archive_path.clone())
                     {
