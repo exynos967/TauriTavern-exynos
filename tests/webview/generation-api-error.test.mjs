@@ -99,6 +99,9 @@ test('API errors write marked replies, isolate swipes, clear on success, and fai
         },
     });
 
+    const { translate } = window.SillyTavern.i18n;
+    const apiError = translate('API Error');
+    const interrupted = translate('The response was interrupted while it was being read.', 'tauritavern.error.network.body_interrupted');
     const toasts = [];
     const prevToastrError = window.toastr.error;
     window.toastr.error = (message, title) => toasts.push({ message, title });
@@ -129,7 +132,7 @@ test('API errors write marked replies, isolate swipes, clear on success, and fai
     expect(caughtError.message).toBe('invalid key');
     await script.waitForGenerationIdle();
 
-    expect(reply().mes).toBe('[API Error]\ninvalid key');
+    expect(reply().mes).toBe(`[${apiError}]\ninvalid key`);
     expect(reply().extra.api_error).toEqual({ message: 'invalid key' });
     expect(received).toEqual([{ message: 'invalid key' }]);
     expect(fixture.chatFiles.get('review-chat')).toContain('"api_error"');
@@ -143,9 +146,9 @@ test('API errors write marked replies, isolate swipes, clear on success, and fai
     await script.waitForGenerationIdle();
 
     expect(reply().swipes).toHaveLength(2);
-    expect(reply().mes).toMatch(/^Partial\n\n\[API Error\]\nThe response was interrupted while it was being read\./);
+    expect(reply().mes.startsWith(`Partial\n\n[${apiError}]\n${interrupted}`)).toBe(true);
     expect(reply().extra.api_error).toEqual({
-        message: expect.stringContaining('The response was interrupted while it was being read.'),
+        message: expect.stringContaining(interrupted),
         code: 'network.body_interrupted',
         category: 'network',
     });
@@ -170,7 +173,7 @@ test('API errors write marked replies, isolate swipes, clear on success, and fai
     mode = 'unauthorized';
     await expect(script.Generate('continue')).rejects.toThrow('invalid key');
     await script.waitForGenerationIdle();
-    expect(reply().mes).toBe('A replayed reply.\n\n[API Error]\ninvalid key');
+    expect(reply().mes).toBe(`A replayed reply.\n\n[${apiError}]\ninvalid key`);
     expect(reply().extra.api_error).toEqual({ message: 'invalid key' });
     expect(toasts).toEqual([]);
 
@@ -181,7 +184,7 @@ test('API errors write marked replies, isolate swipes, clear on success, and fai
     await script.waitForGenerationIdle();
     expect(script.chat).toHaveLength(chatCountBeforeImpersonate);
     expect($('#send_textarea').val()).toBe('My draft');
-    expect(toasts).toEqual([{ message: 'invalid key', title: 'API Error' }]);
+    expect(toasts).toEqual([{ message: 'invalid key', title: apiError }]);
 });
 
 test('Moonshot isVideoInliningSupported follows supports_video_in from the connected model list', async () => {

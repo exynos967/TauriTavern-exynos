@@ -800,9 +800,9 @@ fn scan_core_settings_metadata(
     };
     let fingerprint = format!(
         "settings_core:v1:{}:{}:{}",
-        core_ts.map_or(-1, |v| v),
-        v1_ts.map_or(-1, |v| v),
-        legacy_ts.map_or(-1, |v| v)
+        core_ts.unwrap_or(-1),
+        v1_ts.unwrap_or(-1),
+        legacy_ts.unwrap_or(-1)
     );
     if let Some(hit) = cache.lookup(relative_path, &fingerprint) {
         if !hit.is_omitted {

@@ -1,4 +1,4 @@
-import { expect, test } from '@rstest/core';
+import { afterAll, beforeAll, expect, test } from '@rstest/core';
 import { importFrontend } from '../helpers/frontend.mjs';
 
 const libs = (await importFrontend('lib.js')).default;
@@ -12,6 +12,12 @@ const { initializeChatVirtualization } = await importFrontend('tauri/main/servic
 const { installChatSurfaceRuntime } = await importFrontend('tauri/main/services/chat-surface/install.js');
 
 const nextFrame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
+
+// Virtual rows leaving the DOM must retain their height, just as in style.css.
+const style = document.createElement('style');
+style.textContent = '#chat[data-tt-chat-surface="bounded"] > tt-chat-spacer { display: block; flex-shrink: 0; }';
+beforeAll(() => { document.head.append(style); });
+afterAll(() => { style.remove(); });
 
 test('bounded chat does not snap back on upward scroll when max scrollTop is subpixel-clamped or scroll-behavior is smooth', async () => {
     initializeChatVirtualization({ chat_virtualization_enabled: true });
@@ -86,9 +92,6 @@ test('bounded chat does not snap back on upward scroll when max scrollTop is sub
 
 test('bounded chat keeps followingTail and stays pinned to bottom when above-viewport or tail items grow by 300px', async () => {
     const messages = Array.from({ length: 12 }, (_, id) => ({ mes: `msg-${id}`, height: 250 }));
-    const style = document.createElement('style');
-    style.textContent = '#chat[data-tt-chat-surface="bounded"] > tt-chat-spacer { display: block; flex-shrink: 0; }';
-    document.head.append(style);
     const root = document.createElement('div');
     root.id = 'chat';
     root.style.cssText = 'width: 800px; height: 700px; overflow-y: scroll';
@@ -197,15 +200,11 @@ test('bounded chat keeps followingTail and stays pinned to bottom when above-vie
         bounded.dispose();
         domAdapter.dispose();
         root.remove();
-        style.remove();
     }
 });
 
 test('upward scroll within the same visible range after a programmatic scroll during active scrolling clears followingTail and does not snap back', async () => {
     const messages = Array.from({ length: 12 }, (_, id) => ({ mes: `msg-${id}`, height: id === 11 ? 900 : 250 }));
-    const style = document.createElement('style');
-    style.textContent = '#chat[data-tt-chat-surface="bounded"] > tt-chat-spacer { display: block; flex-shrink: 0; }';
-    document.head.append(style);
     const root = document.createElement('div');
     root.id = 'chat';
     root.style.cssText = 'width: 800px; height: 700px; overflow-y: scroll';
@@ -297,15 +296,11 @@ test('upward scroll within the same visible range after a programmatic scroll du
         bounded.dispose();
         domAdapter.dispose();
         root.remove();
-        style.remove();
     }
 });
 
 test('bounded chat stops tail snapping immediately on upward wheel or touch swipe during streaming growth and resumes at bottom', async () => {
     const messages = Array.from({ length: 12 }, (_, id) => ({ mes: `msg-${id}`, height: id === 11 ? 900 : 250 }));
-    const style = document.createElement('style');
-    style.textContent = '#chat[data-tt-chat-surface="bounded"] > tt-chat-spacer { display: block; flex-shrink: 0; }';
-    document.head.append(style);
     const root = document.createElement('div');
     root.id = 'chat';
     root.style.cssText = 'width: 800px; height: 700px; overflow-y: scroll';
@@ -364,6 +359,8 @@ test('bounded chat stops tail snapping immediately on upward wheel or touch swip
         const tailEl = controller.getMessageElement(11);
         const initialBottom = root.scrollTop;
 
+        // WebKit scrolls on synthetic wheel events. This test drives native movement separately.
+        root.addEventListener('wheel', event => event.preventDefault());
         // 1. Upward wheel BEFORE native scroll event arrives: streaming tail growth must NOT pull viewport down.
         root.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true, cancelable: true }));
         expect(bounded.snapshot().followingTail).toBe(false);
@@ -465,6 +462,5 @@ test('bounded chat stops tail snapping immediately on upward wheel or touch swip
         bounded.dispose();
         domAdapter.dispose();
         root.remove();
-        style.remove();
     }
 });
