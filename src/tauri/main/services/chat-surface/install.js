@@ -28,6 +28,7 @@ export const CHAT_LAYOUT_CHANGED_EVENT = 'sillytavern:chat-layout-changed';
  *   formatMessageContent: (message: any, messageId: number) => string;
  *   refreshMessageDetails: (element: HTMLElement, materializeOptions: any) => void;
  *   prepareContentTransaction: (element: HTMLElement, html: string) => { content: HTMLElement; commit: () => unknown };
+ *   canReuseMessageDisplay?: (live: HTMLElement, next: HTMLElement, participants: readonly any[]) => boolean;
  *   emitEvent: (event: string, messageId: number, ...args: any[]) => Promise<void>;
  *   syncMountedViewState: (messageIds: readonly number[]) => void;
  *   onFault: (error: Error) => void;
@@ -42,6 +43,7 @@ export function installChatSurfaceRuntime({
     formatMessageContent,
     refreshMessageDetails,
     prepareContentTransaction,
+    canReuseMessageDisplay = () => false,
     emitEvent,
     syncMountedViewState,
     onFault,
@@ -137,7 +139,7 @@ export function installChatSurfaceRuntime({
             if (getMessages()[messageId] !== message || !canRefresh(message, element)) continue;
             const options = contents.get(messageId);
             const html = options?.messageHtml ?? formatMessageContent(message, messageId);
-            activeController.updateContent(element, prepareContentTransaction(element, html));
+            activeController.updateContent(element, prepareContentTransaction(element, html), { canReuse: canReuseMessageDisplay });
             refreshMessageDetails(element, options);
         }
         await contentPreparation.ready(messageIds);

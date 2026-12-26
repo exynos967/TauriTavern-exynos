@@ -1,6 +1,7 @@
 import { characters, saveSettingsDebounced, substituteParams, substituteParamsExtended, this_chid } from '../../../script.js';
 import { extension_settings, writeExtensionField } from '../../extensions.js';
 import { t } from '../../i18n.js';
+import { hasPotentialMacroSyntax } from '../../macros/macro-system.js';
 import { callGenericPopup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
 import { getPresetManager } from '../../preset-manager.js';
 import { regexFromString } from '../../utils.js';
@@ -470,6 +471,39 @@ function runRegexScripts(scripts, rawString, { characterOverride } = {}) {
         finalString = runRegexScript(script, finalString, { characterOverride });
     }
     return finalString;
+}
+
+/**
+ * A provider can repeat the entire reasoning prefix with every visible delta.
+ * Keep only the last literal transformation for this stream. Re-select rules
+ * each time: extensions edit them in place and may change scope mid-stream.
+ * @returns {(raw: string) => string}
+ */
+export function createStreamingReasoningFilter() {
+    /** @type {{ raw: string, result: string, rules: { findRegex: string, replaceString: string }[] } | null} */
+    let last = null;
+    return raw => {
+        if (!raw || typeof raw !== 'string') return getRegexedString(raw, regex_placement.REASONING);
+        const scripts = getApplicableRegexScripts(getAllowedRegexScripts(), regex_placement.REASONING);
+        // Capture expansion also runs trim macros and can introduce new macros.
+        const reusable = scripts.length > 0 && !pausedRegexScriptKeys.size && scripts.every(script =>
+            script.substituteRegex === substitute_find_regex.NONE
+            && typeof script.findRegex === 'string'
+            && typeof script.replaceString === 'string'
+            && !REPLACEMENT_CAPTURE_REF_REGEX.test(script.replaceString)
+            && !hasPotentialMacroSyntax(script.replaceString));
+        if (!reusable) {
+            last = null;
+            return runRegexScripts(scripts, raw);
+        }
+        if (last?.raw === raw && last.rules.length === scripts.length
+            && last.rules.every((rule, i) => rule.findRegex === scripts[i].findRegex && rule.replaceString === scripts[i].replaceString)) {
+            return last.result;
+        }
+        const result = runRegexScripts(scripts, raw);
+        last = { raw, result, rules: scripts.map(({ findRegex, replaceString }) => ({ findRegex, replaceString })) };
+        return result;
+    };
 }
 
 /**

@@ -57,6 +57,40 @@ test('real sandboxed iframe measures layout and updates height via nonce-verifie
     expect(reportedHeights.at(-1)).toBeGreaterThanOrEqual(520);
 });
 
+test('an offscreen card keeps running but resynchronizes its height only when visible again', async () => {
+    const container = createHostContainer();
+    const handle = mountCodePreviewSandbox({
+        container, trustTier: 'isolated', minHeight: 120,
+        html: `<div id="box" style="height:320px"></div>
+            <script>
+                addEventListener('message', event => {
+                    if (event.data !== 'grow-card') return;
+                    document.getElementById('box').style.height = '610px';
+                    parent.postMessage('card-updated', '*');
+                });
+            </script>`,
+    });
+    onTestFinished(() => handle.dispose());
+    const height = () => parseInt(handle.iframe.style.height, 10);
+    await expect.poll(height).toBeGreaterThanOrEqual(320);
+    const before = height();
+    const settled = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    container.style.transform = 'translateX(-5000px)';
+    await settled();
+    let updated = false;
+    const onMessage = event => {
+        if (event.source === handle.iframe.contentWindow && event.data === 'card-updated') updated = true;
+    };
+    window.addEventListener('message', onMessage);
+    onTestFinished(() => window.removeEventListener('message', onMessage));
+    handle.iframe.contentWindow.postMessage('grow-card', '*');
+    await expect.poll(() => updated).toBe(true);
+    await settled();
+    expect(height()).toBe(before);
+    container.style.transform = '';
+    await expect.poll(height).toBeGreaterThanOrEqual(610);
+});
+
 test('sandbox message listener rejects spoofed sibling iframe, self-window, wrong nonce, wrong type, invalid height, and post-dispose messages', async () => {
     const container = createHostContainer();
     const reportedHeights = [];

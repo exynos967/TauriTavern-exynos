@@ -2703,13 +2703,23 @@ function getChatCompletionErrorMessage(data, response) {
  * @param {object} [options]
  * @param {boolean?} [options.quiet=false] Suppress toast messages
  */
-export function tryParseStreamingError(response, decoded, { quiet = false } = {}) {
+export function tryParseStreamingError(response, decoded, options = {}) {
     let data;
     try {
         data = JSON.parse(decoded);
     } catch {
         return;
     }
+    checkStreamingError(response, data, options);
+}
+
+/**
+ * Check a decoded stream event without parsing its JSON a second time.
+ * @param {Response} response
+ * @param {any} data
+ * @param {{ quiet?: boolean | null }} [options]
+ */
+export function checkStreamingError(response, data, { quiet = false } = {}) {
     if (!data) {
         return;
     }
@@ -4428,8 +4438,8 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
                         claudeNative?.finish();
                         return;
                     }
-                    tryParseStreamingError(response, rawData, { quiet: !showErrors });
                     const parsed = JSON.parse(rawData);
+                    checkStreamingError(response, parsed, { quiet: !showErrors });
 
                     // Usage updates are cumulative snapshots, including metadata-only terminal chunks.
                     Object.assign(state.usage, parsed.message?.usage, parsed.usageMetadata, parsed.usage);

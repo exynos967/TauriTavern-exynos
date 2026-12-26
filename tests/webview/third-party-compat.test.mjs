@@ -1,6 +1,84 @@
 import { expect, onTestFinished, test } from '@rstest/core';
 import { captureBrowserErrors, createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
 import { stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
+import { createMockTauriFixture } from '../helpers/mock-tauri-host/fixture.mjs';
+
+test('idle TTS has no queue timer, resumes pending narration on re-enable and stops on reset', async () => {
+    const { settings, theme, extensions } = await (await fetch('/__test/frontend-content.json')).json();
+    settings.extension_settings.disabledExtensions = settings.extension_settings.disabledExtensions.filter(name => name !== 'tts');
+    const fixture = createMockTauriFixture(settings, theme, extensions);
+    const { window, startHost, load, close, waitUntilComplete } = await createFrontend({ fixture });
+    onTestFinished(close);
+    const timers = new Set();
+    const start = window.setInterval.bind(window);
+    const stop = window.clearInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => {
+        const handle = start(callback, delay, ...args);
+        if (delay === 1000) timers.add(handle);
+        return handle;
+    };
+    window.clearInterval = handle => {
+        timers.delete(handle);
+        stop(handle);
+    };
+    await startHost();
+    await load('script.js');
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const ready = new Promise(resolve => eventSource.once(event_types.CHAT_CHANGED, resolve));
+    window.jQuery.holdReady(false);
+    await ready;
+    await waitUntilComplete();
+    const tts = window.SillyTavern.getContext().extensionSettings.tts;
+    expect(timers.size).toBe(0);
+    tts.enabled = true;
+    await window.playFullConversation();
+    expect(timers.size).toBe(1);
+    tts.enabled = false;
+    await eventSource.emit(event_types.SETTINGS_UPDATED);
+    expect(timers.size).toBe(0);
+    tts.enabled = true;
+    await eventSource.emit(event_types.SETTINGS_UPDATED);
+    expect(timers.size).toBe(1);
+    await eventSource.emit(event_types.MESSAGE_SWIPED, 0);
+    expect(timers.size).toBe(0);
+});
+
+test('drawer warmup shares an in-flight read without mounting early and recovers from failed hints', async () => {
+    const { window, load, close } = await createFrontend();
+    onTestFinished(close);
+    const requests = [];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const original = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+        if (!String(url).startsWith('/partials/drawers/test-')) return original(url, options);
+        requests.push(url);
+        await gate;
+        if (url.endsWith('retry.html') && requests.filter(item => item === url).length === 1) {
+            return new window.Response('', { status: 503 });
+        }
+        return new window.Response('<div class="warm-content">Ready</div>');
+    };
+    const { prefetchDrawerPartials, ensureDrawerHydrated, onDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    const mounted = [];
+    for (const id of ['test-shared', 'test-retry']) {
+        const el = window.document.createElement('div');
+        el.id = id;
+        el.dataset.ttLazyDrawer = id;
+        window.document.body.append(el);
+        onDrawerHydrated(id, () => mounted.push(id));
+    }
+    prefetchDrawerPartials();
+    prefetchDrawerPartials();
+    expect(requests).toHaveLength(2);
+    expect(mounted).toEqual([]);
+    const pending = ['test-shared', 'test-retry'].map(id => ensureDrawerHydrated(id));
+    release();
+    await Promise.all(pending);
+    expect(mounted.sort()).toEqual(['test-retry', 'test-shared']);
+    expect(requests.filter(url => url.endsWith('shared.html'))).toHaveLength(1);
+    expect(requests.filter(url => url.endsWith('retry.html'))).toHaveLength(2);
+});
 
 test('real startup initializes globals, ABI v2, real event order, chat switch, and persistence', async () => {
     const { window, fixture, load, startHost, close } = await createFrontend();

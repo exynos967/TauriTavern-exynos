@@ -1,6 +1,7 @@
 import { applyWindowBackdrop } from './window-backdrop.js';
 import { isWindowPortrait, subscribeWindowSnapshot } from './util/window-layout.js';
-import { isMobileHost } from './util/host-identity.js';
+import { hostPlatform, isMobileHost } from './util/host-identity.js';
+import { setChatCardReducedMotion } from './tauri/perf/chat-card-motion.js';
 import { Fuse } from '../lib.js';
 
 import {
@@ -133,7 +134,6 @@ export const power_user = {
     streaming_fps: 30,
     smooth_streaming: false,
     smooth_streaming_no_think: false,
-    smooth_streaming_speed: 50,
     stream_fade_in: false,
 
     fast_ui_mode: true,
@@ -470,6 +470,10 @@ function switchReducedMotion() {
     setAnimationDuration(overrideDuration);
     $('#reduced_motion').prop('checked', power_user.reduced_motion);
     $('body').toggleClass('reduced-motion', power_user.reduced_motion);
+    if (hostPlatform() === 'android') {
+        const root = document.getElementById('chat');
+        if (root) setChatCardReducedMotion(root, power_user.reduced_motion === true);
+    }
 }
 
 function switchCompactInputArea() {
@@ -704,7 +708,7 @@ function applyNoShadows() {
         $('#shadow-width-block').css('opacity', '1');
         $('#shadow_width').prop('disabled', false);
     }
-    scrollChatToBottom();
+    scrollChatToBottom({ respectScrollLock: true });
 }
 
 function applyAvatarStyle() {
@@ -1376,7 +1380,6 @@ const POWER_USER_CONTROL_BINDINGS = [
     ['#toastr_position', 'toastr_position', 'selStr', 'change', { beforeSave: applyToastrPosition, sync: false }],
     ['#smooth_streaming', 'smooth_streaming', 'bool', 'input'],
     ['#smooth_streaming_no_think', 'smooth_streaming_no_think', 'bool', 'input'],
-    ['#smooth_streaming_speed', 'smooth_streaming_speed', 'num', 'input'],
     ['#stream_fade_in', 'stream_fade_in', 'bool', 'input'],
     ['#never_resize_avatars', 'never_resize_avatars', 'bool', 'input'],
     ['#show_card_avatar_urls', 'show_card_avatar_urls', 'bool', 'input', { beforeSave: () => printCharactersDebounced() }],

@@ -552,6 +552,7 @@ class PromptManager {
         this.renderDryRunLatest = createLatestTaskScheduler(
             () => this.#renderAfterTryGenerate(),
             error => console.error('Prompt manager dry-run render failed', error),
+            () => this.#waitUntilGenerationIsIdle(),
         );
     }
 
@@ -1054,8 +1055,6 @@ class PromptManager {
     }
 
     async #renderAfterTryGenerate() {
-        if (!await this.#waitUntilGenerationIsIdle()) return;
-
         this.profileStart('filling context');
         try {
             await this.tryGenerate();

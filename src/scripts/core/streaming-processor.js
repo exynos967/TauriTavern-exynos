@@ -27,6 +27,9 @@ function getJQuery() {
 }
 
 export class StreamingProcessor {
+    /** @type {ResizeObserver | null} */
+    #scrollObserver = null;
+
     /**
      * Creates a new streaming processor.
      * @param {string} type Generation type
@@ -64,6 +67,7 @@ export class StreamingProcessor {
         /** @type {() => AsyncGenerator<{ text: string, swipes: string[], logprobs: import('../logprobs.js').TokenLogprobs, toolCalls: any[], state: any }, void, void>} */
         this.generator = this.nullStreamingGeneration;
         this.abortController = new AbortController();
+        this.abortController.signal.addEventListener('abort', () => this.#stopFollowing(), { once: true });
         this.firstMessageText = '...';
         this.timeStarted = timeStarted;
         /** @type {number | null} */
@@ -108,7 +112,8 @@ export class StreamingProcessor {
      * @param {boolean | null} [continueOnReasoning=null] If continuing on reasoning
      */
     async #checkDomElements(messageId, continueOnReasoning = null) {
-        if (this.messageDom === null || this.messageTextDom === null) {
+        if (!this.messageDom?.isConnected || !this.messageTextDom?.isConnected) {
+            this.#stopFollowing();
             this.messageDom = document.querySelector(`#chat .mes[mesid="${messageId}"]`);
             this.messageTextDom = this.messageDom?.querySelector('.mes_text') ?? null;
             this.messageTimerDom = this.messageDom?.querySelector('.mes_timer') ?? null;
@@ -118,6 +123,38 @@ export class StreamingProcessor {
             await this.reasoningHandler.process(messageId, false, this.promptReasoning);
         }
         this.reasoningHandler.updateDom(messageId);
+    }
+
+    #stopFollowing() {
+        this.#scrollObserver?.disconnect();
+        this.#scrollObserver = null;
+    }
+
+    /** @param {boolean} isFinal */
+    #followStreamingMessage(isFinal) {
+        const rt = getScriptRuntime();
+        const message = this.messageDom;
+        if (isFinal || power_user.waifuMode || !message || typeof ResizeObserver === 'undefined') {
+            this.#stopFollowing();
+            if (!rt.scrollLock && !rt.isChatScrollUserInteracting) {
+                rt.scrollChatToBottom({ waitForFrame: true, respectScrollLock: true });
+            }
+            return;
+        }
+
+        // A frame callback runs before layout. Observe the whole row instead, including reasoning
+        // and extension content, so same-height edits don't force a scrollHeight measurement.
+        if (this.#scrollObserver || this.abortController.signal.aborted || !power_user.auto_scroll_chat_to_bottom) return;
+        rt.stopOpeningLayoutFollow();
+        this.#scrollObserver = new ResizeObserver(() => {
+            if (!message.isConnected || this.abortController.signal.aborted
+                || !rt.isSameActiveChatSession(this.sessionGuard) || rt.chat[this.messageId] !== this.targetMessage) {
+                this.#stopFollowing();
+                return;
+            }
+            rt.scrollChatToBottom({ respectScrollLock: true });
+        });
+        this.#scrollObserver.observe(message, { box: 'border-box' });
     }
 
     markUIGenStarted() {
@@ -367,9 +404,7 @@ export class StreamingProcessor {
             this.setFirstSwipe(messageId, isFinal);
         }
 
-        if (!rt.scrollLock && !rt.isChatScrollUserInteracting) {
-            rt.scrollChatToBottom({ waitForFrame: true, respectScrollLock: true });
-        }
+        this.#followStreamingMessage(isFinal);
     }
 
     /**
@@ -741,6 +776,8 @@ export class StreamingProcessor {
                 this.#cloneActiveSwipeExtra();
             }
             return this.result;
+        } finally {
+            this.#stopFollowing();
         }
 
         if (this.abortIfSessionInvalidated()) {

@@ -11,6 +11,7 @@ async function loadExtensionsHarness({
     manifestResponses,
     moduleExports = {},
     onScriptLoad,
+    onStylePreload,
     onHydrateDrawers,
     globals = {},
 }) {
@@ -77,6 +78,7 @@ async function loadExtensionsHarness({
         './extensions/runtime/asset-loader.js': {
             createExtensionAssetLoader: () => ({
                 addExtensionScript: onScriptLoad ?? noop,
+                preloadExtensionStyle: onStylePreload ?? noop,
                 addExtensionStyle: noop,
             }),
         },
@@ -89,6 +91,7 @@ async function loadExtensionsHarness({
             ensureSelect2Loaded: async () => {},
         },
         '../tauri/main/services/drawer-runtime/drawer-hydrator.js': {
+            prefetchDrawerPartials: noop,
             ensureAllDrawersHydrated: async () => {
                 await onHydrateDrawers?.();
             },
@@ -236,6 +239,66 @@ test('discovery excludes unavailable or invalid built-in manifests and skips dis
 
     await extensions.activateStartupSystemExtensions({ parallelism: 1 });
     assert.deepEqual(activated, [enabled]);
+});
+
+test('startup hints eligible plugin styles before deferred activation without running scripts', async () => {
+    const manifests = {
+        'third-party/theme': { css: 'theme.css', js: 'main.js' },
+        'third-party/off': { css: 'off.css' },
+        'third-party/missing': { css: 'missing.css', dependencies: ['absent'] },
+        'third-party/extras': { css: 'extras.css', requires: ['unavailable'] },
+    };
+    const events = [];
+    const ext = await loadExtensionsHarness({
+        discoveredExtensions: Object.keys(manifests).map(name => ({ name, type: 'local' })),
+        manifestResponses: Object.fromEntries(Object.entries(manifests).map(([name, manifest]) =>
+            [resourceUrl(name, 'manifest.json'), { ok: true, json: async () => ({ display_name: name, ...manifest }) }])),
+        onStylePreload: name => events.push('hint:' + name),
+        onScriptLoad: name => events.push('script:' + name),
+    });
+    ext.applyExtensionSettings({ extension_settings: { disabledExtensions: ['third-party/off'] } });
+    await ext.startOfflineExtensionsDiscovery();
+    await ext.activateStartupSystemExtensions();
+    assert.deepEqual(events, ['hint:third-party/theme']);
+    await ext.activateDeferredThirdPartyExtensions();
+    assert.deepEqual(events, ['hint:third-party/theme', 'script:third-party/theme']);
+});
+
+test('startup overlaps locale reads, retries failed hints and merges in script order after drawer hydration', async () => {
+    const events = [];
+    const names = ['third-party/first', 'third-party/second', 'third-party/disabled'];
+    const manifests = {};
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    for (const [order, name] of names.entries()) {
+        manifests[resourceUrl(name, 'manifest.json')] = { ok: true, json: async () => ({
+            display_name: name, js: 'index.js', loading_order: order, i18n: { default: 'en.json' },
+        }) };
+        let attempts = 0;
+        manifests[resourceUrl(name, 'en.json')] = { ok: true, json: async () => {
+            events.push('read:' + order);
+            if (order === 0) await gate;
+            if (order === 1 && !attempts++) throw new Error('hint failed');
+            return { order };
+        } };
+    }
+    const ext = await loadExtensionsHarness({
+        discoveredExtensions: names.map(name => ({ name, type: 'local' })),
+        manifestResponses: manifests,
+        onHydrateDrawers: () => events.push('hydrated'),
+        onScriptLoad: name => events.push('script:' + names.indexOf(name)),
+        moduleExports: {
+            './i18n.js': { t: String.raw, getCurrentLocale: () => 'en', addLocaleData: (_, data) => events.push('merge:' + data.order) },
+        },
+    });
+    ext.applyExtensionSettings({ extension_settings: { disabledExtensions: [names[2]] } });
+    await ext.startOfflineExtensionsDiscovery();
+    await ext.activateStartupSystemExtensions();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, ['read:0', 'read:1']);
+    release();
+    await ext.activateDeferredThirdPartyExtensions();
+    assert.deepEqual(events, ['read:0', 'read:1', 'hydrated', 'merge:0', 'script:0', 'read:1', 'merge:1', 'script:1']);
 });
 
 test('loading_order normalizes missing and invalid values strictly to 0 without breaking total order', async () => {

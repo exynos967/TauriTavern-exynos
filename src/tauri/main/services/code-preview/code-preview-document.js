@@ -1,10 +1,12 @@
 // @ts-check
 
 import { convertFileSrc, hasRealTauriSandboxProtocol, invoke, isTauriHostRuntime } from '../../../../tauri-bridge.js';
+import { buildCodePreviewPreludeScript } from './code-preview-prelude.js';
+
+export { CODE_PREVIEW_HEIGHT_MESSAGE_TYPE } from './code-preview-prelude.js';
 
 export const CODE_PREVIEW_ISOLATED_SANDBOX_ATTR = 'allow-scripts allow-forms allow-downloads allow-popups';
 export const CODE_PREVIEW_TRUSTED_SANDBOX_ATTR = 'allow-scripts allow-same-origin allow-forms allow-downloads allow-popups';
-export const CODE_PREVIEW_HEIGHT_MESSAGE_TYPE = 'tt_code_preview_height';
 
 const VALID_BASE_PROTOCOL_RE = /^(?:https?|tauri|app):$/i;
 const RAW_TEXT_TAGS = new Set([
@@ -196,16 +198,6 @@ function scanHtmlForInjection(rawHtml, stripBaseTags) {
     return { src, hadDoctype, htmlOpenEnd, headOpenEnd, bodyOpenStart, canInjectAfterHtml, canInjectAfterHead };
 }
 
-/** @param {unknown} value */
-function safeInlineJson(value) {
-    return JSON.stringify(value)
-        .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e')
-        .replace(/&/g, '\\u0026')
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
-}
-
 /** @param {Record<string, string>} themeVars */
 function buildThemeStyleTag(themeVars) {
     const declarations = Object.entries(themeVars)
@@ -213,52 +205,6 @@ function buildThemeStyleTag(themeVars) {
         .map(([k, v]) => `${k}: ${String(v).replace(/[;<>]/g, '')};`)
         .join('\n  ');
     return `<style id="tt-code-preview-theme">\n:root {\n  ${declarations}\n}\nhtml, body { margin: 0; padding: 0; background: transparent; color: var(--SmartThemeBodyColor, inherit); }\n</style>`;
-}
-
-/** @param {string} sessionNonce */
-function buildCodePreviewPreludeScript(sessionNonce) {
-    const nonceJson = safeInlineJson(String(sessionNonce ?? ''));
-    const safeSource = `(function () {
-  'use strict';
-  const NONCE = ${nonceJson};
-  const MSG_TYPE = '${CODE_PREVIEW_HEIGHT_MESSAGE_TYPE}';
-  let resizeFrame = 0;
-  let lastHeight = 0;
-  function measureHeight() {
-    if (typeof document === 'undefined') return 0;
-    const b = document.body;
-    const d = document.documentElement;
-    return Math.ceil(Math.max(b ? b.scrollHeight : 0, b ? b.offsetHeight : 0, d ? d.scrollHeight : 0));
-  }
-  function postHeight() {
-    const next = measureHeight();
-    if (next > 0 && next !== lastHeight) {
-      lastHeight = next;
-      if (window.parent && typeof window.parent.postMessage === 'function') {
-        window.parent.postMessage({ type: MSG_TYPE, nonce: NONCE, height: next }, '*');
-      }
-    }
-  }
-  function scheduleResize() {
-    if (resizeFrame) return;
-    if (typeof requestAnimationFrame === 'function') {
-      resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; postHeight(); });
-    } else {
-      postHeight();
-    }
-  }
-  function attachObservers() {
-    if (typeof ResizeObserver === 'function' && document.body) new ResizeObserver(scheduleResize).observe(document.body);
-    if (typeof MutationObserver === 'function' && document.body) new MutationObserver(scheduleResize).observe(document.body, { childList: true, subtree: true, attributes: true });
-    scheduleResize();
-  }
-  if (typeof window.addEventListener === 'function') {
-    if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', attachObservers, { once: true });
-    else attachObservers();
-    window.addEventListener('load', scheduleResize);
-  }
-})();`.replace(/<\/script/gi, '<\\/script');
-    return `<script id="tt-code-preview-prelude">\n${safeSource}\n</script>`;
 }
 
 /** @param {string | undefined} trustTier @param {string | null | undefined} baseHref */

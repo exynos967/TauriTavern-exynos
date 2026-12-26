@@ -3,6 +3,7 @@ import { registerHooks } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { splitStreamingMessageBlocks } from '../src/scripts/tauri/message/message-blocks.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LIB_PATH = path.join(REPO_ROOT, 'src/lib.js');
@@ -385,6 +386,27 @@ test('extractTopLevelFencedCodeBlocks, renderFencedCodeBlockHtml, and restoreFen
     );
 });
 
+test('streaming tag boundaries ignore quoted closers and recover valid tags after broken attributes', () => {
+    for (const head of ['<div title="a > b">first', '<broken value="bad <div>first', "<broken value='bad <div>first"]) {
+        const split = splitStreamingMessageBlocks(head + '\n\nsecond', []);
+        assert.deepEqual(split.openContainer?.openTags, ['div']);
+        assert.deepEqual(split.openContainer?.children, ['second']);
+    }
+    const comment = '<!-- partial\n\nnot a paragraph';
+    assert.deepEqual(splitStreamingMessageBlocks('first\n\n' + comment, []).blocks, ['first\n', comment]);
+});
+
+test('multiline spans keep quoted delimiters literal and protect subsequent code and styles', async () => {
+    const { collectMultilineQuoteSpans } = await loadFreshPipeline();
+    const code = '`inside\n\na span`';
+    const fenced = '~~~md\n\n"quoted"\n~~~';
+    const style = '<STYLE>.x {\n\ncolor: red; }</style>';
+    const text = ['「未闭合 “`”', code, '«~~~»', fenced, '「<style>」', style, '<style>unfinished'].join('\n\n');
+    const spans = [];
+    collectMultilineQuoteSpans(text, spans);
+    assert.deepEqual(spans.map(([start, end]) => text.slice(start, end)), [code, fenced, style]);
+});
+
 test('wrapDialogueQuotesLinear handles all 6 quote pairs, HTML tag shielding, style/code skipping, and newline boundaries', async () => {
     const { wrapDialogueQuotesLinear } = await loadFreshPipeline();
 
@@ -433,5 +455,9 @@ test('wrapDialogueQuotesLinear handles all 6 quote pairs, HTML tag shielding, st
     assert.equal(wrapDialogueQuotesLinear('"line one\nline two"'), '"line one\nline two"');
     assert.equal(wrapDialogueQuotesLinear('"line one\r\nline two"'), '"line one\r\nline two"');
     assert.equal(wrapDialogueQuotesLinear('"unclosed\n"closed"'), '"unclosed\n<q>"closed"</q>');
+    assert.equal(
+        wrapDialogueQuotesLinear('「「「未完 “完整”\r「下一行」\n『『未完\n『完整』'),
+        '「「「未完 <q>“完整”</q>\r<q>「下一行」</q>\n『『未完\n<q>『完整』</q>',
+    );
     assert.equal(wrapDialogueQuotesLinear('no quotes here'), 'no quotes here');
 });

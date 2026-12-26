@@ -144,6 +144,36 @@ test('removing either shared host directly from DOM restores the surviving host 
     expect(getTrackedMessageStyleOwnerCount(document)).toBe(0);
 });
 
+test('batch subtree removal and plugin edits preserve live style owners and the last matching sheet', async () => {
+    const root = document.createElement('div');
+    document.body.append(root);
+    onTestFinished(() => {
+        resetMessageStyleRegistry();
+        root.remove();
+    });
+    const css = '<style>.batch { color: red }</style>';
+    const first = createMessageElement(0, css);
+    const last = createMessageElement(1, css);
+    const plugin = document.createElement('div');
+    const wrapper = document.createElement('div');
+    wrapper.append(last.mesText);
+    last.mes.append(wrapper);
+    plugin.innerHTML = '<b>one</b><i>two</i>';
+    root.append(first.mes, last.mes, plugin);
+    syncConnectedMessageStyles(first.mesText);
+    syncConnectedMessageStyles(last.mesText);
+    syncConnectedMessageStyles(first.mesText);
+    expect(countEnabledStyles(first.mesText)).toBe(0);
+    first.mesText.querySelector('style').textContent = '.batch { color: blue }';
+    syncConnectedMessageStyles(first.mesText);
+    expect(countEnabledStyles(root)).toBe(2);
+    plugin.replaceChildren();
+    wrapper.remove();
+    await Promise.resolve();
+    expect(getTrackedMessageStyleOwnerCount(document)).toBe(1);
+    expect(countEnabledStyles(first.mesText)).toBe(1);
+});
+
 test('in-place deduplication preserves :last-child and structural sibling selectors across mount and unmount', async () => {
     const hostStyle = document.createElement('style');
     hostStyle.textContent = '.mes_text p { margin-bottom: 10px; } .mes_text p:last-child { margin-bottom: 0px; }';

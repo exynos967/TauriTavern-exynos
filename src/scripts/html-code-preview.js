@@ -1,4 +1,5 @@
 import { getChatSurfaceParticipantRegistry } from '../tauri/main/services/chat-surface/runtime.js';
+import { setRuntimeBox } from '../tauri/main/adapters/chat-surface/runtime-proximity.js';
 import { mountCodePreviewSandbox } from '../tauri/main/services/code-preview/code-preview-sandbox.js';
 import {
     hashFloorScripts, isFloorScriptTrusted, revokeFloorScript, subscribeFloorScriptTrust, trustFloorScript,
@@ -25,6 +26,16 @@ const STYLED_HTML_BLOCK_PATTERN = /<\s*(?:div|section|article|main|table|header|
 const NON_PREVIEW_CODE_LANGUAGE_PATTERN = /\blanguage-(?:css|scss|sass|less|txt|text|plaintext)\b/i;
 /** @type {WeakMap<HTMLElement, PreviewExpansionState>} */
 const previewExpansionStates = new WeakMap();
+const previewRefreshChecks = new WeakMap();
+
+/** @param {HTMLElement} live @param {HTMLElement} next @param {readonly any[]} participants */
+export function canReuseMessageDisplay(live, next, participants) {
+    // Unknown participants may change their claims even with identical formatted HTML.
+    if (participants.some(p => p.id !== 'tauritavern/html-code-preview' && p.id !== 'tt-message-style-dedup')) return false;
+    const source = live.querySelector('pre');
+    if (!source) return !live.querySelector('iframe, style, input, textarea, select, audio, video') && live.isEqualNode(next);
+    return previewRefreshChecks.get(source)?.(next) === true;
+}
 /** @type {HTMLElement | null} */
 let activeExpandedPreview = null;
 
@@ -394,12 +405,30 @@ function activatePreview(preBlock, shouldReplaceLastMessageByDefault) {
     const { container } = preview;
     const sourceWasHidden = preBlock.hidden === true;
     let cancelDefaultReplacement = () => {};
+    let observer;
     try {
         preBlock.before(container);
+        setRuntimeBox(preBlock, container);
         preBlock.hidden = true;
-        preview.start();
+        const root = container.closest('#chat');
+        // Managed rows already have admission control. In classic chats defer
+        // only the first start: revisiting a running card must preserve its state.
+        if (root && root.getAttribute('data-tt-chat-surface') !== 'bounded'
+            && !container.closest('.mes.last_mes') && typeof IntersectionObserver === 'function') {
+            observer = new IntersectionObserver(entries => {
+                if (!observer || !entries.some(entry => entry.isIntersecting)) return;
+                observer.disconnect();
+                observer = null;
+                void preview.start();
+            }, { root, rootMargin: '400px 0px' });
+            observer.observe(container);
+        } else {
+            void preview.start();
+        }
         cancelDefaultReplacement = scheduleDefaultReplacement(container, shouldReplaceLastMessageByDefault);
     } catch (error) {
+        observer?.disconnect();
+        observer = null;
         cancelDefaultReplacement();
         preview.dispose();
         container.remove();
@@ -413,6 +442,8 @@ function activatePreview(preBlock, shouldReplaceLastMessageByDefault) {
             return;
         }
         disposed = true;
+        observer?.disconnect();
+        observer = null;
         cancelDefaultReplacement();
         collapseExpandedPreview(container);
         preview.dispose();
@@ -475,6 +506,7 @@ export function createHtmlCodePreviewParticipant({
             if (!isEnabled() || isSuppressed()) {
                 return;
             }
+            let originalHtml;
             for (const codeBlock of content.querySelectorAll('pre code')) {
                 const preBlock = codeBlock.parentElement;
                 if (!(preBlock instanceof HTMLElement) || !preBlock.matches('pre')) {
@@ -486,12 +518,18 @@ export function createHtmlCodePreviewParticipant({
                 if (!isInteractiveHtmlSnippet(codeBlock.textContent ?? '')) {
                     continue;
                 }
+                originalHtml ??= content.innerHTML;
+                const replaceByDefault = shouldReplaceLastMessageByDefault();
                 const sourceWasHidden = preBlock.hidden === true;
                 const pending = document.createElement('div');
                 pending.className = PREVIEW_PENDING_CLASS;
                 pending.textContent = 'Interactive preview paused';
-                preBlock.before(pending);
-                preBlock.hidden = true;
+                const showPending = () => {
+                    preBlock.hidden = true;
+                    preBlock.before(pending);
+                    setRuntimeBox(preBlock, pending);
+                };
+                showPending();
                 claims.claim(preBlock, ({ source, element }) => {
                     pending.remove();
                     releaseCodeBlocks(/** @type {HTMLElement} */ (source));
@@ -506,11 +544,13 @@ export function createHtmlCodePreviewParticipant({
                         decorateCodeBlocks(element);
                         throw error;
                     }
+                    previewRefreshChecks.set(source, next => isEnabled() && !isSuppressed()
+                        && shouldReplaceLastMessageByDefault() === replaceByDefault && next.innerHTML === originalHtml);
                     return () => {
+                        previewRefreshChecks.delete(source);
                         disposePreview();
                         if (element.isConnected) {
-                            preBlock.hidden = true;
-                            preBlock.before(pending);
+                            showPending();
                             decorateCodeBlocks(element);
                         }
                     };

@@ -13,7 +13,7 @@ async function createFixtureWithSettings(mutateSettings) {
     return fixture;
 }
 
-async function bootApp({ mutateSettings, onInvoke } = {}) {
+async function bootApp({ mutateSettings, onInvoke, classicChat = false } = {}) {
     const fixture = mutateSettings ? await createFixtureWithSettings(mutateSettings) : undefined;
     const app = await createFrontend({ fixture });
     onTestFinished(() => {
@@ -21,6 +21,9 @@ async function bootApp({ mutateSettings, onInvoke } = {}) {
     });
 
     const { window, load, startHost } = app;
+    if (classicChat) {
+        await window.__TAURI_INTERNALS__.invoke('update_tauritavern_settings', { dto: { chat_virtualization_enabled: false } });
+    }
     await startHost();
 
     if (onInvoke) {
@@ -367,8 +370,64 @@ test('stale preset_settings_openai reconciles on boot and PresetManager rename/d
     expect(openai.oai_settings.preset_settings_openai).toBe('_Recovered_After_Empty_');
 });
 
+test('classic chat follows late theme and card reflows but releases the reader before media settles', async () => {
+    const { app, window, script, power_user } = await bootApp({ classicChat: true });
+    await app.waitUntilComplete();
+    power_user.auto_scroll_chat_to_bottom = true;
+    power_user.waifuMode = false;
+    const root = window.document.getElementById('chat');
+    root.style.cssText = 'height: 300px; max-height: 300px; overflow: auto; scroll-behavior: smooth;';
+    const settle = () => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    script.chat.length = 0;
+    script.chat.push({ name: 'Alice', mes: 'Late embed', is_user: false, is_system: false, extra: {} });
+    await script.printMessages();
+    const embed = window.document.createElement('div');
+    root.querySelector('.mes_text').append(embed);
+    for (const height of [900, 1400, 740, 1200]) {
+        embed.style.height = height + 'px';
+        await settle();
+        expect(root.scrollTop).toBeGreaterThan(300);
+        expect(Math.abs(root.scrollHeight - root.clientHeight - root.scrollTop)).toBeLessThan(2);
+    }
+    const video = window.document.createElement('video');
+    embed.append(video);
+    script.scrollOnMediaLoad();
+    root.dispatchEvent(new window.WheelEvent('wheel', { deltaY: -300, bubbles: true }));
+    root.scrollTo({ top: 125, behavior: 'instant' });
+    await settle();
+    const reading = root.scrollTop;
+    video.dispatchEvent(new window.Event('error'));
+    embed.style.height = '1650px';
+    await settle();
+    expect(Math.abs(root.scrollTop - reading)).toBeLessThan(2);
+});
+
+test('Waifu opening alignment survives its own scroll event until media settles', async () => {
+    const { app, window, script, power_user } = await bootApp({ classicChat: true });
+    await app.waitUntilComplete();
+    power_user.auto_scroll_chat_to_bottom = true;
+    power_user.waifuMode = true;
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    const root = window.document.getElementById('chat');
+    root.style.cssText = 'height: 250px; display: block; position: relative; overflow: auto; overflow-anchor: none;';
+    root.innerHTML = '<div class="mes_block" style="height:600px"><video></video></div><div class="mes last_mes" style="height:500px"></div>';
+    const settle = () => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    script.scrollOnMediaLoad();
+    script.scrollChatToBottom();
+    await settle();
+    const initialTop = root.scrollTop;
+    expect(initialTop).toBeGreaterThan(0);
+    root.firstElementChild.style.height = '850px';
+    root.querySelector('video').dispatchEvent(new window.Event('loadeddata'));
+    await settle();
+    expect(Math.abs(root.scrollTop - initialTop - 250)).toBeLessThan(2);
+});
+
 test('streaming scrollChatToBottom cancels queued rAF and yields immediately on upward wheel, touch swipe, or <5px upward scroll', async () => {
-    const { window, script, power_user } = await bootApp();
+    const { app, window, script, power_user } = await bootApp();
+    // Finish startup work before measuring the synthetic chat, not during the gesture.
+    await app.waitUntilComplete();
     const chat = window.document.getElementById('chat');
     const prevAutoScroll = power_user.auto_scroll_chat_to_bottom;
     const prevWaifuMode = power_user.waifuMode;

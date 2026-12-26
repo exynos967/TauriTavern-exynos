@@ -2,7 +2,7 @@ import { getPresetManager } from './preset-manager.js';
 import { fetchChatCompletion } from '../tauri/main/services/ai/fetch-rewrite-observer.js';
 import { extractJsonFromData, extractMessageFromData, getRequestHeaders } from '../script.js';
 import { extractReasoningFromData } from './reasoning.js';
-import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
+import { getStreamingReply, checkStreamingError, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings } from './openai.js';
 import EventSourceStream from './sse-stream.js';
 import { getChatCompletionRequestContext } from './tauritavern/provider-replay.js';
 
@@ -146,8 +146,8 @@ export class ChatCompletionService {
                 if (done) return;
                 const rawData = value.data;
                 if (rawData === '[DONE]') return;
-                tryParseStreamingError(response, rawData, { quiet: true });
                 const parsed = JSON.parse(rawData);
+                checkStreamingError(response, parsed, { quiet: true });
 
                 const reply = getStreamingReply(parsed, state, {
                     ...requestContext,

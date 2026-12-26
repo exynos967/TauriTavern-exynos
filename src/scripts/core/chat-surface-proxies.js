@@ -85,7 +85,7 @@ export function reconcileMountedChatSurface(options = {}) {
  */
 export function resetChatSurfaceView({ includeAuxiliary = false } = {}) {
     const rt = getScriptRuntime();
-    rt.cancelMediaScroll();
+    rt.stopOpeningLayoutFollow();
     rt.cancelChatBottomFrame();
     rt.invalidateMessageDepths();
     stylePinProjectionState = null;

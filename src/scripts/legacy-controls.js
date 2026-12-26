@@ -383,10 +383,19 @@ export function initLegacyControls() {
             } else {
                 syncControl(control);
             }
-            // Labels can proxy controls elsewhere in the document.
-            if ('labels' in control) {
-                for (const label of /** @type {HTMLInputElement} */ (control).labels ?? []) syncControl(label);
+            if (!('labels' in control)) return;
+            // Reading .labels can walk the entire document after a chat mutation.
+            // Built-in label proxies depend only on disabled state. Extension selectors
+            // may depend on other attributes (e.g. label:has(input.active)).
+            if (!hasCustomInteractableSelectors) {
+                if (attrName === 'class') {
+                    const wasDisabled = oldValue?.split(/[\t\n\f\r ]+/).includes(DISABLED_CONTROL_CLASS) ?? false;
+                    if (wasDisabled === control.classList.contains(DISABLED_CONTROL_CLASS)) return;
+                } else if (attrName !== 'disabled' && attrName !== 'aria-disabled') {
+                    return;
+                }
             }
+            for (const label of /** @type {HTMLInputElement} */ (control).labels ?? []) syncControl(label);
         },
     }, doc);
 

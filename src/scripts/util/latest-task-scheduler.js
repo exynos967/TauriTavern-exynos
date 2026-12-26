@@ -4,9 +4,10 @@
  *
  * @param {() => Promise<void>} task
  * @param {(error: unknown) => void} [onError]
+ * @param {() => Promise<boolean>} [waitUntilReady] Requests during this wait are covered by the upcoming task.
  * @returns {() => void}
  */
-export function createLatestTaskScheduler(task, onError = console.error) {
+export function createLatestTaskScheduler(task, onError = console.error, waitUntilReady) {
     let running = false;
     let pending = false;
 
@@ -16,6 +17,11 @@ export function createLatestTaskScheduler(task, onError = console.error) {
             do {
                 pending = false;
                 try {
+                    if (waitUntilReady) {
+                        if (!await waitUntilReady()) continue;
+                        // Only requests received after the task starts need another pass.
+                        pending = false;
+                    }
                     await task();
                 } catch (error) {
                     onError(error);

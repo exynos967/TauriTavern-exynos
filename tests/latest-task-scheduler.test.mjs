@@ -20,6 +20,35 @@ async function flushMicrotasks() {
     await Promise.resolve();
 }
 
+test('a preview consumes edits while waiting for idle, but not edits during evaluation', async () => {
+    const idle = deferred();
+    const runs = [];
+    let current = 'old';
+    const schedule = createLatestTaskScheduler(async () => {
+        runs.push(current);
+        if (current === 'evaluating') {
+            current = 'updated by hook';
+            schedule();
+        }
+    }, assert.fail, () => idle.promise);
+
+    schedule();
+    current = 'latest';
+    schedule();
+    schedule();
+    assert.deepEqual(runs, []);
+    idle.resolve(true);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.deepEqual(runs, ['latest']);
+
+    current = 'evaluating';
+    schedule();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.deepEqual(runs, ['latest', 'evaluating', 'updated by hook']);
+});
+
 test('requests during a running task coalesce into one latest rerun', async () => {
     const runs = [];
     const first = deferred();

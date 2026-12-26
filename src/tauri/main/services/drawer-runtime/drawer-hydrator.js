@@ -54,6 +54,8 @@ const failedHydrations = new Map();
 
 /** @type {Map<string, string>} */
 const fetchedHtmlCache = new Map();
+/** @type {Map<string, Promise<string | undefined>>} */
+const warmingPartials = new Map();
 
 document.addEventListener('tt-drawer-need-hydrate', (event) => {
     const target = event.target;
@@ -113,12 +115,7 @@ export function onDrawerHydrated(panelId, listener) {
  * @param {string} partialName
  * @returns {Promise<string>}
  */
-async function fetchDrawerPartialHtml(partialName) {
-    const cached = fetchedHtmlCache.get(partialName);
-    if (cached !== undefined) {
-        return cached;
-    }
-
+async function loadDrawerPartialHtml(partialName) {
     const url = `${PARTIAL_BASE_PATH}/${encodeURIComponent(partialName)}.html`;
     const response = await assetFetch(url);
     if (!response.ok) {
@@ -128,6 +125,22 @@ async function fetchDrawerPartialHtml(partialName) {
     const html = await response.text();
     fetchedHtmlCache.set(partialName, html);
     return html;
+}
+
+/** Fetch static markup only. Hydration still owns imports, localization, events and retries. */
+export function prefetchDrawerPartials() {
+    for (const panel of document.querySelectorAll('[data-tt-lazy-drawer]')) {
+        if (!(panel instanceof HTMLElement) || !panel.id || isDrawerHydrated(panel.id) || inflightHydrations.has(panel.id)) continue;
+        const name = panel.dataset.ttLazyDrawer?.trim();
+        if (!name || fetchedHtmlCache.has(name) || warmingPartials.has(name)) continue;
+        const pending = loadDrawerPartialHtml(name).catch(() => undefined).finally(() => warmingPartials.delete(name));
+        warmingPartials.set(name, pending);
+    }
+}
+
+/** @param {string} name */
+async function fetchDrawerPartialHtml(name) {
+    return fetchedHtmlCache.get(name) ?? await warmingPartials.get(name) ?? loadDrawerPartialHtml(name);
 }
 
 /**

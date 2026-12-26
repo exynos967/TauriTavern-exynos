@@ -11,6 +11,7 @@ import {
     computeInitialMaterializationCandidates,
 } from '../../kernel/chat-surface/virtualization-config.js';
 import { createBoundedTailFollow } from './bounded-tail-follow.js';
+import { observeThemeLayout } from '../../adapters/chat-surface/theme-layout.js';
 import { errorWithCause } from './fault-authority.js';
 
 /**
@@ -71,10 +72,9 @@ export function createBoundedChatSurface({
         onGeometryChange(change) {
             pendingGeometry = change;
             if (!isInteractiveState()) return;
-            if (!change.programmatic) {
-                if (change.scrolling) state = 'gesture-scrolling';
-                tailFollow.onGeometryChangeCheck();
-            }
+            // During a theme reflow both DOM and virtual measurements can be
+            // off the bottom. Only gestures and offset changes express intent.
+            if (!change.programmatic && change.scrolling) state = 'gesture-scrolling';
             scheduleGeometryCommit();
         },
         onScrollOffsetChange(change) {
@@ -89,6 +89,16 @@ export function createBoundedChatSurface({
         onEnabledChange: enabled => virtual.setTailFollowEnabled(enabled),
     });
 
+    /** @type {(() => void) | null} */
+    let stopObservingTheme = null;
+    function stopGeometryTracking() {
+        stopObservingTheme?.();
+        stopObservingTheme = null;
+        if (scheduledCommit !== null) cancelAnimationFrame(scheduledCommit);
+        scheduledCommit = null;
+        pendingGeometry = null;
+    }
+
     function assertOperational() {
         if (state === 'disposed') throw new Error('Bounded ChatSurface is disposed');
         const fault = controller.getFault();
@@ -99,10 +109,7 @@ export function createBoundedChatSurface({
     function acceptControllerFault(error) {
         const wasActive = state !== 'inactive';
         state = 'faulted';
-        if (scheduledCommit !== null) {
-            cancelAnimationFrame(scheduledCommit);
-            scheduledCommit = null;
-        }
+        stopGeometryTracking();
         domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
         if (wasActive) onFault(error);
     }
@@ -270,9 +277,7 @@ export function createBoundedChatSurface({
             } finally {
                 committing = false;
             }
-            if (pendingGeometry) {
-                scheduleGeometryCommit();
-            }
+            if (pendingGeometry) scheduleGeometryCommit();
         });
     }
 
@@ -303,6 +308,11 @@ export function createBoundedChatSurface({
             pendingGeometry = null;
             domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
             state = 'settled';
+            stopObservingTheme = observeThemeLayout(domAdapter.root,
+                () => state === 'settled' && !projectionHeld && tailFollow.canAutoScroll(),
+                virtual.scrollToEnd,
+                () => { if (!pendingGeometry) requestLayoutCommit(); },
+            );
             return snapshot();
         } catch (error) {
             throw fail(error);
@@ -333,9 +343,7 @@ export function createBoundedChatSurface({
             throw fail(error);
         } finally {
             committing = false;
-            if (pendingGeometry) {
-                scheduleGeometryCommit();
-            }
+            if (pendingGeometry) scheduleGeometryCommit();
         }
     }
 
@@ -389,11 +397,7 @@ export function createBoundedChatSurface({
         }
         committing = true;
         try {
-            if (scheduledCommit !== null) {
-                cancelAnimationFrame(scheduledCommit);
-                scheduledCommit = null;
-            }
-            pendingGeometry = null;
+            stopGeometryTracking();
             virtual.dispose();
             controller.resetEpoch({ includeAuxiliary });
             domAdapter.disableBoundedLayout();
@@ -411,17 +415,16 @@ export function createBoundedChatSurface({
         }
     }
 
+    function requestLayoutCommit() {
+        pendingGeometry = Object.freeze({ scrolling: false, programmatic: false });
+        scheduleGeometryCommit();
+    }
+
     function refreshLayoutMetrics() {
         assertOperational();
         measurementRefreshPending = true;
-        if (state === 'gesture-scrolling' || projectionHeld) {
-            if (projectionHeld) {
-                projectionDeferred = true;
-            }
-        } else {
-            pendingGeometry = Object.freeze({ scrolling: false, programmatic: false });
-            scheduleGeometryCommit();
-        }
+        if (projectionHeld) projectionDeferred = true;
+        else if (state !== 'gesture-scrolling') requestLayoutCommit();
         return layout;
     }
 
@@ -435,8 +438,7 @@ export function createBoundedChatSurface({
         projectionHeld = next;
         if (!projectionHeld && projectionDeferred) {
             projectionDeferred = false;
-            pendingGeometry = Object.freeze({ scrolling: false, programmatic: false });
-            scheduleGeometryCommit();
+            requestLayoutCommit();
             return;
         }
         reconcileRuntimeDemand();

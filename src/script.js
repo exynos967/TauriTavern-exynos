@@ -312,6 +312,7 @@ import { BulkEditOverlay } from './scripts/BulkEditOverlay.js';
 import { initModelProviders } from './scripts/model-providers.js';
 import { hasPendingFileAttachment, populateFileAttachment, isExternalMediaAllowed, preserveNeutralChat, restoreNeutralChat, formatCreatorNotes, initChatUtilities, addDOMPurifyHooks } from './scripts/chats.js';
 import {
+    canReuseMessageDisplay,
     registerHtmlCodePreviewParticipant,
 } from './scripts/html-code-preview.js';
 import { getPresetManager, initPresetManager } from './scripts/preset-manager.js';
@@ -645,7 +646,7 @@ registerScriptRuntime({
     get cancelChatBottomFrame() { return cancelChatBottomFrame; },
     get cancelDebounce() { return cancelDebounce; },
     get cancelDebouncedChatSave() { return cancelDebouncedChatSave; },
-    get cancelMediaScroll() { return cancelMediaScroll; },
+    get stopOpeningLayoutFollow() { return stopOpeningLayoutFollow; },
     get captureActiveChatStableTarget() { return captureActiveChatStableTarget; },
     get captureChatSessionGuard() { return captureChatSessionGuard; },
     get characters() { return characters; },
@@ -1331,6 +1332,7 @@ const chatSurface = installChatSurfaceRuntime({
     formatMessageContent: (message, messageId) => getMessageTextHTML(message, { messageId }),
     refreshMessageDetails: updateReasoningUI,
     prepareContentTransaction: prepareMesTextHtmlWithRuntimePolicy,
+    canReuseMessageDisplay,
     emitEvent: eventSource.emit.bind(eventSource),
     materializeMessage: ({ message, messageId, materializeOptions }) => updateMessageElement(message, {
         messageId,
@@ -2989,6 +2991,7 @@ export async function showMoreMessages(messagesToLoad = null) {
  */
 export async function printMessages() {
     const isCurrent = chatSurface.captureEpoch();
+    if (!chatSurface.getMountedMessageIds().length && !isChatScrollUserInteracting) scrollLock = false;
 
     const count = power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
     const startIndex = !shouldUseBoundedChatSurface() && chat.length > count ? chat.length - count : 0;
@@ -3007,8 +3010,8 @@ export async function printMessages() {
     }
     if (!isCurrent()) return;
 
-    scrollChatToBottom({ waitForFrame: true });
-    scrollOnMediaLoad({ defer: true });
+    alignOpeningChat();
+    followOpeningLayout(isCurrent);
 }
 
 /**
@@ -3049,6 +3052,43 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
 
 let mediaScrollTimer;
 let mediaScrollController;
+let openingLayoutObserver;
+
+function alignOpeningChat() {
+    // Waifu mode locks continuous scrolling but still aligns the last message on open.
+    if (isChatScrollUserInteracting) return;
+    scrollChatToBottom({ waitForFrame: true, respectScrollLock: !power_user.waifuMode });
+}
+
+function stopOpeningLayoutFollow() {
+    openingLayoutObserver?.disconnect();
+    openingLayoutObserver = null;
+    cancelMediaScroll();
+}
+
+/** @param {() => boolean} isCurrent */
+function followOpeningLayout(isCurrent) {
+    stopOpeningLayoutFollow();
+    if (!power_user.auto_scroll_chat_to_bottom || (scrollLock && !power_user.waifuMode)) return;
+    // The virtualizer owns its geometry. Classic rows can still reflow after
+    // media load (extension CSS, regex refreshes and embedded pages).
+    if (shouldUseBoundedChatSurface() || power_user.waifuMode || typeof ResizeObserver !== 'function') {
+        scrollOnMediaLoad({ defer: true });
+        return;
+    }
+    const root = chatElement[0];
+    openingLayoutObserver = new ResizeObserver((_, observer) => {
+        if (observer !== openingLayoutObserver || !isCurrent() || scrollLock || isChatScrollUserInteracting
+            || power_user.waifuMode || streamingProcessor || this_edit_mes_id !== undefined) return;
+        if (root.scrollHeight - root.clientHeight - root.scrollTop > 1) {
+            scrollChatToBottom({ respectScrollLock: true });
+        }
+    });
+    openingLayoutObserver.observe(root);
+    for (const row of root.querySelectorAll(':scope > .mes')) {
+        openingLayoutObserver.observe(row, { box: 'border-box' });
+    }
+}
 
 function cancelMediaScroll() {
     clearTimeout(mediaScrollTimer);
@@ -3076,7 +3116,7 @@ export function scrollOnMediaLoad(options) {
         }
     }
     if (!pending.size) {
-        scrollChatToBottom({ waitForFrame: true });
+        alignOpeningChat();
         return;
     }
 
@@ -3087,7 +3127,7 @@ export function scrollOnMediaLoad(options) {
     function settled(event) {
         if (!pending.delete(event.currentTarget) || pending.size) return;
         cancelMediaScroll();
-        if (Date.now() <= deadline) scrollChatToBottom({ waitForFrame: true });
+        if (Date.now() <= deadline) alignOpeningChat();
     }
     for (const element of pending) {
         element.addEventListener(element instanceof HTMLImageElement ? 'load' : 'loadeddata', settled, { signal });
@@ -9687,6 +9727,7 @@ jQuery(async function () {
     let lastSeenProgrammaticScrollSeq = 0;
     const lockChatAutoScroll = () => {
         scrollLock = true;
+        stopOpeningLayoutFollow();
         cancelChatBottomFrame();
     };
     const isChatAtBottom = () => (chatElementScroll.scrollHeight - chatElementScroll.clientHeight - chatElementScroll.scrollTop) < 5;
@@ -9722,11 +9763,13 @@ jQuery(async function () {
         }
 
         if (power_user.waifuMode) {
-            lockChatAutoScroll();
+            if (isProgrammaticEcho) scrollLock = true;
+            else lockChatAutoScroll();
             return;
         }
 
         if (isProgrammaticEcho) {
+            if (currentTop < prevTop && !isChatAtBottom()) stopOpeningLayoutFollow();
             return;
         }
 

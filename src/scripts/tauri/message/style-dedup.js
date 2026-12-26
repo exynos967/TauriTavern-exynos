@@ -54,8 +54,8 @@ const parkedByDedup = new WeakSet();
  * @param {boolean} disabled
  */
 function setStyleDisabled(styleEl, disabled) {
-    styleEl.disabled = disabled;
-    if (styleEl.sheet) {
+    if (styleEl.disabled !== disabled) styleEl.disabled = disabled;
+    if (styleEl.sheet && styleEl.sheet.disabled !== disabled) {
         styleEl.sheet.disabled = disabled;
     }
 }
@@ -151,26 +151,27 @@ function watchContainerForMesText(container, mesText) {
         /** @type {Set<HTMLElement>} */
         const trackedMesTexts = new Set();
         const observer = new MutationObserver((records) => {
-            /** @type {HTMLElement[]} */
-            const detached = [];
+            // Extensions may replace hundreds of children in one mutation batch.
+            // Check each owner once instead of scanning all owners per removed node.
+            /** @type {Set<Node>} */
+            const removedRoots = new Set();
             for (const record of records) {
                 for (const removed of record.removedNodes) {
-                    if (!(removed instanceof HTMLElement)) {
-                        continue;
-                    }
-                    if (trackedMesTexts.has(removed)) {
-                        detached.push(removed);
-                        continue;
-                    }
-                    for (const candidate of trackedMesTexts) {
-                        if (!candidate.isConnected || removed.contains(candidate)) {
-                            detached.push(candidate);
-                        }
-                    }
+                    if (removed instanceof HTMLElement) removedRoots.add(removed);
                 }
             }
-            for (const removedMesText of detached) {
-                releaseMessageStyles(removedMesText);
+            if (!removedRoots.size) return;
+            for (const candidate of trackedMesTexts) {
+                if (!candidate.isConnected) {
+                    releaseMessageStyles(candidate);
+                    continue;
+                }
+                for (let node = /** @type {Node | null} */ (candidate); node && node !== container; node = node.parentNode) {
+                    if (removedRoots.has(node)) {
+                        releaseMessageStyles(candidate);
+                        break;
+                    }
+                }
             }
         });
         observer.observe(container, { childList: true, subtree: true });
@@ -344,8 +345,8 @@ export function syncConnectedMessageStyles(mesText) {
         return;
     }
 
-    // Re-enable any styles previously disabled by dedup on this mesText before rescanning
-    // so an idempotent sync on an already-mounted message observes its full style set.
+    // Unchanged parked styles remain discoverable via parkedByDedup. Toggling them
+    // on and off just to rescan would unnecessarily invalidate the stylesheet.
     const previousState = ownerState.get(mesText);
     const affectedKeys = new Set();
     if (previousState) {
@@ -358,7 +359,9 @@ export function syncConnectedMessageStyles(mesText) {
                 const remaining = [];
                 for (const slot of slots) {
                     if (slot.mesText === mesText) {
-                        restoreSlotStyle(slot);
+                        if (!mesText.contains(slot.node) || getDeduplicableCssText(slot.node) !== cssText) {
+                            restoreSlotStyle(slot);
+                        }
                     } else {
                         remaining.push(slot);
                     }

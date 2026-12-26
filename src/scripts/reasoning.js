@@ -2,7 +2,7 @@ import {
     moment,
 } from '../lib.js';
 import { chat, closeMessageEditor, createStreamingBlockPlanFormatter, event_types, eventSource, getChatScrollTop, main_api, messageFormatting, offsetChatScrollTop, saveChatConditional, saveChatDebounced, saveSettingsDebounced, setChatScrollTop, substituteParams, syncChatSurfaceProjectionHold, syncMesToSwipe, updateMessageBlock } from '../script.js';
-import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
+import { createStreamingReasoningFilter, getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { getCurrentLocale, t, translate } from './i18n.js';
 import { macros, MacroCategory } from './macros/macro-system.js';
 import { chat_completion_sources, getChatCompletionModel, isVertexAiClaudeModelId, oai_settings } from './openai.js';
@@ -350,6 +350,8 @@ export const ReasoningState = {
  * This class is used inside the {@link StreamingProcessor} to manage reasoning states and UI updates.
  */
 export class ReasoningHandler {
+    /** @type {ReturnType<typeof createStreamingReasoningFilter> | undefined} */
+    #filterStream;
     /** @type {boolean} True if the model supports reasoning, but hides the reasoning output */
     #isHiddenReasoningModel;
     /** @type {boolean} True if the handler is currently handling a manual parse of reasoning blocks */
@@ -502,6 +504,7 @@ export class ReasoningHandler {
             return false;
         }
 
+        const hasIncomingText = Boolean(reasoning);
         reasoning = allowReset ? reasoning ?? this.reasoning : reasoning || this.reasoning;
         reasoning = trimSpaces(reasoning);
 
@@ -512,7 +515,9 @@ export class ReasoningHandler {
         const extra = chat[messageId].extra;
 
         const reasoningChanged = extra.reasoning !== reasoning;
-        this.reasoning = getRegexedString(reasoning ?? '', regex_placement.REASONING);
+        this.reasoning = hasIncomingText
+            ? (this.#filterStream ??= createStreamingReasoningFilter())(reasoning)
+            : getRegexedString(reasoning ?? '', regex_placement.REASONING);
 
         this.type = (this.#isParsingReasoning || this.#parsingReasoningMesStartIndex) ? ReasoningType.Parsed : ReasoningType.Model;
 

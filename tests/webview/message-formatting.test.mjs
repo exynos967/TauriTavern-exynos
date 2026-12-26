@@ -50,6 +50,32 @@ test('legacy attachment aliases follow each message without duplicating saved da
     });
 });
 
+test('display refresh retains a live HTML card only while its formatted source and renderer stay unchanged', async () => {
+    const { script, window, extension_settings, load } = await openFrontend();
+    extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(name => name !== 'code-render');
+    extension_settings.code_render = { enabled: true, replace_last_message_by_default: false };
+    script.chat.push(message('```html\n<html><body>ORIGINAL</body></html>\n```'));
+    await script.printMessages();
+    const frame = () => window.document.querySelector('#chat .mes-code-preview iframe');
+    await expect.poll(() => Boolean(frame())).toBe(true);
+    const original = frame();
+    await script.refreshChatContent();
+    expect(frame()).toBe(original);
+    const { regex_placement } = await load('scripts/extensions/regex/engine.js');
+    extension_settings.regex = [{
+        id: 'card', scriptName: 'card', findRegex: '/ORIGINAL/g', replaceString: 'REWRITTEN',
+        placement: [regex_placement.AI_OUTPUT], markdownOnly: true, trimStrings: [], substituteRegex: 0,
+    }];
+    await script.refreshChatContent();
+    await expect.poll(() => Boolean(frame())).toBe(true);
+    expect(frame()).not.toBe(original);
+    expect(original.isConnected).toBe(false);
+    expect(window.document.querySelector('#chat pre code').textContent).toContain('REWRITTEN');
+    extension_settings.code_render.enabled = false;
+    await script.refreshChatContent();
+    expect(frame()).toBeNull();
+});
+
 test('media auto-scroll counts each attachment once and stops at a chat reset', async () => {
     const { window, script, power_user } = await openFrontend();
     power_user.auto_scroll_chat_to_bottom = true;
@@ -305,6 +331,7 @@ test('streaming formats each version by blocks into the HTML of the whole messag
         '<content>\nFirst part.\n\nSecond *part\n\ncontinues* here.\n</content>\n\n<b>bold\n\nstill bold</b>\n\nx < y\n\n"q" > z',
         'Thinking aloud\n</think>\nAnswer.\n\n<!-- note\n\n-->\n\n<style>\n.a {}\n\n.b {}\n</style>\n\nAfter.',
         'See [it][ref].\n\nMore.\n\n[ref]: https://example.com',
+        '「「未完 “完整”\n\n「新段落」\n\nA < B < C\n\n"quoted" > D\n\n<> < incomplete',
     ];
     for (const reply of replies) {
         const format = script.createStreamingMessageFormatter();
@@ -333,6 +360,24 @@ test('streaming writes keep unchanged blocks and restore content someone else ch
     await Promise.resolve();
     write(['<p>One</p>', '<p>Two three four</p>']);
     expect(element.innerHTML).toBe('<p>One</p>\n<p>Two three four</p>');
+});
+
+test('formatter hooks preserve tie order and defer registrations made during a stage', async () => {
+    const { formatter } = await openFrontend();
+    const stage = formatter.stage.BEFORE_REGEX;
+    let registered = false;
+    formatter.addHook(text => text + 'Z', { stage, order: formatter.order.LATE });
+    formatter.addHook(text => {
+        if (!registered) {
+            registered = true;
+            formatter.addHook(value => value + 'A', { stage, order: formatter.order.EARLY });
+        }
+        return text + 'B';
+    }, { stage });
+    formatter.addHook(text => text + 'C', { stage });
+    const format = () => formatter.format('start', 'Alice', false, false, 1);
+    expect(format()).toContain('startBCZ');
+    expect(format()).toContain('startABCZ');
 });
 
 test('refresh applies a late formatter hook to already displayed body and reasoning', async () => {
@@ -550,6 +595,58 @@ test('batch formatting keeps BEFORE_REGEX hooks synchronous per message and retr
     expect(hookOrder).toEqual(['0:before', '0:afterRegex', '0:afterMarkdown', '1:before', '1:afterRegex', '1:afterMarkdown']);
 });
 
+test('whole-message hooks can rewrite earlier paragraphs without rebuilding unchanged streaming DOM', async () => {
+    const { window, script, load, formatter } = await openFrontend();
+    const { createBlockContent } = await load('scripts/tauri/message/block-content.js');
+    const content = createBlockContent();
+    const plan = script.createStreamingBlockPlanFormatter();
+    const target = window.document.createElement('div');
+    const calls = [];
+    formatter.addHook(text => {
+        calls.push(['regex', text]);
+        return text.replace('Start', '**Start**');
+    }, { stage: formatter.stage.AFTER_REGEX });
+    formatter.addHook(html => {
+        calls.push(['markdown', html]);
+        return html.includes('finish') ? html.replace('Start', 'Done') : html;
+    });
+    const render = tail => {
+        const text = 'Start\n\nStable\n\n' + tail;
+        const transaction = content.preparePlan(target, plan(text, 'Alice', false, false, 1));
+        const changed = transaction.content.querySelectorAll('p').length;
+        transaction.commit();
+        return changed;
+    };
+    expect(render('partial')).toBe(3);
+    const stable = target.children[1];
+    expect(render('partial text')).toBe(1);
+    expect(render('finish')).toBe(2);
+    expect(target.children[1]).toBe(stable);
+    expect(target.innerHTML).toBe('<p><strong>Done</strong></p>\n<p>Stable</p>\n<p>finish</p>');
+    expect(calls.map(([stage]) => stage)).toEqual(['regex', 'markdown', 'regex', 'markdown', 'regex', 'markdown']);
+    expect(calls[4][1]).toBe('Start\n\nStable\n\nfinish');
+    expect(calls[5][1]).toBe('<p><strong>Start</strong></p>\n<p>Stable</p>\n<p>finish</p>');
+});
+
+test('a late whole-message hook invalidates identical input and rich output remains sanitized on remount', async () => {
+    const { window, script, load, formatter } = await openFrontend();
+    const { createBlockContent } = await load('scripts/tauri/message/block-content.js');
+    const content = createBlockContent();
+    const plan = script.createStreamingBlockPlanFormatter();
+    const format = script.createStreamingMessageFormatter();
+    const target = window.document.createElement('div');
+    const args = ['same', 'Alice', false, false, 1];
+    content.preparePlan(target, plan(...args)).commit();
+    expect(format(...args).join('')).toBe('<p>same</p>');
+    formatter.addHook(html => '<section onclick="bad()">' + html + '<script>bad()</script></section>');
+    const updated = plan(...args);
+    for (const element of [target, window.document.createElement('div')]) {
+        content.preparePlan(element, updated).commit();
+        expect(element.innerHTML).toBe('<section><p>same</p></section>');
+    }
+    expect(format(...args).join('')).toBe(target.innerHTML);
+});
+
 test('streaming block plan re-renders identical text when target body or reasoning DOM is recreated or altered', async () => {
     const { window, script, power_user, load } = await openFrontend();
     const { createBlockContent } = await load('scripts/tauri/message/block-content.js');
@@ -608,6 +705,48 @@ test('streaming block plan re-renders identical text when target body or reasoni
     oldReasoningContent.replaceWith(replacedReasoningContent);
     handler.updateDom(0);
     expect(mesRoot.querySelector('.mes_reasoning strong')?.textContent).toBe('one');
+});
+
+test('streaming follows row growth but not same-height edits, locked chat or a stopped generation', async () => {
+    const { window, script, load, power_user } = await openFrontend();
+    const { StreamingProcessor } = await load('scripts/core/streaming-processor.js');
+    const { PromptReasoning } = await load('scripts/reasoning.js');
+    const { getScriptRuntime, registerScriptRuntime } = await load('scripts/core/script-runtime.js');
+    const runtime = Object.create(getScriptRuntime(), { scrollLock: { value: false, writable: true } });
+    registerScriptRuntime(runtime);
+    power_user.auto_scroll_chat_to_bottom = true;
+    power_user.waifuMode = false;
+    const root = window.document.getElementById('chat');
+    root.style.cssText = 'height: 80px; display: block; overflow: auto; scroll-behavior: auto';
+    const settle = () => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    const msg = message('...');
+    script.chat.push(msg);
+    await script.printMessages();
+    const row = root.querySelector('.mes');
+    row.style.height = '300px';
+    const processor = new StreamingProcessor('normal', false, new Date(), '', new PromptReasoning());
+    processor.messageId = 0;
+    processor.targetMessage = msg;
+    await processor.onProgressStreaming(0, 'A');
+    await settle();
+    expect(root.scrollTop).toBeGreaterThan(0);
+    root.scrollTop = 0;
+    await processor.onProgressStreaming(0, 'AB');
+    await settle();
+    expect(root.scrollTop).toBe(0);
+    row.style.height = '450px';
+    await settle();
+    expect(root.scrollTop).toBe(root.scrollHeight - root.clientHeight);
+    root.scrollTop = 0;
+    row.style.height = '500px';
+    runtime.scrollLock = true;
+    await settle();
+    expect(root.scrollTop).toBe(0);
+    runtime.scrollLock = false;
+    processor.onStopStreaming();
+    row.style.height = '600px';
+    await settle();
+    expect(root.scrollTop).toBe(0);
 });
 
 test('StreamingProcessor deep-clones swipe_info.extra on error and abort paths to prevent shared mutations', async () => {

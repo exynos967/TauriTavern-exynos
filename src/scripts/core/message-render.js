@@ -990,7 +990,9 @@ export function scrollChatToBottom({ waitForFrame, respectScrollLock = false } =
             }
         }
 
-        rt.setChatScrollTop(position);
+        // A theme's smooth scrolling would animate through intermediate positions
+        // and make automatic layout corrections look like user gestures.
+        rt.chatSurface.scroll.scrollTo({ top: position, behavior: 'instant' });
     };
 
     cancelChatBottomFrame();

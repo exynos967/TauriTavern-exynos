@@ -49,15 +49,6 @@ export function createBoundedTailFollow({
         onInteractingChange: sync,
     });
 
-    function onGeometryChangeCheck() {
-        // Never resurrect followingTail on a non-scroll ResizeObserver notification;
-        // only clear it when both DOM and virtual state agree we are off the bottom.
-        if (following && !isDomAtEnd() && !isAtEnd()) {
-            following = false;
-        }
-        sync();
-    }
-
     /**
      * @param {{
      *   offset: number;
@@ -68,13 +59,21 @@ export function createBoundedTailFollow({
      * }} change
      */
     function onScrollOffsetChange(change) {
-        if (change.programmatic) {
+        // A scrollend echo can arrive after theme CSS changes the DOM height
+        // but before virtual measurements catch up. No movement means no new intent.
+        if (change.offset === change.previousOffset) {
             return;
         }
         const domAtEnd = change.domDistanceFromEnd <= CHAT_VIRTUAL_SCROLL_END_THRESHOLD_PX;
         const scrolledUpAwayFromEnd = change.previousOffset !== null
             && change.offset < change.previousOffset - 0.5
             && change.domDistanceFromEnd > 0.5;
+        if (change.programmatic) {
+            // Host navigation can intentionally move away from the tail. The
+            // virtualizer's own adjustments already updated previousOffset.
+            if (scrolledUpAwayFromEnd && !domAtEnd && !change.atEnd) setFollowing(false);
+            return;
+        }
         const scrolledDown = change.previousOffset !== null
             && change.offset > change.previousOffset + 0.5;
         gestures.recordScrollMovement({ scrolledUp: scrolledUpAwayFromEnd, scrolledDown });
@@ -119,7 +118,6 @@ export function createBoundedTailFollow({
         isFollowing: () => following,
         canAutoScroll: () => following && !gestures.isInteracting(),
         setFollowing,
-        onGeometryChangeCheck,
         onScrollOffsetChange,
         finishMeasurementRefresh,
         reset,

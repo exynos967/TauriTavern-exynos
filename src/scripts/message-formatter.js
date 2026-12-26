@@ -49,7 +49,10 @@ class MessageFormatterRegistry {
         if (typeof fn !== 'function') throw new TypeError('MessageFormatter: hook must be a function');
         if (fn.constructor?.name === 'AsyncFunction') throw new TypeError('MessageFormatter: hooks must be synchronous');
         if (!this.#hooks.has(stage)) throw new RangeError(`MessageFormatter: unknown stage '${stage}'`);
-        this.#hooks.get(stage).push({ fn, order });
+        // Publish a sorted snapshot: registration during a hook affects the next
+        // invocation, without copying and sorting on every streaming render.
+        const next = [...this.#hooks.get(stage), { fn, order }];
+        this.#hooks.set(stage, next.sort((a, b) => a.order - b.order));
         this.#epoch += 1;
     }
 
@@ -76,7 +79,7 @@ class MessageFormatterRegistry {
         const bucket = this.#hooks.get(stage);
         if (!bucket?.length) return text;
         const context = Object.freeze({ ...base, stage });
-        for (const { fn } of bucket.slice().sort((a, b) => a.order - b.order)) {
+        for (const { fn } of bucket) {
             try {
                 const result = fn(text, context);
                 if (typeof result === 'string') {

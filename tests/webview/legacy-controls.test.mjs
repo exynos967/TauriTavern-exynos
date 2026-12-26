@@ -245,6 +245,27 @@ test('label proxies retain checkbox, file and submit activation without taking o
     }
 });
 
+test('a proxy label follows disabled tokens and ARIA changes even among unrelated classes', async () => {
+    await render('<label for="proxy" class="menu_button">Choose</label><input id="proxy" type="checkbox">');
+    const control = document.getElementById('proxy');
+    const label = document.querySelector('label');
+    control.className = 'busy not-disabled';
+    await nextTask();
+    expect(label.tabIndex).toBe(0);
+    control.className = 'busy\tdisabled active';
+    await nextTask();
+    expect(label.hasAttribute('tabindex')).toBe(false);
+    control.className = 'busy not-disabled';
+    await nextTask();
+    expect(label.tabIndex).toBe(0);
+    control.setAttribute('aria-disabled', 'true');
+    await nextTask();
+    expect(label.hasAttribute('tabindex')).toBe(false);
+    control.removeAttribute('aria-disabled');
+    await nextTask();
+    expect(label.tabIndex).toBe(0);
+});
+
 test('non-class built-in interactable selectors and not_focusable class token boundaries remain accurate', async () => {
     await render(`
         <div id="options"><a id="optLink">Option</a></div>
@@ -271,6 +292,16 @@ test('non-class built-in interactable selectors and not_focusable class token bo
     wrapper.classList.remove('not_focusable');
     await nextTask();
     expect(innerBtn.getAttribute('tabindex')).toBe('0');
+});
+
+test('extension label selectors can depend on a nested input class', async () => {
+    await render('<label class="proxy">Choose<input type="checkbox"></label>');
+    registerInteractableType('label.proxy:has(input.active)');
+    const label = document.querySelector('label');
+    expect(label.hasAttribute('tabindex')).toBe(false);
+    label.querySelector('input').classList.add('active');
+    await nextTask();
+    expect(label.tabIndex).toBe(0);
 });
 
 test('registered extension actions are discovered dynamically and native transitions stop synthetic activation', async () => {

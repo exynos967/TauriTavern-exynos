@@ -25,7 +25,8 @@ const BLANK_LINE = /[ \t]*(?=\n|$)/y;
 // Indented, quoted and list item lines continue the block before them.
 const CONTINUES_BLOCK = /[ \t>]|[*+-][ \t]|\d+[.)][ \t]/y;
 // The self-closing slash does not close an HTML element.
-const TAG = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z][\w:-]*)(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+const TAG_START = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z][\w:-]*)/g;
+const TAG_TAIL = /(?:[^>"']|"[^"]*"|'[^']*')*>/y;
 const LOOSE_OL_ITEM = /^(\d+)\. ([^\s#>*+-].*)$/;
 const LOOSE_UL_ITEM = /^[*+-] ([^\s#>*+-].*)$/;
 const LOOSE_ITEM_UNSAFE_BODY = /^(?:\d+[.)]\s|[-*_]{3,}\s*$)/;
@@ -246,6 +247,31 @@ function scanLines(text) {
 }
 
 /**
+ * A broken quoted attribute can hide a valid later tag. After the first failed
+ * tail, index all remaining suffixes once rather than retrying each '<' to EOF.
+ * A quote skips to the result just after the next matching quote; zero means
+ * there is no unquoted '>'.
+ * @param {string} text
+ * @param {number} from
+ */
+function indexTagEnds(text, from) {
+    const ends = new Uint32Array(text.length - from + 1);
+    let end = 0;
+    let afterSingle = 0;
+    let afterDouble = 0;
+    for (let i = text.length - 1; i >= from; i--) {
+        const next = end;
+        switch (text[i]) {
+            case '>': end = i + 1; break;
+            case "'": end = afterSingle; afterSingle = next; break;
+            case '"': end = afterDouble; afterDouble = next; break;
+        }
+        ends[i - from] = end;
+    }
+    return ends;
+}
+
+/**
  * Single-pass HTML tag stack scan recording top-level block starts, candidate starts inside open tags,
  * and the final unclosed HTML tag stack.
  * @param {string} text
@@ -257,26 +283,40 @@ function scanHtmlStates(text, starts, fences) {
     const open = [];
     let nextId = 0;
     let fenceIndex = 0;
+    const lastClose = text.lastIndexOf('>');
+    let indexedFrom = 0;
+    /** @type {Uint32Array | undefined} */
+    let ends;
     /** @param {number} from */
     const nextTag = from => {
-        TAG.lastIndex = from;
-        for (let tag; (tag = TAG.exec(text));) {
+        TAG_START.lastIndex = from;
+        for (let tag; (tag = TAG_START.exec(text));) {
             const at = tag.index;
             let fence = fences[fenceIndex];
             while (fence && fence[1] <= at) fence = fences[++fenceIndex];
-            if (!fence || at < fence[0]) return tag;
-            TAG.lastIndex = fence[1];
+            if (fence && at >= fence[0]) {
+                TAG_START.lastIndex = fence[1];
+                continue;
+            }
+            const tail = TAG_START.lastIndex;
+            if (!tag[2]) return { index: at, end: tail, name: '', closing: false };
+            if (tail > lastClose) continue;
+            TAG_TAIL.lastIndex = tail;
+            if (!ends && !TAG_TAIL.test(text)) {
+                indexedFrom = tail;
+                ends = indexTagEnds(text, tail);
+            }
+            const end = ends ? ends[tail - indexedFrom] : TAG_TAIL.lastIndex;
+            if (end) return { index: at, end, name: tag[2].toLowerCase(), closing: Boolean(tag[1]) };
         }
         return null;
     };
-    /** @param {RegExpExecArray} tag @returns {number} */
-    const apply = tag => {
-        const end = tag.index + tag[0].length;
-        const name = tag[2]?.toLowerCase();
+    /** @param {NonNullable<ReturnType<typeof nextTag>>} tag @returns {number} */
+    const apply = ({ end, name, closing }) => {
         if (!name || !HTML_ELEMENTS.has(name) || VOID_ELEMENTS.has(name)) {
             return end;
         }
-        if (tag[1]) {
+        if (closing) {
             for (let i = open.length - 1; i >= 0; i--) {
                 if (open[i]?.name === name) {
                     open.length = i;

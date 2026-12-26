@@ -103,6 +103,7 @@ function installFakeDocument(t, { onAppendHead, onAppendBody } = {}) {
             tagName: tagName.toUpperCase(),
             id: '',
             rel: '',
+            relList: { supports: rel => rel === 'preload' },
             type: '',
             href: '',
             src: '',
@@ -175,6 +176,29 @@ async function flushMicrotasks(rounds = 8) {
         await Promise.resolve();
     }
 }
+
+test('stylesheet hint uses the real compatibility URL and its failure does not block activation', async t => {
+    const dom = installFakeDocument(t, { onAppendHead: link => {
+        if (link.rel === 'stylesheet') link.onload();
+    } });
+    const loader = createExtensionAssetLoader({
+        sanitizeSelector: value => value,
+        getExtensionResourceUrl: (name, path) => '/' + name + '/' + path,
+        isThirdPartyExtension: () => true,
+        resolveThirdPartyStylesheetUrl: async url => url + '?ttCompat=layer',
+    });
+    const manifest = { css: ['colors.css'] };
+    await loader.preloadExtensionStyle('theme', manifest);
+    const [hint] = dom.headChildren;
+    assert.equal(hint.rel, 'preload');
+    assert.equal(hint.as, 'style');
+    assert.equal(hint.href, '/theme/colors.css?ttCompat=layer');
+    hint.onerror();
+    assert.equal(dom.headChildren.length, 0);
+    await loader.addExtensionStyle('theme', manifest);
+    assert.equal(dom.headChildren[0].rel, 'stylesheet');
+    assert.equal(dom.headChildren[0].href, hint.href);
+});
 
 test('resolveExtensionAssetPath and asset loader reject invalid multi-element, empty, blank, and non-string manifest assets', async (t) => {
     installFakeTimers(t);

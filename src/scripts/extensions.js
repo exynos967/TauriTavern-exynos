@@ -18,7 +18,7 @@ import { createThirdPartyStylesheetResolver } from './extensions/runtime/third-p
 import { createExtensionAssetLoader } from './extensions/runtime/asset-loader.js';
 import { getExtensionResourceUrl, isThirdPartyExtension } from './extensions/runtime/resource-paths.js';
 import { ensureJQueryUiLoaded, ensureSelect2Loaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
-import { ensureAllDrawersHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
+import { ensureAllDrawersHydrated, prefetchDrawerPartials } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 import { getChatSurfaceParticipantRegistry } from '../tauri/main/services/chat-surface/runtime.js';
 import { hostInvoke } from './tauri/host-invoke.js';
 import { mergeCharacterAttributes } from './tauri/ipc/character-ipc.js';
@@ -1030,22 +1030,9 @@ async function getManifests(names) {
     return obj;
 }
 
-/**
- * Tries to activate all available extensions that are not already active.
- * @returns {Promise<void>}
- */
-async function activateExtensions({ parallelism = 1, includeExtension = () => true, resetErrors = true, throwOnError = false } = {}) {
-    if (resetErrors) {
-        extensionLoadErrors.clear();
-    }
-
-    const clientVersion = CLIENT_VERSION.split(':')[1];
+function createActivationCheck(clientVersion) {
     const discoveredExtensionNames = Object.keys(manifests);
-    const extensions = Object.entries(manifests)
-        .filter(([name, manifest]) => includeExtension(name, manifest))
-        .sort((a, b) => sortManifestsByOrder(a[1], b[1]));
-
-    const shouldActivateExtension = ({ name, manifest }) => {
+    return ({ name, manifest }) => {
         if (activeExtensions.has(name)) {
             return { activate: false, reason: 'already-active' };
         }
@@ -1117,6 +1104,22 @@ async function activateExtensions({ parallelism = 1, includeExtension = () => tr
 
         return { activate: true };
     };
+}
+
+/**
+ * Tries to activate all available extensions that are not already active.
+ * @returns {Promise<void>}
+ */
+async function activateExtensions({ parallelism = 1, includeExtension = () => true, resetErrors = true, throwOnError = false } = {}) {
+    if (resetErrors) {
+        extensionLoadErrors.clear();
+    }
+
+    const clientVersion = CLIENT_VERSION.split(':')[1];
+    const shouldActivateExtension = createActivationCheck(clientVersion);
+    const extensions = Object.entries(manifests)
+        .filter(([name, manifest]) => includeExtension(name, manifest))
+        .sort((a, b) => sortManifestsByOrder(a[1], b[1]));
 
     const activateSingleExtension = async ({ name, manifest }) => {
         const perf = globalThis.__TAURITAVERN_PERF__;
@@ -1341,37 +1344,34 @@ function updateStatus(success) {
     $('#extensions_status').attr('class', _class);
 }
 
-/**
- * Adds a localization data for an extension.
- * @param {string} name Extension name
- * @param {object} manifest Manifest object
- */
-function addExtensionLocale(name, manifest) {
-    if (!manifest.i18n || typeof manifest.i18n !== 'object') {
-        return Promise.resolve();
+const startupLocales = new WeakMap();
+
+function extensionLocaleUrl(name, manifest, locale) {
+    if (!manifest.i18n || typeof manifest.i18n !== 'object') return null;
+    const file = manifest.i18n[locale] || manifest.i18n.default;
+    return file ? getExtensionResourceUrl(name, file) : null;
+}
+
+async function fetchExtensionLocale(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    return response.json();
+}
+
+async function addExtensionLocale(name, manifest) {
+    const locale = getCurrentLocale();
+    const url = extensionLocaleUrl(name, manifest, locale);
+    const warm = startupLocales.get(manifest);
+    startupLocales.delete(manifest);
+    if (!url) return;
+    try {
+        // Fetching can overlap, but locale merges must still precede each script in loading order.
+        const cached = warm?.url === url ? await warm.data : undefined;
+        const data = cached ?? await fetchExtensionLocale(url);
+        if (data && typeof data === 'object') addLocaleData(locale, data);
+    } catch (err) {
+        console.log('Could not load extension locale data for ' + name, err);
     }
-
-    const currentLocale = getCurrentLocale();
-    const localeFile = manifest.i18n[currentLocale] || manifest.i18n.default;
-    if (!localeFile) {
-        return Promise.resolve();
-    }
-
-    return fetch(getExtensionResourceUrl(name, localeFile))
-        .then(async response => {
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-            }
-
-            const data = await response.json();
-
-            if (data && typeof data === 'object') {
-                addLocaleData(currentLocale, data);
-            }
-        })
-        .catch(err => {
-            console.log('Could not load extension locale data for ' + name, err);
-        });
 }
 
 /**
@@ -2354,10 +2354,25 @@ export async function activateStartupSystemExtensions({
         });
     }
 
-    return hasPendingDeferredThirdPartyActivation();
+    if (!hasPendingDeferredThirdPartyActivation()) return false;
+    const canActivate = createActivationCheck(CLIENT_VERSION.split(':')[1]);
+    let needsDrawers = false;
+    for (const [name, manifest] of Object.entries(manifests)) {
+        if (!isDeferredThirdPartyExtension(name) || !canActivate({ name, manifest }).activate) continue;
+        needsDrawers = true;
+        if (manifest.css) void extensionAssetLoader.preloadExtensionStyle(name, manifest);
+        const url = extensionLocaleUrl(name, manifest, getCurrentLocale());
+        if (url) startupLocales.set(manifest, { url, data: fetchExtensionLocale(url).catch(() => undefined) });
+    }
+    if (needsDrawers) prefetchDrawerPartials();
+    return true;
 }
 
 async function ensureThirdPartyRuntimeReady() {
+    // Start the optional bundle alongside the drawer dependencies. Individual
+    // activations still await it and own their normal error handling.
+    thirdPartyHljsPromise ??= Promise.resolve(getHljs());
+    void thirdPartyHljsPromise.catch(() => {});
     // Third-party SillyTavern extensions expect jQuery UI, Select2, and standard drawer DOM synchronously at init time.
     thirdPartyRuntimeReadyPromise ??= Promise.all([
         ensureJQueryUiLoaded(),

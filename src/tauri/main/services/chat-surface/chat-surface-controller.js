@@ -19,6 +19,7 @@ import {
     createDetachedParticipantContext,
 } from './participant-lifecycle.js';
 import { createRuntimeAdmission } from './runtime-admission.js';
+import { deferDistantRuntime, getRuntimeBox } from '../../adapters/chat-surface/runtime-proximity.js';
 import { createChatSurfaceFaultAuthority, errorWithCause } from './fault-authority.js';
 
 /** @typedef {ReturnType<import('../../adapters/chat-surface/chat-dom-adapter.js').createChatDomAdapter>} ChatDomAdapter */
@@ -86,9 +87,7 @@ export function createChatSurfaceController({
         const viewport = domAdapter.root.getBoundingClientRect();
         const viewportCenter = (viewport.top + viewport.bottom) / 2;
         return candidates.map((entry, index) => {
-            // Active renderers may hide their claimed source; the parent remains
-            // the stable runtime or placeholder box used for viewport ordering.
-            const host = entry.candidate.source.parentElement;
+            const host = getRuntimeBox(entry.candidate.source);
             if (!(host instanceof Element)) {
                 throw new Error(`ChatSurface runtime host is missing: ${entry.candidate.participantId}`);
             }
@@ -110,6 +109,7 @@ export function createChatSurfaceController({
         activate: participants.activateCandidate,
         assertCandidate: participants.assertCandidate,
         orderCandidates: orderRuntimeCandidates,
+        deferGrant: (candidate, ready) => deferDistantRuntime(domAdapter.root, candidate.source, ready),
         runScheduled: operation => mutate('runtime-admission', operation),
         onFault: setFault,
     });
@@ -153,12 +153,14 @@ export function createChatSurfaceController({
         setFault,
     });
 
-    /** @param {HTMLElement} element @param {{ content: HTMLElement; commit: () => unknown }} transaction @param {{ transient?: boolean }} [options] */
-    function updateContent(element, transaction, { transient = false } = {}) {
+    /** @param {HTMLElement} element @param {{ content: HTMLElement; commit: () => unknown }} transaction
+     * @param {{ transient?: boolean; canReuse?: (live: HTMLElement, next: HTMLElement, participants: readonly any[]) => boolean }} [options] */
+    function updateContent(element, transaction, { transient = false, canReuse } = {}) {
         const record = contentReconciler.resolve(element, transaction);
         // An open message editor owns the draft; closing it renders the message.
         if (record.contentElement.querySelector('.edit_textarea')) return record.element;
         const ready = contentPreparation?.prepare({ message: record.message, messageId: record.messageId, content: transaction.content, transient }) ?? true;
+        if (ready && !transient && canReuse?.(record.contentElement, transaction.content, participantList ?? [])) return record.element;
         return contentReconciler.commit(record, transaction, { notifyParticipants: !transient && ready });
     }
 

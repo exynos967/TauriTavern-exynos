@@ -399,19 +399,57 @@ function getClosingQuoteCode(ch) {
 }
 
 /**
- * Finds the end index (exclusive) of a `<style>...</style>` block starting at `start`, or -1.
+ * Searches forward for literal style blocks. After a missing close, subsequent
+ * openings in this same message cannot have a close either.
  * @param {string} text
- * @param {number} start
- * @returns {number}
+ * @returns {(start: number) => number} End index (exclusive), or -1.
  */
-function findStyleEnd(text, start) {
-    // Only matches literal `<style>` (case-insensitive), matching upstream MESSAGE_QUOTES.
-    if (start + 7 > text.length) return -1;
-    const head = text.slice(start, start + 7).toLowerCase();
-    if (head !== '<style>') return -1;
-    STYLE_CLOSE_RE.lastIndex = start + 7;
-    const match = STYLE_CLOSE_RE.exec(text);
-    return match ? match.index + match[0].length : -1;
+function createStyleEndFinder(text) {
+    let exhausted = false;
+    return start => {
+        if (exhausted || text.slice(start, start + 7).toLowerCase() !== '<style>') return -1;
+        STYLE_CLOSE_RE.lastIndex = start + 7;
+        const match = STYLE_CLOSE_RE.exec(text);
+        if (match) return match.index + match[0].length;
+        exhausted = true;
+        return -1;
+    };
+}
+
+/**
+ * Protect multiline code and styles from block splitting. A quoted delimiter
+ * belongs to dialogue, so consume complete single-line quote pairs as well.
+ * @param {string} text
+ * @param {Array<[number, number]>} spans
+ */
+export function collectMultilineQuoteSpans(text, spans) {
+    if (!text.includes('`') && !text.includes('~~~') && !/<style>/i.test(text)) return;
+    const tokens = /<style>|```[\s\S]*?```|~~~[\s\S]*?~~~|``[\s\S]*?``|`[\s\S]*?`|["“«「『＂]/gi;
+    const missingClosers = new Map();
+    const findStyleEnd = createStyleEndFinder(text);
+    for (let match; (match = tokens.exec(text));) {
+        const start = match.index;
+        const ch = text.charCodeAt(start);
+        const closing = getClosingQuoteCode(ch);
+        if (closing) {
+            if (start < (missingClosers.get(closing) ?? 0)) continue;
+            let end = start + 1;
+            while (end < text.length) {
+                const c = text.charCodeAt(end);
+                if (c === closing || c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
+                end++;
+            }
+            if (text.charCodeAt(end) === closing) tokens.lastIndex = end + 1;
+            else missingClosers.set(closing, end);
+            continue;
+        }
+        if (ch === 60) {
+            const end = findStyleEnd(start);
+            if (end === -1) continue;
+            tokens.lastIndex = end;
+        }
+        if (text.slice(start, tokens.lastIndex).includes('\n')) spans.push([start, tokens.lastIndex]);
+    }
 }
 
 /**
@@ -428,6 +466,13 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
         return text;
     }
 
+    // Closing quotes are tested in source order. Keep a separate cursor for
+    // upcoming tags so long dialogue never scans back to the start of the text.
+    let nextAngle = protectHtmlTags ? text.indexOf('<') : -1;
+    let angleEnd = -1;
+    const findStyleEnd = createStyleEndFinder(text);
+    /** @type {Map<number, number> | undefined} */
+    let missingClosers;
     const len = text.length;
     let out = '';
     let last = 0;
@@ -440,7 +485,7 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
 
         // Skip `<style>...</style>` blocks verbatim.
         if (ch === 60) { // <
-            const styleEnd = findStyleEnd(text, i);
+            const styleEnd = findStyleEnd(i);
             if (styleEnd !== -1) {
                 i = styleEnd;
                 tagEnd = -1;
@@ -448,6 +493,7 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
             }
             if (protectHtmlTags && i >= tagEnd) {
                 const close = text.indexOf('>', i + 1);
+                if (close === -1) protectHtmlTags = false;
                 if (close > i + 1) {
                     tagEnd = close;
                 }
@@ -499,7 +545,7 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
         }
 
         const closing = getClosingQuoteCode(ch);
-        if (closing !== 0) {
+        if (closing !== 0 && i >= (missingClosers?.get(closing) ?? 0)) {
             // Find the nearest matching closing quote on the same line (`.` does not cross \n or \r).
             let j = i + 1;
             let closeIdx = -1;
@@ -509,9 +555,15 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
                 if (cj === closing) {
                     // For ASCII `"` with protectHtmlTags, a `"` inside an upcoming `<...>` tag was shielded
                     // as `\ufffe` in the legacy 3-pass regex, so ignore any `"` that falls inside `<...>`.
-                    if (closing === 34 && protectHtmlTags && isQuoteInsideAngleSpan(text, j, tagEnd)) {
-                        j += 1;
-                        continue;
+                    if (closing === 34 && protectHtmlTags) {
+                        while (nextAngle !== -1 && nextAngle < j) {
+                            angleEnd = text.indexOf('>', nextAngle + 1);
+                            nextAngle = angleEnd === -1 ? -1 : text.indexOf('<', angleEnd + 1);
+                        }
+                        if (j < angleEnd) {
+                            j += 1;
+                            continue;
+                        }
                     }
                     closeIdx = j;
                     break;
@@ -529,6 +581,9 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
                 last = i;
                 continue;
             }
+            // Later openers of the same kind cannot find a closer on this line either.
+            missingClosers ??= new Map();
+            missingClosers.set(closing, j);
         }
 
         i += 1;
@@ -537,25 +592,6 @@ export function wrapDialogueQuotesLinear(text, { protectHtmlTags = true } = {}) 
     if (last === 0) return text;
     if (last < len) out += text.slice(last);
     return out;
-}
-
-/**
- * Checks whether an ASCII `"` at `quoteIdx` lies inside an angle-bracket span `<...>`,
- * matching the legacy `MESSAGE_TAG_QUOTES` (`/<([^>]+)>/g`) protection semantics.
- * @param {string} text
- * @param {number} quoteIdx
- * @param {number} activeTagEnd
- * @returns {boolean}
- */
-function isQuoteInsideAngleSpan(text, quoteIdx, activeTagEnd) {
-    if (quoteIdx < activeTagEnd) {
-        return true;
-    }
-    const prevLt = text.lastIndexOf('<', quoteIdx - 1);
-    if (prevLt === -1) return false;
-    const prevGt = text.lastIndexOf('>', quoteIdx - 1);
-    if (prevGt > prevLt) return false;
-    return text.indexOf('>', quoteIdx + 1) !== -1;
 }
 
 /**

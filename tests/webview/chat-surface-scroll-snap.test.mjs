@@ -196,6 +196,39 @@ test('bounded chat keeps followingTail and stays pinned to bottom when above-vie
         await settleFrames();
         expect(bounded.snapshot().followingTail).toBe(true);
         expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+
+        // A late theme changes the content box, then a renderer resizes the last row.
+        // A scrollend echo between those changes must not be treated as an upward gesture.
+        root.style.boxSizing = 'border-box';
+        root.style.paddingBottom = '64px';
+        root.dispatchEvent(new Event('scrollend'));
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(true);
+        expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+        controller.getMessageElement(12).style.height = '1000px';
+        await settleFrames();
+        expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+
+        const theme = document.createElement('style');
+        document.head.append(theme);
+        try {
+            root.style.display = 'flex';
+            root.style.flexDirection = 'column';
+            for (const row of domAdapter.directMessages()) row.style.flexShrink = '0';
+            await settleFrames();
+            theme.textContent = '#chat { row-gap: 24px; } #chat > * { flex-shrink: 0; }';
+            await settleFrames();
+            expect(bounded.snapshot().geometry.metrics.gap).toBe(24);
+            expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+        } finally {
+            theme.remove();
+        }
+        await settleFrames();
+        expect(distanceFromBottom()).toBeLessThanOrEqual(5);
+        scrollAdapter.setTop(root.scrollTop - 300);
+        await settleFrames();
+        expect(bounded.snapshot().followingTail).toBe(false);
+        expect(distanceFromBottom()).toBeGreaterThan(250);
     } finally {
         bounded.dispose();
         domAdapter.dispose();

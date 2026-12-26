@@ -4,11 +4,79 @@ import { delay } from './utils.js';
 // Symbol for not primary swipe error
 const NOT_PRIMARY = Symbol('not_primary_swipe');
 
+// Look ahead only in the SSE parser, never in the per-character output queue.
+const SMOOTH_LOOKAHEAD = 8;
+const MAX_SMOOTH_LAG_MS = 80;
+
+class SmoothPacer {
+    pending = 0;
+    finished = false;
+    arrival = 0;
+    characters = 0;
+    interval = 16;
+    nextAt = 0;
+    lastYield = performance.now();
+    /** @type {(() => void) | null} */
+    wake = null;
+
+    enqueue(event) {
+        this.pending++;
+        if (event.data === '[DONE]') this.finish();
+        else if (this.pending > 1) this.wake?.();
+        return { event, arrival: performance.now() };
+    }
+
+    begin(arrival) {
+        this.pending--;
+        // Estimate time per displayed character, not per provider packet. Cap the
+        // sample before smoothing so a network stall doesn't slow down the next burst.
+        if (this.characters) {
+            const sample = (arrival - this.arrival) / this.characters;
+            this.interval = (this.interval + Math.min(sample, 32)) / 2;
+        }
+        this.arrival = arrival;
+        this.lastYield = Math.max(this.lastYield, arrival);
+        this.characters = 0;
+    }
+
+    finish() {
+        this.finished = true;
+        this.wake?.();
+    }
+
+    async wait() {
+        this.characters++;
+        const now = performance.now();
+        // Absolute deadlines include work already spent rendering and running plugins.
+        const due = Math.min(this.nextAt, this.arrival + MAX_SMOOTH_LAG_MS);
+        this.nextAt = Math.max(due, this.arrival) + this.interval;
+        if (this.finished || this.pending > 1 || due <= now) {
+            if (this.pending > 1) this.nextAt = 0;
+            // Give input and paint a turn even while draining a large burst.
+            if (now - this.lastYield < 8) return;
+            await delay(0);
+        } else {
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, due - now);
+                this.wake = () => {
+                    clearTimeout(timer);
+                    resolve();
+                };
+            });
+            this.wake = null;
+        }
+        this.lastYield = performance.now();
+    }
+}
+
 /**
  * A stream which handles Server-Sent Events from a binary ReadableStream like you get from the fetch API.
  */
 class EventSourceStream {
-    constructor() {
+    /** @param {SmoothPacer} [pacer] */
+    constructor(pacer) {
+        // The public, non-smoothing constructor historically ignored all arguments.
+        if (!(pacer instanceof SmoothPacer)) pacer = undefined;
         const decoder = new TextDecoderStream('utf-8');
 
         let streamBuffer = '';
@@ -62,7 +130,7 @@ class EventSourceStream {
 
                 // Trim the *last* trailing newline only.
                 const event = new MessageEvent(eventType || 'message', { data: eventData, lastEventId });
-                controller.enqueue(event);
+                controller.enqueue(pacer ? pacer.enqueue(event) : event);
             }
         }
 
@@ -71,38 +139,16 @@ class EventSourceStream {
                 streamBuffer += chunk;
                 processChunk(controller);
             },
-        });
+            flush() {
+                pacer?.finish();
+            },
+        }, undefined, pacer ? { highWaterMark: SMOOTH_LOOKAHEAD } : undefined);
 
         decoder.readable.pipeThrough(sseStream);
 
         this.readable = sseStream.readable;
         this.writable = decoder.writable;
     }
-}
-
-/**
- * Gets a delay based on the character.
- * @param {string} s The character.
- * @returns {number} The delay in milliseconds.
- */
-function getDelay(s) {
-    if (!s) {
-        return 0;
-    }
-
-    const speedFactor = Math.max(100 - power_user.smooth_streaming_speed, 1);
-    const defaultDelayMs = speedFactor * 0.4;
-    const punctuationDelayMs = defaultDelayMs * 25;
-
-    if ([',', '\n'].includes(s)) {
-        return punctuationDelayMs / 2;
-    }
-
-    if (['.', '!', '?'].includes(s)) {
-        return punctuationDelayMs;
-    }
-
-    return defaultDelayMs;
 }
 
 /**
@@ -166,15 +212,16 @@ async function* parseStreamData(json) {
                             typeof nextPart.text === 'string'
                             && nextPart.text.length > 0
                             && Boolean(nextPart.thought) === Boolean(part.thought));
+                        const primary = json.candidates[0];
+                        const primaryPart = primary.content.parts[j];
+                        if (chunkCount && !primaryPart) throw new Error('Missing primary candidate part');
                         for (let k = 0; k < chunkCount; k++) {
                             const isMetadataOnly = part.text.length === 0;
                             const isLastSymbol = k === chunkCount - 1;
                             const addNewline = !isMetadataOnly && hasLaterTextPart && isLastSymbol;
                             const str = (isMetadataOnly ? '' : part.text[k]) + (addNewline ? '\n\n' : '');
-                            const candidateClone = structuredClone(json.candidates[0]);
-                            candidateClone.content.parts[j].text = str;
-                            candidateClone.content.parts = [candidateClone.content.parts[j]];
-                            const candidates = [candidateClone];
+                            const content = { ...primary.content, parts: [{ ...primaryPart, text: str }] };
+                            const candidates = [{ ...primary, content }];
                             const reasoning = part.thought ?? false;
                             yield {
                                 data: { ...json, candidates },
@@ -218,118 +265,58 @@ async function* parseStreamData(json) {
             throw new Error('Not a primary swipe', { cause: NOT_PRIMARY });
         }
 
-        if (typeof json.choices[0].text === 'string' && json.choices[0].text.length > 0) {
-            for (let j = 0; j < json.choices[0].text.length; j++) {
-                const str = json.choices[0].text[j];
-                const choiceClone = structuredClone(json.choices[0]);
-                choiceClone.text = str;
-                const choices = [choiceClone];
-                yield {
-                    data: { ...json, choices },
-                    chunk: str,
-                };
+        // Only the modified path needs copying. Each event is serialized before
+        // the next yield, so unmodified metadata is never shared with consumers.
+        const choice = json.choices[0];
+        for (const field of ['text', 'thinking']) {
+            const value = choice[field];
+            if (typeof value !== 'string' || !value) continue;
+            for (let j = 0; j < value.length; j++) {
+                const chunk = value[j];
+                const choices = [{ ...choice, [field]: chunk }];
+                yield { data: { ...json, choices }, chunk, reasoning: field === 'thinking' };
             }
             return;
-        } else if (typeof json.choices[0].thinking === 'string' && json.choices[0].thinking.length > 0) {
-            for (let j = 0; j < json.choices[0].thinking.length; j++) {
-                const str = json.choices[0].thinking[j];
-                const choiceClone = structuredClone(json.choices[0]);
-                choiceClone.thinking = str;
-                const choices = [choiceClone];
-                yield {
-                    data: { ...json, choices },
-                    chunk: str,
-                    reasoning: true,
-                };
+        }
+
+        if (typeof choice.delta === 'object') {
+            for (const field of ['text', 'reasoning_content', 'reasoning', 'content']) {
+                const value = choice.delta[field];
+                if (typeof value !== 'string' || !value) continue;
+                const reasoning = field === 'reasoning_content' || field === 'reasoning';
+                for (let j = 0; j < value.length; j++) {
+                    const chunk = value[j];
+                    const delta = { ...choice.delta, [field]: chunk };
+                    // A mixed event delivers the accompanying answer exactly once.
+                    if (reasoning && j < value.length - 1) delta.content = '';
+                    const choices = [{ ...choice, delta }];
+                    yield { data: { ...json, choices }, chunk, reasoning };
+                }
+                return;
+            }
+
+            const parts = choice.delta.content;
+            const thoughts = Array.isArray(parts) && parts[0]?.thinking;
+            const text = Array.isArray(thoughts) && thoughts[0]?.text;
+            if (typeof text === 'string' && text) {
+                for (let j = 0; j < text.length; j++) {
+                    const chunk = text[j];
+                    const thinking = thoughts.slice();
+                    thinking[0] = { ...thinking[0], text: chunk };
+                    const content = parts.slice();
+                    content[0] = { ...content[0], thinking };
+                    const choices = [{ ...choice, delta: { ...choice.delta, content } }];
+                    yield { data: { ...json, choices }, chunk, reasoning: true };
+                }
+                return;
+            }
+        } else if (typeof choice.message?.content === 'string' && choice.message.content) {
+            for (let j = 0; j < choice.message.content.length; j++) {
+                const chunk = choice.message.content[j];
+                const choices = [{ ...choice, message: { ...choice.message, content: chunk } }];
+                yield { data: { ...json, choices }, chunk };
             }
             return;
-        } else if (typeof json.choices[0].delta === 'object') {
-            if (typeof json.choices[0].delta.text === 'string' && json.choices[0].delta.text.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.text.length; j++) {
-                    const str = json.choices[0].delta.text[j];
-                    const choiceClone = structuredClone(json.choices[0]);
-                    choiceClone.delta.text = str;
-                    const choices = [choiceClone];
-                    yield {
-                        data: { ...json, choices },
-                        chunk: str,
-                    };
-                }
-                return;
-            } else if (typeof json.choices[0].delta.reasoning_content === 'string' && json.choices[0].delta.reasoning_content.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.reasoning_content.length; j++) {
-                    const str = json.choices[0].delta.reasoning_content[j];
-                    const isLastSymbol = j === json.choices[0].delta.reasoning_content.length - 1;
-                    const choiceClone = structuredClone(json.choices[0]);
-                    choiceClone.delta.reasoning_content = str;
-                    choiceClone.delta.content = isLastSymbol ? choiceClone.delta.content : '';
-                    const choices = [choiceClone];
-                    yield {
-                        data: { ...json, choices },
-                        chunk: str,
-                        reasoning: true,
-                    };
-                }
-                return;
-            } else if (typeof json.choices[0].delta.reasoning === 'string' && json.choices[0].delta.reasoning.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.reasoning.length; j++) {
-                    const str = json.choices[0].delta.reasoning[j];
-                    const isLastSymbol = j === json.choices[0].delta.reasoning.length - 1;
-                    const choiceClone = structuredClone(json.choices[0]);
-                    choiceClone.delta.reasoning = str;
-                    choiceClone.delta.content = isLastSymbol ? choiceClone.delta.content : '';
-                    const choices = [choiceClone];
-                    yield {
-                        data: { ...json, choices },
-                        chunk: str,
-                        reasoning: true,
-                    };
-                }
-                return;
-            } else if (typeof json.choices[0].delta.content === 'string' && json.choices[0].delta.content.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.content.length; j++) {
-                    const str = json.choices[0].delta.content[j];
-                    const choiceClone = structuredClone(json.choices[0]);
-                    choiceClone.delta.content = str;
-                    const choices = [choiceClone];
-                    yield {
-                        data: { ...json, choices },
-                        chunk: str,
-                    };
-                }
-                return;
-            } else if (Array.isArray(json.choices[0].delta.content) && json.choices[0].delta.content.length > 0) {
-                if (Array.isArray(json.choices[0].delta.content[0].thinking) && json.choices[0].delta.content[0].thinking.length > 0) {
-                    if (typeof json.choices[0].delta.content[0].thinking[0].text === 'string' && json.choices[0].delta.content[0].thinking[0].text.length > 0) {
-                        for (let j = 0; j < json.choices[0].delta.content[0].thinking[0].text.length; j++) {
-                            const str = json.choices[0].delta.content[0].thinking[0].text[j];
-                            const choiceClone = structuredClone(json.choices[0]);
-                            choiceClone.delta.content[0].thinking[0].text = str;
-                            const choices = [choiceClone];
-                            yield {
-                                data: { ...json, choices },
-                                chunk: str,
-                                reasoning: true,
-                            };
-                        }
-                        return;
-                    }
-                }
-            }
-        } else if (typeof json.choices[0].message === 'object') {
-            if (typeof json.choices[0].message.content === 'string' && json.choices[0].message.content.length > 0) {
-                for (let j = 0; j < json.choices[0].message.content.length; j++) {
-                    const str = json.choices[0].message.content[j];
-                    const choiceClone = structuredClone(json.choices[0]);
-                    choiceClone.message.content = str;
-                    const choices = [choiceClone];
-                    yield {
-                        data: { ...json, choices },
-                        chunk: str,
-                    };
-                }
-                return;
-            }
         }
     }
 
@@ -341,51 +328,83 @@ async function* parseStreamData(json) {
  */
 export class SmoothEventSourceStream extends EventSourceStream {
     constructor() {
-        super();
-        let lastStr = '';
-        const transformStream = new TransformStream({
-            async transform(chunk, controller) {
-                const event = chunk;
+        const pacer = new SmoothPacer();
+        super(pacer);
+        let cancelled = false;
+        const source = this.readable.getReader();
+        const stop = () => {
+            cancelled = true;
+            pacer.finish();
+        };
+        const events = smoothEvents();
+        // Own cancellation directly: a pending transform may otherwise keep its timer
+        // alive until the pause expires, even after the consumer has gone away.
+        this.readable = new ReadableStream({
+            start(controller) {
+                source.closed.catch(error => {
+                    stop();
+                    controller.error(error);
+                });
+            },
+            cancel(reason) {
+                stop();
+                return source.cancel(reason);
+            },
+            async pull(controller) {
+                const { done, value } = await events.next();
+                if (cancelled) return;
+                if (done) controller.close();
+                else controller.enqueue(value);
+            },
+        });
+
+        async function* smoothEvents() {
+            while (!cancelled) {
+                const { done, value } = await source.read();
+                if (done || cancelled) return;
+                const { event, arrival } = value;
+                pacer.begin(arrival);
                 const data = event.data;
                 try {
                     const hasFocus = document.hasFocus();
 
                     if (data === '[DONE]') {
-                        lastStr = '';
-                        return controller.enqueue(event);
+                        yield event;
+                        continue;
                     }
 
                     const json = JSON.parse(data);
 
                     if (!json) {
-                        lastStr = '';
-                        return controller.enqueue(event);
+                        yield event;
+                        continue;
                     }
 
                     // Gemini's secondary candidates are excluded from the displayed stream.
-                    if (json.candidates?.[0]?.index > 0) return;
+                    if (json.candidates?.[0]?.index > 0) continue;
 
                     let emitted = false;
                     for await (const parsed of parseStreamData(json)) {
-                        !(power_user.smooth_streaming_no_think && parsed.reasoning) && hasFocus && await delay(getDelay(lastStr));
-                        controller.enqueue(new MessageEvent(event.type, { data: JSON.stringify(parsed.data) }));
-                        lastStr = parsed.chunk;
+                        if (hasFocus && parsed.chunk && !(power_user.smooth_streaming_no_think && parsed.reasoning)) {
+                            await pacer.wait();
+                        }
+                        if (cancelled) return;
+                        yield new MessageEvent(event.type, { data: JSON.stringify(parsed.data) });
                         emitted = true;
                     }
                     // Keep metadata-only events, such as Gemini's terminal usage snapshot.
                     if (!emitted) {
-                        controller.enqueue(event);
+                        yield event;
                     }
                 } catch (error) {
+                    if (cancelled) return;
                     if (error instanceof Error && error.cause !== NOT_PRIMARY) {
                         console.debug('Smooth Streaming parsing error', error);
                     }
-                    controller.enqueue(event);
+                    yield event;
                 }
-            },
-        });
-
-        this.readable = this.readable.pipeThrough(transformStream);
+            }
+        }
     }
 }
 

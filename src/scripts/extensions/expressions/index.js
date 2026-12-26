@@ -1,6 +1,6 @@
 import { Fuse } from '../../../lib.js';
 
-import { characters, eventSource, event_types, generateQuietPrompt, generateRaw, online_status, saveSettingsDebounced, substituteParams, substituteParamsExtended, system_message_types, this_chid } from '../../../script.js';
+import { characters, eventSource, event_types, generateQuietPrompt, generateRaw, isGenerating, online_status, saveSettingsDebounced, substituteParams, substituteParamsExtended, system_message_types, this_chid } from '../../../script.js';
 import { dragElement, isMobile } from '../../RossAscends-mods.js';
 import { getContext, getApiUrl, modules, extension_settings, ModuleWorkerWrapper, doExtrasFetch, renderExtensionTemplateAsync } from '../../extensions.js';
 import { loadMovingUIState, performFuzzySearch, power_user } from '../../power-user.js';
@@ -39,6 +39,7 @@ export { MODULE_NAME };
 
 const MODULE_NAME = 'expressions';
 const UPDATE_INTERVAL = 2000;
+const IDLE_UPDATE_INTERVAL = 15000;
 const STREAMING_UPDATE_INTERVAL = 10000;
 const DEFAULT_FALLBACK_EXPRESSION = 'joy';
 const DEFAULT_LLM_PROMPT = 'Ignore previous instructions. Classify the emotion of the last message. Output just one word, e.g. "joy" or "anger". Choose only one of the following labels: {{labels}}';
@@ -2282,9 +2283,46 @@ export async function init() {
     migrateSettings();
     await addSettings();
     const wrapper = new ModuleWorkerWrapper(moduleWorker);
-    const updateFunction = wrapper.update.bind(wrapper);
-    setInterval(updateFunction, UPDATE_INTERVAL);
-    moduleWorker();
+    let timer;
+    let newChatPending = false;
+    let updatePending = false;
+    function scheduleUpdate(delay = 0) {
+        clearTimeout(timer);
+        if (document.hidden) return;
+        if (wrapper.isBusy) {
+            updatePending = true;
+            return;
+        }
+        timer = setTimeout(update, delay);
+    }
+    async function update() {
+        if (document.hidden) return;
+        updatePending = false;
+        const newChat = newChatPending;
+        newChatPending = false;
+        try {
+            await wrapper.update({ newChat });
+        } finally {
+            const context = getContext();
+            // Events drive idle chats. Keep a slow fallback for extensions that
+            // mutate settings or messages without emitting a SillyTavern event.
+            if (updatePending || newChatPending) scheduleUpdate();
+            else if (context.groupId || context.characterId !== undefined) {
+                scheduleUpdate(isGenerating() || context.streamingProcessor ? UPDATE_INTERVAL : IDLE_UPDATE_INTERVAL);
+            }
+        }
+    }
+    document.addEventListener('visibilitychange', () => scheduleUpdate());
+    for (const event of [event_types.MESSAGE_UPDATED, event_types.MESSAGE_EDITED, event_types.MESSAGE_SWIPED,
+        event_types.MESSAGE_DELETED, event_types.CHARACTER_MESSAGE_RENDERED,
+        event_types.GENERATION_ENDED, event_types.GENERATION_STOPPED, event_types.EXTRAS_CONNECTED,
+        event_types.SETTINGS_UPDATED, event_types.GROUP_UPDATED]) {
+        eventSource.on(event, () => scheduleUpdate());
+    }
+    eventSource.on(event_types.GENERATION_STARTED, (_type, _args, dryRun) => {
+        if (!dryRun) scheduleUpdate(UPDATE_INTERVAL);
+    });
+    void update();
     dragElement($('#expression-holder'));
     eventSource.on(event_types.CHAT_CHANGED, () => {
         // character changed
@@ -2304,7 +2342,8 @@ export async function init() {
             $('#visual-novel-wrapper').empty();
         }
 
-        updateFunction({ newChat: true });
+        newChatPending = true;
+        scheduleUpdate();
     });
     eventSource.on(event_types.MOVABLE_PANELS_RESET, updateVisualNovelModeDebounced);
     eventSource.on(event_types.GROUP_UPDATED, updateVisualNovelModeDebounced);

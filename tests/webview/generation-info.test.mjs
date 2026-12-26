@@ -62,6 +62,142 @@ test('cache usage distinguishes unknown from zero and totals input as each provi
     ]);
 });
 
+test('smooth streaming follows the incoming character rate and does not add pauses after a slow consumer', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    const { SmoothEventSourceStream } = await load('scripts/sse-stream.js');
+    window.document.hasFocus = () => true;
+    let now = 0;
+    window.performance.now = () => now;
+    window.setTimeout = (callback, ms) => {
+        now += ms;
+        queueMicrotask(callback);
+        return 1;
+    };
+
+    async function replay(arrival) {
+        now = 0;
+        const stream = new SmoothEventSourceStream();
+        const reader = stream.readable.getReader();
+        const writer = stream.writable.getWriter();
+        const write = token => writer.write(new TextEncoder().encode(`data: ${JSON.stringify({ token })}\n\n`));
+        const read = async () => JSON.parse((await reader.read()).value.data).token;
+        await write('ab');
+        expect(await read()).toBe('a');
+        expect(await read()).toBe('b');
+        now = arrival;
+        await write('cdef');
+        expect(await read()).toBe('c');
+        const start = now;
+        expect(await read()).toBe('d');
+        const interval = now - start;
+        now += 200;
+        const resumed = now;
+        expect(await read()).toBe('e');
+        expect(await read()).toBe('f');
+        expect(now).toBe(resumed);
+        await writer.close();
+        await reader.closed;
+        return interval;
+    }
+    const fast = await replay(24);
+    const slow = await replay(100);
+    expect(fast).toBeGreaterThan(0);
+    expect(slow).toBeGreaterThan(fast);
+});
+
+for (const signal of ['[DONE]', 'EOF', 'burst', 'cancel', 'error']) {
+    test(`smooth streaming releases an active pause on ${signal}`, async () => {
+        const { window, load, startHost, close } = await createFrontend();
+        onTestFinished(close);
+        await startHost();
+        const { SmoothEventSourceStream } = await load('scripts/sse-stream.js');
+        window.document.hasFocus = () => true;
+        window.performance.now = () => 0;
+        const schedule = window.setTimeout.bind(window);
+        const clear = window.clearTimeout.bind(window);
+        // Hold the first inter-character pause: progress must come from the source, not the clock.
+        let paused;
+        let heldTimer;
+        const pause = new Promise(resolve => { paused = resolve; });
+        window.setTimeout = (callback, ms, ...args) => {
+            if (heldTimer !== undefined || !ms) return schedule(callback, ms, ...args);
+            paused();
+            heldTimer = schedule(callback, 60000, ...args);
+            return heldTimer;
+        };
+        window.clearTimeout = id => {
+            if (id === heldTimer) heldTimer = undefined;
+            clear(id);
+        };
+        const stream = new SmoothEventSourceStream();
+        const reader = stream.readable.getReader();
+        const writer = stream.writable.getWriter();
+        const write = data => writer.write(new TextEncoder().encode(`data: ${data}\n\n`));
+        const delta = text => JSON.stringify({ choices: [{ index: 0, text }] });
+        await write(delta('.A'));
+        expect((await reader.read()).value.data).toBe(delta('.'));
+        const next = reader.read();
+        await pause;
+        window.setTimeout = schedule;
+        window.performance.now = () => 1000;
+        if (signal === 'error') {
+            const failure = new window.Error('upstream interrupted');
+            const rejected = next.catch(error => error);
+            await writer.abort(failure);
+            expect(await rejected).toBe(failure);
+            expect(heldTimer).toBeUndefined();
+            return;
+        }
+        if (signal === 'cancel') {
+            await reader.cancel();
+            expect((await next).done).toBe(true);
+            expect(heldTimer).toBeUndefined();
+            return;
+        }
+        const burst = signal === 'burst' ? Array.from('bcdefghijk') : [];
+        if (signal === 'EOF') await writer.close();
+        if (signal === '[DONE]') await write(signal);
+        const supply = Promise.all(burst.map(letter => write(delta(letter))));
+        expect((await next).value.data).toBe(delta('A'));
+        expect(heldTimer).toBeUndefined();
+        for (const letter of burst) expect((await reader.read()).value.data).toBe(delta(letter));
+        await supply;
+        if (signal === '[DONE]') expect((await reader.read()).value.data).toBe(signal);
+        if (signal !== 'EOF') await writer.close();
+        await reader.closed;
+        expect((await reader.read()).done).toBe(true);
+    });
+}
+
+test('smooth streaming preserves sibling metadata and sends mixed reasoning content only once', async () => {
+    const { load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    const { SmoothEventSourceStream } = await load('scripts/sse-stream.js');
+    const stream = new SmoothEventSourceStream();
+    const output = [];
+    const consume = (async () => {
+        for await (const event of stream.readable) output.push(JSON.parse(event.data));
+    })();
+    const logprobs = { content: [{ token: 'ok', bytes: [1, 2] }] };
+    const mixed = (reasoning, content) => ({ choices: [{ index: 0, logprobs, delta: { reasoning_content: reasoning, content } }] });
+    const nested = text => ({ choices: [{ delta: { content: [
+        { thinking: [{ text, signature: 'id' }, { type: 'other' }] }, { type: 'image' },
+    ] } }] });
+    const gemini = parts => ({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] });
+    const chunks = [mixed('分析', 'answer'), nested('ab'), gemini([{ text: 'xy' }, { text: '', thoughtSignature: 'signature' }])];
+    const writer = stream.writable.getWriter();
+    await writer.write(new TextEncoder().encode(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('')));
+    await writer.close();
+    await consume;
+    expect(output).toEqual([
+        mixed('分', ''), mixed('析', 'answer'), nested('a'), nested('b'),
+        gemini([{ text: 'x' }]), gemini([{ text: 'y' }]), gemini([{ text: '', thoughtSignature: 'signature' }]),
+    ]);
+});
+
 test('smooth streaming preserves Gemini usage-only terminal events and excludes secondary candidates', async () => {
     const chunks = [
         { candidates: [], usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 700 } },

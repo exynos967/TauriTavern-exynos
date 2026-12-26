@@ -43,6 +43,7 @@ import { MimoTtsProvider } from './mimo.js';
 
 const UPDATE_INTERVAL = 1000;
 const wrapper = new ModuleWorkerWrapper(moduleWorker);
+let queueTimer = null;
 
 let voiceMapEntries = [];
 let voiceMap = {}; // {charName:voiceid, charName2:voiceid2}
@@ -211,13 +212,24 @@ async function onNarrateText(args, text) {
     return '';
 }
 
-async function moduleWorker() {
-    if (!extension_settings.tts.enabled) {
-        return;
+function syncQueueTimer() {
+    // Keep the existing cadence while work is pending, including background playback.
+    if (extension_settings.tts.enabled && isTtsProcessing()) {
+        queueTimer ??= setInterval(() => wrapper.update(), UPDATE_INTERVAL);
+    } else if (queueTimer !== null) {
+        clearInterval(queueTimer);
+        queueTimer = null;
     }
+}
 
-    await Promise.all([processTtsQueue(), processAudioJobQueue()]);
-    updateUiAudioPlayState();
+async function moduleWorker() {
+    try {
+        if (!extension_settings.tts.enabled) return;
+        await Promise.all([processTtsQueue(), processAudioJobQueue()]);
+        updateUiAudioPlayState();
+    } finally {
+        syncQueueTimer();
+    }
 }
 
 function resetTtsPlayback() {
@@ -238,6 +250,8 @@ function resetTtsPlayback() {
 
     // Set audio ready to process again
     audioQueueProcessorReady = true;
+    syncQueueTimer();
+    updateUiAudioPlayState();
 }
 
 function isTtsProcessing() {
@@ -270,6 +284,7 @@ function processAndQueueTtsMessage(message, messageId = null, { manual = false }
 
     if (!extension_settings.tts.narrate_by_paragraphs) {
         ttsJobQueue.push(clone);
+        syncQueueTimer();
         return;
     }
 
@@ -288,6 +303,7 @@ function processAndQueueTtsMessage(message, messageId = null, { manual = false }
             }),
         );
     }
+    syncQueueTimer();
 }
 
 function debugTtsPlayback() {
@@ -486,6 +502,7 @@ async function addAudioJob(response, char) {
         mimeType = audioBlob.type;
     }
     audioJobQueue.push({ audioBlob, char });
+    syncQueueTimer();
     console.debug('Pushed audio job to queue.');
     return { audioBlob, mimeType };
 }
@@ -991,6 +1008,7 @@ function onEnableClick() {
     extension_settings.tts.enabled = $('#tts_enabled').is(
         ':checked',
     );
+    syncQueueTimer();
     updateUiAudioPlayState();
     saveSettingsDebounced();
     $('body').toggleClass('tts', extension_settings.tts.enabled);
@@ -1235,6 +1253,7 @@ async function onMessageEvent(messageId, lastCharIndex) {
     if (extension_settings.tts.periodic_auto_generation && isStreamingEnabled()) {
         message.id = messageId;
         ttsJobQueue.push(message);
+        syncQueueTimer();
     } else {
         processAndQueueTtsMessage(message, messageId, { manual: false });
     }
@@ -1630,7 +1649,7 @@ export async function init() {
             void initVoiceMap().catch(handleTtsProviderError);
         }
     });
-    setInterval(wrapper.update.bind(wrapper), UPDATE_INTERVAL); // Init depends on all the things
+    eventSource.on(event_types.SETTINGS_UPDATED, syncQueueTimer);
     eventSource.on(event_types.MESSAGE_SWIPED, resetTtsPlayback);
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.MESSAGE_DELETED, onMessageDeleted);

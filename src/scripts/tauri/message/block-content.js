@@ -24,6 +24,8 @@ const WRITES = { childList: true, subtree: true, characterData: true, attributes
  * @typedef {{
  *   blocks: StreamingBlockEntry[];
  *   openContainer: StreamingOpenContainerPlan | null;
+ *   renderedParagraphs?: boolean;
+ *   hookEpoch?: number;
  * }} StreamingBlockPlan
  */
 
@@ -122,6 +124,10 @@ function slicePlacedGroups(placed, groups) {
  * their unchanged nodes too. After anything else changes the element, the next write morphs every block.
  */
 export function createBlockContent() {
+    /** @type {number | undefined} */
+    let hookEpoch;
+    /** @type {boolean | undefined} */
+    let renderedParagraphs;
     /** @type {HTMLElement | null} */
     let element = null;
     /** @type {string[]} */
@@ -180,7 +186,8 @@ export function createBlockContent() {
      * @returns {{ content: HTMLElement; commit: () => HTMLElement } | null}
      */
     function preparePlan(target, plan, { fadeIn = false } = {}) {
-        const owned = owns(target);
+        // Never compare raw Markdown keys with HTML keys or a previous hook set.
+        const owned = owns(target) && hookEpoch === plan.hookEpoch && renderedParagraphs === plan.renderedParagraphs;
         const nextBlocks = plan.blocks;
         const nextContainer = plan.openContainer;
         const keptBlocks = owned ? blocks : [];
@@ -392,6 +399,8 @@ export function createBlockContent() {
                 observer.disconnect();
             }
             element = target;
+            hookEpoch = plan.hookEpoch;
+            renderedParagraphs = plan.renderedParagraphs;
             blocks = nextBlocks.map(entry => entry.key);
             nodes = nextTopNodes;
             containerState = nextContainerState;

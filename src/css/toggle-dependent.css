@@ -501,7 +501,7 @@ body.expandMessageActions .mes .mes_buttons .extraMesButtonsHint {
     display: none !important;
 }
 
-[name="MiscellaneousToggles"]:has(#smooth_streaming:not(:checked)) :is(#smooth_streaming_speed_control, #smooth_streaming_no_think_control) {
+[name="MiscellaneousToggles"]:has(#smooth_streaming:not(:checked)) #smooth_streaming_no_think_control {
     display: none;
 }
 

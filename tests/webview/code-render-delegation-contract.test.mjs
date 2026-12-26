@@ -81,6 +81,38 @@ function activatePreview(participant, { message, content }, signal) {
     return candidates[0].activate({ source: candidates[0].source, mesid: 0, element: message, content, signal });
 }
 
+test('classic previews wait for proximity, keep state when scrolled away and release on teardown', async () => {
+    const participant = createHtmlCodePreviewParticipant({
+        decorateCodeBlocks() {}, releaseCodeBlocks() {}, isEnabled: () => true,
+        isSuppressed: () => false, shouldReplaceLastMessageByDefault: () => false,
+    });
+    const root = document.createElement('div');
+    root.id = 'chat';
+    root.style.cssText = 'height: 300px; width: 400px; overflow-y: auto;';
+    const source = createMessageWithFrontendCode();
+    const spacer = document.createElement('div');
+    spacer.style.height = '2000px';
+    root.append(spacer, source.message);
+    document.body.append(root);
+    const cleanup = activatePreview(participant, source, new AbortController().signal);
+    const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    try {
+        await settle();
+        expect(root.querySelector('iframe')).toBeNull();
+        root.scrollTop = root.scrollHeight;
+        await expect.poll(() => Boolean(root.querySelector('iframe'))).toBe(true);
+        const frame = root.querySelector('iframe');
+        root.scrollTop = 0;
+        await settle();
+        expect(root.querySelector('iframe')).toBe(frame);
+        cleanup();
+        expect(frame.isConnected).toBe(false);
+    } finally {
+        cleanup();
+        root.remove();
+    }
+});
+
 test('code preview source or target lease cleanup collapses relocation and repeated mounts plateau', () => {
     const participant = createHtmlCodePreviewParticipant({
         decorateCodeBlocks() {},

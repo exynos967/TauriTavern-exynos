@@ -21,6 +21,7 @@ import { prepareReasoningDisplay } from '../reasoning.js';
 import { MessageFormatter } from '../message-formatter.js';
 import { readLegacyToolInvocations } from '../tauritavern/tool-turn-projection.js';
 import {
+    collectMultilineQuoteSpans,
     extractTopLevelFencedCodeBlocks,
     restoreFencedCodePlaceholders,
     sanitizeMessageHtml,
@@ -126,9 +127,6 @@ function getMessageFormattingRegexContext(isUser, messageId, isReasoning = false
         depth: getNonSystemDepth(numericMessageId),
     };
 }
-
-const MESSAGE_TAG_QUOTES = /<([^>]+)>/g;
-const MESSAGE_QUOTES = /<style>[\s\S]*?<\/style>|```[\s\S]*?```|~~~[\s\S]*?~~~|``[\s\S]*?``|`[\s\S]*?`|(".*?")|(\u201C.*?\u201D)|(\u00AB.*?\u00BB)|(\u300C.*?\u300D)|(\u300E.*?\u300F)|(\uFF02.*?\uFF02)/gim;
 
 // Preparation and completion stay inside the formatter; callers only receive HTML.
 /**
@@ -382,7 +380,11 @@ function runPreSanitizeFormatting(input, mes = input.text) {
  */
 function finishMessageFormatting(input, mes = input?.text) {
     if (!input) return '';
-    const { text: encoded, config, shieldedCodeBlocks } = runPreSanitizeFormatting(input, mes);
+    return finishPreparedHtml(runPreSanitizeFormatting(input, mes));
+}
+
+/** @param {ReturnType<typeof runPreSanitizeFormatting>} prepared */
+function finishPreparedHtml({ text: encoded, config, shieldedCodeBlocks }) {
     let text = sanitizeMessageHtml(encoded, /** @type {any} */ (config));
     text = decodeStyleTags(text, { prefix: '.mes_text ' });
 
@@ -397,24 +399,18 @@ function finishMessageFormatting(input, mes = input?.text) {
  * Formats one streaming block directly to a sanitized DocumentFragment when possible, avoiding the
  * `container.innerHTML` serialize + re-parse roundtrip. Falls back to an HTML string when fast-path
  * prose, style decoding, or fenced code restoration applies.
- * @param {MessageFormattingInput} input
- * @param {string} mes
+ * @param {ReturnType<typeof runPreSanitizeFormatting>} prepared
  * @returns {{ html: string | null; fragment: DocumentFragment | null }}
  */
-function finishStreamingBlockOutput(input, mes) {
-    const { text: encoded, config, shieldedCodeBlocks } = runPreSanitizeFormatting(input, mes);
+function finishStreamingBlockOutput(prepared) {
+    const { text: encoded, config, shieldedCodeBlocks } = prepared;
     if (shieldedCodeBlocks.length === 0 && !encoded.includes('<custom-style>')) {
         const fragment = sanitizeMessageHtmlToFragment(encoded, /** @type {any} */ (config));
         if (fragment) {
             return { html: null, fragment };
         }
     }
-    let text = sanitizeMessageHtml(encoded, /** @type {any} */ (config));
-    text = decodeStyleTags(text, { prefix: '.mes_text ' });
-    if (shieldedCodeBlocks.length > 0) {
-        text = restoreFencedCodePlaceholders(text, shieldedCodeBlocks, { prefixClasses: true });
-    }
-    return { html: text, fragment: null };
+    return { html: finishPreparedHtml(prepared), fragment: null };
 }
 
 /**
@@ -449,6 +445,7 @@ function splitSanitizedOpenContainer(headHtml, openTags) {
 function getMessageFormattingSpans(text) {
     /** @type {Array<[number, number]>} */
     const spans = [];
+    if (!text.includes('\n')) return spans;
     /** @param {RegExp} regex */
     const add = regex => {
         for (const match of text.matchAll(regex)) {
@@ -458,8 +455,17 @@ function getMessageFormattingSpans(text) {
         }
     };
     if (power_user.auto_fix_generated_markdown) add(MARKDOWN_FIX_PAIRS);
-    if (!power_user.encode_tags) add(MESSAGE_TAG_QUOTES);
-    add(MESSAGE_QUOTES);
+    if (!power_user.encode_tags) {
+        // The first '>' closes the entire angle span, even if it contains another '<'.
+        // A partial stream without a closing '>' must not rescan the suffix at every '<'.
+        for (let start = text.indexOf('<'); start !== -1;) {
+            const end = text.indexOf('>', start + 1);
+            if (end === -1) break;
+            if (text.slice(start, end).includes('\n')) spans.push([start, end + 1]);
+            start = text.indexOf('<', end + 1);
+        }
+    }
+    collectMultilineQuoteSpans(text, spans);
     // Only the first occurrence of a reasoning string is escaped.
     for (const reasoningString of [power_user.reasoning.prefix, power_user.reasoning.suffix]) {
         const first = reasoningString?.trim() ? text.indexOf(reasoningString) : -1;
@@ -511,6 +517,7 @@ function trySplitLooseListForStreaming(input, block, spans) {
  * @returns {(...args: Parameters<typeof messageFormatting>) => string[]}
  */
 export function createStreamingMessageFormatter() {
+    let hookEpoch = MessageFormatter.epoch;
     /** @type {string | null} */
     let lastMes = null;
     /** @type {string[]} */
@@ -522,6 +529,13 @@ export function createStreamingMessageFormatter() {
     /** @type {Map<string, ReturnType<typeof splitSanitizedOpenContainer>>} */
     let heldContainers = new Map();
     return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
+        if (hookEpoch !== MessageFormatter.epoch) {
+            hookEpoch = MessageFormatter.epoch;
+            lastMes = null;
+            held.clear();
+            heldListItems.clear();
+            heldContainers.clear();
+        }
         if (mes === lastMes) {
             return lastBlocks;
         }
@@ -636,12 +650,47 @@ export function createStreamingMessageFormatter() {
 }
 
 /**
+ * Run whole-message hooks and sanitization before deciding what DOM can be reused.
+ * Only independent prose paragraphs with inline formatting may be parsed apart.
+ * @param {MessageFormattingInput} input
+ * @param {string} text
+ * @returns {import('../tauri/message/block-content.js').StreamingBlockPlan}
+ */
+function formatHookedStream(input, text) {
+    const prepared = runPreSanitizeFormatting(input, text);
+    if (!hasOwnKeys(input.sanitizerOverrides) && prepared.text.includes('</p>\n<p>')) {
+        const paragraphs = prepared.text.split('\n');
+        if (paragraphs.every(p => p.startsWith('<p>') && p.endsWith('</p>')
+            && !/<(?!\/?(?:em|strong|q|del|u|b|i|s)>|br>)/.test(p.slice(3, -4)))) {
+            const sanitized = finishPreparedHtml(prepared);
+            if (sanitized !== prepared.text) {
+                return { blocks: [{ key: text, html: sanitized, resolve: null }], openContainer: null };
+            }
+            return {
+                renderedParagraphs: true,
+                blocks: paragraphs.map(html => ({ key: html, html, resolve: null })),
+                openContainer: null,
+            };
+        }
+    }
+    // A fragment is consumed by the first write. Re-sanitize on remount
+    // without invoking stateful display hooks a second time.
+    return {
+        blocks: [{ key: text, html: null, resolve: () => finishStreamingBlockOutput(prepared) }],
+        openContainer: null,
+    };
+}
+
+/**
  * Formats successive versions of one streaming message (body or reasoning) into a structured
  * incremental block plan supporting open HTML flow containers, loose lists, and single-parse
  * sanitized DOM fragments.
  * @returns {(...args: Parameters<typeof messageFormatting>) => import('../tauri/message/block-content.js').StreamingBlockPlan}
  */
 export function createStreamingBlockPlanFormatter() {
+    let hookEpoch = MessageFormatter.epoch;
+    /** @type {string | null} */
+    let lastHookText = null;
     /** @type {string | null} */
     let lastMes = null;
     /** @type {import('../tauri/message/block-content.js').StreamingBlockPlan | null} */
@@ -656,12 +705,22 @@ export function createStreamingBlockPlanFormatter() {
     let heldContainers = new Map();
 
     return (mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) => {
+        if (hookEpoch !== MessageFormatter.epoch) {
+            hookEpoch = MessageFormatter.epoch;
+            lastPlan = null;
+            lastHookText = null;
+            heldHtml = new Map();
+            heldFragments = new Set();
+            heldListItems = new Map();
+            heldContainers = new Map();
+        }
         if (mes === lastMes && lastPlan !== null) {
             return lastPlan;
         }
         const input = prepareMessageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides, isReasoning);
         if (!input) {
             lastMes = mes;
+            lastHookText = null;
             heldHtml = new Map();
             heldFragments = new Set();
             heldListItems = new Map();
@@ -676,10 +735,19 @@ export function createStreamingBlockPlanFormatter() {
         const resolvedText = regexedText ?? '';
         const hasHooks = MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_REGEX)
             || MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN);
+        if (hasHooks) {
+            if (lastHookText !== resolvedText || !lastPlan) {
+                lastPlan = formatHookedStream(input, resolvedText);
+                lastPlan.hookEpoch = hookEpoch;
+                lastHookText = resolvedText;
+            }
+            lastMes = mes;
+            return lastPlan;
+        }
         const hasOverrides = hasOwnKeys(input.sanitizerOverrides);
-        const spans = hasHooks ? [] : getMessageFormattingSpans(resolvedText);
-        const split = hasHooks || hasOverrides
-            ? { blocks: hasHooks ? [resolvedText] : splitMessageBlocks(resolvedText, spans), openContainer: null }
+        const spans = getMessageFormattingSpans(resolvedText);
+        const split = hasOverrides
+            ? { blocks: splitMessageBlocks(resolvedText, spans), openContainer: null }
             : splitStreamingMessageBlocks(resolvedText, spans);
 
         /** @type {Map<string, string>} */
@@ -719,7 +787,7 @@ export function createStreamingBlockPlanFormatter() {
                         nextFragments.delete(rawBlock);
                         return { html, fragment: null };
                     }
-                    const output = finishStreamingBlockOutput(input, rawBlock);
+                    const output = finishStreamingBlockOutput(runPreSanitizeFormatting(input, rawBlock));
                     if (output.html !== null) {
                         nextHtml.set(rawBlock, output.html);
                     } else if (output.fragment !== null) {
@@ -736,7 +804,7 @@ export function createStreamingBlockPlanFormatter() {
 
         // When no trailing HTML open container exists, check if the trailing block is a loose
         // Markdown list so each <li> is cached and morphed incrementally inside the single <ol>/<ul>.
-        if (!split.openContainer && !hasHooks && !hasOverrides && topBlocksRaw.length > 0) {
+        if (!split.openContainer && !hasOverrides && topBlocksRaw.length > 0) {
             const lastRaw = topBlocksRaw[topBlocksRaw.length - 1];
             const looseList = lastRaw !== undefined ? trySplitLooseListForStreaming(input, lastRaw, spans) : null;
             if (looseList) {

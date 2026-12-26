@@ -31,9 +31,52 @@ test('stream errors propagate provider text without rejecting Claude message eve
     const response = new window.Response('', { status: 200, statusText: 'OK' });
     expect(() => openai.tryParseStreamingError(response, '{"error":"blocked"}', { quiet: true })).toThrow(/blocked/);
     expect(() => openai.tryParseStreamingError(response, '[DONE]', { quiet: true })).not.toThrow();
+    expect(() => openai.checkStreamingError(response, { error: 'blocked' }, { quiet: true })).toThrow(/blocked/);
     expect(() => openai.tryParseStreamingError(response, JSON.stringify({
         type: 'message_start', message: { id: 'msg_1', role: 'assistant', content: [] },
     }), { quiet: true })).not.toThrow();
+});
+
+test('repeated reasoning respects in-place edits, rule order and dynamic capture macros', async () => {
+    const { ReasoningHandler } = await load('scripts/reasoning.js');
+    const { regex_placement } = await load('scripts/extensions/regex/engine.js');
+    const original = extension_settings.regex;
+    const id = script.chat.push({ mes: '', extra: {} }) - 1;
+    const variables = script.chat_metadata.variables;
+    const handler = new ReasoningHandler();
+    const first = {
+        id: 'one', findRegex: '/a/g', replaceString: 'b', trimStrings: [],
+        placement: [regex_placement.REASONING], substituteRegex: 0,
+    };
+    const second = { ...first, id: 'two', findRegex: '/b/g', replaceString: 'c' };
+    const update = (text = 'a') => {
+        handler.updateReasoning(id, text);
+        return handler.reasoning;
+    };
+    try {
+        extension_settings.regex = [first, second];
+        expect(update()).toBe('c');
+        expect(update()).toBe('c');
+        second.replaceString = 'd';
+        expect(update()).toBe('d');
+        extension_settings.regex.reverse();
+        expect(update()).toBe('b');
+        first.disabled = true;
+        expect(update()).toBe('a');
+        first.disabled = false;
+        variables.streamCounter = '0';
+        first.replaceString = '{{incvar::streamCounter}}';
+        expect(update()).toBe('1');
+        expect(update()).toBe('2');
+        first.findRegex = '/(.+)/';
+        first.replaceString = '$1';
+        expect(update('{{incvar::streamCounter}}')).toBe('3');
+        expect(update('{{incvar::streamCounter}}')).toBe('4');
+    } finally {
+        delete variables.streamCounter;
+        script.chat.splice(id, 1);
+        extension_settings.regex = original;
+    }
 });
 
 test('Custom Caption uses its own source bucket and actual model', async () => {

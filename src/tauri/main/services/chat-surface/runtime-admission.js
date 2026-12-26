@@ -14,6 +14,7 @@ const DEFAULT_RUNTIME_LIMIT = 8;
  *   activate: (record: any, candidate: any, runtimeLease: ReturnType<typeof createResourceLease>) => void;
  *   assertCandidate: (record: any, candidate: any) => void;
  *   orderCandidates?: (candidates: any[]) => any[];
+ *   deferGrant?: (candidate: any, ready: () => void) => (() => void) | null;
  *   runScheduled: (operation: () => void) => void;
  *   onFault: (error: unknown) => unknown;
  *   schedule?: (callback: FrameRequestCallback) => number;
@@ -24,6 +25,7 @@ export function createRuntimeAdmission({
     activate,
     assertCandidate,
     orderCandidates = candidates => candidates,
+    deferGrant,
     runScheduled,
     onFault,
     schedule = callback => requestAnimationFrame(callback),
@@ -105,6 +107,7 @@ export function createRuntimeAdmission({
         try {
             activate(entry.record, entry.candidate, runtimeLease);
             assertCandidate(entry.record, entry.candidate);
+            entry.hasRun = true;
         } catch (error) {
             entry.runtimeLease = null;
             entry.status = 'pending';
@@ -126,7 +129,7 @@ export function createRuntimeAdmission({
                 if (!entry) {
                     throw new Error(`RuntimeAdmission cannot resolve candidate ${entryId}`);
                 }
-                desired.push(entry);
+                if (!entry.cancelWait) desired.push(entry);
             }
         }
         const ordered = desired.length > maxActive ? orderCandidates(desired) : desired;
@@ -143,6 +146,19 @@ export function createRuntimeAdmission({
             .map(entryId => entries.get(entryId))
             .find(entry => entry?.status === 'pending');
         return { stale, pending };
+    }
+
+    /** @param {any} entry */
+    function waitForFirstGrant(entry) {
+        if (entry.hasRun || !deferGrant) return false;
+        entry.cancelWait = deferGrant(entry.candidate, () => {
+            if (!entry.cancelWait || disposed || fault) return;
+            entry.cancelWait = null;
+            // Demand may be suspended or the user may have scrolled away again.
+            // Recheck proximity in the actual grant frame.
+            reconcileManaged();
+        });
+        return Boolean(entry.cancelWait);
     }
 
     /** @param {string[]} desired */
@@ -164,12 +180,14 @@ export function createRuntimeAdmission({
                     }
                     const currentDesired = desiredEntryIds();
                     const current = transitionEntries(currentDesired);
+                    if (current.pending && waitForFirstGrant(current.pending)) {
+                        reconcileManaged();
+                        return;
+                    }
                     if (current.stale) {
                         revoke(current.stale, 'runtime-demand-revoked');
                     }
-                    if (current.pending) {
-                        grant(current.pending);
-                    }
+                    if (current.pending) grant(current.pending);
                     scheduleNext(currentDesired);
                 });
             } catch (error) {
@@ -228,6 +246,8 @@ export function createRuntimeAdmission({
                     candidate,
                     status: 'pending',
                     runtimeLease: null,
+                    hasRun: false,
+                    cancelWait: null,
                 };
                 entries.set(id, entry);
                 const mountEntries = entryIdsByMountKey.get(record.mountKey) ?? [];
@@ -254,6 +274,8 @@ export function createRuntimeAdmission({
         if (!entry) {
             return;
         }
+        entry.cancelWait?.();
+        entry.cancelWait = null;
         revoke(entry, reason);
         entry.status = 'disposed';
         entries.delete(entryId);

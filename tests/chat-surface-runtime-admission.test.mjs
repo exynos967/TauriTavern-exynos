@@ -40,6 +40,42 @@ function createRecord(mountKey, messageId) {
     };
 }
 
+test('a proximity notification during suspension cannot authorize a now-distant first grant', () => {
+    const scheduler = createScheduler();
+    let visible = false;
+    let notify;
+    const admission = createRuntimeAdmission({
+        activate() {},
+        assertCandidate() {},
+        deferGrant(_candidate, ready) {
+            if (visible) return null;
+            notify = ready;
+            return () => { notify = undefined; };
+        },
+        runScheduled: operation => operation(),
+        onFault(error) { throw error; },
+        schedule: scheduler.schedule,
+        cancel: scheduler.cancel,
+    });
+    admission.configure('managed');
+    admission.register([{ record: createRecord('a', 0), candidate: { participantId: 'card' } }]);
+    admission.setDemand(['a']);
+    scheduler.flushOne();
+    admission.setDemand(['a'], { suspended: true });
+    visible = true;
+    notify();
+    visible = false;
+    admission.setDemand(['a']);
+    scheduler.flushOne();
+    assert.equal(admission.snapshot().active, 0);
+    assert.equal(scheduler.size(), 0);
+    visible = true;
+    notify();
+    scheduler.flushOne();
+    assert.equal(admission.snapshot().active, 1);
+    admission.dispose();
+});
+
 test('managed RuntimeAdmission swaps at most one registered runtime per frame', () => {
     const scheduler = createScheduler();
     const activations = [];

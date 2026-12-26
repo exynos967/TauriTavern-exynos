@@ -69,6 +69,75 @@ function project(controller, indices) {
     return controller.project({ indices });
 }
 
+test('managed runtime grants skip distant cards within one long row and release them with that row', async () => {
+    const registry = createChatSurfaceParticipantRegistry();
+    const live = new Set();
+    registry.register({
+        id: 'cards', protocolVersion: 1,
+        prepareContent({ content }, claims) {
+            content.innerHTML = '<div style="height:40px">top</div><p style="height:3000px"></p><div style="height:40px">bottom</div>';
+            for (const card of content.querySelectorAll('div')) {
+                claims.claim(card, () => {
+                    live.add(card.textContent);
+                    return () => { live.delete(card.textContent); };
+                });
+            }
+        },
+    });
+    const { root, adapter, controller } = createFixture({ messages: [{ mes: 'long' }], registry });
+    root.style.cssText = 'height:250px;overflow:auto;width:300px';
+    try {
+        controller.configureRuntimeAdmission({ mode: 'managed' });
+        reconcile(controller, [0]);
+        root.scrollTop = root.scrollHeight;
+        controller.setRuntimeDemand({ messageIds: [0] });
+        await expect.poll(() => [...live]).toEqual(['bottom']);
+        root.scrollTop = 0;
+        await expect.poll(() => [...live]).toEqual(['bottom', 'top']);
+        project(controller, []);
+        expect(live.size).toBe(0);
+    } finally {
+        controller.dispose();
+        adapter.dispose();
+        root.remove();
+    }
+});
+
+test('managed HTML previews use each hidden source’s own placeholder for admission', async () => {
+    const { createHtmlCodePreviewParticipant } = await importFrontend('scripts/html-code-preview.js');
+    const registry = createChatSurfaceParticipantRegistry();
+    registry.register({
+        id: 'long-message', protocolVersion: 1,
+        prepareContent({ content }) {
+            const card = '<pre><code>&lt;html&gt;card&lt;/html&gt;</code></pre>';
+            content.innerHTML = card + '<p style="height:3000px"></p>' + card;
+        },
+    });
+    registry.register(createHtmlCodePreviewParticipant({
+        decorateCodeBlocks() {}, releaseCodeBlocks() {}, isEnabled: () => true,
+        isSuppressed: () => false, shouldReplaceLastMessageByDefault: () => false,
+    }));
+    const { root, adapter, controller } = createFixture({ messages: [{ mes: 'long' }], registry });
+    root.style.cssText = 'height:250px;overflow:auto;width:300px';
+    root.dataset.ttChatSurface = 'bounded';
+    try {
+        controller.configureRuntimeAdmission({ mode: 'managed' });
+        reconcile(controller, [0]);
+        root.scrollTop = root.scrollHeight;
+        controller.setRuntimeDemand({ messageIds: [0] });
+        const previews = () => [...root.querySelectorAll('pre')].map(pre => Boolean(pre.previousElementSibling?.querySelector('iframe')));
+        await expect.poll(previews).toEqual([false, true]);
+        root.scrollTop = 0;
+        await expect.poll(previews).toEqual([true, true]);
+        project(controller, []);
+        expect(root.querySelector('iframe')).toBeNull();
+    } finally {
+        controller.dispose();
+        adapter.dispose();
+        root.remove();
+    }
+});
+
 function createStagedContent(text, runtime = false) {
     const content = document.createElement('div');
     content.classList.add('mes_text');

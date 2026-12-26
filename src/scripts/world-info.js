@@ -4961,14 +4961,14 @@ async function getLoreEntries(worldName) {
     if (!worldInfoCache.has(worldName)) return [];
     const rawEntries = worldInfoCache.getPart(worldName, data => data.entries);
     if (!rawEntries || typeof rawEntries !== 'object') return [];
-    const values = Object.values(rawEntries);
-    const entries = new Array(values.length);
-    for (let i = 0; i < values.length; i += 1) {
+    const entries = Object.values(rawEntries);
+    for (let i = 0; i < entries.length; i += 1) {
         if ((i & 63) === 0) {
             await yieldIfNeeded();
         }
-        const { uid, ...rest } = values[i];
-        entries[i] = { uid, world: worldName, ...rest };
+        // Keep uid/world first for the serialized hash, including an existing world override.
+        const entry = entries[i];
+        entries[i] = { uid: entry.uid, world: worldName, ...entry };
     }
     return entries;
 }
