@@ -22,10 +22,9 @@ pub(super) struct PendingExportCleanups {
 }
 
 impl PendingExportCleanups {
-    fn register(
+    fn begin(
         self: &Arc<Self>,
         job_id: String,
-        path: PathBuf,
         files: Arc<dyn DataArchiveFileGateway>,
     ) -> PendingExportCleanupGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -39,9 +38,8 @@ impl PendingExportCleanups {
             id,
             done,
             job_id,
-            path,
+            path: None,
             files,
-            ran: false,
         }
     }
 
@@ -76,20 +74,23 @@ struct PendingExportCleanupGuard {
     id: u64,
     done: CleanupCompletionSignal,
     job_id: String,
-    path: PathBuf,
+    path: Option<PathBuf>,
     files: Arc<dyn DataArchiveFileGateway>,
-    ran: bool,
 }
 
 impl PendingExportCleanupGuard {
+    fn arm(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
     fn run(mut self) {
-        self.ran = true;
-        if let Err(error) = self.files.cleanup_export(&self.path)
+        if let Some(path) = self.path.take()
+            && let Err(error) = self.files.cleanup_export(&path)
             && !matches!(error, DomainError::NotFound(_))
         {
             tracing::warn!(
                 job_id = %self.job_id,
-                path = %self.path.display(),
+                path = %path.display(),
                 error = %error,
                 "Failed to remove discarded export archive in background cleanup"
             );
@@ -99,13 +100,13 @@ impl PendingExportCleanupGuard {
 
 impl Drop for PendingExportCleanupGuard {
     fn drop(&mut self) {
-        if !self.ran
-            && let Err(error) = self.files.cleanup_export(&self.path)
+        if let Some(path) = self.path.take()
+            && let Err(error) = self.files.cleanup_export(&path)
             && !matches!(error, DomainError::NotFound(_))
         {
             tracing::warn!(
                 job_id = %self.job_id,
-                path = %self.path.display(),
+                path = %path.display(),
                 error = %error,
                 "Failed to remove discarded export archive during fallback cleanup drop"
             );
@@ -216,15 +217,35 @@ impl DataArchiveService {
         &self,
         job_id: &str,
     ) -> Result<Option<tokio::task::JoinHandle<()>>, DomainError> {
+        self.discard_export_job_nonblocking_inner(job_id, || {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn discard_export_job_nonblocking_with_hook(
+        &self,
+        job_id: &str,
+        after_claim: impl FnOnce(),
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, DomainError> {
+        self.discard_export_job_nonblocking_inner(job_id, after_claim)
+    }
+
+    fn discard_export_job_nonblocking_inner(
+        &self,
+        job_id: &str,
+        after_claim: impl FnOnce(),
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, DomainError> {
+        // Register in `pending_export_cleanups` BEFORE taking `export_artifact_path` so a
+        // concurrent `shutdown_discard_exports()` that observes the path already taken is
+        // guaranteed to see this in-flight entry in `wait_all()`.
+        let mut cleanup_guard = self
+            .pending_export_cleanups
+            .begin(job_id.to_string(), self.files.clone());
         let job = self.jobs.get(job_id)?;
         let claimed = job.discard_export_or_cancel(job_id)?;
         self.jobs.prune_evictable_terminal_jobs();
         if let Some(completed_path) = claimed {
-            let cleanup_guard = self.pending_export_cleanups.register(
-                job_id.to_string(),
-                completed_path,
-                self.files.clone(),
-            );
+            cleanup_guard.arm(completed_path);
+            after_claim();
             let handle = self.runtime.spawn_blocking(move || cleanup_guard.run());
             Ok(Some(handle))
         } else {

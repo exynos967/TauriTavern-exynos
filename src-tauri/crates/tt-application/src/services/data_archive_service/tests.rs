@@ -3632,4 +3632,90 @@ async fn shutdown_discard_exports_waits_for_in_flight_background_reload_cleanup_
         .finish_export_delivery("claimed-export")
         .expect("finish claimed delivery");
     assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+
+    // 4. Handoff window test: pause RIGHT AFTER `discard_export_or_cancel` takes the path and
+    //    BEFORE `spawn_blocking` submits the background deletion. `shutdown_discard_exports()`
+    //    must STILL wait (never returning early while the claimed path hasn't been deleted yet).
+    let handoff_path = PathBuf::from("/tmp/reloaded-handoff-window.zip");
+    let handoff_job = Arc::new(DataArchiveJobHandle::new_export(
+        "handoff-export",
+        handoff_path.clone(),
+    ));
+    assert_eq!(
+        handoff_job
+            .try_complete_export("handoff.zip".to_string(), handoff_path.clone())
+            .expect("complete handoff export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("handoff-export", handoff_job)
+        .expect("insert handoff export");
+    files.cleaned_exports.lock().unwrap().clear();
+
+    let (claimed_tx, claimed_rx) = mpsc::channel();
+    let (allow_spawn_tx, allow_spawn_rx) = mpsc::channel();
+    let reload_service = Arc::clone(&service);
+    let reload_thread = std::thread::spawn(move || {
+        reload_service
+            .discard_export_job_nonblocking_with_hook("handoff-export", move || {
+                let _ = claimed_tx.send(());
+                allow_spawn_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test must release paused handoff before spawn_blocking");
+            })
+            .expect("nonblocking discard with hook")
+            .expect("must return cleanup join handle")
+    });
+
+    // Path is now claimed (`DISPOSED`), but `spawn_blocking` has NOT been called yet.
+    claimed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reload thread must reach post-claim pre-spawn pause");
+    assert!(
+        jobs.protected_export_artifact_paths().unwrap().is_empty(),
+        "path was already taken from job before shutdown runs"
+    );
+    assert!(
+        files.cleaned_exports.lock().unwrap().is_empty(),
+        "background deletion has not even been submitted yet"
+    );
+
+    let (handoff_shutdown_entered_tx, handoff_shutdown_entered_rx) = mpsc::channel();
+    let (handoff_shutdown_done_tx, handoff_shutdown_done_rx) = mpsc::channel();
+    let handoff_shutdown_service = Arc::clone(&service);
+    let handoff_shutdown_thread = std::thread::spawn(move || {
+        let _ = handoff_shutdown_entered_tx.send(());
+        handoff_shutdown_service.shutdown_discard_exports();
+        let _ = handoff_shutdown_done_tx.send(());
+    });
+    handoff_shutdown_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("handoff shutdown thread started");
+    for _ in 0..32 {
+        std::thread::yield_now();
+    }
+    assert!(
+        matches!(
+            handoff_shutdown_done_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ),
+        "shutdown_discard_exports must wait even when reload is paused between claim and spawn_blocking"
+    );
+
+    // Release reload thread -> `spawn_blocking` runs `cleanup_export` -> shutdown unblocks only after.
+    allow_spawn_tx
+        .send(())
+        .expect("release paused reload handoff");
+    handoff_shutdown_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown_discard_exports must unblock once handoff deletion finishes");
+    handoff_shutdown_thread
+        .join()
+        .expect("join handoff shutdown thread");
+    let handoff_bg_handle = reload_thread.join().expect("join reload thread");
+    handoff_bg_handle.await.expect("handoff cleanup handle");
+    assert_eq!(
+        *files.cleaned_exports.lock().unwrap(),
+        vec![handoff_path],
+        "handoff path must be physically deleted before shutdown_discard_exports returns"
+    );
 }
