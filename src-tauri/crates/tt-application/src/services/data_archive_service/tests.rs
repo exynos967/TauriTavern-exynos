@@ -5,8 +5,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::dto::data_archive_dto::{
-    DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT, DATA_ARCHIVE_STATE_CANCELLED,
-    DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED, DATA_ARCHIVE_STATE_RUNNING,
+    DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT,
+    DATA_ARCHIVE_KIND_IMPORT, DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_COMPLETED,
+    DATA_ARCHIVE_STATE_FAILED, DATA_ARCHIVE_STATE_RUNNING,
 };
 use crate::services::data_change_reconciler::DataChangeReconciler;
 use tt_domain::errors::DomainError;
@@ -566,8 +567,10 @@ async fn export_artifact_is_claimed_once_and_disposed_when_delivery_ends() {
     let jobs = Arc::new(DataArchiveJobRegistry::new());
     let job = Arc::new(DataArchiveJobHandle::new("job-1", DATA_ARCHIVE_KIND_EXPORT));
     let archive_path = PathBuf::from("/tmp/staged-export.zip");
-    job.mark_completed_export("tauritavern-data.zip".to_string(), archive_path.clone())
-        .expect("mark completed export");
+    assert!(
+        job.try_complete_export("tauritavern-data.zip".to_string(), archive_path.clone())
+            .expect("complete export")
+    );
     jobs.insert("job-1", job).expect("insert job");
     let service = DataArchiveService::new(
         test_storage_maintenance(),
@@ -1455,4 +1458,627 @@ async fn export_user_backup_success_returns_result_and_clears_protected_path() {
         jobs.protected_export_artifact_paths().unwrap().is_empty(),
         "completed export_user_backup must not leak a stale protected artifact path"
     );
+    assert_eq!(
+        jobs.len(),
+        0,
+        "completed compat export_user_backup must unregister from job registry"
+    );
+}
+
+#[tokio::test]
+async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomically() {
+    let cancel_before_path = PathBuf::from("/tmp/cancel-before-complete.zip");
+    let cancel_before = Arc::new(DataArchiveJobHandle::new_export(
+        "job-cancel-before",
+        cancel_before_path.clone(),
+    ));
+    cancel_before
+        .mark_running("zipping", "Writing archive")
+        .expect("mark running");
+    cancel_before.request_cancel();
+    assert!(cancel_before.is_cancel_requested());
+    assert_eq!(
+        cancel_before.snapshot().expect("snapshot").message,
+        "Cancellation requested"
+    );
+
+    let published = cancel_before
+        .try_complete_export("export.zip".to_string(), cancel_before_path)
+        .expect("try_complete_export");
+    assert!(
+        !published,
+        "cancel requested before completion must prevent publishing COMPLETED"
+    );
+    let status = cancel_before.snapshot().expect("cancelled snapshot");
+    assert_eq!(status.state, DATA_ARCHIVE_STATE_CANCELLED);
+    assert_eq!(status.stage, "cancelled");
+    assert_eq!(status.message, "Job cancelled");
+    assert!(status.result.is_none());
+    assert!(status.error.is_none());
+    assert!(status.finished_at.is_some());
+    assert!(
+        cancel_before
+            .protected_export_artifact_path()
+            .expect("protected path")
+            .is_none()
+    );
+
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let cancel_after_path = PathBuf::from("/tmp/cancel-after-complete.zip");
+    let cancel_after = Arc::new(DataArchiveJobHandle::new_export(
+        "job-cancel-after",
+        cancel_after_path.clone(),
+    ));
+    jobs.insert("job-cancel-after", cancel_after.clone())
+        .expect("insert completed job");
+    assert!(
+        cancel_after
+            .try_complete_export("export.zip".to_string(), cancel_after_path.clone())
+            .expect("complete export")
+    );
+
+    let service = DataArchiveService::new(
+        test_storage_maintenance(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(RecordingExecutor::default()),
+        Arc::new(RecordingFiles::default()),
+        TestReconciler::unused(),
+    );
+    service
+        .cancel("job-cancel-after")
+        .expect("cancel after complete returns ok");
+    assert!(
+        !cancel_after.is_cancel_requested(),
+        "cancel after terminal completion must not mutate cancel_requested"
+    );
+    let status = service.get_status("job-cancel-after").expect("status");
+    assert_eq!(status.state, DATA_ARCHIVE_STATE_COMPLETED);
+    assert_eq!(status.message, "Export completed");
+    assert_eq!(
+        status
+            .result
+            .as_ref()
+            .and_then(|r| r.artifact_state.as_deref()),
+        Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE)
+    );
+    let claimed = service
+        .claim_export_artifact("job-cancel-after")
+        .expect("claim after late cancel must still succeed");
+    assert_eq!(claimed.archive_path, cancel_after_path);
+    assert_eq!(claimed.file_name, "export.zip");
+
+    // Verify atomic `cancel_or_claim_completed_artifact` arbitration for `CancelJobOnDrop`.
+    let running_drop = DataArchiveJobHandle::new_export(
+        "job-drop-running",
+        PathBuf::from("/tmp/drop-running.zip"),
+    );
+    running_drop
+        .mark_running("zipping", "Writing archive")
+        .expect("mark running");
+    assert_eq!(running_drop.cancel_or_claim_completed_artifact(), None);
+    assert!(running_drop.is_cancel_requested());
+    assert!(
+        !running_drop
+            .try_complete_export(
+                "drop-running.zip".to_string(),
+                PathBuf::from("/tmp/drop-running.zip"),
+            )
+            .expect("try_complete_export after drop cancel")
+    );
+    assert_eq!(
+        running_drop.snapshot().expect("snapshot").state,
+        DATA_ARCHIVE_STATE_CANCELLED
+    );
+
+    let completed_drop_path = PathBuf::from("/tmp/drop-completed.zip");
+    let completed_drop =
+        DataArchiveJobHandle::new_export("job-drop-completed", completed_drop_path.clone());
+    assert!(
+        completed_drop
+            .try_complete_export(
+                "drop-completed.zip".to_string(),
+                completed_drop_path.clone()
+            )
+            .expect("complete before drop")
+    );
+    assert_eq!(
+        completed_drop.cancel_or_claim_completed_artifact(),
+        Some(completed_drop_path)
+    );
+    assert_eq!(completed_drop.cancel_or_claim_completed_artifact(), None);
+    assert_eq!(
+        completed_drop
+            .snapshot()
+            .expect("snapshot")
+            .result
+            .and_then(|r| r.artifact_state),
+        Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
+    );
+    assert!(
+        completed_drop
+            .protected_export_artifact_path()
+            .expect("protected path")
+            .is_none()
+    );
+}
+
+struct LateCancelExportExecutor {
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl DataArchiveExecutor for LateCancelExportExecutor {
+    fn import_full_data(
+        &self,
+        _request: ImportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+        unreachable!()
+    }
+
+    fn export_full_data(
+        &self,
+        request: ExportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveExportExecutionReport, DomainError> {
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+        // Intentionally ignore `is_cancelled()` and succeed so `try_complete_export` arbitrates.
+        Ok(ArchiveExportExecutionReport {
+            file_name: request.file_name,
+            archive_path: request.output_path,
+        })
+    }
+
+    fn export_user_backup(
+        &self,
+        _request: UserBackupArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), DomainError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn start_export_cancelled_before_completion_cleans_up_file_without_publishing_available() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let output_path = PathBuf::from("/tmp/late-cancel-export.zip");
+    let files = Arc::new(RecordingFiles::with_export(ExportArchiveExecutionRequest {
+        data_root: PathBuf::from("/tmp/data-root"),
+        output_path: output_path.clone(),
+        file_name: "late-cancel.zip".to_string(),
+    }));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let executor = Arc::new(LateCancelExportExecutor {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let service = DataArchiveService::new(
+        test_storage_maintenance(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor,
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    let job_id = service.start_export().expect("start export");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("export should start")
+        .expect("started signal");
+
+    service.cancel(&job_id).expect("cancel running export");
+    release_tx.send(()).expect("release export executor");
+
+    let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(status.result.is_none());
+    assert!(service.claim_export_artifact(&job_id).is_err());
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+    assert_eq!(
+        *files.cleaned_exports.lock().unwrap(),
+        vec![output_path],
+        "service must clean up newly created export when try_complete_export sees cancel"
+    );
+}
+
+struct PostCompleteDropExecutor {
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl DataArchiveExecutor for PostCompleteDropExecutor {
+    fn import_full_data(
+        &self,
+        _request: ImportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+        unreachable!()
+    }
+
+    fn export_full_data(
+        &self,
+        _request: ExportArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<ArchiveExportExecutionReport, DomainError> {
+        unreachable!()
+    }
+
+    fn export_user_backup(
+        &self,
+        _request: UserBackupArchiveExecutionRequest,
+        _report_progress: &mut dyn FnMut(&str, f32, &str),
+        _is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), DomainError> {
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn export_user_backup_unregisters_on_repeated_success_failure_and_future_drop() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let backup_path = PathBuf::from("/tmp/.user-backup-retention.zip");
+    let files = Arc::new(UserBackupFiles {
+        target_output_path: backup_path.clone(),
+        file_name: "alice-retention.zip".to_string(),
+        observed_protected_paths: Mutex::new(Vec::new()),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+
+    // 1. Repeated successes leave registry empty.
+    let ok_service = DataArchiveService::new(
+        maintenance.clone(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(UserBackupExecutor {
+            maintenance_lock: hook.lock.clone(),
+            lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
+            fail: false,
+        }),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+    for _ in 0..5 {
+        ok_service
+            .export_user_backup("alice".to_string(), false)
+            .await
+            .expect("user backup succeeds");
+        assert_eq!(jobs.len(), 0);
+        assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+    }
+
+    // 2. Repeated failures leave registry empty.
+    let fail_service = DataArchiveService::new(
+        maintenance.clone(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(UserBackupExecutor {
+            maintenance_lock: hook.lock.clone(),
+            lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
+            fail: true,
+        }),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+    for _ in 0..5 {
+        assert!(
+            fail_service
+                .export_user_backup("alice".to_string(), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(jobs.len(), 0);
+        assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+    }
+
+    // 3. Mid-flight future drop unregisters once cancelled task exits.
+    let (cancel_executor, started_rx) = CancellableUserBackupExecutor::new(hook.lock.clone());
+    let drop_service = DataArchiveService::new(
+        maintenance.clone(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(cancel_executor),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+    {
+        let export_fut = drop_service.export_user_backup("alice".to_string(), false);
+        tokio::pin!(export_fut);
+        tokio::select! {
+            res = &mut export_fut => panic!("export unexpectedly finished before drop: {res:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), started_rx) => {
+                started
+                    .expect("user backup executor should start")
+                    .expect("started signal");
+            }
+        }
+        assert_eq!(jobs.len(), 1);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while jobs.len() != 0 || hook.lock.try_read().is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropped export_user_backup did not unregister promptly"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(jobs.len(), 0);
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+
+    // 4. Future dropped right after task completes cleans up the artifact and leaves registry empty.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let post_complete_service = DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(PostCompleteDropExecutor {
+            started: Mutex::new(Some(done_tx)),
+            release: Mutex::new(Some(release_rx)),
+        }),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+    {
+        let export_fut = post_complete_service.export_user_backup("alice".to_string(), false);
+        tokio::pin!(export_fut);
+        tokio::select! {
+            res = &mut export_fut => panic!("export unexpectedly polled to completion: {res:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), done_rx) => {
+                started
+                    .expect("post-complete executor should start")
+                    .expect("started signal");
+            }
+        }
+        // Release the executor now that `export_fut` is no longer polled, wait for the spawned
+        // task to finish `try_complete_export` and unregister, then drop `export_fut` to exercise
+        // `CancelJobOnDrop` post-completion cleanup deterministically.
+        release_tx.send(()).expect("release post-complete executor");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while jobs.len() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "completed compat export task did not unregister"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(jobs.len(), 0);
+    assert_eq!(*files.cleaned_exports.lock().unwrap(), vec![backup_path]);
+}
+
+#[tokio::test]
+async fn public_polling_jobs_bound_terminal_retention_without_evicting_active_or_undelivered() {
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let active_export_path = PathBuf::from("/tmp/active-running-export.zip");
+    let undelivered_export_path = PathBuf::from("/tmp/undelivered-export.zip");
+
+    let active_export = Arc::new(DataArchiveJobHandle::new_export(
+        "active-export",
+        active_export_path.clone(),
+    ));
+    active_export
+        .mark_running("zipping", "Still running")
+        .expect("mark active export running");
+    jobs.insert("active-export", active_export)
+        .expect("insert active export");
+
+    let active_import = Arc::new(DataArchiveJobHandle::new(
+        "active-import",
+        DATA_ARCHIVE_KIND_IMPORT,
+    ));
+    active_import
+        .mark_running("extracting", "Still importing")
+        .expect("mark active import running");
+    jobs.insert("active-import", active_import)
+        .expect("insert active import");
+
+    let undelivered_export = Arc::new(DataArchiveJobHandle::new_export(
+        "undelivered-export",
+        undelivered_export_path.clone(),
+    ));
+    assert!(
+        undelivered_export
+            .try_complete_export(
+                "undelivered.zip".to_string(),
+                undelivered_export_path.clone(),
+            )
+            .expect("complete undelivered export")
+    );
+    jobs.insert("undelivered-export", undelivered_export)
+        .expect("insert undelivered export");
+
+    let service = DataArchiveService::new(
+        test_storage_maintenance(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(RecordingExecutor::default()),
+        Arc::new(RecordingFiles::default()),
+        TestReconciler::unused(),
+    );
+
+    let total_evictable = MAX_RETAINED_TERMINAL_JOBS + 12;
+    for idx in 0..total_evictable {
+        let id = format!("terminal-{idx:03}");
+        match idx % 4 {
+            0 => {
+                let job = Arc::new(DataArchiveJobHandle::new(&id, DATA_ARCHIVE_KIND_IMPORT));
+                job.mark_completed_import(vec!["alice".to_string()], "alice".to_string())
+                    .expect("complete import");
+                jobs.insert(&id, job).expect("insert completed import");
+            }
+            1 => {
+                let job = Arc::new(DataArchiveJobHandle::new_export(
+                    &id,
+                    PathBuf::from(format!("/tmp/failed-{idx}.zip")),
+                ));
+                job.mark_failed("boom").expect("mark failed");
+                jobs.insert(&id, job).expect("insert failed export");
+            }
+            2 => {
+                let job = Arc::new(DataArchiveJobHandle::new_export(
+                    &id,
+                    PathBuf::from(format!("/tmp/cancelled-{idx}.zip")),
+                ));
+                job.mark_cancelled().expect("mark cancelled");
+                jobs.insert(&id, job).expect("insert cancelled export");
+            }
+            _ => {
+                let path = PathBuf::from(format!("/tmp/disposed-{idx}.zip"));
+                let job = Arc::new(DataArchiveJobHandle::new_export(&id, path.clone()));
+                assert!(
+                    job.try_complete_export(format!("disposed-{idx}.zip"), path)
+                        .expect("complete export")
+                );
+                jobs.insert(&id, job).expect("insert export");
+                service
+                    .claim_export_artifact(&id)
+                    .expect("claim before dispose");
+                service
+                    .finish_export_delivery(&id)
+                    .expect("dispose export artifact");
+            }
+        }
+    }
+
+    assert_eq!(
+        jobs.len(),
+        MAX_RETAINED_TERMINAL_JOBS + 3,
+        "registry must retain at most MAX_RETAINED_TERMINAL_JOBS evictable jobs plus active/undelivered jobs"
+    );
+
+    // Oldest 12 evictable terminal jobs must have been evicted; newest 32 must remain.
+    for idx in 0..12 {
+        let id = format!("terminal-{idx:03}");
+        assert!(
+            matches!(service.get_status(&id), Err(DomainError::NotFound(_))),
+            "expected oldest evictable job {id} to be evicted"
+        );
+    }
+    for idx in 12..total_evictable {
+        let id = format!("terminal-{idx:03}");
+        assert!(
+            service.get_status(&id).is_ok(),
+            "expected recent evictable job {id} to be retained"
+        );
+    }
+
+    // Active and undelivered jobs must NEVER be evicted.
+    assert_eq!(
+        service
+            .get_status("active-export")
+            .expect("active export retained")
+            .state,
+        DATA_ARCHIVE_STATE_RUNNING
+    );
+    assert_eq!(
+        service
+            .get_status("active-import")
+            .expect("active import retained")
+            .state,
+        DATA_ARCHIVE_STATE_RUNNING
+    );
+    assert_eq!(
+        service
+            .get_status("undelivered-export")
+            .expect("undelivered export retained")
+            .state,
+        DATA_ARCHIVE_STATE_COMPLETED
+    );
+    let protected = jobs
+        .protected_export_artifact_paths()
+        .expect("protected paths");
+    assert!(protected.contains(&active_export_path));
+    assert!(protected.contains(&undelivered_export_path));
+
+    // Delivering the undelivered export makes it evictable with the newest sequence and prunes
+    // the oldest surviving evictable job (`terminal-012`), keeping evictable count bounded.
+    let artifact = service
+        .claim_export_artifact("undelivered-export")
+        .expect("claim undelivered export");
+    assert_eq!(artifact.archive_path, undelivered_export_path);
+    service
+        .finish_export_delivery("undelivered-export")
+        .expect("finish delivery");
+    assert_eq!(jobs.len(), MAX_RETAINED_TERMINAL_JOBS + 2);
+    assert!(matches!(
+        service.get_status("terminal-012"),
+        Err(DomainError::NotFound(_))
+    ));
+    assert_eq!(
+        service
+            .get_status("undelivered-export")
+            .expect("just-disposed export stays retained")
+            .result
+            .and_then(|r| r.artifact_state),
+        Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
+    );
+
+    // End-to-end bounded check through `start_user_backup_export` + `finish_export_delivery`.
+    let e2e_jobs = Arc::new(DataArchiveJobRegistry::new());
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let e2e_service = DataArchiveService::new(
+        Arc::new(
+            crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+                hook.clone(),
+            ),
+        ),
+        e2e_jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(UserBackupExecutor {
+            maintenance_lock: hook.lock.clone(),
+            lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
+            fail: false,
+        }),
+        Arc::new(UserBackupFiles {
+            target_output_path: PathBuf::from("/tmp/.bounded-user-backup.zip"),
+            file_name: "bounded.zip".to_string(),
+            observed_protected_paths: Mutex::new(Vec::new()),
+            cleaned_exports: Mutex::new(Vec::new()),
+        }),
+        TestReconciler::unused(),
+    );
+    let mut ids = Vec::new();
+    for _ in 0..(MAX_RETAINED_TERMINAL_JOBS + 5) {
+        let id = e2e_service
+            .start_user_backup_export("alice".to_string(), false)
+            .expect("start user backup export");
+        wait_for_job_state(&e2e_service, &id, DATA_ARCHIVE_STATE_COMPLETED).await;
+        e2e_service.claim_export_artifact(&id).expect("claim");
+        e2e_service.finish_export_delivery(&id).expect("finish");
+        ids.push(id);
+    }
+    assert_eq!(e2e_jobs.len(), MAX_RETAINED_TERMINAL_JOBS);
+    for old_id in &ids[..5] {
+        assert!(matches!(
+            e2e_service.get_status(old_id),
+            Err(DomainError::NotFound(_))
+        ));
+    }
+    for recent_id in &ids[5..] {
+        assert!(e2e_service.get_status(recent_id).is_ok());
+    }
 }

@@ -1,8 +1,8 @@
 use chrono::Utc;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::dto::data_archive_dto::{
     DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT,
@@ -12,6 +12,23 @@ use crate::dto::data_archive_dto::{
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::DataArchiveLocalMutationSummary;
+
+use super::CompletedExportArchive;
+
+pub(crate) const MAX_RETAINED_TERMINAL_JOBS: usize = 32;
+
+static TERMINAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_terminal_seq() -> u64 {
+    TERMINAL_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn is_terminal_state(state: &str) -> bool {
+    matches!(
+        state,
+        DATA_ARCHIVE_STATE_COMPLETED | DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED
+    )
+}
 
 #[derive(Default)]
 pub struct DataArchiveJobRegistry {
@@ -33,7 +50,25 @@ impl DataArchiveJobRegistry {
             .lock()
             .map_err(|_| DomainError::InternalError("Failed to lock job registry".to_string()))?;
         jobs.insert(job_id.to_string(), job);
+        Self::prune_evictable_terminal_jobs_locked(&mut jobs);
         Ok(())
+    }
+
+    pub(crate) fn remove(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(job_id);
+        }
+    }
+
+    pub(crate) fn prune_evictable_terminal_jobs(&self) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            Self::prune_evictable_terminal_jobs_locked(&mut jobs);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.jobs.lock().map(|jobs| jobs.len()).unwrap_or(0)
     }
 
     pub(crate) fn get(&self, job_id: &str) -> Result<Arc<DataArchiveJobHandle>, DomainError> {
@@ -62,6 +97,21 @@ impl DataArchiveJobRegistry {
         }
         Ok(paths)
     }
+
+    fn prune_evictable_terminal_jobs_locked(jobs: &mut HashMap<String, Arc<DataArchiveJobHandle>>) {
+        let mut evictable: Vec<(u64, String)> = jobs
+            .iter()
+            .filter_map(|(id, job)| job.evictable_terminal_seq().map(|seq| (seq, id.clone())))
+            .collect();
+        if evictable.len() <= MAX_RETAINED_TERMINAL_JOBS {
+            return;
+        }
+        evictable.sort_unstable_by_key(|(seq, _)| *seq);
+        let to_evict = evictable.len() - MAX_RETAINED_TERMINAL_JOBS;
+        for (_, job_id) in evictable.into_iter().take(to_evict) {
+            jobs.remove(&job_id);
+        }
+    }
 }
 
 impl Drop for DataArchiveJobRegistry {
@@ -74,57 +124,72 @@ impl Drop for DataArchiveJobRegistry {
     }
 }
 
+struct JobInner {
+    status: DataArchiveJobStatus,
+    export_artifact_path: Option<PathBuf>,
+    cancel_requested: bool,
+    terminal_seq: Option<u64>,
+}
+
 pub(crate) struct DataArchiveJobHandle {
-    status: Mutex<DataArchiveJobStatus>,
-    export_artifact_path: Mutex<Option<PathBuf>>,
-    cancel_requested: AtomicBool,
+    inner: Mutex<JobInner>,
+    // Lock-free mirror of `inner.cancel_requested` for hot streaming loops;
+    // written ONLY while holding `inner` (`Release`) and read via `Acquire`.
+    cancel_requested_flag: AtomicBool,
 }
 
 impl DataArchiveJobHandle {
     pub(crate) fn new(job_id: &str, kind: &str) -> Self {
-        Self {
-            status: Mutex::new(DataArchiveJobStatus {
-                job_id: job_id.to_string(),
-                kind: kind.to_string(),
-                state: DATA_ARCHIVE_STATE_PENDING.to_string(),
-                stage: "queued".to_string(),
-                progress_percent: 0.0,
-                message: "Job queued".to_string(),
-                result: None,
-                error: None,
-                local_applied: None,
-                reconcile_error: None,
-                started_at: Utc::now().to_rfc3339(),
-                finished_at: None,
-            }),
-            export_artifact_path: Mutex::new(None),
-            cancel_requested: AtomicBool::new(false),
-        }
+        Self::with_artifact_path(job_id, kind, None)
     }
 
     pub(crate) fn new_export(job_id: &str, artifact_path: PathBuf) -> Self {
+        Self::with_artifact_path(job_id, DATA_ARCHIVE_KIND_EXPORT, Some(artifact_path))
+    }
+
+    fn with_artifact_path(job_id: &str, kind: &str, export_artifact_path: Option<PathBuf>) -> Self {
         Self {
-            export_artifact_path: Mutex::new(Some(artifact_path)),
-            ..Self::new(job_id, DATA_ARCHIVE_KIND_EXPORT)
+            inner: Mutex::new(JobInner {
+                status: DataArchiveJobStatus {
+                    job_id: job_id.to_string(),
+                    kind: kind.to_string(),
+                    state: DATA_ARCHIVE_STATE_PENDING.to_string(),
+                    stage: "queued".to_string(),
+                    progress_percent: 0.0,
+                    message: "Job queued".to_string(),
+                    result: None,
+                    error: None,
+                    local_applied: None,
+                    reconcile_error: None,
+                    started_at: Utc::now().to_rfc3339(),
+                    finished_at: None,
+                },
+                export_artifact_path,
+                cancel_requested: false,
+                terminal_seq: None,
+            }),
+            cancel_requested_flag: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn snapshot(&self) -> Result<DataArchiveJobStatus, DomainError> {
-        let status = self
-            .status
-            .lock()
-            .map_err(|_| DomainError::InternalError("Failed to lock job status".to_string()))?;
-        Ok(status.clone())
+        let inner = self.lock_inner()?;
+        Ok(inner.status.clone())
     }
 
     pub(crate) fn mark_running(&self, stage: &str, message: &str) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_RUNNING.to_string();
-            status.stage = stage.to_string();
-            status.message = message.to_string();
-            status.progress_percent = status.progress_percent.clamp(0.0, 100.0);
-            status.error = None;
-        })
+        let mut inner = self.lock_inner()?;
+        if is_terminal_state(&inner.status.state) {
+            return Ok(());
+        }
+        inner.status.state = DATA_ARCHIVE_STATE_RUNNING.to_string();
+        inner.status.stage = stage.to_string();
+        if !inner.cancel_requested {
+            inner.status.message = message.to_string();
+        }
+        inner.status.progress_percent = inner.status.progress_percent.clamp(0.0, 100.0);
+        inner.status.error = None;
+        Ok(())
     }
 
     pub(crate) fn update_progress(
@@ -133,17 +198,19 @@ impl DataArchiveJobHandle {
         progress_percent: f32,
         message: &str,
     ) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            if status.state == DATA_ARCHIVE_STATE_PENDING {
-                status.state = DATA_ARCHIVE_STATE_RUNNING.to_string();
-            }
-            if status.state != DATA_ARCHIVE_STATE_RUNNING {
-                return;
-            }
-            status.stage = stage.to_string();
-            status.progress_percent = progress_percent.clamp(0.0, 100.0);
-            status.message = message.to_string();
-        })
+        let mut inner = self.lock_inner()?;
+        if inner.status.state == DATA_ARCHIVE_STATE_PENDING {
+            inner.status.state = DATA_ARCHIVE_STATE_RUNNING.to_string();
+        }
+        if inner.status.state != DATA_ARCHIVE_STATE_RUNNING {
+            return Ok(());
+        }
+        inner.status.stage = stage.to_string();
+        inner.status.progress_percent = progress_percent.clamp(0.0, 100.0);
+        if !inner.cancel_requested {
+            inner.status.message = message.to_string();
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_completed_import(
@@ -151,60 +218,82 @@ impl DataArchiveJobHandle {
         source_users: Vec<String>,
         target_user: String,
     ) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_COMPLETED.to_string();
-            status.stage = "completed".to_string();
-            status.progress_percent = 100.0;
-            status.message = "Import completed".to_string();
-            status.result = Some(DataArchiveJobResult {
-                source_users,
-                target_user: Some(target_user),
-                file_name: None,
-                archive_path: None,
-                artifact_state: None,
-            });
-            status.error = None;
-            status.local_applied = None;
-            status.reconcile_error = None;
-            status.finished_at = Some(Utc::now().to_rfc3339());
-        })
+        let mut inner = self.lock_inner()?;
+        if is_terminal_state(&inner.status.state) {
+            return Ok(());
+        }
+        inner.export_artifact_path = None;
+        inner.status.state = DATA_ARCHIVE_STATE_COMPLETED.to_string();
+        inner.status.stage = "completed".to_string();
+        inner.status.progress_percent = 100.0;
+        inner.status.message = "Import completed".to_string();
+        inner.status.result = Some(DataArchiveJobResult {
+            source_users,
+            target_user: Some(target_user),
+            file_name: None,
+            archive_path: None,
+            artifact_state: None,
+        });
+        inner.status.error = None;
+        inner.status.local_applied = None;
+        inner.status.reconcile_error = None;
+        inner.status.finished_at = Some(Utc::now().to_rfc3339());
+        inner.terminal_seq = Some(next_terminal_seq());
+        Ok(())
     }
 
-    pub(crate) fn mark_completed_export(
+    /// Atomically arbitrates export completion against cancellation under the single job lock.
+    /// Returns `Ok(true)` if published as permanently `COMPLETED + AVAILABLE`, or `Ok(false)` if
+    /// cancelled (leaving the caller as sole owner of `archive_path` for cleanup).
+    pub(crate) fn try_complete_export(
         &self,
         file_name: String,
         archive_path: PathBuf,
-    ) -> Result<(), DomainError> {
-        self.set_export_artifact_path(archive_path.clone())?;
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_COMPLETED.to_string();
-            status.stage = "completed".to_string();
-            status.progress_percent = 100.0;
-            status.message = "Export completed".to_string();
-            status.result = Some(DataArchiveJobResult {
-                source_users: Vec::new(),
-                target_user: None,
-                file_name: Some(file_name),
-                archive_path: Some(archive_path.to_string_lossy().to_string()),
-                artifact_state: Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE.to_string()),
-            });
-            status.error = None;
-            status.local_applied = None;
-            status.reconcile_error = None;
-            status.finished_at = Some(Utc::now().to_rfc3339());
-        })
+    ) -> Result<bool, DomainError> {
+        let mut inner = self.lock_inner()?;
+        if inner.cancel_requested || inner.status.state == DATA_ARCHIVE_STATE_CANCELLED {
+            apply_cancelled_locked(&mut inner);
+            return Ok(false);
+        }
+        if is_terminal_state(&inner.status.state) {
+            return Ok(false);
+        }
+        inner.export_artifact_path = Some(archive_path.clone());
+        inner.status.state = DATA_ARCHIVE_STATE_COMPLETED.to_string();
+        inner.status.stage = "completed".to_string();
+        inner.status.progress_percent = 100.0;
+        inner.status.message = "Export completed".to_string();
+        inner.status.result = Some(DataArchiveJobResult {
+            source_users: Vec::new(),
+            target_user: None,
+            file_name: Some(file_name),
+            archive_path: Some(archive_path.to_string_lossy().to_string()),
+            artifact_state: Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE.to_string()),
+        });
+        inner.status.error = None;
+        inner.status.local_applied = None;
+        inner.status.reconcile_error = None;
+        inner.status.finished_at = Some(Utc::now().to_rfc3339());
+        inner.terminal_seq = Some(next_terminal_seq());
+        Ok(true)
     }
 
     pub(crate) fn mark_failed(&self, error_message: &str) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_FAILED.to_string();
-            status.stage = "failed".to_string();
-            status.message = "Job failed".to_string();
-            status.error = Some(error_message.to_string());
-            status.local_applied = None;
-            status.reconcile_error = None;
-            status.finished_at = Some(Utc::now().to_rfc3339());
-        })
+        let mut inner = self.lock_inner()?;
+        if is_terminal_state(&inner.status.state) {
+            return Ok(());
+        }
+        inner.export_artifact_path = None;
+        inner.status.state = DATA_ARCHIVE_STATE_FAILED.to_string();
+        inner.status.stage = "failed".to_string();
+        inner.status.message = "Job failed".to_string();
+        inner.status.result = None;
+        inner.status.error = Some(error_message.to_string());
+        inner.status.local_applied = None;
+        inner.status.reconcile_error = None;
+        inner.status.finished_at = Some(Utc::now().to_rfc3339());
+        inner.terminal_seq = Some(next_terminal_seq());
+        Ok(())
     }
 
     pub(crate) fn mark_failed_after_local_mutation(
@@ -213,26 +302,30 @@ impl DataArchiveJobHandle {
         local_applied: DataArchiveLocalMutationSummary,
         reconcile_error: Option<String>,
     ) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_FAILED.to_string();
-            status.stage = "failed".to_string();
-            status.message = "Job failed".to_string();
-            status.error = Some(error_message.to_string());
-            status.local_applied = Some(local_applied.into());
-            status.reconcile_error = reconcile_error;
-            status.finished_at = Some(Utc::now().to_rfc3339());
-        })
+        let mut inner = self.lock_inner()?;
+        if is_terminal_state(&inner.status.state) {
+            return Ok(());
+        }
+        inner.export_artifact_path = None;
+        inner.status.state = DATA_ARCHIVE_STATE_FAILED.to_string();
+        inner.status.stage = "failed".to_string();
+        inner.status.message = "Job failed".to_string();
+        inner.status.result = None;
+        inner.status.error = Some(error_message.to_string());
+        inner.status.local_applied = Some(local_applied.into());
+        inner.status.reconcile_error = reconcile_error;
+        inner.status.finished_at = Some(Utc::now().to_rfc3339());
+        inner.terminal_seq = Some(next_terminal_seq());
+        Ok(())
     }
 
     pub(crate) fn mark_cancelled(&self) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_CANCELLED.to_string();
-            status.stage = "cancelled".to_string();
-            status.message = "Job cancelled".to_string();
-            status.local_applied = None;
-            status.reconcile_error = None;
-            status.finished_at = Some(Utc::now().to_rfc3339());
-        })
+        let mut inner = self.lock_inner()?;
+        if is_terminal_state(&inner.status.state) {
+            return Ok(());
+        }
+        apply_cancelled_locked(&mut inner);
+        Ok(())
     }
 
     pub(crate) fn mark_cancelled_after_local_mutation(
@@ -240,97 +333,180 @@ impl DataArchiveJobHandle {
         local_applied: DataArchiveLocalMutationSummary,
         reconcile_error: Option<String>,
     ) -> Result<(), DomainError> {
-        self.update_status(|status| {
-            status.state = DATA_ARCHIVE_STATE_CANCELLED.to_string();
-            status.stage = "cancelled".to_string();
-            status.message = "Job cancelled".to_string();
-            status.local_applied = Some(local_applied.into());
-            status.reconcile_error = reconcile_error;
-            status.finished_at = Some(Utc::now().to_rfc3339());
-        })
+        let mut inner = self.lock_inner()?;
+        if is_terminal_state(&inner.status.state) {
+            return Ok(());
+        }
+        inner.export_artifact_path = None;
+        inner.status.state = DATA_ARCHIVE_STATE_CANCELLED.to_string();
+        inner.status.stage = "cancelled".to_string();
+        inner.status.message = "Job cancelled".to_string();
+        inner.status.result = None;
+        inner.status.error = None;
+        inner.status.local_applied = Some(local_applied.into());
+        inner.status.reconcile_error = reconcile_error;
+        inner.status.finished_at = Some(Utc::now().to_rfc3339());
+        inner.terminal_seq = Some(next_terminal_seq());
+        Ok(())
     }
 
     pub(crate) fn mark_export_artifact_disposed(&self) -> Result<(), DomainError> {
-        self.clear_export_artifact_path()?;
-        self.update_status(|status| {
-            if let Some(result) = status.result.as_mut() {
-                result.artifact_state = Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string());
+        let mut inner = self.lock_inner()?;
+        inner.export_artifact_path = None;
+        if let Some(result) = inner.status.result.as_mut()
+            && result.artifact_state.as_deref() != Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
+        {
+            result.artifact_state = Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string());
+            inner.terminal_seq = Some(next_terminal_seq());
+        }
+        Ok(())
+    }
+
+    pub(super) fn claim_export_artifact(
+        &self,
+        job_id: &str,
+    ) -> Result<CompletedExportArchive, DomainError> {
+        let mut inner = self.lock_inner()?;
+        if inner.status.kind != DATA_ARCHIVE_KIND_EXPORT
+            || inner.status.state != DATA_ARCHIVE_STATE_COMPLETED
+        {
+            return Err(DomainError::InvalidData(format!(
+                "Export job is not completed: {job_id}"
+            )));
+        }
+        let result = inner.status.result.as_ref().ok_or_else(|| {
+            DomainError::InvalidData(format!("Export job has no result: {job_id}"))
+        })?;
+        match result.artifact_state.as_deref() {
+            Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE) => {}
+            Some(DATA_ARCHIVE_ARTIFACT_DISPOSED) => {
+                return Err(DomainError::InvalidData(format!(
+                    "Export archive has already been handled: {job_id}"
+                )));
             }
+            state => {
+                return Err(DomainError::InvalidData(format!(
+                    "Invalid export artifact state for {job_id}: {state:?}"
+                )));
+            }
+        }
+        let file_name = result.file_name.clone().ok_or_else(|| {
+            DomainError::InvalidData(format!("Export job has no file name: {job_id}"))
+        })?;
+        let archive_path = inner.export_artifact_path.take().ok_or_else(|| {
+            DomainError::InvalidData(format!("Export archive is already being handled: {job_id}"))
+        })?;
+        Ok(CompletedExportArchive {
+            archive_path,
+            file_name,
         })
     }
 
+    /// Atomically cancels an active job OR claims and disposes an already-completed export
+    /// artifact for drop cleanup under the single job lock.
+    pub(super) fn cancel_or_claim_completed_artifact(&self) -> Option<PathBuf> {
+        let mut inner = self.inner.lock().ok()?;
+        match inner.status.state.as_str() {
+            DATA_ARCHIVE_STATE_PENDING | DATA_ARCHIVE_STATE_RUNNING => {
+                inner.cancel_requested = true;
+                self.cancel_requested_flag.store(true, Ordering::Release);
+                inner.status.message = "Cancellation requested".to_string();
+                None
+            }
+            DATA_ARCHIVE_STATE_COMPLETED => {
+                let claimed = inner.export_artifact_path.take();
+                if let Some(result) = inner.status.result.as_mut()
+                    && result.artifact_state.as_deref() != Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
+                {
+                    result.artifact_state = Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string());
+                    inner.terminal_seq = Some(next_terminal_seq());
+                }
+                claimed
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn protected_export_artifact_path(&self) -> Result<Option<PathBuf>, DomainError> {
-        let status = self.snapshot()?;
-        if status.kind != DATA_ARCHIVE_KIND_EXPORT
-            || status.state == DATA_ARCHIVE_STATE_FAILED
-            || status.state == DATA_ARCHIVE_STATE_CANCELLED
+        let inner = self.lock_inner()?;
+        if inner.status.kind != DATA_ARCHIVE_KIND_EXPORT
+            || inner.status.state == DATA_ARCHIVE_STATE_FAILED
+            || inner.status.state == DATA_ARCHIVE_STATE_CANCELLED
         {
             return Ok(None);
         }
 
-        if let Some(result) = status.result.as_ref() {
-            let artifact_state = result.artifact_state.as_deref();
-            if matches!(artifact_state, Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)) {
+        if let Some(result) = inner.status.result.as_ref() {
+            if matches!(
+                result.artifact_state.as_deref(),
+                Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
+            ) {
                 return Ok(None);
             }
-            if status.state == DATA_ARCHIVE_STATE_COMPLETED {
+            if inner.status.state == DATA_ARCHIVE_STATE_COMPLETED {
                 return Ok(result.archive_path.as_ref().map(PathBuf::from));
             }
         }
 
-        let path = self.export_artifact_path.lock().map_err(|_| {
-            DomainError::InternalError("Failed to lock export artifact path".to_string())
-        })?;
-        Ok(path.clone())
-    }
-
-    fn set_export_artifact_path(&self, artifact_path: PathBuf) -> Result<(), DomainError> {
-        let mut path = self.export_artifact_path.lock().map_err(|_| {
-            DomainError::InternalError("Failed to lock export artifact path".to_string())
-        })?;
-        *path = Some(artifact_path);
-        Ok(())
-    }
-
-    pub(super) fn claim_export_artifact_path(&self) -> Result<Option<PathBuf>, DomainError> {
-        let mut path = self.export_artifact_path.lock().map_err(|_| {
-            DomainError::InternalError("Failed to lock export artifact path".to_string())
-        })?;
-        Ok(path.take())
-    }
-
-    pub(crate) fn clear_export_artifact_path(&self) -> Result<(), DomainError> {
-        let mut path = self.export_artifact_path.lock().map_err(|_| {
-            DomainError::InternalError("Failed to lock export artifact path".to_string())
-        })?;
-        *path = None;
-        Ok(())
+        Ok(inner.export_artifact_path.clone())
     }
 
     pub(crate) fn request_cancel(&self) {
-        self.cancel_requested.store(true, Ordering::Relaxed);
-        let _ = self.update_status(|status| {
-            if status.state == DATA_ARCHIVE_STATE_PENDING
-                || status.state == DATA_ARCHIVE_STATE_RUNNING
-            {
-                status.message = "Cancellation requested".to_string();
+        if let Ok(mut inner) = self.inner.lock() {
+            if is_terminal_state(&inner.status.state) {
+                return;
             }
-        });
+            inner.cancel_requested = true;
+            self.cancel_requested_flag.store(true, Ordering::Release);
+            inner.status.message = "Cancellation requested".to_string();
+        }
     }
 
     pub(crate) fn is_cancel_requested(&self) -> bool {
-        self.cancel_requested.load(Ordering::Relaxed)
+        self.cancel_requested_flag.load(Ordering::Acquire)
     }
 
-    fn update_status(
-        &self,
-        update: impl FnOnce(&mut DataArchiveJobStatus),
-    ) -> Result<(), DomainError> {
-        let mut status = self
-            .status
-            .lock()
-            .map_err(|_| DomainError::InternalError("Failed to lock job status".to_string()))?;
-        update(&mut status);
-        Ok(())
+    fn evictable_terminal_seq(&self) -> Option<u64> {
+        let inner = self.inner.lock().ok()?;
+        let seq = inner.terminal_seq?;
+        match inner.status.state.as_str() {
+            DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED => Some(seq),
+            DATA_ARCHIVE_STATE_COMPLETED => {
+                if inner.status.kind == DATA_ARCHIVE_KIND_EXPORT {
+                    let is_disposed = inner
+                        .status
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.artifact_state.as_deref())
+                        == Some(DATA_ARCHIVE_ARTIFACT_DISPOSED);
+                    is_disposed.then_some(seq)
+                } else {
+                    Some(seq)
+                }
+            }
+            _ => None,
+        }
     }
+
+    fn lock_inner(&self) -> Result<MutexGuard<'_, JobInner>, DomainError> {
+        self.inner
+            .lock()
+            .map_err(|_| DomainError::InternalError("Failed to lock job status".to_string()))
+    }
+}
+
+fn apply_cancelled_locked(inner: &mut JobInner) {
+    inner.export_artifact_path = None;
+    inner.status.state = DATA_ARCHIVE_STATE_CANCELLED.to_string();
+    inner.status.stage = "cancelled".to_string();
+    inner.status.message = "Job cancelled".to_string();
+    inner.status.result = None;
+    inner.status.error = None;
+    inner.status.local_applied = None;
+    inner.status.reconcile_error = None;
+    inner
+        .status
+        .finished_at
+        .get_or_insert_with(|| Utc::now().to_rfc3339());
+    inner.terminal_seq.get_or_insert_with(next_terminal_seq);
 }

@@ -5,8 +5,12 @@ import { setActiveHostContext } from '../src/tauri/main/context/runtime-context.
 import { createHostInvokePolicies } from '../src/tauri/main/kernel/invokes/invoke-policies.js';
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
 import {
+    cancelDataArchiveJob,
     exportUserBackupArchive,
+    getDataArchiveJobStatus,
+    saveExportDataArchive,
     startExportDataArchive,
+    startExportUserBackupArchive,
 } from '../src/scripts/tauri/ipc/archive-export-ipc.js';
 import { readSecretsState } from '../src/scripts/tauri/ipc/settings-ipc.js';
 import {
@@ -131,4 +135,78 @@ test('archive-export IPC validates user backup handles and forwards archive expo
         () => startExportDataArchive(async () => '   '),
         /Export job id is missing/,
     );
+});
+
+test('archive-export IPC supports cancellable user backup job lifecycle wrappers', async () => {
+    const calls = [];
+    const invokeFn = async (command, args) => {
+        calls.push({ command, args });
+        if (command === 'start_export_user_backup_archive') {
+            return { job_id: '  backup-job-7  ', includes_secrets: args.handle === 'admin' };
+        }
+        if (command === 'get_data_archive_job_status') {
+            return { job_id: args.job_id, state: 'running', stage: 'archiving', progress_percent: 42.5, message: 'Packing' };
+        }
+        if (command === 'cancel_data_archive_job') {
+            return undefined;
+        }
+        if (command === 'save_export_data_archive') {
+            return { delivered: args.job_id === 'backup-job-7' };
+        }
+        throw new Error(`Unexpected command: ${command}`);
+    };
+
+    await assert.rejects(
+        () => startExportUserBackupArchive('   ', invokeFn),
+        (err) => err?.status === 400 && /handle is required/i.test(err?.message),
+    );
+    await assert.rejects(
+        () => getDataArchiveJobStatus('   ', invokeFn),
+        (err) => err?.status === 400 && /job id is required/i.test(err?.message),
+    );
+    await assert.rejects(
+        () => cancelDataArchiveJob('', invokeFn),
+        (err) => err?.status === 400 && /job id is required/i.test(err?.message),
+    );
+    await assert.rejects(
+        () => saveExportDataArchive('   ', invokeFn),
+        (err) => err?.status === 400 && /job id is required/i.test(err?.message),
+    );
+    assert.deepEqual(calls, []);
+
+    const startedNoSecrets = await startExportUserBackupArchive('  default-user  ', invokeFn);
+    assert.deepEqual(startedNoSecrets, { job_id: 'backup-job-7', includes_secrets: false });
+    assert.deepEqual(calls[0], { command: 'start_export_user_backup_archive', args: { handle: 'default-user' } });
+
+    const startedWithSecrets = await startExportUserBackupArchive(' admin ', invokeFn);
+    assert.deepEqual(startedWithSecrets, { job_id: 'backup-job-7', includes_secrets: true });
+    assert.deepEqual(calls[1], { command: 'start_export_user_backup_archive', args: { handle: 'admin' } });
+
+    await assert.rejects(
+        () => startExportUserBackupArchive('default-user', async () => ({ job_id: '   ', includes_secrets: false })),
+        /User backup export job id is missing/,
+    );
+
+    const status = await getDataArchiveJobStatus('  backup-job-7  ', invokeFn);
+    assert.deepEqual(status, {
+        job_id: 'backup-job-7',
+        state: 'running',
+        stage: 'archiving',
+        progress_percent: 42.5,
+        message: 'Packing',
+    });
+    assert.deepEqual(calls[2], { command: 'get_data_archive_job_status', args: { job_id: 'backup-job-7' } });
+
+    assert.deepEqual(await getDataArchiveJobStatus('backup-job-7', async () => null), {});
+
+    await cancelDataArchiveJob('  backup-job-7  ', invokeFn);
+    assert.deepEqual(calls[3], { command: 'cancel_data_archive_job', args: { job_id: 'backup-job-7' } });
+
+    const delivered = await saveExportDataArchive('  backup-job-7  ', invokeFn);
+    assert.deepEqual(delivered, { delivered: true });
+    assert.deepEqual(calls[4], { command: 'save_export_data_archive', args: { job_id: 'backup-job-7' } });
+
+    const notDelivered = await saveExportDataArchive('other-job', invokeFn);
+    assert.deepEqual(notDelivered, { delivered: false });
+    assert.deepEqual(calls[5], { command: 'save_export_data_archive', args: { job_id: 'other-job' } });
 });

@@ -1,8 +1,13 @@
-import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
+import { Popup, POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { renderTemplateAsync } from './templates.js';
 import { humanFileSize } from './utils.js';
 import { extractErrorText } from './util/command-error-utils.js';
-import { exportUserBackupArchive } from './tauri/ipc/archive-export-ipc.js';
+import {
+    cancelDataArchiveJob,
+    getDataArchiveJobStatus,
+    saveExportDataArchive,
+    startExportUserBackupArchive,
+} from './tauri/ipc/archive-export-ipc.js';
 import {
     getSettingsSnapshots,
     loadSettingsSnapshot,
@@ -42,23 +47,147 @@ export function getCurrentUserHandle() {
     return currentUser?.handle || 'default-user';
 }
 
+const USER_BACKUP_POLL_INTERVAL_MS = 250;
+const TERMINAL_JOB_STATES = new Set(['completed', 'failed', 'cancelled']);
+
+function formatBackupJobStatus(status) {
+    const stage = String(status?.stage || '').trim();
+    const message = String(status?.message || '').trim();
+    const progress = Number(status?.progress_percent);
+
+    const parts = [];
+    if (stage) {
+        parts.push(stage);
+    }
+    if (Number.isFinite(progress)) {
+        parts.push(`${progress.toFixed(1)}%`);
+    }
+    if (message) {
+        parts.push(message);
+    }
+
+    return parts.join(' | ');
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function closeProgressPopup(popup, popupPromise) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (!popup.dlg.isConnected || popup.dlg.hasAttribute('closing')) {
+            break;
+        }
+        const closeResult = await popup.complete(POPUP_RESULT.AFFIRMATIVE);
+        if (closeResult !== undefined || !popup.dlg.isConnected || popup.dlg.hasAttribute('closing')) {
+            break;
+        }
+        await Promise.resolve();
+    }
+    if (!popup.dlg.isConnected || popup.dlg.hasAttribute('closing')) {
+        await popupPromise;
+    }
+}
+
 /**
- * Backup user data via host archive-export IPC.
+ * Backup user data via host archive-export job IPC.
  * @param {string} [handle]
  * @param {function} [callback]
  * @returns {Promise<void>}
  */
 export async function backupUserData(handle = getCurrentUserHandle(), callback = () => {}) {
     try {
-        toastr.info('Please wait while the backup is prepared.', 'Backup Requested');
-        const payload = await exportUserBackupArchive(handle);
+        const { job_id: jobId, includes_secrets: includesSecrets } = await startExportUserBackupArchive(handle);
 
-        if (payload?.includes_secrets === false) {
-            toastr.warning('The backup will not include secrets because Allow Keys Exposure is disabled in TauriTavern Settings.', 'Secrets Not Included');
+        const content = document.createElement('div');
+        const heading = document.createElement('h3');
+        heading.textContent = 'Preparing User Backup';
+        const statusElement = document.createElement('p');
+        statusElement.setAttribute('role', 'status');
+        statusElement.setAttribute('aria-live', 'polite');
+        statusElement.textContent = 'Preparing backup...';
+        content.append(heading, statusElement);
+
+        let jobFinished = false;
+        let cancelRequested = false;
+        let lastStatusText = statusElement.textContent;
+
+        const popup = new Popup(content, POPUP_TYPE.TEXT, '', {
+            label: heading,
+            okButton: false,
+            cancelButton: 'Cancel',
+            allowEscapeClose: true,
+            onClosing: (currentPopup) => {
+                if (jobFinished) {
+                    return true;
+                }
+                if (
+                    (currentPopup.result === POPUP_RESULT.NEGATIVE || currentPopup.result === POPUP_RESULT.CANCELLED)
+                    && !cancelRequested
+                ) {
+                    cancelRequested = true;
+                    currentPopup.cancelButton.disabled = true;
+                    statusElement.textContent = 'Cancellation requested...';
+                    void cancelDataArchiveJob(jobId).catch((cancelError) => {
+                        if (jobFinished) {
+                            return;
+                        }
+                        cancelRequested = false;
+                        currentPopup.cancelButton.disabled = false;
+                        statusElement.textContent = lastStatusText;
+                        toastr.error(
+                            extractErrorText(cancelError) || 'Unknown error',
+                            'Failed to cancel backup',
+                        );
+                    });
+                }
+                return false;
+            },
+        });
+
+        const popupPromise = popup.show().catch(() => {});
+        let finalStatus = null;
+
+        try {
+            while (true) {
+                const status = await getDataArchiveJobStatus(jobId);
+                const formattedStatus = formatBackupJobStatus(status);
+                if (formattedStatus) {
+                    lastStatusText = formattedStatus;
+                    if (!cancelRequested) {
+                        statusElement.textContent = formattedStatus;
+                    }
+                }
+
+                if (TERMINAL_JOB_STATES.has(status?.state)) {
+                    finalStatus = status;
+                    break;
+                }
+
+                await sleep(USER_BACKUP_POLL_INTERVAL_MS);
+            }
+        } finally {
+            jobFinished = true;
+            await closeProgressPopup(popup, popupPromise);
         }
-        if (payload?.delivered) {
-            toastr.success('User backup exported.', 'Backup Complete');
+
+        if (finalStatus?.state === 'completed') {
+            const saveResult = await saveExportDataArchive(jobId);
+            if (includesSecrets === false) {
+                toastr.warning('The backup will not include secrets because Allow Keys Exposure is disabled in TauriTavern Settings.', 'Secrets Not Included');
+            }
+            if (saveResult?.delivered) {
+                toastr.success('User backup exported.', 'Backup Complete');
+            }
+            return;
         }
+
+        if (finalStatus?.state === 'cancelled') {
+            toastr.info('User backup cancelled.', 'Backup Cancelled');
+            return;
+        }
+
+        throw new Error(finalStatus?.error || 'Unknown error');
     } catch (error) {
         const errorMessage = extractErrorText(error) || 'Unknown error';
         toastr.error(errorMessage, 'Failed to backup user data');

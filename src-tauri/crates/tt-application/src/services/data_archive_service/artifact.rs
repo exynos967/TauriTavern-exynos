@@ -2,15 +2,12 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::dto::data_archive_dto::{
-    DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT,
-    DATA_ARCHIVE_STATE_COMPLETED, UserBackupArchiveResult,
-};
+use crate::dto::data_archive_dto::UserBackupArchiveResult;
 use tt_domain::errors::DomainError;
 
 use super::{
     CompletedExportArchive, DataArchiveFileGateway, DataArchiveJobHandle, DataArchiveService,
-    run_blocking,
+    RegistryRetention, run_blocking,
 };
 
 struct CancelJobOnDrop {
@@ -38,15 +35,7 @@ impl Drop for CancelJobOnDrop {
         if !self.armed {
             return;
         }
-        self.job.request_cancel();
-        // If the export finished and published `COMPLETED` right before the caller dropped the
-        // future, claim and dispose the newly created artifact so neither the file nor its
-        // protected registry path leaks.
-        if let Ok(status) = self.job.snapshot()
-            && status.state == DATA_ARCHIVE_STATE_COMPLETED
-            && let Ok(Some(completed_path)) = self.job.claim_export_artifact_path()
-        {
-            let _ = self.job.mark_export_artifact_disposed();
+        if let Some(completed_path) = self.job.cancel_or_claim_completed_artifact() {
             let _ = self.files.cleanup_export(&completed_path);
         }
     }
@@ -58,44 +47,14 @@ impl DataArchiveService {
         &self,
         job_id: &str,
     ) -> Result<CompletedExportArchive, DomainError> {
-        let job = self.jobs.get(job_id)?;
-        let status = job.snapshot()?;
-        if status.kind != DATA_ARCHIVE_KIND_EXPORT || status.state != DATA_ARCHIVE_STATE_COMPLETED {
-            return Err(DomainError::InvalidData(format!(
-                "Export job is not completed: {job_id}"
-            )));
-        }
-        let result = status.result.ok_or_else(|| {
-            DomainError::InvalidData(format!("Export job has no result: {job_id}"))
-        })?;
-        match result.artifact_state.as_deref() {
-            Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE) => {}
-            Some(DATA_ARCHIVE_ARTIFACT_DISPOSED) => {
-                return Err(DomainError::InvalidData(format!(
-                    "Export archive has already been handled: {job_id}"
-                )));
-            }
-            state => {
-                return Err(DomainError::InvalidData(format!(
-                    "Invalid export artifact state for {job_id}: {state:?}"
-                )));
-            }
-        }
-        let file_name = result.file_name.ok_or_else(|| {
-            DomainError::InvalidData(format!("Export job has no file name: {job_id}"))
-        })?;
-        let archive_path = job.claim_export_artifact_path()?.ok_or_else(|| {
-            DomainError::InvalidData(format!("Export archive is already being handled: {job_id}"))
-        })?;
-        Ok(CompletedExportArchive {
-            archive_path,
-            file_name,
-        })
+        self.jobs.get(job_id)?.claim_export_artifact(job_id)
     }
 
     /// Delivery consumes an artifact on success, cancellation, and failure alike.
     pub fn finish_export_delivery(&self, job_id: &str) -> Result<(), DomainError> {
-        self.jobs.get(job_id)?.mark_export_artifact_disposed()
+        self.jobs.get(job_id)?.mark_export_artifact_disposed()?;
+        self.jobs.prune_evictable_terminal_jobs();
+        Ok(())
     }
 
     pub async fn export_user_backup(
@@ -113,7 +72,8 @@ impl DataArchiveService {
         .await?;
 
         let job_id = Uuid::new_v4().simple().to_string();
-        let spawned = self.spawn_user_backup_export_job(job_id, target)?;
+        let spawned =
+            self.spawn_user_backup_export_job(job_id, target, RegistryRetention::RemoveOnFinish)?;
         let mut cancel_on_drop = CancelJobOnDrop::new(spawned.job.clone(), self.files.clone());
 
         let result = spawned.task_handle.await;
@@ -132,7 +92,6 @@ impl DataArchiveService {
                 let _ = spawned
                     .job
                     .mark_failed(&format!("User backup export task join error: {error}"));
-                let _ = spawned.job.clear_export_artifact_path();
                 Err(DomainError::InternalError(format!(
                     "User backup export task join error: {error}"
                 )))

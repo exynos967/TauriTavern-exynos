@@ -135,6 +135,43 @@ pub async fn save_export_data_archive(
 }
 
 #[derive(Serialize)]
+pub struct StartUserBackupExportResult {
+    job_id: String,
+    includes_secrets: bool,
+}
+
+#[tauri::command]
+pub async fn start_export_user_backup_archive(
+    app_state: State<'_, Arc<AppState>>,
+    handle: String,
+) -> Result<StartUserBackupExportResult, CommandError> {
+    let includes_secrets = app_state
+        .services
+        .library
+        .secret_service
+        .read_settings()
+        .allow_keys_exposure;
+    log_command(format!(
+        "start_export_user_backup_archive {handle} includes_secrets={includes_secrets}"
+    ));
+    let service = app_state.services.sync.data_archive_service.clone();
+    let job_id = tauri::async_runtime::spawn_blocking(move || {
+        service.start_user_backup_export(handle, includes_secrets)
+    })
+    .await
+    .map_err(|error| {
+        CommandError::InternalServerError(format!(
+            "User backup export startup task failed: {error}"
+        ))
+    })?
+    .map_err(map_command_error("Failed to start user backup export"))?;
+    Ok(StartUserBackupExportResult {
+        job_id,
+        includes_secrets,
+    })
+}
+
+#[derive(Serialize)]
 pub struct UserBackupResult {
     #[serde(flatten)]
     delivery: DeliveryResult,

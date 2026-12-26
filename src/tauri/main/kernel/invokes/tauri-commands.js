@@ -184,6 +184,7 @@ export {};
  *   | 'register_sandbox_document'
  *   | 'revoke_sandbox_document'
  *   | 'start_export_data_archive'
+ *   | 'start_export_user_backup_archive'
  *   | 'import_data_archive_from_picker'
  *   | 'switch_extension_branch'
  *   | 'pick_import_files'

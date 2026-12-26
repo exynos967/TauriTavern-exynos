@@ -1386,8 +1386,8 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     use tt_adapter_storage_core::sqlite::rusqlite::params;
     use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
     use tt_application::dto::data_archive_dto::{
-        DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED,
-        DATA_ARCHIVE_STATE_RUNNING,
+        DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_STATE_CANCELLED,
+        DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED, DATA_ARCHIVE_STATE_RUNNING,
     };
     use tt_application::services::data_archive_service::{
         DataArchiveJobRegistry, DataArchiveService,
@@ -1768,7 +1768,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
             writing_started: Mutex::new(Some(drop_started_tx)),
             observed_cancelled: Arc::clone(&drop_observed),
         }),
-        gateway,
+        gateway.clone(),
         Arc::new(NoopReconciler),
     );
 
@@ -1807,4 +1807,43 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
         !drop_output.exists(),
         "partial ZIP must be removed when export_user_backup future is dropped"
     );
+
+    // 4. Late `cancel(&job_id)` AFTER `start_user_backup_export` completes must never revoke
+    //    `COMPLETED + AVAILABLE` or delete the delivered ZIP artifact.
+    let completed_output = temp.path().join("completed-late-cancel.zip");
+    *gateway.output_path.lock().unwrap() = completed_output.clone();
+    let completed_job_id = service
+        .start_user_backup_export("default-user".to_string(), false)
+        .expect("start completing user backup export");
+    wait_terminal(
+        service.clone(),
+        completed_job_id.clone(),
+        DATA_ARCHIVE_STATE_COMPLETED,
+    )
+    .await;
+    service
+        .cancel(&completed_job_id)
+        .expect("late cancel on completed job is a no-op");
+    let after_late_cancel = service
+        .get_status(&completed_job_id)
+        .expect("completed job status");
+    assert_eq!(after_late_cancel.state, DATA_ARCHIVE_STATE_COMPLETED);
+    assert_eq!(
+        after_late_cancel
+            .result
+            .as_ref()
+            .and_then(|r| r.artifact_state.as_deref()),
+        Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE)
+    );
+    assert!(
+        completed_output.exists(),
+        "late cancel must not remove completed ZIP"
+    );
+    let claimed = service
+        .claim_export_artifact(&completed_job_id)
+        .expect("claim after late cancel");
+    assert_eq!(claimed.archive_path, completed_output);
+    service
+        .finish_export_delivery(&completed_job_id)
+        .expect("finish delivery");
 }

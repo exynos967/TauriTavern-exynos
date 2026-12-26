@@ -24,7 +24,11 @@ import {
     digestSettingsSections,
     partitionSettingsIntoSections,
 } from '../src/scripts/tauri/setting/settings-sections.js';
-import { exportUserBackupArchive, startExportDataArchive } from '../src/scripts/tauri/ipc/archive-export-ipc.js';
+import {
+    exportUserBackupArchive,
+    startExportDataArchive,
+    startExportUserBackupArchive,
+} from '../src/scripts/tauri/ipc/archive-export-ipc.js';
 import { createLifecycleFlushService, TAURI_GRACEFUL_EXIT_EVENT } from '../src/tauri/main/services/lifecycle/lifecycle-flush-service.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
@@ -1083,14 +1087,19 @@ test('C2-R1-09 (Frontend): failed global variable saves retain dirty keys for re
         await exitHandler();
         assert.equal(windowDestroyed, false, 'failing global-variable flush must keep app open on exit');
 
-        // 3. `exportUserBackupArchive` and `startExportDataArchive` MUST block while flush fails!
+        // 3. `exportUserBackupArchive`, `startExportUserBackupArchive`, and `startExportDataArchive` MUST block while flush fails!
         const invokedArchiveCommands = [];
         const mockArchiveInvoke = async (command) => {
             invokedArchiveCommands.push(command);
-            return command === 'start_export_data_archive' ? 'job-1' : { delivered: true, includes_secrets: false };
+            if (command === 'start_export_data_archive') return 'job-1';
+            if (command === 'start_export_user_backup_archive') {
+                return { job_id: 'user-backup-job-1', includes_secrets: true };
+            }
+            return { delivered: true, includes_secrets: false };
         };
 
         await assert.rejects(() => exportUserBackupArchive('default-user', mockArchiveInvoke), /SQLite busy/);
+        await assert.rejects(() => startExportUserBackupArchive('default-user', mockArchiveInvoke), /SQLite busy/);
         await assert.rejects(() => startExportDataArchive(mockArchiveInvoke), /SQLite busy/);
         assert.deepEqual(invokedArchiveCommands, [], 'backup/export IPC must NOT run when flush fails');
 
@@ -1110,6 +1119,18 @@ test('C2-R1-09 (Frontend): failed global variable saves retain dirty keys for re
         assert.deepEqual(serverGlobals, { a: 2, exportedKey: 'ready' });
         assert.equal(persister.hasDirty(), false);
         assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive', 'start_export_data_archive']);
+
+        // Job-based user backup export also drains newly added dirty global variables before invoking `start_export_user_backup_archive`!
+        liveGlobals.userBackupJobKey = 'flushed';
+        persister.recordSet('userBackupJobKey', 'flushed');
+        const userBackupJob = await startExportUserBackupArchive('default-user', mockArchiveInvoke);
+        assert.deepEqual(userBackupJob, { job_id: 'user-backup-job-1', includes_secrets: true });
+        assert.deepEqual(serverGlobals, { a: 2, exportedKey: 'ready', userBackupJobKey: 'flushed' });
+        assert.equal(persister.hasDirty(), false);
+        assert.deepEqual(
+            invokedArchiveCommands,
+            ['export_user_backup_archive', 'start_export_data_archive', 'start_export_user_backup_archive'],
+        );
 
         // Now exit succeeds cleanly and destroys window!
         await exitHandler();
@@ -1281,6 +1302,10 @@ test('C2-R2-03 (P1-06): Tauri invoke unavailable retains dirty keys, blocks flus
         };
         await assert.rejects(
             () => exportUserBackupArchive('default-user', mockBackupInvoke),
+            /Tauri invoke is unavailable/i,
+        );
+        await assert.rejects(
+            () => startExportUserBackupArchive('default-user', mockBackupInvoke),
             /Tauri invoke is unavailable/i,
         );
         assert.deepEqual(invokedArchiveCommands, []);

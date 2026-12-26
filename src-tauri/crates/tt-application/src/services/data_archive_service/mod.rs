@@ -18,6 +18,8 @@ use tt_domain::errors::DomainError;
 
 pub(crate) use job::DataArchiveJobHandle;
 pub use job::DataArchiveJobRegistry;
+#[cfg(test)]
+pub(crate) use job::MAX_RETAINED_TERMINAL_JOBS;
 pub(crate) use ports::{ArchiveExportExecutionReport, UserBackupArchiveTarget};
 #[cfg(test)]
 pub(crate) use ports::{
@@ -29,6 +31,33 @@ pub use ports::{DataArchiveExecutor, DataArchiveFileGateway};
 pub struct CompletedExportArchive {
     pub archive_path: PathBuf,
     pub file_name: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RegistryRetention {
+    RetainForPolling,
+    RemoveOnFinish,
+}
+
+struct UnregisterJobOnDrop {
+    jobs: Arc<DataArchiveJobRegistry>,
+    job_id: String,
+}
+
+impl Drop for UnregisterJobOnDrop {
+    fn drop(&mut self) {
+        self.jobs.remove(&self.job_id);
+    }
+}
+
+struct PruneTerminalJobsOnDrop {
+    jobs: Arc<DataArchiveJobRegistry>,
+}
+
+impl Drop for PruneTerminalJobsOnDrop {
+    fn drop(&mut self) {
+        self.jobs.prune_evictable_terminal_jobs();
+    }
 }
 
 pub(super) struct SpawnedExportJob {
@@ -87,8 +116,10 @@ impl DataArchiveService {
         let files = self.files.clone();
         let reconciler = self.reconciler.clone();
         let runtime = self.runtime.clone();
+        let jobs = self.jobs.clone();
 
         runtime.clone().spawn(async move {
+            let _prune_on_drop = PruneTerminalJobsOnDrop { jobs };
             let _ = job.mark_running("starting", "Import job started");
             let guard = match storage_maintenance.prepare_archive(true).await {
                 Ok(guard) => guard,
@@ -179,6 +210,7 @@ impl DataArchiveService {
         let _ = self.spawn_export_job(
             job_id.clone(),
             output_path,
+            RegistryRetention::RetainForPolling,
             move |report_progress, is_cancelled| {
                 executor.export_full_data(request, report_progress, is_cancelled)
             },
@@ -196,7 +228,11 @@ impl DataArchiveService {
             self.files
                 .prepare_user_backup_archive(&handle, include_secrets, &protected_paths)?;
         let job_id = Uuid::new_v4().simple().to_string();
-        let _ = self.spawn_user_backup_export_job(job_id.clone(), target)?;
+        let _ = self.spawn_user_backup_export_job(
+            job_id.clone(),
+            target,
+            RegistryRetention::RetainForPolling,
+        )?;
         Ok(job_id)
     }
 
@@ -204,6 +240,7 @@ impl DataArchiveService {
         &self,
         job_id: String,
         target: UserBackupArchiveTarget,
+        retention: RegistryRetention,
     ) -> Result<SpawnedExportJob, DomainError> {
         let output_path = target.request.output_path.clone();
         let file_name = target.file_name;
@@ -212,6 +249,7 @@ impl DataArchiveService {
         self.spawn_export_job(
             job_id,
             output_path.clone(),
+            retention,
             move |report_progress, is_cancelled| {
                 executor.export_user_backup(request, report_progress, is_cancelled)?;
                 Ok(ArchiveExportExecutionReport {
@@ -226,6 +264,7 @@ impl DataArchiveService {
         &self,
         job_id: String,
         output_path: PathBuf,
+        retention: RegistryRetention,
         run_export: impl FnOnce(
             &mut dyn FnMut(&str, f32, &str),
             &dyn Fn() -> bool,
@@ -239,13 +278,23 @@ impl DataArchiveService {
         let storage_maintenance = self.storage_maintenance.clone();
         let files = self.files.clone();
         let runtime = self.runtime.clone();
+        let jobs = self.jobs.clone();
         let task_job = job.clone();
 
         let task_handle = runtime.clone().spawn(async move {
+            let _unregister_on_drop =
+                matches!(retention, RegistryRetention::RemoveOnFinish).then(|| {
+                    UnregisterJobOnDrop {
+                        jobs: jobs.clone(),
+                        job_id,
+                    }
+                });
+            let _prune_on_drop = matches!(retention, RegistryRetention::RetainForPolling)
+                .then(|| PruneTerminalJobsOnDrop { jobs });
+
             let _ = task_job.mark_running("starting", "Export job started");
             if task_job.is_cancel_requested() {
                 let _ = task_job.mark_cancelled();
-                let _ = task_job.clear_export_artifact_path();
                 return Err(DomainError::cancelled("Job cancelled"));
             }
 
@@ -258,7 +307,6 @@ impl DataArchiveService {
                     } else {
                         let _ = task_job.mark_failed(&error.to_string());
                     }
-                    let _ = task_job.clear_export_artifact_path();
                     return Err(if cancelled {
                         DomainError::cancelled("Job cancelled")
                     } else {
@@ -270,7 +318,6 @@ impl DataArchiveService {
             if task_job.is_cancel_requested() {
                 drop(guard);
                 let _ = task_job.mark_cancelled();
-                let _ = task_job.clear_export_artifact_path();
                 return Err(DomainError::cancelled("Job cancelled"));
             }
 
@@ -296,26 +343,22 @@ impl DataArchiveService {
 
             match blocking_result {
                 Ok(Ok(report)) => {
-                    if task_job.is_cancel_requested() {
-                        // Safe: `run_export` succeeded, so this job exclusively created `report.archive_path`.
-                        let _ = files.cleanup_export(&report.archive_path);
-                        let _ = task_job.mark_cancelled();
-                        let _ = task_job.clear_export_artifact_path();
-                        return Err(DomainError::cancelled("Job cancelled"));
-                    }
-                    let _ = task_job.mark_completed_export(
-                        report.file_name.clone(),
-                        report.archive_path.clone(),
-                    );
-                    if task_job.is_cancel_requested()
-                        && let Ok(Some(claimed_path)) = task_job.claim_export_artifact_path()
+                    match task_job
+                        .try_complete_export(report.file_name.clone(), report.archive_path.clone())
                     {
-                        let _ = files.cleanup_export(&claimed_path);
-                        let _ = task_job.mark_cancelled();
-                        let _ = task_job.clear_export_artifact_path();
-                        return Err(DomainError::cancelled("Job cancelled"));
+                        Ok(true) => Ok(report),
+                        Ok(false) => {
+                            // Safe: `run_export` succeeded and `try_complete_export` atomically
+                            // transitioned to `CANCELLED` without ever publishing `COMPLETED`, so
+                            // this task is the sole owner of `report.archive_path`.
+                            let _ = files.cleanup_export(&report.archive_path);
+                            Err(DomainError::cancelled("Job cancelled"))
+                        }
+                        Err(error) => {
+                            let _ = files.cleanup_export(&report.archive_path);
+                            Err(error)
+                        }
                     }
-                    Ok(report)
                 }
                 Ok(Err(error)) => {
                     // Do not call `files.cleanup_export` on failure: the archive writer owns
@@ -327,7 +370,6 @@ impl DataArchiveService {
                     } else {
                         let _ = task_job.mark_failed(&error.to_string());
                     }
-                    let _ = task_job.clear_export_artifact_path();
                     Err(if cancelled {
                         DomainError::cancelled("Job cancelled")
                     } else {
@@ -341,7 +383,6 @@ impl DataArchiveService {
                     } else {
                         let _ = task_job.mark_failed(&format!("Export task join error: {}", error));
                     }
-                    let _ = task_job.clear_export_artifact_path();
                     Err(if cancelled {
                         DomainError::cancelled("Job cancelled")
                     } else {
