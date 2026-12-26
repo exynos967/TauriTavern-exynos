@@ -94,6 +94,37 @@ impl DataArchiveService {
         cleanup_result
     }
 
+    /// Synchronously performs the atomic discard/cancel state transition (never blocks on disk IO)
+    /// and, if an unclaimed archive path was taken, schedules physical deletion on the service's
+    /// blocking pool, returning an optional `JoinHandle<()>` for deterministic test awaiting.
+    pub fn discard_export_job_nonblocking(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, DomainError> {
+        let job = self.jobs.get(job_id)?;
+        let claimed = job.discard_export_or_cancel(job_id)?;
+        self.jobs.prune_evictable_terminal_jobs();
+        if let Some(completed_path) = claimed {
+            let files = self.files.clone();
+            let job_id = job_id.to_string();
+            let handle = self.runtime.spawn_blocking(move || {
+                if let Err(error) = files.cleanup_export(&completed_path)
+                    && !matches!(error, DomainError::NotFound(_))
+                {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        path = %completed_path.display(),
+                        error = %error,
+                        "Failed to remove discarded export archive in background cleanup"
+                    );
+                }
+            });
+            Ok(Some(handle))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn export_user_backup(
         &self,
         handle: String,

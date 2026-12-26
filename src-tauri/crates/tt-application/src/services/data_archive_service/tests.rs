@@ -242,22 +242,31 @@ async fn wait_for_job_state(
     job_id: &str,
     expected_state: &str,
 ) -> DataArchiveJobStatus {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = service.get_status(job_id).expect("job status");
-        if matches!(
-            status.state.as_str(),
-            DATA_ARCHIVE_STATE_COMPLETED | DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED
-        ) {
-            assert_eq!(status.state, expected_state);
-            return status;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = service.get_status(job_id).expect("job status");
+            if matches!(
+                status.state.as_str(),
+                DATA_ARCHIVE_STATE_COMPLETED
+                    | DATA_ARCHIVE_STATE_FAILED
+                    | DATA_ARCHIVE_STATE_CANCELLED
+            ) {
+                assert_eq!(
+                    status.state, expected_state,
+                    "unexpected status: {status:?}"
+                );
+                return status;
+            }
+            tokio::task::yield_now().await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let status = service.get_status(job_id);
+        panic!(
             "job {job_id} did not reach terminal state {expected_state}, last status: {status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+        )
+    })
 }
 
 #[tokio::test]
@@ -567,9 +576,10 @@ async fn export_artifact_is_claimed_once_and_disposed_when_delivery_ends() {
     let jobs = Arc::new(DataArchiveJobRegistry::new());
     let job = Arc::new(DataArchiveJobHandle::new("job-1", DATA_ARCHIVE_KIND_EXPORT));
     let archive_path = PathBuf::from("/tmp/staged-export.zip");
-    assert!(
+    assert_eq!(
         job.try_complete_export("tauritavern-data.zip".to_string(), archive_path.clone())
-            .expect("complete export")
+            .expect("complete export"),
+        ExportCompletionDecision::Completed
     );
     jobs.insert("job-1", job).expect("insert job");
     let service = DataArchiveService::new(
@@ -1157,6 +1167,7 @@ async fn start_export_prepare_archive_failure_does_not_call_gateway_cleanup() {
 
 struct CancellableUserBackupExecutor {
     started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     observed_cancelled: std::sync::atomic::AtomicBool,
     maintenance_lock: Arc<tokio::sync::RwLock<()>>,
     lock_held_during_export: std::sync::atomic::AtomicBool,
@@ -1165,16 +1176,23 @@ struct CancellableUserBackupExecutor {
 impl CancellableUserBackupExecutor {
     fn new(
         maintenance_lock: Arc<tokio::sync::RwLock<()>>,
-    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         (
             Self {
-                started: Mutex::new(Some(tx)),
+                started: Mutex::new(Some(started_tx)),
+                release: Mutex::new(Some(release_rx)),
                 observed_cancelled: std::sync::atomic::AtomicBool::new(false),
                 maintenance_lock,
                 lock_held_during_export: std::sync::atomic::AtomicBool::new(false),
             },
-            rx,
+            started_rx,
+            release_tx,
         )
     }
 }
@@ -1212,9 +1230,9 @@ impl DataArchiveExecutor for CancellableUserBackupExecutor {
         if let Some(tx) = self.started.lock().unwrap().take() {
             let _ = tx.send(());
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !is_cancelled() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("test must release executor after requesting cancellation");
         }
         let cancelled = is_cancelled();
         self.observed_cancelled
@@ -1223,7 +1241,7 @@ impl DataArchiveExecutor for CancellableUserBackupExecutor {
             Err(DomainError::cancelled("Job cancelled"))
         } else {
             Err(DomainError::InternalError(
-                "timed out waiting for cancellation".to_string(),
+                "executor resumed without cancellation".to_string(),
             ))
         }
     }
@@ -1245,7 +1263,7 @@ async fn start_user_backup_export_reports_progress_cancels_mid_flight_and_releas
         observed_protected_paths: Mutex::new(Vec::new()),
         cleaned_exports: Mutex::new(Vec::new()),
     });
-    let (executor, started_rx) = CancellableUserBackupExecutor::new(hook.lock.clone());
+    let (executor, started_rx, release_tx) = CancellableUserBackupExecutor::new(hook.lock.clone());
     let executor = Arc::new(executor);
     let service = DataArchiveService::new(
         maintenance,
@@ -1276,6 +1294,7 @@ async fn start_user_backup_export_reports_progress_cancels_mid_flight_and_releas
     );
 
     service.cancel(&job_id).expect("cancel user backup job");
+    release_tx.send(()).expect("release user backup executor");
 
     let status = wait_for_job_state(&service, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
     assert!(status.result.is_none());
@@ -1367,7 +1386,7 @@ async fn export_user_backup_cancels_executor_and_releases_lock_when_future_is_dr
         observed_protected_paths: Mutex::new(Vec::new()),
         cleaned_exports: Mutex::new(Vec::new()),
     });
-    let (executor, started_rx) = CancellableUserBackupExecutor::new(hook.lock.clone());
+    let (executor, started_rx, release_tx) = CancellableUserBackupExecutor::new(hook.lock.clone());
     let executor = Arc::new(executor);
     let service = DataArchiveService::new(
         maintenance,
@@ -1397,16 +1416,22 @@ async fn export_user_backup_cancels_executor_and_releases_lock_when_future_is_dr
         // `export_fut` drops here, firing `CancelJobOnDrop`.
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while hook.lock.try_read().is_err()
-        || !jobs.protected_export_artifact_paths().unwrap().is_empty()
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "dropped export_user_backup did not release lock and protected path promptly"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    release_tx
+        .send(())
+        .expect("release dropped user backup executor");
+
+    let _lock = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+        .await
+        .expect("dropped export_user_backup did not release lock promptly");
+    drop(_lock);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !jobs.protected_export_artifact_paths().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropped export_user_backup did not clear protected path promptly");
 
     assert!(
         executor
@@ -1482,13 +1507,28 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
         "Cancellation requested"
     );
 
-    let published = cancel_before
-        .try_complete_export("export.zip".to_string(), cancel_before_path)
+    let decision = cancel_before
+        .try_complete_export("export.zip".to_string(), cancel_before_path.clone())
         .expect("try_complete_export");
-    assert!(
-        !published,
-        "cancel requested before completion must prevent publishing COMPLETED"
+    assert_eq!(
+        decision,
+        ExportCompletionDecision::CancelledNeedsCleanup,
+        "cancel requested before completion must defer terminal publication until cleanup finishes"
     );
+    let cleaning_status = cancel_before.snapshot().expect("cleaning snapshot");
+    assert_eq!(cleaning_status.state, DATA_ARCHIVE_STATE_RUNNING);
+    assert_eq!(cleaning_status.stage, "cancelling");
+    assert_eq!(cleaning_status.message, "Cleaning up cancelled export");
+    assert!(cleaning_status.result.is_none());
+    assert!(cleaning_status.finished_at.is_none());
+    assert_eq!(
+        cancel_before
+            .protected_export_artifact_path()
+            .expect("protected path during cleanup"),
+        Some(cancel_before_path.clone())
+    );
+
+    cancel_before.mark_cancelled().expect("mark cancelled");
     let status = cancel_before.snapshot().expect("cancelled snapshot");
     assert_eq!(status.state, DATA_ARCHIVE_STATE_CANCELLED);
     assert_eq!(status.stage, "cancelled");
@@ -1502,6 +1542,12 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
             .expect("protected path")
             .is_none()
     );
+    assert_eq!(
+        cancel_before
+            .try_complete_export("export.zip".to_string(), cancel_before_path)
+            .expect("already terminal"),
+        ExportCompletionDecision::AlreadyTerminal
+    );
 
     let jobs = Arc::new(DataArchiveJobRegistry::new());
     let cancel_after_path = PathBuf::from("/tmp/cancel-after-complete.zip");
@@ -1511,10 +1557,11 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
     ));
     jobs.insert("job-cancel-after", cancel_after.clone())
         .expect("insert completed job");
-    assert!(
+    assert_eq!(
         cancel_after
             .try_complete_export("export.zip".to_string(), cancel_after_path.clone())
-            .expect("complete export")
+            .expect("complete export"),
+        ExportCompletionDecision::Completed
     );
 
     let service = DataArchiveService::new(
@@ -1563,14 +1610,20 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
         None
     );
     assert!(running_drop.is_cancel_requested());
-    assert!(
-        !running_drop
+    assert_eq!(
+        running_drop
             .try_complete_export(
                 "drop-running.zip".to_string(),
                 PathBuf::from("/tmp/drop-running.zip"),
             )
-            .expect("try_complete_export after drop cancel")
+            .expect("try_complete_export after drop cancel"),
+        ExportCompletionDecision::CancelledNeedsCleanup
     );
+    assert_eq!(
+        running_drop.snapshot().expect("snapshot").state,
+        DATA_ARCHIVE_STATE_RUNNING
+    );
+    running_drop.mark_cancelled().expect("mark cancelled");
     assert_eq!(
         running_drop.snapshot().expect("snapshot").state,
         DATA_ARCHIVE_STATE_CANCELLED
@@ -1579,13 +1632,14 @@ async fn try_complete_export_arbitrates_cancel_before_and_after_completion_atomi
     let completed_drop_path = PathBuf::from("/tmp/drop-completed.zip");
     let completed_drop =
         DataArchiveJobHandle::new_export("job-drop-completed", completed_drop_path.clone());
-    assert!(
+    assert_eq!(
         completed_drop
             .try_complete_export(
                 "drop-completed.zip".to_string(),
                 completed_drop_path.clone()
             )
-            .expect("complete before drop")
+            .expect("complete before drop"),
+        ExportCompletionDecision::Completed
     );
     assert_eq!(
         completed_drop
@@ -1807,7 +1861,8 @@ async fn export_user_backup_unregisters_on_repeated_success_failure_and_future_d
     }
 
     // 3. Mid-flight future drop unregisters once cancelled task exits.
-    let (cancel_executor, started_rx) = CancellableUserBackupExecutor::new(hook.lock.clone());
+    let (cancel_executor, started_rx, cancel_release_tx) =
+        CancellableUserBackupExecutor::new(hook.lock.clone());
     let drop_service = DataArchiveService::new(
         maintenance.clone(),
         jobs.clone(),
@@ -1829,14 +1884,20 @@ async fn export_user_backup_unregisters_on_repeated_success_failure_and_future_d
         }
         assert_eq!(jobs.len(), 1);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while jobs.len() != 0 || hook.lock.try_read().is_err() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "dropped export_user_backup did not unregister promptly"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    cancel_release_tx
+        .send(())
+        .expect("release dropped user backup executor");
+    let _lock = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+        .await
+        .expect("dropped export_user_backup did not release lock promptly");
+    drop(_lock);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while jobs.len() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropped export_user_backup did not unregister promptly");
     assert_eq!(jobs.len(), 0);
     assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
 
@@ -1869,14 +1930,13 @@ async fn export_user_backup_unregisters_on_repeated_success_failure_and_future_d
         // task to finish `try_complete_export` and unregister, then drop `export_fut` to exercise
         // `CancelJobOnDrop` post-completion cleanup deterministically.
         release_tx.send(()).expect("release post-complete executor");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while jobs.len() != 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "completed compat export task did not unregister"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while jobs.len() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed compat export task did not unregister");
     }
     assert_eq!(jobs.len(), 0);
     assert_eq!(*files.cleaned_exports.lock().unwrap(), vec![backup_path]);
@@ -1912,13 +1972,14 @@ async fn public_polling_jobs_bound_terminal_retention_without_evicting_active_or
         "undelivered-export",
         undelivered_export_path.clone(),
     ));
-    assert!(
+    assert_eq!(
         undelivered_export
             .try_complete_export(
                 "undelivered.zip".to_string(),
                 undelivered_export_path.clone(),
             )
-            .expect("complete undelivered export")
+            .expect("complete undelivered export"),
+        ExportCompletionDecision::Completed
     );
     jobs.insert("undelivered-export", undelivered_export)
         .expect("insert undelivered export");
@@ -1961,9 +2022,10 @@ async fn public_polling_jobs_bound_terminal_retention_without_evicting_active_or
             _ => {
                 let path = PathBuf::from(format!("/tmp/disposed-{idx}.zip"));
                 let job = Arc::new(DataArchiveJobHandle::new_export(&id, path.clone()));
-                assert!(
+                assert_eq!(
                     job.try_complete_export(format!("disposed-{idx}.zip"), path)
-                        .expect("complete export")
+                        .expect("complete export"),
+                    ExportCompletionDecision::Completed
                 );
                 jobs.insert(&id, job).expect("insert export");
                 service
@@ -2098,6 +2160,7 @@ async fn public_polling_jobs_bound_terminal_retention_without_evicting_active_or
 struct DeterministicCancelWaitExecutor {
     maintenance_lock: Arc<tokio::sync::RwLock<()>>,
     started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     finished: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
     lock_held_on_entry: std::sync::atomic::AtomicBool,
 }
@@ -2108,18 +2171,22 @@ impl DeterministicCancelWaitExecutor {
     ) -> (
         Self,
         tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
         tokio::sync::oneshot::Receiver<bool>,
     ) {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         (
             Self {
                 maintenance_lock,
                 started: Mutex::new(Some(started_tx)),
+                release: Mutex::new(Some(release_rx)),
                 finished: Mutex::new(Some(finished_tx)),
                 lock_held_on_entry: std::sync::atomic::AtomicBool::new(false),
             },
             started_rx,
+            release_tx,
             finished_rx,
         )
     }
@@ -2132,9 +2199,9 @@ impl DeterministicCancelWaitExecutor {
         if let Some(tx) = self.started.lock().unwrap().take() {
             let _ = tx.send(());
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !is_cancelled() && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("test must release executor after triggering cancel");
         }
         let cancelled = is_cancelled();
         if let Some(tx) = self.finished.lock().unwrap().take() {
@@ -2158,7 +2225,7 @@ impl DataArchiveExecutor for DeterministicCancelWaitExecutor {
             ))
         } else {
             Err(DataArchiveImportFailure::new(
-                DomainError::InternalError("timed out waiting for cancellation".to_string()),
+                DomainError::InternalError("executor resumed without cancellation".to_string()),
                 DataArchiveLocalMutationSummary::default(),
             ))
         }
@@ -2183,32 +2250,9 @@ impl DataArchiveExecutor for DeterministicCancelWaitExecutor {
             Err(DomainError::cancelled("Job cancelled"))
         } else {
             Err(DomainError::InternalError(
-                "timed out waiting for cancellation".to_string(),
+                "executor resumed without cancellation".to_string(),
             ))
         }
-    }
-}
-
-async fn wait_for_job_terminal_yielding(
-    service: &DataArchiveService,
-    job_id: &str,
-    expected_state: &str,
-) -> DataArchiveJobStatus {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = service.get_status(job_id).expect("job status");
-        if matches!(
-            status.state.as_str(),
-            DATA_ARCHIVE_STATE_COMPLETED | DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED
-        ) {
-            assert_eq!(status.state, expected_state);
-            return status;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "job {job_id} did not reach terminal state {expected_state}, last status: {status:?}"
-        );
-        tokio::task::yield_now().await;
     }
 }
 
@@ -2224,7 +2268,7 @@ async fn dropping_data_archive_service_cancels_active_background_jobs_and_releas
             export_hook.clone(),
         ),
     );
-    let (export_executor, export_started_rx, export_finished_rx) =
+    let (export_executor, export_started_rx, export_release_tx, export_finished_rx) =
         DeterministicCancelWaitExecutor::new(export_hook.lock.clone());
     let export_executor = Arc::new(export_executor);
     let export_files = Arc::new(UserBackupFiles {
@@ -2266,6 +2310,9 @@ async fn dropping_data_archive_service_cancels_active_background_jobs_and_releas
         export_jobs_weak.upgrade().is_none(),
         "dropping DataArchiveService must immediately drop DataArchiveJobRegistry"
     );
+    export_release_tx
+        .send(())
+        .expect("release export executor after service drop");
 
     let export_cancelled = tokio::time::timeout(Duration::from_secs(5), export_finished_rx)
         .await
@@ -2289,7 +2336,7 @@ async fn dropping_data_archive_service_cancels_active_background_jobs_and_releas
             import_hook.clone(),
         ),
     );
-    let (import_executor, import_started_rx, import_finished_rx) =
+    let (import_executor, import_started_rx, import_release_tx, import_finished_rx) =
         DeterministicCancelWaitExecutor::new(import_hook.lock.clone());
     let import_executor = Arc::new(import_executor);
     let workspace_root = PathBuf::from("/tmp/tauritavern-drop-service-import-workspace");
@@ -2331,6 +2378,9 @@ async fn dropping_data_archive_service_cancels_active_background_jobs_and_releas
         import_jobs_weak.upgrade().is_none(),
         "dropping DataArchiveService must immediately drop DataArchiveJobRegistry for import"
     );
+    import_release_tx
+        .send(())
+        .expect("release import executor after service drop");
 
     let import_cancelled = tokio::time::timeout(Duration::from_secs(5), import_finished_rx)
         .await
@@ -2365,10 +2415,11 @@ async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flig
         "unrelated-export",
         unrelated_path.clone(),
     ));
-    assert!(
+    assert_eq!(
         unrelated_job
             .try_complete_export("unrelated.zip".to_string(), unrelated_path.clone())
-            .expect("complete unrelated export")
+            .expect("complete unrelated export"),
+        ExportCompletionDecision::Completed
     );
     jobs.insert("unrelated-export", unrelated_job)
         .expect("insert unrelated export");
@@ -2386,7 +2437,7 @@ async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flig
         observed_protected_paths: Mutex::new(Vec::new()),
         cleaned_exports: Mutex::new(Vec::new()),
     });
-    let (executor, started_rx, finished_rx) =
+    let (executor, started_rx, release_tx, finished_rx) =
         DeterministicCancelWaitExecutor::new(hook.lock.clone());
     let executor = Arc::new(executor);
     let service = DataArchiveService::new(
@@ -2415,6 +2466,9 @@ async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flig
     service
         .discard_export_job(&running_job_id)
         .expect("discard running export");
+    release_tx
+        .send(())
+        .expect("release running export executor after discard");
 
     let running_cancelled = tokio::time::timeout(Duration::from_secs(5), finished_rx)
         .await
@@ -2430,8 +2484,7 @@ async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flig
     drop(_lock_guard);
 
     let running_status =
-        wait_for_job_terminal_yielding(&service, &running_job_id, DATA_ARCHIVE_STATE_CANCELLED)
-            .await;
+        wait_for_job_state(&service, &running_job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
     assert!(running_status.result.is_none());
     assert!(
         files.cleaned_exports.lock().unwrap().is_empty(),
@@ -2457,10 +2510,11 @@ async fn discard_export_job_cancels_running_disposes_unclaimed_preserves_in_flig
         "completed-discard",
         completed_path.clone(),
     ));
-    assert!(
+    assert_eq!(
         completed_job
             .try_complete_export("completed-discard.zip".to_string(), completed_path.clone())
-            .expect("complete export")
+            .expect("complete export"),
+        ExportCompletionDecision::Completed
     );
     jobs.insert("completed-discard", completed_job)
         .expect("insert completed export");
@@ -2678,7 +2732,7 @@ async fn discard_export_job_propagates_non_not_found_cleanup_errors_and_ignores_
         missing_path: missing_path.clone(),
         cleaned_exports: Mutex::new(Vec::new()),
     });
-    let (executor, _started_rx, _finished_rx) =
+    let (executor, _started_rx, _release_tx, _finished_rx) =
         DeterministicCancelWaitExecutor::new(hook.lock.clone());
     let service = DataArchiveService::new(
         maintenance,
@@ -2703,10 +2757,11 @@ async fn discard_export_job_propagates_non_not_found_cleanup_errors_and_ignores_
         "failing-cleanup",
         fail_path.clone(),
     ));
-    assert!(
+    assert_eq!(
         failing_job
             .try_complete_export("locked.zip".to_string(), fail_path.clone())
-            .expect("complete failing-cleanup job")
+            .expect("complete failing-cleanup job"),
+        ExportCompletionDecision::Completed
     );
     jobs.insert("failing-cleanup", failing_job)
         .expect("insert failing-cleanup job");
@@ -2715,10 +2770,11 @@ async fn discard_export_job_propagates_non_not_found_cleanup_errors_and_ignores_
         "missing-cleanup",
         missing_path.clone(),
     ));
-    assert!(
+    assert_eq!(
         missing_job
             .try_complete_export("missing.zip".to_string(), missing_path.clone())
-            .expect("complete missing-cleanup job")
+            .expect("complete missing-cleanup job"),
+        ExportCompletionDecision::Completed
     );
     jobs.insert("missing-cleanup", missing_job)
         .expect("insert missing-cleanup job");
@@ -2747,5 +2803,445 @@ async fn discard_export_job_propagates_non_not_found_cleanup_errors_and_ignores_
     assert_eq!(
         *files.cleaned_exports.lock().unwrap(),
         vec![fail_path, missing_path]
+    );
+}
+
+#[tokio::test]
+async fn cancel_while_awaiting_prepare_archive_unblocks_immediately_without_running_executor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tt_ports::database::PrimaryStorageMaintenance;
+
+    struct BlockingPrepareHook {
+        lock: Arc<tokio::sync::RwLock<()>>,
+        entered_prepare: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait]
+    impl PrimaryStorageMaintenance for BlockingPrepareHook {
+        async fn prepare_maintenance(
+            &self,
+            _close_connections: bool,
+            _non_blocking: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            if let Some(tx) = self.entered_prepare.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(self.lock.clone().write_owned().await)
+        }
+
+        async fn prepare_sync_maintenance(
+            &self,
+            _receiving: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            self.lock
+                .clone()
+                .try_write_owned()
+                .map_err(|_| DomainError::InvalidData("storage busy".to_string()))
+        }
+    }
+
+    struct CountingUnreachableExecutor {
+        invocations: AtomicUsize,
+    }
+
+    impl DataArchiveExecutor for CountingUnreachableExecutor {
+        fn import_full_data(
+            &self,
+            _request: ImportArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Err(DataArchiveImportFailure::new(
+                DomainError::InternalError("import executor must not run after cancel".to_string()),
+                DataArchiveLocalMutationSummary::default(),
+            ))
+        }
+
+        fn export_full_data(
+            &self,
+            _request: ExportArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveExportExecutionReport, DomainError> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Err(DomainError::InternalError(
+                "export executor must not run after cancel".to_string(),
+            ))
+        }
+
+        fn export_user_backup(
+            &self,
+            _request: UserBackupArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), DomainError> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Err(DomainError::InternalError(
+                "user backup executor must not run after cancel".to_string(),
+            ))
+        }
+    }
+
+    // 1. Export job waiting inside `prepare_archive(false)` cancels immediately while another
+    //    operation continuously holds the exclusive primary storage lock.
+    let (export_entered_tx, export_entered_rx) = tokio::sync::oneshot::channel();
+    let hook = Arc::new(BlockingPrepareHook {
+        lock: Arc::new(tokio::sync::RwLock::new(())),
+        entered_prepare: Mutex::new(Some(export_entered_tx)),
+    });
+    let held_primary_lock = hook.lock.clone().write_owned().await;
+
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let export_output = PathBuf::from("/tmp/blocked-prepare-export.zip");
+    let workspace_root = PathBuf::from("/tmp/blocked-prepare-import-workspace");
+    let files = Arc::new(RecordingFiles {
+        import_request: Mutex::new(Some(ImportArchiveExecutionRequest {
+            data_root: PathBuf::from("/tmp/blocked-prepare-data-root"),
+            archive_path: PathBuf::from("/tmp/blocked-prepare-import.archive"),
+            workspace_root: workspace_root.clone(),
+        })),
+        export_request: Mutex::new(Some(ExportArchiveExecutionRequest {
+            data_root: PathBuf::from("/tmp/blocked-prepare-data-root"),
+            output_path: export_output,
+            file_name: "blocked.zip".to_string(),
+        })),
+        ..RecordingFiles::default()
+    });
+    let executor = Arc::new(CountingUnreachableExecutor {
+        invocations: AtomicUsize::new(0),
+    });
+    let service = DataArchiveService::new(
+        maintenance.clone(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        executor.clone(),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    let export_job_id = service.start_export().expect("start blocked export");
+    tokio::time::timeout(Duration::from_secs(5), export_entered_rx)
+        .await
+        .expect("export job must enter prepare_archive")
+        .expect("entered_prepare signal");
+    assert_eq!(executor.invocations.load(Ordering::SeqCst), 0);
+
+    service
+        .cancel(&export_job_id)
+        .expect("cancel blocked export");
+
+    let export_status =
+        wait_for_job_state(&service, &export_job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(export_status.result.is_none());
+    assert_eq!(
+        executor.invocations.load(Ordering::SeqCst),
+        0,
+        "cancelled export waiting on prepare_archive must never invoke executor"
+    );
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+    assert!(
+        hook.lock.try_read().is_err(),
+        "exclusive lock must still be held by Job 1 while Job 2 cancelled"
+    );
+
+    // 2. Import job waiting inside `prepare_archive(true)` also cancels immediately while the
+    //    lock remains held, cleans up its staging workspace, and never invokes the executor.
+    let (import_entered_tx, import_entered_rx) = tokio::sync::oneshot::channel();
+    *hook.entered_prepare.lock().unwrap() = Some(import_entered_tx);
+    let import_job_id = service
+        .start_import(Path::new("/tmp/blocked-source.archive"), true)
+        .expect("start blocked import");
+    tokio::time::timeout(Duration::from_secs(5), import_entered_rx)
+        .await
+        .expect("import job must enter prepare_archive")
+        .expect("import entered_prepare signal");
+
+    service
+        .cancel(&import_job_id)
+        .expect("cancel blocked import");
+
+    let import_status = wait_for_job_cleanup(
+        &service,
+        &files,
+        &import_job_id,
+        DATA_ARCHIVE_STATE_CANCELLED,
+    )
+    .await;
+    assert!(import_status.result.is_none());
+    assert_eq!(
+        executor.invocations.load(Ordering::SeqCst),
+        0,
+        "cancelled import waiting on prepare_archive must never invoke executor"
+    );
+    assert_eq!(
+        *files.cleaned_directories.lock().unwrap(),
+        vec![workspace_root]
+    );
+    assert!(
+        hook.lock.try_read().is_err(),
+        "exclusive lock must still be held by Job 1 after import cancel"
+    );
+
+    // 3. Releasing Job 1's lock confirms cancelling `prepare_archive` unwound the coordinator's
+    //    outer maintenance guard cleanly.
+    drop(held_primary_lock);
+    let fresh_guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        maintenance.prepare_archive(false),
+    )
+    .await
+    .expect("coordinator maintenance lock must not remain wedged after cancelled prepare_archive")
+    .expect("acquire fresh archive guard");
+    drop(fresh_guard);
+}
+
+#[tokio::test]
+async fn late_cancel_cleanup_arbitrates_before_publishing_terminal_state_and_surfaces_cleanup_failure()
+ {
+    struct ControlledCleanupFiles {
+        export_request: Mutex<Option<ExportArchiveExecutionRequest>>,
+        cleanup_started: Mutex<Option<tokio::sync::oneshot::Sender<PathBuf>>>,
+        cleanup_release: Mutex<Option<std::sync::mpsc::Receiver<Result<(), DomainError>>>>,
+        cleaned_exports: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for ControlledCleanupFiles {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            self.export_request
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| DomainError::InternalError("missing export request".to_string()))
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            _handle: &str,
+            _include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            unreachable!()
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            self.cleaned_exports
+                .lock()
+                .unwrap()
+                .push(archive_path.to_path_buf());
+            if let Some(tx) = self.cleanup_started.lock().unwrap().take() {
+                let _ = tx.send(archive_path.to_path_buf());
+            }
+            if let Some(rx) = self.cleanup_release.lock().unwrap().take() {
+                return rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test must release controlled cleanup_export");
+            }
+            Ok(())
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let unrelated_path = PathBuf::from("/tmp/unrelated-claimed-export.zip");
+    let unrelated_job = Arc::new(DataArchiveJobHandle::new_export(
+        "unrelated-claimed",
+        unrelated_path.clone(),
+    ));
+    assert_eq!(
+        unrelated_job
+            .try_complete_export("unrelated.zip".to_string(), unrelated_path.clone())
+            .expect("complete unrelated export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("unrelated-claimed", unrelated_job)
+        .expect("insert unrelated export");
+
+    // 1. Non-NotFound cleanup error during late-cancel arbitration:
+    //    - Job stays RUNNING (`stage == "cancelling"`) with archive protected while cleanup runs.
+    //    - When `cleanup_export` returns an error, job transitions to FAILED (NOT CANCELLED)
+    //      with diagnostic context naming both the archive path and underlying error.
+    let fail_output = PathBuf::from("/tmp/late-cancel-cleanup-fail.zip");
+    let (cleanup_started_tx, cleanup_started_rx) = tokio::sync::oneshot::channel();
+    let (cleanup_release_tx, cleanup_release_rx) = std::sync::mpsc::channel();
+    let files = Arc::new(ControlledCleanupFiles {
+        export_request: Mutex::new(Some(ExportArchiveExecutionRequest {
+            data_root: PathBuf::from("/tmp/data-root"),
+            output_path: fail_output.clone(),
+            file_name: "late-cancel-fail.zip".to_string(),
+        })),
+        cleanup_started: Mutex::new(Some(cleanup_started_tx)),
+        cleanup_release: Mutex::new(Some(cleanup_release_rx)),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let service = DataArchiveService::new(
+        test_storage_maintenance(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(LateCancelExportExecutor {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        }),
+        files.clone(),
+        TestReconciler::unused(),
+    );
+
+    let claimed_unrelated = service
+        .claim_export_artifact("unrelated-claimed")
+        .expect("claim unrelated export");
+    assert_eq!(claimed_unrelated.archive_path, unrelated_path);
+
+    let fail_job_id = service
+        .start_export()
+        .expect("start late-cancel fail export");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("export executor should start")
+        .expect("started signal");
+
+    service
+        .cancel(&fail_job_id)
+        .expect("request late cancel before executor completes");
+    release_tx
+        .send(())
+        .expect("release executor to hit try_complete_export");
+
+    let cleaning_path = tokio::time::timeout(Duration::from_secs(5), cleanup_started_rx)
+        .await
+        .expect("late-cancel cleanup_export must start")
+        .expect("cleanup started path");
+    assert_eq!(cleaning_path, fail_output);
+
+    // Before `cleanup_export` finishes, pollers MUST NOT observe a terminal state and the path
+    // MUST remain protected from stale-export sweeps.
+    let in_progress = service
+        .get_status(&fail_job_id)
+        .expect("status while cleaning");
+    assert_eq!(in_progress.state, DATA_ARCHIVE_STATE_RUNNING);
+    assert_eq!(in_progress.stage, "cancelling");
+    assert!(in_progress.result.is_none());
+    assert!(service.claim_export_artifact(&fail_job_id).is_err());
+    let protected_during_cleanup = jobs.protected_export_artifact_paths().unwrap();
+    assert!(protected_during_cleanup.contains(&fail_output));
+    assert!(protected_during_cleanup.contains(&unrelated_path));
+
+    // Re-discarding while late-cancel cleanup is already running must not trigger a duplicate delete.
+    service
+        .discard_export_job(&fail_job_id)
+        .expect("discard during late-cancel cleanup is a safe no-op");
+    assert_eq!(files.cleaned_exports.lock().unwrap().len(), 1);
+
+    cleanup_release_tx
+        .send(Err(DomainError::InternalError(
+            "permission denied removing cancelled zip".to_string(),
+        )))
+        .expect("deliver cleanup failure");
+
+    let failed_status = wait_for_job_state(&service, &fail_job_id, DATA_ARCHIVE_STATE_FAILED).await;
+    assert!(failed_status.result.is_none());
+    let error_msg = failed_status
+        .error
+        .as_deref()
+        .expect("failed late-cancel cleanup must record diagnostic error");
+    assert!(
+        error_msg.contains(&fail_output.display().to_string()),
+        "error message must name archive path: {error_msg}"
+    );
+    assert!(
+        error_msg.contains("permission denied removing cancelled zip"),
+        "error message must include cleanup cause: {error_msg}"
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![unrelated_path.clone()],
+        "failed late-cancel export must release its own protection while keeping unrelated claimed export protected"
+    );
+
+    // 2. `NotFound` during late-cancel cleanup transitions cleanly to CANCELLED.
+    let not_found_output = PathBuf::from("/tmp/late-cancel-cleanup-missing.zip");
+    let (nf_cleanup_started_tx, nf_cleanup_started_rx) = tokio::sync::oneshot::channel();
+    let (nf_cleanup_release_tx, nf_cleanup_release_rx) = std::sync::mpsc::channel();
+    let nf_files = Arc::new(ControlledCleanupFiles {
+        export_request: Mutex::new(Some(ExportArchiveExecutionRequest {
+            data_root: PathBuf::from("/tmp/data-root"),
+            output_path: not_found_output.clone(),
+            file_name: "late-cancel-missing.zip".to_string(),
+        })),
+        cleanup_started: Mutex::new(Some(nf_cleanup_started_tx)),
+        cleanup_release: Mutex::new(Some(nf_cleanup_release_rx)),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (nf_started_tx, nf_started_rx) = tokio::sync::oneshot::channel();
+    let (nf_release_tx, nf_release_rx) = std::sync::mpsc::channel();
+    let nf_service = DataArchiveService::new(
+        test_storage_maintenance(),
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(LateCancelExportExecutor {
+            started: Mutex::new(Some(nf_started_tx)),
+            release: Mutex::new(Some(nf_release_rx)),
+        }),
+        nf_files,
+        TestReconciler::unused(),
+    );
+
+    let nf_job_id = nf_service
+        .start_export()
+        .expect("start late-cancel missing export");
+    tokio::time::timeout(Duration::from_secs(5), nf_started_rx)
+        .await
+        .expect("nf export executor should start")
+        .expect("nf started signal");
+    nf_service.cancel(&nf_job_id).expect("cancel nf export");
+    nf_release_tx.send(()).expect("release nf executor");
+
+    let nf_cleaning_path = tokio::time::timeout(Duration::from_secs(5), nf_cleanup_started_rx)
+        .await
+        .expect("nf late-cancel cleanup must start")
+        .expect("nf cleanup path");
+    assert_eq!(nf_cleaning_path, not_found_output);
+    nf_cleanup_release_tx
+        .send(Err(DomainError::NotFound(
+            "Export archive already gone".to_string(),
+        )))
+        .expect("deliver NotFound cleanup result");
+
+    let cancelled_status =
+        wait_for_job_state(&nf_service, &nf_job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
+    assert!(cancelled_status.result.is_none());
+    assert!(cancelled_status.error.is_none());
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![unrelated_path]
     );
 }

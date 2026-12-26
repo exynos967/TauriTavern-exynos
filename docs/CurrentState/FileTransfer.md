@@ -42,6 +42,7 @@ iOS 的 Share Sheet 交接文件本身，接收方按文件名命名，不采用
 - 宿主下载使用 `Download` 配置（含用户的请求代理），不带页面的 Cookie 与 Referer。导入用的下载受[导入来源](UserEndpointAccess.md#导入来源)授权约束，保存图片不受。
 - 写入失败的暂存文件由写入方删除。页面区与宿主区在宿主启动时清空，暂存后未进入交付的文件随之回收；归档暂存沿用过期清扫。
 - 归档单独暂存：Android 的数据根与 cache 不在同一个卷，大型归档要放在数据卷上，才能直接移动进任务工作区。
+- 归档导出任务绑定页面生命周期：由页面启动的导出任务（数据归档导出 `start_export_data_archive` 与用户备份后台任务 `start_export_user_backup_archive`）在宿主绑定页面资源租约；页面重载或关闭（含启动响应在途）时，由宿主原子取消运行中任务或处置未领取的 `AVAILABLE` 归档，不影响已被 `save_export_data_archive` 领取、正在交付的归档。
 
 ## 4. 入口
 
@@ -51,13 +52,19 @@ iOS 的 Share Sheet 交接文件本身，接收方按文件名命名，不采用
 | Android 图片长按（远程图片） | `deliverRemoteFile()`：`download_remote_file` 后调用 `deliver_remote_file` |
 | 数据归档导出 | 任务完成后调用 `save_export_data_archive`：领取产物，交付，再标记为已处置 |
 | 数据归档导入 | `import_data_archive_from_picker` |
-| 用户备份 | `export_user_backup_archive` |
+| 用户备份（兼容路由 `/api/users/backup`） | `exportUserBackupArchive` → `export_user_backup_archive`（同步阻塞并直接交付） |
+| 用户备份（前端模块 API `backupUserData`） | `src/scripts/user.js`：`start_export_user_backup_archive` 启动后台任务，完成后经 `save_export_data_archive` 领取并交付 |
 | 调试包 | `devlog_export_bundle` |
 | 角色卡导入（选取、Android 分享、URL） | `api.characterCards` 得到 `StagedFile`，再经 `processDroppedFiles` 导入 |
 | 世界书导入（URL） | `api.characterCards.contentFromUrl` 得到 `File`，再经 `importWorldInfo` 导入 |
 | Skill 归档选取 | `pick_import_files` |
 | Skill 目录选取（桌面） | `pick_skill_import_directories` |
 | 数据目录（桌面） | `pick_data_root` |
+
+用户备份两条入口的归属与清理约定：
+
+- **兼容路由 `/api/users/backup`**（`exportUserBackupArchive`）：沿用同步阻塞命令 `export_user_backup_archive`，由宿主按 `allow_keys_exposure` 决定 `includes_secrets` 并直接交付；内部临时任务结束后自动注销，失败/取消由写归档的排他 RAII 守卫清理半成品，不误删既有文件。
+- **前端模块 API `backupUserData`（`src/scripts/user.js`）**：经 `start_export_user_backup_archive` 启动后台任务（宿主按 `allow_keys_exposure` 决定 `includes_secrets`），复用 `get_data_archive_job_status` / `cancel_data_archive_job` 轮询与主动取消，完成后经 `save_export_data_archive` 领取并交付；若前端在轮询/交付前异常退出，则显式调用 `discard_export_data_archive`（取消运行中任务或处置并删除未领取归档，非 `NotFound` 删除错误向上传播）。
 
 `<input type="file">` 与拖放沿用原有入口。新增的导入导出功能接入上述入口。
 

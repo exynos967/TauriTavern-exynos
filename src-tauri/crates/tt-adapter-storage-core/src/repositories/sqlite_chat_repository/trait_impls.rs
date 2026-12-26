@@ -982,11 +982,13 @@ impl GroupChatRepository for SqliteChatRepository {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use super::super::{
-        SNIPPET_CONTEXT_BEFORE, SNIPPET_MAX_CHARS, char_index_for_lowercased_byte_offset,
-        snippet_from_text,
+        ActiveChatIds, FTS_GLOBAL_PROBE_LIMIT, SNIPPET_CONTEXT_BEFORE, SNIPPET_MAX_CHARS,
+        ScopedFtsCache, ScopedFtsEntry, char_index_for_lowercased_byte_offset,
+        query_fts_chat_ids_scoped, snippet_from_text,
     };
     use super::*;
     use crate::sqlite::SqliteLibrary;
@@ -3080,5 +3082,868 @@ mod tests {
         assert_eq!(char_index_for_lowercased_byte_offset("abcdef", 3), 3);
         assert_eq!(char_index_for_lowercased_byte_offset("abcdef", 6), 6);
         assert_eq!(char_index_for_lowercased_byte_offset("abcdef", 7), 0);
+    }
+
+    #[tokio::test]
+    async fn scoped_fts_two_stage_single_large_chat_handles_absent_rare_header_and_frequent() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        const MSG_COUNT: usize = 200;
+        let single_chat_id = lib
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO chats (
+                        kind, owner_key, file_name, header_raw, chat_metadata_raw,
+                        message_count, byte_size, revision, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 4096, 1, 5000, 5000)",
+                    params![
+                        "character",
+                        "SoloGiant",
+                        "giant_filename_marker",
+                        r#"{"user_name":"You","character_name":"SoloGiant","chat_metadata":{"note":"header_only_absent_needle"}}"#,
+                        r#"{"note":"header_only_absent_needle"}"#,
+                        MSG_COUNT as i64
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("insert giant chat", e))?;
+                let cid = tx.last_insert_rowid();
+
+                let mut msg_stmt = tx
+                    .prepare(
+                        "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                         VALUES (?1, ?2, 'assistant', 'SoloGiant', '2026-01-01', ?3, ?4)",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare giant msg insert", e))?;
+                for idx in 0..MSG_COUNT {
+                    let mut parts = vec![format!("filler message number {idx}")];
+                    if idx < 5 {
+                        parts.push("rare_five_token".to_string());
+                    }
+                    if idx < FTS_GLOBAL_PROBE_LIMIT - 1 {
+                        parts.push("rare_sixtythree_token".to_string());
+                    }
+                    if idx < FTS_GLOBAL_PROBE_LIMIT {
+                        parts.push("exact_sixtyfour_token".to_string());
+                    }
+                    if idx < 150 {
+                        parts.push("highfreq_lighthouse".to_string());
+                    }
+                    let mes = parts.join(" ");
+                    let raw = serde_json::json!({"name": "SoloGiant", "mes": mes}).to_string();
+                    msg_stmt
+                        .execute(params![cid, idx as i64, mes, raw])
+                        .map_err(|e| map_sqlite_error("insert giant msg", e))?;
+                }
+                Ok(cid)
+            })
+            .unwrap();
+
+        // Verify Stage 1 query plans: direct FTS5 probe and INTEGER PRIMARY KEY lookup.
+        lib.with_read(|conn| {
+            let mut probe_plan = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT rowid FROM chat_messages_fts
+                     WHERE chat_messages_fts MATCH ?1 LIMIT ?2",
+                )
+                .map_err(|e| map_sqlite_error("prepare probe plan", e))?;
+            let probe_details: Vec<String> = probe_plan
+                .query_map(
+                    params!["\"absentword\"", FTS_GLOBAL_PROBE_LIMIT as i64],
+                    |r| r.get::<_, String>(3),
+                )
+                .map_err(|e| map_sqlite_error("query probe plan", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("read probe plan", e))?;
+            assert!(
+                probe_details
+                    .iter()
+                    .any(|d| d.contains("VIRTUAL TABLE INDEX") && d.contains("chat_messages_fts")),
+                "Stage 1 probe must drive directly from chat_messages_fts, got {probe_details:?}"
+            );
+
+            let mut pk_plan = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT DISTINCT chat_id FROM chat_messages WHERE id IN (?, ?)",
+                )
+                .map_err(|e| map_sqlite_error("prepare pk plan", e))?;
+            let pk_details: Vec<String> = pk_plan
+                .query_map(params![1i64, 2i64], |r| r.get::<_, String>(3))
+                .map_err(|e| map_sqlite_error("query pk plan", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("read pk plan", e))?;
+            assert!(
+                pk_details.iter().any(|d| d.contains("INTEGER PRIMARY KEY")),
+                "Stage 1 rare-term lookup must use INTEGER PRIMARY KEY, got {pk_details:?}"
+            );
+
+            // Verify strategy selection via ScopedFtsCache state on a 100%-of-DB single chat.
+            let scope = ActiveChatIds::from_vec(vec![single_chat_id]);
+
+            let mut absent_cache = ScopedFtsCache::new();
+            let mut absent_out = HashSet::new();
+            query_fts_chat_ids_scoped(
+                conn,
+                "\"absentword\"",
+                &scope,
+                &mut absent_cache,
+                &mut absent_out,
+            )?;
+            assert!(absent_out.is_empty());
+            assert!(
+                absent_cache.total_msg_count.is_none() && absent_cache.scope_entry.is_none(),
+                "absent term must exit in Stage 1 without querying counts or MIN/MAX bounds"
+            );
+
+            let mut rare_cache = ScopedFtsCache::new();
+            let mut rare_out = HashSet::new();
+            query_fts_chat_ids_scoped(
+                conn,
+                "\"rare_sixtythree_token\"",
+                &scope,
+                &mut rare_cache,
+                &mut rare_out,
+            )?;
+            assert_eq!(rare_out, HashSet::from([single_chat_id]));
+            assert!(
+                rare_cache.total_msg_count.is_none() && rare_cache.scope_entry.is_none(),
+                "rare term (< 64 hits) must resolve in Stage 1 without querying counts or MIN/MAX"
+            );
+
+            let mut huge_freq_cache = ScopedFtsCache::new();
+            let mut huge_freq_out = HashSet::new();
+            query_fts_chat_ids_scoped(
+                conn,
+                "\"highfreq_lighthouse\"",
+                &scope,
+                &mut huge_freq_cache,
+                &mut huge_freq_out,
+            )?;
+            assert_eq!(huge_freq_out, HashSet::from([single_chat_id]));
+            assert_eq!(huge_freq_cache.total_msg_count, Some(MSG_COUNT as i64));
+            assert_eq!(
+                huge_freq_cache.scope_entry,
+                Some(ScopedFtsEntry {
+                    active_len: 1,
+                    scope_msg_count: MSG_COUNT as i64,
+                    rowid_bounds: None,
+                }),
+                "100%-of-DB frequent term must skip MIN/MAX bounds and use Stage 2 unbounded path"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // End-to-end repository parity checks.
+        assert!(
+            repo.search_chats("absentword", Some("SoloGiant"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Header-only & file_name matches MUST still work even when Stage 1 FTS returns 0 hits!
+        let hdr_hit = repo
+            .search_chats("header_only_absent_needle", Some("SoloGiant"))
+            .await
+            .unwrap();
+        assert_eq!(hdr_hit.len(), 1);
+        assert_eq!(hdr_hit[0].file_name, "giant_filename_marker.jsonl");
+
+        let file_hit = repo
+            .search_chats("giant_filename_marker", Some("SoloGiant"))
+            .await
+            .unwrap();
+        assert_eq!(file_hit.len(), 1);
+        assert_eq!(file_hit[0].file_name, "giant_filename_marker.jsonl");
+
+        // Cross-source AND: header-only absent-in-messages token + frequent message token.
+        let cross_hdr_msg = repo
+            .search_chats(
+                "header_only_absent_needle highfreq_lighthouse",
+                Some("SoloGiant"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_hdr_msg.len(), 1);
+        assert_eq!(cross_hdr_msg[0].file_name, "giant_filename_marker.jsonl");
+
+        for term in [
+            "rare_five_token",
+            "rare_sixtythree_token",
+            "exact_sixtyfour_token",
+            "highfreq_lighthouse",
+        ] {
+            let hits = repo.search_chats(term, Some("SoloGiant")).await.unwrap();
+            assert_eq!(hits.len(), 1, "expected match for {term}");
+            assert_eq!(hits[0].file_name, "giant_filename_marker.jsonl");
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_fts_two_stage_interleaved_characters_never_leak_across_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        // Create two chats for C0 and two chats for C1, then insert 160 strictly interleaved
+        // messages (`C0, C1, C0, C1, ...`) so C0's `[min_id, max_id]` spans every C1 row!
+        let (c0_ids, c1_ids) = lib
+            .with_tx(|tx| {
+                let mut chat_stmt = tx
+                    .prepare(
+                        "INSERT INTO chats (
+                            kind, owner_key, file_name, header_raw, chat_metadata_raw,
+                            message_count, byte_size, revision, created_at_ms, updated_at_ms
+                         ) VALUES ('character', ?1, ?2, ?3, '{}', ?4, 1024, 1, ?5, ?5)",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare interleaved chat insert", e))?;
+
+                chat_stmt
+                    .execute(params![
+                        "C0",
+                        "c0_older",
+                        r#"{"character_name":"C0","chat_metadata":{"hdr":"c0_header_only"}}"#,
+                        40i64,
+                        1000i64
+                    ])
+                    .map_err(|e| map_sqlite_error("insert c0_older", e))?;
+                let c0_old = tx.last_insert_rowid();
+
+                chat_stmt
+                    .execute(params![
+                        "C0",
+                        "c0_newer",
+                        r#"{"character_name":"C0","chat_metadata":{}}"#,
+                        40i64,
+                        3000i64
+                    ])
+                    .map_err(|e| map_sqlite_error("insert c0_newer", e))?;
+                let c0_new = tx.last_insert_rowid();
+
+                chat_stmt
+                    .execute(params![
+                        "C1",
+                        "c1_older",
+                        r#"{"character_name":"C1","chat_metadata":{"hdr":"c1_header_only"}}"#,
+                        40i64,
+                        2000i64
+                    ])
+                    .map_err(|e| map_sqlite_error("insert c1_older", e))?;
+                let c1_old = tx.last_insert_rowid();
+
+                chat_stmt
+                    .execute(params![
+                        "C1",
+                        "c1_newer",
+                        r#"{"character_name":"C1","chat_metadata":{}}"#,
+                        40i64,
+                        4000i64
+                    ])
+                    .map_err(|e| map_sqlite_error("insert c1_newer", e))?;
+                let c1_new = tx.last_insert_rowid();
+
+                let mut msg_stmt = tx
+                    .prepare(
+                        "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                         VALUES (?1, ?2, 'assistant', ?3, '2026-01-01', ?4, ?5)",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare interleaved msg insert", e))?;
+
+                // 80 rounds × 2 messages = 160 strictly interleaved rows.
+                for round in 0..80usize {
+                    let c0_cid = if round % 2 == 0 { c0_old } else { c0_new };
+                    let c1_cid = if round % 2 == 0 { c1_old } else { c1_new };
+                    let per_chat_idx = (round / 2) as i64;
+
+                    let mut c0_terms = vec![format!("interleaved_common round_{round}")];
+                    if round == 3 {
+                        c0_terms.push("rare_c0_only".to_string());
+                    }
+                    if round == 10 || round == 11 {
+                        c0_terms.push("rare_shared_both".to_string());
+                    }
+                    // Hit #65 globally: hits 0..64 live in C1, ONLY hit 65 lives in C0!
+                    if round == 79 {
+                        c0_terms.push("boundary_65th_in_c0".to_string());
+                    }
+                    let c0_mes = c0_terms.join(" ");
+                    let c0_raw = serde_json::json!({"name": "C0", "mes": c0_mes}).to_string();
+                    msg_stmt
+                        .execute(params![c0_cid, per_chat_idx, "C0", c0_mes, c0_raw])
+                        .map_err(|e| map_sqlite_error("insert c0 interleaved msg", e))?;
+
+                    let mut c1_terms = vec![format!("interleaved_common round_{round}")];
+                    if round < 10 {
+                        c1_terms.push("rare_c1_only".to_string());
+                    }
+                    if round == 10 || round == 11 {
+                        c1_terms.push("rare_shared_both".to_string());
+                    }
+                    if round < FTS_GLOBAL_PROBE_LIMIT {
+                        c1_terms.push("boundary_65th_in_c0".to_string());
+                    }
+                    if round < 70 {
+                        c1_terms.push("freq_c1_only".to_string());
+                    }
+                    let c1_mes = c1_terms.join(" ");
+                    let c1_raw = serde_json::json!({"name": "C1", "mes": c1_mes}).to_string();
+                    msg_stmt
+                        .execute(params![c1_cid, per_chat_idx, "C1", c1_mes, c1_raw])
+                        .map_err(|e| map_sqlite_error("insert c1 interleaved msg", e))?;
+                }
+                Ok((vec![c0_old, c0_new], vec![c1_old, c1_new]))
+            })
+            .unwrap();
+
+        async fn assert_interleaved_parity(repo: &SqliteChatRepository) {
+            // Absent word returns empty; header-only matches strictly its own character.
+            assert!(
+                repo.search_chats("absentword", Some("C0"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                repo.search_chats("c1_header_only", Some("C0"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let c0_hdr = repo
+                .search_chats("c0_header_only", Some("C0"))
+                .await
+                .unwrap();
+            assert_eq!(
+                c0_hdr
+                    .iter()
+                    .map(|r| r.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["c0_older.jsonl"]
+            );
+
+            // Rare term only in C1 never leaks into C0; rare term only in C0 matches only C0.
+            assert!(
+                repo.search_chats("rare_c1_only", Some("C0"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let c0_rare = repo.search_chats("rare_c0_only", Some("C0")).await.unwrap();
+            assert_eq!(
+                c0_rare
+                    .iter()
+                    .map(|r| r.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["c0_newer.jsonl"]
+            );
+
+            // Rare term in both C0 and C1 returns ONLY C0's chats in descending date order.
+            let c0_shared_rare = repo
+                .search_chats("rare_shared_both", Some("C0"))
+                .await
+                .unwrap();
+            assert_eq!(
+                c0_shared_rare
+                    .iter()
+                    .map(|r| r.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["c0_newer.jsonl", "c0_older.jsonl"]
+            );
+
+            // Boundary 65th hit: first 64 FTS hits are in C1, 65th hit is in C0 -> Stage 2 MUST find C0!
+            let boundary = repo
+                .search_chats("boundary_65th_in_c0", Some("C0"))
+                .await
+                .unwrap();
+            assert_eq!(
+                boundary
+                    .iter()
+                    .map(|r| r.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["c0_newer.jsonl"]
+            );
+
+            // High-frequency term only in C1 (>= 64 hits) never leaks into C0 even inside C0's bounds.
+            assert!(
+                repo.search_chats("freq_c1_only", Some("C0"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // High-frequency term in both C0 and C1 returns ONLY C0's chats in descending date order,
+            // matching unscoped search filtered by character_name == "C0".
+            let c0_common = repo
+                .search_chats("interleaved_common", Some("C0"))
+                .await
+                .unwrap();
+            let c0_files: Vec<String> = c0_common.iter().map(|r| r.file_name.clone()).collect();
+            assert_eq!(c0_files, vec!["c0_newer.jsonl", "c0_older.jsonl"]);
+
+            let unscoped_c0_files: Vec<String> = repo
+                .search_chats("interleaved_common", None)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.character_name == "C0")
+                .map(|r| r.file_name)
+                .collect();
+            assert_eq!(c0_files, unscoped_c0_files);
+        }
+
+        // Phase A: C0 is exactly 50% of DB (80 / 160) -> Stage 2 takes unbounded path (skips MIN/MAX).
+        lib.with_read(|conn| {
+            let scope = ActiveChatIds::from_vec(c0_ids.clone());
+            let mut cache = ScopedFtsCache::new();
+            let mut out = HashSet::new();
+            query_fts_chat_ids_scoped(
+                conn,
+                "\"interleaved_common\"",
+                &scope,
+                &mut cache,
+                &mut out,
+            )?;
+            assert_eq!(out, c0_ids.iter().copied().collect());
+            assert_eq!(cache.total_msg_count, Some(160));
+            assert_eq!(
+                cache.scope_entry,
+                Some(ScopedFtsEntry {
+                    active_len: 2,
+                    scope_msg_count: 80,
+                    rowid_bounds: None,
+                })
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_interleaved_parity(&repo).await;
+
+        // Phase B: Add background characters (240 extra msgs) so C0 drops to 80 / 400 (20% < 50%) ->
+        // Stage 2 now selects bounded `[min_id, max_id]` spanning all of C1's interleaved rows!
+        lib.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO chats (
+                    kind, owner_key, file_name, header_raw, chat_metadata_raw,
+                    message_count, byte_size, revision, created_at_ms, updated_at_ms
+                 ) VALUES ('character', 'Background', 'bg_chat', '{}', '{}', 240, 4096, 1, 500, 500)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("insert bg chat", e))?;
+            let bg_cid = tx.last_insert_rowid();
+            let mut msg_stmt = tx
+                .prepare(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                     VALUES (?1, ?2, 'assistant', 'Background', '2026-01-01', 'interleaved_common bg filler', '{\"mes\":\"interleaved_common bg filler\"}')",
+                )
+                .map_err(|e| map_sqlite_error("prepare bg msg", e))?;
+            for idx in 0..240i64 {
+                msg_stmt
+                    .execute(params![bg_cid, idx])
+                    .map_err(|e| map_sqlite_error("insert bg msg", e))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        lib.with_read(|conn| {
+            let scope = ActiveChatIds::from_vec(c0_ids.clone());
+            let mut cache = ScopedFtsCache::new();
+            let mut out = HashSet::new();
+            query_fts_chat_ids_scoped(
+                conn,
+                "\"interleaved_common\"",
+                &scope,
+                &mut cache,
+                &mut out,
+            )?;
+            assert_eq!(out, c0_ids.iter().copied().collect());
+            assert_eq!(cache.total_msg_count, Some(400));
+            let Some(ScopedFtsEntry {
+                active_len: len,
+                scope_msg_count: count,
+                rowid_bounds: Some(Some((min_id, max_id))),
+            }) = cache.scope_entry
+            else {
+                panic!(
+                    "expected Stage 2 bounded path with cached bounds, got {:?}",
+                    cache.scope_entry
+                );
+            };
+            assert_eq!((len, count), (2, 80));
+            // Verify C1 rows genuinely fall strictly inside C0's [min_id, max_id] bounds.
+            let c1_in_bounds: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_messages WHERE chat_id IN (?1, ?2) AND id BETWEEN ?3 AND ?4",
+                    params![c1_ids[0], c1_ids[1], min_id, max_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("count c1 inside c0 bounds", e))?;
+            assert!(c1_in_bounds >= 79);
+            Ok(())
+        })
+        .unwrap();
+        assert_interleaved_parity(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn scoped_fts_two_stage_narrow_multi_term_group_and_stale_message_count_safety() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        // Seed 10 characters: C0 has 2 chats (old + new, 20 msgs total), C1..C9 have 20 msgs each
+        // (180 msgs), plus 2 group chats (10 msgs total) => 210 total msgs; C0 is ~9.5% (< 50%).
+        let c0_chat_ids = lib
+            .with_tx(|tx| {
+                let mut chat_stmt = tx
+                    .prepare(
+                        "INSERT INTO chats (
+                            kind, owner_key, file_name, header_raw, chat_metadata_raw,
+                            message_count, byte_size, revision, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, '{}', ?5, 1024, 1, ?6, ?6)",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare narrow chat", e))?;
+                let mut msg_stmt = tx
+                    .prepare(
+                        "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                         VALUES (?1, ?2, 'assistant', ?3, '2026-01-01', ?4, ?5)",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare narrow msg", e))?;
+
+                // C0 old chat (10 msgs): has lighthouse + lantern + cross-msg rare_beacon + short "zx".
+                chat_stmt
+                    .execute(params![
+                        "character",
+                        "C0",
+                        "c0_old",
+                        r#"{"character_name":"C0","chat_metadata":{"note":"c0_old_hdr"}}"#,
+                        10i64,
+                        1000i64
+                    ])
+                    .map_err(|e| map_sqlite_error("insert c0_old", e))?;
+                let c0_old = tx.last_insert_rowid();
+                for idx in 0..10i64 {
+                    let mes = match idx {
+                        0 => "lighthouse_freq alpha_msg",
+                        1 => "lantern_freq beta_msg",
+                        2 => "rare_beacon gamma_msg",
+                        3 => "short marker zx here",
+                        _ => "lighthouse_freq filler",
+                    };
+                    let raw = serde_json::json!({"name": "C0", "mes": mes}).to_string();
+                    msg_stmt
+                        .execute(params![c0_old, idx, "C0", mes, raw])
+                        .map_err(|e| map_sqlite_error("insert c0_old msg", e))?;
+                }
+
+                // Background characters C1..C9 (9 × 20 = 180 msgs) inserted between C0 old & C0 new.
+                for ch in 1..=9usize {
+                    let owner = format!("C{ch}");
+                    let stem = format!("c{ch}_main");
+                    chat_stmt
+                        .execute(params![
+                            "character",
+                            owner,
+                            stem,
+                            format!(r#"{{"character_name":"{owner}"}}"#),
+                            20i64,
+                            2000 + ch as i64
+                        ])
+                        .map_err(|e| map_sqlite_error("insert other char", e))?;
+                    let cid = tx.last_insert_rowid();
+                    for idx in 0..20i64 {
+                        let mes = if idx % 2 == 0 {
+                            "lighthouse_freq lantern_freq background"
+                        } else {
+                            "lighthouse_freq background"
+                        };
+                        let raw = serde_json::json!({"name": owner, "mes": mes}).to_string();
+                        msg_stmt
+                            .execute(params![cid, idx, owner, mes, raw])
+                            .map_err(|e| map_sqlite_error("insert other msg", e))?;
+                    }
+                }
+
+                // C0 new chat (10 msgs): has lighthouse_freq + global_unique_anchor, NOT lantern_freq/rare_beacon.
+                chat_stmt
+                    .execute(params![
+                        "character",
+                        "C0",
+                        "c0_new",
+                        r#"{"character_name":"C0","chat_metadata":{"note":"c0_new_hdr"}}"#,
+                        10i64,
+                        5000i64
+                    ])
+                    .map_err(|e| map_sqlite_error("insert c0_new", e))?;
+                let c0_new = tx.last_insert_rowid();
+                for idx in 0..10i64 {
+                    let mes = if idx == 0 {
+                        "lighthouse_freq global_unique_anchor"
+                    } else {
+                        "lighthouse_freq recent_c0"
+                    };
+                    let raw = serde_json::json!({"name": "C0", "mes": mes}).to_string();
+                    msg_stmt
+                        .execute(params![c0_new, idx, "C0", mes, raw])
+                        .map_err(|e| map_sqlite_error("insert c0_new msg", e))?;
+                }
+
+                // Two group chats (5 msgs each = 10 msgs) sharing lighthouse_freq + group-only rare token.
+                for (stem, ts, extra) in [
+                    ("grp_alpha", 3000i64, "rare_group_only"),
+                    ("grp_beta", 4000i64, "group_beta_only"),
+                ] {
+                    chat_stmt
+                        .execute(params!["group", "", stem, r#"{"chat_metadata":{}}"#, 5i64, ts])
+                        .map_err(|e| map_sqlite_error("insert group chat", e))?;
+                    let gid = tx.last_insert_rowid();
+                    for idx in 0..5i64 {
+                        let mes = if idx == 0 {
+                            format!("lighthouse_freq {extra}")
+                        } else {
+                            "lighthouse_freq group_common".to_string()
+                        };
+                        let raw = serde_json::json!({"name": "Member", "mes": mes}).to_string();
+                        msg_stmt
+                            .execute(params![gid, idx, "Member", mes, raw])
+                            .map_err(|e| map_sqlite_error("insert group msg", e))?;
+                    }
+                }
+
+                Ok(vec![c0_old, c0_new])
+            })
+            .unwrap();
+
+        // 1. Narrow C0 high-frequency term hits BOTH old & new C0 chats in descending date order
+        //    via Stage 2 bounded path, and cache reuses bounds for unchanged cardinality.
+        lib.with_read(|conn| {
+            let scope = ActiveChatIds::from_vec(c0_chat_ids.clone());
+            let mut cache = ScopedFtsCache::new();
+            let mut out1 = HashSet::new();
+            query_fts_chat_ids_scoped(conn, "\"lighthouse_freq\"", &scope, &mut cache, &mut out1)?;
+            assert_eq!(out1, c0_chat_ids.iter().copied().collect());
+            assert_eq!(cache.total_msg_count, Some(210));
+            assert!(matches!(
+                cache.scope_entry,
+                Some(ScopedFtsEntry {
+                    active_len: 2,
+                    scope_msg_count: 20,
+                    rowid_bounds: Some(Some(_)),
+                })
+            ));
+
+            let mut out2 = HashSet::new();
+            query_fts_chat_ids_scoped(conn, "\"lantern_freq\"", &scope, &mut cache, &mut out2)?;
+            assert_eq!(out2, HashSet::from([c0_chat_ids[0]]));
+            assert!(matches!(
+                cache.scope_entry,
+                Some(ScopedFtsEntry {
+                    active_len: 2,
+                    scope_msg_count: 20,
+                    rowid_bounds: Some(Some(_)),
+                })
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        let c0_highfreq = repo
+            .search_chats("lighthouse_freq", Some("C0"))
+            .await
+            .unwrap();
+        assert_eq!(
+            c0_highfreq
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_new.jsonl", "c0_old.jsonl"]
+        );
+
+        // 2. Multi-term AND: rare + high-frequency (both orders), two high-frequency terms,
+        //    and short (< 3 char) + FTS term (both rare and frequent).
+        for query in [
+            "rare_beacon lighthouse_freq",
+            "lighthouse_freq rare_beacon",
+            "lighthouse_freq lantern_freq",
+            "zx lighthouse_freq",
+            "lighthouse_freq zx",
+            "zx rare_beacon",
+        ] {
+            let hits = repo.search_chats(query, Some("C0")).await.unwrap();
+            assert_eq!(
+                hits.iter()
+                    .map(|r| r.file_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["c0_old.jsonl"],
+                "unexpected result for C0 query `{query}`"
+            );
+        }
+
+        // 3. Unscoped multi-term AND where term 1 narrows active to <= SQLITE_IN_BATCH_SIZE and
+        //    term 2 exercises scoped Stage 1 (absent / rare) and Stage 2 (frequent).
+        assert!(
+            repo.search_chats("global_unique_anchor absentword", None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let global_narrow_freq = repo
+            .search_chats("global_unique_anchor lighthouse_freq", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            global_narrow_freq
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_new.jsonl"]
+        );
+        let global_narrow_rare = repo
+            .search_chats("rare_beacon lantern_freq", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            global_narrow_rare
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_old.jsonl"]
+        );
+
+        // 4. Group scopes (all groups & subset allowlist) with absent / rare / frequent terms.
+        assert!(
+            repo.search_group_chats("absentword", None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let all_groups_freq = repo
+            .search_group_chats("lighthouse_freq", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            all_groups_freq
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["grp_beta.jsonl", "grp_alpha.jsonl"]
+        );
+        let subset_group = vec!["grp_alpha.jsonl".to_string()];
+        let subset_rare = repo
+            .search_group_chats("rare_group_only", Some(&subset_group))
+            .await
+            .unwrap();
+        assert_eq!(
+            subset_rare
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["grp_alpha.jsonl"]
+        );
+        assert!(
+            repo.search_group_chats("group_beta_only", Some(&subset_group))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 5. Stale/zero `chats.message_count` safety: zeroing `message_count` MUST NEVER drop real
+        //    matching chats — Stage 2 falls back to unbounded FTS5 and preserves exact parity!
+        lib.with_write(|conn| {
+            conn.execute(
+                "UPDATE chats SET message_count = 0 WHERE owner_key = 'C0'",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("zero c0 message_count", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        lib.with_read(|conn| {
+            let scope = ActiveChatIds::from_vec(c0_chat_ids.clone());
+            let mut cache = ScopedFtsCache::new();
+            let mut out = HashSet::new();
+            query_fts_chat_ids_scoped(conn, "\"lighthouse_freq\"", &scope, &mut cache, &mut out)?;
+            assert_eq!(out, c0_chat_ids.iter().copied().collect());
+            assert_eq!(
+                cache.scope_entry,
+                Some(ScopedFtsEntry {
+                    active_len: 2,
+                    scope_msg_count: 0,
+                    rowid_bounds: None,
+                }),
+                "zero/stale scope message_count must skip MIN/MAX and fall back to unbounded"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        let stale_c0_freq = repo
+            .search_chats("lighthouse_freq", Some("C0"))
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_c0_freq
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_new.jsonl", "c0_old.jsonl"]
+        );
+        let stale_c0_and = repo
+            .search_chats("rare_beacon lighthouse_freq zx", Some("C0"))
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_c0_and
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_old.jsonl"]
+        );
+        let stale_c0_hdr = repo.search_chats("c0_old_hdr", Some("C0")).await.unwrap();
+        assert_eq!(
+            stale_c0_hdr
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_old.jsonl"]
+        );
+
+        // Even zeroing EVERY chat's `message_count` globally preserves 100% exact results.
+        lib.with_write(|conn| {
+            conn.execute("UPDATE chats SET message_count = 0", [])
+                .map_err(|e| map_sqlite_error("zero all message_count", e))?;
+            Ok(())
+        })
+        .unwrap();
+        let all_zero_c0 = repo
+            .search_chats("lighthouse_freq", Some("C0"))
+            .await
+            .unwrap();
+        assert_eq!(
+            all_zero_c0
+                .iter()
+                .map(|r| r.file_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c0_new.jsonl", "c0_old.jsonl"]
+        );
     }
 }

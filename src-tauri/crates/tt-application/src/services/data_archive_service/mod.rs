@@ -16,10 +16,10 @@ use crate::services::data_change_reconciler::DataChangeReconciler;
 use crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
 use tt_domain::errors::DomainError;
 
-pub(crate) use job::DataArchiveJobHandle;
 pub use job::DataArchiveJobRegistry;
 #[cfg(test)]
 pub(crate) use job::MAX_RETAINED_TERMINAL_JOBS;
+pub(crate) use job::{DataArchiveJobHandle, ExportCompletionDecision};
 pub(crate) use ports::{ArchiveExportExecutionReport, UserBackupArchiveTarget};
 #[cfg(test)]
 pub(crate) use ports::{
@@ -125,12 +125,39 @@ impl DataArchiveService {
         runtime.clone().spawn(async move {
             let _prune_on_drop = PruneTerminalJobsOnDrop { jobs };
             let _ = job.mark_running("starting", "Import job started");
-            let guard = match storage_maintenance.prepare_archive(true).await {
-                Ok(guard) => guard,
-                Err(error) => {
-                    let _ = job.mark_failed(&error.to_string());
+            if job.is_cancel_requested() {
+                let _ = job.mark_cancelled();
+                files.cleanup_directory(&workspace_root);
+                return;
+            }
+            let guard = tokio::select! {
+                biased;
+                () = job.cancelled() => {
+                    let _ = job.mark_cancelled();
                     files.cleanup_directory(&workspace_root);
                     return;
+                }
+                prepare_result = storage_maintenance.prepare_archive(true) => {
+                    match prepare_result {
+                        Ok(guard) => {
+                            if job.is_cancel_requested() {
+                                drop(guard);
+                                let _ = job.mark_cancelled();
+                                files.cleanup_directory(&workspace_root);
+                                return;
+                            }
+                            guard
+                        }
+                        Err(error) => {
+                            if job.is_cancel_requested() || is_cancelled_error(&error) {
+                                let _ = job.mark_cancelled();
+                            } else {
+                                let _ = job.mark_failed(&error.to_string());
+                            }
+                            files.cleanup_directory(&workspace_root);
+                            return;
+                        }
+                    }
                 }
             };
 
@@ -138,6 +165,14 @@ impl DataArchiveService {
             let blocking_result = runtime
                 .spawn_blocking(move || {
                     let _guard = guard;
+                    if blocking_job.is_cancel_requested() {
+                        return Err(
+                            tt_domain::models::data_archive::DataArchiveImportFailure::new(
+                                DomainError::cancelled("Job cancelled"),
+                                tt_domain::models::data_archive::DataArchiveLocalMutationSummary::default(),
+                            ),
+                        );
+                    }
                     let progress_job = blocking_job.clone();
                     let mut report_progress =
                         move |stage: &str, progress_percent: f32, message: &str| {
@@ -290,7 +325,7 @@ impl DataArchiveService {
                 matches!(retention, RegistryRetention::RemoveOnFinish).then(|| {
                     UnregisterJobOnDrop {
                         jobs: jobs.clone(),
-                        job_id,
+                        job_id: job_id.clone(),
                     }
                 });
             let _prune_on_drop = matches!(retention, RegistryRetention::RetainForPolling)
@@ -302,28 +337,39 @@ impl DataArchiveService {
                 return Err(DomainError::cancelled("Job cancelled"));
             }
 
-            let guard = match storage_maintenance.prepare_archive(false).await {
-                Ok(guard) => guard,
-                Err(error) => {
-                    let cancelled = task_job.is_cancel_requested() || is_cancelled_error(&error);
-                    if cancelled {
-                        let _ = task_job.mark_cancelled();
-                    } else {
-                        let _ = task_job.mark_failed(&error.to_string());
+            let guard = tokio::select! {
+                biased;
+                () = task_job.cancelled() => {
+                    let _ = task_job.mark_cancelled();
+                    return Err(DomainError::cancelled("Job cancelled"));
+                }
+                prepare_result = storage_maintenance.prepare_archive(false) => {
+                    match prepare_result {
+                        Ok(guard) => {
+                            if task_job.is_cancel_requested() {
+                                drop(guard);
+                                let _ = task_job.mark_cancelled();
+                                return Err(DomainError::cancelled("Job cancelled"));
+                            }
+                            guard
+                        }
+                        Err(error) => {
+                            let cancelled =
+                                task_job.is_cancel_requested() || is_cancelled_error(&error);
+                            if cancelled {
+                                let _ = task_job.mark_cancelled();
+                            } else {
+                                let _ = task_job.mark_failed(&error.to_string());
+                            }
+                            return Err(if cancelled {
+                                DomainError::cancelled("Job cancelled")
+                            } else {
+                                error
+                            });
+                        }
                     }
-                    return Err(if cancelled {
-                        DomainError::cancelled("Job cancelled")
-                    } else {
-                        error
-                    });
                 }
             };
-
-            if task_job.is_cancel_requested() {
-                drop(guard);
-                let _ = task_job.mark_cancelled();
-                return Err(DomainError::cancelled("Job cancelled"));
-            }
 
             let blocking_job = task_job.clone();
             let blocking_result = runtime
@@ -350,16 +396,59 @@ impl DataArchiveService {
                     match task_job
                         .try_complete_export(report.file_name.clone(), report.archive_path.clone())
                     {
-                        Ok(true) => Ok(report),
-                        Ok(false) => {
-                            // Safe: `run_export` succeeded and `try_complete_export` atomically
-                            // transitioned to `CANCELLED` without ever publishing `COMPLETED`, so
-                            // this task is the sole owner of `report.archive_path`.
-                            let _ = files.cleanup_export(&report.archive_path);
+                        Ok(ExportCompletionDecision::Completed) => Ok(report),
+                        Ok(ExportCompletionDecision::CancelledNeedsCleanup) => {
+                            let cleanup_files = files.clone();
+                            let cleanup_path = report.archive_path.clone();
+                            let cleanup_result = runtime
+                                .spawn_blocking(move || cleanup_files.cleanup_export(&cleanup_path))
+                                .await;
+                            match cleanup_result {
+                                Ok(Ok(())) | Ok(Err(DomainError::NotFound(_))) => {
+                                    let _ = task_job.mark_cancelled();
+                                    Err(DomainError::cancelled("Job cancelled"))
+                                }
+                                Ok(Err(error)) => {
+                                    let message = format!(
+                                        "Export cancelled, but failed to remove archive {}: {}",
+                                        report.archive_path.display(),
+                                        error
+                                    );
+                                    tracing::warn!(
+                                        job_id = %job_id,
+                                        path = %report.archive_path.display(),
+                                        error = %error,
+                                        "Failed to remove archive after late export cancellation"
+                                    );
+                                    let _ = task_job.mark_failed(&message);
+                                    Err(DomainError::InternalError(message))
+                                }
+                                Err(join_error) => {
+                                    let message = format!(
+                                        "Export cancelled, but cleanup task failed for {}: {}",
+                                        report.archive_path.display(),
+                                        join_error
+                                    );
+                                    tracing::warn!(
+                                        job_id = %job_id,
+                                        path = %report.archive_path.display(),
+                                        error = %join_error,
+                                        "Late export cancellation cleanup task failed"
+                                    );
+                                    let _ = task_job.mark_failed(&message);
+                                    Err(DomainError::InternalError(message))
+                                }
+                            }
+                        }
+                        Ok(ExportCompletionDecision::AlreadyTerminal) => {
                             Err(DomainError::cancelled("Job cancelled"))
                         }
                         Err(error) => {
-                            let _ = files.cleanup_export(&report.archive_path);
+                            let cleanup_files = files.clone();
+                            let cleanup_path = report.archive_path.clone();
+                            let _ = runtime
+                                .spawn_blocking(move || cleanup_files.cleanup_export(&cleanup_path))
+                                .await;
                             Err(error)
                         }
                     }

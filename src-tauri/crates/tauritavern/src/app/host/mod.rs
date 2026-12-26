@@ -24,6 +24,7 @@ use crate::infrastructure::agent_extension_tools::AgentExtensionTools;
 use crate::presentation::commands::agent_live_projection::AgentRunLiveProjectionResource;
 use crate::presentation::commands::byte_reader_commands::ByteResource;
 use crate::presentation::commands::chat_swipe_commands::SwipeSourceResource;
+use crate::presentation::commands::data_archive_commands::PageExportJobLeaseResource;
 use crate::presentation::commands::helpers::close_page_resources;
 use crate::presentation::commands::registry::invoke_handler;
 use crate::presentation::web_resources::sandbox_protocol::SandboxDocumentStore;
@@ -59,6 +60,7 @@ pub(crate) fn run() {
                 close_page_resources::<ByteResource>(webview);
                 close_page_resources::<SwipeSourceResource>(webview);
                 close_page_resources::<AgentRunLiveProjectionResource>(webview);
+                close_page_resources::<PageExportJobLeaseResource>(webview);
             }
         })
         .build(context)

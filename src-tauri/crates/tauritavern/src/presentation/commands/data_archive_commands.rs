@@ -1,16 +1,256 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-#[cfg(mobile)]
-use tauri::Manager;
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, Resource, ResourceId, ResourceTable, State, Webview, WebviewWindow};
 
 use crate::app::AppState;
 use crate::platform::file_transfer::{self, PickKind};
 use crate::presentation::commands::file_transfer_commands::DeliveryResult;
 use crate::presentation::commands::helpers::{log_command, map_command_error};
 use crate::presentation::errors::CommandError;
-use tt_application::dto::data_archive_dto::DataArchiveJobStatus;
+use tt_application::dto::data_archive_dto::{
+    DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_FAILED,
+    DataArchiveJobStatus,
+};
+use tt_application::services::data_archive_service::DataArchiveService;
+use tt_domain::errors::DomainError;
+
+enum PageExportJobLeaseState {
+    Pending,
+    Bound(String),
+    Released,
+}
+
+/// Binds a page-scoped export job to the webview lifecycle so page reload or navigation before
+/// delivery cancels/disposes the export instead of leaking an eternally protected archive.
+pub(crate) struct PageExportJobLeaseResource {
+    service: Arc<DataArchiveService>,
+    state: Mutex<PageExportJobLeaseState>,
+}
+
+impl PageExportJobLeaseResource {
+    pub(crate) fn new(service: Arc<DataArchiveService>) -> Self {
+        Self {
+            service,
+            state: Mutex::new(PageExportJobLeaseState::Pending),
+        }
+    }
+
+    pub(crate) fn bind(&self, job_id: String) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*state, PageExportJobLeaseState::Pending) {
+            *state = PageExportJobLeaseState::Bound(job_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn release_if_matches(&self, job_id: &str) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*state {
+            PageExportJobLeaseState::Bound(bound_id) if bound_id == job_id => {
+                *state = PageExportJobLeaseState::Released;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn release_without_discard(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = PageExportJobLeaseState::Released;
+    }
+
+    pub(crate) fn is_stale_or_released(&self) -> bool {
+        let bound_id = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*state {
+                PageExportJobLeaseState::Pending => return false,
+                PageExportJobLeaseState::Released => return true,
+                PageExportJobLeaseState::Bound(job_id) => job_id.clone(),
+            }
+        };
+        match self.service.get_status(&bound_id) {
+            Err(DomainError::NotFound(_)) => true,
+            Ok(status) => {
+                matches!(
+                    status.state.as_str(),
+                    DATA_ARCHIVE_STATE_FAILED | DATA_ARCHIVE_STATE_CANCELLED
+                ) || status
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.artifact_state.as_deref())
+                    == Some(DATA_ARCHIVE_ARTIFACT_DISPOSED)
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn close_and_discard(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let job_id = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match std::mem::replace(&mut *state, PageExportJobLeaseState::Released) {
+                PageExportJobLeaseState::Bound(job_id) => job_id,
+                PageExportJobLeaseState::Pending | PageExportJobLeaseState::Released => {
+                    return None;
+                }
+            }
+        };
+
+        match self.service.discard_export_job_nonblocking(&job_id) {
+            Ok(handle) => handle,
+            Err(DomainError::NotFound(_)) => None,
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    error = %error,
+                    "Failed to discard page-scoped export job on page lifecycle close"
+                );
+                None
+            }
+        }
+    }
+}
+
+impl Resource for PageExportJobLeaseResource {
+    fn close(self: Arc<Self>) {
+        let _ = self.close_and_discard();
+    }
+}
+
+fn release_page_export_lease(table: &mut ResourceTable, job_id: &str) {
+    let matched_ids: Vec<ResourceId> = table
+        .names()
+        .map(|(rid, _)| rid)
+        .filter(|rid| {
+            table
+                .get::<PageExportJobLeaseResource>(*rid)
+                .is_ok_and(|lease| lease.release_if_matches(job_id))
+        })
+        .collect();
+    for rid in matched_ids {
+        let _ = table.close(rid);
+    }
+}
+
+fn sweep_stale_page_export_leases(table: &mut ResourceTable) {
+    let stale_ids: Vec<ResourceId> = table
+        .names()
+        .map(|(rid, _)| rid)
+        .filter(|rid| {
+            table
+                .get::<PageExportJobLeaseResource>(*rid)
+                .is_ok_and(|lease| {
+                    if lease.is_stale_or_released() {
+                        lease.release_without_discard();
+                        true
+                    } else {
+                        false
+                    }
+                })
+        })
+        .collect();
+    for rid in stale_ids {
+        let _ = table.close(rid);
+    }
+}
+
+async fn discard_export_after_startup_race(service: Arc<DataArchiveService>, job_id: String) {
+    let cleanup_job_id = job_id.clone();
+    match tauri::async_runtime::spawn_blocking(move || service.discard_export_job(&cleanup_job_id))
+        .await
+    {
+        Ok(Ok(())) | Ok(Err(DomainError::NotFound(_))) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %error,
+                "Failed to discard export job after page reloaded during startup"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %error,
+                "Export startup-race discard task failed"
+            );
+        }
+    }
+}
+
+async fn bind_or_discard_started_export(
+    service: &Arc<DataArchiveService>,
+    lease: &PageExportJobLeaseResource,
+    job_id: String,
+) -> Result<String, CommandError> {
+    if lease.bind(job_id.clone()) {
+        return Ok(job_id);
+    }
+    discard_export_after_startup_race(service.clone(), job_id).await;
+    Err(CommandError::Cancelled(
+        "Page reloaded before export started".to_string(),
+    ))
+}
+
+async fn start_page_scoped_export<F>(
+    webview: &Webview,
+    service: Arc<DataArchiveService>,
+    task_label: &'static str,
+    error_context: &'static str,
+    start_fn: F,
+) -> Result<String, CommandError>
+where
+    F: FnOnce(&DataArchiveService) -> Result<String, DomainError> + Send + 'static,
+{
+    let (rid, lease) = {
+        let mut table = webview.resources_table();
+        sweep_stale_page_export_leases(&mut table);
+        let rid = table.add(PageExportJobLeaseResource::new(service.clone()));
+        let lease = table
+            .get::<PageExportJobLeaseResource>(rid)
+            .expect("just-inserted PageExportJobLeaseResource must exist");
+        (rid, lease)
+    };
+
+    let start_service = service.clone();
+    let start_result = tauri::async_runtime::spawn_blocking(move || start_fn(&start_service))
+        .await
+        .map_err(|error| CommandError::InternalServerError(format!("{task_label}: {error}")))
+        .and_then(|res| res.map_err(map_command_error(error_context)));
+
+    let job_id = match start_result {
+        Ok(job_id) => job_id,
+        Err(error) => {
+            lease.release_without_discard();
+            let _ = webview.resources_table().close(rid);
+            return Err(error);
+        }
+    };
+
+    match bind_or_discard_started_export(&service, &lease, job_id).await {
+        Ok(job_id) => Ok(job_id),
+        Err(error) => {
+            let _ = webview.resources_table().close(rid);
+            Err(error)
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub struct ImportArchiveResult {
@@ -82,15 +322,18 @@ pub async fn import_data_archive_from_picker(
 #[tauri::command]
 pub async fn start_export_data_archive(
     app_state: State<'_, Arc<AppState>>,
+    webview: Webview,
 ) -> Result<String, CommandError> {
     log_command("start_export_data_archive");
     let service = app_state.services.sync.data_archive_service.clone();
-    tauri::async_runtime::spawn_blocking(move || service.start_export())
-        .await
-        .map_err(|error| {
-            CommandError::InternalServerError(format!("Export startup task failed: {error}"))
-        })?
-        .map_err(map_command_error("Failed to start data archive export"))
+    start_page_scoped_export(
+        &webview,
+        service,
+        "Export startup task failed",
+        "Failed to start data archive export",
+        |service| service.start_export(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -128,6 +371,7 @@ pub async fn save_export_data_archive(
     log_command(format!("save_export_data_archive {job_id}"));
     let service = &app_state.services.sync.data_archive_service;
     let artifact = service.claim_export_artifact(&job_id)?;
+    release_page_export_lease(&mut window.resources_table(), &job_id);
     let delivery =
         file_transfer::deliver(&window, artifact.archive_path, &artifact.file_name).await;
     service.finish_export_delivery(&job_id)?;
@@ -137,9 +381,11 @@ pub async fn save_export_data_archive(
 #[tauri::command]
 pub async fn discard_export_data_archive(
     app_state: State<'_, Arc<AppState>>,
+    webview: Webview,
     job_id: String,
 ) -> Result<(), CommandError> {
     log_command(format!("discard_export_data_archive {job_id}"));
+    release_page_export_lease(&mut webview.resources_table(), &job_id);
     let service = app_state.services.sync.data_archive_service.clone();
     tauri::async_runtime::spawn_blocking(move || service.discard_export_job(&job_id))
         .await
@@ -158,6 +404,7 @@ pub struct StartUserBackupExportResult {
 #[tauri::command]
 pub async fn start_export_user_backup_archive(
     app_state: State<'_, Arc<AppState>>,
+    webview: Webview,
     handle: String,
 ) -> Result<StartUserBackupExportResult, CommandError> {
     let includes_secrets = app_state
@@ -170,16 +417,14 @@ pub async fn start_export_user_backup_archive(
         "start_export_user_backup_archive {handle} includes_secrets={includes_secrets}"
     ));
     let service = app_state.services.sync.data_archive_service.clone();
-    let job_id = tauri::async_runtime::spawn_blocking(move || {
-        service.start_user_backup_export(handle, includes_secrets)
-    })
-    .await
-    .map_err(|error| {
-        CommandError::InternalServerError(format!(
-            "User backup export startup task failed: {error}"
-        ))
-    })?
-    .map_err(map_command_error("Failed to start user backup export"))?;
+    let job_id = start_page_scoped_export(
+        &webview,
+        service,
+        "User backup export startup task failed",
+        "Failed to start user backup export",
+        move |service| service.start_user_backup_export(handle, includes_secrets),
+    )
+    .await?;
     Ok(StartUserBackupExportResult {
         job_id,
         includes_secrets,
@@ -220,4 +465,540 @@ pub async fn export_user_backup_archive(
         delivery: delivery.into(),
         includes_secrets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tauri::ResourceTable;
+    use tt_application::dto::data_archive_dto::{
+        DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED,
+        DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED,
+        DataArchiveJobStatus,
+    };
+    use tt_application::services::data_archive_service::{
+        DataArchiveExecutor, DataArchiveFileGateway, DataArchiveJobRegistry, DataArchiveService,
+    };
+    use tt_application::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator;
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::data_archive::DataArchiveImportFailure;
+    use tt_ports::data_archive::{
+        ArchiveExportExecutionReport, ArchiveImportExecutionReport, ExportArchiveExecutionRequest,
+        ImportArchiveExecutionRequest, UserBackupArchiveExecutionRequest, UserBackupArchiveTarget,
+    };
+    use tt_ports::database::PrimaryStorageMaintenance;
+    use tt_ports::sync::DataChangeReconciler;
+
+    use super::*;
+
+    struct TestMaintenanceHook {
+        lock: Arc<tokio::sync::RwLock<()>>,
+    }
+
+    #[async_trait]
+    impl PrimaryStorageMaintenance for TestMaintenanceHook {
+        async fn prepare_maintenance(
+            &self,
+            _close_connections: bool,
+            _non_blocking: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            Ok(self.lock.clone().write_owned().await)
+        }
+
+        async fn prepare_sync_maintenance(
+            &self,
+            _receiving: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct RealFsLeaseTestGateway {
+        next_output_path: Mutex<PathBuf>,
+        last_protected_paths: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for RealFsLeaseTestGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            *self.last_protected_paths.lock().unwrap() = protected_paths.to_vec();
+            let output_path = self.next_output_path.lock().unwrap().clone();
+            Ok(ExportArchiveExecutionRequest {
+                data_root: output_path.parent().unwrap().to_path_buf(),
+                file_name: output_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string(),
+                output_path,
+            })
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            handle: &str,
+            include_secrets: bool,
+            protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            *self.last_protected_paths.lock().unwrap() = protected_paths.to_vec();
+            let output_path = self.next_output_path.lock().unwrap().clone();
+            Ok(UserBackupArchiveTarget {
+                file_name: format!("{handle}-backup.zip"),
+                request: UserBackupArchiveExecutionRequest {
+                    user_root: output_path.parent().unwrap().to_path_buf(),
+                    output_path,
+                    include_secrets,
+                },
+            })
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            match std::fs::remove_file(archive_path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Err(DomainError::NotFound(format!(
+                        "Export archive not found: {}",
+                        archive_path.display()
+                    )))
+                }
+                Err(error) => Err(DomainError::InternalError(format!(
+                    "Failed to remove {}: {error}",
+                    archive_path.display()
+                ))),
+            }
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct NoopReconciler;
+
+    #[async_trait]
+    impl DataChangeReconciler for NoopReconciler {
+        async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct ControlledExportExecutor {
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        fail_next: AtomicBool,
+        observed_cancelled: AtomicBool,
+    }
+
+    impl ControlledExportExecutor {
+        fn immediate() -> Self {
+            Self {
+                started: Mutex::new(None),
+                release: Mutex::new(None),
+                fail_next: AtomicBool::new(false),
+                observed_cancelled: AtomicBool::new(false),
+            }
+        }
+
+        fn arm_pause(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *self.started.lock().unwrap() = Some(started_tx);
+            *self.release.lock().unwrap() = Some(release_rx);
+            self.observed_cancelled.store(false, Ordering::Release);
+            (started_rx, release_tx)
+        }
+
+        fn run_export(
+            &self,
+            output_path: &Path,
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), DomainError> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("test must release controlled export executor");
+            }
+            if is_cancelled() {
+                self.observed_cancelled.store(true, Ordering::Release);
+                return Err(DomainError::cancelled("Job cancelled"));
+            }
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err(DomainError::InternalError("injected export error".into()));
+            }
+            std::fs::write(output_path, b"PK\x05\x06test-archive").map_err(|error| {
+                DomainError::InternalError(format!("write archive failed: {error}"))
+            })
+        }
+    }
+
+    impl DataArchiveExecutor for ControlledExportExecutor {
+        fn import_full_data(
+            &self,
+            _request: ImportArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveImportExecutionReport, DataArchiveImportFailure> {
+            unreachable!()
+        }
+
+        fn export_full_data(
+            &self,
+            request: ExportArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<ArchiveExportExecutionReport, DomainError> {
+            self.run_export(&request.output_path, is_cancelled)?;
+            Ok(ArchiveExportExecutionReport {
+                file_name: request.file_name,
+                archive_path: request.output_path,
+            })
+        }
+
+        fn export_user_backup(
+            &self,
+            request: UserBackupArchiveExecutionRequest,
+            _report_progress: &mut dyn FnMut(&str, f32, &str),
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), DomainError> {
+            self.run_export(&request.output_path, is_cancelled)
+        }
+    }
+
+    async fn wait_terminal(
+        service: &DataArchiveService,
+        job_id: &str,
+        expected: &str,
+    ) -> DataArchiveJobStatus {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = service.get_status(job_id).expect("job status");
+                if matches!(
+                    status.state.as_str(),
+                    DATA_ARCHIVE_STATE_COMPLETED
+                        | DATA_ARCHIVE_STATE_FAILED
+                        | DATA_ARCHIVE_STATE_CANCELLED
+                ) {
+                    assert_eq!(status.state, expected, "unexpected status: {status:?}");
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let status = service.get_status(job_id);
+            panic!("timed out waiting for job {job_id} to reach {expected}: {status:?}")
+        })
+    }
+
+    fn close_all_page_export_leases(table: &mut ResourceTable) {
+        let ids: Vec<ResourceId> = table
+            .names()
+            .map(|(rid, _)| rid)
+            .filter(|rid| table.get::<PageExportJobLeaseResource>(*rid).is_ok())
+            .collect();
+        for rid in ids {
+            let _ = table.close(rid);
+        }
+    }
+
+    fn count_page_export_leases(table: &ResourceTable) -> usize {
+        table
+            .names()
+            .filter(|(rid, _)| table.get::<PageExportJobLeaseResource>(*rid).is_ok())
+            .count()
+    }
+
+    #[tokio::test]
+    async fn page_export_lease_handles_startup_race_running_completed_in_flight_and_table_cleanup()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let hook = Arc::new(TestMaintenanceHook {
+            lock: Arc::new(tokio::sync::RwLock::new(())),
+        });
+        let jobs = Arc::new(DataArchiveJobRegistry::new());
+        let gateway = Arc::new(RealFsLeaseTestGateway {
+            next_output_path: Mutex::new(temp.path().join("init.zip")),
+            last_protected_paths: Mutex::new(Vec::new()),
+        });
+        let executor = Arc::new(ControlledExportExecutor::immediate());
+        let service = Arc::new(DataArchiveService::new(
+            Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
+                hook.clone(),
+            )),
+            jobs.clone(),
+            tokio::runtime::Handle::current(),
+            executor.clone(),
+            gateway.clone(),
+            Arc::new(NoopReconciler),
+        ));
+
+        // 1a. Startup race while job is RUNNING: reload closes Pending lease before bind, so
+        //     `bind_or_discard_started_export` cancels the job and returns Cancelled.
+        let mut table = ResourceTable::default();
+        let startup_running_path = temp.path().join("startup-race-running.zip");
+        *gateway.next_output_path.lock().unwrap() = startup_running_path.clone();
+        let rid = table.add(PageExportJobLeaseResource::new(service.clone()));
+        let lease = table
+            .get::<PageExportJobLeaseResource>(rid)
+            .expect("pending lease");
+        close_all_page_export_leases(&mut table);
+        assert_eq!(count_page_export_leases(&table), 0);
+
+        let (started_rx, release_tx) = executor.arm_pause();
+        let startup_running_job_id = service
+            .start_user_backup_export("alice".to_string(), false)
+            .expect("start running export");
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("executor entered")
+            .expect("started signal");
+
+        let race_err =
+            bind_or_discard_started_export(&service, &lease, startup_running_job_id.clone())
+                .await
+                .expect_err("closed pending lease must reject bind");
+        assert!(matches!(race_err, CommandError::Cancelled(_)));
+
+        release_tx.send(()).expect("release startup-race executor");
+        wait_terminal(
+            &service,
+            &startup_running_job_id,
+            DATA_ARCHIVE_STATE_CANCELLED,
+        )
+        .await;
+        assert!(executor.observed_cancelled.load(Ordering::Acquire));
+        let _lock = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+            .await
+            .expect("maintenance lock released after startup-race cancel");
+        drop(_lock);
+        assert!(!startup_running_path.exists());
+
+        // 1b. Startup race where fast export ALREADY completed on disk before bind ran:
+        //     `bind_or_discard_started_export` disposes and deletes the unclaimed ZIP on disk.
+        let startup_done_path = temp.path().join("startup-race-completed.zip");
+        *gateway.next_output_path.lock().unwrap() = startup_done_path.clone();
+        let done_lease = Arc::new(PageExportJobLeaseResource::new(service.clone()));
+        assert!(done_lease.close_and_discard().is_none());
+
+        let startup_done_job_id = service.start_export().expect("start fast export");
+        wait_terminal(&service, &startup_done_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
+        assert!(startup_done_path.exists());
+
+        let done_race_err =
+            bind_or_discard_started_export(&service, &done_lease, startup_done_job_id.clone())
+                .await
+                .expect_err("closed pending lease must discard already-completed export");
+        assert!(matches!(done_race_err, CommandError::Cancelled(_)));
+        assert!(
+            !startup_done_path.exists(),
+            "startup-race discard must remove already-completed ZIP on disk"
+        );
+        assert_eq!(
+            service
+                .get_status(&startup_done_job_id)
+                .unwrap()
+                .result
+                .and_then(|r| r.artifact_state),
+            Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
+        );
+
+        // Seed an unrelated completed live export to verify page-close cleanup never deletes it.
+        let kept_path = temp.path().join("kept-live-export.zip");
+        *gateway.next_output_path.lock().unwrap() = kept_path.clone();
+        let kept_job_id = service.start_export().expect("start kept export");
+        wait_terminal(&service, &kept_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
+        assert!(kept_path.exists());
+
+        // 2. Reload while RUNNING cancels running export immediately and leaves unrelated ZIP intact.
+        let running_reload_path = temp.path().join("reload-while-running.zip");
+        *gateway.next_output_path.lock().unwrap() = running_reload_path.clone();
+        let (run_started_rx, run_release_tx) = executor.arm_pause();
+        let running_reload_job_id = service
+            .start_user_backup_export("alice".to_string(), false)
+            .expect("start running reload export");
+        tokio::time::timeout(Duration::from_secs(5), run_started_rx)
+            .await
+            .expect("running reload executor started")
+            .expect("signal");
+
+        let running_lease = PageExportJobLeaseResource::new(service.clone());
+        assert!(running_lease.bind(running_reload_job_id.clone()));
+        assert!(
+            running_lease.close_and_discard().is_none(),
+            "closing a running export lease cancels without spawning file deletion"
+        );
+        run_release_tx
+            .send(())
+            .expect("release running reload executor");
+        wait_terminal(
+            &service,
+            &running_reload_job_id,
+            DATA_ARCHIVE_STATE_CANCELLED,
+        )
+        .await;
+        assert!(executor.observed_cancelled.load(Ordering::Acquire));
+        let _lock = tokio::time::timeout(Duration::from_secs(5), hook.lock.read())
+            .await
+            .expect("maintenance lock released after reload cancel");
+        drop(_lock);
+        assert!(kept_path.exists());
+
+        // 3. Reload while COMPLETED + AVAILABLE synchronously disposes & unprotects, and
+        //    asynchronously removes ONLY the abandoned ZIP while leaving `kept_path` intact.
+        let abandoned_path = temp.path().join("reload-while-completed.zip");
+        *gateway.next_output_path.lock().unwrap() = abandoned_path.clone();
+        let abandoned_job_id = service
+            .start_user_backup_export("alice".to_string(), false)
+            .expect("start completed reload export");
+        wait_terminal(&service, &abandoned_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
+        assert!(abandoned_path.exists());
+
+        let completed_lease = PageExportJobLeaseResource::new(service.clone());
+        assert!(completed_lease.bind(abandoned_job_id.clone()));
+        let cleanup_handle = completed_lease
+            .close_and_discard()
+            .expect("closing completed export lease must schedule non-blocking cleanup");
+
+        // Synchronous transition already marked DISPOSED and unprotected before disk cleanup joins.
+        assert_eq!(
+            service
+                .get_status(&abandoned_job_id)
+                .unwrap()
+                .result
+                .and_then(|r| r.artifact_state),
+            Some(DATA_ARCHIVE_ARTIFACT_DISPOSED.to_string())
+        );
+        assert!(service.claim_export_artifact(&abandoned_job_id).is_err());
+
+        tokio::time::timeout(Duration::from_secs(5), cleanup_handle)
+            .await
+            .expect("background discard cleanup must finish")
+            .expect("cleanup task join");
+        assert!(
+            !abandoned_path.exists(),
+            "abandoned completed export ZIP must be deleted on reload"
+        );
+        assert!(
+            kept_path.exists(),
+            "unrelated live completed export ZIP must remain intact"
+        );
+
+        // Probe protected paths by starting and immediately cleaning up a fast check export.
+        let probe_path = temp.path().join("probe-protected.zip");
+        *gateway.next_output_path.lock().unwrap() = probe_path.clone();
+        let probe_job_id = service.start_export().expect("start probe export");
+        let observed_protected = gateway.last_protected_paths.lock().unwrap().clone();
+        assert!(observed_protected.contains(&kept_path));
+        assert!(!observed_protected.contains(&abandoned_path));
+        wait_terminal(&service, &probe_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
+        service
+            .discard_export_job(&probe_job_id)
+            .expect("discard probe export");
+
+        // 4. Reload during in-flight delivery (`claim_export_artifact` already called) MUST NOT
+        //    delete the file on disk or mark DISPOSED before `finish_export_delivery`.
+        let delivery_lease = PageExportJobLeaseResource::new(service.clone());
+        assert!(delivery_lease.bind(kept_job_id.clone()));
+        let claimed = service
+            .claim_export_artifact(&kept_job_id)
+            .expect("claim kept export for delivery");
+        assert_eq!(claimed.archive_path, kept_path);
+
+        assert!(
+            delivery_lease.close_and_discard().is_none(),
+            "reload after claim_export_artifact must not schedule file deletion"
+        );
+        assert!(
+            kept_path.exists(),
+            "in-flight delivery ZIP must remain on disk when page reloads"
+        );
+        assert_eq!(
+            service
+                .get_status(&kept_job_id)
+                .unwrap()
+                .result
+                .and_then(|r| r.artifact_state),
+            Some(DATA_ARCHIVE_ARTIFACT_AVAILABLE.to_string())
+        );
+        service
+            .finish_export_delivery(&kept_job_id)
+            .expect("finish delivery");
+
+        // 5. `release_page_export_lease` and `sweep_stale_page_export_leases` keep `ResourceTable`
+        //    bounded across repeated exports without disturbing pending or live undelivered leases.
+        let live_path = temp.path().join("live-table-export.zip");
+        *gateway.next_output_path.lock().unwrap() = live_path.clone();
+        let live_job_id = service.start_export().expect("start live export");
+        wait_terminal(&service, &live_job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
+
+        let failed_path = temp.path().join("failed-table-export.zip");
+        *gateway.next_output_path.lock().unwrap() = failed_path;
+        executor.fail_next.store(true, Ordering::Release);
+        let failed_job_id = service.start_export().expect("start failing export");
+        wait_terminal(&service, &failed_job_id, DATA_ARCHIVE_STATE_FAILED).await;
+
+        let live_lease = Arc::new(PageExportJobLeaseResource::new(service.clone()));
+        assert!(live_lease.bind(live_job_id.clone()));
+        let failed_lease = Arc::new(PageExportJobLeaseResource::new(service.clone()));
+        assert!(failed_lease.bind(failed_job_id));
+        let pending_lease = Arc::new(PageExportJobLeaseResource::new(service.clone()));
+
+        table.add_arc(live_lease);
+        table.add_arc(failed_lease);
+        table.add_arc(pending_lease);
+        assert_eq!(count_page_export_leases(&table), 3);
+
+        sweep_stale_page_export_leases(&mut table);
+        assert_eq!(
+            count_page_export_leases(&table),
+            2,
+            "stale failed lease must be swept while live and pending leases stay"
+        );
+
+        release_page_export_lease(&mut table, &live_job_id);
+        assert_eq!(
+            count_page_export_leases(&table),
+            1,
+            "explicit release must remove only the matching live lease"
+        );
+        assert!(
+            live_path.exists(),
+            "releasing lease on save must not discard or delete the live archive"
+        );
+        service
+            .discard_export_job(&live_job_id)
+            .expect("clean up live export");
+    }
 }

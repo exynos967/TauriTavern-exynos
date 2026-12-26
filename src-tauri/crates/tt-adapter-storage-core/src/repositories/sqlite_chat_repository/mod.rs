@@ -47,6 +47,7 @@ const SNIPPET_CONTEXT_BEFORE: usize = 40;
 const MAX_QUERY_TOKENS: usize = 64;
 const MAX_BIGRAM_TOKENS_PER_SEGMENT: usize = 32;
 const SQLITE_IN_BATCH_SIZE: usize = 500;
+const FTS_GLOBAL_PROBE_LIMIT: usize = 64;
 
 const CHAT_SUMMARY_COLS_WITH_METADATA: &str = "owner_key, file_name, byte_size, message_count,
     last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw, revision";
@@ -202,6 +203,185 @@ fn resolve_scope_chat_ids(conn: &Connection, scope: &ChatScope) -> Result<Vec<i6
             Ok(ids)
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScopedFtsEntry {
+    active_len: usize,
+    scope_msg_count: i64,
+    // `None` means bounds have not been queried; `Some(None)` means the scope has 0 messages.
+    rowid_bounds: Option<Option<(i64, i64)>>,
+}
+
+struct ScopedFtsCache {
+    total_msg_count: Option<i64>,
+    // Cached per-scope metadata inside a single read snapshot: because `active` shrinks
+    // monotonically, an unchanged `active_len` guarantees the exact same chat ID set.
+    scope_entry: Option<ScopedFtsEntry>,
+}
+
+impl ScopedFtsCache {
+    fn new() -> Self {
+        Self {
+            total_msg_count: None,
+            scope_entry: None,
+        }
+    }
+
+    fn total_message_count(&mut self, conn: &Connection) -> Result<i64, DomainError> {
+        if let Some(total) = self.total_msg_count {
+            return Ok(total);
+        }
+        let total = query_total_message_count(conn)?;
+        self.total_msg_count = Some(total);
+        Ok(total)
+    }
+
+    fn scope_message_count(
+        &mut self,
+        conn: &Connection,
+        scope_ids: &ActiveChatIds,
+    ) -> Result<i64, DomainError> {
+        if let Some(entry) = self.scope_entry
+            && entry.active_len == scope_ids.len()
+        {
+            return Ok(entry.scope_msg_count);
+        }
+        let count = query_scope_message_count(conn, scope_ids.as_slice())?;
+        self.scope_entry = Some(ScopedFtsEntry {
+            active_len: scope_ids.len(),
+            scope_msg_count: count,
+            rowid_bounds: None,
+        });
+        Ok(count)
+    }
+
+    fn scope_rowid_bounds(
+        &mut self,
+        conn: &Connection,
+        scope_ids: &ActiveChatIds,
+    ) -> Result<Option<(i64, i64)>, DomainError> {
+        if let Some(entry) = self.scope_entry
+            && entry.active_len == scope_ids.len()
+            && let Some(bounds) = entry.rowid_bounds
+        {
+            return Ok(bounds);
+        }
+        let bounds = query_message_rowid_bounds(conn, scope_ids.as_slice())?;
+        if let Some(entry) = self.scope_entry.as_mut()
+            && entry.active_len == scope_ids.len()
+        {
+            entry.rowid_bounds = Some(bounds);
+        }
+        Ok(bounds)
+    }
+}
+
+fn query_total_message_count(conn: &Connection) -> Result<i64, DomainError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT COALESCE(SUM(message_count), 0) FROM chats")
+        .map_err(|e| map_sqlite_error("Prepare total message count", e))?;
+    stmt.query_row([], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_error("Query total message count", e))
+}
+
+fn query_scope_message_count(conn: &Connection, chat_ids: &[i64]) -> Result<i64, DomainError> {
+    let mut total: i64 = 0;
+    for chunk in chat_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_in_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT COALESCE(SUM(message_count), 0) FROM chats WHERE id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_sqlite_error("Prepare scoped message count", e))?;
+        let chunk_sum: i64 = stmt
+            .query_row(rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))
+            .map_err(|e| map_sqlite_error("Query scoped message count", e))?;
+        total = total.saturating_add(chunk_sum);
+    }
+    Ok(total)
+}
+
+fn probe_fts_message_rowids(
+    conn: &Connection,
+    fts_query: &str,
+    limit: usize,
+) -> Result<Vec<i64>, DomainError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT rowid FROM chat_messages_fts WHERE chat_messages_fts MATCH ?1 LIMIT ?2",
+        )
+        .map_err(|e| map_sqlite_error("Prepare FTS global probe", e))?;
+    let rows = stmt
+        .query_map(params![fts_query, limit as i64], |r| r.get::<_, i64>(0))
+        .map_err(|e| map_sqlite_error("Execute FTS global probe", e))?;
+    let mut rowids = Vec::new();
+    for row in rows {
+        rowids.push(row.map_err(|e| map_sqlite_error("Read FTS global probe rowid", e))?);
+    }
+    Ok(rowids)
+}
+
+fn query_chat_ids_for_message_rowids(
+    conn: &Connection,
+    rowids: &[i64],
+    scope_ids: &ActiveChatIds,
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    for chunk in rowids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = sql_in_placeholders(chunk.len());
+        let sql =
+            format!("SELECT DISTINCT chat_id FROM chat_messages WHERE id IN ({placeholders})");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| map_sqlite_error("Prepare FTS probe chat_id lookup", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(|e| map_sqlite_error("Execute FTS probe chat_id lookup", e))?;
+        for row in rows {
+            let chat_id = row.map_err(|e| map_sqlite_error("Read FTS probe chat_id", e))?;
+            if scope_ids.contains(chat_id) {
+                out.insert(chat_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn query_fts_chat_ids_scoped(
+    conn: &Connection,
+    fts_query: &str,
+    scope_ids: &ActiveChatIds,
+    cache: &mut ScopedFtsCache,
+    out: &mut HashSet<i64>,
+) -> Result<(), DomainError> {
+    // Stage 1: Fast global FTS5 probe. Absent terms exit immediately without touching
+    // `chat_messages`, and globally rare terms (< FTS_GLOBAL_PROBE_LIMIT hits) resolve via PK
+    // lookups without running a `MIN(id), MAX(id)` scan over `chat_messages`.
+    let probe_rowids = probe_fts_message_rowids(conn, fts_query, FTS_GLOBAL_PROBE_LIMIT)?;
+    if probe_rowids.is_empty() {
+        return Ok(());
+    }
+    if probe_rowids.len() < FTS_GLOBAL_PROBE_LIMIT {
+        return query_chat_ids_for_message_rowids(conn, &probe_rowids, scope_ids, out);
+    }
+
+    // Stage 2: Term is globally frequent (>= FTS_GLOBAL_PROBE_LIMIT hits). Use `chats.message_count`
+    // purely as a strategy selector (never to skip scanning) so narrow scopes keep the bounded
+    // rowid fast path while huge scopes avoid paying for a `MIN(id), MAX(id)` scan.
+    let total_msg_count = cache.total_message_count(conn)?;
+    let scope_msg_count = cache.scope_message_count(conn, scope_ids)?;
+    if scope_msg_count > 0 && scope_msg_count.saturating_mul(2) < total_msg_count {
+        if let Some((min_id, max_id)) = cache.scope_rowid_bounds(conn, scope_ids)? {
+            query_fts_chat_ids_bounded(conn, fts_query, min_id, max_id, scope_ids, out)?;
+        }
+        return Ok(());
+    }
+
+    query_fts_chat_ids_unbounded(conn, fts_query, Some(scope_ids), out)
 }
 
 fn query_message_rowid_bounds(
@@ -1026,9 +1206,7 @@ impl SqliteChatRepository {
                     None
                 };
 
-                // Cache `(active_len, rowid_bounds)` inside this read snapshot: because `active`
-                // shrinks monotonically, an unchanged cardinality guarantees the exact same set.
-                let mut cached_bounds: Option<(usize, Option<(i64, i64)>)> = None;
+                let mut fts_cache = ScopedFtsCache::new();
 
                 for frag in &fragments {
                     let mut matched_for_frag = HashSet::new();
@@ -1038,25 +1216,13 @@ impl SqliteChatRepository {
                             Some(scope_ids)
                                 if originally_scoped || scope_ids.len() <= SQLITE_IN_BATCH_SIZE =>
                             {
-                                let bounds = match cached_bounds {
-                                    Some((len, bounds)) if len == scope_ids.len() => bounds,
-                                    _ => {
-                                        let computed =
-                                            query_message_rowid_bounds(conn, scope_ids.as_slice())?;
-                                        cached_bounds = Some((scope_ids.len(), computed));
-                                        computed
-                                    }
-                                };
-                                if let Some((min_id, max_id)) = bounds {
-                                    query_fts_chat_ids_bounded(
-                                        conn,
-                                        &fts_query,
-                                        min_id,
-                                        max_id,
-                                        scope_ids,
-                                        &mut matched_for_frag,
-                                    )?;
-                                }
+                                query_fts_chat_ids_scoped(
+                                    conn,
+                                    &fts_query,
+                                    scope_ids,
+                                    &mut fts_cache,
+                                    &mut matched_for_frag,
+                                )?;
                             }
                             Some(scope_ids) => {
                                 query_fts_chat_ids_unbounded(

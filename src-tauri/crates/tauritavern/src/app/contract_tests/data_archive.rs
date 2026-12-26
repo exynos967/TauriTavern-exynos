@@ -1380,7 +1380,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use tt_adapter_storage_core::sqlite::rusqlite::params;
@@ -1510,6 +1510,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     struct PausingExportExecutor {
         inner: FileDataArchiveExecutor,
         writing_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         observed_cancelled: Arc<AtomicBool>,
     }
 
@@ -1548,9 +1549,9 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
                     if let Some(tx) = self.writing_started.lock().unwrap().take() {
                         let _ = tx.send(());
                     }
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while !is_cancelled() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(5));
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .expect("test must release pausing executor after cancelling");
                     }
                     self.observed_cancelled
                         .store(is_cancelled(), Ordering::Release);
@@ -1563,24 +1564,26 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
 
     let wait_terminal =
         |service: Arc<DataArchiveService>, job_id: String, expected: &'static str| async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let status = service.get_status(&job_id).expect("job status");
-                if matches!(
-                    status.state.as_str(),
-                    DATA_ARCHIVE_STATE_COMPLETED
-                        | DATA_ARCHIVE_STATE_FAILED
-                        | DATA_ARCHIVE_STATE_CANCELLED
-                ) {
-                    assert_eq!(status.state, expected, "unexpected status: {status:?}");
-                    return status;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let status = service.get_status(&job_id).expect("job status");
+                    if matches!(
+                        status.state.as_str(),
+                        DATA_ARCHIVE_STATE_COMPLETED
+                            | DATA_ARCHIVE_STATE_FAILED
+                            | DATA_ARCHIVE_STATE_CANCELLED
+                    ) {
+                        assert_eq!(status.state, expected, "unexpected status: {status:?}");
+                        return status;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for job {job_id} to reach {expected}: {status:?}"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let status = service.get_status(&job_id);
+                panic!("timed out waiting for job {job_id} to reach {expected}: {status:?}")
+            })
         };
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1703,6 +1706,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     let cancel_output = temp.path().join("cancel-mid-flight.zip");
     *gateway.output_path.lock().unwrap() = cancel_output.clone();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let cancel_observed = Arc::new(AtomicBool::new(false));
     let pausing_service = Arc::new(DataArchiveService::new(
         Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
@@ -1713,6 +1717,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
         Arc::new(PausingExportExecutor {
             inner: build_file_archive_executor(Arc::clone(&library)),
             writing_started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
             observed_cancelled: Arc::clone(&cancel_observed),
         }),
         gateway.clone(),
@@ -1740,6 +1745,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     assert!(running_status.progress_percent > 3.0);
 
     pausing_service.cancel(&job_id).expect("cancel job");
+    release_tx.send(()).expect("release pausing executor");
     wait_terminal(
         pausing_service.clone(),
         job_id,
@@ -1761,6 +1767,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
     let drop_output = temp.path().join("drop-mid-flight.zip");
     *gateway.output_path.lock().unwrap() = drop_output.clone();
     let (drop_started_tx, drop_started_rx) = tokio::sync::oneshot::channel();
+    let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel();
     let drop_observed = Arc::new(AtomicBool::new(false));
     let drop_service = DataArchiveService::new(
         Arc::new(StorageMaintenanceCoordinator::with_primary_storage(
@@ -1771,6 +1778,7 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
         Arc::new(PausingExportExecutor {
             inner: build_file_archive_executor(Arc::clone(&library)),
             writing_started: Mutex::new(Some(drop_started_tx)),
+            release: Mutex::new(Some(drop_release_rx)),
             observed_cancelled: Arc::clone(&drop_observed),
         }),
         gateway.clone(),
@@ -1796,14 +1804,14 @@ async fn data_archive_service_preserves_existing_files_and_cancels_user_backup_e
         // Dropping `export_fut` triggers `CancelJobOnDrop`.
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while ok_hook.lock.try_read().is_err() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "dropped export_user_backup did not abort and release lock promptly"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    drop_release_tx
+        .send(())
+        .expect("release dropped pausing executor");
+
+    let _lock = tokio::time::timeout(Duration::from_secs(5), ok_hook.lock.read())
+        .await
+        .expect("dropped export_user_backup did not abort and release lock promptly");
+    drop(_lock);
     assert!(
         drop_observed.load(Ordering::Acquire),
         "dropping export_user_backup future must trigger is_cancelled() == true in executor"

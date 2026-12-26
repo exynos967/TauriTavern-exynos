@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
+
 use crate::dto::data_archive_dto::{
     DATA_ARCHIVE_ARTIFACT_AVAILABLE, DATA_ARCHIVE_ARTIFACT_DISPOSED, DATA_ARCHIVE_KIND_EXPORT,
     DATA_ARCHIVE_STATE_CANCELLED, DATA_ARCHIVE_STATE_COMPLETED, DATA_ARCHIVE_STATE_FAILED,
@@ -131,11 +133,21 @@ struct JobInner {
     terminal_seq: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportCompletionDecision {
+    Completed,
+    CancelledNeedsCleanup,
+    AlreadyTerminal,
+}
+
 pub(crate) struct DataArchiveJobHandle {
     inner: Mutex<JobInner>,
     // Lock-free mirror of `inner.cancel_requested` for hot streaming loops;
     // written ONLY while holding `inner` (`Release`) and read via `Acquire`.
     cancel_requested_flag: AtomicBool,
+    // Async wakeup mirror of `inner.cancel_requested` for cancellable `.await` points
+    // such as `prepare_archive`; cancelled ONLY while holding `inner`.
+    cancel_token: CancellationToken,
 }
 
 impl DataArchiveJobHandle {
@@ -169,6 +181,7 @@ impl DataArchiveJobHandle {
                 terminal_seq: None,
             }),
             cancel_requested_flag: AtomicBool::new(false),
+            cancel_token: CancellationToken::new(),
         }
     }
 
@@ -243,20 +256,27 @@ impl DataArchiveJobHandle {
     }
 
     /// Atomically arbitrates export completion against cancellation under the single job lock.
-    /// Returns `Ok(true)` if published as permanently `COMPLETED + AVAILABLE`, or `Ok(false)` if
-    /// cancelled (leaving the caller as sole owner of `archive_path` for cleanup).
+    ///
+    /// - `Completed`: published permanently as `COMPLETED + AVAILABLE`.
+    /// - `CancelledNeedsCleanup`: cancellation was requested before completion; the job stays
+    ///   `RUNNING` (with `archive_path` still protected) until physical cleanup completes and
+    ///   publishes `CANCELLED` or `FAILED`.
+    /// - `AlreadyTerminal`: job already reached a terminal state.
     pub(crate) fn try_complete_export(
         &self,
         file_name: String,
         archive_path: PathBuf,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<ExportCompletionDecision, DomainError> {
         let mut inner = self.lock_inner()?;
-        if inner.cancel_requested || inner.status.state == DATA_ARCHIVE_STATE_CANCELLED {
-            apply_cancelled_locked(&mut inner);
-            return Ok(false);
-        }
         if is_terminal_state(&inner.status.state) {
-            return Ok(false);
+            return Ok(ExportCompletionDecision::AlreadyTerminal);
+        }
+        if inner.cancel_requested {
+            inner.status.state = DATA_ARCHIVE_STATE_RUNNING.to_string();
+            inner.status.stage = "cancelling".to_string();
+            inner.status.message = "Cleaning up cancelled export".to_string();
+            inner.export_artifact_path = Some(archive_path);
+            return Ok(ExportCompletionDecision::CancelledNeedsCleanup);
         }
         inner.export_artifact_path = Some(archive_path.clone());
         inner.status.state = DATA_ARCHIVE_STATE_COMPLETED.to_string();
@@ -275,7 +295,7 @@ impl DataArchiveJobHandle {
         inner.status.reconcile_error = None;
         inner.status.finished_at = Some(Utc::now().to_rfc3339());
         inner.terminal_seq = Some(next_terminal_seq());
-        Ok(true)
+        Ok(ExportCompletionDecision::Completed)
     }
 
     pub(crate) fn mark_failed(&self, error_message: &str) -> Result<(), DomainError> {
@@ -416,9 +436,7 @@ impl DataArchiveJobHandle {
         }
         match inner.status.state.as_str() {
             DATA_ARCHIVE_STATE_PENDING | DATA_ARCHIVE_STATE_RUNNING => {
-                inner.cancel_requested = true;
-                self.cancel_requested_flag.store(true, Ordering::Release);
-                inner.status.message = "Cancellation requested".to_string();
+                self.request_cancel_locked(&mut inner);
                 Ok(None)
             }
             DATA_ARCHIVE_STATE_COMPLETED => {
@@ -465,14 +483,26 @@ impl DataArchiveJobHandle {
             if is_terminal_state(&inner.status.state) {
                 return;
             }
-            inner.cancel_requested = true;
-            self.cancel_requested_flag.store(true, Ordering::Release);
-            inner.status.message = "Cancellation requested".to_string();
+            self.request_cancel_locked(&mut inner);
         }
     }
 
     pub(crate) fn is_cancel_requested(&self) -> bool {
         self.cancel_requested_flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancelled(&self) -> WaitForCancellationFuture<'_> {
+        self.cancel_token.cancelled()
+    }
+
+    fn request_cancel_locked(&self, inner: &mut JobInner) {
+        if inner.cancel_requested {
+            return;
+        }
+        inner.cancel_requested = true;
+        self.cancel_requested_flag.store(true, Ordering::Release);
+        self.cancel_token.cancel();
+        inner.status.message = "Cancellation requested".to_string();
     }
 
     fn evictable_terminal_seq(&self) -> Option<u64> {
