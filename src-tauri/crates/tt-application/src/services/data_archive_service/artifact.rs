@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use uuid::Uuid;
 
@@ -9,6 +12,118 @@ use super::{
     CompletedExportArchive, DataArchiveFileGateway, DataArchiveJobHandle, DataArchiveService,
     RegistryRetention, run_blocking,
 };
+
+type CleanupCompletionSignal = Arc<(Mutex<bool>, Condvar)>;
+
+#[derive(Default)]
+pub(super) struct PendingExportCleanups {
+    next_id: AtomicU64,
+    in_flight: Mutex<HashMap<u64, CleanupCompletionSignal>>,
+}
+
+impl PendingExportCleanups {
+    fn register(
+        self: &Arc<Self>,
+        job_id: String,
+        path: PathBuf,
+        files: Arc<dyn DataArchiveFileGateway>,
+    ) -> PendingExportCleanupGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, Arc::clone(&done));
+        PendingExportCleanupGuard {
+            tracker: Arc::clone(self),
+            id,
+            done,
+            job_id,
+            path,
+            files,
+            ran: false,
+        }
+    }
+
+    fn wait_all(&self) {
+        loop {
+            let pending: Vec<CleanupCompletionSignal> = {
+                let map = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if map.is_empty() {
+                    return;
+                }
+                map.values().cloned().collect()
+            };
+            for done in pending {
+                let guard = done
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _guard = done
+                    .1
+                    .wait_while(guard, |finished| !*finished)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+}
+
+struct PendingExportCleanupGuard {
+    tracker: Arc<PendingExportCleanups>,
+    id: u64,
+    done: CleanupCompletionSignal,
+    job_id: String,
+    path: PathBuf,
+    files: Arc<dyn DataArchiveFileGateway>,
+    ran: bool,
+}
+
+impl PendingExportCleanupGuard {
+    fn run(mut self) {
+        self.ran = true;
+        if let Err(error) = self.files.cleanup_export(&self.path)
+            && !matches!(error, DomainError::NotFound(_))
+        {
+            tracing::warn!(
+                job_id = %self.job_id,
+                path = %self.path.display(),
+                error = %error,
+                "Failed to remove discarded export archive in background cleanup"
+            );
+        }
+    }
+}
+
+impl Drop for PendingExportCleanupGuard {
+    fn drop(&mut self) {
+        if !self.ran
+            && let Err(error) = self.files.cleanup_export(&self.path)
+            && !matches!(error, DomainError::NotFound(_))
+        {
+            tracing::warn!(
+                job_id = %self.job_id,
+                path = %self.path.display(),
+                error = %error,
+                "Failed to remove discarded export archive during fallback cleanup drop"
+            );
+        }
+        self.tracker
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+        let mut finished = self
+            .done
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *finished = true;
+        self.done.1.notify_all();
+    }
+}
 
 struct CancelJobOnDrop {
     job_id: String,
@@ -105,28 +220,21 @@ impl DataArchiveService {
         let claimed = job.discard_export_or_cancel(job_id)?;
         self.jobs.prune_evictable_terminal_jobs();
         if let Some(completed_path) = claimed {
-            let files = self.files.clone();
-            let job_id = job_id.to_string();
-            let handle = self.runtime.spawn_blocking(move || {
-                if let Err(error) = files.cleanup_export(&completed_path)
-                    && !matches!(error, DomainError::NotFound(_))
-                {
-                    tracing::warn!(
-                        job_id = %job_id,
-                        path = %completed_path.display(),
-                        error = %error,
-                        "Failed to remove discarded export archive in background cleanup"
-                    );
-                }
-            });
+            let cleanup_guard = self.pending_export_cleanups.register(
+                job_id.to_string(),
+                completed_path,
+                self.files.clone(),
+            );
+            let handle = self.runtime.spawn_blocking(move || cleanup_guard.run());
             Ok(Some(handle))
         } else {
             Ok(None)
         }
     }
 
-    /// Cancels all active export jobs and synchronously disposes and deletes all unclaimed
-    /// completed export archives. Already-claimed in-flight deliveries and non-export jobs are
+    /// Cancels all active export jobs, synchronously disposes and deletes all unclaimed completed
+    /// export archives, and waits for any in-flight background reload cleanups to finish physical
+    /// deletion before returning. Already-claimed in-flight deliveries and non-export jobs are
     /// left untouched. Idempotent across repeated calls (e.g., window destruction followed by
     /// process exit).
     pub fn shutdown_discard_exports(&self) {
@@ -154,6 +262,7 @@ impl DataArchiveService {
                 }
             }
         }
+        self.pending_export_cleanups.wait_all();
         self.jobs.prune_evictable_terminal_jobs();
     }
 

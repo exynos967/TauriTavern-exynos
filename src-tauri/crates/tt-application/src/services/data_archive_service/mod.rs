@@ -77,6 +77,7 @@ pub struct DataArchiveService {
     executor: Arc<dyn DataArchiveExecutor>,
     files: Arc<dyn DataArchiveFileGateway>,
     reconciler: Arc<dyn DataChangeReconciler>,
+    pending_export_cleanups: Arc<artifact::PendingExportCleanups>,
 }
 
 impl DataArchiveService {
@@ -95,6 +96,7 @@ impl DataArchiveService {
             executor,
             files,
             reconciler,
+            pending_export_cleanups: Arc::new(artifact::PendingExportCleanups::default()),
         }
     }
 

@@ -3431,3 +3431,205 @@ async fn shutdown_discard_exports_cancels_running_and_synchronously_deletes_uncl
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn shutdown_discard_exports_waits_for_in_flight_background_reload_cleanup_without_touching_claimed()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    struct BlockingReloadCleanupGateway {
+        blocked_path: PathBuf,
+        started_tx: Mutex<Option<mpsc::Sender<PathBuf>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        deleted: Arc<AtomicBool>,
+        cleaned_exports: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl DataArchiveFileGateway for BlockingReloadCleanupGateway {
+        fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_import_archive(
+            &self,
+            _archive_path: &Path,
+            _archive_is_temporary: bool,
+            _job_id: &str,
+        ) -> Result<ImportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_export_archive(
+            &self,
+            _job_id: &str,
+            _protected_paths: &[PathBuf],
+        ) -> Result<ExportArchiveExecutionRequest, DomainError> {
+            unreachable!()
+        }
+
+        fn prepare_user_backup_archive(
+            &self,
+            _handle: &str,
+            _include_secrets: bool,
+            _protected_paths: &[PathBuf],
+        ) -> Result<UserBackupArchiveTarget, DomainError> {
+            unreachable!()
+        }
+
+        fn cleanup_directory(&self, _path: &Path) {}
+
+        fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError> {
+            self.cleaned_exports
+                .lock()
+                .unwrap()
+                .push(archive_path.to_path_buf());
+            if archive_path == self.blocked_path {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(archive_path.to_path_buf());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("test must release blocked background cleanup");
+                }
+                self.deleted.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let hook = Arc::new(RecordingMaintenanceHook::new(false));
+    let maintenance = Arc::new(
+        crate::services::storage_maintenance_coordinator::StorageMaintenanceCoordinator::with_primary_storage(
+            hook.clone(),
+        ),
+    );
+    let jobs = Arc::new(DataArchiveJobRegistry::new());
+    let reloaded_path = PathBuf::from("/tmp/reloaded-pending-cleanup.zip");
+    let claimed_path = PathBuf::from("/tmp/claimed-delivery-intact.zip");
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let deleted = Arc::new(AtomicBool::new(false));
+    let files = Arc::new(BlockingReloadCleanupGateway {
+        blocked_path: reloaded_path.clone(),
+        started_tx: Mutex::new(Some(started_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        deleted: deleted.clone(),
+        cleaned_exports: Mutex::new(Vec::new()),
+    });
+    let (executor, _started_rx, _release_tx, _finished_rx) =
+        DeterministicCancelWaitExecutor::new(hook.lock.clone());
+    let service = Arc::new(DataArchiveService::new(
+        maintenance,
+        jobs.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::new(executor),
+        files.clone(),
+        Arc::new(RecordingReconciler::default()),
+    ));
+
+    // Seed an unclaimed completed export (to be discarded by reload) and an already-claimed
+    // in-flight delivery (must never be deleted by reload or shutdown).
+    let reloaded_job = Arc::new(DataArchiveJobHandle::new_export(
+        "reloaded-export",
+        reloaded_path.clone(),
+    ));
+    assert_eq!(
+        reloaded_job
+            .try_complete_export("reloaded.zip".to_string(), reloaded_path.clone())
+            .expect("complete reloaded export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("reloaded-export", reloaded_job)
+        .expect("insert reloaded export");
+
+    let claimed_job = Arc::new(DataArchiveJobHandle::new_export(
+        "claimed-export",
+        claimed_path.clone(),
+    ));
+    assert_eq!(
+        claimed_job
+            .try_complete_export("claimed.zip".to_string(), claimed_path.clone())
+            .expect("complete claimed export"),
+        ExportCompletionDecision::Completed
+    );
+    jobs.insert("claimed-export", claimed_job)
+        .expect("insert claimed export");
+    let claimed_artifact = service
+        .claim_export_artifact("claimed-export")
+        .expect("claim in-flight delivery");
+    assert_eq!(claimed_artifact.archive_path, claimed_path);
+
+    // 1. Page reload hands off physical deletion to background blocking pool.
+    let bg_handle = service
+        .discard_export_job_nonblocking("reloaded-export")
+        .expect("nonblocking reload discard")
+        .expect("must schedule background cleanup");
+    assert_eq!(
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background cleanup must enter gateway"),
+        reloaded_path
+    );
+    assert!(
+        !deleted.load(Ordering::Acquire),
+        "physical deletion is still blocked in background"
+    );
+
+    // 2. Normal shutdown starts while background deletion is still blocked: it MUST wait and
+    //    must NOT return before physical deletion finishes.
+    let (shutdown_entered_tx, shutdown_entered_rx) = mpsc::channel();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+    let shutdown_service = Arc::clone(&service);
+    let shutdown_thread = std::thread::spawn(move || {
+        let _ = shutdown_entered_tx.send(());
+        shutdown_service.shutdown_discard_exports();
+        let _ = shutdown_done_tx.send(());
+    });
+    shutdown_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown thread started");
+    // Give the shutdown thread scheduling turns without sleep; it must remain blocked on Condvar.
+    for _ in 0..32 {
+        std::thread::yield_now();
+    }
+    assert!(
+        matches!(shutdown_done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "shutdown_discard_exports must not return before in-flight background deletion finishes"
+    );
+    assert!(!deleted.load(Ordering::Acquire));
+
+    // 3. Release blocked deletion -> shutdown completes promptly only after deletion succeeded.
+    release_tx
+        .send(())
+        .expect("release blocked background cleanup");
+    shutdown_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown_discard_exports must unblock once background deletion completes");
+    shutdown_thread.join().expect("join shutdown thread");
+    bg_handle.await.expect("background cleanup handle");
+
+    assert!(
+        deleted.load(Ordering::Acquire),
+        "physical deletion must be complete when shutdown_discard_exports returns"
+    );
+    assert_eq!(
+        *files.cleaned_exports.lock().unwrap(),
+        vec![reloaded_path],
+        "cleanup_export must run once for reloaded export and never touch claimed delivery"
+    );
+    assert_eq!(
+        jobs.protected_export_artifact_paths().unwrap(),
+        vec![claimed_path],
+        "in-flight claimed delivery must remain protected until finish_export_delivery"
+    );
+    service
+        .finish_export_delivery("claimed-export")
+        .expect("finish claimed delivery");
+    assert!(jobs.protected_export_artifact_paths().unwrap().is_empty());
+}
