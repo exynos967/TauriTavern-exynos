@@ -2,6 +2,7 @@ export { payloadToJsonl, jsonlToPayload } from './tauri/chat/jsonl.js';
 export {
     commitChatMetadataExtension,
     acceptActiveChatRevision,
+    watchChatSnapshot,
     advanceActiveChatRevision,
     getActiveChatRevision,
     captureActiveChatRevisionSession,

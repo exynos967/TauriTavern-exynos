@@ -1525,6 +1525,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opened_rev, 1);
+        let (mut plugin_reader, plugin_rev) = repo.open_payload_json(target.clone()).await.unwrap();
         let swipe_src = repo.open_swipe_source(target.clone()).await.unwrap();
         assert_eq!(swipe_src.revision(), Some(1));
         let summary = repo
@@ -1547,6 +1548,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rev2, 2);
+
+        // A plugin may finish consuming its response after the next editor save.
+        let bytes = plugin_reader.read_chunk(4096).await.unwrap();
+        let plugin_chat: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(plugin_chat[1]["mes"], "v1 message");
+        assert_eq!(plugin_rev, rev1);
 
         // Stale payload commit (expected=1, actual=2) fails with Conflict and preserves v2.
         let conflict = commit_occ(

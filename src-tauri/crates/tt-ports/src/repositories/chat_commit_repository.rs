@@ -83,11 +83,11 @@ pub trait ChatCommitRepository: Send + Sync {
         Ok((self.open_payload_jsonl(target).await?, 0))
     }
 
-    /// The file's records as one JSON array.
+    /// The JSON array and its revision from the same read snapshot.
     async fn open_payload_json(
         &self,
         target: ChatCommitTarget,
-    ) -> Result<Box<dyn ByteReader>, DomainError>;
+    ) -> Result<(Box<dyn ByteReader>, i64), DomainError>;
 
     async fn open_swipe_source(
         &self,

@@ -33,6 +33,7 @@ import {
     initializeColdSwipes,
     coldSwipesEnabled,
     acceptActiveChatRevision,
+    watchChatSnapshot,
     advanceActiveChatRevision,
     getActiveChatRevision,
     captureActiveChatRevisionSession,
@@ -959,6 +960,7 @@ let chatStateMutationEpoch = 0;
 let globalVariablesMutationEpoch = 0;
 let completedChatSaveSeq = 0;
 let nativeGenerationTurnSeq = 0;
+let chatNavigationSeq = 0;
 let activeCharacterChatLoadSeq = 0;
 /** @type {AbortController | null} */
 let activeCharacterChatLoadController = null;
@@ -969,6 +971,12 @@ function abortActiveCharacterChatLoad() {
     const controller = activeCharacterChatLoadController;
     activeCharacterChatLoadController = null;
     controller?.abort();
+}
+
+// Chat lists and pending saves can resolve out of order before a reader exists.
+export function beginChatNavigation() {
+    const seq = ++chatNavigationSeq;
+    return () => seq === chatNavigationSeq;
 }
 
 function bumpActiveChatSessionEpoch() {
@@ -1010,6 +1018,17 @@ export function notifyGlobalVariablesMutated() {
     globalVariablesMutationEpoch += 1;
 }
 
+function matchesEditorChatRecords(records) {
+    if (records.length !== chat.length + 1) return false;
+    const { chat_metadata: metadata = {}, user_name, character_name, ...other } = JSON.parse(records[0]);
+    if (Object.keys(other).length || !lodash.isEqual(metadata, persistedChatMetadata())) return false;
+    return chat.every((message, index) => {
+        const saved = records[index + 1];
+        const live = JSON.stringify(message);
+        return saved === live || lodash.isEqual(JSON.parse(saved), JSON.parse(live));
+    });
+}
+
 /**
  * Keeps the canonical array without expanding the history into function arguments.
  * @param {ChatMessage[]} messages
@@ -1018,7 +1037,7 @@ export function notifyGlobalVariablesMutated() {
 export function replaceChatContents(messages, { chatTarget = undefined, preserveRevision = false } = {}) {
     bumpActiveChatSessionEpoch();
     if (chatTarget) {
-        acceptActiveChatRevision(chatTarget, messages);
+        acceptActiveChatRevision(chatTarget, messages, matchesEditorChatRecords);
     } else if (!preserveRevision) {
         clearActiveChatRevision();
     }
@@ -1482,8 +1501,12 @@ function flushSessionState() {
     sessionFlushStartedWithChatSave = isChatSaving;
     const worldInfoSettingsPending = flushPendingWorldInfoSettings();
     const settingsTask = flushPendingSettingsSave(worldInfoSettingsPending);
+    // Wait for current writes without consuming earlier failures tracked for
+    // generation. A pending full save takes its metadata timer synchronously.
+    const saveTasks = [...activeTrackedChatSaves];
     const chatTask = flushDebouncedChatSave();
-    const saveTasks = [];
+    if (chatTask) saveTasks.push(chatTask);
+    saveTasks.push(flushPendingMetadataSave());
 
     if (settingsTask) {
         saveTasks.push(Promise.resolve(settingsTask).then(saved => {
@@ -1492,15 +1515,11 @@ function flushSessionState() {
             }
         }));
     }
-    if (chatTask) {
-        saveTasks.push(Promise.resolve(chatTask));
-    }
-    if (saveTasks.length === 0) {
-        sessionFlushStartedWithChatSave = false;
-        return Promise.resolve();
-    }
 
-    sessionStateFlushPromise = Promise.all(saveTasks).finally(() => {
+    sessionStateFlushPromise = Promise.allSettled(saveTasks).then(results => {
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
+    }).finally(() => {
         sessionStateFlushPromise = null;
         sessionFlushStartedWithChatSave = false;
     });
@@ -2205,23 +2224,26 @@ export async function selectCharacterById(id, { switchMenu = true, chatFile } = 
         return;
     }
 
+    const isCurrent = beginChatNavigation();
     if (selected_group || String(this_chid) !== String(id) || chatFile !== undefined) {
         if (!is_send_press) {
             const chatFiles = chatFile === undefined ? await listPersistedCharacterChats(avatar, { simple: true }) : [];
+            if (!isCurrent() || characters[id]?.avatar !== avatar) return;
             const allowNewChat = chatFile === undefined && chatFiles.length === 0;
             setCharacterId(undefined);
             setCharacterName('');
             resetSelectedGroup();
-            await clearChat({ clearData: true });
+            if (!await clearChatForNavigation() || characters[id]?.avatar !== avatar) return;
             cancelTtsPlay();
             this_edit_mes_id = undefined;
             selected_button = 'character_edit';
             setCharacterId(id);
             bumpActiveChatSessionEpoch();
+            const selectionEpoch = activeChatSessionEpoch;
             chat_metadata = {};
 
             await unshallowCharacter(id);
-            if (selected_group || String(this_chid) !== String(id)) {
+            if (selectionEpoch !== activeChatSessionEpoch || selected_group || String(this_chid) !== String(id)) {
                 return;
             }
 
@@ -2229,7 +2251,7 @@ export async function selectCharacterById(id, { switchMenu = true, chatFile } = 
             const superseded = seenChat => selected_group || String(this_chid) !== String(id) || characters[id]?.chat !== seenChat;
             const previousChat = characters[id].chat;
             const targetChat = chatFile ?? await resolvePersistedChat(avatar, chatFiles, previousChat);
-            if (superseded(previousChat)) {
+            if (selectionEpoch !== activeChatSessionEpoch || superseded(previousChat)) {
                 return;
             }
             characters[id].chat = targetChat;
@@ -2254,6 +2276,7 @@ export async function selectCharacterById(id, { switchMenu = true, chatFile } = 
         //if clicked on character that was already selected
         switchMenu && (selected_button = 'character_edit');
         await unshallowCharacter(this_chid);
+        if (!isCurrent() || selected_group || String(this_chid) !== String(id)) return;
         select_selected_character(this_chid, { switchMenu });
     }
 
@@ -3149,13 +3172,24 @@ export function cancelDebouncedChatSave() {
     pendingChatSaveKind = null;
 }
 
+// Once clearing starts, only another session change can supersede it. Merely
+// opening the current character's menu must not leave a reload half-finished.
+export async function clearChatForNavigation() {
+    const clearing = clearChat({ clearData: true });
+    const epoch = activeChatSessionEpoch;
+    await clearing;
+    return epoch === activeChatSessionEpoch;
+}
+
 /**
  * Visually removes all chat message elements.
  * @param {object} [options] Options
  * @param {boolean} [options.clearData=false] Optionally clear the chat array's contents.
  */
 export async function clearChat({ clearData = false } = {}) {
+    chatNavigationSeq += 1;
     bumpActiveChatSessionEpoch();
+    const clearingEpoch = activeChatSessionEpoch;
     cancelDebouncedChatSave();
     cancelDebouncedMetadataSave();
     closeMessageEditor();
@@ -3172,6 +3206,7 @@ export async function clearChat({ clearData = false } = {}) {
     } else { console.debug('saw no avatars'); }
 
     await saveItemizedPrompts(getCurrentChatId());
+    if (clearingEpoch !== activeChatSessionEpoch) return;
     unloadItemizedPrompts();
 
     if (clearData) {
@@ -3300,7 +3335,7 @@ export const reloadCurrentChat = reloadChatMutex.update.bind(reloadChatMutex);
  */
 export async function reloadCurrentChatUnsafe() {
     preserveNeutralChat();
-    await clearChat({ clearData: true });
+    if (!await clearChatForNavigation()) return;
 
     if (selected_group) {
         await getGroupChat(selected_group, true);
@@ -7416,6 +7451,7 @@ export async function getChat({ allowNewChat = false } = {}) {
     const startedSelectedGroup = selected_group;
     let startedCharacter;
     let startedChatFile;
+    let snapshot;
     let data;
     const isStillSelected = () => loadSeq === activeCharacterChatLoadSeq
         && !loadController.signal.aborted
@@ -7432,16 +7468,25 @@ export async function getChat({ allowNewChat = false } = {}) {
 
         startedCharacter = startedChid !== undefined ? characters[startedChid] : null;
         startedChatFile = startedCharacter?.chat;
-        data = await loadCharacterChatPayload({
-            coldSwipes: coldSwipesEnabled(),
+        const chatIdentity = {
             characterName: startedCharacter?.name,
             avatarUrl: startedCharacter?.avatar,
             fileName: startedChatFile,
-            allowNotFound: allowNewChat,
-            signal: loadController.signal,
-        });
-
-        if (!isStillSelected()) return;
+        };
+        const chatTarget = buildCharacterChatTarget(chatIdentity);
+        snapshot = watchChatSnapshot(chatTarget);
+        do {
+            if (data) discardColdChatPayload(data);
+            data = await loadCharacterChatPayload({
+                ...chatIdentity,
+                coldSwipes: coldSwipesEnabled(),
+                allowNotFound: allowNewChat,
+                signal: loadController.signal,
+            });
+            if (!isStillSelected()) return;
+            await snapshot.waitForWrites();
+            if (!isStillSelected()) return;
+        } while (snapshot.needsRefresh(data));
 
         // Payload streaming finished; detach before replaceChatContents bumps the session epoch.
         if (activeCharacterChatLoadController === loadController) {
@@ -7454,11 +7499,6 @@ export async function getChat({ allowNewChat = false } = {}) {
         if (!chat_metadata.integrity) {
             chat_metadata.integrity = uuidv4();
         }
-        const chatTarget = buildCharacterChatTarget({
-            characterName: startedCharacter?.name,
-            avatarUrl: startedCharacter?.avatar,
-            fileName: startedChatFile,
-        });
         cancelDebouncedChatSave();
         cancelDebouncedMetadataSave();
         replaceChatContents(data, { chatTarget });
@@ -7476,6 +7516,7 @@ export async function getChat({ allowNewChat = false } = {}) {
         toastr.error(t`Chat could not be loaded.`, t`Chat Load Failed`);
         throw error;
     } finally {
+        snapshot?.close();
         if (activeCharacterChatLoadController === loadController) {
             activeCharacterChatLoadController = null;
         }
@@ -7554,7 +7595,9 @@ function getFirstMessage() {
  * @param {string} [avatar] Avatar file name, defaults to the character selected at invocation
  */
 export async function openCharacterChat(fileName, avatar = characters[this_chid]?.avatar) {
+    const isCurrent = beginChatNavigation();
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
+    if (!isCurrent()) return;
     const characterId = characters.findIndex(character => character.avatar === avatar);
     if (characterId === -1) throw new Error(`Character not found: ${avatar}`);
     await selectCharacterById(characterId, { chatFile: fileName });

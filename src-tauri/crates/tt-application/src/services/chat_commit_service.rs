@@ -103,7 +103,7 @@ impl ChatCommitService {
         &self,
         locator: ChatHistoryLocator,
         allow_not_found: bool,
-    ) -> Result<Option<Box<dyn ByteReader>>, ApplicationError> {
+    ) -> Result<Option<(Box<dyn ByteReader>, i64)>, ApplicationError> {
         validate_chat_history_locator(&locator)?;
         found(
             self.repository.open_payload_json(locator).await,
@@ -370,7 +370,7 @@ mod tests {
         async fn open_payload_json(
             &self,
             _: ChatCommitTarget,
-        ) -> Result<Box<dyn ByteReader>, DomainError> {
+        ) -> Result<(Box<dyn ByteReader>, i64), DomainError> {
             unimplemented!()
         }
         async fn open_swipe_source(

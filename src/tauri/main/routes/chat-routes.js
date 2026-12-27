@@ -1,15 +1,20 @@
 import {
     clearActiveChatRevision,
     rebindActiveChatRevisionTarget,
-    reconcileActiveChatRevision,
+    commitChatPayload,
 } from '../../../scripts/tauri/chat/commit.js';
-import { saveCharacterChatPayload, saveGroupChatPayload } from '../../../scripts/tauri/chat/transport.js';
+import { buildCharacterChatTarget, buildGroupChatTarget } from '../../../scripts/tauri/chat/transport.js';
 import * as ipc from '../../../scripts/tauri/ipc/chat-ops-ipc.js';
 import { extractErrorText } from '../../../scripts/util/command-error-utils.js';
 import { postJson } from './route-helpers.js';
 
 export function registerChatRoutes(router, context, { jsonResponse }) {
     const deps = { context };
+
+    function withRevision(response, revision) {
+        if (Number.isSafeInteger(revision) && revision >= 0) response.headers.set('X-Chat-Revision', String(revision));
+        return response;
+    }
 
     async function characterTarget(body) {
         const characterId = await context.resolveCharacterId({
@@ -88,35 +93,34 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
                 const target = await resolveTarget(body);
                 if (!target) return jsonResponse({ error: 'Invalid chat payload request' }, 400);
                 const allowNotFound = Boolean(body.allow_not_found ?? body.allowNotFound);
-                const rid = await context.invokeTransport('open_chat_payload_json', { target, allowNotFound });
-                return rid === null ? [] : new Response(context.createByteStream(rid), {
+                const opened = await context.invokeTransport('open_chat_payload_json', { target, allowNotFound });
+                if (opened === null) return withRevision(jsonResponse([]), 0);
+                return withRevision(new Response(context.createByteStream(opened.readerId ?? opened), {
                     headers: { 'Content-Type': 'application/json' },
-                });
+                }), opened.revision);
             },
             save: async body => {
                 const target = await resolveTarget(body);
                 if (!target || !Array.isArray(body.chat)) return jsonResponse({ error: 'Invalid chat payload' }, 400);
-                const options = {
-                    payload: body.chat, force: Boolean(body.force), commitReason: body.commit_reason,
-                    expectedRevision: Number.isSafeInteger(body.expected_revision) ? body.expected_revision : undefined,
-                    useActiveSessionRevision: false,
-                };
-                let saved;
+                const expected = body.expected_revision;
+                const revision = typeof expected === 'string' && /^\d+$/.test(expected) ? Number(expected) : expected;
+                if (revision != null && (!Number.isSafeInteger(revision) || revision < 0)) {
+                    return jsonResponse({ error: 'Invalid expected_revision' }, 400);
+                }
                 try {
-                    if (target.kind === 'group') {
-                        saved = await saveGroupChatPayload({ ...options, id: target.chatId });
-                    } else {
-                        saved = await saveCharacterChatPayload({
-                            ...options, characterName: target.characterId, avatarUrl: body.avatar_url, fileName: target.fileName,
-                        });
-                    }
+                    const saved = await commitChatPayload({
+                        target: target.kind === 'group' ? buildGroupChatTarget(target.chatId) : buildCharacterChatTarget({
+                            characterName: target.characterId, avatarUrl: body.avatar_url, fileName: target.fileName,
+                        }),
+                        payload: body.chat, force: Boolean(body.force), commitReason: body.commit_reason,
+                        expectedRevision: revision ?? undefined, compatibilityWrite: true,
+                    });
+                    return withRevision(jsonResponse({ ok: true }), saved?.revision);
                 } catch (error) {
                     if (error?.code === 'integrity') return jsonResponse({ error: 'integrity' }, 400);
                     if (error?.code === 'conflict') return jsonResponse({ error: 'conflict', details: extractErrorText(error) }, 409);
                     throw error;
                 }
-                reconcileActiveChatRevision(target, saved?.revision);
-                return { ok: true };
             },
         });
     }

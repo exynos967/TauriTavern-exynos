@@ -23,7 +23,6 @@ import {
     isActiveChatRevisionSession,
     isActiveChatRevisionSupersededBySync,
     markActiveChatRevisionSupersededBySync,
-    reconcileActiveChatRevision,
     isSameRevisionTarget,
     switchChatSwipeCommit,
     updateChatMessageCommit,
@@ -413,9 +412,8 @@ test('chat transport binds revision to accepted snapshot and propagates Conflict
         const queued = captureActiveChatRevisionSession(target);
         assert.equal(isActiveChatRevisionSupersededBySync(queued), false);
         assert.equal(markActiveChatRevisionSupersededBySync(), true);
-        // Late native and compatibility-route acknowledgements cannot authorize stale writes.
+        // Late acknowledgements cannot authorize stale writes.
         advanceActiveChatRevision(target, currentRevision);
-        reconcileActiveChatRevision(target, currentRevision);
         const afterSync = captureActiveChatRevisionSession(target);
         assert.notEqual(afterSync.sessionToken, queued.sessionToken);
         assert.equal(isActiveChatRevisionSupersededBySync(), true);
@@ -1327,6 +1325,7 @@ test('C2-R1-03, C2-R1-04 & C2-R1-12: script.js metadata fingerprint, scoped fail
         chat_metadata: { integrity: 'fp-1' },
         completedChatSaveSeq: 0,
         bumpActiveChatSessionEpoch: () => {},
+        matchesEditorChatRecords: () => false,
         acceptActiveChatRevision: () => {},
         clearActiveChatRevision: () => {},
         acceptColdChatPayload: () => {},

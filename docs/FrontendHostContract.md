@@ -259,6 +259,8 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
 
 聊天 get/save 遵循 [ChatPayload §1.1](CurrentState/ChatPayload.md#11-统一格式底线)。兼容 get 返回保留记录原始 JSON 文本的流式数组（含 header 和全部 swipes），无记录返回空数组。正文错误使 `.json()` / `.text()` 或 jQuery 请求失败，即使 HTTP 状态为 200；取消请求或正文读取会停止后续读取。
 
+聊天兼容 get 和 save 成功时通过响应头 `X-Chat-Revision` 返回本次读取或提交的版本（允许缺失时，未创建的聊天为 `0`）。扩展可将读取的版本作为 `expected_revision`（非负安全整数或对应的十进制字符串）随 save 提交；版本不符返回 `409 { error: 'conflict', details }`，即使指定 `force` 也不跳过显式版本校验。旧扩展可继续省略版本；对活动聊天，非强制保存以提交开始时已知的版本防止上传期间的并发覆盖，无法识别上传前已过期的无版本副本。若插件保存的正文或持久化元数据与编辑器不同，编辑器不会借用该版本覆盖插件的修改。
+
 `saveMetadata()` / `getContext().saveMetadata()` 只替换 `chat_metadata`，正文保持原字节；消息修改须调用完整保存。调度、初始化与错误处理见 [ChatPayload §3.1](CurrentState/ChatPayload.md#31-metadata-保存)。
 
 启用[历史滑动按需加载](CurrentState/ChatPayload.md#21-历史滑动按需加载)时，`getContext().chat` 的历史候选槽位允许为 null；兼容 get、导出与保存文件保持完整。

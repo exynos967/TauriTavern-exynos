@@ -16,6 +16,7 @@ import {
     clearActiveChatRevision,
     getActiveChatRevision,
     isActiveChatRevisionSession,
+    updateChatMetadataDirect,
 } from '../src/scripts/tauri/chat/commit.js';
 import {
     clearTrackedWorldInfoRevision,
@@ -288,6 +289,62 @@ test('chat-routes: maps integrity errors to 400 and optimistic-lock conflicts to
             );
         }
     }
+});
+
+test('chat-routes: out-of-order plugin acknowledgements cannot rewind the next editor save', async (t) => {
+    const target = { kind: 'character', characterId: 'Alice', fileName: 'session' };
+    const chat = [{ chat_metadata: {} }];
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let revision = 1;
+    const handlers = createByteCommitHandlers('chat', async () => {
+        const saved = ++revision;
+        if (saved === 2) {
+            entered.resolve();
+            await release.promise;
+        }
+        return { revision: saved };
+    });
+    const { post } = createChatHarness(t, (command, args, options) => {
+        if (command === 'update_chat_metadata') {
+            if (args.expectedRevision !== revision) throw { Conflict: 'Chat revision conflict' };
+            return { revision: ++revision };
+        }
+        return handlers[command](args, options);
+    });
+    attachPayloadRevision(chat, target, revision);
+    acceptActiveChatRevision(target, chat);
+    const save = () => post('/api/chats/save', { avatar_url: 'Alice.png', file_name: 'session.jsonl', chat });
+    const first = save();
+    await entered.promise;
+    assert.equal((await save()).status, 200);
+    release.resolve();
+    assert.equal((await first).status, 200);
+    await updateChatMetadataDirect({ target, chatMetadata: {} });
+    assert.equal(getActiveChatRevision(target), 4);
+});
+
+test('chat-routes: a late plugin save cannot authorize overwriting a reopened chat', async (t) => {
+    const target = { kind: 'group', chatId: 'party' };
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const handlers = createByteCommitHandlers('chat', () => {
+        entered.resolve();
+        return release.promise;
+    });
+    const { post } = createChatHarness(t, (command, args, options) => handlers[command](args, options));
+    const open = () => {
+        const payload = [{ chat_metadata: {} }];
+        attachPayloadRevision(payload, target, 3);
+        acceptActiveChatRevision(target, payload);
+    };
+    open();
+    const saving = post('/api/chats/group/save', { id: 'party', chat: [{ chat_metadata: {} }] });
+    await entered.promise;
+    open();
+    release.resolve({ revision: 4 });
+    assert.equal((await saving).status, 200);
+    assert.equal(getActiveChatRevision(target), 3);
 });
 
 test('chat-routes: group chat rename rebinds/clears old revision binding and group delete clears active revision binding', async (t) => {

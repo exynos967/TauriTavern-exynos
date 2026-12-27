@@ -27,6 +27,9 @@ export function createLifecycleFlushService({
     let suppressedForReload = false;
     /** @type {Promise<void> | null} */
     let flushPromise = null;
+    let flushStarted = false;
+    /** @type {string | null} */
+    let nextReason = null;
     /** @type {(() => void) | null} */
     let nativeExitUnlisten = null;
     let nativeExitPending = false;
@@ -58,37 +61,37 @@ export function createLifecycleFlushService({
             return Promise.resolve();
         }
         if (flushPromise) {
+            // Once handlers have started, an earlier snapshot may no longer
+            // cover this request. Coalesce late requests into one more pass.
+            if (flushStarted) nextReason = reason;
             return flushPromise;
         }
-
-        const orderedHandlers = Array.from(handlers.entries())
-            .sort((left, right) => left[1].priority - right[1].priority);
-        /** @type {unknown[]} */
-        const failures = [];
-        /** @param {[string, { handler: LifecycleFlushHandler; priority: number }]} entry */
-        const runHandler = ([name, { handler }]) => {
+        flushPromise = Promise.resolve().then(async () => {
+            flushStarted = true;
+            /** @type {unknown[]} */
+            const failures = [];
             try {
-                return Promise.resolve(handler(reason)).then(() => {}).catch(error => {
-                    logger.error(`Lifecycle flush handler failed: ${name}`, error);
-                    failures.push(error);
-                });
-            } catch (error) {
-                logger.error(`Lifecycle flush handler failed: ${name}`, error);
-                failures.push(error);
-                return Promise.resolve();
+                do {
+                    const currentReason = nextReason ?? reason;
+                    nextReason = null;
+                    const orderedHandlers = Array.from(handlers.entries())
+                        .sort((left, right) => left[1].priority - right[1].priority);
+                    for (const [name, { handler }] of orderedHandlers) {
+                        if (suppressedForReload) break;
+                        try {
+                            await handler(currentReason);
+                        } catch (error) {
+                            logger.error(`Lifecycle flush handler failed: ${name}`, error);
+                            failures.push(error);
+                        }
+                    }
+                } while (nextReason !== null && !suppressedForReload);
+                if (failures.length) throw failures[0];
+            } finally {
+                flushStarted = false;
+                nextReason = null;
+                flushPromise = null;
             }
-        };
-
-        let chain = Promise.resolve();
-        for (const entry of orderedHandlers) {
-            chain = chain.then(() => suppressedForReload ? undefined : runHandler(entry));
-        }
-        flushPromise = chain.then(() => {
-            if (failures.length > 0) {
-                throw failures[0];
-            }
-        }).finally(() => {
-            flushPromise = null;
         });
         return flushPromise;
     }

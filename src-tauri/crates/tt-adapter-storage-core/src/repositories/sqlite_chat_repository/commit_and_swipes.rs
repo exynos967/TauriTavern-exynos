@@ -407,18 +407,18 @@ impl ChatCommitRepository for SqliteChatRepository {
     async fn open_payload_json(
         &self,
         target: ChatCommitTarget,
-    ) -> Result<Box<dyn ByteReader>, DomainError> {
+    ) -> Result<(Box<dyn ByteReader>, i64), DomainError> {
         let (kind, owner_key, stem) = Self::target_keys(&target)?;
-        let json_bytes = self
+        let (json_bytes, revision) = self
             .library
             .read_async(move |conn| {
-                let (chat_id, header_raw): (i64, String) = require_chat_row(
+                let (chat_id, header_raw, revision): (i64, String, i64) = require_chat_row(
                     conn,
                     kind,
                     &owner_key,
                     &stem,
-                    "id, header_raw",
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "id, header_raw, revision",
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     "Open JSON array header",
                 )?;
                 let mut out = Vec::with_capacity(header_raw.len() + 256);
@@ -436,10 +436,10 @@ impl ChatCommitRepository for SqliteChatRepository {
                     ],
                 )?;
                 out.push(b']');
-                Ok(out)
+                Ok((out, revision))
             })
             .await?;
-        Ok(Box::new(VecByteReader::new(json_bytes)))
+        Ok((Box::new(VecByteReader::new(json_bytes)), revision))
     }
 
     async fn open_swipe_source(

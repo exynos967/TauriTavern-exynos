@@ -15,12 +15,17 @@ const CONFLICT = 'conflict';
  * @type {WeakMap<object, { target: object, targetKey: string, revision: number | undefined }>}
  */
 const payloadRevisions = new WeakMap();
+const pendingEditorReads = new Set();
+const pendingChatWrites = new Set();
+const pendingPluginWrites = new Map();
 
 /**
  * @typedef {{
  *   readonly sessionToken: number;
  *   readonly targetKey: string;
  *   revision: number | undefined;
+ *   externalRevision?: number;
+ *   matchesRecords: (records: string[]) => boolean;
  *   readonly supersededBySync: boolean;
  * }} ChatRevisionSessionState
  *
@@ -152,11 +157,50 @@ export function discardPayloadRevision(payload) {
     }
 }
 
+// Only an in-flight editor read needs to know about overlapping writes. Never
+// attach a newer revision to older bytes: that would defeat the save-time CAS.
+export function watchChatSnapshot(target) {
+    const read = { targetKey: revisionKeyForTarget(target), revision: 0 };
+    pendingEditorReads.add(read);
+    let retried = false;
+    return {
+        // SQLite may have committed before the reply reaches JS. Wait only for
+        // this chat's transport, never for a save queue or its conflict dialog.
+        async waitForWrites() {
+            const writes = [];
+            for (const write of pendingChatWrites) {
+                if (write.targetKey === read.targetKey) writes.push(write.operation);
+            }
+            if (writes.length) await Promise.allSettled(writes);
+        },
+        needsRefresh(payload) {
+            const revision = getPayloadRevision(payload, target);
+            if (!read.revision || (revision !== undefined && revision >= read.revision)) {
+                pendingEditorReads.delete(read);
+                return false;
+            }
+            if (retried) throw new Error('Chat changed repeatedly while loading. Please reopen the chat.');
+            retried = true;
+            return true;
+        },
+        close() {
+            pendingEditorReads.delete(read);
+        },
+    };
+}
+
+function recordChatWrite(targetKey, revision) {
+    if (!targetKey || !isValidRevision(revision)) return;
+    for (const read of pendingEditorReads) {
+        if (read.targetKey === targetKey) read.revision = Math.max(read.revision, revision);
+    }
+}
+
 /**
  * Binds a loaded snapshot's revision as the current active chat session baseline.
  * Only call once the caller has confirmed this payload is becoming the active chat.
  */
-export function acceptActiveChatRevision(target, payload) {
+export function acceptActiveChatRevision(target, payload, matchesRecords = undefined) {
     const entry = payload && typeof payload === 'object' ? payloadRevisions.get(payload) : undefined;
     if (entry) {
         payloadRevisions.delete(payload);
@@ -175,6 +219,8 @@ export function acceptActiveChatRevision(target, payload) {
     activeChatSession = {
         targetKey,
         revision,
+        matchesRecords: matchesRecords ?? (records => records.length === payload.length
+            && records.every((record, i) => record === JSON.stringify(payload[i]))),
         sessionToken: nextActiveChatSessionToken++,
         supersededBySync: false,
     };
@@ -264,24 +310,7 @@ export function clearActiveChatRevision(target = undefined) {
 }
 
 /**
- * Advances `activeChatSession.revision` when an external or compatibility-route write
- * updates the currently active chat target, preventing a stale-revision 409 on the next
- * first-party save. Leaves `activeChatSession` untouched when `target` is not active.
- * @param {object | null | undefined} target
- * @param {unknown} nextRevision
- * @returns {boolean}
- */
-export function reconcileActiveChatRevision(target, nextRevision) {
-    if (!activeChatSession || activeChatSession.supersededBySync) return false;
-    const key = revisionKeyForTarget(target);
-    if (!key || activeChatSession.targetKey !== key) return false;
-    activeChatSession.revision = isValidRevision(nextRevision) ? nextRevision : undefined;
-    return true;
-}
-
-/**
- * Monotonically advances `activeChatSession.revision` after an in-process native Rust
- * write (`compile_chat_context`, `apply_output_side_effects`, `world_info_engine_handle`)
+ * Monotonically advances `activeChatSession.revision` after a native projection
  * bumps `chats.revision` in SQLite. Ignores missing/non-positive revisions and never
  * regresses a newer tracked revision.
  * @param {object | null | undefined} target
@@ -289,9 +318,22 @@ export function reconcileActiveChatRevision(target, nextRevision) {
  * @returns {boolean}
  */
 export function advanceActiveChatRevision(target, nextRevision) {
-    if (!activeChatSession || activeChatSession.supersededBySync || !isValidRevision(nextRevision) || nextRevision < 1) return false;
+    if (!isValidRevision(nextRevision) || nextRevision < 1) return false;
     const key = revisionKeyForTarget(target);
-    if (!key || activeChatSession.targetKey !== key) return false;
+    recordChatWrite(key, nextRevision);
+    if (!activeChatSession || activeChatSession.supersededBySync || !key || activeChatSession.targetKey !== key) return false;
+    const pending = pendingPluginWrites.get(activeChatSession.sessionToken);
+    if (pending) {
+        // A newer projection can arrive before an older full-payload reply.
+        // Resolve the message history first, then replay the newest projection.
+        pending.projection = Math.max(pending.projection, nextRevision);
+        return false;
+    }
+    // A projection event cannot reconcile a different plugin-written message history.
+    if (activeChatSession.externalRevision > (activeChatSession.revision ?? -1)) {
+        activeChatSession.externalRevision = Math.max(activeChatSession.externalRevision, nextRevision);
+        return false;
+    }
     if (activeChatSession.revision === undefined || nextRevision > activeChatSession.revision) {
         // Replace `activeChatSession` instead of mutating in place so pre-captured
         // queued `revisionSession` handles stay pinned to their pre-write revision
@@ -479,6 +521,7 @@ function resolveRevisionBinding({
 
 function advanceRevisionBinding(binding, result) {
     const nextRevision = isValidRevision(result?.revision) ? result.revision : undefined;
+    recordChatWrite(binding.targetKey, nextRevision);
     if (binding.hasMatchingRevisionSession) {
         binding.revisionSession.advanceRevision(nextRevision);
     } else if (binding.boundActiveSession && !binding.boundActiveSession.supersededBySync) {
@@ -489,6 +532,18 @@ function advanceRevisionBinding(binding, result) {
             targetKey: binding.targetKey,
             revision: nextRevision,
         });
+    }
+}
+
+async function trackChatCommit(binding, operation) {
+    const write = { targetKey: binding.targetKey, operation };
+    pendingChatWrites.add(write);
+    try {
+        const result = await operation;
+        advanceRevisionBinding(binding, result);
+        return result;
+    } finally {
+        pendingChatWrites.delete(write);
     }
 }
 
@@ -519,9 +574,7 @@ async function invokeDirectChatMutation({
         ...(commitReason === undefined ? {} : { commitReason }),
         expectedRevision: binding.expectedRevision,
     };
-    const result = await invokeChatCommit(command, invokeArgs);
-    advanceRevisionBinding(binding, result);
-    return result;
+    return trackChatCommit(binding, invokeChatCommit(command, invokeArgs));
 }
 
 /**
@@ -719,6 +772,31 @@ export async function updateChatMetadataDirect({
     });
 }
 
+function latestKnownRevision(session) {
+    const { revision, externalRevision } = session;
+    if (externalRevision === undefined) return revision;
+    return Math.max(revision ?? 0, externalRevision);
+}
+
+function reconcilePluginCommit(session, records, revision) {
+    if (!isActiveChatRevisionSession(session) || !isValidRevision(revision)) return;
+    const active = activeChatSession;
+    if (revision <= (latestKnownRevision(active) ?? 0)) return;
+
+    // Compare the exact serialized upload, not the caller's mutable array. Keep
+    // queued handles pinned even if the editor and plugin agree at acknowledgement.
+    let matches = false;
+    try {
+        matches = active.matchesRecords(records);
+    } catch (error) {
+        console.warn('Could not compare the saved plugin chat to the editor snapshot', error);
+    }
+    if (active !== activeChatSession) return;
+    activeChatSession = matches
+        ? { ...active, revision, externalRevision: undefined }
+        : { ...active, externalRevision: revision };
+}
+
 export async function commitChatPayload({
     target,
     payload,
@@ -727,10 +805,11 @@ export async function commitChatPayload({
     expectedRevision = undefined,
     useActiveSessionRevision = true,
     revisionSession = undefined,
+    compatibilityWrite = false,
 }) {
     const records = serializeChatPayload(payload);
     const coldSourceId = coldSourceForPayload(payload);
-    return commitChatRecords({
+    const options = {
         target,
         operation: { kind: 'payload', force, ...(coldSourceId === undefined ? {} : { coldSourceId }) },
         records,
@@ -738,9 +817,32 @@ export async function commitChatPayload({
         expectedRevision,
         force: Boolean(force),
         payload,
-        useActiveSessionRevision,
+        useActiveSessionRevision: !compatibilityWrite && useActiveSessionRevision,
         revisionSession,
-    });
+    };
+    const session = compatibilityWrite ? captureActiveChatRevisionSession(target) : null;
+    if (!session) return commitChatRecords(options);
+
+    // A legacy request has no read token. Fence the upload against writes made
+    // while it is in flight, without pretending to know when its data was read.
+    if (!force && expectedRevision === undefined) {
+        options.expectedRevision = latestKnownRevision(activeChatSession);
+    }
+    const pending = pendingPluginWrites.get(session.sessionToken) ?? { count: 0, projection: 0 };
+    pendingPluginWrites.set(session.sessionToken, pending);
+    pending.count++;
+    try {
+        const result = await commitChatRecords(options);
+        reconcilePluginCommit(session, records, result?.revision);
+        return result;
+    } finally {
+        if (--pending.count === 0) {
+            pendingPluginWrites.delete(session.sessionToken);
+            if (pending.projection && isActiveChatRevisionSession(session)) {
+                advanceActiveChatRevision(target, pending.projection);
+            }
+        }
+    }
 }
 
 // Callers capture all payload values as JSON text before this first await.
@@ -767,14 +869,11 @@ async function commitChatRecords({
     const beginPayload = binding.expectedRevision === undefined
         ? { target, operation }
         : { target, operation, expectedRevision: binding.expectedRevision };
-    const result = await commitChunkedDomain({
+    return trackChatCommit(binding, commitChunkedDomain({
         invoke: invokeChatCommit,
         domain: 'chat',
         beginPayload,
         frames: maxChunkBytes => jsonlRecordsToByteChunks(records, { maxChunkBytes }),
         finishPayload: { commitReason },
-    });
-
-    advanceRevisionBinding(binding, result);
-    return result;
+    }));
 }

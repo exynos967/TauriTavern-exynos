@@ -29,6 +29,7 @@ let swipeReadError;
 let swipeReadGate;
 let chatLoadGate;
 let readBytesHook;
+let onChatCommitted;
 let onPrune;
 const loads = [];
 const closedResources = [];
@@ -206,7 +207,7 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             const payload = payloads.get(fileName);
             handles.set(rid, payload instanceof Error ? payload
                 : new window.TextEncoder().encode(`[${payload.split('\n').filter(Boolean).join(',')}]`));
-            return rid;
+            return payloadRevisions.has(fileName) ? { readerId: rid, revision: payloadRevisions.get(fileName) } : rid;
         }
         case 'read_bytes': {
             readCountsByRid.set(args.rid, (readCountsByRid.get(args.rid) ?? 0) + 1);
@@ -323,6 +324,7 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             if (payloadRevisions.has(fileName)) {
                 const nextRev = payloadRevisions.get(fileName) + 1;
                 payloadRevisions.set(fileName, nextRev);
+                if (onChatCommitted) await onChatCommitted();
                 return { revision: nextRev };
             }
             return;
@@ -558,7 +560,7 @@ async function reset(kind) {
     coldSwipes.initializeColdSwipes({ cold_swipes_enabled:false });
     coldPayloads.clear();
     swipeReads.length = 0;
-    swipeReadError = swipeReadGate = readBytesHook = onPrune = undefined;
+    swipeReadError = swipeReadGate = readBytesHook = onChatCommitted = onPrune = undefined;
     closedResources.length = 0;
     readCountsByRid.clear();
     readerIdsByFile.clear();
@@ -993,36 +995,63 @@ test('deleting the open group chat drains pending saves before removing its file
     }
 });
 
-test('recovering a missing current chat does not reclaim a chat opened meanwhile', async () => {
+for (const simple of [true, false]) {
+    test(`a delayed character list (simple=${simple}) does not reclaim a chat opened meanwhile`, async () => {
+        await reset('character');
+        main.characters[0].chat = 'missing-chat';
+        const entered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+            if (command === 'get_character_chats_by_id' && args?.dto?.simple === simple) {
+                entered.resolve();
+                await release.promise;
+            }
+            return invoke(command, args, options);
+        };
+        let opening;
+        try {
+            opening = main.selectCharacterById(0);
+            await entered.promise;
+            await openExplicit('later-chat');
+            main.chat[0].mes = 'local edit';
+            release.resolve();
+            await opening;
+            expect(writes).toEqual(['later-chat']);
+            expect(storedChat).toBe('later-chat');
+            expect(main.getCurrentChatId()).toBe('later-chat');
+            expect(Array.from(main.chat, message => message.mes)).toEqual(['local edit']);
+            expect(errors).toEqual([]);
+        } finally {
+            release.resolve();
+            await opening;
+            window.__TAURI_INTERNALS__.invoke = invoke;
+        }
+    });
+}
+
+test('a delayed reload cleanup cannot erase edits in the next chat', async () => {
     await reset('character');
-    main.characters[0].chat = 'missing-chat';
+    await openExplicit('default-chat');
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
-    const invoke = window.__TAURI_INTERNALS__.invoke;
-    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
-        if (command === 'get_character_chats_by_id' && args?.dto?.simple === false) {
-            entered.resolve();
-            await release.promise;
-        }
-        return invoke(command, args, options);
+    const holdCleanup = async () => {
+        main.eventSource.removeListener(main.event_types.ITEMIZED_PROMPTS_SAVED, holdCleanup);
+        entered.resolve();
+        await release.promise;
     };
-    let opening;
+    main.eventSource.on(main.event_types.ITEMIZED_PROMPTS_SAVED, holdCleanup);
+    const reload = main.reloadCurrentChat();
     try {
-        opening = main.selectCharacterById(0);
         await entered.promise;
         await openExplicit('later-chat');
-        release.resolve();
-        await opening;
-        expect(writes).toEqual(['later-chat']);
-        expect(storedChat).toBe('later-chat');
-        expect(main.getCurrentChatId()).toBe('later-chat');
-        expect(Array.from(main.chat, message => message.mes)).toEqual(['later-chat']);
-        expect(errors).toEqual([]);
+        main.chat[0].mes = 'unsaved local edit';
     } finally {
         release.resolve();
-        await opening;
-        window.__TAURI_INTERNALS__.invoke = invoke;
+        await reload;
     }
+    expect(main.getCurrentChatId()).toBe('later-chat');
+    expect(main.chat[0].mes).toBe('unsaved local edit');
 });
 
 for (const kind of ['character', 'group']) {
@@ -2081,6 +2110,268 @@ test('C2-R1-12: switch_chat_swipe clears send_date identically across frontend, 
     const hostAfter2 = await readHostLines();
     expect(hostAfter2[2].mes).toBe('host-s2-null-date');
     expect(Object.hasOwn(hostAfter2[2], 'send_date')).toBe(false);
+});
+
+for (const kind of ['character', 'group']) {
+    test(`a ${kind} chat opened during a plugin save adopts the committed contents and revision together`, async () => {
+        await reset(kind);
+        const transport = await load('scripts/chat-payload-transport.js');
+        payloadRevisions.set('target-chat', 1);
+        const edited = payloads.get('target-chat').split('\n').map(line => JSON.parse(line));
+        edited[1].mes = 'plugin update';
+        readBytesHook = async () => {
+            readBytesHook = undefined;
+            const options = { payload: edited, useActiveSessionRevision: false };
+            if (kind === 'character') {
+                await transport.saveCharacterChatPayload({ ...options, avatarUrl: 'Review.png', fileName: 'target-chat' });
+            } else {
+                await transport.saveGroupChatPayload({ ...options, id: 'target-chat' });
+            }
+        };
+        await openExplicit('target-chat');
+        expect(main.chat[0].mes).toBe('plugin update');
+        await main.saveMetadata();
+        expect(payloadRevisions.get('target-chat')).toBe(3);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('plugin update');
+    });
+}
+
+for (const kind of ['character', 'group']) {
+    test(`${kind}: plugin writes cannot authorize stale editor contents and stale plugin reads cannot overwrite an edit`, async () => {
+        await reset(kind);
+        payloadRevisions.set('target-chat', 1);
+        await openExplicit('target-chat');
+        const prefix = kind === 'character' ? '/api/chats/' : '/api/chats/group/';
+        const address = kind === 'character' ? { avatar_url: 'Review.png', file_name: 'target-chat.jsonl' } : { id: 'target-chat' };
+        const post = (action, options = {}) => window.fetch(prefix + action, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...address, ...options }),
+        });
+        const copy = () => [{ chat_metadata: main.persistedChatMetadata() }, ...main.chat];
+        const same = await post('save', { chat: copy() });
+        expect(same.headers.get('X-Chat-Revision')).toBe('2');
+        expect(await same.json()).toEqual({ ok: true });
+        await main.saveMetadata();
+        expect(payloadRevisions.get('target-chat')).toBe(3);
+
+        const pluginChat = structuredClone(copy());
+        pluginChat[1].mes = 'plugin-only edit';
+        const legacy = await post('save', { chat: pluginChat });
+        expect(legacy.status).toBe(200);
+        const { Popup, POPUP_RESULT } = await load('scripts/popup.js');
+        const original = Popup.show.confirm;
+        Popup.show.confirm = async () => POPUP_RESULT.NEGATIVE;
+        try {
+            main.chat[0].mes = 'local edit';
+            const editorSave = kind === 'character' ? main.saveChat() : groupChats.saveGroupChat('review-group', false);
+            await expect(editorSave).rejects.toMatchObject({ status: 409 });
+            expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('plugin-only edit');
+        } finally {
+            Popup.show.confirm = original;
+        }
+        await openExplicit('target-chat');
+        expect(main.chat[0].mes).toBe('plugin-only edit');
+        const response = await post('get');
+        const revision = response.headers.get('X-Chat-Revision');
+        expect(revision).toBe('4');
+        const previous = await response.json();
+        expect(previous[1].mes).toBe('plugin-only edit');
+        main.chat[0].mes = 'newer editor change';
+        await main.saveChatConditional();
+        const stale = await post('save', { chat: previous, expected_revision: revision });
+        expect(stale.status).toBe(409);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('newer editor change');
+    });
+}
+
+test('a projection arriving before a plugin acknowledgement cannot authorize stale editor messages', async () => {
+    await reset('character');
+    payloadRevisions.set('target-chat', 1);
+    await openExplicit('target-chat');
+    const transport = await load('scripts/chat-payload-transport.js');
+    const target = transport.buildCharacterChatTarget({ avatarUrl: 'Review.png', fileName: 'target-chat' });
+    onChatCommitted = () => {
+        onChatCommitted = undefined;
+        payloadRevisions.set('target-chat', 3);
+        transport.advanceActiveChatRevision(target, 3);
+    };
+    const response = await window.fetch('/api/chats/save', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            avatar_url: 'Review.png', file_name: 'target-chat',
+            chat: [{ chat_metadata: main.persistedChatMetadata() }, { ...main.chat[0], mes: 'other history' }],
+        }),
+    });
+    expect(response.status).toBe(200);
+    expect(transport.getActiveChatRevision(target)).toBe(1);
+    transport.advanceActiveChatRevision(target, 4);
+    expect(transport.getActiveChatRevision(target)).toBe(1);
+});
+
+test('an editor commit during a legacy plugin upload cannot be silently overwritten', async () => {
+    await reset('character');
+    payloadRevisions.set('target-chat', 1);
+    await openExplicit('target-chat');
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'finish_chunked_commit' && args.request.domain === 'chat') {
+            window.__TAURI_INTERNALS__.invoke = invoke;
+            entered.resolve();
+            await release.promise;
+        }
+        return invoke(command, args, options);
+    };
+    const saving = window.fetch('/api/chats/save', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar_url: 'Review.png', file_name: 'target-chat',
+            chat: [{ chat_metadata: main.persistedChatMetadata() }, ...main.chat] }),
+    });
+    try {
+        await entered.promise;
+        main.chat[0].mes = 'committed while uploading';
+        await main.saveChat();
+    } finally {
+        window.__TAURI_INTERNALS__.invoke = invoke;
+        release.resolve();
+    }
+    expect((await saving).status).toBe(409);
+    expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('committed while uploading');
+});
+
+test('background flush persists a metadata-only plugin edit before its timer fires', async () => {
+    await reset('character');
+    const { saveMetadataDebounced } = await load('scripts/extensions.js');
+    const { flushLifecycleState } = await load('tauri/main/services/lifecycle/lifecycle-flush-service.js');
+    payloadRevisions.set('target-chat', 1);
+    await openExplicit('target-chat');
+    main.chat_metadata.variables = { score: '42' };
+    saveMetadataDebounced();
+    await flushLifecycleState('visibilitychange:hidden');
+    expect(readHeader('target-chat').chat_metadata.variables).toEqual({ score: '42' });
+});
+
+test('a second background flush covers edits made while the first save was awaiting acknowledgement', async () => {
+    await reset('character');
+    const { flushLifecycleState } = await load('tauri/main/services/lifecycle/lifecycle-flush-service.js');
+    payloadRevisions.set('target-chat', 1);
+    await openExplicit('target-chat');
+    const committed = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    onChatCommitted = () => {
+        onChatCommitted = undefined;
+        committed.resolve();
+        return acknowledge.promise;
+    };
+    main.chat[0].mes = 'first edit';
+    main.saveChatDebounced();
+    const first = flushLifecycleState('visibilitychange:hidden');
+    await committed.promise;
+    main.chat[0].mes = 'second edit';
+    main.saveChatDebounced();
+    const second = flushLifecycleState('visibilitychange:hidden');
+    acknowledge.resolve();
+    await Promise.all([first, second]);
+    expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('second edit');
+    expect(revisionConflicts).toBe(0);
+});
+
+test('a delayed plugin acknowledgement during character load does not conflict with the next background save', async () => {
+    await reset('character');
+    const transport = await load('scripts/chat-payload-transport.js');
+    const { flushLifecycleState } = await load('tauri/main/services/lifecycle/lifecycle-flush-service.js');
+    payloadRevisions.set('target-chat', 1);
+    const edited = payloads.get('target-chat').split('\n').map(line => JSON.parse(line));
+    edited[1].mes = 'plugin update';
+    const committed = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    let pluginSave;
+    readBytesHook = async (rid) => {
+        readBytesHook = undefined;
+        onChatCommitted = () => {
+            onChatCommitted = undefined;
+            committed.resolve(rid);
+            return acknowledge.promise;
+        };
+        pluginSave = transport.saveCharacterChatPayload({
+            avatarUrl: 'Review.png', fileName: 'target-chat', payload: edited, useActiveSessionRevision: false,
+        });
+        await committed.promise;
+    };
+    const opening = openExplicit('target-chat');
+    try {
+        const reader = await committed.promise;
+        await expect.poll(() => closedResources.includes(reader)).toBe(true);
+        expect(main.chat).toHaveLength(0);
+        await flushLifecycleState('visibilitychange:hidden');
+        expect(payloadRevisions.get('target-chat')).toBe(2);
+    } finally {
+        acknowledge.resolve();
+        await Promise.all([opening, pluginSave]);
+    }
+    expect(main.chat[0].mes).toBe('plugin update');
+    main.chat[0].mes += ' + local edit';
+    main.saveChatDebounced();
+    await flushLifecycleState('visibilitychange:hidden');
+    expect(commitBegins.at(-1)).toMatchObject({ fileName: 'target-chat', expectedRevision: 2, force: false });
+    expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('plugin update + local edit');
+    expect(revisionConflicts).toBe(0);
+});
+
+test('a repeatedly superseded cold read stops without adopting stale messages or retaining swipe sources', async () => {
+    await reset('character');
+    coldSwipes.initializeColdSwipes({ cold_swipes_enabled: true });
+    const transport = await load('scripts/chat-payload-transport.js');
+    const target = transport.buildCharacterChatTarget({ avatarUrl: 'Review.png', fileName: 'target-chat' });
+    payloadRevisions.set('target-chat', 1);
+    const records = payloads.get('target-chat').split('\n').map(line => JSON.parse(line));
+    records[1].tt_swipe_cold = { record: 1 };
+    coldPayloads.set('target-chat', records);
+    readBytesHook = rid => {
+        if (readCountsByRid.get(rid) !== 1) return;
+        const revision = payloadRevisions.get('target-chat') + 1;
+        payloadRevisions.set('target-chat', revision);
+        transport.advanceActiveChatRevision(target, revision);
+    };
+    try {
+        await expect(openExplicit('target-chat')).rejects.toThrow(/changed repeatedly/);
+        expect(main.chat).toHaveLength(0);
+        expect(transport.getActiveChatRevision(target)).toBeUndefined();
+        const sources = sourceIdsByFile.get('target-chat');
+        expect(sources).toHaveLength(2);
+        for (const source of sources) expect(closedResources).toContain(source);
+    } finally {
+        readBytesHook = undefined;
+        coldSwipes.initializeColdSwipes({ cold_swipes_enabled: false });
+    }
+});
+
+test('reopening a group chat ignores a delayed read from the previous visit', async () => {
+    await reset('group');
+    payloadRevisions.set('target-chat', 1);
+    await openExplicit('target-chat');
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    readBytesHook = () => {
+        readBytesHook = undefined;
+        entered.resolve();
+        return resume.promise;
+    };
+    const slow = groupChats.getGroupChat('review-group');
+    try {
+        await entered.promise;
+        await openExplicit('later-chat');
+        payloads.set('target-chat', chatPayload('latest'));
+        payloadRevisions.set('target-chat', 2);
+        await openExplicit('target-chat');
+    } finally {
+        resume.resolve();
+        await slow;
+    }
+    expect(main.chat[0].mes).toBe('latest');
+    await main.saveMetadata();
+    expect(payloadRevisions.get('target-chat')).toBe(3);
 });
 
 for (const useColdSwipes of [false, true]) {

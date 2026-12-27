@@ -36,7 +36,9 @@ import {
     default_avatar,
     addOneMessage,
     finalizeMessageContent,
+    beginChatNavigation,
     clearChat,
+    clearChatForNavigation,
     Generate,
     select_rm_info,
     setCharacterId,
@@ -111,7 +113,7 @@ import { FILTER_TYPES, FilterHelper } from './filters.js';
 import { isExternalMediaAllowed } from './chats.js';
 import { POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
-import { CHAT_COMMIT_REASON, buildGroupChatTarget, captureActiveChatRevisionSession, coldSwipesEnabled, discardColdChatPayload, loadGroupChatPayload, saveGroupChatMetadata, saveGroupChatPayload } from './chat-payload-transport.js';
+import { CHAT_COMMIT_REASON, buildGroupChatTarget, captureActiveChatRevisionSession, coldSwipesEnabled, discardColdChatPayload, loadGroupChatPayload, saveGroupChatMetadata, saveGroupChatPayload, watchChatSnapshot } from './chat-payload-transport.js';
 
 export {
     selected_group,
@@ -140,6 +142,7 @@ let hideMutedSprites = false;
 let groups = [];
 /** @type {string|null} */
 let selected_group = null;
+let groupChatLoadSeq = 0;
 let group_generation_id = null;
 let fav_grp_checked = false;
 let openGroupId = null;
@@ -299,9 +302,11 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
         return;
     }
 
-    const startedGroupId = groupId;
+    if (selected_group !== groupId) return;
+    const loadSeq = ++groupChatLoadSeq;
     const startedChatId = group.chat_id;
-    const isStillActive = () => selected_group === startedGroupId && getCurrentChatId() === startedChatId;
+    const isStillActive = () => loadSeq === groupChatLoadSeq
+        && selected_group === groupId && getCurrentChatId() === startedChatId;
 
     const groupChanged = validateGroup(group);
     await unshallowGroupMembers(groupId);
@@ -310,11 +315,19 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
     }
 
     const chat_id = group.chat_id;
-    const data = await loadGroupChat(chat_id, { allowNotFound: allowNewChat, coldSwipes: coldSwipesEnabled() });
+    const chatTarget = String(chat_id || '').trim() ? buildGroupChatTarget(chat_id) : undefined;
+    const snapshot = watchChatSnapshot(chatTarget);
+    let data;
     try {
-        if (!isStillActive()) {
-            return;
-        }
+        do {
+            const firstRead = !data;
+            if (data) discardColdChatPayload(data);
+            data = await loadGroupChat(chat_id, { allowNotFound: allowNewChat, coldSwipes: coldSwipesEnabled() });
+            if (!isStillActive()) return;
+            if (firstRead) await loadItemizedPrompts(chat_id);
+            await snapshot.waitForWrites();
+            if (!isStillActive()) return;
+        } while (snapshot.needsRefresh(data));
         const freshChat = allowNewChat && data.length === 0;
         // The first record is always the header, independent of its optional fields.
         const metadata = data.shift()?.chat_metadata ?? {};
@@ -324,13 +337,7 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
             metadata.integrity = uuidv4();
         }
 
-        await loadItemizedPrompts(getCurrentChatId());
-        if (!isStillActive()) {
-            return;
-        }
-
         updateChatMetadata(metadata, true);
-        const chatTarget = String(chat_id || '').trim() ? buildGroupChatTarget(chat_id) : undefined;
         cancelDebouncedChatSave();
         cancelDebouncedMetadataSave();
         await withChatSurfaceRuntimeAdmissionSuspended(async () => {
@@ -406,6 +413,7 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
             if (freshChat) await eventSource.emit(event_types.GROUP_CHAT_CREATED);
         });
     } finally {
+        snapshot.close();
         discardColdChatPayload(data);
     }
 }
@@ -2237,8 +2245,10 @@ export async function openGroupById(groupId, { chatId } = {}) {
     }
 
     if (!is_send_press && !is_group_generating) {
+        const isCurrent = beginChatNavigation();
         const switchingGroup = selected_group !== groupId;
         const allowNewChat = switchingGroup && chatId === undefined && !(await hasPersistedGroupChats(groupId));
+        if (!isCurrent()) return false;
         select_group_chats(groupId, false);
 
         if (switchingGroup || chatId !== undefined) {
@@ -2246,7 +2256,7 @@ export async function openGroupById(groupId, { chatId } = {}) {
             setCharacterId(undefined);
             setCharacterName('');
             resetSelectedGroup({ clearEditor: false });
-            await clearChat({ clearData: true });
+            if (!await clearChatForNavigation()) return false;
             cancelTtsPlay();
             selected_group = groupId;
             setEditedMessageId(undefined);

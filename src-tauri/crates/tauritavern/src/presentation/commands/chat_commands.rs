@@ -56,14 +56,17 @@ pub async fn open_chat_payload_json<R: Runtime>(
     allow_not_found: bool,
     webview: Webview<R>,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<Option<ResourceId>, CommandError> {
-    let reader = app_state
+) -> Result<Option<OpenChatPayloadResult>, CommandError> {
+    let opened = app_state
         .services
         .library
         .chat_commit_service
         .open_payload_json(target, allow_not_found)
         .await?;
-    Ok(reader.map(|reader| add_payload_reader(&webview, reader)))
+    Ok(opened.map(|(reader, revision)| OpenChatPayloadResult {
+        reader_id: add_payload_reader(&webview, reader),
+        revision,
+    }))
 }
 
 fn add_payload_reader<R: Runtime>(webview: &Webview<R>, reader: Box<dyn ByteReader>) -> ResourceId {
