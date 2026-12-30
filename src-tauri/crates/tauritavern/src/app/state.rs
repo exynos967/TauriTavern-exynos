@@ -55,6 +55,7 @@ use tt_application::services::tts_service::TtsService;
 use tt_application::services::update_service::UpdateService;
 use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
 use tt_application::services::vector_service::VectorService;
+use tt_application::services::world_compiler_service::WorldCompilerService;
 use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
@@ -116,6 +117,8 @@ pub(crate) struct LibraryServices {
     pub(crate) preset_service: Arc<PresetService>,
     pub(crate) quick_reply_service: Arc<QuickReplyService>,
     pub(crate) world_info_service: Arc<WorldInfoService>,
+    #[allow(dead_code)]
+    pub world_compiler_service: Arc<WorldCompilerService>,
 }
 
 /// Native Agent runtime, Context Compiler, Prompt Template, MCP, and Vector/Token engines.

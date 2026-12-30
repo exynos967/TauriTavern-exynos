@@ -63,6 +63,7 @@ use tt_application::services::tts_service::TtsService;
 use tt_application::services::update_service::UpdateService;
 use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
 use tt_application::services::vector_service::VectorService;
+use tt_application::services::world_compiler_service::WorldCompilerService;
 use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
@@ -245,6 +246,10 @@ pub(super) async fn build(
         embedding_service,
         tokenization_service.clone(),
     ));
+    let world_compiler_service = Arc::new(WorldCompilerService::new(
+        repositories.world_info_repository.clone(),
+        repositories.world_compiler_repository.clone(),
+    ));
     let regex_service = Arc::new(
         RegexService::new(
             repositories.settings_repository.clone(),
@@ -268,19 +273,22 @@ pub(super) async fn build(
         )
         .with_host_scope_coordinator(host_scope_coordinator.clone()),
     );
-    let context_compiler_service = Arc::new(ContextCompilerService::new(
-        world_info_engine_service.clone(),
-        chat_state_service.clone(),
-        prompt_template_service.clone(),
-        regex_service,
-        repositories.character_repository.clone(),
-        repositories.chat_repository.clone(),
-        repositories.group_chat_repository.clone(),
-        repositories.preset_repository.clone(),
-        repositories.settings_repository.clone(),
-        tokenization_service.clone(),
-        llm_connection_service.clone(),
-    ));
+    let context_compiler_service = Arc::new(
+        ContextCompilerService::new(
+            world_info_engine_service.clone(),
+            chat_state_service.clone(),
+            prompt_template_service.clone(),
+            regex_service,
+            repositories.character_repository.clone(),
+            repositories.chat_repository.clone(),
+            repositories.group_chat_repository.clone(),
+            repositories.preset_repository.clone(),
+            repositories.settings_repository.clone(),
+            tokenization_service.clone(),
+            llm_connection_service.clone(),
+        )
+        .with_world_compiler(world_compiler_service.clone()),
+    );
     let compiled_turn_coordinator = Arc::new(CompiledTurnCoordinator::new(
         context_compiler_service.clone(),
         chat_state_service.clone(),
@@ -415,6 +423,7 @@ pub(super) async fn build(
             preset_service,
             quick_reply_service,
             world_info_service,
+            world_compiler_service,
         },
         runtime: RuntimeServices {
             agent_profile_service: agent_services.agent_profile_service,

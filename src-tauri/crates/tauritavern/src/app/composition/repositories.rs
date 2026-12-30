@@ -29,7 +29,8 @@ use tt_adapter_storage_core::{
 use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_progress;
 use tt_adapter_storage_userdata::{
     FileContentRepository, FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository,
-    SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldInfoRepository,
+    SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldCompilerRepository,
+    SqliteWorldInfoRepository,
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
 use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorStore};
@@ -75,6 +76,7 @@ use tt_ports::repositories::vector_repository::{
     LocalEmbeddingRepository, RemoteEmbeddingRepository, VectorRepository,
 };
 use tt_ports::repositories::workspace_repository::WorkspaceRepository;
+use tt_ports::repositories::world_compiler_repository::WorldCompilerRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 use tt_ports::settings::ChatBackupRuntime;
 
@@ -123,6 +125,7 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) translate_repository: Arc<dyn TranslateRepository>,
     pub(in crate::app::composition) tts_repository: Arc<dyn TtsRepository>,
     pub(in crate::app::composition) world_info_repository: Arc<dyn WorldInfoRepository>,
+    pub(in crate::app::composition) world_compiler_repository: Arc<dyn WorldCompilerRepository>,
     pub(in crate::app::composition) update_repository: Arc<dyn UpdateRepository>,
     pub(in crate::app::composition) vector_store: Arc<RedbVectorStore>,
     pub(in crate::app::composition) vector_repository: Arc<dyn VectorRepository>,
@@ -458,6 +461,9 @@ pub(super) async fn build(
     world_info_repository
         .cleanup_orphaned_commit_staging()
         .await;
+    let world_compiler_repository: Arc<dyn WorldCompilerRepository> = Arc::new(
+        SqliteWorldCompilerRepository::new(Arc::clone(&sqlite_library)),
+    );
 
     let update_repository: Arc<dyn UpdateRepository> =
         Arc::new(GitHubUpdateRepository::new(http_client_pool.clone()));
@@ -558,6 +564,7 @@ pub(super) async fn build(
         translate_repository,
         tts_repository,
         world_info_repository,
+        world_compiler_repository,
         update_repository,
         vector_store,
         vector_repository,

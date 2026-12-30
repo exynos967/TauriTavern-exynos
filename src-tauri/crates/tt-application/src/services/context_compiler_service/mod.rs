@@ -23,6 +23,7 @@ use crate::services::prompt_template_service::{
 };
 use crate::services::regex_service::{RegexQuery, RegexService};
 use crate::services::tokenization_service::TokenizationService;
+use crate::services::world_compiler_service::WorldCompilerService;
 use crate::services::world_info_engine_service::WorldInfoEngineService;
 use tt_contracts::context_compiler::ExtensionPromptDto;
 use tt_contracts::observability::PromptProvenanceDto;
@@ -91,6 +92,7 @@ const DEFAULT_DEPTH_PROMPT_DEPTH: usize = 4;
 /// assembly roundtrips (`prompt_assembly_requested`).
 pub struct ContextCompilerService {
     world_info_engine: Arc<WorldInfoEngineService>,
+    world_compiler: Option<Arc<WorldCompilerService>>,
     chat_state_service: Arc<ChatStateService>,
     prompt_template_service: Arc<PromptTemplateService>,
     regex_service: Arc<RegexService>,
@@ -120,6 +122,7 @@ impl ContextCompilerService {
     ) -> Self {
         Self {
             world_info_engine,
+            world_compiler: None,
             chat_state_service,
             prompt_template_service,
             regex_service,
@@ -131,6 +134,15 @@ impl ContextCompilerService {
             tokenization_service,
             llm_connection_service,
         }
+    }
+
+    pub fn with_world_compiler(mut self, world_compiler: Arc<WorldCompilerService>) -> Self {
+        self.world_compiler = Some(world_compiler);
+        self
+    }
+
+    pub fn world_compiler(&self) -> Option<&Arc<WorldCompilerService>> {
+        self.world_compiler.as_ref()
     }
 
     pub fn host_scope_coordinator(&self) -> &Arc<HostVariableScopeCoordinator> {
