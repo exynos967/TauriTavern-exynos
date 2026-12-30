@@ -442,6 +442,20 @@ export async function viewSecrets(deps = {}) {
 }
 
 /**
+ * @param {string} apiId
+ * @param {string} name
+ * @returns {Promise<number | null>} Null means the preset does not exist.
+ */
+export async function readStoredPresetRevision(apiId, name) {
+    const { invoke } = resolveSettingsDeps();
+    const revision = await runWithCommandError(() => invoke('get_preset_revision', { apiId, name }));
+    if (revision !== null && (!Number.isSafeInteger(revision) || revision < 0)) {
+        throw new Error('Invalid preset revision');
+    }
+    return revision;
+}
+
+/**
  * Saves a preset with optional optimistic-locking revision checks via `save_preset`.
  * Invalidates cached settings on success and on 409 conflict.
  *

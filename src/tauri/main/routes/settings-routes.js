@@ -1,4 +1,5 @@
 import * as ipc from '../../../scripts/tauri/ipc/settings-ipc.js';
+import { deleteStoredPreset } from '../../../scripts/util/preset-revision-store.js';
 import {
     hasCapturedSettingsRevision,
     reconcileExternalSettingsWrite,
@@ -76,7 +77,7 @@ export function registerSettingsRoutes(router, context, { jsonResponse }) {
         'secrets/rename': body => ipc.renameSecret(body, deps),
         'presets/save': body => ipc.savePreset(body, deps),
         'presets/restore': body => ipc.restorePreset(body, deps),
-        'presets/delete': body => ipc.deletePreset(body, deps),
+        'presets/delete': body => deleteStoredPreset(body, deps),
         'quick-replies/save': body => ipc.saveQuickReplySet(body, deps),
         'quick-replies/delete': body => ipc.deleteQuickReplySet(body, deps),
     });

@@ -1,4 +1,8 @@
 {
+    "Could not check the stored preset. Import cancelled.": "无法核对已保存的预设，已取消导入。",
+    "Preset \"${0}\" was deleted. Recreate it from the imported file?": "预设“${0}”已被删除。要用导入的文件重新创建吗？",
+    "Preset \"${0}\" has changed since it was loaded. Replace the latest stored version with the imported file?": "预设“${0}”加载后已有修改。要用导入的文件替换最新保存的版本吗？",
+    "Replace preset \"${0}\" with the imported file?": "要用导入的文件替换预设“${0}”吗？",
     "Chat could not be created.": "未能创建聊天。",
     "Chat could not be deleted.": "未能删除聊天。",
     "Chat history could not be loaded.": "未能加载聊天记录。",

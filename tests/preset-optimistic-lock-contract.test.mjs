@@ -13,6 +13,7 @@ import {
     capturePresetRevisions,
     captureSinglePresetRevision,
     createPresetRevisionStore,
+    deleteStoredPreset,
     extractPresetFromSettingsSnapshot,
     getPresetRevision,
     isPresetConflictError,
@@ -266,6 +267,39 @@ test('A-06: dual windows loading the same preset serialize via expectedRevision 
     assert.equal(stack.getMetrics().saveInvokeCount, invokesBeforeForce + 2);
     assert.equal(windowAStore.get('openai', 'Shared'), 4);
     assert.equal(stack.getStored('openai', 'Shared')?.preset.marker, 'window-a-forced');
+});
+
+test('a failed delete preserves the preset baseline and a late save cannot revive a deleted revision', async (t) => {
+    t.after(resetPresetRevisionsForTest);
+    const target = { apiId: 'openai', name: 'Series' };
+    const stack = createProductionPresetStack({ openai: { Series: { temperature: 1 } } });
+    capturePresetRevisions((await stack.getSettingsSnapshot()).preset_revisions);
+    await assert.rejects(deleteStoredPreset(target, { invoke: async () => { throw new Error('delete failed'); } }));
+    assert.equal(getPresetRevision('openai', 'Series'), 1);
+
+    const committed = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const saving = savePresetWithOptimisticLock({
+        ...target, preset: { temperature: 0.5 }, existsLocally: true,
+        savePresetFn: async params => {
+            const result = await stack.savePresetFn(params);
+            committed.resolve();
+            await reply.promise;
+            return result;
+        },
+    });
+    await committed.promise;
+    await deleteStoredPreset(target, {
+        invoke: (_command, args) => stack.deletePreset(args.dto),
+        invalidateAll() {},
+    });
+    reply.resolve();
+    await saving;
+    assert.equal(getPresetRevision('openai', 'Series'), 0);
+    await savePresetWithOptimisticLock({
+        ...target, preset: { temperature: 0.9 }, existsLocally: false, savePresetFn: stack.savePresetFn,
+    });
+    assert.equal(stack.getStored('openai', 'Series').preset.temperature, 0.9);
 });
 
 test('A-06: concurrent brand-new preset creation sends expectedRevision=0 and rejects racing creator with 409', async () => {

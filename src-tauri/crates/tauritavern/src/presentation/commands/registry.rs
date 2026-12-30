@@ -193,6 +193,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::theme_commands::save_theme,
         super::theme_commands::delete_theme,
         // Preset commands
+        super::preset_commands::get_preset_revision,
         super::preset_commands::save_preset,
         super::preset_commands::delete_preset,
         super::preset_commands::restore_preset,

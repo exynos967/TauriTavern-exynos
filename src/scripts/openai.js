@@ -89,8 +89,8 @@ import { countOpenAIMessageTokensBatchAsync, getTokenizerModel } from './tokeniz
 import { getOpenAIConversationTokenCount } from './util/openai-token-count.js';
 import { computeOpenAiLogitBias } from './tauri/ipc/tokenizer-ipc.js';
 import {
-    deletePreset as deletePresetIpc,
     getSillyTavernSettingsSnapshot,
+    readStoredPresetRevision,
 } from './tauri/ipc/settings-ipc.js';
 import { modelAcceptsImages } from './util/model-image-input.js';
 import { isMobile } from './RossAscends-mods.js';
@@ -108,7 +108,9 @@ import {
     capturePresetRevisions,
     captureSinglePresetRevision,
     deletePresetRevision,
+    deleteStoredPreset,
     extractPresetFromSettingsSnapshot,
+    getPresetRevision,
     isPresetConflictError,
     savePresetWithOptimisticLock,
 } from './util/preset-revision-store.js';
@@ -6411,7 +6413,11 @@ async function persistOpenAIPreset(name, presetBody, triggerUi = true, options =
     if (Object.prototype.hasOwnProperty.call(openai_setting_names, data.name)) {
         oai_settings.preset_settings_openai = data.name;
         const value = openai_setting_names[data.name];
-        Object.assign(openai_settings[value], presetBody);
+        if (options.replace) {
+            openai_settings[value] = presetBody;
+        } else {
+            Object.assign(openai_settings[value], presetBody);
+        }
         const $select = $('#settings_preset_openai');
         if ($select.length) {
             $select.find(`option[value="${value}"]`).prop('selected', true);
@@ -6640,19 +6646,35 @@ async function onPresetImportFileChange(e) {
         }
     }
 
-    if (name in openai_setting_names) {
-        const confirm = await callGenericPopup('Preset name already exists. Overwrite?', POPUP_TYPE.CONFIRM);
-
-        if (!confirm) {
-            return;
+    // Import replaces a whole file, not an edit based on the startup snapshot.
+    // Pin the version before confirmation and hooks, without rebasing the editor.
+    let stored;
+    try {
+        stored = await readStoredPresetRevision('openai', name);
+    } catch (error) {
+        console.error('Failed to check preset before import', error);
+        toastr.error(t`Could not check the stored preset. Import cancelled.`);
+        return;
+    }
+    const existsLocally = Object.hasOwn(openai_setting_names, name);
+    if (stored !== null || existsLocally) {
+        const question = document.createElement('p');
+        if (stored === null) {
+            question.textContent = t`Preset "${name}" was deleted. Recreate it from the imported file?`;
+        } else if (existsLocally && stored !== getPresetRevision('openai', name)) {
+            question.textContent = t`Preset "${name}" has changed since it was loaded. Replace the latest stored version with the imported file?`;
+        } else {
+            question.textContent = t`Replace preset "${name}" with the imported file?`;
         }
+        const result = await callGenericPopup(question, POPUP_TYPE.CONFIRM);
+        if (result !== POPUP_RESULT.AFFIRMATIVE) return;
     }
 
     await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
 
     let data;
     try {
-        data = await persistOpenAIPreset(name, presetBody, true);
+        data = await persistOpenAIPreset(name, presetBody, true, { expectedRevision: stored ?? 0, replace: true });
     } catch (error) {
         if (isPresetConflictError(error)) {
             return;
@@ -6799,7 +6821,7 @@ async function onDeletePresetClick() {
 
     let deleted = false;
     try {
-        await deletePresetIpc({ apiId: 'openai', name: nameToDelete });
+        await deleteStoredPreset({ apiId: 'openai', name: nameToDelete });
         deleted = true;
     } catch {
         deleted = false;
@@ -6808,7 +6830,6 @@ async function onDeletePresetClick() {
     if (!deleted) {
         toastr.warning(t`Preset was not deleted from server`);
     } else {
-        deletePresetRevision('openai', nameToDelete);
         toastr.success(t`Preset deleted`);
         const { clearPresetSkillImportReminders } = await import('./tauri/agent-skills/reminders.js');
         clearPresetSkillImportReminders('openai', nameToDelete);

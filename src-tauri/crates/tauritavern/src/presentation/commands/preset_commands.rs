@@ -14,6 +14,23 @@ use tt_domain::models::preset::PresetType;
 
 const SKILL_SOURCE_KIND_PRESET: &str = "preset";
 
+/// Read only the revision to bind an import confirmation to one stored preset.
+#[tauri::command]
+pub async fn get_preset_revision(
+    app_state: State<'_, Arc<AppState>>,
+    api_id: String,
+    name: String,
+) -> Result<Option<i64>, CommandError> {
+    let preset_type = preset_type_from_api_id(&api_id)?;
+    app_state
+        .services
+        .library
+        .preset_service
+        .get_preset_revision(&name, &preset_type)
+        .await
+        .map_err(map_command_error("Failed to read preset revision"))
+}
+
 /// Save a preset
 #[tauri::command]
 pub async fn save_preset(

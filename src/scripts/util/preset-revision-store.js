@@ -1,6 +1,6 @@
 // @ts-check
 
-import { savePreset } from '../tauri/ipc/settings-ipc.js';
+import { deletePreset, savePreset } from '../tauri/ipc/settings-ipc.js';
 
 /**
  * Authoritative client-side optimistic-locking revision tracking and save protocol
@@ -277,6 +277,21 @@ export function deletePresetRevision(apiId, name) {
 }
 
 /**
+ * Native and compatibility deletes must both leave a create-only baseline.
+ * A late delete acknowledgement must not invalidate a subsequent recreation.
+ * @param {{ apiId: string; name: string }} target
+ * @param {Parameters<typeof deletePreset>[1]} [deps]
+ */
+export async function deleteStoredPreset({ apiId, name }, deps) {
+    const before = getPresetRevision(apiId, name);
+    const result = await deletePreset({ apiId, name }, deps);
+    if (getPresetRevision(apiId, name) === before) {
+        setPresetRevision(apiId, name, 0);
+    }
+    return result;
+}
+
+/**
  * @param {string} apiId
  * @param {string} name
  * @param {{ existsLocally?: boolean; force?: boolean; explicitExpectedRevision?: number | undefined }} [options]
@@ -404,6 +419,7 @@ export async function savePresetWithOptimisticLock(params) {
     const store = params.store ?? defaultPresetRevisionStore;
     const savePresetFn = params.savePresetFn ?? savePreset;
     const canonicalApiId = normalizePresetApiId(params.apiId);
+    const before = store.get(canonicalApiId, params.name);
     const force = params.force === true;
     const expectedRevision = store.resolveExpectedRevision(canonicalApiId, params.name, {
         ...(params.existsLocally !== undefined ? { existsLocally: params.existsLocally } : {}),
@@ -425,7 +441,9 @@ export async function savePresetWithOptimisticLock(params) {
         const savedRevision = isPlainObject(rawData) && isValidPresetRevision(rawData.revision)
             ? rawData.revision
             : undefined;
-        if (savedRevision !== undefined) {
+        // A delayed save reply cannot revive a deleted baseline or rewind a newer save.
+        const current = store.get(canonicalApiId, savedName);
+        if (savedRevision !== undefined && (current === before || (current && savedRevision > current))) {
             store.set(canonicalApiId, savedName, savedRevision);
         }
         return {

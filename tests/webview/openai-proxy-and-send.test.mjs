@@ -289,6 +289,156 @@ test('clicking #send_but normalizes dirty extension_prompts & reasoningMaxAdditi
     }
 });
 
+test('same-name preset import only replaces the revision confirmed by the user', async () => {
+    const name = 'Import_3.0_test';
+    let revision = 2;
+    let stored = { name, temperature: 0.5, extensions: { old: true } };
+    const attempts = [];
+    const { $, app, openai, window, ensureDrawerHydrated } = await bootApp({
+        mutateSettings(settings, payload) {
+            settings.oai_settings.preset_settings_openai = name;
+            payload.openai_setting_names = [name];
+            payload.openai_settings = [JSON.stringify(stored)];
+            payload.preset_revisions = { openai: { [name]: 1 } };
+        },
+        async onInvoke(command, args, options, fallback) {
+            if (command === 'get_preset_revision') {
+                expect(args).toMatchObject({ name, apiId: 'openai' });
+                return revision;
+            }
+            if (command !== 'save_preset') return fallback(command, args, options);
+            attempts.push(args.dto.expected_revision);
+            if (args.dto.expected_revision !== revision) {
+                throw { Conflict: `Preset revision conflict: current revision ${revision}` };
+            }
+            stored = JSON.parse(args.dto.preset_json);
+            return { name, revision: ++revision };
+        },
+    });
+    await ensureDrawerHydrated('left-nav-panel');
+    const { Popup, POPUP_RESULT } = await app.load('scripts/popup.js');
+    const { getPresetRevision } = await app.load('scripts/util/preset-revision-store.js');
+    const confirmations = [];
+    let conflicts = 0;
+    let confirm = () => POPUP_RESULT.NEGATIVE;
+    const show = Popup.prototype.show;
+    const resolveConflict = Popup.show.confirm;
+    Popup.prototype.show = async function () {
+        confirmations.push(this.content.textContent);
+        return confirm();
+    };
+    Popup.show.confirm = async () => { conflicts++; return POPUP_RESULT.NEGATIVE; };
+    const importFile = async (temperature) => {
+        const input = $('#openai_preset_import_file');
+        const file = new window.File([JSON.stringify({ name, temperature })], name + '.json');
+        Object.defineProperty(input[0], 'files', { configurable: true, value: [file] });
+        await input.triggerHandler('input');
+    };
+    try {
+        await importFile(0.7);
+        expect(confirmations[0]).toContain(name);
+        expect(attempts).toEqual([]);
+        expect(getPresetRevision('openai', name)).toBe(1);
+
+        confirm = () => POPUP_RESULT.AFFIRMATIVE;
+        await importFile(0.8);
+        expect(attempts).toEqual([2]);
+        expect(conflicts).toBe(0);
+        await openai.getPresetApplicationPromise();
+        expect(getPresetRevision('openai', name)).toBe(3);
+        expect(stored.temperature).toBe(0.8);
+        expect(openai.openai_settings[openai.openai_setting_names[name]].extensions?.old).not.toBe(true);
+
+        confirm = () => {
+            stored = { name, temperature: 1.2 };
+            revision++;
+            return POPUP_RESULT.AFFIRMATIVE;
+        };
+        await importFile(0.9);
+        expect(confirmations).toHaveLength(3);
+        expect(confirmations[2]).not.toBe(confirmations[0]);
+        expect(conflicts).toBe(1);
+        expect(attempts).toEqual([2, 3]);
+        expect(stored.temperature).toBe(1.2);
+        expect(getPresetRevision('openai', name)).toBe(3);
+    } finally {
+        Popup.prototype.show = show;
+        Popup.show.confirm = resolveConflict;
+    }
+});
+
+test('renaming an imported preset into a plugin-deleted name preserves the imported data and guards against recreation', async () => {
+    const oldName = 'Series_3.0_3_1';
+    const rows = new Map([[oldName, { revision: 7, preset: { temperature: 0.2 } }]]);
+    let watermark = 7;
+    const attempts = [];
+    const { $, app, openai, window, ensureDrawerHydrated } = await bootApp({
+        mutateSettings(settings, payload) {
+            settings.oai_settings.preset_settings_openai = oldName;
+            payload.openai_setting_names = [oldName];
+            payload.openai_settings = [JSON.stringify(rows.get(oldName).preset)];
+            payload.preset_revisions = { openai: { [oldName]: 7 } };
+        },
+        async onInvoke(command, args, options, fallback) {
+            if (command === 'get_preset_revision') return rows.get(args.name)?.revision ?? null;
+            if (command === 'delete_preset') {
+                rows.delete(args.dto.name);
+                return null;
+            }
+            if (command === 'retarget_skill_scope' || args?.request?.action === 'retarget_preset_refs') return [];
+            if (command !== 'save_preset') return fallback(command, args, options);
+            const { name, preset_json, expected_revision } = args.dto;
+            attempts.push([name, expected_revision]);
+            const current = rows.get(name)?.revision ?? 0;
+            if (expected_revision !== undefined && expected_revision !== current) {
+                throw { Conflict: `Preset revision conflict: expected revision ${expected_revision}, current revision ${current}` };
+            }
+            const revision = ++watermark;
+            rows.set(name, { preset: JSON.parse(preset_json), revision });
+            return { name, revision };
+        },
+    });
+    await ensureDrawerHydrated('left-nav-panel');
+    const { Popup, POPUP_RESULT } = await app.load('scripts/popup.js');
+    const { getPresetManager } = await app.load('scripts/preset-manager.js');
+    const pm = getPresetManager('openai');
+    const imported = { temperature: 0.8, extensions: { tavern_helper: { variables: { marker: 'new' } } } };
+    const input = $('#openai_preset_import_file');
+    Object.defineProperty(input[0], 'files', { configurable: true, value: [new window.File([JSON.stringify(imported)], '_.json')] });
+    await input.triggerHandler('input');
+    await openai.getPresetApplicationPromise();
+    await pm.selectPreset(pm.findPreset(oldName));
+    // A plugin owns the selector and uses the compatibility route, not pm.deletePreset().
+    $('#settings_preset_openai option:selected').remove();
+    delete openai.openai_setting_names[oldName];
+    await pm.selectPreset(pm.findPreset('_'));
+    const deleted = await window.fetch('/api/presets/delete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiId: 'openai', name: oldName }),
+    });
+    expect(deleted.ok).toBe(true);
+    expect(rows.has(oldName)).toBe(false);
+    expect(pm.getTrackedPresetRevision(oldName)).toBe(0);
+    expect(pm.getTrackedPresetRevision('_')).toBe(8);
+    const original = Popup.show.confirm;
+    Popup.show.confirm = async () => POPUP_RESULT.NEGATIVE;
+    try {
+        rows.set(oldName, { revision: ++watermark, preset: { temperature: 1.1 } });
+        await expect(pm.renamePreset(oldName)).rejects.toMatchObject({ status: 409, expectedRevision: 0 });
+        expect(rows.get(oldName).preset.temperature).toBe(1.1);
+        expect(rows.has('_')).toBe(true);
+        rows.delete(oldName);
+        await pm.renamePreset(oldName);
+        await openai.getPresetApplicationPromise();
+        expect(attempts).toEqual([['_', 0], [oldName, 0], [oldName, 0]]);
+        expect(rows.get(oldName).preset).toMatchObject(imported);
+        expect(rows.has('_')).toBe(false);
+        expect(pm.getSelectedPresetName()).toBe(oldName);
+    } finally {
+        Popup.show.confirm = original;
+    }
+});
+
 test('stale preset_settings_openai reconciles on boot and PresetManager rename/delete keeps active OpenAI preset in sync', async () => {
     const capturedDtos = [];
     const savedPresets = [];

@@ -13,7 +13,7 @@ import {
 } from '../script.js';
 import { groups, selected_group } from './group-chats.js';
 import { t } from './i18n.js';
-import { getPresetApplicationPromise, oai_settings, openai_setting_names, openai_settings } from './openai.js';
+import { getChatCompletionPreset, getPresetApplicationPromise, oai_settings, openai_setting_names, openai_settings } from './openai.js';
 import { POPUP_TYPE, Popup } from './popup.js';
 import { power_user } from './power-user.js';
 import { reasoning_templates } from './reasoning.js';
@@ -31,6 +31,7 @@ import { download, ensurePlainObject, equalsIgnoreCaseAndAccents, getSanitizedFi
 import {
     captureSinglePresetRevision,
     deletePresetRevision,
+    deleteStoredPreset,
     extractPresetFromSettingsSnapshot,
     getPresetRevision,
     isPresetConflictError,
@@ -38,7 +39,6 @@ import {
 } from './util/preset-revision-store.js';
 import { promptPresetConflictResolution } from './preset-conflict-prompt.js';
 import {
-    deletePreset as deletePresetIpc,
     getSillyTavernSettingsSnapshot,
     restorePreset as restorePresetIpc,
 } from './tauri/ipc/settings-ipc.js';
@@ -434,7 +434,12 @@ class PresetManager {
             throw new Error('New name must be different from old name');
         }
         try {
-            await this.savePreset(newName);
+            // A plugin can remove the destination from the list before its delete completes.
+            const expectedRevision = this.hasPresetLocally(newName) ? undefined : 0;
+            // Persist the complete preset before deleting the source. The UI's final
+            // update click may be delayed or intercepted by a third-party extension.
+            const preset = this.apiId === 'openai' ? getChatCompletionPreset() : null;
+            await this.savePreset(newName, preset, { expectedRevision });
             await retargetAgentProfilesAfterPresetRename({
                 apiId: this.apiId,
                 oldName,
@@ -704,8 +709,7 @@ class PresetManager {
         }
 
         try {
-            await deletePresetIpc({ name: nameToDelete, apiId: this.apiId });
-            deletePresetRevision(this.apiId, nameToDelete);
+            await deleteStoredPreset({ name: nameToDelete, apiId: this.apiId });
             return true;
         } catch {
             return false;
