@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::filename::sanitize_filename;
 
 pub mod codec;
+pub mod compiler;
 pub mod distill;
 pub mod graph;
 pub mod inject;
