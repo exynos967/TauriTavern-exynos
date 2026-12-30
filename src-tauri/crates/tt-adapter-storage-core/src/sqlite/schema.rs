@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -211,6 +211,110 @@ CREATE TABLE IF NOT EXISTS sync_projection_meta_cache (
 
 CREATE INDEX IF NOT EXISTS idx_sync_projection_meta_cache_domain_scope
     ON sync_projection_meta_cache(domain, scope_key);
+"#;
+
+pub const WORLD_IR_UNITS_FTS_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_world_ir_units_ai AFTER INSERT ON world_ir_units BEGIN
+    INSERT INTO world_ir_units_fts(rowid, title, compact_text, activation_condition, trigger_intents_text)
+    VALUES (new.id, new.title, new.compact_text, new.activation_condition, new.trigger_intents_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_world_ir_units_ad AFTER DELETE ON world_ir_units BEGIN
+    INSERT INTO world_ir_units_fts(world_ir_units_fts, rowid, title, compact_text, activation_condition, trigger_intents_text)
+    VALUES ('delete', old.id, old.title, old.compact_text, old.activation_condition, old.trigger_intents_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_world_ir_units_au AFTER UPDATE ON world_ir_units
+WHEN old.title IS NOT new.title
+  OR old.compact_text IS NOT new.compact_text
+  OR old.activation_condition IS NOT new.activation_condition
+  OR old.trigger_intents_text IS NOT new.trigger_intents_text BEGIN
+    INSERT INTO world_ir_units_fts(world_ir_units_fts, rowid, title, compact_text, activation_condition, trigger_intents_text)
+    VALUES ('delete', old.id, old.title, old.compact_text, old.activation_condition, old.trigger_intents_text);
+    INSERT INTO world_ir_units_fts(rowid, title, compact_text, activation_condition, trigger_intents_text)
+    VALUES (new.id, new.title, new.compact_text, new.activation_condition, new.trigger_intents_text);
+END;
+"#;
+
+const WORLD_IR_V12_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS world_ir_entries (
+    book_name                   TEXT NOT NULL,
+    uid                         INTEGER NOT NULL,
+    content_sha256              TEXT NOT NULL,
+    ir_version                  INTEGER NOT NULL,
+    role_kind                   TEXT NOT NULL,
+    audience                    TEXT NOT NULL,
+    compiler_mode               TEXT NOT NULL,
+    core_card                   TEXT NOT NULL DEFAULT '',
+    disambiguation_hints_json   TEXT NOT NULL DEFAULT '[]',
+    guarded_external_predicate  TEXT,
+    compiled_at_ms              INTEGER NOT NULL,
+    PRIMARY KEY (book_name, uid)
+);
+
+CREATE TABLE IF NOT EXISTS world_ir_units (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    unit_id                 TEXT NOT NULL UNIQUE,
+    book_name               TEXT NOT NULL,
+    uid                     INTEGER NOT NULL,
+    content_sha256          TEXT NOT NULL,
+    unit_kind               TEXT NOT NULL,
+    facet                   TEXT NOT NULL DEFAULT '',
+    domain_slot             TEXT NOT NULL DEFAULT '',
+    exclusive_group         TEXT NOT NULL DEFAULT '',
+    title                   TEXT NOT NULL DEFAULT '',
+    compact_text            TEXT NOT NULL DEFAULT '',
+    activation_condition    TEXT NOT NULL DEFAULT '',
+    termination_condition   TEXT NOT NULL DEFAULT '',
+    trigger_intents_json    TEXT NOT NULL DEFAULT '[]',
+    trigger_intents_text    TEXT NOT NULL DEFAULT '',
+    byte_start              INTEGER NOT NULL DEFAULT 0,
+    byte_end                INTEGER NOT NULL DEFAULT 0,
+    token_count             INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_ir_units_book_uid
+    ON world_ir_units(book_name, uid);
+CREATE INDEX IF NOT EXISTS idx_world_ir_units_book_domain_slot
+    ON world_ir_units(book_name, domain_slot);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS world_ir_units_fts USING fts5(
+    title,
+    compact_text,
+    activation_condition,
+    trigger_intents_text,
+    content='world_ir_units',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS world_ir_triples (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_name   TEXT NOT NULL,
+    uid         INTEGER NOT NULL,
+    subject     TEXT NOT NULL,
+    predicate   TEXT NOT NULL,
+    object      TEXT NOT NULL,
+    view_kind   TEXT NOT NULL DEFAULT 'world',
+    unit_id     TEXT NOT NULL DEFAULT '',
+    weight      REAL NOT NULL DEFAULT 1.0
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_ir_triples_book_uid
+    ON world_ir_triples(book_name, uid);
+CREATE INDEX IF NOT EXISTS idx_world_ir_triples_book_subject
+    ON world_ir_triples(book_name, subject);
+
+CREATE TABLE IF NOT EXISTS world_ir_book_manifests (
+    book_name            TEXT PRIMARY KEY,
+    book_revision        INTEGER NOT NULL DEFAULT 1,
+    book_role            TEXT NOT NULL DEFAULT '',
+    domain_summary       TEXT NOT NULL DEFAULT '',
+    skill_slots_json     TEXT NOT NULL DEFAULT '[]',
+    entity_count         INTEGER NOT NULL DEFAULT 0,
+    compiled_entry_count INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms        INTEGER NOT NULL
+);
 "#;
 
 /// Covering / partial indexes that let warm `SqliteSyncProjection::scan_selected_metadata`
@@ -795,6 +899,7 @@ pub(super) fn apply_migrations(
         ensure_v7_output_side_effects_schema(conn)?;
         ensure_v9_schema(conn)?;
         let dropped_retired = ensure_v10_sync_projection_cache(conn)?;
+        ensure_v12_world_ir_schema(conn)?;
         return Ok(dropped_retired);
     }
 
@@ -832,6 +937,7 @@ pub(super) fn apply_migrations(
             })?;
         ensure_v9_schema_in_tx(&tx)?;
         let _ = ensure_v10_sync_projection_cache_in_tx(&tx)?;
+        ensure_v12_world_ir_schema_in_tx(&tx)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -903,7 +1009,7 @@ pub(super) fn apply_migrations(
                     error,
                 )
             })?;
-    } else if (6..11).contains(&current_version) {
+    } else if (6..12).contains(&current_version) {
         ensure_v7_output_side_effects_schema_in_tx(&tx)?;
     }
 
@@ -914,10 +1020,13 @@ pub(super) fn apply_migrations(
             })?;
     }
 
-    if (1..11).contains(&current_version) {
+    if (1..12).contains(&current_version) {
         ensure_v9_schema_in_tx(&tx)?;
         dropped_legacy_tables |= ensure_v10_sync_projection_cache_in_tx(&tx)?;
-        dropped_legacy_tables |= drop_redundant_chat_messages_chat_idx_in_tx(&tx)?;
+        if (1..11).contains(&current_version) {
+            dropped_legacy_tables |= drop_redundant_chat_messages_chat_idx_in_tx(&tx)?;
+        }
+        ensure_v12_world_ir_schema_in_tx(&tx)?;
     }
 
     tx.execute(
@@ -1346,6 +1455,80 @@ fn ensure_v10_sync_projection_cache(conn: &mut Connection) -> Result<bool, Domai
     tx.commit()
         .map_err(|e| map_sqlite_error("Commit v10 sync_projection_meta_cache self-heal tx", e))?;
     Ok(dropped_retired_tables)
+}
+
+fn v12_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    for table in [
+        "world_ir_entries",
+        "world_ir_units",
+        "world_ir_units_fts",
+        "world_ir_triples",
+        "world_ir_book_manifests",
+    ] {
+        if !sqlite_object_exists(conn, "table", table)? {
+            return Ok(false);
+        }
+    }
+    for index in [
+        "idx_world_ir_units_book_uid",
+        "idx_world_ir_units_book_domain_slot",
+        "idx_world_ir_triples_book_uid",
+        "idx_world_ir_triples_book_subject",
+    ] {
+        if !sqlite_object_exists(conn, "index", index)? {
+            return Ok(false);
+        }
+    }
+    for trigger in [
+        "trg_world_ir_units_ai",
+        "trg_world_ir_units_ad",
+        "trg_world_ir_units_au",
+    ] {
+        if !sqlite_object_exists(conn, "trigger", trigger)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Applies v12 purely-derived World Compiler IR tables, indexes, and FTS5 triggers without
+/// altering `world_books` or `world_entries`. Whenever `world_ir_units_fts` or any of its sync
+/// triggers was missing, unconditionally rebuilds `world_ir_units_fts` inside the same
+/// transaction so an emptied `world_ir_units` table cannot retain ghost FTS5 index entries.
+fn ensure_v12_world_ir_schema_in_tx(conn: &Connection) -> Result<(), DomainError> {
+    let fts_was_missing = !sqlite_object_exists(conn, "table", "world_ir_units_fts")?
+        || !sqlite_object_exists(conn, "trigger", "trg_world_ir_units_ai")?
+        || !sqlite_object_exists(conn, "trigger", "trg_world_ir_units_ad")?
+        || !sqlite_object_exists(conn, "trigger", "trg_world_ir_units_au")?;
+
+    conn.execute_batch(WORLD_IR_V12_DDL)
+        .map_err(|error| map_sqlite_error("Failed to apply v12 world_ir tables schema", error))?;
+    conn.execute_batch(WORLD_IR_UNITS_FTS_TRIGGERS_SQL)
+        .map_err(|error| {
+            map_sqlite_error("Failed to create v12 world_ir_units_fts triggers", error)
+        })?;
+
+    if fts_was_missing {
+        conn.execute_batch(
+            "INSERT INTO world_ir_units_fts(world_ir_units_fts) VALUES('rebuild');",
+        )
+        .map_err(|error| map_sqlite_error("Rebuild world_ir_units_fts", error))?;
+    }
+
+    Ok(())
+}
+
+fn ensure_v12_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> {
+    if v12_world_ir_schema_healthy(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v12 world_ir schema self-heal tx", e))?;
+    ensure_v12_world_ir_schema_in_tx(&tx)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v12 world_ir schema self-heal tx", e))?;
+    Ok(())
 }
 
 /// Self-heals early development v6/v7 databases created before `chat_output_side_effects`
@@ -2059,7 +2242,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 11);
+                assert_eq!(SCHEMA_VERSION, 12);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -2070,6 +2253,18 @@ mod tests {
                     ("table", "moving_ui_presets"),
                     ("table", "sync_projection_meta_cache"),
                     ("index", "idx_sync_projection_meta_cache_domain_scope"),
+                    ("table", "world_ir_entries"),
+                    ("table", "world_ir_units"),
+                    ("table", "world_ir_units_fts"),
+                    ("table", "world_ir_triples"),
+                    ("table", "world_ir_book_manifests"),
+                    ("index", "idx_world_ir_units_book_uid"),
+                    ("index", "idx_world_ir_units_book_domain_slot"),
+                    ("index", "idx_world_ir_triples_book_uid"),
+                    ("index", "idx_world_ir_triples_book_subject"),
+                    ("trigger", "trg_world_ir_units_ai"),
+                    ("trigger", "trg_world_ir_units_ad"),
+                    ("trigger", "trg_world_ir_units_au"),
                 ] {
                     let exists: Option<i64> = tx
                         .query_row(
@@ -2798,7 +2993,7 @@ mod tests {
         let library = SqliteLibrary::open(temp.path()).expect("open fresh v11 library");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("11".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -2806,7 +3001,7 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
-                assert_eq!(version, 11);
+                assert_eq!(version, SCHEMA_VERSION);
 
                 assert!(!sqlite_object_exists(
                     tx,
@@ -2908,7 +3103,7 @@ mod tests {
         let library = SqliteLibrary::open(temp.path()).expect("upgrade v10 to v11");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("11".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -2916,7 +3111,7 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
-                assert_eq!(version, 11);
+                assert_eq!(version, SCHEMA_VERSION);
 
                 assert!(
                     !sqlite_object_exists(tx, "index", "idx_chat_messages_chat_idx")?,
@@ -3008,7 +3203,7 @@ mod tests {
             let library = SqliteLibrary::open(temp.path()).expect("upgrade synthetic v10 to v11");
             assert_eq!(
                 library.get_meta("schema_version").expect("schema_version"),
-                Some("11".to_string())
+                Some(SCHEMA_VERSION.to_string())
             );
 
             library
@@ -3016,7 +3211,7 @@ mod tests {
                     let version: i64 = conn
                         .pragma_query_value(None, "user_version", |r| r.get(0))
                         .map_err(|e| map_sqlite_error("read user_version", e))?;
-                    assert_eq!(version, 11);
+                    assert_eq!(version, SCHEMA_VERSION);
                     assert!(
                         sqlite_object_exists(conn, "index", "idx_chat_messages_chat_idx")?,
                         "idx_chat_messages_chat_idx MUST NOT be dropped when no equivalent non-partial unique index exists (add_partial_unique={add_partial_unique})"
@@ -3025,5 +3220,219 @@ mod tests {
                 })
                 .expect("verify uncovered v10 preserves idx_chat_messages_chat_idx");
         }
+    }
+
+    #[test]
+    fn upgrades_v11_database_to_v12_preserving_world_info_and_creating_derived_ir_tables() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v11 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+                .expect("apply world FTS triggers");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            ensure_v10_sync_projection_cache_in_tx(&conn).expect("apply v10");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '11');
+                 INSERT INTO world_books (
+                    name, display_name, book_meta_raw, entry_key_order_json,
+                    entry_count, revision, updated_at_ms
+                 ) VALUES ('AzurLane', 'AzurLane', '{\"name\":\"AzurLane\"}', '[\"0\"]', 1, 4, 9000);
+                 INSERT INTO world_entries (
+                    book_name, entry_key, uid, comment, content, content_sha256, updated_at_ms
+                 ) VALUES ('AzurLane', '0', 101, '拉菲', '白色长发与兔耳发饰', 'sha-laffey', 9000);
+                 PRAGMA user_version = 11;",
+            )
+            .expect("seed v11 world_books and world_entries");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v11 to v12");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("12".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
+                assert_eq!(version, 12);
+                assert!(v12_world_ir_schema_healthy(tx)?);
+
+                // Pre-existing `world_books` and `world_entries` survived untouched.
+                let (book_rev, entry_comment, entry_content): (i64, String, String) = tx
+                    .query_row(
+                        "SELECT wb.revision, we.comment, we.content
+                         FROM world_books wb
+                         JOIN world_entries we ON we.book_name = wb.name
+                         WHERE wb.name = 'AzurLane' AND we.uid = 101",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v11 world info preserved", e))?;
+                assert_eq!(book_rev, 4);
+                assert_eq!(entry_comment, "拉菲");
+                assert_eq!(entry_content, "白色长发与兔耳发饰");
+
+                // All 5 derived IR tables/FTS + triggers work cleanly end-to-end.
+                tx.execute(
+                    "INSERT INTO world_ir_units (
+                        unit_id, book_name, uid, content_sha256, unit_kind,
+                        title, compact_text, activation_condition, trigger_intents_text
+                     ) VALUES (
+                        'AzurLane#101#u00:appearance', 'AzurLane', 101, 'sha-laffey', 'entity_facet',
+                        '拉菲·外貌', '白色长发与兔耳发饰', '描写外貌时', '外貌 兔耳发饰'
+                     )",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert world_ir_units post v11->v12", e))?;
+
+                let fts_hits: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_units_fts WHERE world_ir_units_fts MATCH '\"兔耳发饰\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query world_ir_units_fts after AI trigger", e))?;
+                assert_eq!(fts_hits, 1);
+
+                tx.execute(
+                    "UPDATE world_ir_units SET compact_text = '银色发带与海军制服' WHERE unit_id = 'AzurLane#101#u00:appearance'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("update world_ir_units for AU trigger", e))?;
+                let updated_hits: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_units_fts WHERE world_ir_units_fts MATCH '\"海军制服\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query world_ir_units_fts after AU trigger", e))?;
+                assert_eq!(updated_hits, 1);
+
+                tx.execute(
+                    "DELETE FROM world_ir_units WHERE unit_id = 'AzurLane#101#u00:appearance'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("delete world_ir_units for AD trigger", e))?;
+                let remaining_hits: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_units_fts WHERE world_ir_units_fts MATCH '\"海军制服\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query world_ir_units_fts after AD trigger", e))?;
+                assert_eq!(remaining_hits, 0);
+
+                let integrity: String = tx
+                    .pragma_query_value(None, "integrity_check", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("integrity_check", e))?;
+                assert_eq!(integrity, "ok");
+                Ok(())
+            })
+            .expect("verify v11 -> v12 upgrade");
+    }
+
+    #[test]
+    fn v12_self_heal_rebuilds_fts_unconditionally_purging_ghost_hits_from_emptied_table() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+
+        {
+            let library = SqliteLibrary::open(temp.path()).expect("open fresh v12 db");
+            library
+                .with_tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO world_ir_units (
+                            unit_id, book_name, uid, content_sha256, unit_kind,
+                            title, compact_text, activation_condition, trigger_intents_text
+                         ) VALUES (
+                            'GhostBook#1#u00:ghost', 'GhostBook', 1, 'sha-ghost', 'entity_facet',
+                            '幽灵条目', '会被删除但残留在全文索引里的内容', '触发条件', '幽灵残影'
+                         )",
+                        [],
+                    )
+                    .map_err(|e| map_sqlite_error("seed world_ir_units row", e))?;
+                    let initial_hits: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM world_ir_units_fts WHERE world_ir_units_fts MATCH '\"幽灵残影\"'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("verify initial FTS hit", e))?;
+                    assert_eq!(initial_hits, 1);
+                    Ok(())
+                })
+                .expect("seed unit row");
+        }
+
+        // Simulate missing AD trigger and deletion of the last remaining row, leaving
+        // `world_ir_units` empty while `world_ir_units_fts` still holds a ghost entry.
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw sqlite db");
+            conn.execute_batch(
+                "DROP TRIGGER trg_world_ir_units_ad;
+                 DELETE FROM world_ir_units;",
+            )
+            .expect("drop delete trigger and empty world_ir_units");
+
+            let unit_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM world_ir_units", [], |r| r.get(0))
+                .expect("count world_ir_units");
+            assert_eq!(unit_count, 0);
+
+            let ghost_hits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM world_ir_units_fts WHERE world_ir_units_fts MATCH '\"幽灵残影\"'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("confirm ghost hit before self-heal");
+            assert_eq!(ghost_hits, 1);
+        }
+
+        // Re-opening runs `ensure_v12_world_ir_schema`, which must recreate the missing trigger
+        // and unconditionally rebuild `world_ir_units_fts` even though `world_ir_units` is empty.
+        let healed = SqliteLibrary::open(temp.path()).expect("reopen to run v12 self-heal");
+        healed
+            .with_tx(|tx| {
+                assert!(v12_world_ir_schema_healthy(tx)?);
+                let ghost_hits_after: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_units_fts WHERE world_ir_units_fts MATCH '\"幽灵残影\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query FTS after self-heal", e))?;
+                assert_eq!(
+                    ghost_hits_after, 0,
+                    "self-heal must rebuild FTS even when world_ir_units is empty"
+                );
+
+                tx.execute(
+                    "INSERT INTO world_ir_units_fts(world_ir_units_fts) VALUES('integrity-check')",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("fts5 integrity-check", e))?;
+
+                let integrity: String = tx
+                    .pragma_query_value(None, "integrity_check", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("integrity_check", e))?;
+                assert_eq!(integrity, "ok");
+                Ok(())
+            })
+            .expect("verify healed FTS index");
     }
 }

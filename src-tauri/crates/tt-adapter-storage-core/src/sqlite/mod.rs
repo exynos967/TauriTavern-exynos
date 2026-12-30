@@ -1,6 +1,7 @@
 pub mod export;
 pub mod migration;
 pub mod schema;
+pub mod world_compiler_sql;
 pub mod world_info_sql;
 
 use std::fs;
