@@ -29,9 +29,10 @@ use tt_domain::models::settings::revision::{SettingsRevisionTransition, UserSett
 use tt_domain::models::settings::{ChatBackupSettings, SettingsSnapshot, TauriTavernSettings};
 use tt_domain::models::upstream_failure::{UPSTREAM_NETWORK_CONNECT_FAILED, UpstreamFailure};
 use tt_domain::models::world_info::compiler::{
-    CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
-    CompilerSourceMode, EntryAudience, EntrySemanticRole, UnitKind, WORLD_IR_VERSION,
-    compute_entry_compile_fingerprint,
+    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
+    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
+    DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DependencyRelation, EdgeResolutionSource, EntryAudience,
+    EntrySemanticRole, UnitKind, WORLD_IR_VERSION, compute_entry_compile_fingerprint,
 };
 use tt_domain::models::world_info::distill::{estimate_tokens_fast, refresh_entry_derived_fields};
 use tt_domain::models::world_info::{
@@ -276,7 +277,11 @@ struct InMemoryWorldCompilerRepo {
     units: Mutex<HashMap<String, CompiledUnit>>,
     triples: Mutex<Vec<CompiledTriple>>,
     manifests: Mutex<HashMap<String, CompiledBookManifest>>,
+    entity_aliases: Mutex<Vec<CompiledEntityAlias>>,
+    dependencies: Mutex<Vec<CompiledDependencyEdge>>,
+    book_graph_states: Mutex<HashMap<String, CompiledBookGraphState>>,
     live_book_revisions: Mutex<HashMap<String, Option<i64>>>,
+    recorded_expected_graph_generations: Mutex<Vec<(String, Option<i64>)>>,
     publish_calls: AtomicUsize,
 }
 
@@ -290,6 +295,179 @@ impl InMemoryWorldCompilerRepo {
 
     fn publish_call_count(&self) -> usize {
         self.publish_calls.load(Ordering::SeqCst)
+    }
+
+    fn canonical_scope_books(book_name: &str, scope_books: &[String]) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::<String>::new();
+        let trimmed_self = book_name.trim();
+        if !trimmed_self.is_empty() {
+            set.insert(trimmed_self.to_string());
+        }
+        for raw in scope_books {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn invalidate_graph_state_locked(
+        graph_states: &mut HashMap<String, CompiledBookGraphState>,
+        book_name: &str,
+    ) {
+        if let Some(state) = graph_states.get_mut(book_name) {
+            state.graph_generation = state.graph_generation.saturating_add(1);
+            state.graph_fingerprint.clear();
+            state.vector_linked_model_profile.clear();
+            state.completed_at_ms = 0;
+        }
+    }
+
+    async fn replace_book_semantic_graph_core(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        expected_graph_generation: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+        graph_state: Option<CompiledBookGraphState>,
+    ) -> Result<i64, DomainError> {
+        if book_name.trim().is_empty() {
+            return Err(DomainError::InvalidData(
+                "replace_book_semantic_graph book_name must not be empty".to_string(),
+            ));
+        }
+        if let Some(ref state) = graph_state
+            && state.book_name != book_name
+        {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledBookGraphState.book_name (`{}`) does not match target book `{book_name}`",
+                state.book_name
+            )));
+        }
+        for alias in &aliases {
+            if alias.book_name != book_name {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledEntityAlias owner (`{}`#{}) does not match target book `{book_name}`",
+                    alias.book_name, alias.uid
+                )));
+            }
+            if alias.alias_norm.trim().is_empty() {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledEntityAlias.alias_norm must not be empty for {}#{}",
+                    alias.book_name, alias.uid
+                )));
+            }
+        }
+        for edge in &dependencies {
+            if edge.source_book != book_name {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledDependencyEdge source_book (`{}`#{}) does not match target book `{book_name}`",
+                    edge.source_book, edge.source_uid
+                )));
+            }
+            if edge.target_book.trim().is_empty() {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledDependencyEdge.target_book must not be empty for {}#{}",
+                    edge.source_book, edge.source_uid
+                )));
+            }
+            if !edge.confidence.is_finite() {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledDependencyEdge.confidence must be finite for {}#{}",
+                    edge.source_book, edge.source_uid
+                )));
+            }
+        }
+
+        let tracked_actual_rev = {
+            let revisions = self.live_book_revisions.lock().await;
+            revisions.get(book_name).copied()
+        };
+        if let Some(actual_rev) = tracked_actual_rev {
+            match (expected_book_revision, actual_rev) {
+                (None, None) => {}
+                (None, Some(actual)) => {
+                    return Err(DomainError::Conflict(format!(
+                        "world book '{book_name}' was created concurrently (expected absent, found revision {actual})"
+                    )));
+                }
+                (Some(expected), None) => {
+                    return Err(DomainError::Conflict(format!(
+                        "world book '{book_name}' was deleted concurrently (expected revision {expected})"
+                    )));
+                }
+                (Some(expected), Some(actual)) if expected != actual => {
+                    return Err(DomainError::Conflict(format!(
+                        "world book '{book_name}' revision changed ({expected} -> {actual}) before semantic graph publish"
+                    )));
+                }
+                (Some(_), Some(_)) => {}
+            }
+        }
+
+        if graph_state.is_some() {
+            self.recorded_expected_graph_generations
+                .lock()
+                .await
+                .push((book_name.to_string(), expected_graph_generation));
+        }
+
+        let mut graph_states = self.book_graph_states.lock().await;
+        let current_gen = graph_states
+            .get(book_name)
+            .map_or(0, |s| s.graph_generation);
+        if let Some(expected_gen) = expected_graph_generation
+            && current_gen != expected_gen
+        {
+            return Err(DomainError::Conflict(format!(
+                "world_ir_book_graph_state generation conflict for '{book_name}': expected {expected_gen}, current {current_gen}"
+            )));
+        }
+        let next_gen = current_gen.saturating_add(1);
+
+        let mut dedup_aliases = HashMap::<(i64, String), CompiledEntityAlias>::new();
+        for alias in aliases {
+            dedup_aliases.insert((alias.uid, alias.alias_norm.clone()), alias);
+        }
+        let mut stored_aliases = self.entity_aliases.lock().await;
+        stored_aliases.retain(|a| a.book_name != book_name);
+        stored_aliases.extend(dedup_aliases.into_values());
+
+        let mut dedup_deps =
+            HashMap::<(i64, String, String, i64, DependencyRelation), CompiledDependencyEdge>::new(
+            );
+        for edge in dependencies {
+            let key = (
+                edge.source_uid,
+                edge.source_unit_id.clone(),
+                edge.target_book.clone(),
+                edge.target_uid,
+                edge.relation,
+            );
+            dedup_deps
+                .entry(key)
+                .and_modify(|existing| {
+                    if edge.confidence > existing.confidence {
+                        *existing = edge.clone();
+                    }
+                })
+                .or_insert(edge);
+        }
+        let mut stored_deps = self.dependencies.lock().await;
+        stored_deps.retain(|d| d.source_book != book_name);
+        stored_deps.extend(dedup_deps.into_values());
+
+        if let Some(mut state) = graph_state {
+            state.graph_generation = next_gen;
+            state.scope_books = Self::canonical_scope_books(book_name, &state.scope_books);
+            graph_states.insert(book_name.to_string(), state);
+        } else {
+            Self::invalidate_graph_state_locked(&mut graph_states, book_name);
+        }
+
+        Ok(next_gen)
     }
 }
 
@@ -368,10 +546,13 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
         let mut entries = self.entries.lock().await;
         let mut units = self.units.lock().await;
         let mut triples = self.triples.lock().await;
+        let mut graph_states = self.book_graph_states.lock().await;
+        let mut invalidated_books = std::collections::BTreeSet::<String>::new();
 
         for bundle in bundles {
             let book = bundle.entry.book_name.clone();
             let uid = bundle.entry.uid;
+            invalidated_books.insert(book.clone());
             entries.insert((book.clone(), uid), bundle.entry);
 
             units.retain(|_, u| !(u.book_name == book && u.uid == uid));
@@ -382,6 +563,10 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
             triples.retain(|t| !(t.book_name == book && t.uid == uid));
             triples.extend(bundle.triples);
         }
+        for book in invalidated_books {
+            Self::invalidate_graph_state_locked(&mut graph_states, &book);
+        }
+        drop(graph_states);
 
         if let Some(m) = manifest {
             self.manifests.lock().await.insert(m.book_name.clone(), m);
@@ -399,9 +584,13 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
             .iter()
             .map(|(uid, sha)| (*uid, sha.as_str()))
             .collect();
+        let live_uids: HashSet<i64> = live_entries.iter().map(|(uid, _)| *uid).collect();
         let mut entries = self.entries.lock().await;
         let mut units = self.units.lock().await;
         let mut triples = self.triples.lock().await;
+        let mut aliases = self.entity_aliases.lock().await;
+        let mut deps = self.dependencies.lock().await;
+        let mut graph_states = self.book_graph_states.lock().await;
 
         let stale_uids: HashSet<i64> = entries
             .iter()
@@ -419,8 +608,44 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
         for uid in &stale_uids {
             entries.remove(&(book_name.to_string(), *uid));
         }
+        let prev_units = units.len();
+        let prev_triples = triples.len();
+        let prev_aliases = aliases.len();
+        let prev_deps = deps.len();
         units.retain(|_, u| !(u.book_name == book_name && stale_uids.contains(&u.uid)));
         triples.retain(|t| !(t.book_name == book_name && stale_uids.contains(&t.uid)));
+        aliases.retain(|a| {
+            !(a.book_name == book_name
+                && (stale_uids.contains(&a.uid)
+                    || !entries.contains_key(&(a.book_name.clone(), a.uid))))
+        });
+        let mut inbound_sources = std::collections::BTreeSet::<String>::new();
+        for d in deps.iter() {
+            if d.target_book == book_name
+                && !live_uids.contains(&d.target_uid)
+                && d.source_book != book_name
+            {
+                inbound_sources.insert(d.source_book.clone());
+            }
+        }
+        for source_book in inbound_sources {
+            Self::invalidate_graph_state_locked(&mut graph_states, &source_book);
+        }
+        deps.retain(|d| {
+            let stale_source = d.source_book == book_name
+                && (stale_uids.contains(&d.source_uid)
+                    || !entries.contains_key(&(d.source_book.clone(), d.source_uid)));
+            let deleted_target = d.target_book == book_name && !live_uids.contains(&d.target_uid);
+            !stale_source && !deleted_target
+        });
+        if !stale_uids.is_empty()
+            || units.len() != prev_units
+            || triples.len() != prev_triples
+            || aliases.len() != prev_aliases
+            || deps.len() != prev_deps
+        {
+            Self::invalidate_graph_state_locked(&mut graph_states, book_name);
+        }
         Ok(stale_uids.len())
     }
 
@@ -488,11 +713,15 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
             .iter()
             .map(|(uid, sha)| (*uid, sha.as_str()))
             .collect();
+        let live_uids: HashSet<i64> = live_entries.iter().map(|(uid, _)| *uid).collect();
 
         let mut entries = self.entries.lock().await;
         let mut units = self.units.lock().await;
         let mut triples = self.triples.lock().await;
         let mut manifests = self.manifests.lock().await;
+        let mut aliases = self.entity_aliases.lock().await;
+        let mut deps = self.dependencies.lock().await;
+        let mut graph_states = self.book_graph_states.lock().await;
 
         let stale_uids: HashSet<i64> = entries
             .iter()
@@ -512,7 +741,32 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
         }
         units.retain(|_, u| !(u.book_name == book_name && stale_uids.contains(&u.uid)));
         triples.retain(|t| !(t.book_name == book_name && stale_uids.contains(&t.uid)));
+        aliases.retain(|a| {
+            !(a.book_name == book_name
+                && (stale_uids.contains(&a.uid)
+                    || !entries.contains_key(&(a.book_name.clone(), a.uid))))
+        });
+        let mut inbound_sources = std::collections::BTreeSet::<String>::new();
+        for d in deps.iter() {
+            if d.target_book == book_name
+                && !live_uids.contains(&d.target_uid)
+                && d.source_book != book_name
+            {
+                inbound_sources.insert(d.source_book.clone());
+            }
+        }
+        for source_book in inbound_sources {
+            Self::invalidate_graph_state_locked(&mut graph_states, &source_book);
+        }
+        deps.retain(|d| {
+            let stale_source = d.source_book == book_name
+                && (stale_uids.contains(&d.source_uid)
+                    || !entries.contains_key(&(d.source_book.clone(), d.source_uid)));
+            let deleted_target = d.target_book == book_name && !live_uids.contains(&d.target_uid);
+            !stale_source && !deleted_target
+        });
 
+        let has_bundles = !bundles.is_empty();
         for bundle in bundles {
             let book = bundle.entry.book_name.clone();
             let uid = bundle.entry.uid;
@@ -527,6 +781,7 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
             triples.extend(bundle.triples);
         }
 
+        let is_delete_manifest = matches!(manifest, BookManifestUpdate::Delete);
         match manifest {
             BookManifestUpdate::Upsert(m) => {
                 manifests.insert(m.book_name.clone(), m);
@@ -539,6 +794,15 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
                     manifests.remove(book_name);
                 }
             }
+        }
+
+        if has_bundles
+            || !stale_uids.is_empty()
+            || is_delete_manifest
+            || expected_book_revision.is_none()
+            || tracked_actual_rev == Some(None)
+        {
+            Self::invalidate_graph_state_locked(&mut graph_states, book_name);
         }
 
         Ok(stale_uids.len())
@@ -554,6 +818,25 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
             .lock()
             .await
             .retain(|t| t.book_name != book_name);
+        self.entity_aliases
+            .lock()
+            .await
+            .retain(|a| a.book_name != book_name);
+        let mut deps = self.dependencies.lock().await;
+        let mut graph_states = self.book_graph_states.lock().await;
+        let mut inbound_sources = std::collections::BTreeSet::<String>::new();
+        for d in deps.iter() {
+            if d.target_book == book_name && d.source_book != book_name {
+                inbound_sources.insert(d.source_book.clone());
+            }
+        }
+        for source_book in inbound_sources {
+            Self::invalidate_graph_state_locked(&mut graph_states, &source_book);
+        }
+        deps.retain(|d| d.source_book != book_name && d.target_book != book_name);
+        graph_states.remove(book_name);
+        drop(graph_states);
+        drop(deps);
         self.manifests.lock().await.remove(book_name);
         Ok(())
     }
@@ -667,6 +950,213 @@ impl WorldCompilerRepository for InMemoryWorldCompilerRepo {
         });
         hits.truncate(limit);
         Ok(hits.into_iter().map(|(_, _, hit)| hit).collect())
+    }
+
+    async fn replace_book_semantic_graph(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+    ) -> Result<(), DomainError> {
+        self.replace_book_semantic_graph_core(
+            book_name,
+            expected_book_revision,
+            None,
+            aliases,
+            dependencies,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn replace_book_semantic_graph_with_state(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        expected_graph_generation: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+        graph_state: CompiledBookGraphState,
+    ) -> Result<i64, DomainError> {
+        self.replace_book_semantic_graph_core(
+            book_name,
+            expected_book_revision,
+            expected_graph_generation,
+            aliases,
+            dependencies,
+            Some(graph_state),
+        )
+        .await
+    }
+
+    async fn list_book_graph_states(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledBookGraphState>, DomainError> {
+        let allowed: HashSet<&str> = book_names
+            .iter()
+            .map(String::as_str)
+            .filter(|b| !b.is_empty())
+            .collect();
+        let states = self.book_graph_states.lock().await;
+        let mut out: Vec<CompiledBookGraphState> = states
+            .values()
+            .filter(|s| allowed.contains(s.book_name.as_str()))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.book_name.cmp(&b.book_name));
+        Ok(out)
+    }
+
+    async fn list_books_with_graph_scope_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<String>, DomainError> {
+        let referenced_set: HashSet<&str> = referenced_books
+            .iter()
+            .map(String::as_str)
+            .filter(|b| !b.is_empty())
+            .collect();
+        if referenced_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let states = self.book_graph_states.lock().await;
+        let mut matched = std::collections::BTreeSet::<String>::new();
+        for state in states.values() {
+            if state.book_name.is_empty() || referenced_set.contains(state.book_name.as_str()) {
+                continue;
+            }
+            if state
+                .scope_books
+                .iter()
+                .any(|b| referenced_set.contains(b.as_str()))
+            {
+                matched.insert(state.book_name.clone());
+            }
+        }
+        Ok(matched.into_iter().collect())
+    }
+
+    async fn list_compiled_dependencies_for_targets(
+        &self,
+        target_books: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        let allowed: HashSet<&str> = target_books
+            .iter()
+            .map(String::as_str)
+            .filter(|b| !b.is_empty())
+            .collect();
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<CompiledDependencyEdge> = self
+            .dependencies
+            .lock()
+            .await
+            .iter()
+            .filter(|d| allowed.contains(d.target_book.as_str()))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.source_book
+                .cmp(&b.source_book)
+                .then_with(|| a.source_uid.cmp(&b.source_uid))
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| a.target_book.cmp(&b.target_book))
+                .then_with(|| a.target_uid.cmp(&b.target_uid))
+                .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
+                .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+        });
+        Ok(out)
+    }
+
+    async fn list_compiled_entity_aliases(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+        let allowed: HashSet<&str> = book_names
+            .iter()
+            .map(String::as_str)
+            .filter(|b| !b.is_empty())
+            .collect();
+        let mut out: Vec<CompiledEntityAlias> = self
+            .entity_aliases
+            .lock()
+            .await
+            .iter()
+            .filter(|a| allowed.contains(a.book_name.as_str()))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.book_name
+                .cmp(&b.book_name)
+                .then_with(|| a.uid.cmp(&b.uid))
+                .then_with(|| a.alias_norm.cmp(&b.alias_norm))
+        });
+        Ok(out)
+    }
+
+    async fn list_compiled_dependencies(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        let allowed: HashSet<&str> = book_names
+            .iter()
+            .map(String::as_str)
+            .filter(|b| !b.is_empty())
+            .collect();
+        let mut out: Vec<CompiledDependencyEdge> = self
+            .dependencies
+            .lock()
+            .await
+            .iter()
+            .filter(|d| allowed.contains(d.source_book.as_str()))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.source_book
+                .cmp(&b.source_book)
+                .then_with(|| a.source_uid.cmp(&b.source_uid))
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| a.target_book.cmp(&b.target_book))
+                .then_with(|| a.target_uid.cmp(&b.target_uid))
+        });
+        Ok(out)
+    }
+
+    async fn list_compiled_dependencies_for_sources(
+        &self,
+        source_keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        if source_keys.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let key_set: HashSet<(&str, i64)> = source_keys
+            .iter()
+            .filter(|(b, _)| !b.is_empty())
+            .map(|(b, u)| (b.as_str(), *u))
+            .collect();
+        let mut out: Vec<CompiledDependencyEdge> = self
+            .dependencies
+            .lock()
+            .await
+            .iter()
+            .filter(|d| key_set.contains(&(d.source_book.as_str(), d.source_uid)))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.target_book.cmp(&b.target_book))
+                .then_with(|| a.target_uid.cmp(&b.target_uid))
+                .then_with(|| a.source_book.cmp(&b.source_book))
+                .then_with(|| a.source_uid.cmp(&b.source_uid))
+        });
+        out.truncate(limit);
+        Ok(out)
     }
 }
 
@@ -14167,6 +14657,80 @@ impl WorldCompilerRepository for CountingIndexedWorldCompilerRepo {
             .cloned()
             .collect())
     }
+    async fn replace_book_semantic_graph(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .replace_book_semantic_graph(book_name, expected_book_revision, aliases, dependencies)
+            .await
+    }
+    async fn list_compiled_entity_aliases(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+        self.inner.list_compiled_entity_aliases(book_names).await
+    }
+    async fn list_compiled_dependencies(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner.list_compiled_dependencies(book_names).await
+    }
+    async fn list_compiled_dependencies_for_sources(
+        &self,
+        source_keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_for_sources(source_keys, limit)
+            .await
+    }
+    async fn replace_book_semantic_graph_with_state(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        expected_graph_generation: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+        graph_state: CompiledBookGraphState,
+    ) -> Result<i64, DomainError> {
+        self.inner
+            .replace_book_semantic_graph_with_state(
+                book_name,
+                expected_book_revision,
+                expected_graph_generation,
+                aliases,
+                dependencies,
+                graph_state,
+            )
+            .await
+    }
+    async fn list_book_graph_states(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledBookGraphState>, DomainError> {
+        self.inner.list_book_graph_states(book_names).await
+    }
+    async fn list_books_with_graph_scope_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<String>, DomainError> {
+        self.inner
+            .list_books_with_graph_scope_referencing(referenced_books)
+            .await
+    }
+    async fn list_compiled_dependencies_for_targets(
+        &self,
+        target_books: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_for_targets(target_books)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -17301,6 +17865,25 @@ async fn v6_r2_p1_03_oversized_verbatim_skips_raw_copy_and_oversized_dynamic_ejs
         .upsert_compiled_book_bundles(vec![static_bundle], Some(manifest))
         .await
         .expect("seed static bundle succeeds");
+    ir_repo
+        .replace_book_semantic_graph_with_state(
+            "资源护栏测试书",
+            Some(1),
+            None,
+            Vec::new(),
+            Vec::new(),
+            CompiledBookGraphState {
+                book_name: "资源护栏测试书".to_string(),
+                book_revision: 1,
+                graph_generation: 0,
+                graph_fingerprint: "seeded-warm-graph-fingerprint".to_string(),
+                scope_books: vec!["资源护栏测试书".to_string()],
+                vector_linked_model_profile: String::new(),
+                completed_at_ms: 1_700_000_000_000,
+            },
+        )
+        .await
+        .expect("seed warm graph state succeeds");
     wi_repo.reset_counts();
 
     let service = WorldCompilerService::new(wi_repo.clone(), ir_repo.clone());
@@ -22368,6 +22951,7 @@ async fn background_vector_sync_converges_when_third_dimension_arrives_during_se
     let mut diags = Vec::new();
     let queued1 = service.schedule_background_unit_vector_sync(
         &[book.to_string()],
+        &[book.to_string()],
         model,
         Some(4),
         &mut diags,
@@ -22382,6 +22966,7 @@ async fn background_vector_sync_converges_when_third_dimension_arrives_during_se
     // Step 2: While pass 1 (dim = 4) is active, switch embedder to dim = 8 and enqueue targeted Some(8).
     embedder.dimension.store(8, Ordering::SeqCst);
     let queued2 = service.schedule_background_unit_vector_sync(
+        &[book.to_string()],
         &[book.to_string()],
         model,
         Some(8),
@@ -22405,6 +22990,7 @@ async fn background_vector_sync_converges_when_third_dimension_arrives_during_se
     embedder.dimension.store(12, Ordering::SeqCst);
     let queued3 = service.schedule_background_unit_vector_sync(
         &[book.to_string()],
+        &[book.to_string()],
         model,
         Some(12),
         &mut diags,
@@ -22413,8 +22999,13 @@ async fn background_vector_sync_converges_when_third_dimension_arrives_during_se
         queued3.is_empty(),
         "third dimension arrival during pass 2 must coalesce into active slot: {queued3:?}"
     );
-    let queued_generic =
-        service.schedule_background_unit_vector_sync(&[book.to_string()], model, None, &mut diags);
+    let queued_generic = service.schedule_background_unit_vector_sync(
+        &[book.to_string()],
+        &[book.to_string()],
+        model,
+        None,
+        &mut diags,
+    );
     assert!(
         queued_generic.is_empty(),
         "generic follow-up while in-flight must not spawn duplicate task or downgrade Some(12)"
@@ -22548,8 +23139,13 @@ async fn background_unit_vector_sync_uses_micro_batches_of_at_most_4() {
         .expect("IR compile without inline vector sync succeeds");
 
     let mut diags = Vec::new();
-    let queued =
-        service.schedule_background_unit_vector_sync(&[book.to_string()], model, None, &mut diags);
+    let queued = service.schedule_background_unit_vector_sync(
+        &[book.to_string()],
+        &[book.to_string()],
+        model,
+        None,
+        &mut diags,
+    );
     assert_eq!(queued, vec![book.to_string()]);
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -22696,8 +23292,13 @@ async fn background_unit_vector_sync_yields_to_active_foreground_query() {
     let fg_guard = service.begin_foreground_vector_query();
 
     let mut diags = Vec::new();
-    let queued =
-        service.schedule_background_unit_vector_sync(&[book.to_string()], model, None, &mut diags);
+    let queued = service.schedule_background_unit_vector_sync(
+        &[book.to_string()],
+        &[book.to_string()],
+        model,
+        None,
+        &mut diags,
+    );
     assert_eq!(queued, vec![book.to_string()]);
     assert!(service.has_in_flight_unit_vector_syncs());
 
@@ -23840,4 +24441,4075 @@ async fn background_unit_vector_sync_aborts_before_stale_delete_on_revision_chan
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn offline_compiler_merges_llm_aliases_and_dependencies_across_books() {
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+
+    let sibling_book = "暖书目标库";
+    let target_entry = make_entry(
+        sibling_book,
+        50,
+        "星陨协议",
+        &["星陨协议"],
+        "星陨协议规定在轨道防御瘫痪后全面启动地底避难所。",
+        false,
+    );
+    wi_repo.put_book(sibling_book, 1, vec![target_entry]).await;
+
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+    // Pre-compile sibling book so it is warm and has persisted aliases.
+    service
+        .compile_books(
+            &[sibling_book.to_string()],
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .expect("sibling cold compile succeeds");
+
+    // Add a long foreground entry in a second book that triggers LLM enrichment returning
+    // optional `aliases` and `dependencies` pointing to the warm sibling book entity!
+    let main_book = "离线LLM依赖主书";
+    let long_body = format!(
+        "<核心条文>\n{}\n</核心条文>\n\n<附则>\n{}\n</附则>",
+        "黑曜石观察站负责监控北极星门波动，一旦发生不可逆的空间撕裂便需按密令启动紧急转移。"
+            .repeat(8),
+        "守望官须在三分钟内封存全部星图日志，并向所有高轨舰船广播红色避险信号。".repeat(8),
+    );
+    let source_entry = make_entry(
+        main_book,
+        77,
+        "黑曜石观察站",
+        &["黑曜石观察站"],
+        &long_body,
+        false,
+    );
+    assert!(source_entry.token_count > 220);
+    wi_repo.put_book(main_book, 1, vec![source_entry]).await;
+
+    let mock_llm = MockCompilerLlm::new(|req| {
+        let parsed: Value = serde_json::from_str(&req.user_prompt).expect("valid user JSON");
+        let unit_id = parsed["units"][0]["unit_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let resp = json!({
+            "core_card": "黑曜石观察站监控北极星门并在危急时触发紧急避险。",
+            "disambiguation_hints": ["北极星门", "守望官"],
+            "aliases": ["北极哨站"],
+            "units": [{
+                "unit_id": unit_id,
+                "facet": "core",
+                "domain_slot": "entity:core",
+                "title": "黑曜石观察站 · 核心条文",
+                "compact_text": "监控北极星门波动并在空间撕裂时广播避险密令。",
+                "activation_condition": "当角色调查北极星门或观察站时",
+                "trigger_intents": ["北极星门异常"]
+            }],
+            "triples": [],
+            "dependencies": [{
+                "target": "星陨协议",
+                "relation": "triggers",
+                "confidence": 0.91
+            }]
+        });
+        Ok(CompilerLlmResponse {
+            text: resp.to_string(),
+            prompt_tokens: 120,
+            completion_tokens: 80,
+        })
+    });
+
+    let report = service
+        .compile_books(
+            &[main_book.to_string(), sibling_book.to_string()],
+            &CompileBooksOptions {
+                use_llm: true,
+                ..Default::default()
+            },
+            Some(&mock_llm),
+        )
+        .await
+        .expect("LLM compile with semantic enrichment succeeds");
+    assert_eq!(report.entries_compiled_llm, 1);
+
+    let main_aliases = compiler_repo
+        .list_compiled_entity_aliases(&[main_book.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        main_aliases
+            .iter()
+            .any(|a| a.uid == 77 && a.alias_norm == "北极哨站" && a.alias_source == "llm"),
+        "expected LLM alias `北极哨站` persisted, got {main_aliases:?}"
+    );
+
+    let main_deps = compiler_repo
+        .list_compiled_dependencies(&[main_book.to_string()])
+        .await
+        .unwrap();
+    let cross_edge = main_deps
+        .iter()
+        .find(|e| {
+            e.source_book == main_book
+                && e.source_uid == 77
+                && e.target_book == sibling_book
+                && e.target_uid == 50
+        })
+        .expect("cross-book LLM dependency edge main#77 -> sibling#50 must be persisted");
+    assert_eq!(
+        cross_edge.resolution_source,
+        EdgeResolutionSource::LlmCompiled
+    );
+    assert_eq!(cross_edge.relation, DependencyRelation::Triggers);
+    assert!(cross_edge.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE);
+}
+
+#[tokio::test]
+async fn offline_compiler_semantic_graph_degrades_on_embed_failure_and_skips_cas_conflict() {
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct FailingLocalEmbedder;
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for FailingLocalEmbedder {
+        async fn embed(&self, _req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            Err(DomainError::InternalError(
+                "local embedder unavailable".to_string(),
+            ))
+        }
+    }
+
+    // 1. Embedder failure during semantic vector linking degrades gracefully without failing
+    //    `compile_books`, while deterministic local edges still persist cleanly.
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let embedding_service = build_test_embedding_service(Arc::new(FailingLocalEmbedder));
+
+    let book_a = "降级容错语义书";
+    let entries_a = vec![
+        make_entry(
+            book_a,
+            1,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "血月升起时的古老秘仪。",
+            false,
+        ),
+        make_entry(
+            book_a,
+            2,
+            "红月碑文",
+            &["红月碑文"],
+            "打破封印会触发【月蚀仪式】并引出【未知的远古祷词】。",
+            false,
+        ),
+    ];
+    wi_repo.put_book(book_a, 1, entries_a).await;
+
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(vector_repo, embedding_service);
+
+    let degraded = service
+        .compile_books(&[book_a.to_string()], &CompileBooksOptions::default(), None)
+        .await
+        .expect("embedder failure must degrade gracefully during semantic graph linking");
+    assert!(
+        degraded
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("semantic_graph_vector_link_degraded")),
+        "expected vector linking degraded diagnostic, got {:?}",
+        degraded.diagnostics
+    );
+    let persisted_a = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        persisted_a.iter().any(|e| e.source_uid == 2
+            && e.target_uid == 1
+            && e.resolution_source == EdgeResolutionSource::ExactAlias),
+        "deterministic local edge 2 -> 1 must still be persisted when embedder fails: {persisted_a:?}"
+    );
+
+    // 2. CAS conflict on `replace_book_semantic_graph` for Book 1 logs a diagnostic and does NOT
+    //    abort persisting Book 2's semantic graph.
+    let cas_wi = Arc::new(InMemoryWorldInfoRepo::default());
+    let cas_compiler = Arc::new(InMemoryWorldCompilerRepo::default());
+    let conflict_book = "CAS冲突书";
+    let healthy_book = "CAS健康续书";
+
+    cas_wi
+        .put_book(
+            conflict_book,
+            1,
+            vec![
+                make_entry(
+                    conflict_book,
+                    1,
+                    "晨星法典",
+                    &["晨星法典"],
+                    "晨星法典正本。",
+                    false,
+                ),
+                make_entry(
+                    conflict_book,
+                    2,
+                    "圣堂注疏",
+                    &["圣堂注疏"],
+                    "参见【晨星法典】以校验戒律。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+    cas_wi
+        .put_book(
+            healthy_book,
+            1,
+            vec![
+                make_entry(
+                    healthy_book,
+                    10,
+                    "潮汐誓约",
+                    &["潮汐誓约"],
+                    "潮汐誓约正本。",
+                    false,
+                ),
+                make_entry(
+                    healthy_book,
+                    11,
+                    "海灯手札",
+                    &["海灯手札"],
+                    "触发【潮汐誓约】将关闭港湾外闸。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+
+    let cas_service = WorldCompilerService::new(cas_wi.clone(), cas_compiler.clone());
+    // Compile both once so `conflict_book` has IR at rev=1, then simulate concurrent revision
+    // advance on `conflict_book` BEFORE a warm backfill of its cleared semantic graph!
+    cas_service
+        .compile_books(
+            &[conflict_book.to_string()],
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .expect("initial compile succeeds");
+    // Clear `conflict_book` aliases to trigger warm semantic-graph backfill while live revision
+    // has advanced to rev=99 (causing `replace_book_semantic_graph(..., Some(1), ...)` to conflict).
+    cas_compiler.entity_aliases.lock().await.clear();
+    cas_compiler.dependencies.lock().await.clear();
+    cas_compiler
+        .set_live_book_revision(conflict_book, Some(99))
+        .await;
+    cas_compiler
+        .set_live_book_revision(healthy_book, Some(1))
+        .await;
+
+    let cas_report = cas_service
+        .compile_books(
+            &[conflict_book.to_string(), healthy_book.to_string()],
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .expect("CAS conflict on semantic graph write must not abort other books");
+    assert!(
+        cas_report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains(&format!("semantic_graph_cas_conflict[{conflict_book}]"))),
+        "expected CAS conflict diagnostic for `{conflict_book}`, got {:?}",
+        cas_report.diagnostics
+    );
+    let healthy_deps = cas_compiler
+        .list_compiled_dependencies(&[healthy_book.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        healthy_deps
+            .iter()
+            .any(|e| e.source_uid == 11 && e.target_uid == 10),
+        "healthy book semantic graph must still be persisted after sibling CAS conflict: {healthy_deps:?}"
+    );
+}
+
+#[tokio::test]
+async fn p1_01_cross_book_incremental_equivalence_on_same_uid_edit_and_new_alias() {
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    let book_a = "跨书增量源书A";
+    let book_b = "跨书增量目标书B";
+
+    let entries_a = vec![
+        make_entry(
+            book_a,
+            1,
+            "红月祭坛规则",
+            &["红月祭坛"],
+            "当血月浸染祭坛时，立即触发【月蚀之仪】并封锁周边圣殿。",
+            false,
+        ),
+        make_entry(
+            book_a,
+            2,
+            "北境星象残卷",
+            &["北境星象"],
+            "若冰原极光倒悬，详见【星辰圣殿】的观测戒律以核对星轨偏移。",
+            false,
+        ),
+    ];
+    let b01_lighthouse = make_entry(
+        book_b,
+        1,
+        "白银灯塔",
+        &["白银灯塔"],
+        "屹立于北境海岸悬崖的古老导引灯塔，为过往商船指示暗礁航道。",
+        false,
+    );
+    let b42_ritual = make_entry(
+        book_b,
+        42,
+        "月蚀之仪",
+        &["月蚀之仪"],
+        "血月高悬时以秘银圣徽启封的禁忌秘仪，会彻底改变圣殿魔力潮汐。",
+        false,
+    );
+    let b42_unrelated = make_entry(
+        book_b,
+        42,
+        "港口账簿",
+        &["港口账簿"],
+        "东码头季度货船入港税费、干草配额与仓库清点明细账簿。",
+        false,
+    );
+
+    wi_repo.inner.put_book(book_a, 1, entries_a.clone()).await;
+    wi_repo
+        .inner
+        .put_book(book_b, 1, vec![b01_lighthouse.clone(), b42_ritual.clone()])
+        .await;
+
+    // Initial cold compile of [A, B]: A#1 -> B#42 must be resolved; A#2 -> 星辰圣殿 is unresolved.
+    let scope_ab = vec![book_a.to_string(), book_b.to_string()];
+    service
+        .compile_books(&scope_ab, &CompileBooksOptions::default(), None)
+        .await
+        .expect("initial [A, B] compile succeeds");
+
+    let initial_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        initial_a_deps
+            .iter()
+            .any(|e| e.source_uid == 1 && e.target_book == book_b && e.target_uid == 42),
+        "expected initial cross-book edge A#1 -> B#42, got {initial_a_deps:?}"
+    );
+    assert!(
+        !initial_a_deps.iter().any(|e| e.source_uid == 2),
+        "A#2 mention `星辰圣殿` must initially be unresolved, got {initial_a_deps:?}"
+    );
+
+    // Helper: run a clean fresh full recompile of the current [A, B] books to compare exact parity.
+    let full_recompile_deps = |wi: Arc<CountingIndexedWorldInfoRepo>| async move {
+        let fresh_compiler = Arc::new(InMemoryWorldCompilerRepo::default());
+        let fresh_service = WorldCompilerService::new(wi, fresh_compiler.clone());
+        fresh_service
+            .compile_books(
+                &[book_a.to_string(), book_b.to_string()],
+                &CompileBooksOptions {
+                    force_recompile: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("fresh full recompile succeeds");
+        fresh_compiler
+            .list_compiled_dependencies(&[book_a.to_string(), book_b.to_string()])
+            .await
+            .unwrap()
+    };
+
+    // Part (a1): Replace Book B#42 keeping SAME UID=42 with totally unrelated content (`港口账簿`).
+    // Incremental `compile_books(&[A, B])` must remove stale `A#1 -> B#42` with ZERO body reads on A!
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            2,
+            vec![b01_lighthouse.clone(), b42_unrelated.clone()],
+        )
+        .await;
+    wi_repo.reset_counts();
+    wi_repo.fetched_entry_keys.lock().await.clear();
+    compiler_repo.reset_counts();
+
+    service
+        .compile_books(&scope_ab, &CompileBooksOptions::default(), None)
+        .await
+        .expect("incremental [A, B] compile after same-UID target edit succeeds");
+
+    assert_eq!(
+        wi_repo.list_entries_calls.load(Ordering::SeqCst),
+        0,
+        "same-UID target edit must not trigger full-book list_entries"
+    );
+    let fetched_a1 = wi_repo.fetched_entry_keys.lock().await.clone();
+    assert_eq!(
+        fetched_a1,
+        vec![(book_b.to_string(), 42)],
+        "only mutated B#42 should be hydrated (ZERO entry-body reads on Book A or untouched B#1)"
+    );
+
+    let inc_deps_a1 = compiler_repo
+        .list_compiled_dependencies(&scope_ab)
+        .await
+        .unwrap();
+    assert!(
+        !inc_deps_a1
+            .iter()
+            .any(|e| e.source_book == book_a && e.target_book == book_b && e.target_uid == 42),
+        "stale cross-book edge A#1 -> B#42 must be removed on [A, B] incremental compile: {inc_deps_a1:?}"
+    );
+    let expected_full_a1 = full_recompile_deps(wi_repo.clone()).await;
+    assert_eq!(
+        inc_deps_a1, expected_full_a1,
+        "incremental [A, B] edges must match fresh full recompile 100%"
+    );
+
+    // Part (a2): Restore B#42 (`月蚀之仪`), re-establish `A#1 -> B#42`, then replace B#42 again
+    // keeping SAME UID=42 and run SINGLE-BOOK `compile_books(&[B])` (Book A NOT passed!).
+    // External dependent Book A must STILL drop stale `A#1 -> B#42` with ZERO body reads on A!
+    wi_repo
+        .inner
+        .put_book(book_b, 3, vec![b01_lighthouse.clone(), b42_ritual.clone()])
+        .await;
+    service
+        .compile_books(&scope_ab, &CompileBooksOptions::default(), None)
+        .await
+        .expect("re-establish A#1 -> B#42 succeeds");
+    assert!(
+        compiler_repo
+            .list_compiled_dependencies(&[book_a.to_string()])
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.source_uid == 1 && e.target_book == book_b && e.target_uid == 42),
+        "A#1 -> B#42 must be re-established before single-book edit check"
+    );
+
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            4,
+            vec![b01_lighthouse.clone(), b42_unrelated.clone()],
+        )
+        .await;
+    wi_repo.reset_counts();
+    wi_repo.fetched_entry_keys.lock().await.clear();
+    compiler_repo.reset_counts();
+
+    service
+        .compile_books(&[book_b.to_string()], &CompileBooksOptions::default(), None)
+        .await
+        .expect("single-book compile_books(&[B]) succeeds");
+
+    assert_eq!(wi_repo.list_entries_calls.load(Ordering::SeqCst), 0);
+    let fetched_a2 = wi_repo.fetched_entry_keys.lock().await.clone();
+    assert_eq!(
+        fetched_a2,
+        vec![(book_b.to_string(), 42)],
+        "single-book compile_books(&[B]) must refresh Book A with ZERO entry-body reads on A"
+    );
+    let inc_deps_a2 = compiler_repo
+        .list_compiled_dependencies(&scope_ab)
+        .await
+        .unwrap();
+    assert!(
+        !inc_deps_a2
+            .iter()
+            .any(|e| e.source_book == book_a && e.target_book == book_b && e.target_uid == 42),
+        "stale A#1 -> B#42 edge must be removed even on single-book compile_books(&[B]): {inc_deps_a2:?}"
+    );
+    let expected_full_a2 = full_recompile_deps(wi_repo.clone()).await;
+    assert_eq!(
+        inc_deps_a2, expected_full_a2,
+        "single-book compile_books(&[B]) must match fresh full recompile 100%"
+    );
+
+    // Part (b): Add a NEW entry/alias in Book B resolving Book A#2's previously unresolved mention
+    // (`星辰圣殿`), run incremental `compile_books(&[A, B])`, and assert Book A gains the new edge
+    // matching fresh full recompile with ZERO entry-body reads on Book A!
+    let b43_star_temple = make_entry(
+        book_b,
+        43,
+        "星辰圣殿",
+        &["星辰圣殿"],
+        "高悬于北境冰原之上的古老天文圣殿，收藏全部极光校准星表。",
+        false,
+    );
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            5,
+            vec![b01_lighthouse, b42_unrelated, b43_star_temple],
+        )
+        .await;
+    wi_repo.reset_counts();
+    wi_repo.fetched_entry_keys.lock().await.clear();
+    compiler_repo.reset_counts();
+
+    service
+        .compile_books(&scope_ab, &CompileBooksOptions::default(), None)
+        .await
+        .expect("incremental [A, B] compile after new alias in B succeeds");
+
+    assert_eq!(wi_repo.list_entries_calls.load(Ordering::SeqCst), 0);
+    let fetched_b = wi_repo.fetched_entry_keys.lock().await.clone();
+    assert_eq!(
+        fetched_b,
+        vec![(book_b.to_string(), 43)],
+        "adding new alias in Book B must re-resolve Book A with ZERO body reads on A"
+    );
+
+    let inc_deps_b = compiler_repo
+        .list_compiled_dependencies(&scope_ab)
+        .await
+        .unwrap();
+    let new_edge = inc_deps_b
+        .iter()
+        .find(|e| {
+            e.source_book == book_a
+                && e.source_uid == 2
+                && e.target_book == book_b
+                && e.target_uid == 43
+        })
+        .expect("Book A#2 must gain new cross-book edge A#2 -> B#43 after Book B adds `星辰圣殿`");
+    assert_eq!(new_edge.resolution_source, EdgeResolutionSource::ExactAlias);
+    assert_eq!(new_edge.relation, DependencyRelation::References);
+    let expected_full_b = full_recompile_deps(wi_repo.clone()).await;
+    assert_eq!(
+        inc_deps_b, expected_full_b,
+        "incremental [A, B] after new alias must match fresh full recompile 100%"
+    );
+}
+
+#[tokio::test]
+async fn p1_02_semantic_graph_write_failure_recovers_automatically_on_next_warm_compile() {
+    use std::sync::atomic::AtomicBool;
+
+    struct FailOnceGraphPublishCompilerRepo {
+        inner: InMemoryWorldCompilerRepo,
+        fail_next_graph_write: AtomicBool,
+        graph_write_attempts: AtomicUsize,
+    }
+
+    impl FailOnceGraphPublishCompilerRepo {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryWorldCompilerRepo::default(),
+                fail_next_graph_write: AtomicBool::new(false),
+                graph_write_attempts: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorldCompilerRepository for FailOnceGraphPublishCompilerRepo {
+        async fn list_compiled_entries(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            self.inner.list_compiled_entries(book_names).await
+        }
+        async fn list_compiled_units(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            self.inner.list_compiled_units(book_names).await
+        }
+        async fn get_compiled_unit(
+            &self,
+            unit_id: &str,
+        ) -> Result<Option<CompiledUnit>, DomainError> {
+            self.inner.get_compiled_unit(unit_id).await
+        }
+        async fn list_compiled_triples(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledTriple>, DomainError> {
+            self.inner.list_compiled_triples(book_names).await
+        }
+        async fn list_book_manifests(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+            self.inner.list_book_manifests(book_names).await
+        }
+        async fn upsert_compiled_entry_bundle(
+            &self,
+            bundle: CompiledEntryBundle,
+        ) -> Result<(), DomainError> {
+            self.inner.upsert_compiled_entry_bundle(bundle).await
+        }
+        async fn upsert_compiled_book_bundles(
+            &self,
+            bundles: Vec<CompiledEntryBundle>,
+            manifest: Option<CompiledBookManifest>,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .upsert_compiled_book_bundles(bundles, manifest)
+                .await
+        }
+        async fn prune_stale_book_ir(
+            &self,
+            book_name: &str,
+            live_entries: &[(i64, String)],
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .prune_stale_book_ir(book_name, live_entries)
+                .await
+        }
+        async fn publish_compiled_book_snapshot(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            live_entries: &[(i64, String)],
+            bundles: Vec<CompiledEntryBundle>,
+            manifest: BookManifestUpdate,
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .publish_compiled_book_snapshot(
+                    book_name,
+                    expected_book_revision,
+                    live_entries,
+                    bundles,
+                    manifest,
+                )
+                .await
+        }
+        async fn delete_book_ir(&self, book_name: &str) -> Result<(), DomainError> {
+            self.inner.delete_book_ir(book_name).await
+        }
+        async fn search_units_fts(
+            &self,
+            query: &str,
+            book_names: &[String],
+            limit: usize,
+        ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+            self.inner.search_units_fts(query, book_names, limit).await
+        }
+        async fn replace_book_semantic_graph(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            aliases: Vec<CompiledEntityAlias>,
+            dependencies: Vec<CompiledDependencyEdge>,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .replace_book_semantic_graph(
+                    book_name,
+                    expected_book_revision,
+                    aliases,
+                    dependencies,
+                )
+                .await
+        }
+        async fn replace_book_semantic_graph_with_state(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            expected_graph_generation: Option<i64>,
+            aliases: Vec<CompiledEntityAlias>,
+            dependencies: Vec<CompiledDependencyEdge>,
+            graph_state: CompiledBookGraphState,
+        ) -> Result<i64, DomainError> {
+            self.graph_write_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_graph_write.swap(false, Ordering::SeqCst) {
+                return Err(DomainError::InternalError(
+                    "simulated crash right after IR snapshot publish".to_string(),
+                ));
+            }
+            self.inner
+                .replace_book_semantic_graph_with_state(
+                    book_name,
+                    expected_book_revision,
+                    expected_graph_generation,
+                    aliases,
+                    dependencies,
+                    graph_state,
+                )
+                .await
+        }
+        async fn list_compiled_entity_aliases(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+            self.inner.list_compiled_entity_aliases(book_names).await
+        }
+        async fn list_compiled_dependencies(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner.list_compiled_dependencies(book_names).await
+        }
+        async fn list_compiled_dependencies_for_sources(
+            &self,
+            source_keys: &[(String, i64)],
+            limit: usize,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner
+                .list_compiled_dependencies_for_sources(source_keys, limit)
+                .await
+        }
+        async fn list_book_graph_states(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledBookGraphState>, DomainError> {
+            self.inner.list_book_graph_states(book_names).await
+        }
+        async fn list_books_with_graph_scope_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<Vec<String>, DomainError> {
+            self.inner
+                .list_books_with_graph_scope_referencing(referenced_books)
+                .await
+        }
+        async fn list_compiled_dependencies_for_targets(
+            &self,
+            target_books: &[String],
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner
+                .list_compiled_dependencies_for_targets(target_books)
+                .await
+        }
+    }
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(FailOnceGraphPublishCompilerRepo::new());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    let book = "图谱崩溃自愈测试书";
+    let e1 = make_entry(
+        book,
+        1,
+        "月蚀仪式",
+        &["月蚀仪式"],
+        "血月升起时的秘银禁忌仪式。",
+        false,
+    );
+    let e2 = make_entry(
+        book,
+        2,
+        "红月祭坛",
+        &["红月祭坛"],
+        "血月降临祭坛会立即触发【月蚀仪式】。",
+        false,
+    );
+    let e3 = make_entry(
+        book,
+        3,
+        "星陨圣杯",
+        &["星陨圣杯"],
+        "倾覆圣杯将立即触发【黑塔秘仪】的灾厄结算。",
+        false,
+    );
+    wi_repo
+        .put_book(book, 1, vec![e1.clone(), e2.clone(), e3.clone()])
+        .await;
+
+    // Step 1: Initial compile succeeds and records `CompiledBookGraphState` at revision 1.
+    service
+        .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+        .await
+        .expect("initial compile succeeds");
+    assert_eq!(
+        compiler_repo
+            .list_book_graph_states(&[book.to_string()])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Step 2: Add entry #4 (`黑塔秘仪` with inline alias `深渊祈典`) at revision 2 while #1..#3 stay
+    // unchanged (so old aliases for #1..#3 STILL exist after `publish_compiled_book_snapshot`!),
+    // and fail `replace_book_semantic_graph_with_state` ONCE to simulate crash after IR publish.
+    let e4 = make_entry(
+        book,
+        4,
+        "黑塔秘仪",
+        &["黑塔秘仪"],
+        "黑塔秘仪（又称深渊祈典）是黑塔教团封存的禁咒总纲。",
+        false,
+    );
+    wi_repo.put_book(book, 2, vec![e1, e2, e3, e4]).await;
+    compiler_repo
+        .fail_next_graph_write
+        .store(true, Ordering::SeqCst);
+
+    let failed = service
+        .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+        .await;
+    assert!(
+        failed.is_err(),
+        "simulated semantic graph write failure must propagate error"
+    );
+
+    // IR publish succeeded & cleared `world_ir_book_graph_state`, while old aliases from #1..#3 remain!
+    let aliases_after_crash = compiler_repo
+        .list_compiled_entity_aliases(&[book.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        !aliases_after_crash.is_empty(),
+        "pre-existing aliases for untouched entries #1..#3 must remain non-empty (proving old `!existing_aliases.is_empty()` heuristic would have skipped recovery)"
+    );
+    assert!(
+        !aliases_after_crash.iter().any(|a| a.uid == 4),
+        "crashed graph write must not have persisted entry #4 aliases yet"
+    );
+    let states_after_crash = compiler_repo
+        .list_book_graph_states(&[book.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        states_after_crash.len(),
+        1,
+        "zero-ABA invalidation preserves graph state row with incremented generation: {states_after_crash:?}"
+    );
+    assert!(
+        !states_after_crash[0].is_complete(),
+        "graph state must be incomplete/invalidated after IR publish + failed graph write: {states_after_crash:?}"
+    );
+    assert!(states_after_crash[0].graph_fingerprint.is_empty());
+    assert_eq!(states_after_crash[0].completed_at_ms, 0);
+    assert_eq!(states_after_crash[0].graph_generation, 2);
+
+    // Step 3: Next warm `compile_books` (ZERO book edits!) must detect missing graph state,
+    // rebuild the COMPLETE semantic graph (including #4 inline alias + `3 -> 4` edge), and
+    // persist `CompiledBookGraphState` at revision 2!
+    let recovered = service
+        .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+        .await
+        .expect("next warm compile must recover semantic graph automatically");
+    assert_eq!(recovered.entries_skipped_cached, 4);
+    assert_eq!(recovered.entries_compiled_local, 0);
+
+    let recovered_states = compiler_repo
+        .list_book_graph_states(&[book.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(recovered_states.len(), 1);
+    assert_eq!(recovered_states[0].book_revision, 2);
+    assert!(!recovered_states[0].graph_fingerprint.is_empty());
+
+    let recovered_aliases = compiler_repo
+        .list_compiled_entity_aliases(&[book.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        recovered_aliases
+            .iter()
+            .any(|a| a.uid == 4 && a.alias_norm == "黑塔秘仪"),
+        "recovered graph must include entry #4 primary alias: {recovered_aliases:?}"
+    );
+    assert!(
+        recovered_aliases
+            .iter()
+            .any(|a| a.uid == 4 && a.alias_norm == "深渊祈典" && a.alias_source == "inline_alias"),
+        "recovered graph must recover entry #4 inline body alias via warm backfill: {recovered_aliases:?}"
+    );
+
+    let recovered_deps = compiler_repo
+        .list_compiled_dependencies(&[book.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        recovered_deps
+            .iter()
+            .any(|e| e.source_uid == 2 && e.target_uid == 1),
+        "recovered graph must retain edge 2 -> 1: {recovered_deps:?}"
+    );
+    assert!(
+        recovered_deps
+            .iter()
+            .any(|e| e.source_uid == 3 && e.target_uid == 4),
+        "recovered graph must resolve new edge 3 -> 4: {recovered_deps:?}"
+    );
+
+    // Step 4: Subsequent warm compile hits Warm No-Op with ZERO extra graph writes.
+    compiler_repo
+        .graph_write_attempts
+        .store(0, Ordering::SeqCst);
+    let noop = service
+        .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+        .await
+        .expect("follow-up warm compile succeeds");
+    assert_eq!(noop.entries_skipped_cached, 4);
+    assert_eq!(
+        compiler_repo.graph_write_attempts.load(Ordering::SeqCst),
+        0,
+        "fully recovered book must hit warm no-op without rewriting semantic graph"
+    );
+}
+
+#[tokio::test]
+async fn p1_03_production_chat_path_background_sync_matches_offline_prewarm_vector_edges() {
+    use std::time::{Duration, Instant};
+
+    use crate::services::embedding_service::EmbeddingSourceContext;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct ParaphraseParityEmbedder {
+        doc_embed_calls: AtomicUsize,
+        mention_query_embed_calls: AtomicUsize,
+        chat_query_embed_calls: AtomicUsize,
+    }
+
+    impl ParaphraseParityEmbedder {
+        fn new() -> Self {
+            Self {
+                doc_embed_calls: AtomicUsize::new(0),
+                mention_query_embed_calls: AtomicUsize::new(0),
+                chat_query_embed_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.doc_embed_calls.store(0, Ordering::SeqCst);
+            self.mention_query_embed_calls.store(0, Ordering::SeqCst);
+            self.chat_query_embed_calls.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for ParaphraseParityEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            if !req.is_query {
+                self.doc_embed_calls.fetch_add(1, Ordering::SeqCst);
+            } else if req.texts.iter().any(|t| t.contains("唤醒古老的血月祭典")) {
+                self.mention_query_embed_calls
+                    .fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.chat_query_embed_calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query {
+                    if text.contains("唤醒古老的血月祭典") {
+                        // High cosine (~0.88) ONLY to target `月蚀仪式` ([1, 0, 0, 0]).
+                        let z = (1.0_f32 - 0.88_f32 * 0.88 - 0.10 * 0.10).sqrt();
+                        vec![0.88, 0.10, 0.0, z]
+                    } else {
+                        // Live user query (`检查绯红圣杯的封印`): orthogonal to `月蚀仪式` so
+                        // `月蚀仪式` is NOT retrieved directly by online vector search and MUST
+                        // enter `<scene_brief>` strictly via local dependency closure!
+                        vec![0.0, 0.0, 1.0, 0.0]
+                    }
+                } else if text.contains("月蚀仪式") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("港口商税法") {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let book = "生产后台向量链接等价书";
+    let entries = vec![
+        make_entry(
+            book,
+            1,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "血月高悬时以秘银圣徽启封的古老秘仪，核心口令为「ECLIPSE_BG_CLOSURE_PROOF_777」。",
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "港口商税法",
+            &["港口商税法"],
+            "凡入港货轮均须向海务官申报铁矿与香料吨位并缴纳关税。",
+            false,
+        ),
+        make_entry(
+            book,
+            10,
+            "绯红圣杯密录",
+            &["绯红圣杯"],
+            "打破圣杯封印会直接触发【唤醒古老的血月祭典】，使全城钟楼同时自鸣。",
+            false,
+        ),
+    ];
+
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+    let expected_profile = EmbeddingSourceContext::local_default(model)
+        .scope("")
+        .profile;
+
+    // Path 1 (Offline prewarm): `compile_books(..., sync_unit_vectors: true)`.
+    let offline_wi = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let offline_ir = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let offline_vec = Arc::new(InMemoryCosineVectorRepo::default());
+    let offline_embedder = Arc::new(ParaphraseParityEmbedder::new());
+    offline_wi.inner.put_book(book, 1, entries.clone()).await;
+
+    let offline_service = WorldCompilerService::new(offline_wi, offline_ir.clone())
+        .with_vector_recall(
+            offline_vec,
+            build_test_embedding_service(offline_embedder.clone()),
+        );
+    offline_service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: true,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("offline prewarm compile succeeds");
+
+    let offline_vector_edges: Vec<CompiledDependencyEdge> = offline_ir
+        .list_compiled_dependencies(&[book.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.resolution_source == EdgeResolutionSource::SemanticVector)
+        .collect();
+    assert_eq!(
+        offline_vector_edges.len(),
+        1,
+        "offline prewarm must produce exact SemanticVector edge 10 -> 1: {offline_vector_edges:?}"
+    );
+    assert_eq!(offline_vector_edges[0].source_uid, 10);
+    assert_eq!(offline_vector_edges[0].target_uid, 1);
+    assert_eq!(
+        offline_vector_edges[0].relation,
+        DependencyRelation::Triggers
+    );
+    assert_eq!(
+        offline_vector_edges[0].matched_mention,
+        "唤醒古老的血月祭典"
+    );
+    assert!(offline_vector_edges[0].confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE);
+
+    // Path 2 (Production ChatPath): `plan_world_context(..., auto_vector_index_enabled: true,
+    // sync_unit_vectors_inline: false)` -> non-blocking Turn 1 queues background sync which must
+    // complete BOTH unit-vector sync AND semantic vector linking!
+    let prod_wi = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let prod_ir = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let prod_vec = Arc::new(InMemoryCosineVectorRepo::default());
+    let prod_embedder = Arc::new(ParaphraseParityEmbedder::new());
+    prod_wi.inner.put_book(book, 1, entries).await;
+
+    let prod_service = WorldCompilerService::new(prod_wi, prod_ir.clone()).with_vector_recall(
+        prod_vec,
+        build_test_embedding_service(prod_embedder.clone()),
+    );
+
+    let turn1 = prod_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("production ChatPath Turn 1 succeeds");
+    assert_eq!(
+        turn1.trace.background_vector_sync_queued,
+        vec![book.to_string()],
+        "Turn 1 must queue non-blocking background vector sync"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while prod_service.has_in_flight_unit_vector_syncs() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !prod_service.has_in_flight_unit_vector_syncs(),
+        "background sync + semantic vector linking must finish within 3s"
+    );
+
+    let prod_vector_edges: Vec<CompiledDependencyEdge> = prod_ir
+        .list_compiled_dependencies(&[book.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.resolution_source == EdgeResolutionSource::SemanticVector)
+        .collect();
+    assert_eq!(
+        prod_vector_edges, offline_vector_edges,
+        "Production ChatPath background semantic vector linking must produce the EXACT SAME SemanticVector edges as offline prewarm"
+    );
+
+    let prod_states = prod_ir
+        .list_book_graph_states(&[book.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(prod_states.len(), 1);
+    assert_eq!(prod_states[0].book_revision, 1);
+    assert_eq!(
+        prod_states[0].vector_linked_model_profile, expected_profile,
+        "persisted graph state must record completed vector_linked_model_profile"
+    );
+
+    // Follow-up calls must trigger ZERO extra vector-linking embeddings and resolve `月蚀仪式`
+    // cleanly via local dependency closure!
+    prod_embedder.reset();
+    let mut noop_diags = Vec::new();
+    let relinked = prod_service
+        .complete_background_semantic_vector_linking_for_book(
+            book,
+            &[book.to_string()],
+            model,
+            &mut noop_diags,
+        )
+        .await
+        .expect("follow-up background linking fast-path succeeds");
+    assert!(
+        !relinked,
+        "already vector-linked book must hit fast path and return Ok(false)"
+    );
+    assert_eq!(prod_embedder.doc_embed_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        prod_embedder
+            .mention_query_embed_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+
+    let warm_prewarm = prod_service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: true,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("follow-up warm compile_books succeeds");
+    assert_eq!(warm_prewarm.entries_skipped_cached, 3);
+    assert_eq!(prod_embedder.doc_embed_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        prod_embedder
+            .mention_query_embed_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+
+    let turn2 = prod_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("production ChatPath Turn 2 succeeds");
+    assert!(
+        turn2.trace.background_vector_sync_queued.is_empty(),
+        "Turn 2 must not re-queue background sync"
+    );
+    assert_eq!(
+        prod_embedder.doc_embed_calls.load(Ordering::SeqCst),
+        0,
+        "Turn 2 must trigger 0 document/target embeddings"
+    );
+    assert_eq!(
+        prod_embedder
+            .mention_query_embed_calls
+            .load(Ordering::SeqCst),
+        0,
+        "Turn 2 must trigger 0 vector-linking mention embeddings"
+    );
+    assert!(
+        turn2.trace.dependency_closure_entries_added >= 1,
+        "Turn 2 must expand `绯红圣杯密录 -> 月蚀仪式` via local dependency closure: {:?}",
+        turn2.trace
+    );
+    assert!(
+        turn2.brief.text.contains("ECLIPSE_BG_CLOSURE_PROOF_777"),
+        "Turn 2 `<scene_brief>` must contain target `月蚀仪式` pulled via local closure:\n{}",
+        turn2.brief.text
+    );
+}
+
+#[tokio::test]
+async fn r2_p1_01_two_book_zero_lexical_overlap_background_vector_link_matches_offline_prewarm() {
+    use std::time::{Duration, Instant};
+
+    use crate::services::embedding_service::EmbeddingSourceContext;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct CrossBookParaphraseEmbedder {
+        doc_embed_calls: AtomicUsize,
+        mention_query_embed_calls: AtomicUsize,
+    }
+
+    impl CrossBookParaphraseEmbedder {
+        fn new() -> Self {
+            Self {
+                doc_embed_calls: AtomicUsize::new(0),
+                mention_query_embed_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for CrossBookParaphraseEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            if !req.is_query {
+                self.doc_embed_calls.fetch_add(1, Ordering::SeqCst);
+            } else if req.texts.iter().any(|t| t.contains("星穹潮汐共鸣")) {
+                self.mention_query_embed_calls
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query {
+                    if text.contains("星穹潮汐共鸣") {
+                        // Zero lexical overlap with `月蚀仪式`, high dense cosine similarity (0.89 >= 0.78).
+                        let z = (1.0_f32 - 0.89_f32 * 0.89 - 0.08 * 0.08).sqrt();
+                        vec![0.89, 0.08, 0.0, z]
+                    } else {
+                        // Online chat query is orthogonal to `月蚀仪式` so `BookB#1` MUST enter
+                        // strictly through `CandidateReason::DependencyClosure`!
+                        vec![0.0, 0.0, 1.0, 0.0]
+                    }
+                } else if text.contains("月蚀仪式") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("港口商税法") {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let book_a = "R2跨书源设定集";
+    let book_b = "R2跨书目标法典";
+    let mut expected_scope = vec![book_a.to_string(), book_b.to_string()];
+    expected_scope.sort();
+
+    let entries_a = vec![make_entry(
+        book_a,
+        10,
+        "绯红圣杯密录",
+        &["绯红圣杯"],
+        "打破圣杯封印会直接触发【星穹潮汐共鸣】，使全城古老钟楼同时自鸣。",
+        false,
+    )];
+    let entries_b = vec![
+        make_entry(
+            book_b,
+            1,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "血月高悬时以秘银圣徽启封的古老秘仪，核心口令为「R2_CROSS_BOOK_CLOSURE_PROOF_909」。",
+            false,
+        ),
+        make_entry(
+            book_b,
+            2,
+            "港口商税法",
+            &["港口商税法"],
+            "凡入港货轮均须向海务官申报铁矿与香料吨位并缴纳关税。",
+            false,
+        ),
+    ];
+
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+    let expected_profile = EmbeddingSourceContext::local_default(model)
+        .scope("")
+        .profile;
+
+    // Path 1 (Offline Prewarm): `compile_books(&[BookA, BookB], sync_unit_vectors = true)`.
+    let offline_wi = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let offline_ir = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let offline_vec = Arc::new(InMemoryCosineVectorRepo::default());
+    let offline_embedder = Arc::new(CrossBookParaphraseEmbedder::new());
+    offline_wi
+        .inner
+        .put_book(book_a, 1, entries_a.clone())
+        .await;
+    offline_wi
+        .inner
+        .put_book(book_b, 1, entries_b.clone())
+        .await;
+
+    let offline_service = WorldCompilerService::new(offline_wi, offline_ir.clone())
+        .with_vector_recall(offline_vec, build_test_embedding_service(offline_embedder));
+    offline_service
+        .compile_books(
+            &[book_a.to_string(), book_b.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: true,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("offline two-book prewarm compile succeeds");
+
+    let offline_edges = offline_ir
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        offline_edges.len(),
+        1,
+        "offline prewarm must produce exactly 1 SemanticVector edge (0 lexical/fuzzy matches): {offline_edges:?}"
+    );
+    assert_eq!(offline_edges[0].source_book, book_a);
+    assert_eq!(offline_edges[0].source_uid, 10);
+    assert_eq!(offline_edges[0].target_book, book_b);
+    assert_eq!(offline_edges[0].target_uid, 1);
+    assert_eq!(
+        offline_edges[0].resolution_source,
+        EdgeResolutionSource::SemanticVector
+    );
+    assert!(offline_edges[0].confidence >= 0.78);
+
+    let offline_states = offline_ir
+        .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(offline_states.len(), 2);
+    for state in &offline_states {
+        assert!(state.is_complete());
+        assert_eq!(state.scope_books, expected_scope);
+        assert_eq!(state.vector_linked_model_profile, expected_profile);
+    }
+
+    // Path 2 (Production ChatPath): fresh repo, non-blocking `plan_world_context(&[BookA, BookB],
+    // sync_unit_vectors_inline: false)`.
+    let prod_wi = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let prod_ir = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let prod_vec = Arc::new(InMemoryCosineVectorRepo::default());
+    let prod_embedder = Arc::new(CrossBookParaphraseEmbedder::new());
+    prod_wi.inner.put_book(book_a, 1, entries_a).await;
+    prod_wi.inner.put_book(book_b, 1, entries_b).await;
+
+    let prod_service = WorldCompilerService::new(prod_wi, prod_ir.clone())
+        .with_vector_recall(prod_vec, build_test_embedding_service(prod_embedder));
+
+    let turn1 = prod_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("production ChatPath Turn 1 succeeds");
+    assert_eq!(
+        turn1.trace.background_vector_sync_queued.len(),
+        2,
+        "Turn 1 must queue non-blocking background sync for both mounted books: {:?}",
+        turn1.trace.background_vector_sync_queued
+    );
+
+    // Poll persisted `CompiledBookGraphState` convergence with bounded timeout (no sleep-only race).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let states = prod_ir
+            .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+            .await
+            .unwrap();
+        let converged = !prod_service.has_in_flight_unit_vector_syncs()
+            && states.len() == 2
+            && states.iter().all(|s| {
+                s.is_complete()
+                    && s.scope_books == expected_scope
+                    && s.vector_linked_model_profile == expected_profile
+            });
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background full-scope vector linking did not converge within 3s; in_flight={}, states={states:?}",
+            prod_service.has_in_flight_unit_vector_syncs()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let prod_edges = prod_ir
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        prod_edges, offline_edges,
+        "production ChatPath background full-scope linking must produce IDENTICAL cross-book SemanticVector edge to offline prewarm"
+    );
+
+    let prod_states = prod_ir
+        .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(prod_states.len(), 2);
+    for state in &prod_states {
+        assert!(state.is_complete());
+        assert_eq!(state.scope_books, expected_scope);
+        assert_eq!(state.vector_linked_model_profile, expected_profile);
+    }
+
+    // Turn 2: must pull `BookB#1` via `CandidateReason::DependencyClosure` with
+    // `local_dependency_closure_complete` and ZERO Agent LLM calls!
+    let never_llm = MockCompilerLlm::new(|req| {
+        panic!(
+            "Turn 2 must complete cross-book local dependency closure with 0 Agent calls; got prompt:\n{}",
+            req.user_prompt
+        )
+    });
+    let turn2 = prod_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            Some(&never_llm),
+        )
+        .await
+        .expect("production ChatPath Turn 2 succeeds");
+
+    assert_eq!(never_llm.call_count(), 0, "Turn 2 must make 0 Agent calls");
+    assert_eq!(turn2.trace.agent_steps_used, 0);
+    assert!(
+        turn2.trace.agent_skipped_sufficient,
+        "Turn 2 must skip Agent via completed local dependency closure: {:?}",
+        turn2.trace
+    );
+    assert_eq!(
+        turn2.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete"),
+        "Turn 2 must report local_dependency_closure_complete: {:?}",
+        turn2.trace
+    );
+    assert!(
+        turn2.trace.dependency_closure_entries_added >= 1,
+        "Turn 2 must admit BookB#1 via DependencyClosure: {:?}",
+        turn2.trace
+    );
+    assert!(
+        turn2.brief.text.contains("R2_CROSS_BOOK_CLOSURE_PROOF_909"),
+        "Turn 2 `<scene_brief>` must contain BookB#1 target pulled via cross-book closure:\n{}",
+        turn2.brief.text
+    );
+}
+
+#[tokio::test]
+async fn r2_p1_02_stale_background_vector_link_cannot_overwrite_same_revision_newer_graph_generation()
+ {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct BarrierPauseEmbedder {
+        pause_next_query: AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl BarrierPauseEmbedder {
+        fn new() -> Self {
+            Self {
+                pause_next_query: AtomicBool::new(false),
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for BarrierPauseEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            if req.is_query && self.pause_next_query.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query && text.contains("星穹潮汐共鸣") {
+                    let z = (1.0_f32 - 0.88_f32 * 0.88 - 0.10 * 0.10).sqrt();
+                    vec![0.88, 0.10, 0.0, z]
+                } else if text.contains("旧版秘仪") || text.contains("F1_OLD_TARGET") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("港口商税法") {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let embedder = Arc::new(BarrierPauseEmbedder::new());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(vector_repo, build_test_embedding_service(embedder.clone()));
+
+    let book_a = "R2并发防回退源书";
+    let book_b = "R2并发防回退目标书";
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+
+    // BookA stays at revision=10 throughout the entire test!
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            10,
+            vec![make_entry(
+                book_a,
+                10,
+                "绯红圣杯密录",
+                &["绯红圣杯"],
+                "打破圣杯封印会直接触发【月蚀秘仪】的灾厄结算，并牵动【星穹潮汐共鸣】的古老法阵。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![
+                make_entry(
+                    book_b,
+                    1,
+                    "月蚀秘仪",
+                    &["月蚀秘仪"],
+                    "初版月蚀秘仪规则（旧版秘仪 F1_OLD_TARGET）。",
+                    false,
+                ),
+                make_entry(
+                    book_b,
+                    2,
+                    "港口商税法",
+                    &["港口商税法"],
+                    "港务局常规关税细则。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+
+    // Initial compile of [BookA, BookB] with sync_unit_vectors = false -> BookA gets rev=10, gen=1, F1, profile="".
+    service
+        .compile_books(
+            &[book_a.to_string(), book_b.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("initial compile succeeds");
+
+    // Populate unit vectors so the background linking pass would stamp completion if not CAS-blocked.
+    let mut sync_diags = Vec::new();
+    service
+        .sync_unit_vectors_for_books(
+            &[book_a.to_string(), book_b.to_string()],
+            model,
+            &mut sync_diags,
+        )
+        .await
+        .expect("sync unit vectors succeeds");
+
+    let initial_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA initial graph state must exist");
+    assert_eq!(initial_a_state.book_revision, 10);
+    assert_eq!(initial_a_state.graph_generation, 1);
+    assert!(initial_a_state.vector_linked_model_profile.is_empty());
+    let f1_fingerprint = initial_a_state.graph_fingerprint.clone();
+
+    let initial_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        initial_a_deps
+            .iter()
+            .any(|e| e.source_uid == 10 && e.target_book == book_b && e.target_uid == 1),
+        "initial F1 graph must point BookA#10 -> BookB#1: {initial_a_deps:?}"
+    );
+
+    // Arm barrier and launch background vector linking for BookA (captures snapshot rev=10, gen=1, F1).
+    embedder.pause_next_query.store(true, Ordering::SeqCst);
+    let bg_service = service.clone();
+    let bg_scope = vec![book_a.to_string(), book_b.to_string()];
+    let bg_handle = tokio::spawn(async move {
+        let mut bg_diags = Vec::new();
+        let res = bg_service
+            .complete_background_semantic_vector_linking_for_book(
+                book_a,
+                &bg_scope,
+                model,
+                &mut bg_diags,
+            )
+            .await;
+        (res, bg_diags)
+    });
+
+    // Wait until background linking is paused mid-flight inside `embed()` AFTER reading (rev=10, gen=1).
+    tokio::time::timeout(Duration::from_secs(2), embedder.entered.notified())
+        .await
+        .expect("background vector linking must reach embed() pause barrier");
+
+    // Mutate BookB (rev 1 -> 2) so `月蚀秘仪` moves from BookB#1 to BookB#2, then run foreground
+    // single-book compile on BookB -> refreshes BookA at SAME revision=10, bumping gen 1 -> 2 (F2)!
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            2,
+            vec![
+                make_entry(
+                    book_b,
+                    1,
+                    "废弃哨站档案",
+                    &["废弃哨站"],
+                    "早已废弃的边缘观测站记录。",
+                    false,
+                ),
+                make_entry(
+                    book_b,
+                    2,
+                    "月蚀秘仪",
+                    &["月蚀秘仪"],
+                    "新版月蚀秘仪总纲（F2_NEW_TARGET），所有灾厄结算以此为准。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+
+    service
+        .compile_books(
+            &[book_b.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("foreground single-book compile on BookB succeeds");
+
+    let f2_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA F2 graph state must exist");
+    assert_eq!(f2_a_state.book_revision, 10, "BookA revision stays 10");
+    assert_eq!(
+        f2_a_state.graph_generation, 2,
+        "foreground refresh of BookA must bump graph_generation 1 -> 2"
+    );
+    assert_ne!(
+        f2_a_state.graph_fingerprint, f1_fingerprint,
+        "F2 fingerprint must differ from F1"
+    );
+    let f2_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        f2_a_deps
+            .iter()
+            .any(|e| e.source_uid == 10 && e.target_book == book_b && e.target_uid == 2),
+        "F2 graph must point BookA#10 -> BookB#2: {f2_a_deps:?}"
+    );
+    assert!(
+        !f2_a_deps.iter().any(|e| e.target_uid == 1),
+        "F2 graph must no longer point to BookB#1: {f2_a_deps:?}"
+    );
+
+    // Release barrier so stale background task finishes and attempts CAS publish with expected_gen=Some(1).
+    embedder.release.notify_one();
+    let (bg_res, bg_diags) = tokio::time::timeout(Duration::from_secs(2), bg_handle)
+        .await
+        .expect("background linking task completes after barrier release")
+        .expect("background task does not panic");
+
+    assert!(
+        !bg_res.expect("CAS conflict must degrade to Ok(false), not Err"),
+        "stale background vector linking must return Ok(false) on graph_generation CAS conflict"
+    );
+    let expected_cas_diag = format!("semantic_graph_background_cas_conflict[{book_a}]");
+    assert!(
+        bg_diags.iter().any(|d| d.contains(&expected_cas_diag)),
+        "background diagnostics must record `{expected_cas_diag}`, got: {bg_diags:?}"
+    );
+
+    // Verify F2 state and edges are 100% intact (ZERO F1 edges resurrected or gen mutated).
+    let final_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state must survive CAS rejection");
+    assert_eq!(final_a_state.book_revision, 10);
+    assert_eq!(final_a_state.graph_generation, 2);
+    assert_eq!(
+        final_a_state.graph_fingerprint,
+        f2_a_state.graph_fingerprint
+    );
+    assert!(final_a_state.vector_linked_model_profile.is_empty());
+
+    let final_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        final_a_deps, f2_a_deps,
+        "stale background writer must NOT overwrite F2 edges or resurrect F1 edges"
+    );
+}
+
+#[tokio::test]
+async fn r2_p2_01_single_book_new_alias_refreshes_co_scoped_zero_edge_sibling_and_joint_scope_guarantees_freshness()
+ {
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    let book_a = "R2共域零边源书";
+    let book_b = "R2共域目标新增书";
+    let book_c = "R2孤立新书";
+
+    let mut scope_ab = vec![book_a.to_string(), book_b.to_string()];
+    scope_ab.sort();
+    let mut scope_bc = vec![book_b.to_string(), book_c.to_string()];
+    scope_bc.sort();
+
+    // Part (a): Compile [BookA, BookB] together while BookB does NOT have `星辰圣殿` yet.
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            1,
+            vec![make_entry(
+                book_a,
+                1,
+                "星海预言",
+                &["星海预言"],
+                "当星潮汇聚之时，必须前往【星辰圣殿】完成契约校验。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![make_entry(
+                book_b,
+                1,
+                "港口商税法",
+                &["港口商税法"],
+                "港务局常规关税细则。",
+                false,
+            )],
+        )
+        .await;
+
+    let compile_opts = CompileBooksOptions {
+        sync_unit_vectors: false,
+        ..Default::default()
+    };
+    service
+        .compile_books(
+            &[book_a.to_string(), book_b.to_string()],
+            &compile_opts,
+            None,
+        )
+        .await
+        .expect("initial joint [BookA, BookB] compile succeeds");
+
+    let initial_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        initial_a_deps.is_empty(),
+        "BookA must start with 0 cross-book edges before BookB defines `星辰圣殿`: {initial_a_deps:?}"
+    );
+    let initial_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state persisted");
+    assert!(initial_a_state.is_complete());
+    assert_eq!(initial_a_state.graph_generation, 1);
+    assert_eq!(initial_a_state.scope_books, scope_ab);
+
+    // Mutate BookB to add entry/alias `星辰圣殿`, reset BookA body-read counters, and run
+    // SINGLE-BOOK `compile_books(&[BookB])`.
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            2,
+            vec![
+                make_entry(
+                    book_b,
+                    1,
+                    "港口商税法",
+                    &["港口商税法"],
+                    "港务局常规关税细则。",
+                    false,
+                ),
+                make_entry(
+                    book_b,
+                    2,
+                    "星辰圣殿",
+                    &["星辰圣殿"],
+                    "星辰圣殿是高悬于极北星穹之上的古老观测圣所，核心标记「STAR_SANCTUARY_R2_P2」。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+    wi_repo.reset_counts();
+    wi_repo.inner.get_entry_calls.store(0, Ordering::SeqCst);
+
+    service
+        .compile_books(&[book_b.to_string()], &compile_opts, None)
+        .await
+        .expect("single-book compile on BookB succeeds");
+
+    assert_eq!(
+        wi_repo.list_entries_calls.load(Ordering::SeqCst),
+        0,
+        "refreshing BookA must NOT call list_entries"
+    );
+    assert_eq!(
+        wi_repo.list_entries_for_books_calls.load(Ordering::SeqCst),
+        0,
+        "refreshing BookA must NOT call list_entries_for_books"
+    );
+    assert_eq!(
+        wi_repo.inner.get_entry_calls.load(Ordering::SeqCst),
+        0,
+        "refreshing BookA must NOT call get_entry"
+    );
+    let fetched_keys = wi_repo.fetched_entry_keys.lock().await.clone();
+    assert!(
+        fetched_keys.iter().all(|(b, _)| b != book_a),
+        "single-book BookB compile must perform ZERO entry-body reads on co-scoped BookA, got: {fetched_keys:?}"
+    );
+
+    let refreshed_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        refreshed_a_deps.iter().any(|e| {
+            e.source_book == book_a
+                && e.source_uid == 1
+                && e.target_book == book_b
+                && e.target_uid == 2
+                && e.matched_mention == "星辰圣殿"
+        }),
+        "BookA must be discovered via `list_books_with_graph_scope_referencing` and gain BookA -> BookB (`星辰圣殿`): {refreshed_a_deps:?}"
+    );
+    let refreshed_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA refreshed state persisted");
+    assert!(refreshed_a_state.is_complete());
+    assert_eq!(refreshed_a_state.graph_generation, 2);
+    assert_eq!(refreshed_a_state.scope_books, scope_ab);
+
+    // Part (b): Never-co-scoped BookC compiled alone -> 0 edges, scope_books == [BookC].
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            1,
+            vec![make_entry(
+                book_c,
+                1,
+                "孤岛密卷",
+                &["孤岛密卷"],
+                "密卷记载着唯有抵达【星辰圣殿】才能解开的星轨密码。",
+                false,
+            )],
+        )
+        .await;
+    service
+        .compile_books(&[book_c.to_string()], &compile_opts, None)
+        .await
+        .expect("isolated single-book BookC compile succeeds");
+
+    let isolated_c_deps = compiler_repo
+        .list_compiled_dependencies(&[book_c.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        isolated_c_deps.is_empty(),
+        "isolated BookC must have 0 cross-book edges: {isolated_c_deps:?}"
+    );
+    let isolated_c_state = compiler_repo
+        .list_book_graph_states(&[book_c.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("isolated BookC state persisted");
+    assert_eq!(isolated_c_state.scope_books, vec![book_c.to_string()]);
+    assert_eq!(isolated_c_state.graph_generation, 1);
+
+    // First joint compile of [BookC, BookB] must refresh BookC immediately via fingerprint +
+    // scope_books mismatch (with 0 entry-body reads!) and resolve BookC -> BookB (`星辰圣殿`).
+    wi_repo.reset_counts();
+    let joint_report = service
+        .compile_books(
+            &[book_c.to_string(), book_b.to_string()],
+            &compile_opts,
+            None,
+        )
+        .await
+        .expect("joint [BookC, BookB] compile succeeds");
+    assert_eq!(joint_report.entries_compiled_local, 0);
+    assert_eq!(
+        wi_repo.list_entries_calls.load(Ordering::SeqCst),
+        0,
+        "joint warm scope refresh must use unit-only re-resolution with 0 list_entries calls"
+    );
+    assert!(
+        wi_repo.fetched_entry_keys.lock().await.is_empty(),
+        "joint warm scope refresh must perform 0 entry-body reads"
+    );
+
+    let joint_c_deps = compiler_repo
+        .list_compiled_dependencies(&[book_c.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        joint_c_deps.iter().any(|e| {
+            e.source_book == book_c
+                && e.source_uid == 1
+                && e.target_book == book_b
+                && e.target_uid == 2
+                && e.matched_mention == "星辰圣殿"
+        }),
+        "BookC must gain BookC -> BookB (`星辰圣殿`) on first joint compile: {joint_c_deps:?}"
+    );
+    let joint_c_state = compiler_repo
+        .list_book_graph_states(&[book_c.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookC joint state persisted");
+    assert!(joint_c_state.is_complete());
+    assert_eq!(joint_c_state.graph_generation, 2);
+    assert_eq!(joint_c_state.scope_books, scope_bc);
+
+    // Confirm online planning over [BookC, BookB] immediately pulls BookB#2 via local closure.
+    let plan = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_c.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "翻阅孤岛密卷上的记载。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("joint [BookC, BookB] plan succeeds");
+    assert!(
+        plan.trace.dependency_closure_entries_added >= 1
+            || plan
+                .trace
+                .ppr_promoted_units
+                .iter()
+                .any(|u| u.starts_with(&format!("{book_b}#2#"))),
+        "joint plan must recall BookB#2 via refreshed cross-book graph: {:?}",
+        plan.trace
+    );
+    assert!(
+        plan.brief.text.contains("STAR_SANCTUARY_R2_P2"),
+        "joint `<scene_brief>` must contain BookB#2 target:\n{}",
+        plan.brief.text
+    );
+
+    // Part (c): Previously isolated warm BookD directly mounted with BookB in `plan_world_context`
+    // (WITHOUT a manual `compile_books(&[BookD, BookB])` call) must automatically trigger Step 0
+    // scope refresh with ZERO entry-body reads and immediately recall BookB#2 via local closure.
+    let book_d = "R2直挂热书";
+    let mut scope_bd = vec![book_b.to_string(), book_d.to_string()];
+    scope_bd.sort();
+    wi_repo
+        .inner
+        .put_book(
+            book_d,
+            1,
+            vec![make_entry(
+                book_d,
+                1,
+                "观星手札",
+                &["观星手札"],
+                "手札记载开启仪式必须核对【星辰圣殿】的观测铭文。",
+                false,
+            )],
+        )
+        .await;
+    service
+        .compile_books(&[book_d.to_string()], &compile_opts, None)
+        .await
+        .expect("isolated single-book BookD compile succeeds");
+    assert!(
+        compiler_repo
+            .list_compiled_dependencies(&[book_d.to_string()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    wi_repo.reset_counts();
+    wi_repo.inner.get_entry_calls.store(0, Ordering::SeqCst);
+    let direct_plan = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_d.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "翻看观星手札的记载。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("direct joint [BookD, BookB] plan succeeds");
+    assert_eq!(
+        wi_repo.list_entries_calls.load(Ordering::SeqCst),
+        0,
+        "direct joint plan scope refresh must NOT call list_entries"
+    );
+    assert_eq!(
+        wi_repo.list_entries_for_books_calls.load(Ordering::SeqCst),
+        0,
+        "direct joint plan scope refresh must NOT call list_entries_for_books"
+    );
+    assert!(
+        wi_repo.fetched_entry_keys.lock().await.is_empty(),
+        "direct joint plan scope refresh must perform 0 entry-body reads"
+    );
+    let joint_d_state = compiler_repo
+        .list_book_graph_states(&[book_d.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookD state refreshed by Step 0");
+    assert!(joint_d_state.is_complete());
+    assert_eq!(joint_d_state.scope_books, scope_bd);
+    assert!(
+        direct_plan.brief.text.contains("STAR_SANCTUARY_R2_P2"),
+        "direct joint plan `<scene_brief>` must recall BookB#2 via Step 0 scope refresh:\n{}",
+        direct_plan.brief.text
+    );
+}
+
+#[tokio::test]
+async fn r2_p1_01_staggered_sibling_sync_defers_profile_until_sibling_vectors_ready_then_finalizes()
+{
+    use std::time::{Duration, Instant};
+
+    use crate::services::embedding_service::EmbeddingSourceContext;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct StaggeredParaphraseEmbedder;
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for StaggeredParaphraseEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query && text.contains("星穹潮汐共鸣") {
+                    let z = (1.0_f32 - 0.89_f32 * 0.89 - 0.08 * 0.08).sqrt();
+                    vec![0.89, 0.08, 0.0, z]
+                } else if text.contains("月蚀仪式") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(
+            vector_repo,
+            build_test_embedding_service(Arc::new(StaggeredParaphraseEmbedder)),
+        );
+
+    let book_a = "R2交错同步源书";
+    let book_b = "R2交错同步目标书";
+    let mut expected_scope = vec![book_a.to_string(), book_b.to_string()];
+    expected_scope.sort();
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+    let expected_profile = EmbeddingSourceContext::local_default(model)
+        .scope("")
+        .profile;
+
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            1,
+            vec![make_entry(
+                book_a,
+                10,
+                "绯红圣杯密录",
+                &["绯红圣杯"],
+                "打破圣杯封印会直接触发【星穹潮汐共鸣】。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![make_entry(
+                book_b,
+                1,
+                "月蚀仪式",
+                &["月蚀仪式"],
+                "秘银圣徽启封的古老秘仪。",
+                false,
+            )],
+        )
+        .await;
+
+    // Compile both books with sync_unit_vectors = false (neither book has unit vectors yet).
+    service
+        .compile_books(
+            &[book_a.to_string(), book_b.to_string()],
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("compile both books without inline vectors succeeds");
+
+    // Step 1: Sync ONLY BookA's unit vectors, then run background semantic vector linking for BookA
+    // while BookB still has 0 unit vectors -> MUST defer stamping `vector_linked_model_profile`!
+    let mut sync_a_diags = Vec::new();
+    service
+        .sync_unit_vectors_for_books(&[book_a.to_string()], model, &mut sync_a_diags)
+        .await
+        .expect("BookA unit vector sync succeeds");
+    let mut link_a_diags = Vec::new();
+    let published = service
+        .complete_background_semantic_vector_linking_for_book(
+            book_a,
+            &[book_a.to_string(), book_b.to_string()],
+            model,
+            &mut link_a_diags,
+        )
+        .await
+        .expect("BookA linking succeeds");
+    assert!(published);
+    assert!(
+        link_a_diags.iter().any(|d| d.contains(&format!(
+            "semantic_graph_vector_link_deferred_sibling_vectors[{book_a}]"
+        ))),
+        "must emit deferred sibling vectors diagnostic when BookB vectors are unsynced: {link_a_diags:?}"
+    );
+    let a_state_deferred = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state exists");
+    assert!(
+        a_state_deferred.vector_linked_model_profile.is_empty(),
+        "must NOT stamp vector_linked_model_profile while BookB unit vectors are unsynced"
+    );
+
+    // Step 2: Now schedule background sync ONLY for BookB (relying on BookB's authoritative
+    // persisted `[BookA, BookB]` scope AND `list_books_with_graph_scope_referencing(&[BookB])`
+    // to discover and finalize BookA's deferred profile without clobbering either book's
+    // foreground-compiled `[BookA, BookB]` scope!).
+    let mut sched_diags = Vec::new();
+    let queued = service.schedule_background_unit_vector_sync(
+        &[book_b.to_string()],
+        &[book_b.to_string()],
+        model,
+        None,
+        &mut sched_diags,
+    );
+    assert_eq!(queued, vec![book_b.to_string()]);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let states = compiler_repo
+            .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+            .await
+            .unwrap();
+        let state_a = states.iter().find(|s| s.book_name == book_a);
+        let state_b = states.iter().find(|s| s.book_name == book_b);
+        let converged = !service.has_in_flight_unit_vector_syncs()
+            && state_a.is_some_and(|s| {
+                s.is_complete()
+                    && s.scope_books == expected_scope
+                    && s.vector_linked_model_profile == expected_profile
+            })
+            && state_b.is_some_and(|s| {
+                s.is_complete()
+                    && s.scope_books == expected_scope
+                    && s.vector_linked_model_profile == expected_profile
+            });
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "BookB sync must finalize co-scoped BookA's deferred vector_linked_model_profile within 3s; states={states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let final_a_edges = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        final_a_edges.iter().any(|e| {
+            e.source_book == book_a
+                && e.source_uid == 10
+                && e.target_book == book_b
+                && e.target_uid == 1
+                && e.resolution_source == EdgeResolutionSource::SemanticVector
+        }),
+        "BookA must retain cross-book SemanticVector edge after BookB finalization: {final_a_edges:?}"
+    );
+}
+
+#[tokio::test]
+async fn r3_p1_concurrent_external_refreshes_cas_prevents_stale_cross_book_overwrite() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct R3BarrierEmbedder {
+        pause_next_query: AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl R3BarrierEmbedder {
+        fn new() -> Self {
+            Self {
+                pause_next_query: AtomicBool::new(false),
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for R3BarrierEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            if req.is_query
+                && req.texts.iter().any(|t| t.contains("星穹潮汐共鸣"))
+                && self.pause_next_query.swap(false, Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query && text.contains("星穹潮汐共鸣") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("月蚀秘仪") {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                } else if text.contains("星辰圣殿") {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 0.0, 1.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let embedder = Arc::new(R3BarrierEmbedder::new());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(vector_repo, build_test_embedding_service(embedder.clone()));
+
+    let book_a = "R3并发外部刷新源书";
+    let book_b = "R3并发外部刷新目标B";
+    let book_c = "R3并发外部刷新目标C";
+    let book_d = "R3并发重建扩域书D";
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+
+    // BookA stays at rev=10 throughout the entire test and references BOTH BookB (`月蚀秘仪`)
+    // and BookC (`星辰圣殿`), plus an unresolved mention (`星穹潮汐共鸣`) that triggers vector linking.
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            10,
+            vec![make_entry(
+                book_a,
+                10,
+                "星穹契约总录",
+                &["星穹契约"],
+                "签署契约必须先遵循【月蚀秘仪】的净化步骤，再前往【星辰圣殿】核验铭文，否则将引发【星穹潮汐共鸣】的古老异象。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![
+                make_entry(
+                    book_b,
+                    1,
+                    "月蚀秘仪",
+                    &["月蚀秘仪"],
+                    "初版月蚀秘仪规则（OLD_B1）。",
+                    false,
+                ),
+                make_entry(
+                    book_b,
+                    2,
+                    "港口商税法",
+                    &["港口商税法"],
+                    "港务局常规关税细则。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            1,
+            vec![
+                make_entry(
+                    book_c,
+                    1,
+                    "星辰圣殿",
+                    &["星辰圣殿"],
+                    "初版星辰圣殿记录（OLD_C1）。",
+                    false,
+                ),
+                make_entry(
+                    book_c,
+                    2,
+                    "极北灯塔志",
+                    &["极北灯塔志"],
+                    "极北灯塔的古老守护日志。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+
+    let sync_opts = CompileBooksOptions {
+        sync_unit_vectors: true,
+        local_embedding_model: model,
+        ..Default::default()
+    };
+    service
+        .compile_books(
+            &[book_a.to_string(), book_b.to_string(), book_c.to_string()],
+            &sync_opts,
+            None,
+        )
+        .await
+        .expect("initial [BookA, BookB, BookC] compile succeeds");
+
+    let initial_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA initial graph state must exist");
+    assert_eq!(initial_a_state.book_revision, 10);
+    assert_eq!(initial_a_state.graph_generation, 1);
+
+    // Part 1: Concurrent external refreshes (`refresh_external_dependent_books_for_changed_targets`).
+    // Mutate BookB (rev 1 -> 2): move `月蚀秘仪` from BookB#1 to BookB#2.
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            2,
+            vec![
+                make_entry(
+                    book_b,
+                    1,
+                    "废弃哨站档案",
+                    &["废弃哨站"],
+                    "早已废弃的边缘观测站记录。",
+                    false,
+                ),
+                make_entry(
+                    book_b,
+                    2,
+                    "月蚀秘仪",
+                    &["月蚀秘仪"],
+                    "新版月蚀秘仪总纲（NEW_B2）。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+
+    // Pause Task 1 inside `refresh_external_dependent_books_for_changed_targets`'s query embed
+    // AFTER it snapshotted BookA (rev=10, gen=1), new BookB#2, and OLD BookC#1.
+    embedder.pause_next_query.store(true, Ordering::SeqCst);
+    let svc_task1 = service.clone();
+    let opts_task1 = sync_opts.clone();
+    let task1 = tokio::spawn(async move {
+        svc_task1
+            .compile_books(&[book_b.to_string()], &opts_task1, None)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), embedder.entered.notified())
+        .await
+        .expect("Task 1 must pause inside external refresh query embed()");
+
+    // While Task 1 is paused, mutate BookC (rev 1 -> 2): move `星辰圣殿` from BookC#1 to BookC#2,
+    // then run Task 2 unblocked -> advances BookA to rev=10, gen=2 with NEW BookB#2 + NEW BookC#2!
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            2,
+            vec![
+                make_entry(
+                    book_c,
+                    1,
+                    "废弃天文台",
+                    &["废弃天文台"],
+                    "早已坍塌的旧天文台废墟。",
+                    false,
+                ),
+                make_entry(
+                    book_c,
+                    2,
+                    "星辰圣殿",
+                    &["星辰圣殿"],
+                    "新版星辰圣殿观测总纲（NEW_C2）。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+
+    service
+        .compile_books(&[book_c.to_string()], &sync_opts, None)
+        .await
+        .expect("Task 2 single-book BookC compile succeeds");
+
+    let mid_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state after Task 2");
+    assert_eq!(mid_a_state.book_revision, 10);
+    assert_eq!(mid_a_state.graph_generation, 2);
+
+    // Release barrier -> Task 1 hits graph_generation CAS conflict (Some(1) vs current 2),
+    // re-reads fresh BookB#2 + BookC#2 + gen=2, recomputes from scratch, and publishes cleanly!
+    embedder.release.notify_one();
+    let compile_report_1 = tokio::time::timeout(Duration::from_secs(2), task1)
+        .await
+        .expect("Task 1 finishes after barrier release")
+        .expect("Task 1 does not panic")
+        .expect("Task 1 compile succeeds");
+
+    let expected_ext_cas_diag = format!("semantic_graph_external_refresh_cas_conflict[{book_a}]");
+    assert!(
+        compile_report_1
+            .diagnostics
+            .iter()
+            .any(|d| d.contains(&expected_ext_cas_diag)),
+        "Task 1 diagnostics must record `{expected_ext_cas_diag}`, got: {:?}",
+        compile_report_1.diagnostics
+    );
+
+    let after_p1_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA final state after Part 1");
+    assert_eq!(after_p1_state.book_revision, 10);
+    assert!(
+        after_p1_state.graph_generation >= 2,
+        "BookA graph_generation must advance monotonically: {after_p1_state:?}"
+    );
+    let after_p1_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        after_p1_deps
+            .iter()
+            .any(|e| e.source_uid == 10 && e.target_book == book_c && e.target_uid == 2),
+        "BookA must point to NEW BookC#2 after CAS retry: {after_p1_deps:?}"
+    );
+    assert!(
+        !after_p1_deps
+            .iter()
+            .any(|e| e.target_book == book_c && e.target_uid == 1),
+        "BookA must NEVER regress back to old BookC#1: {after_p1_deps:?}"
+    );
+    assert!(
+        after_p1_deps
+            .iter()
+            .any(|e| e.source_uid == 10 && e.target_book == book_b && e.target_uid == 2),
+        "BookA must point to NEW BookB#2 after CAS retry: {after_p1_deps:?}"
+    );
+
+    // Part 2: Verify `rebuild_semantic_graphs_for_books` ALSO enforces `Some(expected_gen)` CAS
+    // and retries with fresh inputs rather than clobbering a concurrent same-revision newer gen.
+    wi_repo
+        .inner
+        .put_book(
+            book_d,
+            1,
+            vec![make_entry(
+                book_d,
+                1,
+                "北境星图志",
+                &["北境星图志"],
+                "北境常规星图档案。",
+                false,
+            )],
+        )
+        .await;
+    let gen_before_p2 = after_p1_state.graph_generation;
+    embedder.pause_next_query.store(true, Ordering::SeqCst);
+    let svc_task3 = service.clone();
+    let opts_task3 = sync_opts.clone();
+    let task3 = tokio::spawn(async move {
+        svc_task3
+            .compile_books(
+                &[
+                    book_a.to_string(),
+                    book_b.to_string(),
+                    book_c.to_string(),
+                    book_d.to_string(),
+                ],
+                &opts_task3,
+                None,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), embedder.entered.notified())
+        .await
+        .expect("Task 3 must pause inside rebuild_semantic_graphs_for_books query embed()");
+
+    // While Task 3 is paused inside `rebuild_semantic_graphs_for_books`, mutate BookC (rev 2 -> 3)
+    // moving `星辰圣殿` from BookC#2 to BookC#3 and run Task 4 -> bumps BookA's graph_generation!
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            3,
+            vec![
+                make_entry(
+                    book_c,
+                    1,
+                    "废弃天文台",
+                    &["废弃天文台"],
+                    "早已坍塌的旧天文台废墟。",
+                    false,
+                ),
+                make_entry(
+                    book_c,
+                    2,
+                    "旧港航道录",
+                    &["旧港航道录"],
+                    "旧港常规航道记录。",
+                    false,
+                ),
+                make_entry(
+                    book_c,
+                    3,
+                    "星辰圣殿",
+                    &["星辰圣殿"],
+                    "第三版星辰圣殿总纲（NEW_C3）。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+    service
+        .compile_books(&[book_c.to_string()], &sync_opts, None)
+        .await
+        .expect("Task 4 BookC rev=3 compile succeeds");
+
+    embedder.release.notify_one();
+    let compile_report_3 = tokio::time::timeout(Duration::from_secs(2), task3)
+        .await
+        .expect("Task 3 finishes after barrier release")
+        .expect("Task 3 does not panic")
+        .expect("Task 3 compile succeeds");
+
+    let expected_rebuild_cas_diag = format!("semantic_graph_cas_conflict[{book_a}]");
+    assert!(
+        compile_report_3
+            .diagnostics
+            .iter()
+            .any(|d| d.contains(&expected_rebuild_cas_diag)),
+        "Task 3 diagnostics must record `{expected_rebuild_cas_diag}`, got: {:?}",
+        compile_report_3.diagnostics
+    );
+
+    let final_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA final state after Part 2");
+    assert_eq!(final_a_state.book_revision, 10);
+    assert!(
+        final_a_state.graph_generation > gen_before_p2 + 1,
+        "BookA graph_generation must reflect Task 4 + Task 3 fresh-input retry: {final_a_state:?}"
+    );
+    let final_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        final_a_deps
+            .iter()
+            .any(|e| e.source_uid == 10 && e.target_book == book_c && e.target_uid == 3),
+        "rebuild CAS retry must converge to newest BookC#3 (never regress to BookC#2): {final_a_deps:?}"
+    );
+    assert!(
+        !final_a_deps
+            .iter()
+            .any(|e| e.target_book == book_c && (e.target_uid == 1 || e.target_uid == 2)),
+        "rebuild CAS retry must NOT leave stale BookC#1 or BookC#2 edges: {final_a_deps:?}"
+    );
+
+    // Verify EVERY semantic graph publish across both rebuild and external-refresh paths supplied
+    // `Some(expected_graph_generation)` (ZERO `None` bypasses!).
+    let recorded_cas = compiler_repo
+        .inner
+        .recorded_expected_graph_generations
+        .lock()
+        .await
+        .clone();
+    assert!(!recorded_cas.is_empty());
+    assert!(
+        recorded_cas.iter().all(|(_, expected)| expected.is_some()),
+        "all production read-modify-write graph publishes must supply Some(expected_graph_generation), got: {recorded_cas:?}"
+    );
+}
+
+#[tokio::test]
+async fn r3_p2_scope_contraction_abc_to_ab_to_abc_restores_unique_closure_with_zero_body_reads() {
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    let book_a = "R3缩域源书A";
+    let book_b = "R3缩域目标B";
+    let book_c = "R3缩域歧义目标C";
+
+    let mut scope_abc = vec![book_a.to_string(), book_b.to_string(), book_c.to_string()];
+    scope_abc.sort();
+    let mut scope_ab = vec![book_a.to_string(), book_b.to_string()];
+    scope_ab.sort();
+
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            1,
+            vec![make_entry(
+                book_a,
+                1,
+                "星海预言",
+                &["星海预言"],
+                "当星潮汇聚之时，必须前往【星辰圣殿】完成契约校验。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![make_entry(
+                book_b,
+                1,
+                "星辰圣殿",
+                &["星辰圣殿"],
+                "极北冰原上的星辰圣殿密档，核心标记「STAR_B_MARKER」。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            1,
+            vec![make_entry(
+                book_c,
+                1,
+                "星辰圣殿",
+                &["星辰圣殿"],
+                "南海群岛上的星辰圣殿密档，核心标记「STAR_C_MARKER」。",
+                false,
+            )],
+        )
+        .await;
+
+    // Step 1: Plan on [A, B, C] -> ambiguous `星辰圣殿` across B and C (confidence < 0.72).
+    let plan1 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                    (WorldBookScope::Character, book_c.to_string()),
+                ],
+                user_input: "翻阅星海预言的记载。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 1 [A, B, C] plan succeeds");
+
+    let state_a_step1 = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state after Step 1");
+    assert_eq!(state_a_step1.scope_books, scope_abc);
+    let deps_step1 = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    let edge_ab_step1 = deps_step1
+        .iter()
+        .find(|e| e.target_book == book_b && e.target_uid == 1)
+        .expect("Step 1 must record ambiguous A -> B edge");
+    let edge_ac_step1 = deps_step1
+        .iter()
+        .find(|e| e.target_book == book_c && e.target_uid == 1)
+        .expect("Step 1 must record ambiguous A -> C edge");
+    assert!(
+        edge_ab_step1.confidence < 0.72 && edge_ac_step1.confidence < 0.72,
+        "Step 1 [A, B, C] edges must both be ambiguous (< 0.72): {deps_step1:?}"
+    );
+    assert!(
+        plan1.trace.uncertain_dependency_edges_count >= 2,
+        "Step 1 must populate uncertain_dependency_hints for ambiguous [A, B, C]: {:?}",
+        plan1.trace
+    );
+    assert!(
+        !plan1.brief.text.contains("STAR_B_MARKER") && !plan1.brief.text.contains("STAR_C_MARKER"),
+        "Step 1 must NOT blindly auto-admit either ambiguous target:\n{}",
+        plan1.brief.text
+    );
+
+    // Step 2: Unmount C and plan on [A, B] (same revisions, NO manual compile_books!).
+    // Must refresh graph via Unit-Only Re-Resolution with ZERO entry-body reads and admit
+    // STAR_B_MARKER via deterministic local closure with 0 Agent calls!
+    wi_repo.reset_counts();
+    wi_repo.inner.get_entry_calls.store(0, Ordering::SeqCst);
+    let never_llm = MockCompilerLlm::new(|req| {
+        panic!(
+            "Step 2 [A, B] must complete deterministic local closure with 0 Agent calls; prompt:\n{}",
+            req.user_prompt
+        )
+    });
+    let plan2 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "翻阅星海预言的记载。".to_string(),
+                token_budget: 2_000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: false,
+                ..Default::default()
+            },
+            Some(&never_llm),
+        )
+        .await
+        .expect("Step 2 [A, B] contracted plan succeeds");
+
+    assert_eq!(wi_repo.list_entries_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        wi_repo.list_entries_for_books_calls.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(wi_repo.inner.get_entry_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        wi_repo.fetched_entry_keys.lock().await.is_empty(),
+        "Step 2 scope contraction must perform 0 entry-body reads"
+    );
+
+    let state_a_step2 = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state after Step 2");
+    assert_eq!(state_a_step2.scope_books, scope_ab);
+    let deps_step2 = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        deps_step2
+            .iter()
+            .any(|e| e.target_book == book_b && e.target_uid == 1 && e.confidence >= 0.90),
+        "Step 2 [A, B] must upgrade A -> B to unique exact edge (confidence >= 0.90): {deps_step2:?}"
+    );
+    assert!(
+        !deps_step2.iter().any(|e| e.target_book == book_c),
+        "Step 2 [A, B] must drop unmounted C edge: {deps_step2:?}"
+    );
+    assert_eq!(never_llm.call_count(), 0);
+    assert_eq!(plan2.trace.agent_steps_used, 0);
+    assert_eq!(
+        plan2.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete"),
+        "Step 2 [A, B] must report local_dependency_closure_complete: {:?}",
+        plan2.trace
+    );
+    assert_eq!(plan2.trace.uncertain_dependency_edges_count, 0);
+    assert!(
+        plan2.brief.text.contains("STAR_B_MARKER"),
+        "Step 2 [A, B] must admit STAR_B_MARKER via deterministic local closure:\n{}",
+        plan2.brief.text
+    );
+
+    // Step 3: Re-mount C and plan on [A, B, C] (same revisions, 0 entry-body reads).
+    // Must re-expand scope to [A, B, C] and restore ambiguity (< 0.72) + uncertain_dependency_hints!
+    wi_repo.reset_counts();
+    wi_repo.inner.get_entry_calls.store(0, Ordering::SeqCst);
+    let plan3 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                    (WorldBookScope::Character, book_c.to_string()),
+                ],
+                user_input: "翻阅星海预言的记载。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 3 [A, B, C] re-mounted plan succeeds");
+
+    assert_eq!(wi_repo.list_entries_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        wi_repo.list_entries_for_books_calls.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(wi_repo.inner.get_entry_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        wi_repo.fetched_entry_keys.lock().await.is_empty(),
+        "Step 3 scope re-expansion must perform 0 entry-body reads"
+    );
+
+    let state_a_step3 = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state after Step 3");
+    assert_eq!(state_a_step3.scope_books, scope_abc);
+    let deps_step3 = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    let edge_ab_step3 = deps_step3
+        .iter()
+        .find(|e| e.target_book == book_b && e.target_uid == 1)
+        .expect("Step 3 must restore ambiguous A -> B edge");
+    let edge_ac_step3 = deps_step3
+        .iter()
+        .find(|e| e.target_book == book_c && e.target_uid == 1)
+        .expect("Step 3 must restore ambiguous A -> C edge");
+    assert!(
+        edge_ab_step3.confidence < 0.72 && edge_ac_step3.confidence < 0.72,
+        "Step 3 [A, B, C] edges must return to ambiguous (< 0.72): {deps_step3:?}"
+    );
+    assert!(
+        plan3.trace.uncertain_dependency_edges_count >= 2,
+        "Step 3 must re-populate uncertain_dependency_hints: {:?}",
+        plan3.trace
+    );
+    assert!(
+        !plan3.brief.text.contains("STAR_B_MARKER") && !plan3.brief.text.contains("STAR_C_MARKER"),
+        "Step 3 must NOT blindly auto-admit either ambiguous target after re-mounting C:\n{}",
+        plan3.brief.text
+    );
+}
+
+#[tokio::test]
+async fn r3_p2_background_vector_link_respects_scope_contraction_without_reintroducing_unmounted_book()
+ {
+    use std::time::{Duration, Instant};
+
+    use crate::services::embedding_service::EmbeddingSourceContext;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    };
+
+    struct R3ScopeContractionEmbedder;
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for R3ScopeContractionEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query && text.contains("星穹潮汐共鸣") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("主宰星仪") {
+                    let y = (1.0_f32 - 0.95_f32 * 0.95).sqrt();
+                    vec![0.95, y, 0.0, 0.0]
+                } else if text.contains("次级秘仪") {
+                    let z = (1.0_f32 - 0.85_f32 * 0.85).sqrt();
+                    vec![0.85, 0.0, z, 0.0]
+                } else {
+                    vec![0.0, 0.0, 0.0, 1.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(
+            vector_repo,
+            build_test_embedding_service(Arc::new(R3ScopeContractionEmbedder)),
+        );
+
+    let book_a = "R3后台向量缩域源书A";
+    let book_b = "R3后台向量缩域次选B";
+    let book_c = "R3后台向量缩域首选C";
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+    let expected_profile = EmbeddingSourceContext::local_default(model)
+        .scope("")
+        .profile;
+
+    let mut scope_abc = vec![book_a.to_string(), book_b.to_string(), book_c.to_string()];
+    scope_abc.sort();
+    let mut scope_ab = vec![book_a.to_string(), book_b.to_string()];
+    scope_ab.sort();
+
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            1,
+            vec![make_entry(
+                book_a,
+                1,
+                "绯红圣杯密录",
+                &["绯红圣杯"],
+                "打破圣杯封印会直接触发【星穹潮汐共鸣】的古老异象。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![make_entry(
+                book_b,
+                1,
+                "次级秘仪法典",
+                &["次级秘仪"],
+                "青铜圣环维系的备用仪式，核心标记「R3_BG_VECTOR_B_MARKER」。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            1,
+            vec![make_entry(
+                book_c,
+                1,
+                "主宰星仪总纲",
+                &["主宰星仪"],
+                "黄金星盘驱动的主仪式，核心标记「R3_BG_VECTOR_C_MARKER」。",
+                false,
+            )],
+        )
+        .await;
+
+    // Step 1: Plan [A, B, C] with `sync_unit_vectors_inline = false` and wait for background
+    // vector linking -> BookA must converge with scope [A, B, C] and SemanticVector edge A -> C.
+    service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                    (WorldBookScope::Character, book_c.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 1 [A, B, C] plan succeeds");
+
+    let deadline_abc = Instant::now() + Duration::from_secs(3);
+    loop {
+        let states = compiler_repo
+            .list_book_graph_states(&[book_a.to_string(), book_b.to_string(), book_c.to_string()])
+            .await
+            .unwrap();
+        let converged = !service.has_in_flight_unit_vector_syncs()
+            && states.len() == 3
+            && states.iter().all(|s| {
+                s.is_complete()
+                    && s.scope_books == scope_abc
+                    && s.vector_linked_model_profile == expected_profile
+            });
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_abc,
+            "Step 1 [A, B, C] background vector linking did not converge within 3s; states={states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let step1_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        step1_a_deps.iter().any(|e| {
+            e.source_uid == 1
+                && e.target_book == book_c
+                && e.target_uid == 1
+                && e.resolution_source == EdgeResolutionSource::SemanticVector
+        }),
+        "Step 1 [A, B, C] must vector-link A -> C (cosine 0.95): {step1_a_deps:?}"
+    );
+
+    // Step 2: Unmount C and plan [A, B] (`sync_unit_vectors_inline = false`). Wait for background
+    // vector linking -> BookA must contract strictly to scope [A, B] (C is NOT re-merged!),
+    // vector-link A -> B (cosine 0.85), and retain ZERO A -> C edges.
+    service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 2 [A, B] contracted plan succeeds");
+
+    let deadline_ab = Instant::now() + Duration::from_secs(3);
+    loop {
+        let states = compiler_repo
+            .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+            .await
+            .unwrap();
+        let converged = !service.has_in_flight_unit_vector_syncs()
+            && states.len() == 2
+            && states.iter().all(|s| {
+                s.is_complete()
+                    && s.scope_books == scope_ab
+                    && s.vector_linked_model_profile == expected_profile
+            });
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_ab,
+            "Step 2 [A, B] background vector linking did not converge to contracted scope within 3s; states={states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let step2_a_state = compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state after contraction");
+    assert_eq!(
+        step2_a_state.scope_books, scope_ab,
+        "background vector linking must NOT re-introduce unmounted C into BookA.scope_books"
+    );
+    let step2_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        step2_a_deps.iter().any(|e| {
+            e.source_uid == 1
+                && e.target_book == book_b
+                && e.target_uid == 1
+                && e.resolution_source == EdgeResolutionSource::SemanticVector
+                && e.confidence >= 0.80
+        }),
+        "Step 2 [A, B] must vector-link A -> B via SemanticVector: {step2_a_deps:?}"
+    );
+    assert!(
+        !step2_a_deps.iter().any(|e| e.target_book == book_c),
+        "Step 2 [A, B] must have ZERO remaining A -> C edges: {step2_a_deps:?}"
+    );
+
+    // Step 3: Turn 2 on [A, B] must recall BookB via deterministic local closure with 0 Agent calls.
+    let never_llm = MockCompilerLlm::new(|req| {
+        panic!(
+            "Turn 2 [A, B] must complete deterministic local closure with 0 Agent calls; prompt:\n{}",
+            req.user_prompt
+        )
+    });
+    let turn2 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            Some(&never_llm),
+        )
+        .await
+        .expect("Turn 2 [A, B] plan succeeds");
+
+    assert_eq!(never_llm.call_count(), 0);
+    assert_eq!(turn2.trace.agent_steps_used, 0);
+    assert!(turn2.trace.agent_skipped_sufficient);
+    assert_eq!(
+        turn2.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete"),
+        "Turn 2 [A, B] must report local_dependency_closure_complete: {:?}",
+        turn2.trace
+    );
+    assert!(
+        turn2.trace.dependency_closure_entries_added >= 1,
+        "Turn 2 [A, B] must admit BookB via DependencyClosure: {:?}",
+        turn2.trace
+    );
+    assert!(
+        turn2.brief.text.contains("R3_BG_VECTOR_B_MARKER"),
+        "Turn 2 [A, B] `<scene_brief>` must contain BookB marker:\n{}",
+        turn2.brief.text
+    );
+}
+
+#[tokio::test]
+async fn r4_p1_external_refresh_captures_generation_before_reading_dependencies_prevents_stale_scope_resurrection()
+ {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    struct DepReadBarrierWorldCompilerRepo {
+        inner: Arc<InMemoryWorldCompilerRepo>,
+        target_book: String,
+        armed: AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl WorldCompilerRepository for DepReadBarrierWorldCompilerRepo {
+        async fn list_compiled_entries(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            self.inner.list_compiled_entries(book_names).await
+        }
+        async fn list_compiled_units(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            self.inner.list_compiled_units(book_names).await
+        }
+        async fn get_compiled_unit(
+            &self,
+            unit_id: &str,
+        ) -> Result<Option<CompiledUnit>, DomainError> {
+            self.inner.get_compiled_unit(unit_id).await
+        }
+        async fn list_compiled_triples(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledTriple>, DomainError> {
+            self.inner.list_compiled_triples(book_names).await
+        }
+        async fn list_book_manifests(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+            self.inner.list_book_manifests(book_names).await
+        }
+        async fn upsert_compiled_entry_bundle(
+            &self,
+            bundle: CompiledEntryBundle,
+        ) -> Result<(), DomainError> {
+            self.inner.upsert_compiled_entry_bundle(bundle).await
+        }
+        async fn upsert_compiled_book_bundles(
+            &self,
+            bundles: Vec<CompiledEntryBundle>,
+            manifest: Option<CompiledBookManifest>,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .upsert_compiled_book_bundles(bundles, manifest)
+                .await
+        }
+        async fn prune_stale_book_ir(
+            &self,
+            book_name: &str,
+            live_entries: &[(i64, String)],
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .prune_stale_book_ir(book_name, live_entries)
+                .await
+        }
+        async fn publish_compiled_book_snapshot(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            live_entries: &[(i64, String)],
+            bundles: Vec<CompiledEntryBundle>,
+            manifest: BookManifestUpdate,
+        ) -> Result<usize, DomainError> {
+            self.inner
+                .publish_compiled_book_snapshot(
+                    book_name,
+                    expected_book_revision,
+                    live_entries,
+                    bundles,
+                    manifest,
+                )
+                .await
+        }
+        async fn delete_book_ir(&self, book_name: &str) -> Result<(), DomainError> {
+            self.inner.delete_book_ir(book_name).await
+        }
+        async fn search_units_fts(
+            &self,
+            query: &str,
+            book_names: &[String],
+            limit: usize,
+        ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+            self.inner.search_units_fts(query, book_names, limit).await
+        }
+        async fn replace_book_semantic_graph(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            aliases: Vec<CompiledEntityAlias>,
+            dependencies: Vec<CompiledDependencyEdge>,
+        ) -> Result<(), DomainError> {
+            self.inner
+                .replace_book_semantic_graph(
+                    book_name,
+                    expected_book_revision,
+                    aliases,
+                    dependencies,
+                )
+                .await
+        }
+        async fn replace_book_semantic_graph_with_state(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            expected_graph_generation: Option<i64>,
+            aliases: Vec<CompiledEntityAlias>,
+            dependencies: Vec<CompiledDependencyEdge>,
+            graph_state: CompiledBookGraphState,
+        ) -> Result<i64, DomainError> {
+            self.inner
+                .replace_book_semantic_graph_with_state(
+                    book_name,
+                    expected_book_revision,
+                    expected_graph_generation,
+                    aliases,
+                    dependencies,
+                    graph_state,
+                )
+                .await
+        }
+        async fn list_book_graph_states(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledBookGraphState>, DomainError> {
+            self.inner.list_book_graph_states(book_names).await
+        }
+        async fn list_books_with_graph_scope_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<Vec<String>, DomainError> {
+            self.inner
+                .list_books_with_graph_scope_referencing(referenced_books)
+                .await
+        }
+        async fn list_compiled_entity_aliases(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+            self.inner.list_compiled_entity_aliases(book_names).await
+        }
+        async fn list_compiled_dependencies(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            // Read deps FIRST so the paused task holds stale `A -> C` in memory across the
+            // concurrent `[A, B, C] -> [A, B]` contraction, then block on the barrier.
+            let deps = self.inner.list_compiled_dependencies(book_names).await?;
+            if book_names.iter().any(|b| b == &self.target_book)
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+            }
+            Ok(deps)
+        }
+        async fn list_compiled_dependencies_for_sources(
+            &self,
+            source_keys: &[(String, i64)],
+            limit: usize,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner
+                .list_compiled_dependencies_for_sources(source_keys, limit)
+                .await
+        }
+        async fn list_compiled_dependencies_for_targets(
+            &self,
+            target_books: &[String],
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.inner
+                .list_compiled_dependencies_for_targets(target_books)
+                .await
+        }
+    }
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let inner_compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let book_a = "R4读窗源书A";
+    let book_b = "R4读窗目标书B";
+    let book_c = "R4读窗卸载书C";
+    let compiler_repo = Arc::new(DepReadBarrierWorldCompilerRepo {
+        inner: inner_compiler_repo.clone(),
+        target_book: book_a.to_string(),
+        armed: AtomicBool::new(false),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    let mut scope_ab = vec![book_a.to_string(), book_b.to_string()];
+    scope_ab.sort();
+    let mut scope_abc = vec![book_a.to_string(), book_b.to_string(), book_c.to_string()];
+    scope_abc.sort();
+
+    wi_repo
+        .put_book(
+            book_a,
+            10,
+            vec![make_entry(
+                book_a,
+                1,
+                "双界盟约",
+                &["双界盟约"],
+                "开启仪式需要同时对照【灯塔法典】与【星穹禁令】。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .put_book(
+            book_b,
+            1,
+            vec![make_entry(
+                book_b,
+                1,
+                "灯塔法典",
+                &["灯塔法典"],
+                "旧版灯塔条文。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .put_book(
+            book_c,
+            1,
+            vec![make_entry(
+                book_c,
+                1,
+                "星穹禁令",
+                &["星穹禁令"],
+                "极北禁令细则。",
+                false,
+            )],
+        )
+        .await;
+
+    let opts = CompileBooksOptions {
+        sync_unit_vectors: false,
+        ..Default::default()
+    };
+    service
+        .compile_books(
+            &[book_a.to_string(), book_b.to_string(), book_c.to_string()],
+            &opts,
+            None,
+        )
+        .await
+        .expect("initial [A, B, C] compile succeeds");
+
+    let initial_state_a = inner_compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("BookA state persisted");
+    assert_eq!(initial_state_a.graph_generation, 1);
+    assert_eq!(initial_state_a.scope_books, scope_abc);
+
+    // Mutate BookB (rev 1 -> 2) and arm the barrier on BookA's `list_compiled_dependencies`.
+    wi_repo
+        .put_book(
+            book_b,
+            2,
+            vec![
+                make_entry(book_b, 1, "港务备忘", &["港务备忘"], "普通备忘。", false),
+                make_entry(
+                    book_b,
+                    2,
+                    "灯塔法典",
+                    &["灯塔法典"],
+                    "修订版灯塔法典「R4_BOOK_B_V2」。",
+                    false,
+                ),
+            ],
+        )
+        .await;
+    compiler_repo.armed.store(true, Ordering::SeqCst);
+
+    // Task 1: single-book compile on BookB -> triggers external refresh on BookA, which captures
+    // `expected_graph_generation = Some(1)` BEFORE reading `existing_deps` (containing A -> C),
+    // then pauses at the `list_compiled_dependencies` barrier.
+    let task1_service = service.clone();
+    let task1_opts = opts.clone();
+    let task1 = tokio::spawn(async move {
+        task1_service
+            .compile_books(&[book_b.to_string()], &task1_opts, None)
+            .await
+    });
+
+    entered.notified().await;
+
+    // While Task 1 is paused holding stale `existing_deps` (`A -> C`), foreground contracts
+    // `[A, B, C] -> [A, B]` (keeping BookA at SAME revision=10!), advancing BookA to `gen = 2`
+    // and removing `A -> C`.
+    service
+        .compile_books(&[book_a.to_string(), book_b.to_string()], &opts, None)
+        .await
+        .expect("concurrent foreground contraction [A, B] succeeds");
+
+    let contracted_state_a = inner_compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("contracted BookA state persisted");
+    assert_eq!(contracted_state_a.book_revision, 10);
+    assert_eq!(contracted_state_a.graph_generation, 2);
+    assert_eq!(contracted_state_a.scope_books, scope_ab);
+
+    // Release Task 1: because `expected_graph_generation = Some(1)` was captured BEFORE
+    // `list_compiled_dependencies`, its stale write MUST fail CAS (`expected 1, actual 2`),
+    // retry from fresh `gen = 2` (`scope = [A, B]`, zero `A -> C`), and NEVER resurrect BookC!
+    release.notify_waiters();
+    let report1 = task1
+        .await
+        .expect("task1 join succeeds")
+        .expect("task1 compile succeeds");
+    assert!(
+        report1.diagnostics.iter().any(|d| d.contains(&format!(
+            "semantic_graph_external_refresh_cas_conflict[{book_a}]"
+        ))),
+        "Task 1 must hit CAS conflict when contraction landed during read window: {:?}",
+        report1.diagnostics
+    );
+
+    let final_state_a = inner_compiler_repo
+        .list_book_graph_states(&[book_a.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("final BookA state persisted");
+    assert_eq!(final_state_a.book_revision, 10);
+    assert!(final_state_a.graph_generation >= 2);
+    assert_eq!(
+        final_state_a.scope_books, scope_ab,
+        "stale read-window external refresh must NEVER resurrect unmounted BookC into scope_books"
+    );
+
+    let final_deps_a = inner_compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        final_deps_a
+            .iter()
+            .any(|e| e.target_book == book_b && e.target_uid == 2),
+        "BookA must retain fresh BookB#2 edge: {final_deps_a:?}"
+    );
+    assert!(
+        !final_deps_a.iter().any(|e| e.target_book == book_c),
+        "BookA must contain ZERO resurrected A -> C edges: {final_deps_a:?}"
+    );
+}
+
+#[tokio::test]
+async fn r4_p2_delayed_unmounted_book_c_background_task_cannot_revert_contracted_ab_scope() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    use crate::services::embedding_service::EmbeddingSourceContext;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest, VectorRepository,
+    };
+
+    struct DelayedBookCEmbedder {
+        armed: Arc<AtomicBool>,
+        c_started: Arc<Notify>,
+        c_release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for DelayedBookCEmbedder {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            if !req.is_query
+                && req.texts.iter().any(|t| t.contains("主宰星仪"))
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                self.c_started.notify_waiters();
+                self.c_release.notified().await;
+            }
+            let mut out = Vec::with_capacity(req.texts.len());
+            for text in &req.texts {
+                let v = if req.is_query && text.contains("星穹潮汐共鸣") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("主宰星仪") {
+                    let y = (1.0_f32 - 0.95_f32 * 0.95).sqrt();
+                    vec![0.95, y, 0.0, 0.0]
+                } else if text.contains("次级秘仪") {
+                    let z = (1.0_f32 - 0.85_f32 * 0.85).sqrt();
+                    vec![0.85, 0.0, z, 0.0]
+                } else {
+                    vec![0.0, 0.0, 0.0, 1.0]
+                };
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+
+    let wi_repo = Arc::new(CountingIndexedWorldInfoRepo::default());
+    let compiler_repo = Arc::new(CountingIndexedWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let c_started = Arc::new(Notify::new());
+    let c_release = Arc::new(Notify::new());
+    let c_embed_armed = Arc::new(AtomicBool::new(false));
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(
+            vector_repo.clone(),
+            build_test_embedding_service(Arc::new(DelayedBookCEmbedder {
+                armed: c_embed_armed.clone(),
+                c_started: c_started.clone(),
+                c_release: c_release.clone(),
+            })),
+        );
+
+    let book_a = "R4卸载延迟源书A";
+    let book_b = "R4卸载延迟次选B";
+    let book_c = "R4卸载延迟旧书C";
+    let model = LocalEmbeddingModel::Qwen3Embedding06B;
+    let expected_profile = EmbeddingSourceContext::local_default(model)
+        .scope("")
+        .profile;
+
+    let mut scope_ab = vec![book_a.to_string(), book_b.to_string()];
+    scope_ab.sort();
+
+    wi_repo
+        .inner
+        .put_book(
+            book_a,
+            1,
+            vec![make_entry(
+                book_a,
+                1,
+                "绯红圣杯密录",
+                &["绯红圣杯"],
+                "打破圣杯封印会直接触发【星穹潮汐共鸣】的古老异象。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_b,
+            1,
+            vec![make_entry(
+                book_b,
+                1,
+                "次级秘仪法典",
+                &["次级秘仪"],
+                "青铜圣环维系的备用仪式，核心标记「R4_CONTRACTED_B_MARKER」。",
+                false,
+            )],
+        )
+        .await;
+    wi_repo
+        .inner
+        .put_book(
+            book_c,
+            1,
+            vec![make_entry(
+                book_c,
+                1,
+                "主宰星仪总纲",
+                &["主宰星仪"],
+                "黄金星盘驱动的主仪式，核心标记「R4_UNMOUNTED_C_MARKER」。",
+                false,
+            )],
+        )
+        .await;
+
+    // Step 1: Converge `[A, B, C]` cleanly first so A and B's slots are free and warm.
+    let mut scope_abc = vec![book_a.to_string(), book_b.to_string(), book_c.to_string()];
+    scope_abc.sort();
+    service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                    (WorldBookScope::Character, book_c.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 1 initial [A, B, C] plan succeeds");
+    let deadline_init = Instant::now() + Duration::from_secs(3);
+    loop {
+        let states = compiler_repo
+            .list_book_graph_states(&[book_a.to_string(), book_b.to_string(), book_c.to_string()])
+            .await
+            .unwrap();
+        if !service.has_in_flight_unit_vector_syncs()
+            && states.len() == 3
+            && states.iter().all(|s| {
+                s.is_complete()
+                    && s.scope_books == scope_abc
+                    && s.vector_linked_model_profile == expected_profile
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_init,
+            "Step 1 initial [A, B, C] did not converge within 3s; states={states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Step 1b: Purge ONLY BookC's unit-vector collection (simulating an unsynced/evicted BookC
+    // vector store while A and B remain warm and vector-linked!), arm the delay barrier on
+    // BookC's Phase 1 embedding, and plan `[A, B, C]` -> spawns an independent background task
+    // ONLY for BookC holding stale `run_scope_books = [A, B, C]` while A and B slots stay free!
+    vector_repo
+        .purge_collection(&super::offline_compiler::unit_vector_collection_id(book_c))
+        .await
+        .expect("purge BookC unit vector collection succeeds");
+    service.invalidate_unit_vector_sync_cache_for_book(book_c);
+    c_embed_armed.store(true, Ordering::SeqCst);
+
+    let turn_c_queued = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                    (WorldBookScope::Character, book_c.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 1b [A, B, C] plan queuing only BookC succeeds");
+    assert_eq!(
+        turn_c_queued.trace.background_vector_sync_queued,
+        vec![book_c.to_string()],
+        "ONLY BookC must be queued in its own independent background task while A and B are warm"
+    );
+    c_started.notified().await;
+    assert!(
+        service.has_in_flight_unit_vector_syncs(),
+        "BookC background task must still be in-flight before unmounting C"
+    );
+
+    // Step 2: While BookC's old `[A, B, C]` background task is STILL blocked, unmount BookC and
+    // run `[A, B]`. Wait for A and B to converge cleanly to `[A, B]` + `expected_profile`.
+    service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("Step 2 [A, B] contracted plan succeeds");
+
+    let deadline_ab = Instant::now() + Duration::from_secs(3);
+    loop {
+        let states = compiler_repo
+            .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+            .await
+            .unwrap();
+        let ab_converged = states.len() == 2
+            && states.iter().all(|s| {
+                s.is_complete()
+                    && s.scope_books == scope_ab
+                    && s.vector_linked_model_profile == expected_profile
+            });
+        if ab_converged {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_ab,
+            "A and B did not converge to contracted [A, B] while C was blocked; states={states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Step 3: Release BookC's delayed `[A, B, C]` background task and wait until ALL in-flight
+    // background tasks drain completely. BookC's Phase 2 sibling finalization MUST NOT revert
+    // A or B back to `[A, B, C]`!
+    c_release.notify_waiters();
+    let deadline_drain = Instant::now() + Duration::from_secs(3);
+    while service.has_in_flight_unit_vector_syncs() {
+        assert!(
+            Instant::now() < deadline_drain,
+            "delayed BookC background task did not drain within 3s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let final_ab_states = compiler_repo
+        .list_book_graph_states(&[book_a.to_string(), book_b.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(final_ab_states.len(), 2);
+    for state in &final_ab_states {
+        assert!(state.is_complete());
+        assert_eq!(
+            state.scope_books, scope_ab,
+            "delayed unmounted BookC task must NOT revert {} back to [A, B, C]: {state:?}",
+            state.book_name
+        );
+        assert_eq!(state.vector_linked_model_profile, expected_profile);
+    }
+
+    let final_a_deps = compiler_repo
+        .list_compiled_dependencies(&[book_a.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        final_a_deps.iter().any(|e| {
+            e.source_uid == 1
+                && e.target_book == book_b
+                && e.target_uid == 1
+                && e.resolution_source == EdgeResolutionSource::SemanticVector
+        }),
+        "BookA must keep SemanticVector A -> B after delayed C finishes: {final_a_deps:?}"
+    );
+    assert!(
+        !final_a_deps.iter().any(|e| e.target_book == book_c),
+        "BookA must have ZERO A -> C edges after delayed C finishes: {final_a_deps:?}"
+    );
+
+    // Turn 2 on [A, B] must complete deterministic local closure with 0 Agent calls.
+    let never_llm = MockCompilerLlm::new(|req| {
+        panic!(
+            "Turn 2 [A, B] must complete deterministic local closure with 0 Agent calls; prompt:\n{}",
+            req.user_prompt
+        )
+    });
+    let turn2 = service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![
+                    (WorldBookScope::Character, book_a.to_string()),
+                    (WorldBookScope::Character, book_b.to_string()),
+                ],
+                user_input: "检查绯红圣杯的封印。".to_string(),
+                token_budget: 2_000,
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                sync_unit_vectors_inline: false,
+                local_embedding_model: model,
+                ..Default::default()
+            },
+            Some(&never_llm),
+        )
+        .await
+        .expect("Turn 2 [A, B] plan succeeds");
+    assert_eq!(never_llm.call_count(), 0);
+    assert_eq!(turn2.trace.agent_steps_used, 0);
+    assert!(turn2.trace.agent_skipped_sufficient);
+    assert_eq!(
+        turn2.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete")
+    );
+    assert!(
+        turn2.brief.text.contains("R4_CONTRACTED_B_MARKER"),
+        "Turn 2 [A, B] must recall BookB marker:\n{}",
+        turn2.brief.text
+    );
+    assert!(
+        !turn2.brief.text.contains("R4_UNMOUNTED_C_MARKER"),
+        "Turn 2 [A, B] must NOT contain unmounted BookC marker:\n{}",
+        turn2.brief.text
+    );
 }

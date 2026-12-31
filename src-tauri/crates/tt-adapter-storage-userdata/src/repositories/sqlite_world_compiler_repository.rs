@@ -5,18 +5,22 @@ use async_trait::async_trait;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::sqlite::world_compiler_sql::{
     check_books_ir_summary_conn, count_compiled_units_for_books_conn, delete_book_ir_in_tx,
-    get_compiled_unit_conn, list_book_manifests_for_books_conn,
-    list_compiled_entries_for_books_conn, list_compiled_entries_for_keys_conn,
-    list_compiled_triples_for_books_conn, list_compiled_triples_for_entities_conn,
-    list_compiled_triples_for_entries_conn, list_compiled_units_by_slots_conn,
-    list_compiled_units_for_books_conn, list_compiled_units_for_entries_conn,
-    prune_stale_book_ir_in_tx, publish_compiled_book_snapshot_in_tx,
-    search_compiled_units_fts_conn, upsert_compiled_book_bundles_in_tx,
-    upsert_compiled_entry_bundle_in_tx,
+    get_compiled_unit_conn, list_book_graph_states_conn, list_book_manifests_for_books_conn,
+    list_books_with_graph_scope_referencing_conn, list_compiled_dependencies_for_books_conn,
+    list_compiled_dependencies_for_sources_conn, list_compiled_dependencies_for_targets_conn,
+    list_compiled_entity_aliases_for_books_conn, list_compiled_entries_for_books_conn,
+    list_compiled_entries_for_keys_conn, list_compiled_triples_for_books_conn,
+    list_compiled_triples_for_entities_conn, list_compiled_triples_for_entries_conn,
+    list_compiled_units_by_slots_conn, list_compiled_units_for_books_conn,
+    list_compiled_units_for_entries_conn, prune_stale_book_ir_in_tx,
+    publish_compiled_book_snapshot_in_tx, replace_book_semantic_graph_in_tx,
+    replace_book_semantic_graph_with_state_in_tx, search_compiled_units_fts_conn,
+    upsert_compiled_book_bundles_in_tx, upsert_compiled_entry_bundle_in_tx,
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::compiler::{
-    CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
+    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
+    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
 };
 use tt_ports::repositories::world_compiler_repository::{
     BookIrFreshnessSummary, BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
@@ -285,6 +289,133 @@ impl WorldCompilerRepository for SqliteWorldCompilerRepository {
             })
             .await
     }
+
+    async fn replace_book_semantic_graph(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+    ) -> Result<(), DomainError> {
+        let book_name = book_name.to_owned();
+        self.library
+            .tx_async(move |tx| {
+                replace_book_semantic_graph_in_tx(
+                    tx,
+                    &book_name,
+                    expected_book_revision,
+                    &aliases,
+                    &dependencies,
+                )
+            })
+            .await
+    }
+
+    async fn list_compiled_entity_aliases(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+        if book_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books = book_names.to_vec();
+        self.library
+            .read_async(move |conn| list_compiled_entity_aliases_for_books_conn(conn, &books))
+            .await
+    }
+
+    async fn list_compiled_dependencies(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        if book_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books = book_names.to_vec();
+        self.library
+            .read_async(move |conn| list_compiled_dependencies_for_books_conn(conn, &books))
+            .await
+    }
+
+    async fn list_compiled_dependencies_for_sources(
+        &self,
+        source_keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        if source_keys.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let source_keys = source_keys.to_vec();
+        self.library
+            .read_async(move |conn| {
+                list_compiled_dependencies_for_sources_conn(conn, &source_keys, limit)
+            })
+            .await
+    }
+
+    async fn replace_book_semantic_graph_with_state(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        expected_graph_generation: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+        graph_state: CompiledBookGraphState,
+    ) -> Result<i64, DomainError> {
+        let book_name = book_name.to_owned();
+        self.library
+            .tx_async(move |tx| {
+                replace_book_semantic_graph_with_state_in_tx(
+                    tx,
+                    &book_name,
+                    expected_book_revision,
+                    expected_graph_generation,
+                    &aliases,
+                    &dependencies,
+                    &graph_state,
+                )
+            })
+            .await
+    }
+
+    async fn list_book_graph_states(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledBookGraphState>, DomainError> {
+        if book_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books = book_names.to_vec();
+        self.library
+            .read_async(move |conn| list_book_graph_states_conn(conn, &books))
+            .await
+    }
+
+    async fn list_books_with_graph_scope_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<String>, DomainError> {
+        if referenced_books.is_empty() {
+            return Ok(Vec::new());
+        }
+        let referenced = referenced_books.to_vec();
+        self.library
+            .read_async(move |conn| list_books_with_graph_scope_referencing_conn(conn, &referenced))
+            .await
+    }
+
+    async fn list_compiled_dependencies_for_targets(
+        &self,
+        target_books: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        if target_books.is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets = target_books.to_vec();
+        self.library
+            .read_async(move |conn| list_compiled_dependencies_for_targets_conn(conn, &targets))
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -302,9 +433,10 @@ mod tests {
         compile_book_locally, compile_entry_locally,
     };
     use tt_domain::models::world_info::compiler::{
-        CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple,
-        CompiledUnit, CompilerSourceMode, EntryAudience, EntryExecutionPolicy, EntrySemanticRole,
-        TripleViewKind, UnitKind, WORLD_IR_VERSION,
+        CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
+        CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
+        DependencyRelation, EdgeResolutionSource, EntryAudience, EntryExecutionPolicy,
+        EntrySemanticRole, TripleViewKind, UnitKind, WORLD_IR_VERSION,
     };
     use tt_ports::repositories::world_compiler_repository::{
         BookIrFreshnessSummary, BookManifestUpdate, WorldCompilerRepository,
@@ -433,7 +565,7 @@ mod tests {
 
         // Opening via SqliteLibrary must migrate v11 -> current schema automatically.
         let lib = SqliteLibrary::open(temp.path()).expect("migrate v11 -> current schema");
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         assert_eq!(
             lib.get_meta("schema_version").expect("schema_version"),
             Some(SCHEMA_VERSION.to_string())
@@ -451,6 +583,9 @@ mod tests {
                 ("table", "world_ir_units_fts"),
                 ("table", "world_ir_triples"),
                 ("table", "world_ir_book_manifests"),
+                ("table", "world_ir_entity_aliases"),
+                ("table", "world_ir_dependencies"),
+                ("table", "world_ir_book_graph_state"),
                 ("index", "idx_world_ir_entries_book_ver"),
                 ("index", "idx_world_ir_units_book_uid"),
                 ("index", "idx_world_ir_units_book_domain_slot"),
@@ -458,6 +593,9 @@ mod tests {
                 ("index", "idx_world_ir_triples_book_subject"),
                 ("index", "idx_world_ir_triples_book_subject_lower"),
                 ("index", "idx_world_ir_triples_book_object_lower"),
+                ("index", "idx_world_ir_entity_aliases_norm"),
+                ("index", "idx_world_ir_dependencies_source"),
+                ("index", "idx_world_ir_dependencies_target"),
                 ("trigger", "trg_world_ir_units_ai"),
                 ("trigger", "trg_world_ir_units_ad"),
                 ("trigger", "trg_world_ir_units_au"),
@@ -1877,7 +2015,7 @@ mod tests {
 
     #[tokio::test]
     async fn book_propagation_triples_roundtrip_through_real_sqlite_with_valid_unit_ids() {
-        assert_eq!(WORLD_IR_VERSION, 9);
+        assert_eq!(WORLD_IR_VERSION, 10);
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open isolated sqlite");
@@ -2098,7 +2236,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_direct_lore_policy_roundtrips_through_real_sqlite() {
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
 
         let temp = tempfile::tempdir().expect("tempdir");
         let lib = SqliteLibrary::open(temp.path()).expect("open isolated sqlite");
@@ -2222,5 +2360,723 @@ mod tests {
             background_rec.effective_execution_policy(&background_units),
             EntryExecutionPolicy::BackgroundLore
         );
+    }
+
+    #[tokio::test]
+    async fn v14_migration_cas_conflict_and_dependency_index_plan_end_to_end() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        // 1. Seed a database and rewind it to v13 (dropping v14 semantic graph tables).
+        {
+            let lib = SqliteLibrary::open(temp.path()).expect("init db");
+            let wi_repo =
+                SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+            let raw_book = r#"{
+                "name": "GraphBook",
+                "entries": {
+                    "0": { "uid": 1, "key": ["月蚀仪式"], "comment": "月蚀仪式", "content": "禁忌仪式的详细规程。" },
+                    "1": { "uid": 2, "key": ["血石祭坛"], "comment": "血石祭坛", "content": "触碰血石祭坛会唤醒月蚀仪式。" }
+                }
+            }"#;
+            wi_repo
+                .write_world_info_json("GraphBook", raw_book.as_bytes().to_vec())
+                .await
+                .expect("seed GraphBook");
+        }
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw sqlite to simulate v13");
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS world_ir_entity_aliases;
+                 DROP TABLE IF EXISTS world_ir_dependencies;
+                 DROP TABLE IF EXISTS world_ir_book_graph_state;
+                 INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '13');
+                 PRAGMA user_version = 13;",
+            )
+            .expect("rewind db to v13");
+        }
+
+        // 2. Reopening migrates v13 -> v14 automatically.
+        let lib = SqliteLibrary::open(temp.path()).expect("migrate v13 -> v14");
+        assert_eq!(SCHEMA_VERSION, 14);
+        assert_eq!(
+            lib.get_meta("schema_version").expect("schema_version"),
+            Some("14".to_string())
+        );
+
+        let wi_repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+        let compiler_repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+        let rev1 = wi_repo
+            .get_world_book_meta("GraphBook")
+            .await
+            .unwrap()
+            .expect("GraphBook meta")
+            .revision;
+
+        let aliases = vec![
+            CompiledEntityAlias {
+                book_name: "GraphBook".to_string(),
+                uid: 1,
+                canonical_name: "月蚀仪式".to_string(),
+                alias_raw: "月蚀仪式".to_string(),
+                alias_norm: "月蚀仪式".to_string(),
+                alias_source: "comment".to_string(),
+            },
+            CompiledEntityAlias {
+                book_name: "GraphBook".to_string(),
+                uid: 2,
+                canonical_name: "血石祭坛".to_string(),
+                alias_raw: "血石祭坛".to_string(),
+                alias_norm: "血石祭坛".to_string(),
+                alias_source: "comment".to_string(),
+            },
+        ];
+        let deps = vec![
+            CompiledDependencyEdge {
+                source_book: "GraphBook".to_string(),
+                source_uid: 2,
+                source_unit_id: "GraphBook#2#u00:core".to_string(),
+                target_book: "GraphBook".to_string(),
+                target_uid: 1,
+                relation: DependencyRelation::Triggers,
+                confidence: 0.96,
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "月蚀仪式".to_string(),
+            },
+            CompiledDependencyEdge {
+                source_book: "GraphBook".to_string(),
+                source_uid: 2,
+                source_unit_id: "GraphBook#2#u00:core".to_string(),
+                target_book: "GraphBook".to_string(),
+                target_uid: 1,
+                relation: DependencyRelation::References,
+                confidence: 0.75,
+                resolution_source: EdgeResolutionSource::FuzzyAlias,
+                matched_mention: "月蚀之仪".to_string(),
+            },
+        ];
+
+        // 3. Stale revision CAS check fails with DomainError::Conflict and leaves DB untouched.
+        let conflict = compiler_repo
+            .replace_book_semantic_graph(
+                "GraphBook",
+                Some(rev1 + 99),
+                aliases.clone(),
+                deps.clone(),
+            )
+            .await
+            .expect_err("mismatched revision must conflict");
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+        assert!(
+            compiler_repo
+                .list_compiled_entity_aliases(&["GraphBook".to_string()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. Matching revision commits atomically and round-trips via repository methods.
+        compiler_repo
+            .replace_book_semantic_graph("GraphBook", Some(rev1), aliases.clone(), deps.clone())
+            .await
+            .expect("replace semantic graph with matching revision");
+
+        assert_eq!(
+            compiler_repo
+                .list_compiled_entity_aliases(&["GraphBook".to_string()])
+                .await
+                .unwrap(),
+            aliases
+        );
+        assert_eq!(
+            compiler_repo
+                .list_compiled_dependencies(&["GraphBook".to_string()])
+                .await
+                .unwrap(),
+            deps
+        );
+
+        let top1 = compiler_repo
+            .list_compiled_dependencies_for_sources(&[("GraphBook".to_string(), 2)], 1)
+            .await
+            .unwrap();
+        assert_eq!(top1, vec![deps[0].clone()]);
+
+        // 5. EXPLAIN QUERY PLAN proves zero full-table scan on `world_ir_dependencies`.
+        lib.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT source_book, source_uid, source_unit_id, target_book, target_uid,
+                            relation, confidence, resolution_source, matched_mention
+                     FROM world_ir_dependencies
+                     WHERE source_book = ?1 AND source_uid IN (?2)
+                     ORDER BY confidence DESC, target_book ASC, target_uid ASC
+                     LIMIT ?3",
+                )
+                .map_err(|e| map_sqlite_error("prepare explain", e))?;
+            let plans: Vec<String> = stmt
+                .query_map(params!["GraphBook", 2_i64, 5_i64], |r| {
+                    r.get::<_, String>(3)
+                })
+                .map_err(|e| map_sqlite_error("query explain", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("read explain", e))?;
+            assert!(
+                plans
+                    .iter()
+                    .any(|detail| detail.contains("idx_world_ir_dependencies_source")),
+                "expected idx_world_ir_dependencies_source in plan, got {plans:?}"
+            );
+            assert!(
+                !plans
+                    .iter()
+                    .any(|detail| detail.starts_with("SCAN world_ir_dependencies")),
+                "must not full-scan world_ir_dependencies, got {plans:?}"
+            );
+            Ok(())
+        })
+        .expect("verify EXPLAIN QUERY PLAN");
+
+        // 6. Concurrent edit bumps revision -> old revision now fails with Conflict.
+        let raw_v2 = r#"{
+            "name": "GraphBook",
+            "entries": {
+                "0": { "uid": 1, "key": ["月蚀仪式"], "comment": "月蚀仪式", "content": "更新后的规程。" }
+            }
+        }"#;
+        wi_repo
+            .write_world_info_json("GraphBook", raw_v2.as_bytes().to_vec())
+            .await
+            .expect("bump GraphBook revision");
+        let stale_err = compiler_repo
+            .replace_book_semantic_graph("GraphBook", Some(rev1), Vec::new(), Vec::new())
+            .await
+            .expect_err("stale rev1 after update must conflict");
+        assert!(matches!(stale_err, DomainError::Conflict(_)));
+
+        // 7. `delete_book_ir` clears v14 entity aliases and dependency edges cleanly.
+        compiler_repo
+            .delete_book_ir("GraphBook")
+            .await
+            .expect("delete GraphBook IR");
+        assert!(
+            compiler_repo
+                .list_compiled_entity_aliases(&["GraphBook".to_string()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            compiler_repo
+                .list_compiled_dependencies(&["GraphBook".to_string()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn repository_book_graph_state_cas_invalidation_and_target_dependencies() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open v14 sqlite");
+        let wi_repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+        let compiler_repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+
+        for (name, uid, key, content) in [
+            ("TargetBook", 1, "月蚀仪式", "禁忌仪式的核心条款。"),
+            ("SourceBook", 2, "血石祭坛", "血石祭坛会触发月蚀仪式。"),
+            ("UnrelatedBook", 3, "风车磨坊", "谷物加工设施。"),
+        ] {
+            let raw = format!(
+                r#"{{"name":"{name}","entries":{{"0":{{"uid":{uid},"key":["{key}"],"comment":"{key}","content":"{content}"}}}}}}"#
+            );
+            wi_repo
+                .write_world_info_json(name, raw.into_bytes())
+                .await
+                .expect("seed world book");
+        }
+
+        let target_rev = wi_repo
+            .get_world_book_meta("TargetBook")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let source_rev = wi_repo
+            .get_world_book_meta("SourceBook")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let unrelated_rev = wi_repo
+            .get_world_book_meta("UnrelatedBook")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+
+        let target_state = CompiledBookGraphState {
+            book_name: "TargetBook".to_string(),
+            book_revision: target_rev,
+            graph_generation: 0,
+            graph_fingerprint: "fp-target-v1".to_string(),
+            scope_books: vec!["TargetBook".to_string(), "SourceBook".to_string()],
+            vector_linked_model_profile: "profile-v1".to_string(),
+            completed_at_ms: 1_700_000_100,
+        };
+        let source_state = CompiledBookGraphState {
+            book_name: "SourceBook".to_string(),
+            book_revision: source_rev,
+            graph_generation: 0,
+            graph_fingerprint: "fp-source-v1".to_string(),
+            scope_books: vec!["SourceBook".to_string(), "TargetBook".to_string()],
+            vector_linked_model_profile: "profile-v1".to_string(),
+            completed_at_ms: 1_700_000_200,
+        };
+        let unrelated_state = CompiledBookGraphState {
+            book_name: "UnrelatedBook".to_string(),
+            book_revision: unrelated_rev,
+            graph_generation: 0,
+            graph_fingerprint: "fp-unrelated-v1".to_string(),
+            scope_books: vec!["UnrelatedBook".to_string()],
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: 1_700_000_300,
+        };
+
+        let inbound_edge = CompiledDependencyEdge {
+            source_book: "SourceBook".to_string(),
+            source_uid: 2,
+            source_unit_id: "SourceBook#2#u00:core".to_string(),
+            target_book: "TargetBook".to_string(),
+            target_uid: 1,
+            relation: DependencyRelation::Triggers,
+            confidence: 0.95,
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "月蚀仪式".to_string(),
+        };
+
+        // 1. Atomic write with state round-trips cleanly with monotonic generation 1 & canonical scope.
+        let target_gen1 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "TargetBook",
+                Some(target_rev),
+                Some(0),
+                Vec::new(),
+                Vec::new(),
+                target_state.clone(),
+            )
+            .await
+            .expect("write TargetBook graph state");
+        assert_eq!(target_gen1, 1);
+        let source_gen1 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "SourceBook",
+                Some(source_rev),
+                Some(0),
+                Vec::new(),
+                vec![inbound_edge.clone()],
+                source_state.clone(),
+            )
+            .await
+            .expect("write SourceBook graph state");
+        assert_eq!(source_gen1, 1);
+        let unrelated_gen1 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "UnrelatedBook",
+                Some(unrelated_rev),
+                Some(0),
+                Vec::new(),
+                Vec::new(),
+                unrelated_state.clone(),
+            )
+            .await
+            .expect("write UnrelatedBook graph state");
+        assert_eq!(unrelated_gen1, 1);
+
+        let expected_target = CompiledBookGraphState {
+            graph_generation: 1,
+            scope_books: vec!["SourceBook".to_string(), "TargetBook".to_string()],
+            ..target_state.clone()
+        };
+        let expected_source = CompiledBookGraphState {
+            graph_generation: 1,
+            scope_books: vec!["SourceBook".to_string(), "TargetBook".to_string()],
+            ..source_state.clone()
+        };
+        let expected_unrelated = CompiledBookGraphState {
+            graph_generation: 1,
+            scope_books: vec!["UnrelatedBook".to_string()],
+            ..unrelated_state.clone()
+        };
+
+        let states = compiler_repo
+            .list_book_graph_states(&[
+                "UnrelatedBook".to_string(),
+                "TargetBook".to_string(),
+                "SourceBook".to_string(),
+            ])
+            .await
+            .expect("list book graph states");
+        assert_eq!(
+            states,
+            vec![
+                expected_source.clone(),
+                expected_target.clone(),
+                expected_unrelated.clone(),
+            ]
+        );
+
+        // 2. Revision CAS conflict leaves prior state untouched.
+        let conflict = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "TargetBook",
+                Some(target_rev + 42),
+                Some(1),
+                Vec::new(),
+                Vec::new(),
+                CompiledBookGraphState {
+                    graph_fingerprint: "fp-rejected".to_string(),
+                    ..target_state.clone()
+                },
+            )
+            .await
+            .expect_err("mismatched revision must conflict");
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+        assert_eq!(
+            compiler_repo
+                .list_book_graph_states(&["TargetBook".to_string()])
+                .await
+                .unwrap(),
+            vec![expected_target.clone()]
+        );
+
+        // 3. `list_compiled_dependencies_for_targets` retrieves inbound edges via target index.
+        let inbound = compiler_repo
+            .list_compiled_dependencies_for_targets(&["TargetBook".to_string()])
+            .await
+            .expect("list inbound deps for TargetBook");
+        assert_eq!(inbound, vec![inbound_edge.clone()]);
+
+        // Verify EXPLAIN QUERY PLAN uses `idx_world_ir_dependencies_target` with zero full scan.
+        lib.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT source_book, source_uid, source_unit_id, target_book, target_uid,
+                            relation, confidence, resolution_source, matched_mention
+                     FROM world_ir_dependencies
+                     WHERE target_book IN (?1)
+                     ORDER BY +source_book ASC, source_uid ASC, confidence DESC, target_book ASC, target_uid ASC, id ASC",
+                )
+                .map_err(|e| map_sqlite_error("prepare target explain", e))?;
+            let plans: Vec<String> = stmt
+                .query_map(params!["TargetBook"], |r| r.get::<_, String>(3))
+                .map_err(|e| map_sqlite_error("query target explain", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| map_sqlite_error("read target explain", e))?;
+            assert!(
+                plans
+                    .iter()
+                    .any(|detail| detail.contains("idx_world_ir_dependencies_target")),
+                "expected idx_world_ir_dependencies_target in plan, got {plans:?}"
+            );
+            assert!(
+                !plans
+                    .iter()
+                    .any(|detail| detail.starts_with("SCAN world_ir_dependencies")),
+                "must not full-scan world_ir_dependencies, got {plans:?}"
+            );
+            Ok(())
+        })
+        .expect("verify target index EXPLAIN QUERY PLAN");
+
+        // 4. `publish_compiled_book_snapshot` monotonically invalidates TargetBook (gen 1 -> 2),
+        // marking incomplete while preserving `scope_books` so co-scoped discovery still works.
+        compiler_repo
+            .publish_compiled_book_snapshot(
+                "TargetBook",
+                Some(target_rev),
+                &[(1, "sha-new".to_string())],
+                vec![CompiledEntryBundle {
+                    entry: make_entry_record("TargetBook", 1, "sha-new"),
+                    units: Vec::new(),
+                    triples: Vec::new(),
+                }],
+                BookManifestUpdate::Keep,
+            )
+            .await
+            .expect("publish TargetBook snapshot");
+        let after_pub_target = compiler_repo
+            .list_book_graph_states(&["TargetBook".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(after_pub_target.len(), 1);
+        assert_eq!(after_pub_target[0].graph_generation, 2);
+        assert!(!after_pub_target[0].is_complete());
+        assert_eq!(
+            after_pub_target[0].scope_books,
+            vec!["SourceBook".to_string(), "TargetBook".to_string()]
+        );
+        assert_eq!(
+            compiler_repo
+                .list_book_graph_states(&["SourceBook".to_string()])
+                .await
+                .unwrap(),
+            vec![expected_source]
+        );
+
+        // Co-scoped sibling discovery finds invalidated TargetBook when querying [SourceBook].
+        assert_eq!(
+            compiler_repo
+                .list_books_with_graph_scope_referencing(&["SourceBook".to_string()])
+                .await
+                .unwrap(),
+            vec!["TargetBook".to_string()]
+        );
+
+        // 5. Re-publish TargetBook (gen 2 -> 3), then `delete_book_ir("TargetBook")` deletes
+        // TargetBook's own row AND monotonically invalidates inbound SourceBook (gen 1 -> 2) while
+        // leaving UnrelatedBook intact at gen 1.
+        let target_gen3 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "TargetBook",
+                Some(target_rev),
+                Some(2),
+                Vec::new(),
+                Vec::new(),
+                target_state,
+            )
+            .await
+            .expect("re-publish TargetBook state from gen 2 to gen 3");
+        assert_eq!(target_gen3, 3);
+        compiler_repo
+            .delete_book_ir("TargetBook")
+            .await
+            .expect("delete TargetBook IR");
+        assert!(
+            compiler_repo
+                .list_book_graph_states(&["TargetBook".to_string()])
+                .await
+                .unwrap()
+                .is_empty(),
+            "deleting TargetBook must remove TargetBook's own graph state row"
+        );
+        let after_del_source = compiler_repo
+            .list_book_graph_states(&["SourceBook".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(after_del_source.len(), 1);
+        assert_eq!(after_del_source[0].graph_generation, 2);
+        assert!(!after_del_source[0].is_complete());
+        assert_eq!(
+            after_del_source[0].scope_books,
+            vec!["SourceBook".to_string(), "TargetBook".to_string()]
+        );
+        assert_eq!(
+            compiler_repo
+                .list_book_graph_states(&["UnrelatedBook".to_string()])
+                .await
+                .unwrap(),
+            vec![expected_unrelated]
+        );
+        assert!(
+            compiler_repo
+                .list_compiled_dependencies_for_targets(&["TargetBook".to_string()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn repository_graph_generation_cas_same_revision_and_zero_edge_scope_discovery() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open v14 sqlite");
+        let wi_repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+        let compiler_repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+
+        for (name, uid, key, content) in [
+            ("BookA", 1, "曙光圣殿", "圣殿的古老誓言。"),
+            ("BookB", 2, "霜月骑士", "骑士团的巡逻路线。"),
+        ] {
+            let raw = format!(
+                r#"{{"name":"{name}","entries":{{"0":{{"uid":{uid},"key":["{key}"],"comment":"{key}","content":"{content}"}}}}}}"#
+            );
+            wi_repo
+                .write_world_info_json(name, raw.into_bytes())
+                .await
+                .expect("seed book");
+        }
+
+        let rev_a = wi_repo
+            .get_world_book_meta("BookA")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let rev_b = wi_repo
+            .get_world_book_meta("BookB")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+
+        let alias_gen1 = CompiledEntityAlias {
+            book_name: "BookA".to_string(),
+            uid: 1,
+            canonical_name: "曙光圣殿".to_string(),
+            alias_raw: "曙光圣殿".to_string(),
+            alias_norm: "曙光圣殿".to_string(),
+            alias_source: "comment".to_string(),
+        };
+        let alias_gen2 = CompiledEntityAlias {
+            book_name: "BookA".to_string(),
+            uid: 1,
+            canonical_name: "曙光圣殿·新".to_string(),
+            alias_raw: "曙光圣殿·新".to_string(),
+            alias_norm: "曙光圣殿新".to_string(),
+            alias_source: "comment".to_string(),
+        };
+        let edge_gen2 = CompiledDependencyEdge {
+            source_book: "BookA".to_string(),
+            source_uid: 1,
+            source_unit_id: "BookA#1#u00:core".to_string(),
+            target_book: "BookA".to_string(),
+            target_uid: 9,
+            relation: DependencyRelation::References,
+            confidence: 0.89,
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "曙光誓言".to_string(),
+        };
+
+        // Publish gen 1 for BookA with scope [BookA, BookB] and ZERO edges to BookB.
+        let gen1 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "BookA",
+                Some(rev_a),
+                Some(0),
+                vec![alias_gen1.clone()],
+                Vec::new(),
+                CompiledBookGraphState {
+                    book_name: "BookA".to_string(),
+                    book_revision: rev_a,
+                    graph_generation: 0,
+                    graph_fingerprint: "fp-a-1".to_string(),
+                    scope_books: vec!["BookB".to_string(), "BookA".to_string()],
+                    vector_linked_model_profile: String::new(),
+                    completed_at_ms: 1_700_000_001,
+                },
+            )
+            .await
+            .expect("publish BookA gen 1");
+        assert_eq!(gen1, 1);
+
+        // Publish gen 1 for BookB (only scoped to itself, zero edges).
+        let gen_b1 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "BookB",
+                Some(rev_b),
+                Some(0),
+                Vec::new(),
+                Vec::new(),
+                CompiledBookGraphState {
+                    book_name: "BookB".to_string(),
+                    book_revision: rev_b,
+                    graph_generation: 0,
+                    graph_fingerprint: "fp-b-1".to_string(),
+                    scope_books: vec!["BookB".to_string()],
+                    vector_linked_model_profile: String::new(),
+                    completed_at_ms: 1_700_000_002,
+                },
+            )
+            .await
+            .expect("publish BookB gen 1");
+        assert_eq!(gen_b1, 1);
+
+        // Querying co-scoped siblings referencing [BookB] returns [BookA] despite 0 edges.
+        assert_eq!(
+            compiler_repo
+                .list_books_with_graph_scope_referencing(&["BookB".to_string()])
+                .await
+                .unwrap(),
+            vec!["BookA".to_string()]
+        );
+
+        // Publish gen 2 at the EXACT SAME `book_revision` (`rev_a`).
+        let gen2 = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "BookA",
+                Some(rev_a),
+                Some(1),
+                vec![alias_gen2.clone()],
+                vec![edge_gen2.clone()],
+                CompiledBookGraphState {
+                    book_name: "BookA".to_string(),
+                    book_revision: rev_a,
+                    graph_generation: 0,
+                    graph_fingerprint: "fp-a-2".to_string(),
+                    scope_books: vec!["BookA".to_string(), "BookB".to_string()],
+                    vector_linked_model_profile: "bge-m3".to_string(),
+                    completed_at_ms: 1_700_000_003,
+                },
+            )
+            .await
+            .expect("publish BookA gen 2 at same book_revision");
+        assert_eq!(gen2, 2);
+
+        // Stale writer with `expected_graph_generation = Some(1)` at the EXACT SAME `book_revision`
+        // MUST fail with Conflict and keep gen 2's aliases, edges, and fingerprint 100% intact.
+        let conflict = compiler_repo
+            .replace_book_semantic_graph_with_state(
+                "BookA",
+                Some(rev_a),
+                Some(1),
+                vec![alias_gen1],
+                Vec::new(),
+                CompiledBookGraphState {
+                    book_name: "BookA".to_string(),
+                    book_revision: rev_a,
+                    graph_generation: 0,
+                    graph_fingerprint: "fp-stale-gen1".to_string(),
+                    scope_books: vec!["BookA".to_string()],
+                    vector_linked_model_profile: String::new(),
+                    completed_at_ms: 1_700_000_999,
+                },
+            )
+            .await
+            .expect_err("stale expected_graph_generation=Some(1) must conflict");
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+
+        assert_eq!(
+            compiler_repo
+                .list_compiled_entity_aliases(&["BookA".to_string()])
+                .await
+                .unwrap(),
+            vec![alias_gen2]
+        );
+        assert_eq!(
+            compiler_repo
+                .list_compiled_dependencies(&["BookA".to_string()])
+                .await
+                .unwrap(),
+            vec![edge_gen2]
+        );
+        let stored_a = compiler_repo
+            .list_book_graph_states(&["BookA".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(stored_a.len(), 1);
+        assert_eq!(stored_a[0].graph_generation, 2);
+        assert_eq!(stored_a[0].graph_fingerprint, "fp-a-2");
+        assert_eq!(
+            stored_a[0].scope_books,
+            vec!["BookA".to_string(), "BookB".to_string()]
+        );
+        assert!(stored_a[0].is_complete());
     }
 }

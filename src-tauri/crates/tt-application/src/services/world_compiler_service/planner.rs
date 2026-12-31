@@ -3,6 +3,7 @@
 
 mod admission;
 mod agent;
+mod closure;
 mod retrieval;
 mod signals;
 
@@ -210,6 +211,9 @@ pub struct WorldCompilerTurnTrace {
     pub agent_zero_hit_rescue: bool,
     pub agent_budget_capped: bool,
     pub unit_vector_hits_count: usize,
+    pub dependency_closure_hops: usize,
+    pub dependency_closure_entries_added: usize,
+    pub uncertain_dependency_edges_count: usize,
     pub background_vector_sync_queued: Vec<String>,
     pub local_stage_ms: u64,
     pub llm_stage_ms: u64,
@@ -1005,6 +1009,10 @@ pub(super) mod router_lookup_tests {
         units: Mutex<HashMap<String, CompiledUnit>>,
         triples: Mutex<Vec<CompiledTriple>>,
         manifests: Mutex<HashMap<String, CompiledBookManifest>>,
+        aliases: Mutex<Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>>,
+        dependencies: Mutex<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>>,
+        book_graph_states:
+            Mutex<HashMap<String, tt_domain::models::world_info::compiler::CompiledBookGraphState>>,
     }
 
     #[async_trait]
@@ -1141,7 +1149,161 @@ pub(super) mod router_lookup_tests {
                 .await
                 .retain(|t| t.book_name != book_name);
             self.manifests.lock().await.remove(book_name);
+            self.aliases
+                .lock()
+                .await
+                .retain(|a| a.book_name != book_name);
+            self.dependencies
+                .lock()
+                .await
+                .retain(|d| d.source_book != book_name);
+            self.book_graph_states.lock().await.remove(book_name);
             Ok(())
+        }
+        async fn replace_book_semantic_graph(
+            &self,
+            book_name: &str,
+            _expected_book_revision: Option<i64>,
+            aliases: Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>,
+            dependencies: Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>,
+        ) -> Result<(), DomainError> {
+            let mut stored_aliases = self.aliases.lock().await;
+            stored_aliases.retain(|a| a.book_name != book_name);
+            stored_aliases.extend(aliases);
+            drop(stored_aliases);
+
+            let mut stored_deps = self.dependencies.lock().await;
+            stored_deps.retain(|d| d.source_book != book_name);
+            stored_deps.extend(dependencies);
+            Ok(())
+        }
+        async fn replace_book_semantic_graph_with_state(
+            &self,
+            book_name: &str,
+            expected_book_revision: Option<i64>,
+            expected_graph_generation: Option<i64>,
+            aliases: Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>,
+            dependencies: Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>,
+            mut graph_state: tt_domain::models::world_info::compiler::CompiledBookGraphState,
+        ) -> Result<i64, DomainError> {
+            let states = self.book_graph_states.lock().await;
+            let current_gen = states
+                .get(book_name)
+                .map(|s| s.graph_generation)
+                .unwrap_or(0);
+            if let Some(expected_gen) = expected_graph_generation
+                && current_gen != expected_gen
+            {
+                return Err(DomainError::Conflict(format!(
+                    "graph_generation mismatch for `{book_name}`: expected {expected_gen}, actual {current_gen}"
+                )));
+            }
+            drop(states);
+            self.replace_book_semantic_graph(
+                book_name,
+                expected_book_revision,
+                aliases,
+                dependencies,
+            )
+            .await?;
+            let next_gen = current_gen + 1;
+            graph_state.graph_generation = next_gen;
+            self.book_graph_states
+                .lock()
+                .await
+                .insert(book_name.to_string(), graph_state);
+            Ok(next_gen)
+        }
+        async fn list_book_graph_states(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledBookGraphState>, DomainError>
+        {
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .book_graph_states
+                .lock()
+                .await
+                .values()
+                .filter(|s| allowed.contains(s.book_name.as_str()))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.book_name.cmp(&b.book_name));
+            Ok(out)
+        }
+        async fn list_compiled_entity_aliases(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>, DomainError>
+        {
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .aliases
+                .lock()
+                .await
+                .iter()
+                .filter(|a| allowed.contains(a.book_name.as_str()))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| {
+                a.book_name
+                    .cmp(&b.book_name)
+                    .then_with(|| a.uid.cmp(&b.uid))
+                    .then_with(|| a.alias_norm.cmp(&b.alias_norm))
+            });
+            Ok(out)
+        }
+        async fn list_compiled_dependencies(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>, DomainError>
+        {
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .dependencies
+                .lock()
+                .await
+                .iter()
+                .filter(|d| allowed.contains(d.source_book.as_str()))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| {
+                b.confidence
+                    .total_cmp(&a.confidence)
+                    .then_with(|| a.target_book.cmp(&b.target_book))
+                    .then_with(|| a.target_uid.cmp(&b.target_uid))
+            });
+            Ok(out)
+        }
+        async fn list_compiled_dependencies_for_sources(
+            &self,
+            source_keys: &[(String, i64)],
+            limit: usize,
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>, DomainError>
+        {
+            if source_keys.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            let allowed: HashSet<(&str, i64)> = source_keys
+                .iter()
+                .map(|(b, uid)| (b.as_str(), *uid))
+                .collect();
+            let mut out: Vec<_> = self
+                .dependencies
+                .lock()
+                .await
+                .iter()
+                .filter(|d| allowed.contains(&(d.source_book.as_str(), d.source_uid)))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| {
+                b.confidence
+                    .total_cmp(&a.confidence)
+                    .then_with(|| a.target_book.cmp(&b.target_book))
+                    .then_with(|| a.target_uid.cmp(&b.target_uid))
+            });
+            out.truncate(limit);
+            Ok(out)
         }
         async fn search_units_fts(
             &self,
@@ -1493,6 +1655,12 @@ pub(super) mod router_lookup_tests {
             )
             .await
             .expect("compile book succeeds");
+        // Clear compiled dependency graph so this test specifically exercises Router 1-hop FTS lookup
+        // rather than local dependency closure auto-admitting Entry B before the Router runs.
+        compiler_repo
+            .replace_book_semantic_graph(book, None, Vec::new(), Vec::new())
+            .await
+            .expect("clear semantic graph for router lookup isolation");
 
         // Also seed a compiled unit for disabled Entry C into the IR repo to prove that even if
         // stale/pre-existing IR rows match FTS, `state.ineligible_entries` strictly blocks C.
@@ -1511,7 +1679,7 @@ pub(super) mod router_lookup_tests {
                     input_fingerprint: "fp-3".to_string(),
                     ir_version: WORLD_IR_VERSION,
                     role_kind: EntrySemanticRole::DeclarativeEntity,
-                    audience: EntryAudience::Foreground,
+                    audience: EntryAudience::SystemOnly,
                     compiler_mode: CompilerSourceMode::LocalHeuristic,
                     core_card: "禁闭密档".to_string(),
                     disambiguation_hints: Vec::new(),
@@ -1816,6 +1984,12 @@ pub(super) mod router_lookup_tests {
             candidate_slate: Vec::new(),
             outgoing_triple_targets_by_entry: HashMap::new(),
             max_raw_vector_score: 0.0,
+            max_active_turn_raw_vector_score: 0.0,
+            compiled_aliases: Vec::new(),
+            closure_added_entries: HashSet::new(),
+            closure_truncated: false,
+            uncertain_dependency_hints: Vec::new(),
+            resolved_closure_mentions: HashMap::new(),
         };
 
         let mut plan = ReconstructionPlan {

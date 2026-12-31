@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::compiler::{
-    CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
+    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
+    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
 };
 
 /// Compact per-book freshness summary computed from `world_ir_entries(book_name, ir_version)`.
@@ -339,5 +340,98 @@ pub trait WorldCompilerRepository: Send + Sync {
             }
         }
         Ok(deduped)
+    }
+
+    // =========================================================================
+    // Storage v14 entity alias index & semantic dependency graph operations
+    // =========================================================================
+
+    /// Atomically replaces entity aliases and outbound semantic dependency edges for `book_name`
+    /// after verifying `world_books.revision == expected_book_revision`.
+    async fn replace_book_semantic_graph(
+        &self,
+        _book_name: &str,
+        _expected_book_revision: Option<i64>,
+        _aliases: Vec<CompiledEntityAlias>,
+        _dependencies: Vec<CompiledDependencyEdge>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Lists compiled entity aliases belonging to the requested unique books.
+    async fn list_compiled_entity_aliases(
+        &self,
+        _book_names: &[String],
+    ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists compiled outbound dependency edges whose `source_book` is in `book_names`.
+    async fn list_compiled_dependencies(
+        &self,
+        _book_names: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Loads up to `limit` compiled outbound dependency edges for the requested
+    /// `(source_book, source_uid)` keys, ordered by `confidence DESC, target_book ASC, target_uid ASC`.
+    async fn list_compiled_dependencies_for_sources(
+        &self,
+        _source_keys: &[(String, i64)],
+        _limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically verifies `expected_book_revision` and optional `expected_graph_generation`
+    /// (graph-level CAS), replaces a book's aliases and outgoing dependencies, and records
+    /// `graph_state` in `world_ir_book_graph_state` with a strictly monotonic `graph_generation`
+    /// within one transaction. Returns the newly published monotonic `graph_generation`.
+    async fn replace_book_semantic_graph_with_state(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        expected_graph_generation: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+        graph_state: CompiledBookGraphState,
+    ) -> Result<i64, DomainError> {
+        let _ = (expected_graph_generation, graph_state);
+        self.replace_book_semantic_graph(book_name, expected_book_revision, aliases, dependencies)
+            .await?;
+        Ok(1)
+    }
+
+    /// Lists persisted semantic-graph completion states for `book_names`.
+    async fn list_book_graph_states(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledBookGraphState>, DomainError> {
+        let _ = book_names;
+        Ok(Vec::new())
+    }
+
+    /// Lists book names whose persisted `world_ir_book_graph_state.scope_books` includes any book
+    /// in `referenced_books` (excluding books in `referenced_books` themselves), used so a
+    /// single-book compile adding new aliases can discover co-scoped sibling books even when no
+    /// prior dependency edge existed yet.
+    async fn list_books_with_graph_scope_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<String>, DomainError> {
+        let _ = referenced_books;
+        Ok(Vec::new())
+    }
+
+    /// Lists inbound compiled dependency edges targeting any book in `target_books`
+    /// (indexed via `idx_world_ir_dependencies_target`), used to invalidate/re-resolve
+    /// cross-book source dependencies when a target book changes.
+    async fn list_compiled_dependencies_for_targets(
+        &self,
+        target_books: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        let _ = target_books;
+        Ok(Vec::new())
     }
 }

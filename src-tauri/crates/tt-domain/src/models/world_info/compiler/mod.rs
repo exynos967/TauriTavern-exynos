@@ -7,6 +7,7 @@
 
 pub mod ambiguity;
 pub mod brief;
+pub mod dependency_graph;
 pub mod ir;
 pub mod local_compiler;
 pub mod ppr;
@@ -19,9 +20,16 @@ pub use ambiguity::{
     strip_acu_meta_comment,
 };
 pub use brief::{BriefItem, PlannedBriefSections, RenderedSceneBrief, render_scene_brief};
+pub use dependency_graph::{
+    CandidateDependencyMention, cjk_variant_similarity, extract_candidate_dependency_mentions,
+    extract_entry_entity_aliases, normalize_entity_token, resolve_dependency_edges_locally,
+    strip_classical_particles,
+};
 pub use ir::{
-    CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
-    CompilerSourceMode, EntryAudience, EntryExecutionPolicy, EntrySemanticRole, SourceSpan,
+    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
+    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
+    DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyRelation,
+    EdgeResolutionSource, EntryAudience, EntryExecutionPolicy, EntrySemanticRole, SourceSpan,
     TripleViewKind, UnitKind, WORLD_IR_VERSION,
 };
 pub use local_compiler::{

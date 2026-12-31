@@ -1726,6 +1726,8 @@ mod tests {
         units: Mutex<HashMap<String, CompiledUnit>>,
         triples: Mutex<Vec<CompiledTriple>>,
         manifests: Mutex<HashMap<String, CompiledBookManifest>>,
+        book_graph_states:
+            Mutex<HashMap<String, tt_domain::models::world_info::compiler::CompiledBookGraphState>>,
     }
 
     #[async_trait]
@@ -1887,7 +1889,51 @@ mod tests {
                 .await
                 .retain(|t| t.book_name != book_name);
             self.manifests.lock().await.remove(book_name);
+            self.book_graph_states.lock().await.remove(book_name);
             Ok(())
+        }
+        async fn replace_book_semantic_graph_with_state(
+            &self,
+            book_name: &str,
+            _expected_book_revision: Option<i64>,
+            expected_graph_generation: Option<i64>,
+            _aliases: Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>,
+            _dependencies: Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>,
+            mut graph_state: tt_domain::models::world_info::compiler::CompiledBookGraphState,
+        ) -> Result<i64, DomainError> {
+            let mut states = self.book_graph_states.lock().await;
+            let current_gen = states
+                .get(book_name)
+                .map(|s| s.graph_generation)
+                .unwrap_or(0);
+            if let Some(expected_gen) = expected_graph_generation
+                && current_gen != expected_gen
+            {
+                return Err(DomainError::Conflict(format!(
+                    "graph_generation mismatch for `{book_name}`: expected {expected_gen}, actual {current_gen}"
+                )));
+            }
+            let next_gen = current_gen + 1;
+            graph_state.graph_generation = next_gen;
+            states.insert(book_name.to_string(), graph_state);
+            Ok(next_gen)
+        }
+        async fn list_book_graph_states(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledBookGraphState>, DomainError>
+        {
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .book_graph_states
+                .lock()
+                .await
+                .values()
+                .filter(|s| allowed.contains(s.book_name.as_str()))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.book_name.cmp(&b.book_name));
+            Ok(out)
         }
         async fn search_units_fts(
             &self,

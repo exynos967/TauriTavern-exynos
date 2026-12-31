@@ -12,13 +12,14 @@ pub mod planner;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 
+use crate::errors::ApplicationError;
 use crate::services::embedding_service::{EmbeddingService, EmbeddingSourceContext};
 use tt_ports::repositories::vector_repository::{LocalEmbeddingModel, VectorRepository};
 use tt_ports::repositories::world_compiler_repository::WorldCompilerRepository;
@@ -42,13 +43,19 @@ struct UnitVectorSyncCacheEntry {
     verified_dimension: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct BackgroundVectorSyncSlot {
     generation: u64,
-    /// `None` = no follow-up pass requested.
+    /// `None` = no follow-up dimension pass requested.
     /// `Some(None)` = follow-up generic sync requested.
     /// `Some(Some(dim))` = follow-up targeted dimension sync requested.
     pending_target_dimension: Option<Option<usize>>,
+    in_flight_scope_books: BTreeSet<String>,
+    /// Latest explicitly requested canonical scope queued while this slot is in flight.
+    /// Replaces (never unions) prior scopes so contractions (`[A, B, C] -> [A, B]`) never
+    /// permanently retain unmounted historical books.
+    pending_scope_books: Option<BTreeSet<String>>,
+    rerun_requested: bool,
 }
 
 #[derive(Debug, Default)]
@@ -265,14 +272,16 @@ impl WorldCompilerService {
     }
 
     /// Enqueues deduplicated non-blocking background unit-level vector sync for the given
-    /// `(book_name, target_dimension)` entries under `local_model`.
+    /// `book_names` under `local_model` with active cross-book semantic scope `scope_books`.
     ///
-    /// Returns the list of newly queued book names (books already in flight are skipped
-    /// cleanly without spawning duplicate tasks). Safe even if called outside a Tokio runtime
-    /// (gracefully returns empty Vec with diagnostic when no handle exists).
+    /// Returns the list of newly queued book names (books already in flight coalesce pending
+    /// dimension escalations and scope changes cleanly without spawning duplicate tasks).
+    /// Safe even if called outside a Tokio runtime (gracefully returns empty Vec with diagnostic
+    /// when no handle exists).
     pub(super) fn schedule_background_unit_vector_sync(
         &self,
         book_names: &[String],
+        scope_books: &[String],
         local_model: LocalEmbeddingModel,
         target_dimension: Option<usize>,
         diagnostics: &mut Vec<String>,
@@ -287,10 +296,16 @@ impl WorldCompilerService {
         let scope_profile = EmbeddingSourceContext::local_default(local_model)
             .scope("")
             .profile;
+        let normalized_scope: BTreeSet<String> = scope_books
+            .iter()
+            .map(|b| b.trim())
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+            .collect();
 
         let mut seen_books = HashSet::<&str>::new();
         let mut newly_queued = Vec::<String>::new();
-        let mut to_spawn = Vec::<(String, u64)>::new();
+        let mut to_spawn = Vec::<(String, u64, Option<usize>, Vec<String>)>::new();
         let mut guard_entries = Vec::<((String, String), u64)>::new();
         {
             let mut registry = self
@@ -302,6 +317,9 @@ impl WorldCompilerService {
                 if book_name.is_empty() || !seen_books.insert(book_name) {
                     continue;
                 }
+                let mut book_scope = normalized_scope.clone();
+                book_scope.insert(book_name.to_string());
+
                 let key = (book_name.to_string(), scope_profile.clone());
                 if let Some(slot) = registry.slots.get_mut(&key) {
                     match target_dimension {
@@ -312,17 +330,30 @@ impl WorldCompilerService {
                             slot.pending_target_dimension.get_or_insert(None);
                         }
                     }
+                    if book_scope != slot.in_flight_scope_books {
+                        slot.rerun_requested = true;
+                    }
+                    slot.pending_scope_books = Some(book_scope);
                 } else {
                     let generation = registry.allocate_generation();
+                    let initial_scope_vec: Vec<String> = book_scope.iter().cloned().collect();
                     registry.slots.insert(
                         key.clone(),
                         BackgroundVectorSyncSlot {
                             generation,
                             pending_target_dimension: None,
+                            in_flight_scope_books: book_scope,
+                            pending_scope_books: None,
+                            rerun_requested: false,
                         },
                     );
                     newly_queued.push(book_name.to_string());
-                    to_spawn.push((book_name.to_string(), generation));
+                    to_spawn.push((
+                        book_name.to_string(),
+                        generation,
+                        target_dimension,
+                        initial_scope_vec,
+                    ));
                     guard_entries.push((key, generation));
                 }
             }
@@ -350,22 +381,28 @@ impl WorldCompilerService {
         let task_scope_profile = scope_profile;
         handle.spawn(async move {
             let _guard = guard;
-            for (book, generation) in to_spawn {
-                let key = (book.clone(), task_scope_profile.clone());
-                let mut current_dim = target_dimension;
-                loop {
+            let mut pending_work = to_spawn;
+            while !pending_work.is_empty() {
+                // Phase 1: Sync unit vectors across every book in this wave so multi-book
+                // batches populate all sibling vector indices before semantic vector linking runs.
+                let mut sync_clean_flags = Vec::<bool>::with_capacity(pending_work.len());
+                for (book, _, current_dim, _) in &pending_work {
                     let mut bg_diags = Vec::new();
-                    match service
+                    let sync_clean = match service
                         .sync_unit_vectors_for_books_with_mode(
-                            std::slice::from_ref(&book),
+                            std::slice::from_ref(book),
                             local_model,
-                            current_dim,
+                            *current_dim,
                             true,
                             &mut bg_diags,
                         )
                         .await
                     {
                         Ok(_) => {
+                            let had_abort_or_degrade = bg_diags.iter().any(|d| {
+                                d.contains("background_sync_aborted_stale")
+                                    || d.contains("unit_vector_sync_degraded")
+                            });
                             if !bg_diags.is_empty() {
                                 warn!(
                                     book = %book,
@@ -374,6 +411,7 @@ impl WorldCompilerService {
                                     "world_compiler: background unit-vector sync completed with diagnostics"
                                 );
                             }
+                            !had_abort_or_degrade
                         }
                         Err(err) => {
                             warn!(
@@ -382,33 +420,161 @@ impl WorldCompilerService {
                                 error = %sanitize_error_for_log(&err),
                                 "world_compiler: background unit-vector sync failed"
                             );
+                            false
                         }
-                    }
+                    };
+                    sync_clean_flags.push(sync_clean);
+                }
 
-                    let next_dim = {
-                        let mut registry = service
+                // Phase 2: Complete full-scope semantic vector linking (and finalize any
+                // co-scoped siblings whose profile was left deferred while waiting on this book's
+                // unit vectors) while still holding the in-flight slots.
+                for ((book, generation, _, run_scope_books), sync_clean) in
+                    pending_work.iter().zip(sync_clean_flags)
+                {
+                    let key = (book.clone(), task_scope_profile.clone());
+                    let has_pending_followup = {
+                        let registry = service
                             .background_vector_syncs
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match registry.slots.get_mut(&key) {
-                            Some(slot) if slot.generation == generation => {
-                                if let Some(pending) = slot.pending_target_dimension.take() {
-                                    Some(pending)
-                                } else {
-                                    registry.slots.remove(&key);
-                                    None
+                        registry.slots.get(&key).is_some_and(|slot| {
+                            slot.generation == *generation
+                                && (slot.pending_target_dimension.is_some() || slot.rerun_requested)
+                        })
+                    };
+                    if !sync_clean || has_pending_followup {
+                        continue;
+                    }
+
+                    // Follow `book`'s own authoritative persisted `scope_books` (written by
+                    // foreground `compile_books` / Step 0) rather than forcing a potentially
+                    // stale `run_scope_books` snapshot back onto the book.
+                    service
+                        .run_background_semantic_vector_linking_with_cas_retry(
+                            book,
+                            &[],
+                            local_model,
+                        )
+                        .await;
+
+                    let has_pending_followup_after_link = {
+                        let registry = service
+                            .background_vector_syncs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        registry.slots.get(&key).is_some_and(|slot| {
+                            slot.generation == *generation
+                                && (slot.pending_target_dimension.is_some() || slot.rerun_requested)
+                        })
+                    };
+                    if has_pending_followup_after_link {
+                        continue;
+                    }
+
+                    let mut sibling_set = BTreeSet::<String>::new();
+                    for scoped in run_scope_books {
+                        let trimmed = scoped.trim();
+                        if !trimmed.is_empty() && trimmed != book.as_str() {
+                            sibling_set.insert(trimmed.to_string());
+                        }
+                    }
+                    match service
+                        .world_compiler_repository
+                        .list_books_with_graph_scope_referencing(std::slice::from_ref(book))
+                        .await
+                    {
+                        Ok(referencing_books) => {
+                            for sibling in referencing_books {
+                                let trimmed = sibling.trim();
+                                if !trimmed.is_empty() && trimmed != book.as_str() {
+                                    sibling_set.insert(trimmed.to_string());
                                 }
                             }
-                            _ => None,
                         }
-                    };
+                        Err(err) => {
+                            warn!(
+                                book = %book,
+                                error = %sanitize_error_for_log(&ApplicationError::from(err)),
+                                "world_compiler: failed to list co-scoped sibling books for background vector linking"
+                            );
+                        }
+                    }
 
-                    if let Some(next_target_dim) = next_dim {
-                        current_dim = next_target_dim;
-                    } else {
-                        break;
+                    if !sibling_set.is_empty() {
+                        let sibling_books: Vec<String> = sibling_set.into_iter().collect();
+                        match service
+                            .world_compiler_repository
+                            .list_book_graph_states(&sibling_books)
+                            .await
+                        {
+                            Ok(sibling_states) => {
+                                for state in sibling_states {
+                                    if !state.is_complete() {
+                                        continue;
+                                    }
+                                    // Sibling finalization only helps books whose OWN authoritative
+                                    // persisted `scope_books` still includes `book` and whose
+                                    // `vector_linked_model_profile` is still incomplete/deferred.
+                                    // Never widen or revert a sibling's contracted scope using this
+                                    // task's potentially stale `run_scope_books`.
+                                    let sibling_still_references_book =
+                                        state.scope_books.iter().any(|s| s == book);
+                                    let profile_mismatch =
+                                        state.vector_linked_model_profile != task_scope_profile;
+                                    if sibling_still_references_book && profile_mismatch {
+                                        service
+                                            .run_background_semantic_vector_linking_with_cas_retry(
+                                                &state.book_name,
+                                                &[],
+                                                local_model,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    book = %book,
+                                    error = %sanitize_error_for_log(&ApplicationError::from(err)),
+                                    "world_compiler: failed to load sibling graph states for background vector linking"
+                                );
+                            }
+                        }
                     }
                 }
+
+                // Phase 3: Drain any queued dimension escalations or scope changes; otherwise
+                // release the book's slot.
+                let mut next_work = Vec::<(String, u64, Option<usize>, Vec<String>)>::new();
+                {
+                    let mut registry = service
+                        .background_vector_syncs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (book, generation, _, _) in pending_work {
+                        let key = (book.clone(), task_scope_profile.clone());
+                        match registry.slots.get_mut(&key) {
+                            Some(slot) if slot.generation == generation => {
+                                let pending_dim = slot.pending_target_dimension.take();
+                                let pending_rerun = std::mem::take(&mut slot.rerun_requested);
+                                if let Some(pending_scope) = slot.pending_scope_books.take() {
+                                    slot.in_flight_scope_books = pending_scope;
+                                }
+                                if pending_dim.is_some() || pending_rerun {
+                                    let next_dim = pending_dim.flatten();
+                                    let next_scope: Vec<String> =
+                                        slot.in_flight_scope_books.iter().cloned().collect();
+                                    next_work.push((book, generation, next_dim, next_scope));
+                                } else {
+                                    registry.slots.remove(&key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                pending_work = next_work;
             }
         });
 
@@ -417,6 +583,69 @@ impl WorldCompilerService {
             newly_queued.join(", ")
         ));
         newly_queued
+    }
+
+    async fn run_background_semantic_vector_linking_with_cas_retry(
+        &self,
+        book_name: &str,
+        scope_books: &[String],
+        local_model: LocalEmbeddingModel,
+    ) {
+        let cas_marker = format!("semantic_graph_background_cas_conflict[{book_name}]");
+        let scope_profile = EmbeddingSourceContext::local_default(local_model)
+            .scope("")
+            .profile;
+        for attempt in 0..2 {
+            let mut link_diags = Vec::new();
+            match self
+                .complete_background_semantic_vector_linking_for_book(
+                    book_name,
+                    scope_books,
+                    local_model,
+                    &mut link_diags,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let had_cas_conflict = link_diags.iter().any(|d| d.contains(&cas_marker));
+                    if !link_diags.is_empty() {
+                        warn!(
+                            book = %book_name,
+                            attempt,
+                            diagnostics = ?link_diags,
+                            "world_compiler: background semantic vector linking completed with diagnostics"
+                        );
+                    }
+                    if !had_cas_conflict {
+                        break;
+                    }
+                    let has_pending_followup = {
+                        let registry = self
+                            .background_vector_syncs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        registry
+                            .slots
+                            .get(&(book_name.to_string(), scope_profile.clone()))
+                            .is_some_and(|slot| {
+                                slot.pending_target_dimension.is_some() || slot.rerun_requested
+                            })
+                    };
+                    if has_pending_followup {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        book = %book_name,
+                        attempt,
+                        error = %sanitize_error_for_log(&err),
+                        "world_compiler: background semantic vector linking failed"
+                    );
+                    break;
+                }
+            }
+        }
     }
 
     /// Returns `true` while any background unit-level vector sync task is still running.

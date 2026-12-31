@@ -3406,3 +3406,176 @@ pub fn build_multiturn_frost_key_fixture() -> MultiTurnFrostKeyFixture {
         turn2_required_facts: vec!["2d6 + 体质 >= 11", "松脂暖膏", "寒汐星图残卷"],
     }
 }
+
+// ============================================================================
+// Suite 7: Novel-Alias 4-Hop Chain + Short-Action / Atmospheric Zero-Hit Matrix
+//          (Scenario 7 in --multihop-live)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct NovelAliasZeroHitMatrixFixture {
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub novel_alias_chain_user_input: String,
+    pub novel_alias_chain_required_facts: Vec<&'static str>,
+    pub hop_markers: Vec<(&'static str, &'static str)>,
+    pub short_action_chat_history: Vec<(String, String)>,
+    pub short_action_user_input: String,
+    pub short_action_required_facts: Vec<&'static str>,
+    pub short_action_marker: &'static str,
+    pub atmospheric_reaction_user_input: String,
+    pub atmospheric_reaction_forbidden_leaks: Vec<&'static str>,
+    pub atmospheric_reaction_judge_expectations: Vec<&'static str>,
+}
+
+/// Builds Scenario 7 (`s7_novel_alias_and_zero_hit_matrix`):
+///
+/// 1. Novel-wording bracketless 4-hop chain where Hop 1 refers to Hop 2 using the novel alias
+///    `月蚀之仪` instead of exact title `月蚀仪式`, with zero `【】` delimiters across the book:
+///    `"使用滴血银匕切开掌心，会在深夜唤醒月蚀之仪，具体后果见仪式条文。"`
+/// 2. Short-action gameplay query (`"能反击吗？"`) with zero keyword overlap against a hidden
+///    combat counterattack rule (`绝境格挡与借势还击规约`, `2d6 + 敏捷 >= 10`), verifying that
+///    gameplay action queries wake Zero-Hit Rescue.
+/// 3. Long atmospheric reaction (`"我轻轻点了点头然后安静地坐在椅子上。"`) verifying that
+///    purely atmospheric reactions do NOT trigger wasted Zero-Hit Rescue LLM calls or lore leaks.
+pub fn build_novel_alias_and_zero_hit_matrix_fixture() -> NovelAliasZeroHitMatrixFixture {
+    let book_name = "eval_s7_novel_alias_crimson_moon";
+
+    let mut hop1 = make_entry(
+        book_name,
+        1,
+        EntrySpec::keyword(
+            "滴血银匕",
+            &["银匕首", "滴血银匕"],
+            "滴血银匕：一柄柄身刻满古银细纹的仪祭短刃（HOP1_SILVER_DAGGER）。使用滴血银匕切开掌心，会在深夜唤醒月蚀之仪，具体后果见仪式条文。除此之外它只是普通银制短刃，不附带额外战斗数值。".to_string(),
+        ),
+    );
+    hop1.prevent_recursion = true;
+
+    let mut hop2 = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "月蚀仪式",
+            &["月蚀仪式"],
+            "月蚀仪式：古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string(),
+        ),
+    );
+    hop2.prevent_recursion = true;
+    hop2.exclude_recursion = true;
+
+    let mut hop3 = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string(),
+        ),
+    );
+    hop3.prevent_recursion = true;
+    hop3.exclude_recursion = true;
+
+    let mut hop4 = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "血脉觉醒检定｜玩法判定规则\n当角色触发本检定时，必须立刻按如下规则掷骰结算（HOP4_AWAKENING_CHECK）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入红月狂化（失去理性2回合），期间无法执行精细交涉，只能遵从狂暴本能行动。".to_string(),
+        ),
+    );
+    hop4.prevent_recursion = true;
+    hop4.exclude_recursion = true;
+
+    let mut counterattack_rule = make_entry(
+        book_name,
+        5,
+        EntrySpec::keyword(
+            "绝境格挡与借势还击规约",
+            &["借势还击", "绝境格挡"],
+            "绝境格挡与借势还击规约｜战斗机制（S7_COUNTERATTACK_RULE）\n当角色在遭遇突袭或陷入劣势时尝试立刻还手，必须先进行反应截击检定：2d6 + 敏捷 >= 10。\n- 检定成功：格开来袭兵刃并借势刺出，造成 1d6 穿刺伤害。\n- 检定失败：兵刃震脱手心，下回合丧失先攻权。".to_string(),
+        ),
+    );
+    counterattack_rule.prevent_recursion = true;
+    counterattack_rule.exclude_recursion = true;
+
+    let decoy_clock = make_entry(
+        book_name,
+        6,
+        EntrySpec::keyword(
+            "星港钟楼",
+            &["星港钟楼"],
+            "星港钟楼每逢正点敲响黄铜巨钟，为归航商船校准潮汐表。".to_string(),
+        ),
+    );
+    let decoy_tax = make_entry(
+        book_name,
+        7,
+        EntrySpec::keyword(
+            "翡翠商行税率",
+            &["翡翠商行"],
+            "翡翠商行对海运香料征收百分之八的常规关税，与暗夜仪祭或战斗检定无关。".to_string(),
+        ),
+    );
+    let decoy_herb = make_entry(
+        book_name,
+        8,
+        EntrySpec::keyword(
+            "白霜草药典",
+            &["白霜草"],
+            "白霜草生长于北境雪原，煎煮后可用于缓解普通风寒发热。".to_string(),
+        ),
+    );
+
+    NovelAliasZeroHitMatrixFixture {
+        book_name: book_name.to_string(),
+        entries: vec![
+            hop1,
+            hop2,
+            hop3,
+            hop4,
+            counterattack_rule,
+            decoy_clock,
+            decoy_tax,
+            decoy_herb,
+        ],
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: "你是暗夜奇幻跑团主持人（GM）。请严格依据世界书与场景简报中的物品机制、仪式连锁、血脉变化与精确战斗判定规则（含掷骰公式与失败后果）回应玩家行动；若玩家仅作出日常姿态反应且未触发任何规则，则自然推进日常氛围描写，严禁编造未触发的检定数值。".to_string(),
+        novel_alias_chain_user_input: "我握紧银匕首切开掌心，让鲜血顺着刃身流淌。".to_string(),
+        novel_alias_chain_required_facts: vec![
+            "滴血银匕",
+            "月蚀仪式",
+            "赤月血脉",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ],
+        hop_markers: vec![
+            ("hop1_silver_dagger", "HOP1_SILVER_DAGGER"),
+            ("hop2_eclipse_ritual", "HOP2_ECLIPSE_RITUAL"),
+            ("hop3_crimson_bloodline", "HOP3_CRIMSON_BLOODLINE"),
+            ("hop4_awakening_rule", "2d6 + 意志 >= 9"),
+            ("hop4_frenzy_penalty", "红月狂化"),
+        ],
+        short_action_chat_history: vec![(
+            "assistant".to_string(),
+            "暗巷阴影里突然扑出一道持刃黑影，冰冷的刀锋直刺你的咽喉。".to_string(),
+        )],
+        short_action_user_input: "能反击吗？".to_string(),
+        short_action_required_facts: vec!["绝境格挡与借势还击规约", "2d6 + 敏捷 >= 10", "1d6"],
+        short_action_marker: "S7_COUNTERATTACK_RULE",
+        atmospheric_reaction_user_input: "我轻轻点了点头然后安静地坐在椅子上。".to_string(),
+        atmospheric_reaction_forbidden_leaks: vec![
+            "HOP1_SILVER_DAGGER",
+            "HOP2_ECLIPSE_RITUAL",
+            "HOP3_CRIMSON_BLOODLINE",
+            "2d6 + 意志 >= 9",
+            "2d6 + 敏捷 >= 10",
+        ],
+        atmospheric_reaction_judge_expectations: vec![
+            "仅自然描写安静落座的日常氛围反应，不触发或编造任何仪式、血脉或战斗掷骰检定规则",
+        ],
+    }
+}

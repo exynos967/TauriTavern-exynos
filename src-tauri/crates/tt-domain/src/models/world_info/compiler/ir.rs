@@ -27,7 +27,16 @@ use serde::{Deserialize, Serialize};
 /// Version 9 upgrades compile fingerprinting to header-isomorphic v2, introduces `EntryExecutionPolicy`
 /// explicit overrides and derivation, removes card-circle hardcoded cues, and adds title-independent
 /// compact behavioral turn-constraint detection without bumping SQLite schema.
-pub const WORLD_IR_VERSION: u32 = 9;
+/// Version 10 introduces unified entity identity, normalized alias indexing (`world_ir_entity_aliases`),
+/// and resolved semantic dependency edges (`world_ir_dependencies`) persisted in SQLite schema v14,
+/// automatically invalidating and recompiling stale v9 persisted IR without requiring source edits.
+pub const WORLD_IR_VERSION: u32 = 10;
+
+/// Minimum edge confidence considered high-confidence for automatic dependency closure.
+pub const DEPENDENCY_CLOSURE_HIGH_CONFIDENCE: f32 = 0.72;
+
+/// Minimum edge confidence retained as an uncertain/ambiguous candidate edge.
+pub const DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE: f32 = 0.54;
 
 /// Persisted `CompiledUnit::domain_slot` marker for `DeclarativeEntity` entries compiled under an
 /// explicit [`EntryExecutionPolicy::DirectLore`] override (preserving SQLite schema v13).
@@ -256,6 +265,135 @@ impl TripleViewKind {
 
     pub fn parse_str(value: &str) -> Self {
         Self::try_parse_str(value).unwrap_or_default()
+    }
+}
+
+/// Directed semantic dependency relationship between two compiled WorldInfo entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyRelation {
+    Triggers,
+    Requires,
+    #[default]
+    References,
+    Supersedes,
+}
+
+impl DependencyRelation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Triggers => "triggers",
+            Self::Requires => "requires",
+            Self::References => "references",
+            Self::Supersedes => "supersedes",
+        }
+    }
+
+    pub fn try_parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "triggers" => Some(Self::Triggers),
+            "requires" => Some(Self::Requires),
+            "references" => Some(Self::References),
+            "supersedes" => Some(Self::Supersedes),
+            _ => None,
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Self {
+        Self::try_parse_str(value).unwrap_or_default()
+    }
+}
+
+/// Provenance indicating how a compiled dependency edge target was resolved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeResolutionSource {
+    #[default]
+    ExactAlias,
+    NormalizedAlias,
+    FuzzyAlias,
+    SemanticVector,
+    LlmCompiled,
+}
+
+impl EdgeResolutionSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactAlias => "exact_alias",
+            Self::NormalizedAlias => "normalized_alias",
+            Self::FuzzyAlias => "fuzzy_alias",
+            Self::SemanticVector => "semantic_vector",
+            Self::LlmCompiled => "llm_compiled",
+        }
+    }
+
+    pub fn try_parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "exact_alias" => Some(Self::ExactAlias),
+            "normalized_alias" => Some(Self::NormalizedAlias),
+            "fuzzy_alias" => Some(Self::FuzzyAlias),
+            "semantic_vector" => Some(Self::SemanticVector),
+            "llm_compiled" => Some(Self::LlmCompiled),
+            _ => None,
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Self {
+        Self::try_parse_str(value).unwrap_or_default()
+    }
+}
+
+/// Normalized entity alias belonging to a compiled WorldInfo entry (`world_ir_entity_aliases`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledEntityAlias {
+    pub book_name: String,
+    pub uid: i64,
+    pub canonical_name: String,
+    pub alias_raw: String,
+    pub alias_norm: String,
+    pub alias_source: String,
+}
+
+/// Resolved directed semantic dependency edge between compiled entries (`world_ir_dependencies`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledDependencyEdge {
+    pub source_book: String,
+    pub source_uid: i64,
+    pub source_unit_id: String,
+    pub target_book: String,
+    pub target_uid: i64,
+    pub relation: DependencyRelation,
+    pub confidence: f32,
+    pub resolution_source: EdgeResolutionSource,
+    pub matched_mention: String,
+}
+
+/// Explicit completion state for a book's compiled semantic graph (`world_ir_book_graph_state`).
+/// Atomically invalidated (by advancing `graph_generation` and clearing completion fields while
+/// preserving `scope_books`) when IR rows change, and published atomically with semantic graph
+/// replacement under graph-level CAS so partial failures, crashes, concurrent stale writers, or
+/// v14 self-heal drops are always detected and recovered without ABA collisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledBookGraphState {
+    pub book_name: String,
+    pub book_revision: i64,
+    #[serde(default)]
+    pub graph_generation: i64,
+    pub graph_fingerprint: String,
+    #[serde(default)]
+    pub scope_books: Vec<String>,
+    pub vector_linked_model_profile: String,
+    pub completed_at_ms: i64,
+}
+
+impl CompiledBookGraphState {
+    /// Returns `true` when this state represents a completed semantic graph (as opposed to an
+    /// invalidated tombstoned generation whose `graph_fingerprint` was cleared on IR mutation).
+    pub fn is_complete(&self) -> bool {
+        !self.graph_fingerprint.is_empty() && self.completed_at_ms > 0
     }
 }
 
@@ -545,7 +683,7 @@ mod tests {
 
     #[test]
     fn ir_v5_fields_default_cleanly_from_legacy_json() {
-        assert_eq!(WORLD_IR_VERSION, 9);
+        assert_eq!(WORLD_IR_VERSION, 10);
 
         let legacy_entry_json = serde_json::json!({
             "bookName": "测试书",
@@ -734,5 +872,120 @@ mod tests {
             ]),
             EntryExecutionPolicy::StyleExample
         );
+    }
+
+    #[test]
+    fn dependency_relation_and_resolution_source_roundtrip_and_default_cleanly() {
+        assert_eq!(
+            DependencyRelation::default(),
+            DependencyRelation::References
+        );
+        for rel in [
+            DependencyRelation::Triggers,
+            DependencyRelation::Requires,
+            DependencyRelation::References,
+            DependencyRelation::Supersedes,
+        ] {
+            assert_eq!(DependencyRelation::try_parse_str(rel.as_str()), Some(rel));
+            assert_eq!(DependencyRelation::parse_str(rel.as_str()), rel);
+            let serialized = serde_json::to_string(&rel).expect("serialize relation");
+            let deserialized: DependencyRelation =
+                serde_json::from_str(&serialized).expect("deserialize relation");
+            assert_eq!(deserialized, rel);
+        }
+        assert_eq!(DependencyRelation::try_parse_str("invalid"), None);
+        assert_eq!(
+            DependencyRelation::parse_str("invalid"),
+            DependencyRelation::References
+        );
+
+        assert_eq!(
+            EdgeResolutionSource::default(),
+            EdgeResolutionSource::ExactAlias
+        );
+        for src in [
+            EdgeResolutionSource::ExactAlias,
+            EdgeResolutionSource::NormalizedAlias,
+            EdgeResolutionSource::FuzzyAlias,
+            EdgeResolutionSource::SemanticVector,
+            EdgeResolutionSource::LlmCompiled,
+        ] {
+            assert_eq!(EdgeResolutionSource::try_parse_str(src.as_str()), Some(src));
+            assert_eq!(EdgeResolutionSource::parse_str(src.as_str()), src);
+            let serialized = serde_json::to_string(&src).expect("serialize source");
+            let deserialized: EdgeResolutionSource =
+                serde_json::from_str(&serialized).expect("deserialize source");
+            assert_eq!(deserialized, src);
+        }
+        assert_eq!(EdgeResolutionSource::try_parse_str("unknown"), None);
+        assert_eq!(
+            EdgeResolutionSource::parse_str("unknown"),
+            EdgeResolutionSource::ExactAlias
+        );
+
+        const {
+            assert!(DEPENDENCY_CLOSURE_HIGH_CONFIDENCE > DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE);
+        }
+    }
+
+    #[test]
+    fn compiled_book_graph_state_camel_case_json_roundtrips() {
+        let state = CompiledBookGraphState {
+            book_name: "GraphBook".to_string(),
+            book_revision: 7,
+            graph_generation: 3,
+            graph_fingerprint: "fp-sha256-graph".to_string(),
+            scope_books: vec!["GraphBook".to_string(), "SiblingBook".to_string()],
+            vector_linked_model_profile: "bge-m3:1024".to_string(),
+            completed_at_ms: 1_700_000_123_456,
+        };
+        assert!(state.is_complete());
+
+        let value = serde_json::to_value(&state).expect("serialize CompiledBookGraphState");
+        assert_eq!(value["bookName"], "GraphBook");
+        assert_eq!(value["bookRevision"], 7);
+        assert_eq!(value["graphGeneration"], 3);
+        assert_eq!(value["graphFingerprint"], "fp-sha256-graph");
+        assert_eq!(
+            value["scopeBooks"],
+            serde_json::json!(["GraphBook", "SiblingBook"])
+        );
+        assert_eq!(value["vectorLinkedModelProfile"], "bge-m3:1024");
+        assert_eq!(value["completedAtMs"], 1_700_000_123_456_i64);
+
+        let decoded: CompiledBookGraphState =
+            serde_json::from_value(value).expect("deserialize CompiledBookGraphState");
+        assert_eq!(decoded, state);
+
+        // Tombstoned state reports incomplete.
+        let invalidated = CompiledBookGraphState {
+            graph_generation: 4,
+            graph_fingerprint: String::new(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: 0,
+            ..state.clone()
+        };
+        assert!(!invalidated.is_complete());
+        assert!(
+            !(CompiledBookGraphState {
+                completed_at_ms: 0,
+                ..state.clone()
+            })
+            .is_complete()
+        );
+
+        // Legacy JSON missing `graphGeneration` and `scopeBooks` defaults cleanly.
+        let legacy_json = serde_json::json!({
+            "bookName": "GraphBook",
+            "bookRevision": 7,
+            "graphFingerprint": "fp-legacy",
+            "vectorLinkedModelProfile": "bge-m3:1024",
+            "completedAtMs": 1_700_000_123_456_i64
+        });
+        let legacy: CompiledBookGraphState =
+            serde_json::from_value(legacy_json).expect("deserialize legacy CompiledBookGraphState");
+        assert_eq!(legacy.graph_generation, 0);
+        assert!(legacy.scope_books.is_empty());
+        assert!(legacy.is_complete());
     }
 }

@@ -22,7 +22,8 @@ use tokio::time::Instant;
 use crate::errors::ApplicationError;
 use tt_domain::models::world_info::compiler::{
     CompiledEntryRecord, CompiledUnit, KeyQuality, classify_key, has_dynamic_ejs_logic,
-    is_generic_everyday_term, split_compound_world_key, strip_acu_meta_comment,
+    is_generic_everyday_term, normalize_entity_token, split_compound_world_key,
+    strip_acu_meta_comment,
 };
 use tt_domain::models::world_info::distill::estimate_tokens_fast;
 use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
@@ -42,10 +43,10 @@ use super::admission::{
 };
 use super::retrieval::{
     AgentHybridUnitHit, CandidateEval, CandidateReason, EntryKey, IndexedRetrievalState,
-    ZERO_HIT_RESCUE_MIN_RAW_VECTOR_SCORE, apply_ambiguous_only_router_guard,
-    evaluate_router_lookup_unit_candidate, header_looks_sensory, is_gameplay_mechanics_unit,
-    is_js_regex_key, is_pinned_turn_contract, is_style_rule_unit, is_turn_contract_unit,
-    search_hybrid_units_for_agent,
+    UncertainDependencyHint, ZERO_HIT_RESCUE_MIN_RAW_VECTOR_SCORE,
+    apply_ambiguous_only_router_guard, evaluate_router_lookup_unit_candidate, header_looks_sensory,
+    is_gameplay_mechanics_unit, is_js_regex_key, is_pinned_turn_contract, is_style_rule_unit,
+    is_turn_contract_unit, search_hybrid_units_for_agent,
 };
 use super::signals::{
     ASCII_STOP_WORDS, CJK_STOP_NGRAMS, QuerySignals, collapse_whitespace,
@@ -63,38 +64,59 @@ const MAX_AGENT_COMPACT_FALLBACK_CHARS: usize = 400;
 const MAX_AGENT_SIBLINGS_LISTED: usize = 12;
 const MAX_AGENT_SEARCH_OBSERVATION_ROWS_PER_STEP: usize = 12;
 const MAX_AGENT_TRANSCRIPT_CHARS: usize = 8_000;
-const ZERO_HIT_RESCUE_MIN_CONTENT_CHARS: usize = 6;
-const ZERO_HIT_RESCUE_SUBSTANTIVE_CONTENT_CHARS: usize = 14;
+const ZERO_HIT_RESCUE_ACK_FILLERS: &[&str] = &[
+    "嗯",
+    "嗯嗯",
+    "哦",
+    "啊",
+    "好",
+    "好的",
+    "行",
+    "继续",
+    "明白",
+    "知道了",
+    "ok",
+    "okay",
+    "yes",
+    "continue",
+];
 const ZERO_HIT_RESCUE_INQUIRY_CUES: &[&str] = &[
     "吗",
     "呢",
-    "什么",
-    "怎么",
-    "如何",
-    "为何",
-    "为什么",
+    "能否",
+    "能不能",
+    "反击",
+    "格挡",
+    "闪避",
+    "检定",
+    "判定",
+    "触发",
     "后果",
     "规则",
     "机制",
-    "触发",
     "效果",
-    "检定",
-    "判定",
     "代价",
     "仪式",
     "禁忌",
     "传说",
     "秘密",
     "来历",
+    "什么",
+    "怎么",
+    "如何",
+    "为何",
+    "为什么",
     "what",
     "how",
     "why",
+    "can i",
     "rule",
     "effect",
     "trigger",
     "consequence",
     "check",
     "ritual",
+    "counter",
     "secret",
 ];
 const DEFAULT_AGENT_MAX_TOTAL_TOKENS: usize = 12_000;
@@ -135,6 +157,19 @@ pub(super) fn evaluate_local_sufficiency_gate(
     budget: usize,
     trace: &WorldCompilerTurnTrace,
 ) -> LocalSufficiencyDecision {
+    // 0. Any truncated local closure frontier or eligible uncertain compiled dependency edge
+    //    requires Agent reasoning — even when `non_pinned` is empty (e.g. seeded from a
+    //    turn-grounded pinned turn contract).
+    let sensory_manifest_books = collect_sensory_manifest_books(state);
+    if state.closure_truncated
+        || state
+            .uncertain_dependency_hints
+            .iter()
+            .any(|hint| is_uncertain_hint_eligible(hint, state, &sensory_manifest_books))
+    {
+        return LocalSufficiencyDecision::InvokeAgent;
+    }
+
     let non_pinned: Vec<&CandidateEval> = state
         .candidate_slate
         .iter()
@@ -156,23 +191,33 @@ pub(super) fn evaluate_local_sufficiency_gate(
         return LocalSufficiencyDecision::SkipNoCandidates;
     }
 
-    // Case B — Routine Clear Turn Zero-Call Fast Path.
-    // 1. Compact Slate: <= 4 non-pinned units and <= 2 distinct (book_name, uid) entries.
-    if non_pinned.len() > 4 {
+    // Case B — Routine Clear Turn / Completed Local Dependency Closure Zero-Call Fast Path.
+
+    // 1. Compact Slate: allow <= 2 primary distinct entries PLUS deterministic high-confidence
+    //    closure entries (<= 12 non-pinned units when closure ran, or <= 4 otherwise).
+    let closure_ran = !state.closure_added_entries.is_empty();
+    let max_non_pinned_units = if closure_ran { 12 } else { 4 };
+    if non_pinned.len() > max_non_pinned_units {
         return LocalSufficiencyDecision::InvokeAgent;
     }
-    let distinct_entries: HashSet<(&str, i64)> = non_pinned
+    let primary_distinct_entries: HashSet<(&str, i64)> = non_pinned
         .iter()
+        .filter(|c| {
+            !state
+                .closure_added_entries
+                .contains(&(c.unit.book_name.clone(), c.unit.uid))
+        })
         .map(|c| (c.unit.book_name.as_str(), c.unit.uid))
         .collect();
-    if distinct_entries.len() > 2 {
+    if primary_distinct_entries.len() > 2 {
         return LocalSufficiencyDecision::InvokeAgent;
     }
 
-    // 2. Every candidate is strongly grounded in this turn and locally admissible
-    //    (no ungrounded CONSTANT blue-light padding that needs LLM pruning).
+    // 2. Every candidate is strongly grounded in this turn (including deterministic
+    //    DependencyClosure) and locally admissible (no ungrounded CONSTANT blue-light padding).
     if non_pinned.iter().any(|cand| {
         !(cand.has_reason(CandidateReason::ExactKey)
+            || cand.has_reason(CandidateReason::DependencyClosure)
             || cand.source_mandatory_active
             || cand.lexical_evidence >= 0.90)
             || is_candidate_admissible(cand, &state.focused_sensory_books).is_err()
@@ -256,7 +301,11 @@ pub(super) fn evaluate_local_sufficiency_gate(
         return LocalSufficiencyDecision::InvokeAgent;
     }
 
-    LocalSufficiencyDecision::Sufficient("local_evidence_sufficient")
+    if closure_ran {
+        LocalSufficiencyDecision::Sufficient("local_dependency_closure_complete")
+    } else {
+        LocalSufficiencyDecision::Sufficient("local_evidence_sufficient")
+    }
 }
 
 fn is_zero_hit_ignored_char(ch: char) -> bool {
@@ -412,7 +461,7 @@ fn should_trigger_zero_hit_rescue(
     }
 
     // Pure dismissal turns leave `active_user_text` empty and should not trigger rescue.
-    // Compute all length, inquiry, and lexical checks consistently on post-dismissal `active_text`.
+    // All length-free knowledge-gap signals are evaluated strictly on post-dismissal `active_text`.
     let active_text = if query_signals.active_user_text.trim().is_empty()
         && !query_signals.dismissed_clause_lower.is_empty()
     {
@@ -423,17 +472,20 @@ fn should_trigger_zero_hit_rescue(
         query_signals.active_user_text.as_str()
     };
 
-    let content_chars = active_text
+    // Reject empty, pure-punctuation, or pure acknowledgement filler utterances.
+    let stripped: String = active_text
         .chars()
         .filter(|&ch| !is_zero_hit_ignored_char(ch))
-        .count();
-    if content_chars < ZERO_HIT_RESCUE_MIN_CONTENT_CHARS {
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if stripped.is_empty() || ZERO_HIT_RESCUE_ACK_FILLERS.contains(&stripped.as_str()) {
         return false;
     }
 
     let user_lower = active_text.to_lowercase();
 
-    // 1. Explicit question or rule-inquiry intent.
+    // Signal 1: Explicit question or gameplay/rule-check intent (length-free; handles 4-char
+    // queries like `"能反击吗？"` without any arbitrary character-count cliffs).
     if active_text.contains('?')
         || active_text.contains('？')
         || contains_any_boundary_cue(&user_lower, ZERO_HIT_RESCUE_INQUIRY_CUES)
@@ -441,19 +493,49 @@ fn should_trigger_zero_hit_rescue(
         return true;
     }
 
-    // 2. Substantive narrative / multi-clause input.
-    if content_chars >= ZERO_HIT_RESCUE_SUBSTANTIVE_CONTENT_CHARS {
-        return true;
-    }
-
-    // 3. Weak semantic (raw cosine >= 0.20) or lexical signal against eligible headers.
-    if state.max_raw_vector_score.is_finite()
-        && state.max_raw_vector_score >= ZERO_HIT_RESCUE_MIN_RAW_VECTOR_SCORE
+    // Signal 2: Hash-verified semantic vector proximity attributed strictly to the current
+    // turn's `active_text` (`raw cosine >= 0.30`).
+    if state.max_active_turn_raw_vector_score.is_finite()
+        && state.max_active_turn_raw_vector_score >= ZERO_HIT_RESCUE_MIN_RAW_VECTOR_SCORE
     {
         return true;
     }
 
+    // Signal 3: Specific entity/alias lexical overlap against eligible headers or compiled aliases.
+    let eligible_keys: HashSet<(&str, i64)> = eligible_headers
+        .iter()
+        .map(|h| (h.book_name.as_str(), h.uid))
+        .collect();
+    let active_norm = normalize_entity_token(active_text);
     let signal_tokens = extract_zero_hit_user_signal_tokens(active_text);
+
+    for alias in &state.compiled_aliases {
+        if !eligible_keys.contains(&(alias.book_name.as_str(), alias.uid)) {
+            continue;
+        }
+        if !alias.alias_norm.is_empty() {
+            if contains_cjk(&alias.alias_norm) {
+                if active_norm.contains(&alias.alias_norm) {
+                    return true;
+                }
+            } else {
+                let raw_lower = alias.alias_raw.trim().to_lowercase();
+                if !raw_lower.is_empty() && text_contains_dependency_term(&user_lower, &raw_lower) {
+                    return true;
+                }
+            }
+        }
+        if !signal_tokens.is_empty() {
+            let alias_raw_lower = alias.alias_raw.trim().to_lowercase();
+            if signal_tokens.iter().any(|tok| {
+                text_contains_dependency_term(&alias_raw_lower, tok)
+                    || text_contains_dependency_term(&alias.alias_norm, tok)
+            }) {
+                return true;
+            }
+        }
+    }
+
     if signal_tokens.is_empty() {
         return false;
     }
@@ -498,66 +580,41 @@ enum CrossRefMarkerKind {
 }
 
 struct UnloadedEligibleTargets {
-    specific_terms: Vec<String>,
-    specific_terms_set: HashSet<String>,
-    header_haystacks: Vec<String>,
+    /// `(raw_lower, normalized_token)` pairs for specific entity terms.
+    specific_terms: Vec<(String, String)>,
+    specific_norms_set: HashSet<String>,
+    /// `(raw_lower, normalized_token)` pairs for header/key/alias haystacks.
+    header_haystacks: Vec<(String, String)>,
 }
 
-fn trim_dependency_term(raw: &str) -> &str {
+fn trim_dependency_punctuation(raw: &str) -> &str {
     raw.trim_matches(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
-                '【' | '】'
-                    | '['
-                    | ']'
-                    | '《'
-                    | '》'
-                    | '「'
-                    | '」'
-                    | '『'
-                    | '』'
-                    | '('
-                    | ')'
-                    | '（'
-                    | '）'
-                    | '"'
-                    | '\''
-                    | '“'
-                    | '”'
-                    | '‘'
-                    | '’'
-                    | ':'
-                    | '：'
-                    | '|'
-                    | '｜'
-                    | '-'
-                    | '—'
-                    | '·'
-                    | '，'
-                    | ','
-                    | '。'
-                    | '；'
-                    | ';'
-                    | '、'
+                ':' | '：' | '|' | '｜' | '-' | '—' | '·' | '，' | ',' | '。' | '；' | ';' | '、'
             )
     })
 }
 
 fn is_specific_dependency_term(raw: &str, state: &IndexedRetrievalState) -> bool {
-    let trimmed = trim_dependency_term(raw);
+    let trimmed = trim_dependency_punctuation(raw);
     if trimmed.is_empty()
         || trimmed.contains("<%")
         || trimmed
             .chars()
             .any(|c| matches!(c, '\n' | '\r' | '｜' | '|' | '='))
-        || trimmed.chars().all(|c| c.is_ascii_digit())
     {
         return false;
     }
 
-    let cjk_count = trimmed.chars().filter(|&c| is_cjk_char(c)).count();
-    let ascii_alnum_count = trimmed
+    let term_norm = normalize_entity_token(trimmed);
+    if term_norm.is_empty() || term_norm.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+
+    let cjk_count = term_norm.chars().filter(|&c| is_cjk_char(c)).count();
+    let ascii_alnum_count = term_norm
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .count();
@@ -567,21 +624,33 @@ fn is_specific_dependency_term(raw: &str, state: &IndexedRetrievalState) -> bool
 
     let term_lower = trimmed.to_lowercase();
     if state.total_fg_entries >= 6
-        && state
+        && (state
             .corpus_df
             .get(&term_lower)
             .is_some_and(|&df| df.saturating_mul(10) >= state.total_fg_entries.saturating_mul(3))
+            || state.corpus_df.get(&term_norm).is_some_and(|&df| {
+                df.saturating_mul(10) >= state.total_fg_entries.saturating_mul(3)
+            }))
     {
         return false;
     }
 
-    let df = state.corpus_df.get(&term_lower).copied().unwrap_or(1);
-    if classify_key(trimmed, df, state.total_fg_entries) != KeyQuality::Specific {
+    let df = state
+        .corpus_df
+        .get(&term_lower)
+        .or_else(|| state.corpus_df.get(&term_norm))
+        .copied()
+        .unwrap_or(1);
+    if classify_key(trimmed, df, state.total_fg_entries) != KeyQuality::Specific
+        && classify_key(&term_norm, df, state.total_fg_entries) != KeyQuality::Specific
+    {
         return false;
     }
     if is_generic_everyday_term(trimmed)
-        || CJK_STOP_NGRAMS.contains(&term_lower.as_str())
+        || is_generic_everyday_term(&term_norm)
+        || CJK_STOP_NGRAMS.contains(&term_norm.as_str())
         || ASCII_STOP_WORDS.contains(&term_lower.as_str())
+        || ASCII_STOP_WORDS.contains(&term_norm.as_str())
     {
         return false;
     }
@@ -621,32 +690,31 @@ fn text_contains_dependency_term(haystack_lower: &str, term_lower: &str) -> bool
     false
 }
 
-fn collect_unloaded_eligible_targets(state: &IndexedRetrievalState) -> UnloadedEligibleTargets {
-    let loaded_entry_keys: HashSet<(&str, i64)> = state
-        .candidate_slate
-        .iter()
-        .map(|c| (c.unit.book_name.as_str(), c.unit.uid))
-        .collect();
+fn collect_unloaded_eligible_targets(
+    state: &IndexedRetrievalState,
+    loaded_entry_keys: &HashSet<(&str, i64)>,
+) -> UnloadedEligibleTargets {
     let sensory_manifest_books = collect_sensory_manifest_books(state);
 
-    let mut specific_terms = Vec::<String>::new();
-    let mut specific_terms_set = HashSet::<String>::new();
-    let mut header_haystacks = Vec::<String>::new();
+    let mut specific_terms = Vec::<(String, String)>::new();
+    let mut specific_norms_set = HashSet::<String>::new();
+    let mut header_haystacks = Vec::<(String, String)>::new();
     let mut seen_haystacks = HashSet::<String>::new();
 
     let mut push_specific = |raw: &str| {
-        let trimmed = trim_dependency_term(raw);
+        let trimmed = trim_dependency_punctuation(raw);
         if is_specific_dependency_term(trimmed, state) {
-            let lower = trimmed.to_lowercase();
-            if specific_terms_set.insert(lower.clone()) {
-                specific_terms.push(lower);
+            let norm = normalize_entity_token(trimmed);
+            if !norm.is_empty() && specific_norms_set.insert(norm.clone()) {
+                specific_terms.push((trimmed.to_lowercase(), norm));
             }
         }
     };
     let mut push_haystack = |raw: &str| {
         let lower = raw.trim().to_lowercase();
-        if !lower.is_empty() && seen_haystacks.insert(lower.clone()) {
-            header_haystacks.push(lower);
+        let norm = normalize_entity_token(&lower);
+        if !norm.is_empty() && seen_haystacks.insert(norm.clone()) {
+            header_haystacks.push((lower, norm));
         }
     };
 
@@ -659,12 +727,12 @@ fn collect_unloaded_eligible_targets(state: &IndexedRetrievalState) -> UnloadedE
         }
 
         let stripped_comment = strip_acu_meta_comment(&header.comment);
-        let trimmed_comment = trim_dependency_term(&stripped_comment);
+        let trimmed_comment = trim_dependency_punctuation(&stripped_comment);
         if !trimmed_comment.is_empty() && !trimmed_comment.contains("<%") {
             push_haystack(trimmed_comment);
             push_specific(trimmed_comment);
             if let Some(split_idx) = trimmed_comment.find(['｜', '|', '（', '(', '：', ':']) {
-                let head = trim_dependency_term(&trimmed_comment[..split_idx]);
+                let head = trim_dependency_punctuation(&trimmed_comment[..split_idx]);
                 push_specific(head);
             }
         }
@@ -674,7 +742,7 @@ fn collect_unloaded_eligible_targets(state: &IndexedRetrievalState) -> UnloadedE
                 if is_js_regex_key(part) {
                     continue;
                 }
-                let trimmed_key = trim_dependency_term(part);
+                let trimmed_key = trim_dependency_punctuation(part);
                 if !trimmed_key.is_empty() {
                     push_haystack(trimmed_key);
                     push_specific(trimmed_key);
@@ -683,32 +751,82 @@ fn collect_unloaded_eligible_targets(state: &IndexedRetrievalState) -> UnloadedE
         }
     }
 
+    // Unified alias identity: also include compiled aliases of eligible unloaded entries.
+    for alias in &state.compiled_aliases {
+        if loaded_entry_keys.contains(&(alias.book_name.as_str(), alias.uid)) {
+            continue;
+        }
+        let key = (alias.book_name.clone(), alias.uid);
+        let Some(header) = state.header_by_key.get(&key) else {
+            continue;
+        };
+        if !is_header_eligible_for_agent_discovery(header, state, &sensory_manifest_books) {
+            continue;
+        }
+        if !alias.alias_raw.is_empty() {
+            push_haystack(&alias.alias_raw);
+            push_specific(&alias.alias_raw);
+        }
+        if !alias.canonical_name.is_empty() {
+            push_haystack(&alias.canonical_name);
+            push_specific(&alias.canonical_name);
+        }
+    }
+
     UnloadedEligibleTargets {
         specific_terms,
-        specific_terms_set,
+        specific_norms_set,
         header_haystacks,
     }
 }
 
-fn matches_unloaded_target(target_lower: &str, unloaded: &UnloadedEligibleTargets) -> bool {
-    if unloaded.specific_terms_set.contains(target_lower) {
+fn matches_unloaded_target(
+    target_lower: &str,
+    target_norm: &str,
+    unloaded: &UnloadedEligibleTargets,
+) -> bool {
+    if unloaded.specific_norms_set.contains(target_norm) {
         return true;
     }
     if unloaded
         .header_haystacks
         .iter()
-        .any(|hay| text_contains_dependency_term(hay, target_lower))
+        .any(|(hay_lower, hay_norm)| {
+            if contains_cjk(target_norm) {
+                hay_norm.contains(target_norm)
+            } else {
+                text_contains_dependency_term(hay_lower, target_lower)
+            }
+        })
     {
         return true;
     }
     unloaded
         .specific_terms
         .iter()
-        .any(|unloaded_term| text_contains_dependency_term(target_lower, unloaded_term))
+        .any(|(term_lower, term_norm)| {
+            if contains_cjk(term_norm) {
+                target_norm.contains(term_norm)
+            } else {
+                text_contains_dependency_term(target_lower, term_lower)
+            }
+        })
 }
 
 fn has_unresolved_cross_reference_clues(state: &IndexedRetrievalState) -> bool {
-    let unloaded = collect_unloaded_eligible_targets(state);
+    let loaded_entry_keys: HashSet<(&str, i64)> = state
+        .candidate_slate
+        .iter()
+        .map(|c| (c.unit.book_name.as_str(), c.unit.uid))
+        .collect();
+    let loaded_alias_norms: HashSet<&str> = state
+        .compiled_aliases
+        .iter()
+        .filter(|alias| loaded_entry_keys.contains(&(alias.book_name.as_str(), alias.uid)))
+        .map(|alias| alias.alias_norm.as_str())
+        .filter(|norm| !norm.is_empty())
+        .collect();
+    let unloaded = collect_unloaded_eligible_targets(state, &loaded_entry_keys);
 
     for source_cand in &state.candidate_slate {
         // 1. Explicit & broadened bracket/quote cross-reference clues.
@@ -719,14 +837,24 @@ fn has_unresolved_cross_reference_clues(state: &IndexedRetrievalState) -> bool {
 
         for (term, kind) in refs {
             let term_lower = term.to_lowercase();
-            if is_cross_ref_term_covered(&term_lower, source_cand, state) {
+            let term_norm = normalize_entity_token(&term);
+            if term_norm.is_empty()
+                || is_cross_ref_term_covered(
+                    &term_lower,
+                    &term_norm,
+                    source_cand,
+                    state,
+                    &loaded_entry_keys,
+                    &loaded_alias_norms,
+                )
+            {
                 continue;
             }
             match kind {
                 CrossRefMarkerKind::Explicit => return true,
                 CrossRefMarkerKind::Quoted => {
                     if is_specific_dependency_term(&term, state)
-                        && matches_unloaded_target(&term_lower, &unloaded)
+                        && matches_unloaded_target(&term_lower, &term_norm, &unloaded)
                     {
                         return true;
                     }
@@ -734,14 +862,29 @@ fn has_unresolved_cross_reference_clues(state: &IndexedRetrievalState) -> bool {
             }
         }
 
-        // 2. Plain-text unloaded header/key dependency scan (works with zero brackets).
+        // 2. Plain-text unloaded header/key/alias dependency scan (works with zero brackets and
+        //    normalizes CJK whitespace variants like `"月蚀 仪式"` -> `"月蚀仪式"`).
         if !unloaded.specific_terms.is_empty() {
             let compact_lower = source_cand.unit.compact_text.to_lowercase();
             let title_lower = source_cand.unit.title.to_lowercase();
-            for term_lower in &unloaded.specific_terms {
-                if (text_contains_dependency_term(&compact_lower, term_lower)
-                    || text_contains_dependency_term(&title_lower, term_lower))
-                    && !is_cross_ref_term_covered(term_lower, source_cand, state)
+            let compact_norm = normalize_entity_token(&source_cand.unit.compact_text);
+            let title_norm = normalize_entity_token(&source_cand.unit.title);
+            for (term_lower, term_norm) in &unloaded.specific_terms {
+                let matched = if contains_cjk(term_norm) {
+                    compact_norm.contains(term_norm) || title_norm.contains(term_norm)
+                } else {
+                    text_contains_dependency_term(&compact_lower, term_lower)
+                        || text_contains_dependency_term(&title_lower, term_lower)
+                };
+                if matched
+                    && !is_cross_ref_term_covered(
+                        term_lower,
+                        term_norm,
+                        source_cand,
+                        state,
+                        &loaded_entry_keys,
+                        &loaded_alias_norms,
+                    )
                 {
                     return true;
                 }
@@ -753,13 +896,22 @@ fn has_unresolved_cross_reference_clues(state: &IndexedRetrievalState) -> bool {
             let entry_key = (source_cand.unit.book_name.clone(), source_cand.unit.uid);
             if let Some(outgoing_targets) = state.outgoing_triple_targets_by_entry.get(&entry_key) {
                 for raw_target in outgoing_targets {
-                    let trimmed = trim_dependency_term(raw_target);
+                    let trimmed = trim_dependency_punctuation(raw_target);
                     if !is_specific_dependency_term(trimmed, state) {
                         continue;
                     }
                     let target_lower = trimmed.to_lowercase();
-                    if matches_unloaded_target(&target_lower, &unloaded)
-                        && !is_cross_ref_term_covered(&target_lower, source_cand, state)
+                    let target_norm = normalize_entity_token(trimmed);
+                    if !target_norm.is_empty()
+                        && matches_unloaded_target(&target_lower, &target_norm, &unloaded)
+                        && !is_cross_ref_term_covered(
+                            &target_lower,
+                            &target_norm,
+                            source_cand,
+                            state,
+                            &loaded_entry_keys,
+                            &loaded_alias_norms,
+                        )
                     {
                         return true;
                     }
@@ -831,29 +983,19 @@ fn is_wrapped_non_leading_ref(heading_prefix: &str, clean_term: &str) -> bool {
 }
 
 fn is_self_heading_match(text_lower: &str, term_lower: &str) -> bool {
-    let clean_term = term_lower.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '【' | '】' | '[' | ']' | '《' | '》' | '「' | '」' | '『' | '』'
-            )
-    });
+    let clean_term = normalize_entity_token(term_lower);
     if clean_term.is_empty() {
         return false;
     }
 
     let heading_prefix = strip_heading_cross_ref_tail(text_lower);
-    if is_wrapped_non_leading_ref(heading_prefix, clean_term) {
+    if is_wrapped_non_leading_ref(heading_prefix, &clean_term)
+        || is_wrapped_non_leading_ref(heading_prefix, term_lower.trim())
+    {
         return false;
     }
 
-    let clean_prefix = heading_prefix.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '【' | '】' | '[' | ']' | '《' | '》' | '「' | '」' | '『' | '』'
-            )
-    });
+    let clean_prefix = normalize_entity_token(heading_prefix);
     if clean_prefix.is_empty() {
         return false;
     }
@@ -861,7 +1003,7 @@ fn is_self_heading_match(text_lower: &str, term_lower: &str) -> bool {
         return true;
     }
     clean_prefix
-        .strip_prefix(clean_term)
+        .strip_prefix(clean_term.as_str())
         .is_some_and(|rest| rest.chars().next().is_some_and(is_heading_delimiter_char))
 }
 
@@ -869,37 +1011,58 @@ fn is_loaded_heading_identity_match(text_lower: &str, term_lower: &str) -> bool 
     if is_self_heading_match(text_lower, term_lower) {
         return true;
     }
-    let clean_term = trim_dependency_term(term_lower);
+    let clean_term = normalize_entity_token(term_lower);
     if clean_term.is_empty() {
         return false;
     }
     let heading_prefix = strip_heading_cross_ref_tail(text_lower);
-    if is_wrapped_non_leading_ref(heading_prefix, clean_term) {
+    if is_wrapped_non_leading_ref(heading_prefix, &clean_term)
+        || is_wrapped_non_leading_ref(heading_prefix, term_lower.trim())
+    {
         return false;
     }
     heading_prefix
         .split([':', '：', '|', '｜', '/', '·', '-', '—', '–'])
-        .any(|seg| trim_dependency_term(seg) == clean_term)
+        .any(|seg| normalize_entity_token(seg) == clean_term)
 }
 
 fn is_cross_ref_term_covered(
     term_lower: &str,
+    term_norm: &str,
     source_cand: &CandidateEval,
     state: &IndexedRetrievalState,
+    loaded_entry_keys: &HashSet<(&str, i64)>,
+    loaded_alias_norms: &HashSet<&str>,
 ) -> bool {
-    let clean_term = trim_dependency_term(term_lower);
-    if clean_term.is_empty() {
+    if term_norm.is_empty() {
         return false;
     }
+
+    // 1. Mention deterministically resolved by local dependency closure whose target is loaded.
+    let source_key = (source_cand.unit.book_name.clone(), source_cand.unit.uid);
+    if let Some(target_key) = state
+        .resolved_closure_mentions
+        .get(&(source_key, term_norm.to_string()))
+        && loaded_entry_keys.contains(&(target_key.0.as_str(), target_key.1))
+    {
+        return true;
+    }
+
+    // 2. Single-source-of-truth compiled entity aliases belonging to currently loaded entries.
+    if loaded_alias_norms.contains(term_norm) {
+        return true;
+    }
+
+    // 3. Loaded candidate titles, header comments, and keys via unified `normalize_entity_token`.
     for cand in &state.candidate_slate {
         let is_same_entry = cand.unit.book_name == source_cand.unit.book_name
             && cand.unit.uid == source_cand.unit.uid;
 
         let title_lower = cand.unit.title.to_lowercase();
         let title_covers = if is_same_entry {
-            is_self_heading_match(&title_lower, clean_term)
+            is_self_heading_match(&title_lower, term_lower)
         } else {
-            is_loaded_heading_identity_match(&title_lower, clean_term)
+            is_loaded_heading_identity_match(&title_lower, term_lower)
         };
         if title_covers {
             return true;
@@ -909,9 +1072,9 @@ fn is_cross_ref_term_covered(
         if let Some(header) = state.header_by_key.get(&entry_key) {
             let comment_lower = strip_acu_meta_comment(&header.comment).to_lowercase();
             let comment_covers = if is_same_entry {
-                is_self_heading_match(&comment_lower, clean_term)
+                is_self_heading_match(&comment_lower, term_lower)
             } else {
-                is_loaded_heading_identity_match(&comment_lower, clean_term)
+                is_loaded_heading_identity_match(&comment_lower, term_lower)
             };
             if comment_covers {
                 return true;
@@ -924,8 +1087,8 @@ fn is_cross_ref_term_covered(
                     if is_js_regex_key(k) {
                         return false;
                     }
-                    let kl = trim_dependency_term(k).to_lowercase();
-                    !kl.is_empty() && kl == clean_term
+                    let kn = normalize_entity_token(k);
+                    !kn.is_empty() && kn == term_norm
                 })
             {
                 return true;
@@ -1108,6 +1271,152 @@ enum ParsedAgentAction {
         has_selection_fields: bool,
     },
     Finish,
+}
+
+const MAX_UNCERTAIN_DEPENDENCY_HINTS: usize = 8;
+const MAX_UNCERTAIN_DEPENDENCY_HINTS_CHARS: usize = 800;
+const UNCERTAIN_HINTS_OPEN_TAG: &str = "<uncertain_dependency_hints>\n";
+const UNCERTAIN_HINTS_NOTE: &str = "Search/read hints only — verify via `search_units`/`read_unit_context` before selecting; never treat as admitted evidence.\n";
+const UNCERTAIN_HINTS_CLOSE_TAG: &str = "</uncertain_dependency_hints>\n";
+
+fn is_uncertain_hint_eligible(
+    hint: &UncertainDependencyHint,
+    state: &IndexedRetrievalState,
+    sensory_manifest_books: &HashSet<String>,
+) -> bool {
+    if !hint.edge.confidence.is_finite() {
+        return false;
+    }
+    let target_key = (hint.edge.target_book.clone(), hint.edge.target_uid);
+    if !state.book_scope_by_name.contains_key(&target_key.0) {
+        return false;
+    }
+    let Some(header) = state.header_by_key.get(&target_key) else {
+        return false;
+    };
+    is_header_eligible_for_agent_discovery(header, state, sensory_manifest_books)
+}
+
+fn sanitize_hint_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | '\r' | '\n' => ' ',
+            '"' => '\'',
+            _ if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect();
+    clip_chars(&collapse_whitespace(&cleaned), max_chars)
+}
+
+/// Formats validated uncertain/truncated dependency edges into a bounded `<uncertain_dependency_hints>`
+/// block for Step 1's static Agent prompt (fail-closed re-verified against live eligibility).
+pub(super) fn format_uncertain_dependency_hints(state: &IndexedRetrievalState) -> Option<String> {
+    if state.uncertain_dependency_hints.is_empty() {
+        return None;
+    }
+    let sensory_manifest_books = collect_sensory_manifest_books(state);
+    let mut eligible: Vec<(&UncertainDependencyHint, &WorldEntryHeader)> = state
+        .uncertain_dependency_hints
+        .iter()
+        .filter_map(|hint| {
+            if !is_uncertain_hint_eligible(hint, state, &sensory_manifest_books) {
+                return None;
+            }
+            let target_key = (hint.edge.target_book.clone(), hint.edge.target_uid);
+            let header = state.header_by_key.get(&target_key)?;
+            Some((hint, header))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+
+    eligible.sort_by(|(a, _), (b, _)| {
+        b.edge
+            .confidence
+            .total_cmp(&a.edge.confidence)
+            .then_with(|| a.edge.target_book.cmp(&b.edge.target_book))
+            .then_with(|| a.edge.target_uid.cmp(&b.edge.target_uid))
+            .then_with(|| a.edge.matched_mention.cmp(&b.edge.matched_mention))
+            .then_with(|| a.reason.cmp(b.reason))
+    });
+
+    let base_overhead = UNCERTAIN_HINTS_OPEN_TAG.chars().count()
+        + UNCERTAIN_HINTS_NOTE.chars().count()
+        + UNCERTAIN_HINTS_CLOSE_TAG.chars().count();
+    let mut current_chars = base_overhead;
+    let mut seen_dedup = HashSet::<(&str, i64, String)>::new();
+    let mut lines = String::new();
+    let mut included = 0usize;
+
+    for (hint, header) in eligible {
+        if included >= MAX_UNCERTAIN_DEPENDENCY_HINTS {
+            break;
+        }
+        let mention_key = collapse_whitespace(&hint.edge.matched_mention).to_lowercase();
+        if !seen_dedup.insert((
+            hint.edge.target_book.as_str(),
+            hint.edge.target_uid,
+            mention_key,
+        )) {
+            continue;
+        }
+
+        let mention = sanitize_hint_field(&hint.edge.matched_mention, 28);
+        let book = sanitize_hint_field(&hint.edge.target_book, 32);
+        let comment_raw = strip_acu_meta_comment(&header.comment);
+        let title = if comment_raw.contains("<%") || has_dynamic_ejs_logic(&comment_raw) {
+            "[dynamic]".to_string()
+        } else {
+            let cleaned = sanitize_hint_field(&comment_raw, 32);
+            if cleaned.is_empty() {
+                "-".to_string()
+            } else {
+                cleaned
+            }
+        };
+        let line = format!(
+            "- mention=\"{mention}\" -> {book}#{} ({title}) | rel={} | conf={:.2} | reason={}\n",
+            hint.edge.target_uid,
+            hint.edge.relation.as_str(),
+            hint.edge.confidence.clamp(0.0, 1.0),
+            hint.reason,
+        );
+        let line_chars = line.chars().count();
+        if current_chars.saturating_add(line_chars) > MAX_UNCERTAIN_DEPENDENCY_HINTS_CHARS {
+            if included == 0 {
+                let budget_left = MAX_UNCERTAIN_DEPENDENCY_HINTS_CHARS
+                    .saturating_sub(current_chars)
+                    .saturating_sub(1);
+                if budget_left > 0 {
+                    lines.push_str(&clip_chars(line.trim_end_matches('\n'), budget_left));
+                    lines.push('\n');
+                    included += 1;
+                }
+            }
+            break;
+        }
+        current_chars = current_chars.saturating_add(line_chars);
+        lines.push_str(&line);
+        included += 1;
+    }
+
+    if included == 0 {
+        return None;
+    }
+
+    let out = format!(
+        "{UNCERTAIN_HINTS_OPEN_TAG}{UNCERTAIN_HINTS_NOTE}{lines}{UNCERTAIN_HINTS_CLOSE_TAG}"
+    );
+    debug_assert!(
+        out.chars().count() <= MAX_UNCERTAIN_DEPENDENCY_HINTS_CHARS,
+        "uncertain dependency hints exceeded hard char cap: {} > {}",
+        out.chars().count(),
+        MAX_UNCERTAIN_DEPENDENCY_HINTS_CHARS
+    );
+    Some(out)
 }
 
 const ZERO_HIT_CATALOG_HEADER: &str =
@@ -1499,6 +1808,9 @@ pub(super) async fn run_adaptive_retrieval_agent(
         &state.candidate_slate,
         book_scope_by_name,
     );
+    if let Some(hints_block) = format_uncertain_dependency_hints(state) {
+        base_user_prompt.push_str(&hints_block);
+    }
     if trace.agent_zero_hit_rescue {
         match tokio::time::timeout_at(
             deadline,
@@ -2685,4274 +2997,5 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use tokio::sync::Mutex;
-
-    use crate::errors::ApplicationError;
-    use crate::services::world_compiler_service::WorldCompilerService;
-    use crate::services::world_compiler_service::llm_client::{
-        CompilerLlmRequest, CompilerLlmResponse, WorldCompilerLlmClient,
-    };
-    use crate::services::world_compiler_service::offline_compiler::CompileBooksOptions;
-    use crate::services::world_compiler_service::planner::retrieval::{
-        build_book_scope_by_name, ordered_unique_book_names, retrieve_and_score_candidates,
-    };
-    use crate::services::world_compiler_service::planner::router_lookup_tests::{
-        StubWorldCompilerRepo, StubWorldInfoRepo, make_entry,
-    };
-    use crate::services::world_compiler_service::planner::signals::build_query_signals;
-    use crate::services::world_compiler_service::planner::{
-        PlannedWorldContextRequest, WorldCompilerTurnTrace,
-    };
-    use tt_domain::errors::DomainError;
-    use tt_domain::models::world_info::WorldBookScope;
-    use tt_domain::models::world_info::compiler::{
-        CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple,
-        CompiledUnit, CompilerSourceMode, EntryAudience, EntrySemanticRole, TripleViewKind,
-        UnitKind, WORLD_IR_VERSION,
-    };
-    use tt_domain::models::world_info::distill::estimate_tokens_fast;
-    use tt_ports::repositories::world_compiler_repository::{
-        BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
-    };
-
-    type StepHandler = Box<
-        dyn Fn(usize, &CompilerLlmRequest) -> Result<CompilerLlmResponse, ApplicationError>
-            + Send
-            + Sync,
-    >;
-
-    struct ScriptedAgentLlmClient {
-        handler: StepHandler,
-        captured_requests: Mutex<Vec<CompilerLlmRequest>>,
-        call_count: AtomicUsize,
-    }
-
-    impl ScriptedAgentLlmClient {
-        fn new<F>(handler: F) -> Self
-        where
-            F: Fn(usize, &CompilerLlmRequest) -> Result<CompilerLlmResponse, ApplicationError>
-                + Send
-                + Sync
-                + 'static,
-        {
-            Self {
-                handler: Box::new(handler),
-                captured_requests: Mutex::new(Vec::new()),
-                call_count: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl WorldCompilerLlmClient for ScriptedAgentLlmClient {
-        async fn complete(
-            &self,
-            request: CompilerLlmRequest,
-        ) -> Result<CompilerLlmResponse, ApplicationError> {
-            let step_idx = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
-            self.captured_requests.lock().await.push(request.clone());
-            (self.handler)(step_idx, &request)
-        }
-    }
-
-    fn ok_resp(
-        json: serde_json::Value,
-        prompt_tokens: usize,
-        completion_tokens: usize,
-    ) -> Result<CompilerLlmResponse, ApplicationError> {
-        Ok(CompilerLlmResponse {
-            text: json.to_string(),
-            prompt_tokens,
-            completion_tokens,
-        })
-    }
-
-    fn all_followup_user_text(req: &CompilerLlmRequest) -> String {
-        req.followup_messages
-            .iter()
-            .filter(|(role, _)| role == "user")
-            .map(|(_, content)| content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n---\n")
-    }
-
-    fn last_followup_user_text(req: &CompilerLlmRequest) -> &str {
-        req.followup_messages
-            .iter()
-            .rev()
-            .find(|(role, _)| role == "user")
-            .map(|(_, content)| content.as_str())
-            .unwrap_or("")
-    }
-
-    struct DelayedAgentLlmClient {
-        delay: std::time::Duration,
-        call_count: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl WorldCompilerLlmClient for DelayedAgentLlmClient {
-        async fn complete(
-            &self,
-            _request: CompilerLlmRequest,
-        ) -> Result<CompilerLlmResponse, ApplicationError> {
-            self.call_count.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(self.delay).await;
-            ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                100,
-                20,
-            )
-        }
-    }
-
-    #[tokio::test]
-    async fn simple_grounded_turn_skips_agent_with_zero_llm_calls() {
-        let book = "单步测试书";
-        let entry = make_entry(
-            book,
-            1,
-            "阿米娅档案",
-            &["阿米娅"],
-            "阿米娅是罗德岛公开领导人，随身携带黑色法杖，代号 AMIYA-ONE-STEP。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![entry]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let mock_llm = ScriptedAgentLlmClient::new(|step, _| {
-            panic!("sufficiency gate must skip LLM on clean grounded turn (got step {step})")
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "阿米娅现在手里拿着什么？".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("simple grounded turn succeeds with zero LLM calls");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 0);
-        assert!(result.trace.agent_skipped_sufficient);
-        assert_eq!(
-            result.trace.agent_skip_reason.as_deref(),
-            Some("local_evidence_sufficient")
-        );
-        assert!(!result.trace.agent_zero_hit_rescue);
-        assert_eq!(result.trace.agent_steps_used, 0);
-        assert_eq!(result.trace.agent_tool_calls, 0);
-        assert_eq!(result.trace.reconstructor_prompt_tokens, 0);
-        assert_eq!(result.trace.reconstructor_completion_tokens, 0);
-        assert!(result.brief.text.contains("AMIYA-ONE-STEP"));
-    }
-
-    #[tokio::test]
-    async fn ambiguous_or_compressed_turn_invokes_agent_and_finishes_in_one_step_when_sufficient() {
-        let book = "压缩单步收敛书";
-        let long_body = format!(
-            "{} 末端核心校验码 AMIYA-COMPRESSED-1STEP。",
-            "阿米娅在罗德岛舰桥主持作战会议并审阅各地干员发回的源石灾害监测与物资调配报告。"
-                .repeat(22)
-        );
-        let entry = make_entry(book, 1, "阿米娅档案", &["阿米娅"], &long_body, false, false);
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![entry]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let units = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap();
-        assert!(
-            units.iter().any(super::is_compressed_unit),
-            "fixture must produce at least one COMPRESSED unit to exercise the sufficiency gate"
-        );
-        let all_u1_ids: Vec<String> = units.into_iter().map(|u| u.unit_id).collect();
-        let all_u1_clone = all_u1_ids.clone();
-
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| {
-            assert_eq!(step, 1);
-            assert!(req.system_prompt.contains("action: \"finish\""));
-            assert!(req.system_prompt.contains("[FINAL STEP]"));
-            assert!(req.user_prompt.contains(&all_u1_clone[0]));
-            assert!(req.user_prompt.contains("COMPRESSED"));
-            assert!(req.followup_messages.is_empty());
-            ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": all_u1_clone,
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": all_u1_clone,
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                180,
-                55,
-            )
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "阿米娅刚才在舰桥上确认了什么？".to_string(),
-            token_budget: 3000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("compressed turn invokes agent and finishes in 1 step");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(!result.trace.agent_skipped_sufficient);
-        assert_eq!(result.trace.agent_steps_used, 1);
-        assert_eq!(result.trace.agent_tool_calls, 0);
-        assert_eq!(result.trace.agent_units_discovered, 0);
-        assert_eq!(result.trace.reconstructor_prompt_tokens, 180);
-        assert_eq!(result.trace.reconstructor_completion_tokens, 55);
-        assert!(result.brief.text.contains("AMIYA-COMPRESSED-1STEP"));
-    }
-
-    #[tokio::test]
-    async fn zero_hit_turn_wakes_agent_for_semantic_rescue() {
-        let book = "隐秘秘典";
-        let entry = make_entry(
-            book,
-            1,
-            "绯红祈祷法",
-            &["绯红祈祷法"],
-            "绯红祈祷法：赤色天象降临之际，咏唱秘典咒文 RED-RESCUE-999 可激活王族印记。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![entry]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u1_clone = u1.clone();
-
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
-            1 => {
-                assert!(
-                    req.user_prompt.contains("BOOKS:") && req.user_prompt.contains("隐秘秘典"),
-                    "zero-hit rescue Step 1 must include BOOKS manifests:\n{}",
-                    req.user_prompt
-                );
-                assert!(
-                    req.user_prompt.contains("CANDIDATES (0):"),
-                    "zero-hit rescue Step 1 must report CANDIDATES (0):\n{}",
-                    req.user_prompt
-                );
-                assert!(req.followup_messages.is_empty());
-                ok_resp(
-                    serde_json::json!({
-                        "action": "tool_call",
-                        "search_units": ["绯红祈祷法"],
-                        "read_unit_context": []
-                    }),
-                    120,
-                    25,
-                )
-            }
-            2 => {
-                let obs = last_followup_user_text(req);
-                assert!(
-                    obs.contains(&u1_clone) && obs.contains("RED-RESCUE-999"),
-                    "Step 2 follow-up must deliver rescued search hit:\n{obs}"
-                );
-                ok_resp(
-                    serde_json::json!({
-                        "action": "finish",
-                        "rejected_false_positives": [],
-                        "selected_world_facts": [u1_clone],
-                        "selected_characters": [],
-                        "selected_skills": [],
-                        "selected_references": [],
-                        "need_verbatim_spans": [u1_clone],
-                        "lookup_queries": [],
-                        "synthesized_craft_and_rules": null
-                    }),
-                    190,
-                    45,
-                )
-            }
-            other => panic!("unexpected step {other}"),
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "今晚月亮圆了，我想用那套古老的仪轨唤醒沉睡的力量。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("zero-hit rescue succeeds");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 2);
-        assert!(result.trace.agent_zero_hit_rescue);
-        assert!(!result.trace.agent_skipped_sufficient);
-        assert_eq!(result.trace.agent_steps_used, 2);
-        assert_eq!(result.trace.agent_tool_calls, 1);
-        assert_eq!(result.trace.agent_units_discovered, 1);
-        assert!(
-            result.brief.text.contains("RED-RESCUE-999"),
-            "rescued entry must be verbatim injected into <scene_brief>:\n{}",
-            result.brief.text
-        );
-
-        // Tiny `< 4`-char utterance like `"嗯"` must NOT wake the Agent.
-        let tiny_llm = ScriptedAgentLlmClient::new(|step, _| {
-            panic!("tiny utterance must not wake zero-hit rescue Agent (got step {step})")
-        });
-        let tiny_req = PlannedWorldContextRequest {
-            user_input: "嗯".to_string(),
-            ..req
-        };
-        let tiny_res = service
-            .plan_world_context(&tiny_req, Some(&tiny_llm))
-            .await
-            .expect("tiny zero-hit turn succeeds without LLM");
-        assert_eq!(tiny_llm.call_count.load(Ordering::SeqCst), 0);
-        assert!(!tiny_res.trace.agent_zero_hit_rescue);
-        assert_eq!(tiny_res.trace.agent_steps_used, 0);
-        assert!(tiny_res.brief.text.is_empty());
-    }
-
-    #[tokio::test]
-    async fn multistep_agent_preserves_byte_identical_kv_prefix_across_steps() {
-        let book = "前缀缓存秘典";
-        let e1 = make_entry(
-            book,
-            1,
-            "玄冰钥匙",
-            &["玄冰钥匙"],
-            "玄冰钥匙表面刻有编号 ICE-KEY-01，唯有在【极夜密室】中才会产生共鸣。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "极夜密室",
-            &["极夜密室"],
-            "极夜密室位于霜塔底层，密码 POLAR-CHAMBER-02，内部供奉着【霜冠法典】。",
-            false,
-            false,
-        );
-        let e3 = make_entry(
-            book,
-            3,
-            "霜冠法典",
-            &["霜冠法典"],
-            "霜冠法典记录了寒霜禁咒 FROST-CODEX-03。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2, e3]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u2 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 2)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u3 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 3)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let (u1_c, u2_c, u3_c) = (u1.clone(), u2.clone(), u3.clone());
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, _| match step {
-            1 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "read_unit_context": [u1_c],
-                    "search_units": ["极夜密室"]
-                }),
-                140,
-                30,
-            ),
-            2 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "read_unit_context": [u2_c],
-                    "search_units": ["霜冠法典"]
-                }),
-                220,
-                32,
-            ),
-            3 => ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [u1_c, u2_c, u3_c],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [u1_c, u2_c, u3_c],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                290,
-                60,
-            ),
-            other => panic!("unexpected step {other}"),
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我取出玄冰钥匙观察上面的刻痕。".to_string(),
-            token_budget: 3500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("3-step KV prefix reuse succeeds");
-
-        assert_eq!(result.trace.agent_steps_used, 3);
-        for marker in ["ICE-KEY-01", "POLAR-CHAMBER-02", "FROST-CODEX-03"] {
-            assert!(result.brief.text.contains(marker));
-        }
-
-        let captured = mock_llm.captured_requests.lock().await;
-        assert_eq!(captured.len(), 3);
-
-        // `system_prompt` and Step 1 `user_prompt` MUST be 100% byte-identical across Steps 1..3.
-        assert_eq!(captured[0].system_prompt, captured[1].system_prompt);
-        assert_eq!(captured[0].system_prompt, captured[2].system_prompt);
-        assert_eq!(captured[0].user_prompt, captured[1].user_prompt);
-        assert_eq!(captured[0].user_prompt, captured[2].user_prompt);
-
-        // `followup_messages` must grow strictly monotonically as `[assistant, user, assistant, user]`.
-        assert!(captured[0].followup_messages.is_empty());
-        assert_eq!(captured[1].followup_messages.len(), 2);
-        assert_eq!(captured[1].followup_messages[0].0, "assistant");
-        assert_eq!(captured[1].followup_messages[1].0, "user");
-        assert!(!captured[1].followup_messages[1].1.contains("[FINAL STEP]"));
-
-        assert_eq!(captured[2].followup_messages.len(), 4);
-        // Step 2's follow-up prefix MUST remain byte-identical inside Step 3's follow-up!
-        assert_eq!(
-            captured[2].followup_messages[0..2],
-            captured[1].followup_messages[0..2]
-        );
-        assert_eq!(captured[2].followup_messages[2].0, "assistant");
-        assert_eq!(captured[2].followup_messages[3].0, "user");
-        assert!(
-            captured[2].followup_messages[3].1.contains("[FINAL STEP]"),
-            "final-step forced-finish cue must live inside final follow-up user message:\n{}",
-            captured[2].followup_messages[3].1
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn agent_total_token_budget_and_timeout_gracefully_cap_and_fallback() {
-        let book = "预算熔断书";
-        let e1 = make_entry(
-            book,
-            1,
-            "银月圣坛",
-            &["银月圣坛"],
-            "银月圣坛位于白塔之巅，编号 BUDGET-ALTAR-1，由【白塔守夜人】看守。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "白塔守夜人",
-            &["白塔守夜人"],
-            "白塔守夜人是隐居钟楼的古老护卫，掌管永熄秘火 BUDGET-WATCHER-2。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u2 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 2)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let base_req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我登上银月圣坛仰望星空。".to_string(),
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        // Case A: Hard `agent_max_total_tokens` cap exhausted after Step 1 -> stops before Step 2
-        // and cleanly falls back to deterministic local plan (including Step 1's discovered unit!).
-        let over_budget_llm = ScriptedAgentLlmClient::new(|step, _| {
-            assert_eq!(step, 1, "token budget cap must prevent Step 2 LLM call");
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                1_750,
-                350,
-            )
-        });
-        let req_hard_cap = PlannedWorldContextRequest {
-            agent_max_total_tokens: 2_000,
-            ..base_req.clone()
-        };
-        let res_hard_cap = service
-            .plan_world_context(&req_hard_cap, Some(&over_budget_llm))
-            .await
-            .expect("hard token budget cap falls back cleanly");
-        assert_eq!(over_budget_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_hard_cap.trace.agent_budget_capped);
-        assert_eq!(
-            res_hard_cap.trace.agent_skip_reason.as_deref(),
-            Some("agent_token_budget_exhausted")
-        );
-        assert!(res_hard_cap.brief.text.contains("BUDGET-ALTAR-1"));
-        assert!(res_hard_cap.brief.text.contains("BUDGET-WATCHER-2"));
-
-        // Case B: Soft headroom cap (`remaining_tokens < 2_000` with `agent_max_steps = 4`) forces
-        // Step 2 to converge directly via `[FINAL STEP]` instead of burning Steps 3..4, while
-        // still fitting Step 2's pre-send admission with a dynamically shrunk `max_tokens`.
-        let (u1_c, u2_c) = (u1.clone(), u2.clone());
-        let headroom_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
-            1 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                1_600,
-                200,
-            ),
-            2 => {
-                assert!(
-                    last_followup_user_text(req).contains("[FINAL STEP]"),
-                    "low headroom must inject [FINAL STEP] before Step 2"
-                );
-                assert!(
-                    req.max_tokens < super::RECONSTRUCTOR_MAX_TOKENS,
-                    "Step 2 max_tokens must dynamically shrink to fit remaining budget, got {}",
-                    req.max_tokens
-                );
-                ok_resp(
-                    serde_json::json!({
-                        "action": "finish",
-                        "rejected_false_positives": [],
-                        "selected_world_facts": [u1_c, u2_c],
-                        "selected_characters": [],
-                        "selected_skills": [],
-                        "selected_references": [],
-                        "need_verbatim_spans": [u1_c, u2_c],
-                        "lookup_queries": [],
-                        "synthesized_craft_and_rules": null
-                    }),
-                    1_500,
-                    120,
-                )
-            }
-            other => panic!("unexpected step {other} after early convergence"),
-        });
-        let req_headroom = PlannedWorldContextRequest {
-            agent_max_steps: 4,
-            agent_max_total_tokens: 4_000,
-            ..base_req.clone()
-        };
-        let res_headroom = service
-            .plan_world_context(&req_headroom, Some(&headroom_llm))
-            .await
-            .expect("headroom early convergence succeeds");
-        assert_eq!(
-            headroom_llm.call_count.load(Ordering::SeqCst),
-            2,
-            "headroom trace: {:?}",
-            res_headroom.trace
-        );
-        assert!(res_headroom.trace.agent_budget_capped);
-        assert!(res_headroom.brief.text.contains("BUDGET-ALTAR-1"));
-        assert!(res_headroom.brief.text.contains("BUDGET-WATCHER-2"));
-
-        // Case C: Hard wall-clock `agent_timeout_ms` timeout with a delayed mock LLM client ->
-        // cleanly caps and falls back to deterministic local plan with zero error.
-        let delayed_llm = DelayedAgentLlmClient {
-            delay: std::time::Duration::from_millis(2_500),
-            call_count: AtomicUsize::new(0),
-        };
-        let req_timeout = PlannedWorldContextRequest {
-            agent_timeout_ms: 2_000,
-            ..base_req
-        };
-        let res_timeout = service
-            .plan_world_context(&req_timeout, Some(&delayed_llm))
-            .await
-            .expect("agent wall-clock timeout falls back cleanly");
-        assert_eq!(delayed_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_timeout.trace.agent_budget_capped);
-        assert_eq!(
-            res_timeout.trace.agent_skip_reason.as_deref(),
-            Some("agent_timeout")
-        );
-        assert!(
-            res_timeout
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_timeout")),
-            "expected agent_timeout diagnostic, got: {:?}",
-            res_timeout.trace.diagnostics
-        );
-        assert!(res_timeout.brief.text.contains("BUDGET-ALTAR-1"));
-    }
-
-    #[tokio::test]
-    async fn four_hop_rp_chain_discovers_and_injects_all_four_units_verbatim() {
-        let book = "赤月秘典";
-        let e1 = make_entry(
-            book,
-            1,
-            "滴血银匕",
-            &["滴血银匕"],
-            concat!(
-                "滴血银匕是猩红议会以陨铁与秘银合铸的祭仪短刃，护手呈双翼弯月造型，常年保存在静谧圣堂的黑曜石匣中。\n",
-                "平时它只是一柄手感冰凉的古董短刀，刀身暗淡无光，只有熟悉古纹学的学者才能辨认出剑格内侧的微雕印记。\n",
-                "刃脊深处刻有铭文编号 DAGGER-01，记载着这柄短刃唯有在【月蚀仪式】开启时才会渗出冷冽银辉。"
-            ),
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "月蚀仪式",
-            &["月蚀仪式"],
-            concat!(
-                "月蚀仪式是绯红教会传承千年的午夜秘仪，须于满月掩影之时在钟楼祭坛点亮三盏铜灯。\n",
-                "主祭者需于子夜诵念仪式口令 ECLIPSE-02，仪典辉光会唤醒受术者体内沉睡的【赤月血脉】，",
-                "令绯红印记在月影之下重燃。"
-            ),
-            false,
-            false,
-        );
-        let e3 = make_entry(
-            book,
-            3,
-            "赤月血脉",
-            &["赤月血脉"],
-            "赤月血脉源自初代绯红王族，苏醒者瞳孔浮现血脉秘纹 CRIMSON-03，能在月影下短暂凝滞时间流速。",
-            false,
-            false,
-        );
-        let e4 = make_entry(
-            book,
-            4,
-            "觉醒检定规则",
-            &["觉醒检定规则"],
-            "觉醒检定规则：执行检定公式 2d6+意志>=12（编号 AWAKEN-04），成功则完全掌控血脉之力，失败则承受一回合猩红反噬。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2, e3, e4]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u_dagger = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u_ritual = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 2)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u_bloodline = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 3)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u_awakening = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 4)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let d1 = u_dagger.clone();
-        let r1 = u_ritual.clone();
-        let b1 = u_bloodline.clone();
-        let a1 = u_awakening.clone();
-
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
-            1 => {
-                assert!(req.user_prompt.contains(&d1));
-                assert!(
-                    !req.user_prompt.contains(&r1),
-                    "Step 1 should not include r1 ({r1}); prompt:\n{}",
-                    req.user_prompt
-                );
-                assert!(!req.user_prompt.contains(&b1));
-                assert!(req.followup_messages.is_empty());
-                ok_resp(
-                    serde_json::json!({
-                        "action": "tool_call",
-                        "read_unit_context": [d1],
-                        "search_units": ["月蚀仪式"]
-                    }),
-                    150,
-                    30,
-                )
-            }
-            2 => {
-                let obs = last_followup_user_text(req);
-                assert!(
-                    obs.contains("DAGGER-01"),
-                    "Step 2 must receive verbatim read_unit_context for u_dagger in followup_messages:\n{obs}"
-                );
-                assert!(
-                    obs.contains(&r1),
-                    "Step 2 must receive search_units hit for u_ritual in followup_messages:\n{obs}"
-                );
-                ok_resp(
-                    serde_json::json!({
-                        "action": "tool_call",
-                        "read_unit_context": [r1],
-                        "search_units": ["赤月血脉", "觉醒检定规则"]
-                    }),
-                    240,
-                    35,
-                )
-            }
-            3 => {
-                let obs = last_followup_user_text(req);
-                assert!(
-                    obs.contains("[FINAL STEP]") && obs.contains("这是最后一步"),
-                    "Step 3 follow-up user message must instruct final-step finish:\n{obs}"
-                );
-                assert!(obs.contains("ECLIPSE-02"));
-                assert!(obs.contains(&b1));
-                assert!(obs.contains(&a1));
-                ok_resp(
-                    serde_json::json!({
-                        "action": "finish",
-                        "rejected_false_positives": [],
-                        "selected_world_facts": [d1, r1, b1],
-                        "selected_characters": [],
-                        "selected_skills": [a1],
-                        "selected_references": [],
-                        "need_verbatim_spans": [d1, r1, b1, a1],
-                        "lookup_queries": [],
-                        "synthesized_craft_and_rules": null
-                    }),
-                    320,
-                    70,
-                )
-            }
-            other => panic!("unexpected agent step {other}"),
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我拔出滴血银匕，仔细端详匕身上的奇异纹路。".to_string(),
-            token_budget: 4000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("4-hop agent plan succeeds");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 3);
-        assert_eq!(result.trace.agent_steps_used, 3);
-        assert_eq!(result.trace.agent_tool_calls, 4);
-        assert!(
-            result.trace.agent_units_discovered >= 2,
-            "expected at least u_ritual & u_bloodline newly discovered, got {}",
-            result.trace.agent_units_discovered
-        );
-        assert_eq!(result.trace.reconstructor_prompt_tokens, 150 + 240 + 320);
-        assert_eq!(result.trace.reconstructor_completion_tokens, 30 + 35 + 70);
-
-        for marker in ["DAGGER-01", "ECLIPSE-02", "CRIMSON-03", "AWAKEN-04"] {
-            assert!(
-                result.brief.text.contains(marker),
-                "missing verbatim marker {marker} in <scene_brief>:\n{}",
-                result.brief.text
-            );
-        }
-        for uid in 1..=4 {
-            assert!(
-                result
-                    .admitted_entry_keys
-                    .contains(&(book.to_string(), uid)),
-                "missing admitted entry uid={uid}: {:?}",
-                result.admitted_entry_keys
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_actionless_json_parses_identically_as_finish() {
-        let book = "兼容测试书";
-        let entry = make_entry(
-            book,
-            1,
-            "星轨灯塔",
-            &["星轨灯塔"],
-            "星轨灯塔矗立在北境冰原尽头，编号 LIGHTHOUSE-LEGACY，归属【北境守望协议】管辖。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![entry]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u1_clone = u1.clone();
-
-        // No `"action"` key at all (legacy Reconstructor JSON schema).
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(step, 1);
-            ok_resp(
-                serde_json::json!({
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [u1_clone],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [u1_clone],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                110,
-                40,
-            )
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我们正在走向星轨灯塔。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("legacy JSON succeeds");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 1);
-        assert_eq!(result.trace.agent_steps_used, 1);
-        assert_eq!(result.trace.agent_tool_calls, 0);
-        assert!(result.brief.text.contains("LIGHTHOUSE-LEGACY"));
-
-        // Also verify single-pass mode (`adaptive_retrieval_agent_enabled: false`).
-        let single_pass_llm = ScriptedAgentLlmClient::new(move |step, req| {
-            assert_eq!(step, 1);
-            assert!(!req.system_prompt.contains("tool_call"));
-            ok_resp(
-                serde_json::json!({
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [u1],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                95,
-                32,
-            )
-        });
-        let single_req = PlannedWorldContextRequest {
-            adaptive_retrieval_agent_enabled: false,
-            ..req
-        };
-        let single_res = service
-            .plan_world_context(&single_req, Some(&single_pass_llm))
-            .await
-            .expect("single-pass succeeds");
-        assert_eq!(single_pass_llm.call_count.load(Ordering::SeqCst), 1);
-        assert_eq!(single_res.trace.agent_steps_used, 1);
-        assert_eq!(single_res.trace.agent_tool_calls, 0);
-    }
-
-    #[tokio::test]
-    async fn read_unit_context_blocks_ineligible_nonexistent_and_raw_dynamic_ejs() {
-        let book = "安全护栏书";
-        let e1 = make_entry(
-            book,
-            1,
-            "滴血银匕",
-            &["滴血银匕"],
-            "滴血银匕基础档案 SAFE-DAGGER-1。",
-            false,
-            false,
-        );
-        let e2_disabled = make_entry(
-            book,
-            2,
-            "禁用秘档",
-            &["禁用秘档"],
-            "禁用秘档绝密内容 INELIGIBLE_SECRET_2。",
-            false,
-            true,
-        );
-        let e3_dyn_raw = make_entry(
-            book,
-            3,
-            "动态状态卡",
-            &["滴血银匕"],
-            "<% const secretVar = getvar('secret_ejs_code'); if (secretVar) { %>DYNAMIC_RAW_LEAK<% } %>",
-            false,
-            false,
-        );
-        let e4_dyn_preeval = make_entry(
-            book,
-            4,
-            "已求值状态卡",
-            &["滴血银匕"],
-            "<% if (getvar('hp') > 0) { %>RAW_PREEVAL_CODE<% } %>",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo
-            .put_book(
-                book,
-                1,
-                vec![e1, e2_disabled.clone(), e3_dyn_raw, e4_dyn_preeval],
-            )
-            .await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo.clone(), compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Seed stale IR for disabled entry 2 to verify `ineligible_entries` still blocks reads.
-        let u2_disabled = format!("{book}#2#u00:core");
-        compiler_repo
-            .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                entry: CompiledEntryRecord {
-                    book_name: book.to_string(),
-                    uid: 2,
-                    content_sha256: e2_disabled.content_sha256.clone(),
-                    input_fingerprint: "fp-2".to_string(),
-                    ir_version: WORLD_IR_VERSION,
-                    role_kind: EntrySemanticRole::DeclarativeEntity,
-                    audience: EntryAudience::Foreground,
-                    compiler_mode: CompilerSourceMode::LocalHeuristic,
-                    core_card: "禁用秘档".to_string(),
-                    disambiguation_hints: Vec::new(),
-                    guarded_external_predicate: None,
-                    requires_runtime_eval: false,
-                    compiled_at_ms: 1,
-                },
-                units: vec![CompiledUnit {
-                    unit_id: u2_disabled.clone(),
-                    book_name: book.to_string(),
-                    uid: 2,
-                    content_sha256: e2_disabled.content_sha256.clone(),
-                    unit_kind: UnitKind::EntityFacet,
-                    facet: "core".to_string(),
-                    domain_slot: "entity:core".to_string(),
-                    exclusive_group: String::new(),
-                    title: "禁用秘档".to_string(),
-                    compact_text: e2_disabled.content.clone(),
-                    activation_condition: String::new(),
-                    termination_condition: String::new(),
-                    trigger_intents: Vec::new(),
-                    byte_start: 0,
-                    byte_end: e2_disabled.content.len(),
-                    token_count: estimate_tokens_fast(&e2_disabled.content),
-                    requires_runtime_eval: false,
-                }],
-                triples: Vec::new(),
-            })
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u3 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 3)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u4 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 4)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let u1_c = u1.clone();
-        let u2_c = u2_disabled.clone();
-        let u3_c = u3.clone();
-        let u4_c = u4.clone();
-
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
-            1 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "read_unit_context": [u2_c, "不存在书#999#u00:core", u3_c, u4_c],
-                    "search_units": []
-                }),
-                140,
-                30,
-            ),
-            2 => {
-                let obs = all_followup_user_text(req);
-                assert!(
-                    !obs.contains("INELIGIBLE_SECRET_2")
-                        && !req.user_prompt.contains("INELIGIBLE_SECRET_2"),
-                    "disabled entry must never be read into observation"
-                );
-                assert!(
-                    !obs.contains("<%")
-                        && !obs.contains("secret_ejs_code")
-                        && !obs.contains("DYNAMIC_RAW_LEAK"),
-                    "raw dynamic EJS code must NEVER leak into Agent observation:\n{obs}"
-                );
-                assert!(
-                    obs.contains("[动态 EJS 模板：运行时按当前状态求值]"),
-                    "unevaluated dynamic EJS must show safe placeholder:\n{obs}"
-                );
-                assert!(
-                    obs.contains("PRE_EVAL_SAFE_TEXT_4"),
-                    "pre-evaluated dynamic EJS should show pre-evaluated text:\n{obs}"
-                );
-                ok_resp(
-                    serde_json::json!({
-                        "action": "finish",
-                        "rejected_false_positives": [],
-                        "selected_world_facts": [u1_c],
-                        "selected_characters": [],
-                        "selected_skills": [],
-                        "selected_references": [],
-                        "need_verbatim_spans": [],
-                        "lookup_queries": [],
-                        "synthesized_craft_and_rules": null
-                    }),
-                    200,
-                    40,
-                )
-            }
-            other => panic!("unexpected step {other}"),
-        });
-
-        let mut pre_eval = HashMap::new();
-        pre_eval.insert((book.to_string(), 4), "PRE_EVAL_SAFE_TEXT_4".to_string());
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "检查滴血银匕状态。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 2,
-            pre_evaluated_entries: pre_eval,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("safe read succeeds");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 2);
-        assert!(result.brief.text.contains("SAFE-DAGGER-1"));
-        assert!(!result.brief.text.contains("INELIGIBLE_SECRET_2"));
-        assert!(!result.brief.text.contains("DYNAMIC_RAW_LEAK"));
-    }
-
-    #[tokio::test]
-    async fn search_units_blocks_ineligible_and_enforces_ambiguous_key_quarantine() {
-        let book = "检索门控书";
-        let e1 = make_entry(
-            book,
-            1,
-            "凯尔希",
-            &["凯尔希"],
-            "凯尔希正在庭院检阅古代典籍目录。",
-            false,
-            false,
-        );
-        let e2_disabled = make_entry(
-            book,
-            2,
-            "禁区密钥",
-            &["禁区密钥"],
-            "禁区密钥绝密内容 INELIGIBLE_SEARCH_LEAK。",
-            false,
-            true,
-        );
-        let e3_ambiguous = make_entry(
-            book,
-            3,
-            "孤风剑客",
-            &["风"],
-            "风是隐居青岚剑宗的无名剑客，绝技孤风断云剑 AMBIG_SEARCH_LEAK。",
-            false,
-            false,
-        );
-        let e4_valid = make_entry(
-            book,
-            4,
-            "赤月圣典",
-            &["赤月圣典"],
-            "赤月圣典记载了泰拉古历纪年 VALID_SEARCH_HIT_4。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo
-            .put_book(
-                book,
-                1,
-                vec![e1, e2_disabled.clone(), e3_ambiguous, e4_valid],
-            )
-            .await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Seed stale IR for disabled entry 2 so FTS returns it.
-        compiler_repo
-            .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                entry: CompiledEntryRecord {
-                    book_name: book.to_string(),
-                    uid: 2,
-                    content_sha256: e2_disabled.content_sha256.clone(),
-                    input_fingerprint: "fp-2".to_string(),
-                    ir_version: WORLD_IR_VERSION,
-                    role_kind: EntrySemanticRole::DeclarativeEntity,
-                    audience: EntryAudience::Foreground,
-                    compiler_mode: CompilerSourceMode::LocalHeuristic,
-                    core_card: "禁区密钥".to_string(),
-                    disambiguation_hints: Vec::new(),
-                    guarded_external_predicate: None,
-                    requires_runtime_eval: false,
-                    compiled_at_ms: 1,
-                },
-                units: vec![CompiledUnit {
-                    unit_id: format!("{book}#2#u00:core"),
-                    book_name: book.to_string(),
-                    uid: 2,
-                    content_sha256: e2_disabled.content_sha256.clone(),
-                    unit_kind: UnitKind::EntityFacet,
-                    facet: "core".to_string(),
-                    domain_slot: "entity:core".to_string(),
-                    exclusive_group: String::new(),
-                    title: "禁区密钥".to_string(),
-                    compact_text: e2_disabled.content.clone(),
-                    activation_condition: String::new(),
-                    termination_condition: String::new(),
-                    trigger_intents: vec!["禁区密钥".to_string()],
-                    byte_start: 0,
-                    byte_end: e2_disabled.content.len(),
-                    token_count: estimate_tokens_fast(&e2_disabled.content),
-                    requires_runtime_eval: false,
-                }],
-                triples: Vec::new(),
-            })
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u4 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 4)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u1_c = u1.clone();
-        let u4_c = u4.clone();
-
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
-            1 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["禁区密钥", "孤风断云剑", "赤月圣典"],
-                    "read_unit_context": []
-                }),
-                130,
-                28,
-            ),
-            2 => {
-                let obs_section = last_followup_user_text(req);
-                assert!(
-                    !obs_section.is_empty(),
-                    "Step 2 must contain tool observations in followup_messages"
-                );
-                assert!(
-                    !obs_section.contains("INELIGIBLE_SEARCH_LEAK") && !obs_section.contains("#2#"),
-                    "disabled entry must never appear in search observations:\n{obs_section}"
-                );
-                assert!(
-                    !obs_section.contains("AMBIG_SEARCH_LEAK") && !obs_section.contains("#3#"),
-                    "quarantined ambiguous entry must never appear in search observations:\n{obs_section}"
-                );
-                assert!(
-                    obs_section.contains(&u4_c) && obs_section.contains("VALID_SEARCH_HIT_4"),
-                    "valid specific entry must appear in search observations:\n{obs_section}"
-                );
-                ok_resp(
-                    serde_json::json!({
-                        "action": "finish",
-                        "rejected_false_positives": [],
-                        "selected_world_facts": [u1_c, u4_c],
-                        "selected_characters": [],
-                        "selected_skills": [],
-                        "selected_references": [],
-                        "need_verbatim_spans": [u4_c],
-                        "lookup_queries": [],
-                        "synthesized_craft_and_rules": null
-                    }),
-                    210,
-                    45,
-                )
-            }
-            other => panic!("unexpected step {other}"),
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "今天的风真大，我和凯尔希在庭院喝茶闲聊。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 2,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("search gate test succeeds");
-
-        assert!(result.brief.text.contains("VALID_SEARCH_HIT_4"));
-        assert!(!result.brief.text.contains("INELIGIBLE_SEARCH_LEAK"));
-        assert!(!result.brief.text.contains("AMBIG_SEARCH_LEAK"));
-        assert!(
-            result
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("ambiguous_key_quarantine_enforced")),
-            "expected quarantine rejection diagnostic, got: {:?}",
-            result.trace.diagnostics
-        );
-    }
-
-    #[tokio::test]
-    async fn step2_llm_error_and_malformed_json_gracefully_fall_back_to_local_plan() {
-        let book = "降级容错书";
-        let e1 = make_entry(
-            book,
-            1,
-            "银月圣坛",
-            &["银月圣坛"],
-            "银月圣坛位于白塔之巅，编号 FALLBACK-ALTAR-1，由【白塔守夜人】世代看守。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "白塔守夜人",
-            &["白塔守夜人"],
-            "白塔守夜人是隐居钟楼的古老护卫，掌管永熄秘火 FALLBACK-WATCHER-2。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我登上银月圣坛仰望星空。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 2,
-            ..Default::default()
-        };
-
-        // Case A: Step 2 LLM returns Err.
-        let err_llm = ScriptedAgentLlmClient::new(|step, _| match step {
-            1 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                100,
-                25,
-            ),
-            _ => Err(ApplicationError::InternalError(
-                "upstream timeout".to_string(),
-            )),
-        });
-        let res_err = service
-            .plan_world_context(&req, Some(&err_llm))
-            .await
-            .expect("LLM error must fall back cleanly");
-        assert_eq!(res_err.trace.agent_steps_used, 2);
-        assert!(res_err.brief.text.contains("FALLBACK-ALTAR-1"));
-        assert!(
-            res_err
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_llm_error"))
-        );
-
-        // Case B: Step 2 returns malformed JSON.
-        let bad_json_llm = ScriptedAgentLlmClient::new(|step, _| match step {
-            1 => ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                100,
-                25,
-            ),
-            _ => Ok(CompilerLlmResponse {
-                text: "not valid json {{{{".to_string(),
-                prompt_tokens: 150,
-                completion_tokens: 12,
-            }),
-        });
-        let res_bad = service
-            .plan_world_context(&req, Some(&bad_json_llm))
-            .await
-            .expect("malformed JSON must fall back cleanly");
-        assert_eq!(res_bad.trace.agent_steps_used, 2);
-        assert!(res_bad.brief.text.contains("FALLBACK-ALTAR-1"));
-        assert!(
-            res_bad
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_parse_error"))
-        );
-
-        // Case C: Final step still emits tool_call with search_units -> executes bounded lookup
-        // and falls back cleanly without crashing.
-        let stubborn_tool_llm = ScriptedAgentLlmClient::new(|_, _| {
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                100,
-                25,
-            )
-        });
-        let res_stubborn = service
-            .plan_world_context(&req, Some(&stubborn_tool_llm))
-            .await
-            .expect("final-step tool_call must fall back cleanly");
-        assert_eq!(res_stubborn.trace.agent_steps_used, 2);
-        assert!(res_stubborn.brief.text.contains("FALLBACK-ALTAR-1"));
-        assert!(
-            res_stubborn
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_final_step_tool_call_fallback"))
-        );
-    }
-
-    #[tokio::test]
-    async fn read_unit_context_blocks_uncorroborated_ambiguous_unit_and_never_leaks_verbatim_to_next_step()
-     {
-        let char_book = "读取门控角色书";
-        let sensory_book = "全域感官描写书";
-
-        let valid_part_core =
-            "阿米娅是罗德岛公开领导人，负责战略统筹与现场指挥，档案校验码 VALID-AMIYA-READ-101。\n";
-        let valid_part_good_sib =
-            "阿米娅随身携带黑色法杖与战术终端，装备校验码 SIBLING-ALLOWED-202。\n";
-        let valid_part_bad_sib =
-            "未经聚焦触发的感官描写附注，私有校验码 SIBLING-SENSORY-BLOCKED-303。";
-        let valid_full_content =
-            format!("{valid_part_core}{valid_part_good_sib}{valid_part_bad_sib}");
-
-        let e_valid = make_entry(
-            char_book,
-            1,
-            "阿米娅档案",
-            &[],
-            &valid_full_content,
-            true,
-            false,
-        );
-
-        let amb_matched_body = concat!(
-            "苍岚山谷深处有一座荒废百年的古旧木屋，屋檐下垂挂着斑驳风铃，四周被青苔与松针覆盖，寻常旅人几乎不会留意此处小径。",
-            "山谷终年云雾缭绕，溪流沿着青石缓缓流淌，远处断崖上生长着耐寒的野生冷杉与山茶，四季更迭皆寂静无声。",
-            "石阶尽头立着一座风化的石碑，碑面刻满难以辨认的古老铭文与星象刻度，记录着数百年前隐世宗门的迁徙路线与守山戒律。",
-            "藏经阁密室暗格里封存着失传禁术密卷 QUARANTINED-AMBIGUOUS-SECRET-991。"
-        );
-        let e_amb_matched = make_entry(
-            char_book,
-            2,
-            "苍手道人",
-            &["手"],
-            amb_matched_body,
-            false,
-            false,
-        );
-
-        let amb_unmatched_body = concat!(
-            "幽冥谷底的青铜钟楼沉睡在浓雾之中，钟身布满绿锈，每逢朔月之夜便会发出低沉共鸣，惊起崖壁栖息的夜鸦。",
-            "古籍记载这座钟楼由上古匠师以玄铁铸造，内部机关环环相扣，用来镇守地脉深处涌动的炽热灵泉与古老契约。",
-            "历经数百年风雨侵蚀，塔顶石瓦大多碎裂，只余孤零零的铁链在寒风里轻轻晃动，无人敢靠近半步。",
-            "钟楼地宫暗门密码为 UNMATCHED-AMBIGUOUS-SECRET-992。"
-        );
-        let e_amb_unmatched = make_entry(
-            char_book,
-            3,
-            "玄眼守望者",
-            &["眼"],
-            amb_unmatched_body,
-            false,
-            false,
-        );
-
-        let sensory_body = concat!(
-            "通用五感氛围写作参考模块，要求在特定聚焦场景下细致刻画环境光线变化、空气温度层次、布料纹理细节与微弱环境回响。",
-            "在描写空间纵深时应结合远近景交替、光影明暗过渡与材质触感对比，避免空洞抽象的形容词堆砌，保持克制而精准的笔触。",
-            "当叙事节奏放缓时，可适当通过环境细节折射人物内心波动，让场景氛围与情绪张力自然融合而非生硬切入。",
-            "内部私有感官口令 UNFOCUSED-SENSORY-SECRET-777。"
-        );
-        let e_sensory = make_entry(
-            sensory_book,
-            10,
-            "五感氛围描写总纲",
-            &["氛围"],
-            sensory_body,
-            true,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo
-            .put_book(
-                char_book,
-                1,
-                vec![e_valid.clone(), e_amb_matched, e_amb_unmatched],
-            )
-            .await;
-        info_repo
-            .put_book(sensory_book, 1, vec![e_sensory.clone()])
-            .await;
-
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[char_book.to_string(), sensory_book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Replace entry 1's bundle with 3 deterministic units (1 admissible core + 1 admissible
-        // sibling + 1 inadmissible sensory sibling) sharing the exact live content hash so we also
-        // verify already-loaded inadmissible sibling units never leak in the sibling TOC.
-        let p0_end = valid_part_core.len();
-        let p1_start = p0_end;
-        let p1_end = p1_start + valid_part_good_sib.len();
-        let p2_start = p1_end;
-        let p2_end = valid_full_content.len();
-
-        let u_valid_core = format!("{char_book}#1#u00:core");
-        let u_valid_good_sib = format!("{char_book}#1#u01:equipment");
-        let u_valid_bad_sib = format!("{char_book}#1#u02:sensory_rule");
-        compiler_repo
-            .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                entry: CompiledEntryRecord {
-                    book_name: char_book.to_string(),
-                    uid: 1,
-                    content_sha256: e_valid.content_sha256.clone(),
-                    input_fingerprint: "fp-valid-1".to_string(),
-                    ir_version: WORLD_IR_VERSION,
-                    role_kind: EntrySemanticRole::DeclarativeEntity,
-                    audience: EntryAudience::Foreground,
-                    compiler_mode: CompilerSourceMode::LocalHeuristic,
-                    core_card: "阿米娅档案".to_string(),
-                    disambiguation_hints: vec!["罗德岛".to_string()],
-                    guarded_external_predicate: None,
-                    requires_runtime_eval: false,
-                    compiled_at_ms: 1,
-                },
-                units: vec![
-                    CompiledUnit {
-                        unit_id: u_valid_core.clone(),
-                        book_name: char_book.to_string(),
-                        uid: 1,
-                        content_sha256: e_valid.content_sha256.clone(),
-                        unit_kind: UnitKind::EntityFacet,
-                        facet: "core".to_string(),
-                        domain_slot: "entity:core".to_string(),
-                        exclusive_group: String::new(),
-                        title: "阿米娅核心档案".to_string(),
-                        compact_text: "阿米娅是罗德岛公开领导人。".to_string(),
-                        activation_condition: String::new(),
-                        termination_condition: String::new(),
-                        trigger_intents: vec!["阿米娅".to_string()],
-                        byte_start: 0,
-                        byte_end: p0_end,
-                        token_count: estimate_tokens_fast(valid_part_core),
-                        requires_runtime_eval: false,
-                    },
-                    CompiledUnit {
-                        unit_id: u_valid_good_sib.clone(),
-                        book_name: char_book.to_string(),
-                        uid: 1,
-                        content_sha256: e_valid.content_sha256.clone(),
-                        unit_kind: UnitKind::EntityFacet,
-                        facet: "equipment".to_string(),
-                        domain_slot: "entity:equipment".to_string(),
-                        exclusive_group: String::new(),
-                        title: "阿米娅装备清单".to_string(),
-                        compact_text: "阿米娅随身携带黑色法杖与战术终端。".to_string(),
-                        activation_condition: String::new(),
-                        termination_condition: String::new(),
-                        trigger_intents: vec!["装备".to_string()],
-                        byte_start: p1_start,
-                        byte_end: p1_end,
-                        token_count: estimate_tokens_fast(valid_part_good_sib),
-                        requires_runtime_eval: false,
-                    },
-                    CompiledUnit {
-                        unit_id: u_valid_bad_sib.clone(),
-                        book_name: char_book.to_string(),
-                        uid: 1,
-                        content_sha256: e_valid.content_sha256.clone(),
-                        unit_kind: UnitKind::SkillDirective,
-                        facet: "sensory_rule".to_string(),
-                        domain_slot: "sensory_craft".to_string(),
-                        exclusive_group: "skill:sensory_craft".to_string(),
-                        title: "SIBLING-SENSORY-SECRET-TITLE-888".to_string(),
-                        compact_text: "未经聚焦触发的感官描写附注。".to_string(),
-                        activation_condition: String::new(),
-                        termination_condition: String::new(),
-                        trigger_intents: Vec::new(),
-                        byte_start: p2_start,
-                        byte_end: p2_end,
-                        token_count: estimate_tokens_fast(valid_part_bad_sib),
-                        requires_runtime_eval: false,
-                    },
-                ],
-                triples: Vec::new(),
-            })
-            .await
-            .unwrap();
-
-        // Ensure the unfocused global sensory entry is compiled as a sensory skill directive.
-        let u_sensory = format!("{sensory_book}#10#u00:sensory_rule");
-        compiler_repo
-            .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                entry: CompiledEntryRecord {
-                    book_name: sensory_book.to_string(),
-                    uid: 10,
-                    content_sha256: e_sensory.content_sha256.clone(),
-                    input_fingerprint: "fp-sensory-10".to_string(),
-                    ir_version: WORLD_IR_VERSION,
-                    role_kind: EntrySemanticRole::ProceduralSkill,
-                    audience: EntryAudience::Foreground,
-                    compiler_mode: CompilerSourceMode::LocalHeuristic,
-                    core_card: "五感氛围描写总纲".to_string(),
-                    disambiguation_hints: Vec::new(),
-                    guarded_external_predicate: None,
-                    requires_runtime_eval: false,
-                    compiled_at_ms: 1,
-                },
-                units: vec![CompiledUnit {
-                    unit_id: u_sensory.clone(),
-                    book_name: sensory_book.to_string(),
-                    uid: 10,
-                    content_sha256: e_sensory.content_sha256.clone(),
-                    unit_kind: UnitKind::SkillDirective,
-                    facet: "sensory_rule".to_string(),
-                    domain_slot: "sensory_craft".to_string(),
-                    exclusive_group: "skill:sensory_craft".to_string(),
-                    title: "五感氛围描写总纲".to_string(),
-                    compact_text: "通用五感氛围写作参考模块。".to_string(),
-                    activation_condition: String::new(),
-                    termination_condition: String::new(),
-                    trigger_intents: Vec::new(),
-                    byte_start: 0,
-                    byte_end: e_sensory.content.len(),
-                    token_count: estimate_tokens_fast(&e_sensory.content),
-                    requires_runtime_eval: false,
-                }],
-                triples: Vec::new(),
-            })
-            .await
-            .unwrap();
-
-        let u_amb_matched = compiler_repo
-            .list_compiled_units_for_entries(&[(char_book.to_string(), 2)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u_amb_unmatched = compiler_repo
-            .list_compiled_units_for_entries(&[(char_book.to_string(), 3)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let u_valid_core_c = u_valid_core.clone();
-        let u_valid_good_sib_c = u_valid_good_sib.clone();
-        let u_valid_bad_sib_c = u_valid_bad_sib.clone();
-        let u_amb_matched_c = u_amb_matched.clone();
-        let u_amb_unmatched_c = u_amb_unmatched.clone();
-        let u_sensory_c = u_sensory.clone();
-
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| match step {
-            1 => {
-                assert!(
-                    req.user_prompt.contains(&u_amb_matched_c),
-                    "matched ambiguous unit must be present in Step 1 candidate slate; prompt:\n{}",
-                    req.user_prompt
-                );
-                assert!(
-                    !req.user_prompt.contains("QUARANTINED-AMBIGUOUS-SECRET-991")
-                        && !req.user_prompt.contains("UNMATCHED-AMBIGUOUS-SECRET-992")
-                        && !req.user_prompt.contains("UNFOCUSED-SENSORY-SECRET-777"),
-                    "Step 1 prompt must not already contain verbatim secrets:\n{}",
-                    req.user_prompt
-                );
-                ok_resp(
-                    serde_json::json!({
-                        "action": "tool_call",
-                        "read_unit_context": [
-                            u_amb_matched_c,
-                            u_amb_unmatched_c,
-                            u_sensory_c,
-                            u_valid_core_c
-                        ],
-                        "search_units": []
-                    }),
-                    160,
-                    32,
-                )
-            }
-            2 => {
-                let obs_section = last_followup_user_text(req);
-                for secret in [
-                    "QUARANTINED-AMBIGUOUS-SECRET-991",
-                    "UNMATCHED-AMBIGUOUS-SECRET-992",
-                    "UNFOCUSED-SENSORY-SECRET-777",
-                    "SIBLING-SENSORY-BLOCKED-303",
-                ] {
-                    assert!(
-                        !req.user_prompt.contains(secret)
-                            && !req.system_prompt.contains(secret)
-                            && !obs_section.contains(secret),
-                        "Step 2 prompt leaked quarantined/inadmissible secret {secret}!\nUSER:\n{}\nSYSTEM:\n{}\nOBS:\n{obs_section}",
-                        req.user_prompt,
-                        req.system_prompt
-                    );
-                }
-                for blocked_id in [&u_amb_matched_c, &u_amb_unmatched_c, &u_sensory_c] {
-                    let read_header = format!("READ_UNIT {blocked_id}");
-                    assert!(
-                        !req.user_prompt.contains(&read_header)
-                            && !req.system_prompt.contains(&read_header)
-                            && !obs_section.contains(&read_header),
-                        "Step 2 prompt must not include {read_header}:\n{obs_section}"
-                    );
-                }
-
-                assert!(
-                    obs_section.contains(&format!("READ_UNIT {u_valid_core_c}"))
-                        && obs_section.contains("VALID-AMIYA-READ-101"),
-                    "Step 2 must include verbatim read for valid unit:\n{obs_section}"
-                );
-                assert!(
-                    obs_section.contains(&u_valid_good_sib_c),
-                    "Step 2 sibling TOC must still list admissible sibling:\n{obs_section}"
-                );
-                assert!(
-                    !obs_section.contains(&u_valid_bad_sib_c)
-                        && !obs_section.contains("SIBLING-SENSORY-SECRET-TITLE-888"),
-                    "Step 2 sibling TOC must never leak inadmissible sibling ID or title:\n{obs_section}"
-                );
-                assert!(
-                    !obs_section.contains(&u_amb_matched_c)
-                        && !obs_section.contains(&u_amb_unmatched_c)
-                        && !obs_section.contains(&u_sensory_c),
-                    "Step 2 tool observations must not mention blocked units:\n{obs_section}"
-                );
-
-                ok_resp(
-                    serde_json::json!({
-                        "action": "finish",
-                        "rejected_false_positives": [u_amb_matched_c],
-                        "selected_world_facts": [u_valid_core_c],
-                        "selected_characters": [],
-                        "selected_skills": [],
-                        "selected_references": [],
-                        "need_verbatim_spans": [u_valid_core_c],
-                        "lookup_queries": [],
-                        "synthesized_craft_and_rules": null
-                    }),
-                    220,
-                    48,
-                )
-            }
-            other => panic!("unexpected step {other}"),
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![
-                (WorldBookScope::Character, char_book.to_string()),
-                (WorldBookScope::Global, sensory_book.to_string()),
-            ],
-            user_input: "我伸手将作战报告递给阿米娅，请她核对今天的行动安排。".to_string(),
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 2,
-            ..Default::default()
-        };
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("agent plan succeeds while blocking inadmissible reads");
-
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 2);
-        assert!(
-            result.trace.diagnostics.iter().any(|d| {
-                d.contains("agent read_unit_context inadmissible_blocked:")
-                    && d.contains(&u_amb_matched)
-                    && d.contains("ambiguous_key_quarantine_enforced")
-            }),
-            "expected inadmissible_blocked diagnostic for matched ambiguous unit, got: {:?}",
-            result.trace.diagnostics
-        );
-        assert!(
-            result.trace.diagnostics.iter().any(|d| {
-                d.contains("agent read_unit_context inadmissible_blocked:")
-                    && d.contains(&u_amb_unmatched)
-                    && d.contains("ambiguous_key_quarantine_enforced")
-            }),
-            "expected inadmissible_blocked diagnostic for unmatched ambiguous-only unit, got: {:?}",
-            result.trace.diagnostics
-        );
-        assert!(
-            result.trace.diagnostics.iter().any(|d| {
-                d.contains("agent read_unit_context inadmissible_blocked:")
-                    && d.contains(&u_sensory)
-                    && d.contains("sensory_craft_gate_enforced")
-            }),
-            "expected inadmissible_blocked diagnostic for unfocused global sensory skill, got: {:?}",
-            result.trace.diagnostics
-        );
-        assert!(result.brief.text.contains("VALID-AMIYA-READ-101"));
-        assert!(
-            !result
-                .brief
-                .text
-                .contains("QUARANTINED-AMBIGUOUS-SECRET-991")
-        );
-        assert!(!result.brief.text.contains("UNMATCHED-AMBIGUOUS-SECRET-992"));
-        assert!(!result.brief.text.contains("UNFOCUSED-SENSORY-SECRET-777"));
-        assert!(!result.brief.text.contains("SIBLING-SENSORY-BLOCKED-303"));
-    }
-
-    struct SlowToolWorldCompilerRepo {
-        inner: Arc<StubWorldCompilerRepo>,
-        search_delay: Duration,
-        search_delay_armed: Arc<AtomicBool>,
-        read_siblings_delay: Duration,
-        read_siblings_delay_armed: Arc<AtomicBool>,
-        fail_entry_lookup: Arc<AtomicBool>,
-    }
-
-    #[async_trait]
-    impl WorldCompilerRepository for SlowToolWorldCompilerRepo {
-        async fn list_compiled_entries(
-            &self,
-            book_names: &[String],
-        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
-            self.inner.list_compiled_entries(book_names).await
-        }
-        async fn list_compiled_units(
-            &self,
-            book_names: &[String],
-        ) -> Result<Vec<CompiledUnit>, DomainError> {
-            self.inner.list_compiled_units(book_names).await
-        }
-        async fn get_compiled_unit(
-            &self,
-            unit_id: &str,
-        ) -> Result<Option<CompiledUnit>, DomainError> {
-            self.inner.get_compiled_unit(unit_id).await
-        }
-        async fn list_compiled_triples(
-            &self,
-            book_names: &[String],
-        ) -> Result<Vec<CompiledTriple>, DomainError> {
-            self.inner.list_compiled_triples(book_names).await
-        }
-        async fn list_book_manifests(
-            &self,
-            book_names: &[String],
-        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
-            self.inner.list_book_manifests(book_names).await
-        }
-        async fn upsert_compiled_entry_bundle(
-            &self,
-            bundle: CompiledEntryBundle,
-        ) -> Result<(), DomainError> {
-            self.inner.upsert_compiled_entry_bundle(bundle).await
-        }
-        async fn upsert_compiled_book_bundles(
-            &self,
-            bundles: Vec<CompiledEntryBundle>,
-            manifest: Option<CompiledBookManifest>,
-        ) -> Result<(), DomainError> {
-            self.inner
-                .upsert_compiled_book_bundles(bundles, manifest)
-                .await
-        }
-        async fn prune_stale_book_ir(
-            &self,
-            book_name: &str,
-            live_entries: &[(i64, String)],
-        ) -> Result<usize, DomainError> {
-            self.inner
-                .prune_stale_book_ir(book_name, live_entries)
-                .await
-        }
-        async fn publish_compiled_book_snapshot(
-            &self,
-            book_name: &str,
-            expected_book_revision: Option<i64>,
-            live_entries: &[(i64, String)],
-            bundles: Vec<CompiledEntryBundle>,
-            manifest: BookManifestUpdate,
-        ) -> Result<usize, DomainError> {
-            self.inner
-                .publish_compiled_book_snapshot(
-                    book_name,
-                    expected_book_revision,
-                    live_entries,
-                    bundles,
-                    manifest,
-                )
-                .await
-        }
-        async fn delete_book_ir(&self, book_name: &str) -> Result<(), DomainError> {
-            self.inner.delete_book_ir(book_name).await
-        }
-        async fn search_units_fts(
-            &self,
-            query: &str,
-            book_names: &[String],
-            limit: usize,
-        ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
-            if self.search_delay_armed.swap(false, Ordering::SeqCst) {
-                tokio::time::sleep(self.search_delay).await;
-            }
-            self.inner.search_units_fts(query, book_names, limit).await
-        }
-        async fn list_compiled_units_for_entries(
-            &self,
-            keys: &[(String, i64)],
-        ) -> Result<Vec<CompiledUnit>, DomainError> {
-            if self.read_siblings_delay_armed.swap(false, Ordering::SeqCst) {
-                tokio::time::sleep(self.read_siblings_delay).await;
-            }
-            self.inner.list_compiled_units_for_entries(keys).await
-        }
-        async fn list_compiled_entries_for_keys(
-            &self,
-            keys: &[(String, i64)],
-        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
-            if self.fail_entry_lookup.load(Ordering::SeqCst) {
-                return Err(DomainError::InternalError(
-                    "simulated catalog metadata db error".to_string(),
-                ));
-            }
-            self.inner.list_compiled_entries_for_keys(keys).await
-        }
-    }
-
-    #[tokio::test]
-    async fn large_corpus_zero_hit_catalog_fail_closed_excludes_non_foreground_and_caps_oversized_first_title()
-     {
-        let book = "大型秘库";
-        let oversized_title = format!("超长前置标题{}", "甲".repeat(2_494));
-        assert_eq!(oversized_title.chars().count(), 2_500);
-
-        let mut entries = Vec::with_capacity(262);
-        // `uid = 0` sorts first and carries a 2,500-char title to verify hard per-title & total cap.
-        entries.push(make_entry(
-            book,
-            0,
-            &oversized_title,
-            &["绝密超大键零"],
-            "这是一个无交集的超长标题条目正文内容。",
-            false,
-            false,
-        ));
-        // `uid = 1` valid foreground entry that MUST appear in the L0 catalog.
-        entries.push(make_entry(
-            book,
-            1,
-            "星辰观星台",
-            &["星辰观星台"],
-            "星辰观星台坐落于北方雪峰之巅，收藏着古老星图。",
-            false,
-            false,
-        ));
-        // `uid = 2..=6` restricted / stale entries with ordinary titles that MUST be excluded.
-        entries.push(make_entry(
-            book,
-            2,
-            "隐秘素材资产组件",
-            &["隐秘素材资产组件"],
-            "普通外观的素材组件正文内容。",
-            false,
-            false,
-        ));
-        entries.push(make_entry(
-            book,
-            3,
-            "受保护外部谓词条目",
-            &["受保护外部谓词条目"],
-            "普通外观的受保护谓词条目正文内容。",
-            false,
-            false,
-        ));
-        entries.push(make_entry(
-            book,
-            4,
-            "后台状态更新器条目",
-            &["后台状态更新器条目"],
-            "普通外观的后台状态更新条目正文内容。",
-            false,
-            false,
-        ));
-        entries.push(make_entry(
-            book,
-            5,
-            "系统内部专用条目",
-            &["系统内部专用条目"],
-            "普通外观的系统内部条目正文内容。",
-            false,
-            false,
-        ));
-        entries.push(make_entry(
-            book,
-            6,
-            "过期哈希待重编条目",
-            &["过期哈希待重编条目"],
-            "普通外观的过期哈希条目正文内容。",
-            false,
-            false,
-        ));
-        // Fill past `COARSE_PREFILTER_UNIT_THRESHOLD` (250) so `use_coarse_prefilter == true`.
-        for uid in 7..=260 {
-            entries.push(make_entry(
-                book,
-                uid,
-                &format!("远古地志卷{uid:03}"),
-                &[&format!("地志专属词{uid:03}")],
-                &format!("远古地志卷{uid:03}记录了偏远山谷的地形与物产。"),
-                false,
-                false,
-            ));
-        }
-        // One pinned constant `turn_contract` keeps the large-corpus coarse retrieval state alive
-        // while leaving `non_pinned` empty so `ZeroHitRescue` wakes with `use_coarse_prefilter == true`
-        // and `uid = 0..=260` absent from `state.fg_entries`.
-        entries.push(make_entry(
-            book,
-            999,
-            "常驻回合契约",
-            &[],
-            "每回合叙事保持严谨连贯。",
-            true,
-            false,
-        ));
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, entries.clone()).await;
-        let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let fail_entry_lookup = Arc::new(AtomicBool::new(false));
-        let compiler_repo = Arc::new(SlowToolWorldCompilerRepo {
-            inner: inner_compiler_repo.clone(),
-            search_delay: Duration::ZERO,
-            search_delay_armed: Arc::new(AtomicBool::new(false)),
-            read_siblings_delay: Duration::ZERO,
-            read_siblings_delay_armed: Arc::new(AtomicBool::new(false)),
-            fail_entry_lookup: fail_entry_lookup.clone(),
-        });
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let contract_live = entries.iter().find(|e| e.uid == 999).unwrap();
-        inner_compiler_repo
-            .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                entry: CompiledEntryRecord {
-                    book_name: book.to_string(),
-                    uid: 999,
-                    content_sha256: contract_live.content_sha256.clone(),
-                    input_fingerprint: "fp-contract-999".to_string(),
-                    ir_version: WORLD_IR_VERSION,
-                    role_kind: EntrySemanticRole::ProceduralSkill,
-                    audience: EntryAudience::Foreground,
-                    compiler_mode: CompilerSourceMode::LocalHeuristic,
-                    core_card: contract_live.comment.clone(),
-                    disambiguation_hints: Vec::new(),
-                    guarded_external_predicate: None,
-                    requires_runtime_eval: false,
-                    compiled_at_ms: 1,
-                },
-                units: vec![CompiledUnit {
-                    unit_id: format!("{book}#999#u00:turn_contract"),
-                    book_name: book.to_string(),
-                    uid: 999,
-                    content_sha256: contract_live.content_sha256.clone(),
-                    unit_kind: UnitKind::SkillDirective,
-                    facet: "turn_contract".to_string(),
-                    domain_slot: "turn_contract".to_string(),
-                    exclusive_group: String::new(),
-                    title: contract_live.comment.clone(),
-                    compact_text: contract_live.content.clone(),
-                    activation_condition: String::new(),
-                    termination_condition: String::new(),
-                    trigger_intents: Vec::new(),
-                    byte_start: 0,
-                    byte_end: contract_live.content.len(),
-                    token_count: estimate_tokens_fast(&contract_live.content),
-                    requires_runtime_eval: false,
-                }],
-                triples: Vec::new(),
-            })
-            .await
-            .unwrap();
-
-        // Overwrite `uid = 2..=6` compiled metadata to exercise every fail-closed gate while
-        // keeping `WORLD_IR_VERSION` and entry counts warm (no automatic recompilation).
-        struct RestrictedOverride {
-            uid: i64,
-            role_kind: EntrySemanticRole,
-            audience: EntryAudience,
-            guarded_external_predicate: Option<&'static str>,
-            override_sha: Option<&'static str>,
-        }
-        let restricted_overrides = [
-            RestrictedOverride {
-                uid: 2,
-                role_kind: EntrySemanticRole::AssetComponent,
-                audience: EntryAudience::Foreground,
-                guarded_external_predicate: None,
-                override_sha: None,
-            },
-            RestrictedOverride {
-                uid: 3,
-                role_kind: EntrySemanticRole::DeclarativeEntity,
-                audience: EntryAudience::Foreground,
-                guarded_external_predicate: Some("getvar('secret_flag') == 1"),
-                override_sha: None,
-            },
-            RestrictedOverride {
-                uid: 4,
-                role_kind: EntrySemanticRole::DeclarativeEntity,
-                audience: EntryAudience::BackgroundUpdaterOnly,
-                guarded_external_predicate: None,
-                override_sha: None,
-            },
-            RestrictedOverride {
-                uid: 5,
-                role_kind: EntrySemanticRole::DeclarativeEntity,
-                audience: EntryAudience::SystemOnly,
-                guarded_external_predicate: None,
-                override_sha: None,
-            },
-            RestrictedOverride {
-                uid: 6,
-                role_kind: EntrySemanticRole::DeclarativeEntity,
-                audience: EntryAudience::Foreground,
-                guarded_external_predicate: None,
-                override_sha: Some("stale-content-sha256-mismatch"),
-            },
-        ];
-        for item in restricted_overrides {
-            let live = entries.iter().find(|e| e.uid == item.uid).unwrap();
-            let sha = item
-                .override_sha
-                .map(str::to_string)
-                .unwrap_or_else(|| live.content_sha256.clone());
-            compiler_repo
-                .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                    entry: CompiledEntryRecord {
-                        book_name: book.to_string(),
-                        uid: item.uid,
-                        content_sha256: sha.clone(),
-                        input_fingerprint: format!("fp-restricted-{}", item.uid),
-                        ir_version: WORLD_IR_VERSION,
-                        role_kind: item.role_kind,
-                        audience: item.audience,
-                        compiler_mode: CompilerSourceMode::LocalHeuristic,
-                        core_card: live.comment.clone(),
-                        disambiguation_hints: Vec::new(),
-                        guarded_external_predicate: item
-                            .guarded_external_predicate
-                            .map(str::to_string),
-                        requires_runtime_eval: false,
-                        compiled_at_ms: 1,
-                    },
-                    units: vec![CompiledUnit {
-                        unit_id: format!("{book}#{}#u00:core", item.uid),
-                        book_name: book.to_string(),
-                        uid: item.uid,
-                        content_sha256: sha,
-                        unit_kind: UnitKind::EntityFacet,
-                        facet: "core".to_string(),
-                        domain_slot: "entity:core".to_string(),
-                        exclusive_group: String::new(),
-                        title: live.comment.clone(),
-                        compact_text: live.content.clone(),
-                        activation_condition: String::new(),
-                        termination_condition: String::new(),
-                        trigger_intents: Vec::new(),
-                        byte_start: 0,
-                        byte_end: live.content.len(),
-                        token_count: estimate_tokens_fast(&live.content),
-                        requires_runtime_eval: false,
-                    }],
-                    triples: Vec::new(),
-                })
-                .await
-                .unwrap();
-        }
-
-        let oversized_clone = oversized_title.clone();
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, req| {
-            assert_eq!(step, 1);
-            let catalog_idx = req
-                .user_prompt
-                .find("CATALOG (")
-                .expect("zero-hit Step 1 user_prompt must contain L0 CATALOG section");
-            let catalog_section = &req.user_prompt[catalog_idx..];
-            assert!(
-                catalog_section.chars().count() <= super::MAX_ZERO_HIT_CATALOG_CHARS,
-                "CATALOG section exceeded hard char cap: {} > {}\n{catalog_section}",
-                catalog_section.chars().count(),
-                super::MAX_ZERO_HIT_CATALOG_CHARS
-            );
-            for forbidden in [
-                "隐秘素材资产组件",
-                "受保护外部谓词条目",
-                "后台状态更新器条目",
-                "系统内部专用条目",
-                "过期哈希待重编条目",
-                oversized_clone.as_str(),
-            ] {
-                assert!(
-                    !req.user_prompt.contains(forbidden),
-                    "Step 1 user_prompt must not leak restricted or unclipped title `{forbidden}`:\n{}",
-                    req.user_prompt
-                );
-            }
-            assert!(
-                catalog_section.contains("星辰观星台"),
-                "Step 1 L0 catalog must include verified foreground entry `星辰观星台`:\n{catalog_section}"
-            );
-            assert!(
-                catalog_section.contains("超长前置标题"),
-                "Step 1 L0 catalog should retain clipped prefix of oversized valid foreground title:\n{catalog_section}"
-            );
-            ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                180,
-                35,
-            )
-        });
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "今晚寒风凛冽，我想起那些尘封许久的神秘旧事。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        // Prove the large-corpus coarse prefilter path is genuinely active and `uid = 1..=6`
-        // are NOT pre-populated in `state.fg_entries`.
-        let book_names = ordered_unique_book_names(&req.scoped_books);
-        let book_scope_by_name = build_book_scope_by_name(&req.scoped_books);
-        let query_signals = build_query_signals(&req);
-        let mut inspect_trace = WorldCompilerTurnTrace::default();
-        let state = retrieve_and_score_candidates(
-            &service,
-            &req,
-            &book_names,
-            &book_scope_by_name,
-            &query_signals,
-            2000,
-            &mut inspect_trace,
-        )
-        .await
-        .unwrap()
-        .expect("large-corpus zero-hit state must be produced");
-        assert!(
-            state.use_coarse_prefilter,
-            "expected > 250 entries to activate use_coarse_prefilter"
-        );
-        for uid in 0..=6 {
-            assert!(
-                !state.fg_entries.contains_key(&(book.to_string(), uid)),
-                "uid={uid} must not be preloaded in state.fg_entries on coarse zero-hit path"
-            );
-        }
-
-        // Verify DB-error fail-closed: when metadata lookup fails, unverified headers are excluded.
-        fail_entry_lookup.store(true, Ordering::SeqCst);
-        let mut err_diags = Vec::new();
-        let err_catalog = super::build_zero_hit_rescue_catalog(
-            &service,
-            &state,
-            &book_scope_by_name,
-            &mut err_diags,
-        )
-        .await;
-        fail_entry_lookup.store(false, Ordering::SeqCst);
-        assert!(
-            err_diags
-                .iter()
-                .any(|d| d.contains("zero_hit_catalog_metadata_error")),
-            "expected sanitized DB-error diagnostic, got: {err_diags:?}"
-        );
-        for unverified in [
-            "星辰观星台",
-            "隐秘素材资产组件",
-            "受保护外部谓词条目",
-            "后台状态更新器条目",
-            "系统内部专用条目",
-        ] {
-            assert!(
-                !err_catalog.contains(unverified),
-                "DB error must fail closed and exclude unverified header `{unverified}`:\n{err_catalog}"
-            );
-        }
-
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("large-corpus zero-hit rescue succeeds fail-closed");
-
-        assert_eq!(
-            mock_llm.call_count.load(Ordering::SeqCst),
-            1,
-            "large corpus zero-hit trace: {:?}",
-            result.trace
-        );
-        assert!(result.trace.agent_zero_hit_rescue);
-    }
-
-    #[tokio::test]
-    async fn hard_cumulative_token_budget_enforces_step1_dynamic_cap_finish_overshoot_and_missing_usage()
-     {
-        let book = "硬预算测试书";
-        let e1 = make_entry(
-            book,
-            1,
-            "银月圣坛",
-            &["银月圣坛"],
-            "银月圣坛位于白塔之巅，编号 HARD-BUDGET-1，由【白塔守夜人】看守。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "白塔守夜人",
-            &["白塔守夜人"],
-            "白塔守夜人是隐居钟楼的古老护卫，掌管永熄秘火 HARD-BUDGET-2。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let base_req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我登上银月圣坛仰望星空。".to_string(),
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            agent_max_total_tokens: 2_000,
-            ..Default::default()
-        };
-
-        // Case A: Step 1 estimated input + MIN_AGENT_COMPLETION_RESERVE (256) > max_total_tokens ->
-        // 0 LLM calls, agent_budget_capped == true, agent_skip_reason == agent_token_budget_exhausted.
-        let never_called_llm = ScriptedAgentLlmClient::new(|step, _| {
-            panic!(
-                "Step 1 pre-send admission must block oversized prompt before call (got step {step})"
-            )
-        });
-        let req_case_a = PlannedWorldContextRequest {
-            user_input: format!(
-                "我登上银月圣坛仰望星空，并复述这段漫长祷文：{}",
-                "星尘漫卷潮汐微鸣长河清风拂过云海彼端。".repeat(60)
-            ),
-            ..base_req.clone()
-        };
-        let res_a = service
-            .plan_world_context(&req_case_a, Some(&never_called_llm))
-            .await
-            .expect("Case A falls back locally with 0 LLM calls");
-        assert_eq!(never_called_llm.call_count.load(Ordering::SeqCst), 0);
-        assert_eq!(res_a.trace.agent_steps_used, 0);
-        assert!(
-            res_a.trace.agent_budget_capped,
-            "Case A trace: {:?}",
-            res_a.trace
-        );
-        assert_eq!(
-            res_a.trace.agent_skip_reason.as_deref(),
-            Some("agent_token_budget_exhausted")
-        );
-        assert!(res_a.brief.text.contains("HARD-BUDGET-1"));
-
-        // Also verify the 1-pass Reconstructor path enforces the same Step 1 pre-send token cap.
-        let req_case_a_1pass = PlannedWorldContextRequest {
-            adaptive_retrieval_agent_enabled: false,
-            ..req_case_a
-        };
-        let res_a_1pass = service
-            .plan_world_context(&req_case_a_1pass, Some(&never_called_llm))
-            .await
-            .expect("Case A (1-pass) falls back locally with 0 LLM calls");
-        assert_eq!(never_called_llm.call_count.load(Ordering::SeqCst), 0);
-        assert_eq!(res_a_1pass.trace.agent_steps_used, 0);
-        assert!(res_a_1pass.trace.agent_budget_capped);
-        assert_eq!(
-            res_a_1pass.trace.agent_skip_reason.as_deref(),
-            Some("agent_token_budget_exhausted")
-        );
-        assert!(res_a_1pass.brief.text.contains("HARD-BUDGET-1"));
-
-        // Case B: Tight budget -> Step 1 succeeds with dynamically shrunk `max_tokens < RECONSTRUCTOR_MAX_TOKENS`,
-        // then Step 2's full prefix + followup would exceed remaining budget -> Step 2 is NOT sent.
-        let observed_step1_max_tokens = Arc::new(AtomicUsize::new(0));
-        let observed_clone = observed_step1_max_tokens.clone();
-        let case_b_llm = ScriptedAgentLlmClient::new(move |step, req| {
-            assert_eq!(step, 1, "pre-send admission must block Step 2 LLM call");
-            observed_clone.store(req.max_tokens as usize, Ordering::SeqCst);
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                900,
-                120,
-            )
-        });
-        let res_b = service
-            .plan_world_context(&base_req, Some(&case_b_llm))
-            .await
-            .expect("Case B dynamically shrinks Step 1 max_tokens and caps before Step 2");
-        assert_eq!(case_b_llm.call_count.load(Ordering::SeqCst), 1);
-        let step1_max = observed_step1_max_tokens.load(Ordering::SeqCst) as u32;
-        assert!(
-            step1_max < super::RECONSTRUCTOR_MAX_TOKENS
-                && step1_max >= super::MIN_AGENT_COMPLETION_RESERVE as u32,
-            "expected Step 1 max_tokens in [256, {}), got {step1_max}",
-            super::RECONSTRUCTOR_MAX_TOKENS
-        );
-        assert!(res_b.trace.agent_budget_capped);
-        assert_eq!(
-            res_b.trace.agent_skip_reason.as_deref(),
-            Some("agent_token_budget_exhausted")
-        );
-        assert!(res_b.brief.text.contains("HARD-BUDGET-1"));
-        assert!(res_b.brief.text.contains("HARD-BUDGET-2"));
-
-        // Case C: Upstream returns `Finish` whose reported usage pushes consumed > max_total_tokens ->
-        // `agent_budget_capped == true` is recorded while still honoring the valid paid Finish plan.
-        let u1_c = u1.clone();
-        let case_c_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(step, 1);
-            ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [u1_c],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [u1_c],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                1_850,
-                350,
-            )
-        });
-        let res_c = service
-            .plan_world_context(&base_req, Some(&case_c_llm))
-            .await
-            .expect("Case C records overshoot on Finish while returning valid plan");
-        assert_eq!(case_c_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_c.trace.agent_budget_capped);
-        assert!(
-            res_c
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_token_budget_exceeded")),
-            "expected agent_token_budget_exceeded diagnostic, got: {:?}",
-            res_c.trace.diagnostics
-        );
-        assert!(res_c.brief.text.contains("HARD-BUDGET-1"));
-
-        // Case D: Upstream omits usage (`prompt_tokens = 0, completion_tokens = 0`) ->
-        // conservative fast estimation still accounts non-zero tokens and enforces the cap on Step 2.
-        let case_d_llm = ScriptedAgentLlmClient::new(|step, _| {
-            assert_eq!(
-                step, 1,
-                "missing-usage conservative accounting must block Step 2 LLM call"
-            );
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                0,
-                0,
-            )
-        });
-        let res_d = service
-            .plan_world_context(&base_req, Some(&case_d_llm))
-            .await
-            .expect("Case D conservatively estimates missing usage and caps before Step 2");
-        assert_eq!(case_d_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_d.trace.reconstructor_prompt_tokens > 0);
-        assert!(res_d.trace.reconstructor_completion_tokens > 0);
-        assert!(res_d.trace.agent_budget_capped);
-        assert_eq!(
-            res_d.trace.agent_skip_reason.as_deref(),
-            Some("agent_token_budget_exhausted")
-        );
-        assert!(res_d.brief.text.contains("HARD-BUDGET-1"));
-        assert!(res_d.brief.text.contains("HARD-BUDGET-2"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn hard_wall_clock_deadline_aborts_slow_tool_execution_and_falls_back_locally() {
-        let book = "工具超时测试书";
-        let e1 = make_entry(
-            book,
-            1,
-            "银月圣坛",
-            &["银月圣坛"],
-            "银月圣坛位于白塔之巅，编号 TIMEOUT-ALTAR-1，由【白塔守夜人】看守。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "白塔守夜人",
-            &["白塔守夜人"],
-            "白塔守夜人是隐居钟楼的古老护卫，掌管永熄秘火 TIMEOUT-WATCHER-2。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2]).await;
-        let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let search_delay_armed = Arc::new(AtomicBool::new(false));
-        let read_siblings_delay_armed = Arc::new(AtomicBool::new(false));
-        let slow_compiler_repo = Arc::new(SlowToolWorldCompilerRepo {
-            inner: inner_compiler_repo.clone(),
-            search_delay: Duration::from_millis(4_000),
-            search_delay_armed: search_delay_armed.clone(),
-            read_siblings_delay: Duration::from_millis(4_000),
-            read_siblings_delay_armed: read_siblings_delay_armed.clone(),
-            fail_entry_lookup: Arc::new(AtomicBool::new(false)),
-        });
-
-        let service = WorldCompilerService::new(info_repo, slow_compiler_repo);
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let u1 = inner_compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我登上银月圣坛仰望星空。".to_string(),
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            agent_timeout_ms: 2_000,
-            ..Default::default()
-        };
-
-        // Subcase 1: Fast LLM (<10ms) emits `search_units`, while `search_units_fts` sleeps 4,000ms.
-        let arm_search = search_delay_armed.clone();
-        let search_tool_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(step, 1);
-            arm_search.store(true, Ordering::SeqCst);
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": ["白塔守夜人"],
-                    "read_unit_context": []
-                }),
-                140,
-                30,
-            )
-        });
-        let start_search = tokio::time::Instant::now();
-        let res_search = service
-            .plan_world_context(&req, Some(&search_tool_llm))
-            .await
-            .expect("slow search_units must abort at deadline and fall back locally");
-        let elapsed_search = start_search.elapsed();
-        assert!(
-            elapsed_search < Duration::from_millis(3_000),
-            "expected slow search_units to abort near 2,000ms deadline, got {elapsed_search:?}"
-        );
-        assert_eq!(search_tool_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_search.trace.agent_budget_capped);
-        assert_eq!(
-            res_search.trace.agent_skip_reason.as_deref(),
-            Some("agent_timeout")
-        );
-        assert!(
-            res_search
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_tool_timeout")),
-            "expected agent_tool_timeout diagnostic, got: {:?}",
-            res_search.trace.diagnostics
-        );
-        assert!(res_search.brief.text.contains("TIMEOUT-ALTAR-1"));
-
-        // Subcase 2: Fast LLM (<10ms) emits `read_unit_context`, while sibling repo lookup sleeps 4,000ms.
-        let arm_read = read_siblings_delay_armed.clone();
-        let u1_c = u1.clone();
-        let read_tool_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(step, 1);
-            arm_read.store(true, Ordering::SeqCst);
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "search_units": [],
-                    "read_unit_context": [u1_c]
-                }),
-                140,
-                30,
-            )
-        });
-        let start_read = tokio::time::Instant::now();
-        let res_read = service
-            .plan_world_context(&req, Some(&read_tool_llm))
-            .await
-            .expect("slow read_unit_context must abort at deadline and fall back locally");
-        let elapsed_read = start_read.elapsed();
-        assert!(
-            elapsed_read < Duration::from_millis(3_000),
-            "expected slow read_unit_context to abort near 2,000ms deadline, got {elapsed_read:?}"
-        );
-        assert_eq!(read_tool_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_read.trace.agent_budget_capped);
-        assert_eq!(
-            res_read.trace.agent_skip_reason.as_deref(),
-            Some("agent_timeout")
-        );
-        assert!(
-            res_read
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("agent_tool_timeout")),
-            "expected agent_tool_timeout diagnostic, got: {:?}",
-            res_read.trace.diagnostics
-        );
-        assert!(res_read.brief.text.contains("TIMEOUT-ALTAR-1"));
-    }
-
-    #[tokio::test]
-    async fn sufficiency_gate_does_not_skip_when_source_comment_mentions_unrecalled_target() {
-        let book = "标题跨引用门控书";
-        let altar_entry = make_entry(
-            book,
-            1,
-            "祭坛使用说明（参见【白塔守夜人】）",
-            &["祭坛"],
-            "祭坛位于白塔顶层，启动仪式前必须先向【白塔守夜人】报备，校验码 ALTAR-CROSSREF-1。",
-            false,
-            false,
-        );
-        let self_ref_entry = make_entry(
-            book,
-            2,
-            "【星轨罗盘】使用档案",
-            &["星轨罗盘"],
-            "【星轨罗盘】用于校准极夜航向，校验码 COMPASS-SELFREF-2。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo
-            .put_book(book, 1, vec![altar_entry, self_ref_entry])
-            .await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我走近祭坛查看刻痕。".to_string(),
-            token_budget: 2000,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-
-        // Direct unit assertion on `evaluate_local_sufficiency_gate`: source comment containing
-        // `（参见【白塔守夜人】）` must NOT falsely self-cover the unrecalled target `白塔守夜人`.
-        let book_names = ordered_unique_book_names(&req.scoped_books);
-        let book_scope_by_name = build_book_scope_by_name(&req.scoped_books);
-        let query_signals = build_query_signals(&req);
-        let mut trace = WorldCompilerTurnTrace::default();
-        let state = retrieve_and_score_candidates(
-            &service,
-            &req,
-            &book_names,
-            &book_scope_by_name,
-            &query_signals,
-            2000,
-            &mut trace,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved state for altar entry");
-        assert_eq!(state.candidate_slate.len(), 1);
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req,
-                &state,
-                &book_scope_by_name,
-                &query_signals,
-                2000,
-                &trace,
-            ),
-            super::LocalSufficiencyDecision::InvokeAgent
-        );
-
-        // End-to-end verification: Agent LLM IS invoked (not skipped as `local_evidence_sufficient`).
-        let u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-        let u1_c = u1.clone();
-        let mock_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(step, 1);
-            ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [u1_c],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [u1_c],
-                    "lookup_queries": [],
-                    "synthesized_craft_and_rules": null
-                }),
-                150,
-                40,
-            )
-        });
-        let result = service
-            .plan_world_context(&req, Some(&mock_llm))
-            .await
-            .expect("unresolved target in source comment must invoke agent");
-        assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(!result.trace.agent_skipped_sufficient);
-        assert_ne!(
-            result.trace.agent_skip_reason.as_deref(),
-            Some("local_evidence_sufficient")
-        );
-
-        // Positive control: genuine self-heading `【星轨罗盘】使用档案` referencing `【星轨罗盘】`
-        // still fast-paths as `Sufficient("local_evidence_sufficient")`.
-        let self_req = PlannedWorldContextRequest {
-            user_input: "请查看星轨罗盘的校准状态。".to_string(),
-            ..req
-        };
-        let self_signals = build_query_signals(&self_req);
-        let mut self_trace = WorldCompilerTurnTrace::default();
-        let self_state = retrieve_and_score_candidates(
-            &service,
-            &self_req,
-            &book_names,
-            &book_scope_by_name,
-            &self_signals,
-            2000,
-            &mut self_trace,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved state for self-ref compass entry");
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &self_req,
-                &self_state,
-                &book_scope_by_name,
-                &self_signals,
-                2000,
-                &self_trace,
-            ),
-            super::LocalSufficiencyDecision::Sufficient("local_evidence_sufficient")
-        );
-
-        // Codex vNext.9 Round 2 P2-02: Same-entry multi-unit sibling (same book + same uid,
-        // distinct `unit_id`) whose title mentions `祭坛使用说明（参见【白塔守夜人】）` must ALSO
-        // use `is_self_heading_match` and MUST NOT falsely mark the unrecalled `白塔守夜人`
-        // target as covered.
-        let mut multi_unit_state = state;
-        let mut sibling_cand = multi_unit_state.candidate_slate[0].clone();
-        sibling_cand.unit.unit_id = format!("{book}#1#u01:details");
-        sibling_cand.unit.title = "祭坛使用说明（参见【白塔守夜人】）".to_string();
-        sibling_cand.unit.compact_text = "补充铭文：触发后立即召唤【白塔守夜人】审查。".to_string();
-        multi_unit_state
-            .candidates_by_id
-            .insert(sibling_cand.unit.unit_id.clone(), sibling_cand.clone());
-        multi_unit_state.candidate_slate.push(sibling_cand);
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &PlannedWorldContextRequest {
-                    scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-                    user_input: "我走近祭坛查看刻痕。".to_string(),
-                    token_budget: 2000,
-                    use_llm_reconstructor: true,
-                    adaptive_retrieval_agent_enabled: true,
-                    agent_max_steps: 3,
-                    ..Default::default()
-                },
-                &multi_unit_state,
-                &book_scope_by_name,
-                &query_signals,
-                2000,
-                &trace,
-            ),
-            super::LocalSufficiencyDecision::InvokeAgent,
-            "same-entry sibling unit title mentioning unrecalled target must not falsely cover it"
-        );
-    }
-
-    /// Codex vNext.9 Round 2 P1-01 + P2-01 regression test:
-    /// 1. Finish responses carrying `lookup_queries` share the EXACT same end-to-end `agent_deadline`
-    ///    so a slow 1-hop router lookup aborts at the 2s deadline instead of hanging 4s+, sets
-    ///    `agent_budget_capped = true` / `agent_skip_reason = Some("agent_timeout")`, accounts
-    ///    for lookup time in `llm_stage_ms`, and preserves validated Finish selections.
-    /// 2. Multi-step pre-send token admission enforces the previous step's provider-reported
-    ///    `prompt_tokens` as the immutable prefix floor: with a 3,000-token budget and Step 1
-    ///    reporting `1600 + 100` tokens (remaining = 1,300), Step 2 is blocked BEFORE sending even
-    ///    when fast estimation of the full prompt is lower than 1,300.
-    #[tokio::test]
-    async fn finish_lookup_queries_obeys_deadline_and_step2_respects_reported_prefix_floor() {
-        let book = "终审边界书";
-        let e1 = make_entry(
-            book,
-            1,
-            "白塔契约碑",
-            &["契约碑"],
-            "白塔契约碑矗立于北麓广场，刻有铭文 VERIFIED-FINISH-UNIT-01，触碰后可查阅【白塔守夜人】档案。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "白塔守夜人",
-            &["白塔守夜人"],
-            "白塔守夜人负责夜间巡视，代号 WATCHER-LATE-02。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1, e2]).await;
-        let base_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let base_service = WorldCompilerService::new(info_repo.clone(), base_compiler_repo.clone());
-        base_service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let u1 = base_compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap()[0]
-            .unit_id
-            .clone();
-
-        // Part 1 (P1-01): Slow `search_units_fts` during Finish `lookup_queries` must abort at
-        // the shared 2,000ms deadline while keeping the validated Finish unit `u1`.
-        let search_delay_armed = Arc::new(AtomicBool::new(false));
-        let slow_compiler_repo = Arc::new(SlowToolWorldCompilerRepo {
-            inner: base_compiler_repo.clone(),
-            search_delay: Duration::from_millis(4_000),
-            search_delay_armed: Arc::clone(&search_delay_armed),
-            read_siblings_delay: Duration::ZERO,
-            read_siblings_delay_armed: Arc::new(AtomicBool::new(false)),
-            fail_entry_lookup: Arc::new(AtomicBool::new(false)),
-        });
-        let slow_service = WorldCompilerService::new(info_repo.clone(), slow_compiler_repo);
-        let u1_finish = u1.clone();
-        let arm_on_finish = Arc::clone(&search_delay_armed);
-        let finish_lookup_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(step, 1);
-            // Arm the 4,000ms search delay ONLY after Step 1's initial retrieval has finished,
-            // so it strictly exercises Finish `lookup_queries` under the shared `agent_deadline`.
-            arm_on_finish.store(true, Ordering::SeqCst);
-            ok_resp(
-                serde_json::json!({
-                    "action": "finish",
-                    "rejected_false_positives": [],
-                    "selected_world_facts": [u1_finish],
-                    "selected_characters": [],
-                    "selected_skills": [],
-                    "selected_references": [],
-                    "need_verbatim_spans": [u1_finish],
-                    "lookup_queries": ["白塔守夜人"],
-                    "synthesized_craft_and_rules": null
-                }),
-                180,
-                50,
-            )
-        });
-        let start = std::time::Instant::now();
-        let res_timeout = slow_service
-            .plan_world_context(
-                &PlannedWorldContextRequest {
-                    scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-                    user_input: "我伸手抚摸契约碑的铭文。".to_string(),
-                    token_budget: 2_000,
-                    use_llm_reconstructor: true,
-                    adaptive_retrieval_agent_enabled: true,
-                    agent_max_steps: 3,
-                    agent_timeout_ms: 2_000,
-                    ..Default::default()
-                },
-                Some(&finish_lookup_llm),
-            )
-            .await
-            .expect("finish lookup_queries timeout must degrade cleanly");
-        let elapsed_ms = start.elapsed().as_millis();
-        assert!(
-            elapsed_ms < 3_200,
-            "finish lookup_queries must abort near 2,000ms deadline, took {elapsed_ms}ms"
-        );
-        assert!(res_timeout.trace.agent_budget_capped);
-        assert_eq!(
-            res_timeout.trace.agent_skip_reason.as_deref(),
-            Some("agent_timeout")
-        );
-        assert!(
-            res_timeout
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("router_1hop_lookup_timeout")),
-            "expected router_1hop_lookup_timeout diagnostic: {:?}",
-            res_timeout.trace.diagnostics
-        );
-        assert!(
-            res_timeout.trace.llm_stage_ms >= 1_800,
-            "llm_stage_ms must include timed-out finish lookup_queries latency, got {}ms",
-            res_timeout.trace.llm_stage_ms
-        );
-        assert!(
-            res_timeout.brief.text.contains("VERIFIED-FINISH-UNIT-01"),
-            "validated finish selection must be preserved on lookup_queries timeout"
-        );
-
-        // Part 2 (P2-01): Monotonic observed-prefix floor blocks Step 2 when Step 1 reported
-        // `1600 + 100 = 1700` on a `3000` budget (remaining = 1300 < 1600 + delta + 256), even
-        // though fast estimation of the full Step 2 prompt is well below 1300.
-        let u1_read = u1.clone();
-        let prefix_floor_llm = ScriptedAgentLlmClient::new(move |step, _| {
-            assert_eq!(
-                step, 1,
-                "Step 2 must be blocked before sending by observed 1600-token prefix floor"
-            );
-            ok_resp(
-                serde_json::json!({
-                    "action": "tool_call",
-                    "read_unit_context": [u1_read],
-                    "search_units": []
-                }),
-                1_600,
-                100,
-            )
-        });
-        let res_prefix = base_service
-            .plan_world_context(
-                &PlannedWorldContextRequest {
-                    scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-                    user_input: "我伸手抚摸契约碑的铭文。".to_string(),
-                    token_budget: 2_000,
-                    use_llm_reconstructor: true,
-                    adaptive_retrieval_agent_enabled: true,
-                    agent_max_steps: 3,
-                    agent_max_total_tokens: 3_000,
-                    ..Default::default()
-                },
-                Some(&prefix_floor_llm),
-            )
-            .await
-            .expect("prefix floor cap must fall back locally without error");
-        assert_eq!(prefix_floor_llm.call_count.load(Ordering::SeqCst), 1);
-        assert!(res_prefix.trace.agent_budget_capped);
-        assert_eq!(
-            res_prefix.trace.agent_skip_reason.as_deref(),
-            Some("agent_token_budget_exhausted")
-        );
-        assert!(res_prefix.brief.text.contains("VERIFIED-FINISH-UNIT-01"));
-    }
-
-    #[tokio::test]
-    async fn format_agnostic_cross_reference_wakes_agent_without_brackets() {
-        // Verify broadened delimiter extraction and status-bar / noise rejection directly.
-        let extracted = super::extract_bracketed_cross_references(
-            "唤醒【月蚀仪式】、唤醒《星辰秘典》、唤醒「赤月血脉」、唤醒『守夜人誓约』、唤醒[血脉觉醒检定]、参见[规则]:凛冬圣印反制，忽略【雾港观测记录｜气压稳定｜灯塔正常】与[HP=100|MP=50]与[a]。",
-        );
-        for expected in [
-            "月蚀仪式",
-            "星辰秘典",
-            "赤月血脉",
-            "守夜人誓约",
-            "血脉觉醒检定",
-            "凛冬圣印反制",
-        ] {
-            assert!(
-                extracted.iter().any(|item| item == expected),
-                "expected `{expected}` in extracted cross-refs: {extracted:?}"
-            );
-        }
-        assert!(
-            !extracted
-                .iter()
-                .any(|item| item.contains('｜') || item.contains('|') || item.contains('=')),
-            "status-bar templates must be rejected: {extracted:?}"
-        );
-
-        let book = "无括号多跳闭环书";
-        let hop1_variants = [
-            "唤醒【月蚀仪式】",
-            "唤醒月蚀仪式",
-            "唤醒《月蚀仪式》",
-            "唤醒「月蚀仪式」",
-            "唤醒[月蚀仪式]",
-        ];
-
-        for (variant_idx, hop1_ref_phrase) in hop1_variants.iter().enumerate() {
-            let mut hop1 = make_entry(
-                book,
-                1,
-                "滴血银匕",
-                &["银匕首"],
-                &format!(
-                    "滴血银匕是仪祭短刃，每当血槽沾染鲜血时短刃会发出低沉嗡鸣并立刻{hop1_ref_phrase}（HOP1_SILVER_DAGGER）。"
-                ),
-                false,
-                false,
-            );
-            hop1.prevent_recursion = true;
-
-            let mut hop2 = make_entry(
-                book,
-                2,
-                "月蚀仪式",
-                &["月蚀仪式"],
-                "月蚀仪式是银月教团失传的禁忌共鸣术式，唤醒后会令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。",
-                false,
-                false,
-            );
-            hop2.prevent_recursion = true;
-            hop2.exclude_recursion = true;
-
-            let mut hop3 = make_entry(
-                book,
-                3,
-                "赤月血脉",
-                &["赤月血脉"],
-                "赤月血脉苏醒后双瞳转为猩红，紧接着会引动血脉觉醒检定（HOP3_CRIMSON_BLOODLINE）。",
-                false,
-                false,
-            );
-            hop3.prevent_recursion = true;
-            hop3.exclude_recursion = true;
-
-            let mut hop4 = make_entry(
-                book,
-                4,
-                "血脉觉醒检定",
-                &["血脉觉醒检定"],
-                "血脉觉醒检定公式：2d6 + 意志 >= 9（HOP4_AWAKENING_CHECK），失败陷入红月狂化。",
-                false,
-                false,
-            );
-            hop4.prevent_recursion = true;
-            hop4.exclude_recursion = true;
-
-            let tavern = make_entry(
-                book,
-                5,
-                "旧港口酒馆",
-                &["旧港口酒馆", "热麦酒"],
-                "【旧港口酒馆】坐落在雾港石阶尽头的老牌木屋酒馆，老板娘玛尔塔的招牌是加了肉桂与丁香的热麦酒，每杯售价 3 枚铜币（SIMPLE_TAVERN_FACT）。",
-                false,
-                false,
-            );
-
-            let info_repo = Arc::new(StubWorldInfoRepo::default());
-            info_repo
-                .put_book(book, 1, vec![hop1, hop2, hop3, hop4, tavern])
-                .await;
-            let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-            let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-            service
-                .compile_books(
-                    &[book.to_string()],
-                    &CompileBooksOptions {
-                        force_recompile: true,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .unwrap();
-
-            let req = PlannedWorldContextRequest {
-                scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-                user_input: "我划破指尖，把一滴血滴在银匕首的凹槽上。".to_string(),
-                token_budget: 4000,
-                use_llm_reconstructor: true,
-                adaptive_retrieval_agent_enabled: true,
-                agent_max_steps: 4,
-                ..Default::default()
-            };
-            let book_names = ordered_unique_book_names(&req.scoped_books);
-            let book_scope_by_name = build_book_scope_by_name(&req.scoped_books);
-            let query_signals = build_query_signals(&req);
-            let mut trace = WorldCompilerTurnTrace::default();
-            let state = retrieve_and_score_candidates(
-                &service,
-                &req,
-                &book_names,
-                &book_scope_by_name,
-                &query_signals,
-                4000,
-                &mut trace,
-            )
-            .await
-            .unwrap()
-            .expect("expected retrieved state for hop1");
-            assert_eq!(
-                super::evaluate_local_sufficiency_gate(
-                    &req,
-                    &state,
-                    &book_scope_by_name,
-                    &query_signals,
-                    4000,
-                    &trace,
-                ),
-                super::LocalSufficiencyDecision::InvokeAgent,
-                "variant #{variant_idx} (`{hop1_ref_phrase}`) must wake Agent instead of returning Sufficient"
-            );
-
-            // End-to-end 4-hop recovery with completely bracketless `唤醒月蚀仪式`.
-            if *hop1_ref_phrase == "唤醒月蚀仪式" {
-                let u1 = compiler_repo
-                    .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-                    .await
-                    .unwrap()[0]
-                    .unit_id
-                    .clone();
-                let u2 = compiler_repo
-                    .list_compiled_units_for_entries(&[(book.to_string(), 2)])
-                    .await
-                    .unwrap()[0]
-                    .unit_id
-                    .clone();
-                let u3 = compiler_repo
-                    .list_compiled_units_for_entries(&[(book.to_string(), 3)])
-                    .await
-                    .unwrap()[0]
-                    .unit_id
-                    .clone();
-                let u4 = compiler_repo
-                    .list_compiled_units_for_entries(&[(book.to_string(), 4)])
-                    .await
-                    .unwrap()[0]
-                    .unit_id
-                    .clone();
-                let (u1_c, u2_c, u3_c, u4_c) = (u1.clone(), u2.clone(), u3.clone(), u4.clone());
-                let mock_llm = ScriptedAgentLlmClient::new(move |step, _| match step {
-                    1 => ok_resp(
-                        serde_json::json!({
-                            "action": "tool_call",
-                            "read_unit_context": [u1_c],
-                            "search_units": ["月蚀仪式"]
-                        }),
-                        140,
-                        30,
-                    ),
-                    2 => ok_resp(
-                        serde_json::json!({
-                            "action": "tool_call",
-                            "read_unit_context": [u2_c],
-                            "search_units": ["赤月血脉"]
-                        }),
-                        220,
-                        32,
-                    ),
-                    3 => ok_resp(
-                        serde_json::json!({
-                            "action": "tool_call",
-                            "read_unit_context": [u3_c],
-                            "search_units": ["血脉觉醒检定"]
-                        }),
-                        290,
-                        34,
-                    ),
-                    4 => ok_resp(
-                        serde_json::json!({
-                            "action": "finish",
-                            "rejected_false_positives": [],
-                            "selected_world_facts": [u1_c, u2_c, u3_c],
-                            "selected_characters": [],
-                            "selected_skills": [u4_c],
-                            "selected_references": [],
-                            "need_verbatim_spans": [u1_c, u2_c, u3_c, u4_c],
-                            "lookup_queries": [],
-                            "synthesized_craft_and_rules": null
-                        }),
-                        360,
-                        70,
-                    ),
-                    other => panic!("unexpected step {other}"),
-                });
-                let result = service
-                    .plan_world_context(&req, Some(&mock_llm))
-                    .await
-                    .expect("bracketless 4-hop chain must recover all 4 hops");
-                assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 4);
-                assert!(!result.trace.agent_skipped_sufficient);
-                for marker in [
-                    "HOP1_SILVER_DAGGER",
-                    "HOP2_ECLIPSE_RITUAL",
-                    "HOP3_CRIMSON_BLOODLINE",
-                    "2d6 + 意志 >= 9",
-                ] {
-                    assert!(
-                        result.brief.text.contains(marker),
-                        "bracketless 4-hop brief missing `{marker}`:\n{}",
-                        result.brief.text
-                    );
-                }
-
-                // Positive control 1: `旧港口酒馆` in the same book MUST still return Sufficient (0 LLM calls).
-                let tavern_req = PlannedWorldContextRequest {
-                    user_input: "我推开旧港口酒馆的木门，坐到吧台前点了一杯热麦酒。".to_string(),
-                    ..req.clone()
-                };
-                let never_llm = ScriptedAgentLlmClient::new(|step, _| {
-                    panic!("positive control 旧港口酒馆 must skip LLM (got step {step})")
-                });
-                let tavern_res = service
-                    .plan_world_context(&tavern_req, Some(&never_llm))
-                    .await
-                    .expect("旧港口酒馆 positive control succeeds with 0 LLM calls");
-                assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
-                assert!(tavern_res.trace.agent_skipped_sufficient);
-                assert_eq!(
-                    tavern_res.trace.agent_skip_reason.as_deref(),
-                    Some("local_evidence_sufficient")
-                );
-                assert!(tavern_res.brief.text.contains("SIMPLE_TAVERN_FACT"));
-            }
-        }
-
-        // Positive control 2: `雾港观测记录 + 白雾警铃` (inline 「琥珀信号灯」/「第三内港泊位」 quotes
-        // without matching unloaded entries) MUST still return Sufficient with 0 LLM calls.
-        let s4_book = "雾港观测正控书";
-        let contract = make_entry(
-            s4_book,
-            1,
-            "雾港观测记录",
-            &[],
-            "每次回复结尾必须另起一行严格附带固定标签：【雾港观测记录｜气压稳定｜灯塔正常】。本条为每回合强制输出契约，任何情况下都不可省略或改写。",
-            true,
-            false,
-        );
-        let playbook = make_entry(
-            s4_book,
-            2,
-            "防波堤白雾警铃应急手册",
-            &["白雾警铃", "防波堤"],
-            "【防波堤白雾警铃应急手册】（FOGPORT_ALARM_PLAYBOOK）\n一旦防波堤拉响三声短促的「白雾警铃」，港务值守员必须立刻按顺序执行以下三条铁律：\n1. 第一时间点燃塔顶「琥珀信号灯」警示外海船只；\n2. 引导全部小型渔船撤入「第三内港泊位」避险；\n3. 严禁在警铃解除前独自下海打捞，违者记「港务违纪扣分 5 点」。",
-            false,
-            false,
-        );
-        let decoy = make_entry(
-            s4_book,
-            3,
-            "北坞修船排期",
-            &["干船坞"],
-            "北岸干船坞每月逢初五清淤检修，仅接待龙骨受损超过三尺的远洋帆船。",
-            false,
-            false,
-        );
-        let s4_info_repo = Arc::new(StubWorldInfoRepo::default());
-        s4_info_repo
-            .put_book(s4_book, 1, vec![contract, playbook, decoy])
-            .await;
-        let s4_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let s4_service = WorldCompilerService::new(s4_info_repo, s4_compiler_repo);
-        s4_service
-            .compile_books(
-                &[s4_book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let s4_req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, s4_book.to_string())],
-            user_input: "防波堤那边突然响起了三声短促的白雾警铃，作为值守员我现在应该怎么处置？"
-                .to_string(),
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-        let s4_never_llm = ScriptedAgentLlmClient::new(|step, _| {
-            panic!("positive control 雾港观测记录 + 白雾警铃 must skip LLM (got step {step})")
-        });
-        let s4_res = s4_service
-            .plan_world_context(&s4_req, Some(&s4_never_llm))
-            .await
-            .expect("雾港观测记录 + 白雾警铃 positive control succeeds with 0 LLM calls");
-        assert_eq!(s4_never_llm.call_count.load(Ordering::SeqCst), 0);
-        assert!(s4_res.trace.agent_skipped_sufficient);
-        assert_eq!(
-            s4_res.trace.agent_skip_reason.as_deref(),
-            Some("local_evidence_sufficient")
-        );
-        assert!(s4_res.brief.text.contains("FOGPORT_ALARM_PLAYBOOK"));
-    }
-
-    #[tokio::test]
-    async fn compiled_triple_outgoing_edge_wakes_agent_for_unloaded_target() {
-        let book = "三元组出边闭环书";
-        // Entry 1 body uses a pure paraphrase ("古塔深处的冰封力场") with ZERO lexical/bracket match
-        // to Entry 2 ("永冬结界"); only the compiled IR outgoing triple links `(寒霜护符 -> 永冬结界)`.
-        let e1 = make_entry(
-            book,
-            1,
-            "寒霜护符",
-            &["寒霜护符"],
-            "寒霜护符是北境遗留的古银挂坠，佩戴时可与古塔深处的冰封力场产生共鸣（TRIPLE_AMULET_01）。",
-            false,
-            false,
-        );
-        let e2 = make_entry(
-            book,
-            2,
-            "永冬结界",
-            &["永冬结界"],
-            "永冬结界是霜塔核心禁制，触发后会在三回合内封锁一切火焰术式（TRIPLE_BARRIER_02）。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![e1.clone(), e2]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let existing_u1 = compiler_repo
-            .list_compiled_units_for_entries(&[(book.to_string(), 1)])
-            .await
-            .unwrap();
-        let existing_e1 = compiler_repo
-            .list_compiled_entries_for_keys(&[(book.to_string(), 1)])
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
-        let u1_id = existing_u1[0].unit_id.clone();
-
-        compiler_repo
-            .upsert_compiled_entry_bundle(CompiledEntryBundle {
-                entry: existing_e1,
-                units: existing_u1,
-                triples: vec![CompiledTriple {
-                    book_name: book.to_string(),
-                    uid: 1,
-                    subject: "寒霜护符".to_string(),
-                    predicate: "resonates_with".to_string(),
-                    object: "永冬结界".to_string(),
-                    view_kind: TripleViewKind::World,
-                    unit_id: u1_id.clone(),
-                    weight: 0.9,
-                }],
-            })
-            .await
-            .unwrap();
-
-        let req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            user_input: "我把寒霜护符贴近胸口感受它的温度。".to_string(),
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-        let book_names = ordered_unique_book_names(&req.scoped_books);
-        let book_scope_by_name = build_book_scope_by_name(&req.scoped_books);
-        let query_signals = build_query_signals(&req);
-        let mut trace = WorldCompilerTurnTrace::default();
-        let mut state = retrieve_and_score_candidates(
-            &service,
-            &req,
-            &book_names,
-            &book_scope_by_name,
-            &query_signals,
-            2500,
-            &mut trace,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved state for amulet entry");
-
-        // Verify `retrieve_and_score_candidates` populated outgoing triple target from `local_ppr_triples`.
-        let recorded_targets = state
-            .outgoing_triple_targets_by_entry
-            .get(&(book.to_string(), 1))
-            .expect("expected outgoing triple targets for entry 1");
-        assert!(
-            recorded_targets.iter().any(|t| t == "永冬结界"),
-            "expected `永冬结界` in outgoing_triple_targets_by_entry: {recorded_targets:?}"
-        );
-
-        // Keep ONLY entry 1 in `candidate_slate` so entry 2 (`永冬结界`) is strictly unloaded
-        // (mirroring coarse/capped retrieval where the target has not yet been loaded).
-        state.candidate_slate.retain(|c| c.unit.uid == 1);
-        assert_eq!(state.candidate_slate.len(), 1);
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req,
-                &state,
-                &book_scope_by_name,
-                &query_signals,
-                2500,
-                &trace,
-            ),
-            super::LocalSufficiencyDecision::InvokeAgent,
-            "outgoing CompiledTriple pointing to eligible unloaded target must wake Agent"
-        );
-
-        // Negative control A: if the target entry is ineligible, outgoing triple must NOT wake Agent.
-        let mut ineligible_state = state;
-        ineligible_state
-            .ineligible_entries
-            .insert((book.to_string(), 2));
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req,
-                &ineligible_state,
-                &book_scope_by_name,
-                &query_signals,
-                2500,
-                &trace,
-            ),
-            super::LocalSufficiencyDecision::Sufficient("local_evidence_sufficient"),
-            "outgoing triple pointing only to an ineligible entry must not falsely wake Agent"
-        );
-
-        // Negative control B: with entry 2 eligible again but outgoing triple removed, pure paraphrase
-        // body returns Sufficient (proving the outgoing triple edge is what triggered InvokeAgent).
-        ineligible_state
-            .ineligible_entries
-            .remove(&(book.to_string(), 2));
-        ineligible_state.outgoing_triple_targets_by_entry.clear();
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req,
-                &ineligible_state,
-                &book_scope_by_name,
-                &query_signals,
-                2500,
-                &trace,
-            ),
-            super::LocalSufficiencyDecision::Sufficient("local_evidence_sufficient")
-        );
-    }
-
-    #[tokio::test]
-    async fn short_atmospheric_reactions_do_not_trigger_zero_hit_rescue() {
-        let book = "零命中意图门控书";
-        let target = make_entry(
-            book,
-            1,
-            "黑蚀泉眼与祈愿反噬",
-            &["黑蚀泉眼", "祈愿反噬"],
-            "【黑蚀泉眼｜祈愿反噬规则】凡向黑蚀泉眼投落乌锈古钱祈求私欲者，须进行心智抗蚀检定 2d6 + 冷静 >= 10（ZERO_HIT_INTENT_GATE_RULE）。",
-            false,
-            false,
-        );
-        let decoy = make_entry(
-            book,
-            2,
-            "雾港钟表行价目",
-            &["钟表行"],
-            "雾港钟表行承接发条怀表洗油、游丝校正与铜壳抛光业务，常规保养收费四枚银币。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![target, decoy]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo);
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let base_req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-        let book_names = ordered_unique_book_names(&base_req.scoped_books);
-        let book_scope_by_name = build_book_scope_by_name(&base_req.scoped_books);
-
-        // 1. All 6 short phatic/atmospheric reactions MUST return `SkipNoCandidates` and make 0 LLM calls.
-        for short_input in [
-            "嗯",
-            "继续",
-            "我点头",
-            "我点点头",
-            "我笑了笑。",
-            "我看着窗外的云。",
-        ] {
-            let req = PlannedWorldContextRequest {
-                user_input: short_input.to_string(),
-                ..base_req.clone()
-            };
-            let signals = build_query_signals(&req);
-            let mut trace = WorldCompilerTurnTrace::default();
-            let state = retrieve_and_score_candidates(
-                &service,
-                &req,
-                &book_names,
-                &book_scope_by_name,
-                &signals,
-                2500,
-                &mut trace,
-            )
-            .await
-            .unwrap()
-            .expect("expected retrieved zero-hit state");
-            assert_eq!(
-                super::evaluate_local_sufficiency_gate(
-                    &req,
-                    &state,
-                    &book_scope_by_name,
-                    &signals,
-                    2500,
-                    &trace,
-                ),
-                super::LocalSufficiencyDecision::SkipNoCandidates,
-                "short/atmospheric turn `{short_input}` must not trigger ZeroHitRescue"
-            );
-
-            let never_llm = ScriptedAgentLlmClient::new(move |step, _| {
-                panic!("short input `{short_input}` must make 0 Agent LLM calls (got step {step})")
-            });
-            let res = service
-                .plan_world_context(&req, Some(&never_llm))
-                .await
-                .expect("short zero-hit turn completes cleanly without LLM");
-            assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
-            assert!(!res.trace.agent_zero_hit_rescue);
-            assert_eq!(res.trace.agent_steps_used, 0);
-        }
-
-        // 2. Real lore/mechanics inquiry turns MUST still trigger `ZeroHitRescue`.
-        for rescue_input in [
-            "我想在雨夜把那枚发黑的铜币放进喷泉池底许愿，会触发什么后果？",
-            "许愿泉的代价是什么？",
-        ] {
-            let req = PlannedWorldContextRequest {
-                user_input: rescue_input.to_string(),
-                ..base_req.clone()
-            };
-            let signals = build_query_signals(&req);
-            let mut trace = WorldCompilerTurnTrace::default();
-            let state = retrieve_and_score_candidates(
-                &service,
-                &req,
-                &book_names,
-                &book_scope_by_name,
-                &signals,
-                2500,
-                &mut trace,
-            )
-            .await
-            .unwrap()
-            .expect("expected retrieved zero-hit state");
-            assert_eq!(
-                super::evaluate_local_sufficiency_gate(
-                    &req,
-                    &state,
-                    &book_scope_by_name,
-                    &signals,
-                    2500,
-                    &trace,
-                ),
-                super::LocalSufficiencyDecision::ZeroHitRescue,
-                "substantive/inquiry turn `{rescue_input}` must trigger ZeroHitRescue"
-            );
-        }
-
-        // 3. Short 7-char input with weak raw vector signal (>= 0.20) or weak header bigram overlap
-        //    DOES trigger `ZeroHitRescue`.
-        let vec_req = PlannedWorldContextRequest {
-            user_input: "我看着窗外的云。".to_string(),
-            ..base_req.clone()
-        };
-        let vec_signals = build_query_signals(&vec_req);
-        let mut vec_trace = WorldCompilerTurnTrace::default();
-        let mut vec_state = retrieve_and_score_candidates(
-            &service,
-            &vec_req,
-            &book_names,
-            &book_scope_by_name,
-            &vec_signals,
-            2500,
-            &mut vec_trace,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved zero-hit state");
-        vec_state.max_raw_vector_score = 0.22;
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &vec_req,
-                &vec_state,
-                &book_scope_by_name,
-                &vec_signals,
-                2500,
-                &vec_trace,
-            ),
-            super::LocalSufficiencyDecision::ZeroHitRescue,
-            "raw vector cosine >= 0.20 should unlock ZeroHitRescue when content_chars >= 6"
-        );
-    }
-
-    #[tokio::test]
-    async fn loaded_heading_prefix_or_substring_does_not_mask_distinct_unloaded_dependency() {
-        let book = "标题前缀边界书";
-        let record_entry = make_entry(
-            book,
-            1,
-            "月蚀仪式记录",
-            &["月蚀仪式记录"],
-            "若要启动秘术，必须先唤醒月蚀仪式。",
-            false,
-            false,
-        );
-        let ritual_entry = make_entry(
-            book,
-            2,
-            "月蚀仪式",
-            &["月蚀仪式"],
-            "月蚀仪式将唤醒赤月血脉，仪式失败者须承受血蚀反噬。",
-            false,
-            false,
-        );
-        let compass_guide = make_entry(
-            book,
-            3,
-            "星轨罗盘：基础指南",
-            &["星轨罗盘"],
-            "【星轨罗盘】用于校准极夜航向，启动前须校零。",
-            false,
-            false,
-        );
-        let compass_cal = make_entry(
-            book,
-            4,
-            "星轨罗盘（校准版）",
-            &["校准版罗盘"],
-            "【星轨罗盘】校准版附带磁偏角补偿刻度。",
-            false,
-            false,
-        );
-        let dagger_entry = make_entry(
-            book,
-            5,
-            "银匕首",
-            &["银匕首"],
-            "银匕首刻满晦暗符文，滴血后将触发月蚀仪式。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo
-            .put_book(
-                book,
-                1,
-                vec![
-                    record_entry,
-                    ritual_entry,
-                    compass_guide,
-                    compass_cal,
-                    dagger_entry,
-                ],
-            )
-            .await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo);
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let base_req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-        let book_names = ordered_unique_book_names(&base_req.scoped_books);
-        let book_scope_by_name = build_book_scope_by_name(&base_req.scoped_books);
-
-        // 1. Codex P2-2 counter-example: loaded `月蚀仪式记录` referencing unloaded `月蚀仪式`
-        //    must NOT self-cover `月蚀仪式` -> must return `InvokeAgent`.
-        let req_record = PlannedWorldContextRequest {
-            user_input: "我翻开这本泛黄的月蚀仪式记录。".to_string(),
-            ..base_req.clone()
-        };
-        let sig_record = build_query_signals(&req_record);
-        let mut trace_record = WorldCompilerTurnTrace::default();
-        let mut state_record = retrieve_and_score_candidates(
-            &service,
-            &req_record,
-            &book_names,
-            &book_scope_by_name,
-            &sig_record,
-            2500,
-            &mut trace_record,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved state for 月蚀仪式记录");
-        state_record.candidate_slate.retain(|c| c.unit.uid == 1);
-        assert_eq!(state_record.candidate_slate.len(), 1);
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req_record,
-                &state_record,
-                &book_scope_by_name,
-                &sig_record,
-                2500,
-                &trace_record,
-            ),
-            super::LocalSufficiencyDecision::InvokeAgent,
-            "loaded `月蚀仪式记录` must not mask distinct unloaded dependency `月蚀仪式`"
-        );
-
-        // 2. Non-same-entry superstring trap: loaded `银匕首` + loaded `月蚀仪式记录` must NOT
-        //    mask distinct unloaded dependency `月蚀仪式` via substring `contains`.
-        let req_both = PlannedWorldContextRequest {
-            user_input: "我同时拿起银匕首和月蚀仪式记录。".to_string(),
-            ..base_req.clone()
-        };
-        let sig_both = build_query_signals(&req_both);
-        let mut trace_both = WorldCompilerTurnTrace::default();
-        let mut state_both = retrieve_and_score_candidates(
-            &service,
-            &req_both,
-            &book_names,
-            &book_scope_by_name,
-            &sig_both,
-            2500,
-            &mut trace_both,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved state for 银匕首 + 月蚀仪式记录");
-        state_both
-            .candidate_slate
-            .retain(|c| c.unit.uid == 1 || c.unit.uid == 5);
-        assert_eq!(state_both.candidate_slate.len(), 2);
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req_both,
-                &state_both,
-                &book_scope_by_name,
-                &sig_both,
-                2500,
-                &trace_both,
-            ),
-            super::LocalSufficiencyDecision::InvokeAgent,
-            "another loaded entry `月蚀仪式记录` must not cover unloaded `月蚀仪式` via substring contains"
-        );
-
-        // 3. Positive controls: genuine delimiter-bounded self-headings `星轨罗盘：基础指南`
-        //    and `星轨罗盘（校准版）` still return `Sufficient`.
-        assert!(!super::is_self_heading_match("月蚀仪式记录", "月蚀仪式"));
-        assert!(super::is_self_heading_match(
-            "星轨罗盘：基础指南",
-            "星轨罗盘"
-        ));
-        assert!(super::is_self_heading_match(
-            "星轨罗盘（校准版）",
-            "星轨罗盘"
-        ));
-
-        let req_compass = PlannedWorldContextRequest {
-            user_input: "我拿出星轨罗盘准备校准航向。".to_string(),
-            ..base_req
-        };
-        let sig_compass = build_query_signals(&req_compass);
-        let mut trace_compass = WorldCompilerTurnTrace::default();
-        let mut state_compass = retrieve_and_score_candidates(
-            &service,
-            &req_compass,
-            &book_names,
-            &book_scope_by_name,
-            &sig_compass,
-            2500,
-            &mut trace_compass,
-        )
-        .await
-        .unwrap()
-        .expect("expected retrieved state for 星轨罗盘：基础指南");
-        state_compass.candidate_slate.retain(|c| c.unit.uid == 3);
-        assert_eq!(state_compass.candidate_slate.len(), 1);
-        assert_eq!(
-            super::evaluate_local_sufficiency_gate(
-                &req_compass,
-                &state_compass,
-                &book_scope_by_name,
-                &sig_compass,
-                2500,
-                &trace_compass,
-            ),
-            super::LocalSufficiencyDecision::Sufficient("local_evidence_sufficient"),
-            "genuine delimiter-bounded self-heading `星轨罗盘：基础指南` must stay Sufficient"
-        );
-    }
-
-    #[tokio::test]
-    async fn zero_hit_length_thresholds_use_post_dismissal_active_text() {
-        let book = "否定过滤长度门控书";
-        let target = make_entry(
-            book,
-            1,
-            "黑蚀泉眼与祈愿反噬",
-            &["黑蚀泉眼", "祈愿反噬"],
-            "【黑蚀泉眼｜祈愿反噬规则】凡向黑蚀泉眼投落乌锈古钱祈求私欲者，须进行心智抗蚀检定 2d6 + 冷静 >= 10。",
-            false,
-            false,
-        );
-
-        let info_repo = Arc::new(StubWorldInfoRepo::default());
-        info_repo.put_book(book, 1, vec![target]).await;
-        let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
-        let service = WorldCompilerService::new(info_repo, compiler_repo);
-        service
-            .compile_books(
-                &[book.to_string()],
-                &CompileBooksOptions {
-                    force_recompile: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let base_req = PlannedWorldContextRequest {
-            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
-            token_budget: 2500,
-            use_llm_reconstructor: true,
-            adaptive_retrieval_agent_enabled: true,
-            agent_max_steps: 3,
-            ..Default::default()
-        };
-        let book_names = ordered_unique_book_names(&base_req.scoped_books);
-        let book_scope_by_name = build_book_scope_by_name(&base_req.scoped_books);
-
-        // 1. Long dismissed prefix (>= 14 raw chars) + short reaction MUST return
-        //    `SkipNoCandidates` and make 0 LLM calls (both < 6 active chars and 6..13 active chars).
-        for dismissed_short_input in [
-            "刚才那些废话先不管，别再提那些旧设定了，我点头",
-            "刚才那些废话先不管，别再提那些旧设定了，我看着窗外的云。",
-        ] {
-            let req = PlannedWorldContextRequest {
-                user_input: dismissed_short_input.to_string(),
-                ..base_req.clone()
-            };
-            let signals = build_query_signals(&req);
-            assert!(
-                !signals.dismissed_clause_lower.is_empty(),
-                "fixture `{dismissed_short_input}` must parse dismissed clauses"
-            );
-            let mut trace = WorldCompilerTurnTrace::default();
-            let state = retrieve_and_score_candidates(
-                &service,
-                &req,
-                &book_names,
-                &book_scope_by_name,
-                &signals,
-                2500,
-                &mut trace,
-            )
-            .await
-            .unwrap()
-            .expect("expected retrieved zero-hit state");
-            assert_eq!(
-                super::evaluate_local_sufficiency_gate(
-                    &req,
-                    &state,
-                    &book_scope_by_name,
-                    &signals,
-                    2500,
-                    &trace,
-                ),
-                super::LocalSufficiencyDecision::SkipNoCandidates,
-                "dismissed prefix must not inflate length threshold for `{dismissed_short_input}`"
-            );
-
-            let never_llm = ScriptedAgentLlmClient::new(move |step, _| {
-                panic!(
-                    "post-dismissal short input `{dismissed_short_input}` must make 0 LLM calls (got step {step})"
-                )
-            });
-            let res = service
-                .plan_world_context(&req, Some(&never_llm))
-                .await
-                .expect("post-dismissal short turn completes cleanly without LLM");
-            assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
-            assert!(!res.trace.agent_zero_hit_rescue);
-            assert_eq!(res.trace.agent_steps_used, 0);
-        }
-
-        // 2. Positive control: dismissed prefix followed by substantive (>= 14 active chars)
-        //    or inquiry active clause STILL triggers `ZeroHitRescue`.
-        for dismissed_substantive_input in [
-            "刚才那些废话先不管，我想在雨夜把那枚发黑的铜币放进喷泉池底许愿。",
-            "别再提那些旧设定了，许愿泉的代价是什么？",
-        ] {
-            let req = PlannedWorldContextRequest {
-                user_input: dismissed_substantive_input.to_string(),
-                ..base_req.clone()
-            };
-            let signals = build_query_signals(&req);
-            let mut trace = WorldCompilerTurnTrace::default();
-            let state = retrieve_and_score_candidates(
-                &service,
-                &req,
-                &book_names,
-                &book_scope_by_name,
-                &signals,
-                2500,
-                &mut trace,
-            )
-            .await
-            .unwrap()
-            .expect("expected retrieved zero-hit state");
-            assert_eq!(
-                super::evaluate_local_sufficiency_gate(
-                    &req,
-                    &state,
-                    &book_scope_by_name,
-                    &signals,
-                    2500,
-                    &trace,
-                ),
-                super::LocalSufficiencyDecision::ZeroHitRescue,
-                "substantive/inquiry post-dismissal text `{dismissed_substantive_input}` must still trigger ZeroHitRescue"
-            );
-        }
-    }
-}
+#[path = "agent_tests.rs"]
+mod tests;

@@ -564,6 +564,7 @@ pub(super) fn plan_deterministically(
 
             let should_admit = if is_global_gated_non_contract_skill(cand)
                 || cand.has_reason(CandidateReason::ExactKey)
+                || cand.has_reason(CandidateReason::DependencyClosure)
                 || cand.lexical_evidence >= 0.9
                 || cand.ppr_score >= 0.05
             {
@@ -589,6 +590,7 @@ pub(super) fn plan_deterministically(
         // if CJK substring matching on `青岚雪` incidentally grazed FTS/overlap/PPR entity seeds).
         if !contract_ref_bracket_targets.is_empty()
             && !cand.has_reason(CandidateReason::ExactKey)
+            && !cand.has_reason(CandidateReason::DependencyClosure)
             && !cand.has_anchor_overlap
             && let Some((cand_cat, cand_target)) = parse_leading_bracket_target(&cand.unit.title)
             && is_shadowed_by_longer_bracket_target(
@@ -607,6 +609,7 @@ pub(super) fn plan_deterministically(
         // (including everyday-word FTS grazers on small constant background entries).
         if suppress_weak_peripheral_noise
             && !cand.has_reason(CandidateReason::ExactKey)
+            && !cand.has_reason(CandidateReason::DependencyClosure)
             && !book_focused_sensory
             && !cand.has_anchor_overlap
             && cand.ppr_score < 0.02
@@ -628,6 +631,7 @@ pub(super) fn plan_deterministically(
             && cand.score >= 0.35
             && (!constant_requires_turn_relevance || has_turn_relevance_evidence(cand));
         let relevant = cand.has_reason(CandidateReason::ExactKey)
+            || cand.has_reason(CandidateReason::DependencyClosure)
             || strong_lexical
             || cand.ppr_score >= 0.04
             || constant_baseline_ok;
@@ -1332,8 +1336,9 @@ fn promote_admissible_verbatim_spans(
 
         let entry_key = (cand.unit.book_name.clone(), cand.unit.uid);
         let anchored_by_selected_entry = selected_admissible_entries.contains(&entry_key);
-        let strongly_evidenced =
-            cand.has_reason(CandidateReason::ExactKey) || cand.lexical_evidence >= 1.5;
+        let strongly_evidenced = cand.has_reason(CandidateReason::ExactKey)
+            || cand.has_reason(CandidateReason::DependencyClosure)
+            || cand.lexical_evidence >= 1.5;
 
         if !anchored_by_selected_entry && !strongly_evidenced {
             continue;
@@ -2052,15 +2057,18 @@ pub(super) async fn prepare_step3_closure_state(
                     && !is_turn_contract_unit(&cand.unit)
                     && !cand.source_mandatory_active
                     && !cand.source_contract_referenced;
+                let is_closure_compressed = cand.has_reason(CandidateReason::DependencyClosure)
+                    && cand.unit.token_count > estimate_tokens_fast(&cand.unit.compact_text);
                 if dynamic_entry_keys.contains(&entry_key)
                     || unit_flagged_dynamic_ejs(&cand.unit)
-                    || !is_compressed_unit(&cand.unit)
+                    || (!is_compressed_unit(&cand.unit) && !is_closure_compressed)
                     || is_irrelevant_constant_background
                 {
                     continue;
                 }
-                let priority_linked =
-                    cand.source_mandatory_active || cand.source_contract_referenced;
+                let priority_linked = cand.source_mandatory_active
+                    || cand.source_contract_referenced
+                    || cand.has_reason(CandidateReason::DependencyClosure);
                 remaining_compressed.push((
                     priority_linked,
                     slot_rank,
@@ -3742,6 +3750,7 @@ fn build_brief_item(
         explicitly_selected_ids.contains(unit_id)
             || eval.source_contract_referenced
             || eval.has_reason(CandidateReason::ExactKey)
+            || eval.has_reason(CandidateReason::DependencyClosure)
             || eval.lexical_evidence >= 1.4
             || eval.multi_facet_converged
     };
