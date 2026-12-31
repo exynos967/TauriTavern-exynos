@@ -54,6 +54,7 @@ const SYSTEM_EXTENSIONS: &[&str] = &[
     "token-counter",
     "vectors",
     "tauritavern-version",
+    "tauritavern-world-compiler",
     "agent-system",
     "in-app-agent",
     "mcp-manager",

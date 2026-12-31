@@ -17,6 +17,7 @@ use tt_domain::models::world_info::distill::estimate_tokens_fast;
 use tt_ports::repositories::vector_repository::VectorRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
+pub(crate) use helpers::entry_vector_hash;
 pub use helpers::{build_l0_catalog, parse_worldinfo_ref};
 pub(crate) use recall::WorldInfoActivationSession;
 pub use tt_ports::repositories::world_info_repository::RawWorldEntryInput;

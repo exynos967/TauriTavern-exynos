@@ -1,9 +1,20 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
 use async_trait::async_trait;
 
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::compiler::{
     CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
 };
+
+/// Compact per-book freshness summary computed from `world_ir_entries(book_name, ir_version)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookIrFreshnessSummary {
+    pub book_name: String,
+    pub entry_count: usize,
+    pub min_ir_version: u32,
+    pub max_ir_version: u32,
+}
 
 /// One lexical search match returned by `world_ir_units_fts` (or short-query `INSTR` fallback).
 #[derive(Debug, Clone)]
@@ -21,6 +32,16 @@ pub enum BookManifestUpdate {
     Upsert(CompiledBookManifest),
     /// Explicitly delete any existing manifest row for the book (e.g., when source book was deleted).
     Delete,
+}
+
+fn unique_non_empty_books(book_names: &[String]) -> Vec<String> {
+    book_names
+        .iter()
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[async_trait]
@@ -85,4 +106,238 @@ pub trait WorldCompilerRepository: Send + Sync {
         book_names: &[String],
         limit: usize,
     ) -> Result<Vec<CompiledUnitFtsHit>, DomainError>;
+
+    // =========================================================================
+    // Storage v13 on-demand indexed retrieval operations
+    // =========================================================================
+
+    /// Returns per-book compiled entry counts and `ir_version` bounds for books present in
+    /// `world_ir_entries`.
+    async fn check_books_ir_summary(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<BookIrFreshnessSummary>, DomainError> {
+        let unique_books = unique_non_empty_books(book_names);
+        if unique_books.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries = self.list_compiled_entries(&unique_books).await?;
+        let mut grouped = BTreeMap::<String, (usize, u32, u32)>::new();
+        for entry in entries {
+            grouped
+                .entry(entry.book_name)
+                .and_modify(|(count, min_ver, max_ver)| {
+                    *count += 1;
+                    *min_ver = (*min_ver).min(entry.ir_version);
+                    *max_ver = (*max_ver).max(entry.ir_version);
+                })
+                .or_insert((1, entry.ir_version, entry.ir_version));
+        }
+        Ok(grouped
+            .into_iter()
+            .map(
+                |(book_name, (entry_count, min_ir_version, max_ir_version))| {
+                    BookIrFreshnessSummary {
+                        book_name,
+                        entry_count,
+                        min_ir_version,
+                        max_ir_version,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Returns the total number of compiled units across the requested unique books.
+    async fn count_compiled_units_for_books(
+        &self,
+        book_names: &[String],
+    ) -> Result<usize, DomainError> {
+        let unique_books = unique_non_empty_books(book_names);
+        if unique_books.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.list_compiled_units(&unique_books).await?.len())
+    }
+
+    /// Loads compiled entry records only for the requested `(book_name, uid)` keys.
+    async fn list_compiled_entries_for_keys(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_set: HashSet<(&str, i64)> = keys
+            .iter()
+            .filter(|(book, _)| !book.is_empty())
+            .map(|(book, uid)| (book.as_str(), *uid))
+            .collect();
+        if key_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books: Vec<String> = key_set
+            .iter()
+            .map(|(book, _)| (*book).to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let entries = self.list_compiled_entries(&books).await?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| key_set.contains(&(entry.book_name.as_str(), entry.uid)))
+            .collect())
+    }
+
+    /// Loads compiled units only for the requested `(book_name, uid)` keys.
+    async fn list_compiled_units_for_entries(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<CompiledUnit>, DomainError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_set: HashSet<(&str, i64)> = keys
+            .iter()
+            .filter(|(book, _)| !book.is_empty())
+            .map(|(book, uid)| (book.as_str(), *uid))
+            .collect();
+        if key_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books: Vec<String> = key_set
+            .iter()
+            .map(|(book, _)| (*book).to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let units = self.list_compiled_units(&books).await?;
+        Ok(units
+            .into_iter()
+            .filter(|unit| key_set.contains(&(unit.book_name.as_str(), unit.uid)))
+            .collect())
+    }
+
+    /// Loads up to `limit_per_slot` compiled units per unique `domain_slot` across `book_names`.
+    async fn list_compiled_units_by_slots(
+        &self,
+        book_names: &[String],
+        domain_slots: &[&str],
+        limit_per_slot: usize,
+    ) -> Result<Vec<CompiledUnit>, DomainError> {
+        let unique_books = unique_non_empty_books(book_names);
+        if unique_books.is_empty() || domain_slots.is_empty() || limit_per_slot == 0 {
+            return Ok(Vec::new());
+        }
+        let mut unique_slots = Vec::<&str>::new();
+        let mut seen_slots = HashSet::<&str>::new();
+        for &slot in domain_slots {
+            if !slot.is_empty() && seen_slots.insert(slot) {
+                unique_slots.push(slot);
+            }
+        }
+        if unique_slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let units = self.list_compiled_units(&unique_books).await?;
+        let mut per_slot = BTreeMap::<&str, Vec<CompiledUnit>>::new();
+        for unit in units {
+            if let Some(&slot) = seen_slots.get(unit.domain_slot.as_str()) {
+                let bucket = per_slot.entry(slot).or_default();
+                if bucket.len() < limit_per_slot {
+                    bucket.push(unit);
+                }
+            }
+        }
+        let mut results = Vec::new();
+        for slot in unique_slots {
+            if let Some(bucket) = per_slot.remove(slot) {
+                results.extend(bucket);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Loads up to `limit` compiled triples belonging to the requested `(book_name, uid)` keys.
+    async fn list_compiled_triples_for_entries(
+        &self,
+        keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledTriple>, DomainError> {
+        if keys.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let key_set: HashSet<(&str, i64)> = keys
+            .iter()
+            .filter(|(book, _)| !book.is_empty())
+            .map(|(book, uid)| (book.as_str(), *uid))
+            .collect();
+        if key_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books: Vec<String> = key_set
+            .iter()
+            .map(|(book, _)| (*book).to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let triples = self.list_compiled_triples(&books).await?;
+        Ok(triples
+            .into_iter()
+            .filter(|triple| key_set.contains(&(triple.book_name.as_str(), triple.uid)))
+            .take(limit)
+            .collect())
+    }
+
+    /// Loads up to `limit` deduplicated compiled triples in `book_names` whose `subject` or
+    /// `object` matches any of `entities` case-insensitively, ordered by descending `weight`.
+    async fn list_compiled_triples_for_entities(
+        &self,
+        book_names: &[String],
+        entities: &[String],
+        limit: usize,
+    ) -> Result<Vec<CompiledTriple>, DomainError> {
+        let unique_books = unique_non_empty_books(book_names);
+        if unique_books.is_empty() || entities.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let entity_set: HashSet<String> = entities
+            .iter()
+            .map(|entity| entity.trim().to_lowercase())
+            .filter(|entity| !entity.is_empty())
+            .collect();
+        if entity_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut matched: Vec<CompiledTriple> = self
+            .list_compiled_triples(&unique_books)
+            .await?
+            .into_iter()
+            .filter(|triple| {
+                entity_set.contains(&triple.subject.to_lowercase())
+                    || entity_set.contains(&triple.object.to_lowercase())
+            })
+            .collect();
+        matched.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(limit.min(matched.len()));
+        for triple in matched {
+            let key = (
+                triple.book_name.clone(),
+                triple.uid,
+                triple.unit_id.clone(),
+                triple.subject.clone(),
+                triple.predicate.clone(),
+                triple.object.clone(),
+                triple.view_kind.as_str(),
+            );
+            if seen.insert(key) {
+                deduped.push(triple);
+                if deduped.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(deduped)
+    }
 }

@@ -1,0 +1,17 @@
+{
+    "display_name": "World Compiler",
+    "loading_order": 25,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "i18n": {
+        "en": "locales/en.json",
+        "zh-cn": "locales/zh-cn.json",
+        "zh-tw": "locales/zh-tw.json"
+    },
+    "author": "TauriTavern",
+    "version": "1.0.0",
+    "description": "Built-in configuration panel for TauriTavern World Compiler retrieval and indexing settings.",
+    "homePage": "https://github.com/Darkatse/TauriTavern"
+}

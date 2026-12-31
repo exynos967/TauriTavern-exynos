@@ -4,18 +4,22 @@ use async_trait::async_trait;
 
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::sqlite::world_compiler_sql::{
-    delete_book_ir_in_tx, get_compiled_unit_conn, list_book_manifests_for_books_conn,
-    list_compiled_entries_for_books_conn, list_compiled_triples_for_books_conn,
-    list_compiled_units_for_books_conn, prune_stale_book_ir_in_tx,
-    publish_compiled_book_snapshot_in_tx, search_compiled_units_fts_conn,
-    upsert_compiled_book_bundles_in_tx, upsert_compiled_entry_bundle_in_tx,
+    check_books_ir_summary_conn, count_compiled_units_for_books_conn, delete_book_ir_in_tx,
+    get_compiled_unit_conn, list_book_manifests_for_books_conn,
+    list_compiled_entries_for_books_conn, list_compiled_entries_for_keys_conn,
+    list_compiled_triples_for_books_conn, list_compiled_triples_for_entities_conn,
+    list_compiled_triples_for_entries_conn, list_compiled_units_by_slots_conn,
+    list_compiled_units_for_books_conn, list_compiled_units_for_entries_conn,
+    prune_stale_book_ir_in_tx, publish_compiled_book_snapshot_in_tx,
+    search_compiled_units_fts_conn, upsert_compiled_book_bundles_in_tx,
+    upsert_compiled_entry_bundle_in_tx,
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::compiler::{
     CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
 };
 use tt_ports::repositories::world_compiler_repository::{
-    BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
+    BookIrFreshnessSummary, BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
 };
 
 pub struct SqliteWorldCompilerRepository {
@@ -178,10 +182,114 @@ impl WorldCompilerRepository for SqliteWorldCompilerRepository {
             .read_async(move |conn| search_compiled_units_fts_conn(conn, &query, &books, limit))
             .await
     }
+
+    async fn check_books_ir_summary(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<BookIrFreshnessSummary>, DomainError> {
+        if book_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let books = book_names.to_vec();
+        self.library
+            .read_async(move |conn| check_books_ir_summary_conn(conn, &books))
+            .await
+    }
+
+    async fn count_compiled_units_for_books(
+        &self,
+        book_names: &[String],
+    ) -> Result<usize, DomainError> {
+        if book_names.is_empty() {
+            return Ok(0);
+        }
+        let books = book_names.to_vec();
+        self.library
+            .read_async(move |conn| count_compiled_units_for_books_conn(conn, &books))
+            .await
+    }
+
+    async fn list_compiled_entries_for_keys(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = keys.to_vec();
+        self.library
+            .read_async(move |conn| list_compiled_entries_for_keys_conn(conn, &keys))
+            .await
+    }
+
+    async fn list_compiled_units_for_entries(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<CompiledUnit>, DomainError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = keys.to_vec();
+        self.library
+            .read_async(move |conn| list_compiled_units_for_entries_conn(conn, &keys))
+            .await
+    }
+
+    async fn list_compiled_units_by_slots(
+        &self,
+        book_names: &[String],
+        domain_slots: &[&str],
+        limit_per_slot: usize,
+    ) -> Result<Vec<CompiledUnit>, DomainError> {
+        if book_names.is_empty() || domain_slots.is_empty() || limit_per_slot == 0 {
+            return Ok(Vec::new());
+        }
+        let books = book_names.to_vec();
+        let slots: Vec<String> = domain_slots.iter().map(|s| (*s).to_owned()).collect();
+        self.library
+            .read_async(move |conn| {
+                let slot_refs: Vec<&str> = slots.iter().map(String::as_str).collect();
+                list_compiled_units_by_slots_conn(conn, &books, &slot_refs, limit_per_slot)
+            })
+            .await
+    }
+
+    async fn list_compiled_triples_for_entries(
+        &self,
+        keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledTriple>, DomainError> {
+        if keys.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let keys = keys.to_vec();
+        self.library
+            .read_async(move |conn| list_compiled_triples_for_entries_conn(conn, &keys, limit))
+            .await
+    }
+
+    async fn list_compiled_triples_for_entities(
+        &self,
+        book_names: &[String],
+        entities: &[String],
+        limit: usize,
+    ) -> Result<Vec<CompiledTriple>, DomainError> {
+        if book_names.is_empty() || entities.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let books = book_names.to_vec();
+        let entities = entities.to_vec();
+        self.library
+            .read_async(move |conn| {
+                list_compiled_triples_for_entities_conn(conn, &books, &entities, limit)
+            })
+            .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs;
     use std::sync::Arc;
 
@@ -189,13 +297,17 @@ mod tests {
     use tt_adapter_storage_core::sqlite::schema::SCHEMA_VERSION;
     use tt_adapter_storage_core::sqlite::{SqliteLibrary, library_db_path, map_sqlite_error};
     use tt_domain::errors::DomainError;
+    use tt_domain::models::world_info::compiler::ir::DIRECT_LORE_DOMAIN_SLOT;
+    use tt_domain::models::world_info::compiler::local_compiler::{
+        compile_book_locally, compile_entry_locally,
+    };
     use tt_domain::models::world_info::compiler::{
         CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple,
-        CompiledUnit, CompilerSourceMode, EntryAudience, EntrySemanticRole, TripleViewKind,
-        UnitKind, WORLD_IR_VERSION,
+        CompiledUnit, CompilerSourceMode, EntryAudience, EntryExecutionPolicy, EntrySemanticRole,
+        TripleViewKind, UnitKind, WORLD_IR_VERSION,
     };
     use tt_ports::repositories::world_compiler_repository::{
-        BookManifestUpdate, WorldCompilerRepository,
+        BookIrFreshnessSummary, BookManifestUpdate, WorldCompilerRepository,
     };
     use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
@@ -207,6 +319,7 @@ mod tests {
             book_name: book.to_string(),
             uid,
             content_sha256: sha.to_string(),
+            input_fingerprint: format!("fp-{book}-{uid}-{sha}"),
             ir_version: WORLD_IR_VERSION,
             role_kind: EntrySemanticRole::DeclarativeEntity,
             audience: EntryAudience::Foreground,
@@ -214,6 +327,7 @@ mod tests {
             core_card: format!("Core card for {book}#{uid}"),
             disambiguation_hints: vec!["hint-a".to_string(), "hint-b".to_string()],
             guarded_external_predicate: None,
+            requires_runtime_eval: false,
             compiled_at_ms: 1_700_000_000_000 + uid,
         }
     }
@@ -246,6 +360,7 @@ mod tests {
             byte_start: 12,
             byte_end: 84,
             token_count: 36,
+            requires_runtime_eval: false,
         }
     }
 
@@ -316,19 +431,19 @@ mod tests {
             .expect("rewind db to v11 state");
         }
 
-        // Opening via SqliteLibrary must migrate v11 -> v12 automatically.
-        let lib = SqliteLibrary::open(temp.path()).expect("migrate v11 -> v12");
-        assert_eq!(SCHEMA_VERSION, 12);
+        // Opening via SqliteLibrary must migrate v11 -> current schema automatically.
+        let lib = SqliteLibrary::open(temp.path()).expect("migrate v11 -> current schema");
+        assert_eq!(SCHEMA_VERSION, 13);
         assert_eq!(
             lib.get_meta("schema_version").expect("schema_version"),
-            Some("12".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         lib.with_read(|conn| {
             let user_version: i64 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|e| map_sqlite_error("read user_version", e))?;
-            assert_eq!(user_version, 12);
+            assert_eq!(user_version, SCHEMA_VERSION);
 
             for (kind, name) in [
                 ("table", "world_ir_entries"),
@@ -336,10 +451,13 @@ mod tests {
                 ("table", "world_ir_units_fts"),
                 ("table", "world_ir_triples"),
                 ("table", "world_ir_book_manifests"),
+                ("index", "idx_world_ir_entries_book_ver"),
                 ("index", "idx_world_ir_units_book_uid"),
                 ("index", "idx_world_ir_units_book_domain_slot"),
                 ("index", "idx_world_ir_triples_book_uid"),
                 ("index", "idx_world_ir_triples_book_subject"),
+                ("index", "idx_world_ir_triples_book_subject_lower"),
+                ("index", "idx_world_ir_triples_book_object_lower"),
                 ("trigger", "trg_world_ir_units_ai"),
                 ("trigger", "trg_world_ir_units_ad"),
                 ("trigger", "trg_world_ir_units_au"),
@@ -517,10 +635,22 @@ mod tests {
         .expect("re-upsert bundle with manifest");
 
         // Zero stale units or triples survive.
-        assert_eq!(repo.list_compiled_entries(&books).await.unwrap(), vec![entry_v2]);
-        assert_eq!(repo.list_compiled_units(&books).await.unwrap(), vec![u_new.clone()]);
-        assert_eq!(repo.list_compiled_triples(&books).await.unwrap(), vec![t_new]);
-        assert_eq!(repo.list_book_manifests(&books).await.unwrap(), vec![manifest]);
+        assert_eq!(
+            repo.list_compiled_entries(&books).await.unwrap(),
+            vec![entry_v2]
+        );
+        assert_eq!(
+            repo.list_compiled_units(&books).await.unwrap(),
+            vec![u_new.clone()]
+        );
+        assert_eq!(
+            repo.list_compiled_triples(&books).await.unwrap(),
+            vec![t_new]
+        );
+        assert_eq!(
+            repo.list_book_manifests(&books).await.unwrap(),
+            vec![manifest]
+        );
         assert_eq!(repo.get_compiled_unit(&u1.unit_id).await.unwrap(), None);
         assert_eq!(repo.get_compiled_unit(&u2.unit_id).await.unwrap(), None);
         assert_eq!(
@@ -608,9 +738,24 @@ mod tests {
         let arknights = vec!["明日方舟".to_string()];
 
         // 1. Empty book_names or empty query or limit == 0 always returns empty.
-        assert!(repo.search_units_fts("拉菲", &[], 10).await.unwrap().is_empty());
-        assert!(repo.search_units_fts("   ", &azur, 10).await.unwrap().is_empty());
-        assert!(repo.search_units_fts("拉菲", &azur, 0).await.unwrap().is_empty());
+        assert!(
+            repo.search_units_fts("拉菲", &[], 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.search_units_fts("   ", &azur, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.search_units_fts("拉菲", &azur, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // 2. CJK 2-char short query (< 3 chars, INSTR fallback) scoped strictly to `碧蓝航线`.
         let short2 = repo.search_units_fts("拉菲", &azur, 10).await.unwrap();
@@ -661,7 +806,10 @@ mod tests {
         let limited = repo.search_units_fts("拉菲", &azur, 1).await.unwrap();
         assert_eq!(limited.len(), 1);
         let dup_books = vec!["碧蓝航线".to_string(), "碧蓝航线".to_string()];
-        assert_eq!(repo.list_compiled_entries(&dup_books).await.unwrap().len(), 1);
+        assert_eq!(
+            repo.list_compiled_entries(&dup_books).await.unwrap().len(),
+            1
+        );
         assert_eq!(repo.list_compiled_units(&dup_books).await.unwrap().len(), 2);
     }
 
@@ -781,10 +929,7 @@ mod tests {
             repo.list_compiled_entries(&book_a).await.unwrap(),
             vec![b1.entry]
         );
-        assert_eq!(
-            repo.list_compiled_units(&book_a).await.unwrap(),
-            b1.units
-        );
+        assert_eq!(repo.list_compiled_units(&book_a).await.unwrap(), b1.units);
         assert_eq!(
             repo.list_compiled_triples(&book_a).await.unwrap(),
             b1.triples
@@ -940,9 +1085,19 @@ mod tests {
 
         // `delete_book_ir` wipes BookA cleanly without touching BookB.
         repo.delete_book_ir("BookA").await.expect("delete BookA IR");
-        assert!(repo.list_compiled_entries(&book_a).await.unwrap().is_empty());
+        assert!(
+            repo.list_compiled_entries(&book_a)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(repo.list_compiled_units(&book_a).await.unwrap().is_empty());
-        assert!(repo.list_compiled_triples(&book_a).await.unwrap().is_empty());
+        assert!(
+            repo.list_compiled_triples(&book_a)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(repo.list_book_manifests(&book_a).await.unwrap().is_empty());
         assert!(
             repo.search_units_fts("甲书", &book_a, 10)
@@ -1221,15 +1376,27 @@ mod tests {
             DomainError::Conflict(msg) if msg.contains("deleted concurrently")
         ));
         assert_eq!(
-            compiler_repo.list_compiled_entries(&books).await.unwrap().len(),
+            compiler_repo
+                .list_compiled_entries(&books)
+                .await
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(
-            compiler_repo.list_compiled_units(&books).await.unwrap().len(),
+            compiler_repo
+                .list_compiled_units(&books)
+                .await
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(
-            compiler_repo.list_compiled_triples(&books).await.unwrap().len(),
+            compiler_repo
+                .list_compiled_triples(&books)
+                .await
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(
@@ -1361,6 +1528,699 @@ mod tests {
             "stronger BM25 match must rank strictly higher: {} vs {}",
             hits[0].rank,
             hits[1].rank
+        );
+    }
+
+    #[tokio::test]
+    async fn v13_on_demand_indexed_queries_and_field_roundtrip_work_end_to_end() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+
+        let mut entry_a1 = make_entry_record("BookA", 1, "sha-a1");
+        entry_a1.ir_version = 4;
+        entry_a1.input_fingerprint = "fp-a1-v13".to_string();
+        entry_a1.requires_runtime_eval = true;
+        let mut unit_a1 = make_unit(
+            "BookA",
+            1,
+            "sha-a1",
+            "u00:rule",
+            "动态规则·星环协议",
+            "根据好感度动态展开星环协议说明",
+            "触发星环协议时",
+            &["星环协议"],
+        );
+        unit_a1.domain_slot = "turn_contract".to_string();
+        unit_a1.requires_runtime_eval = true;
+
+        let mut entry_a2 = make_entry_record("BookA", 2, "sha-a2");
+        entry_a2.ir_version = WORLD_IR_VERSION;
+        entry_a2.input_fingerprint = "fp-a2-v13".to_string();
+        entry_a2.requires_runtime_eval = false;
+        let mut unit_a2_contract = make_unit(
+            "BookA",
+            2,
+            "sha-a2",
+            "u00:contract",
+            "协议补充",
+            "星环协议补充约束",
+            "",
+            &["约束"],
+        );
+        unit_a2_contract.domain_slot = "turn_contract".to_string();
+        let mut unit_a2_sensory = make_unit(
+            "BookA",
+            2,
+            "sha-a2",
+            "u01:sensory",
+            "感官描写",
+            "环境光影与声音细节",
+            "",
+            &["光影"],
+        );
+        unit_a2_sensory.domain_slot = "sensory_craft".to_string();
+
+        let entry_b1 = make_entry_record("BookB", 5, "sha-b5");
+        let mut unit_b1 = make_unit(
+            "BookB",
+            5,
+            "sha-b5",
+            "u00:contract",
+            "乙书协议",
+            "乙书的回合约束",
+            "",
+            &["回合"],
+        );
+        unit_b1.domain_slot = "turn_contract".to_string();
+
+        let t_a1 = make_triple(
+            "BookA",
+            1,
+            "Laffey",
+            "member_of",
+            "EagleUnion",
+            &unit_a1.unit_id,
+            0.95,
+        );
+        let t_a2_dup_candidate = make_triple(
+            "BookA",
+            2,
+            "Ayanami",
+            "rival_of",
+            "laffey",
+            &unit_a2_contract.unit_id,
+            0.85,
+        );
+        let t_a2_other = make_triple(
+            "BookA",
+            2,
+            "Akashi",
+            "runs",
+            "Shop",
+            &unit_a2_sensory.unit_id,
+            0.99,
+        );
+        let t_b1 = make_triple("BookB", 5, "LAFFEY", "likes", "Nap", &unit_b1.unit_id, 0.90);
+
+        repo.upsert_compiled_book_bundles(
+            vec![
+                CompiledEntryBundle {
+                    entry: entry_a1.clone(),
+                    units: vec![unit_a1.clone()],
+                    triples: vec![t_a1.clone()],
+                },
+                CompiledEntryBundle {
+                    entry: entry_a2.clone(),
+                    units: vec![unit_a2_contract.clone(), unit_a2_sensory.clone()],
+                    triples: vec![t_a2_dup_candidate.clone(), t_a2_other.clone()],
+                },
+                CompiledEntryBundle {
+                    entry: entry_b1.clone(),
+                    units: vec![unit_b1.clone()],
+                    triples: vec![t_b1.clone()],
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("seed v13 bundles");
+
+        let books = vec![
+            "BookA".to_string(),
+            "BookB".to_string(),
+            "EmptyBook".to_string(),
+        ];
+
+        // 1. check_books_ir_summary
+        assert_eq!(
+            repo.check_books_ir_summary(&books).await.unwrap(),
+            vec![
+                BookIrFreshnessSummary {
+                    book_name: "BookA".to_string(),
+                    entry_count: 2,
+                    min_ir_version: 4,
+                    max_ir_version: WORLD_IR_VERSION,
+                },
+                BookIrFreshnessSummary {
+                    book_name: "BookB".to_string(),
+                    entry_count: 1,
+                    min_ir_version: WORLD_IR_VERSION,
+                    max_ir_version: WORLD_IR_VERSION,
+                },
+            ]
+        );
+
+        // 2. count_compiled_units_for_books
+        assert_eq!(
+            repo.count_compiled_units_for_books(&books).await.unwrap(),
+            4
+        );
+
+        // 3. list_compiled_entries_for_keys & round-trip of input_fingerprint / requires_runtime_eval
+        let entries_subset = repo
+            .list_compiled_entries_for_keys(&[
+                ("BookB".to_string(), 5),
+                ("BookA".to_string(), 1),
+                ("BookA".to_string(), 404),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(entries_subset, vec![entry_a1.clone(), entry_b1.clone()]);
+        assert_eq!(entries_subset[0].input_fingerprint, "fp-a1-v13");
+        assert!(entries_subset[0].requires_runtime_eval);
+
+        // 4. list_compiled_units_for_entries + get_compiled_unit + search_units_fts round-trip
+        let units_subset = repo
+            .list_compiled_units_for_entries(&[("BookA".to_string(), 1)])
+            .await
+            .unwrap();
+        assert_eq!(units_subset, vec![unit_a1.clone()]);
+        assert_eq!(
+            repo.get_compiled_unit(&unit_a1.unit_id).await.unwrap(),
+            Some(unit_a1.clone())
+        );
+        let fts_hits = repo
+            .search_units_fts("星环协议", &["BookA".to_string()], 5)
+            .await
+            .unwrap();
+        assert!(fts_hits.iter().any(|h| h.unit == unit_a1));
+
+        // 5. list_compiled_units_by_slots
+        let slot_units = repo
+            .list_compiled_units_by_slots(&books, &["turn_contract", "sensory_craft"], 2)
+            .await
+            .unwrap();
+        assert_eq!(slot_units, vec![unit_a1, unit_a2_contract, unit_a2_sensory]);
+
+        // 6. list_compiled_triples_for_entries
+        let entry_triples = repo
+            .list_compiled_triples_for_entries(
+                &[("BookA".to_string(), 2), ("BookB".to_string(), 5)],
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry_triples, vec![t_a2_dup_candidate.clone(), t_a2_other]);
+
+        // 7. list_compiled_triples_for_entities (case-insensitive across subject & object, weight DESC, capped)
+        let entity_triples = repo
+            .list_compiled_triples_for_entities(&books, &["Laffey".to_string()], 2)
+            .await
+            .unwrap();
+        assert_eq!(entity_triples, vec![t_a1, t_b1]);
+
+        // 8. Verify default trait implementations on `WorldCompilerRepository` match SQLite overrides.
+        struct DefaultFallbackWrapper(SqliteWorldCompilerRepository);
+
+        #[async_trait::async_trait]
+        impl WorldCompilerRepository for DefaultFallbackWrapper {
+            async fn list_compiled_entries(
+                &self,
+                book_names: &[String],
+            ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+                self.0.list_compiled_entries(book_names).await
+            }
+            async fn list_compiled_units(
+                &self,
+                book_names: &[String],
+            ) -> Result<Vec<CompiledUnit>, DomainError> {
+                self.0.list_compiled_units(book_names).await
+            }
+            async fn get_compiled_unit(
+                &self,
+                unit_id: &str,
+            ) -> Result<Option<CompiledUnit>, DomainError> {
+                self.0.get_compiled_unit(unit_id).await
+            }
+            async fn list_compiled_triples(
+                &self,
+                book_names: &[String],
+            ) -> Result<Vec<CompiledTriple>, DomainError> {
+                self.0.list_compiled_triples(book_names).await
+            }
+            async fn list_book_manifests(
+                &self,
+                book_names: &[String],
+            ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+                self.0.list_book_manifests(book_names).await
+            }
+            async fn upsert_compiled_entry_bundle(
+                &self,
+                bundle: CompiledEntryBundle,
+            ) -> Result<(), DomainError> {
+                self.0.upsert_compiled_entry_bundle(bundle).await
+            }
+            async fn upsert_compiled_book_bundles(
+                &self,
+                bundles: Vec<CompiledEntryBundle>,
+                manifest: Option<CompiledBookManifest>,
+            ) -> Result<(), DomainError> {
+                self.0.upsert_compiled_book_bundles(bundles, manifest).await
+            }
+            async fn prune_stale_book_ir(
+                &self,
+                book_name: &str,
+                live_entries: &[(i64, String)],
+            ) -> Result<usize, DomainError> {
+                self.0.prune_stale_book_ir(book_name, live_entries).await
+            }
+            async fn publish_compiled_book_snapshot(
+                &self,
+                book_name: &str,
+                expected_book_revision: Option<i64>,
+                live_entries: &[(i64, String)],
+                bundles: Vec<CompiledEntryBundle>,
+                manifest: BookManifestUpdate,
+            ) -> Result<usize, DomainError> {
+                self.0
+                    .publish_compiled_book_snapshot(
+                        book_name,
+                        expected_book_revision,
+                        live_entries,
+                        bundles,
+                        manifest,
+                    )
+                    .await
+            }
+            async fn delete_book_ir(&self, book_name: &str) -> Result<(), DomainError> {
+                self.0.delete_book_ir(book_name).await
+            }
+            async fn search_units_fts(
+                &self,
+                query: &str,
+                book_names: &[String],
+                limit: usize,
+            ) -> Result<
+                Vec<tt_ports::repositories::world_compiler_repository::CompiledUnitFtsHit>,
+                DomainError,
+            > {
+                self.0.search_units_fts(query, book_names, limit).await
+            }
+        }
+
+        let fallback = DefaultFallbackWrapper(SqliteWorldCompilerRepository::new(Arc::clone(&lib)));
+        let keys = vec![("BookB".to_string(), 5), ("BookA".to_string(), 1)];
+        assert_eq!(
+            fallback.check_books_ir_summary(&books).await.unwrap(),
+            repo.check_books_ir_summary(&books).await.unwrap()
+        );
+        assert_eq!(
+            fallback
+                .count_compiled_units_for_books(&books)
+                .await
+                .unwrap(),
+            repo.count_compiled_units_for_books(&books).await.unwrap()
+        );
+        assert_eq!(
+            fallback
+                .list_compiled_entries_for_keys(&keys)
+                .await
+                .unwrap(),
+            repo.list_compiled_entries_for_keys(&keys).await.unwrap()
+        );
+        assert_eq!(
+            fallback
+                .list_compiled_units_for_entries(&keys)
+                .await
+                .unwrap(),
+            repo.list_compiled_units_for_entries(&keys).await.unwrap()
+        );
+        assert_eq!(
+            fallback
+                .list_compiled_units_by_slots(&books, &["turn_contract", "sensory_craft"], 2)
+                .await
+                .unwrap(),
+            repo.list_compiled_units_by_slots(&books, &["turn_contract", "sensory_craft"], 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            fallback
+                .list_compiled_triples_for_entries(&keys, 2)
+                .await
+                .unwrap(),
+            repo.list_compiled_triples_for_entries(&keys, 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            fallback
+                .list_compiled_triples_for_entities(&books, &["Laffey".to_string()], 2)
+                .await
+                .unwrap(),
+            repo.list_compiled_triples_for_entities(&books, &["Laffey".to_string()], 2)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn book_propagation_triples_roundtrip_through_real_sqlite_with_valid_unit_ids() {
+        assert_eq!(WORLD_IR_VERSION, 9);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open isolated sqlite");
+        let wi_repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+        let compiler_repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+
+        let book_name = "个人素材整理集";
+        // 4 sensory craft entries + 1 ambiguous declarative entry with extractable triples
+        // (4 / 5 = 80% > 60%) triggers book-level sensory propagation.
+        let raw_book = r#"{
+            "name": "个人素材整理集",
+            "entries": {
+                "0": {
+                    "uid": 101,
+                    "key": ["光影"],
+                    "comment": "光影与视觉氛围描写",
+                    "content": "重点描写逆光剪影、暖色折射与暗部层次的视觉质感。"
+                },
+                "1": {
+                    "uid": 102,
+                    "key": ["气味"],
+                    "comment": "空气与气味细节描写",
+                    "content": "通过潮湿石阶、海盐气息与旧羊皮纸气味构建嗅觉氛围。"
+                },
+                "2": {
+                    "uid": 103,
+                    "key": ["触觉"],
+                    "comment": "温度与触觉层次描写",
+                    "content": "细写指尖微凉、微风拂面与布料粗糙摩擦的触觉反馈。"
+                },
+                "3": {
+                    "uid": 104,
+                    "key": ["回响"],
+                    "comment": "听觉与空间回响描写",
+                    "content": "通过远近脚步声、金属轻颤与雨滴落点节奏层次营造沉浸听觉。"
+                },
+                "4": {
+                    "uid": 105,
+                    "key": ["雨夜长廊", "雾港回廊"],
+                    "comment": "雨夜长廊慢镜头素材",
+                    "content": "阵营：白银港\n地点：雾港钟楼\n水滴顺着廊檐滑落，脚步在湿润石板上激起轻响，雾气缓缓漫过石阶。"
+                }
+            }
+        }"#;
+        wi_repo
+            .write_world_info_json(book_name, raw_book.as_bytes().to_vec())
+            .await
+            .expect("seed world book into isolated sqlite");
+
+        let meta = wi_repo
+            .get_world_book_meta(book_name)
+            .await
+            .expect("query book meta")
+            .expect("seeded book meta must exist");
+        let entries = wi_repo
+            .list_entries(book_name)
+            .await
+            .expect("load seeded world entries");
+        assert_eq!(entries.len(), 5);
+
+        // Sanity baseline: before book-level propagation, entry #105 compiles as DeclarativeEntity
+        // with extractable triples whose unit_id is NOT `:sensory_rule`.
+        let ambiguous_entry = entries
+            .iter()
+            .find(|e| e.uid == 105)
+            .expect("ambiguous entry #105 present");
+        let pre_bundle = compile_entry_locally(ambiguous_entry, 1_700_000_999_000);
+        assert_eq!(
+            pre_bundle.entry.role_kind,
+            EntrySemanticRole::DeclarativeEntity
+        );
+        assert!(
+            !pre_bundle.triples.is_empty(),
+            "ambiguous entry #105 must produce extractable triples"
+        );
+        assert!(
+            pre_bundle
+                .units
+                .iter()
+                .all(|u| !u.unit_id.ends_with(":sensory_rule")),
+            "pre-propagation units should not yet be :sensory_rule"
+        );
+
+        // Execute book-level statistical propagation and persist through the real SQLite publisher.
+        let (bundles, manifest) =
+            compile_book_locally(book_name, meta.revision, &entries, 1_700_000_999_000);
+        assert_eq!(manifest.book_role, "sensory_craft_pack");
+
+        let live_entries: Vec<(i64, String)> = entries
+            .iter()
+            .map(|e| (e.uid, e.content_sha256.clone()))
+            .collect();
+        let pruned = compiler_repo
+            .publish_compiled_book_snapshot(
+                book_name,
+                Some(meta.revision),
+                &live_entries,
+                bundles,
+                BookManifestUpdate::Upsert(manifest),
+            )
+            .await
+            .expect("publish propagated book snapshot to isolated sqlite");
+        assert_eq!(pruned, 0);
+
+        // 1. Read back compiled entries and verify `ir_version == WORLD_IR_VERSION` (9) everywhere.
+        let book_list = vec![book_name.to_string()];
+        let stored_entries = compiler_repo
+            .list_compiled_entries(&book_list)
+            .await
+            .expect("read back compiled entries");
+        assert_eq!(stored_entries.len(), 5);
+        assert!(
+            stored_entries
+                .iter()
+                .all(|entry| entry.ir_version == WORLD_IR_VERSION),
+            "all persisted entries must carry WORLD_IR_VERSION ({WORLD_IR_VERSION}): {stored_entries:?}"
+        );
+        let propagated_record = stored_entries
+            .iter()
+            .find(|e| e.uid == 105)
+            .expect("persisted record #105");
+        assert_eq!(
+            propagated_record.role_kind,
+            EntrySemanticRole::ProceduralSkill
+        );
+
+        let freshness = compiler_repo
+            .check_books_ir_summary(&book_list)
+            .await
+            .expect("check freshness summary");
+        assert_eq!(
+            freshness,
+            vec![BookIrFreshnessSummary {
+                book_name: book_name.to_string(),
+                entry_count: 5,
+                min_ir_version: WORLD_IR_VERSION,
+                max_ir_version: WORLD_IR_VERSION,
+            }]
+        );
+
+        // 2. Read back propagated entry #105 units & triples via `list_compiled_units_for_entries`
+        //    and `list_compiled_triples_for_entries` and verify strict `:sensory_rule` & zero dangling.
+        let propagated_key = vec![(book_name.to_string(), 105)];
+        let propagated_units = compiler_repo
+            .list_compiled_units_for_entries(&propagated_key)
+            .await
+            .expect("read back propagated units from sqlite");
+        assert!(
+            !propagated_units.is_empty(),
+            "propagated entry #105 must have persisted units"
+        );
+        assert!(
+            propagated_units
+                .iter()
+                .all(|u| u.unit_id.ends_with(":sensory_rule") && u.facet == "sensory_rule"),
+            "all propagated units must have `:sensory_rule` unit_id and facet: {propagated_units:?}"
+        );
+        let propagated_unit_ids: HashSet<&str> = propagated_units
+            .iter()
+            .map(|u| u.unit_id.as_str())
+            .collect();
+
+        let propagated_triples = compiler_repo
+            .list_compiled_triples_for_entries(&propagated_key, 100)
+            .await
+            .expect("read back propagated triples from sqlite");
+        assert!(
+            !propagated_triples.is_empty(),
+            "propagated entry #105 must round-trip non-empty triples through sqlite"
+        );
+        assert_eq!(propagated_triples.len(), pre_bundle.triples.len());
+        for triple in &propagated_triples {
+            assert!(
+                !triple.unit_id.is_empty() && propagated_unit_ids.contains(triple.unit_id.as_str()),
+                "dangling triple unit_id `{}` not in persisted units {:?}",
+                triple.unit_id,
+                propagated_unit_ids
+            );
+            assert!(
+                triple.unit_id.ends_with(":sensory_rule"),
+                "propagated triple must point to `:sensory_rule` unit, got `{}`",
+                triple.unit_id
+            );
+            assert!(
+                compiler_repo
+                    .get_compiled_unit(&triple.unit_id)
+                    .await
+                    .expect("lookup triple target unit")
+                    .is_some(),
+                "persisted triple target `{}` must resolve via get_compiled_unit",
+                triple.unit_id
+            );
+        }
+
+        // 3. Also verify book-wide round-trip integrity across all 5 entries (zero dangling triples).
+        let all_keys: Vec<(String, i64)> = entries
+            .iter()
+            .map(|e| (book_name.to_string(), e.uid))
+            .collect();
+        let all_units = compiler_repo
+            .list_compiled_units_for_entries(&all_keys)
+            .await
+            .expect("read back all book units");
+        let all_unit_ids: HashSet<&str> = all_units.iter().map(|u| u.unit_id.as_str()).collect();
+        let all_triples = compiler_repo
+            .list_compiled_triples_for_entries(&all_keys, 200)
+            .await
+            .expect("read back all book triples");
+        assert!(!all_triples.is_empty());
+        assert!(
+            all_triples
+                .iter()
+                .all(|t| !t.unit_id.is_empty() && all_unit_ids.contains(t.unit_id.as_str())),
+            "every round-tripped book triple must reference an existing persisted unit_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_direct_lore_policy_roundtrips_through_real_sqlite() {
+        assert_eq!(SCHEMA_VERSION, 13);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open isolated sqlite");
+        let wi_repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+        let compiler_repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+
+        let book_name = "直触策略持久化书";
+        // Include 3 sensory entries (out of 5 = 60%) so book-level sensory propagation is active
+        // and also verified not to clobber explicit `@@policy:direct` or `@@policy:background`.
+        let raw_book = r#"{
+            "name": "直触策略持久化书",
+            "entries": {
+                "0": {
+                    "uid": 201,
+                    "key": ["白银灯塔"],
+                    "comment": "白银灯塔档案 @@policy:direct",
+                    "content": "白银灯塔矗立在北岬礁石之上，每逢大雾都会燃起淡蓝色海盐信号火引导航船。"
+                },
+                "1": {
+                    "uid": 202,
+                    "key": ["港口旧志"],
+                    "comment": "港口旧志 @@policy:background",
+                    "content": "旧港商道在三百年前以盐铁贸易起家，如今仍保留着古老的石砌栈桥与仓库。"
+                },
+                "2": {
+                    "uid": 203,
+                    "key": ["光影"],
+                    "comment": "光影与视觉氛围描写",
+                    "content": "重点刻画逆光轮廓、折射光斑与暗部层次的视觉质感。"
+                },
+                "3": {
+                    "uid": 204,
+                    "key": ["气味"],
+                    "comment": "空气气味与嗅觉描写",
+                    "content": "通过潮湿石阶、海盐气息与松木余烟构建嗅觉氛围。"
+                },
+                "4": {
+                    "uid": 205,
+                    "key": ["触觉"],
+                    "comment": "温度与触觉细节描写",
+                    "content": "细写指尖微凉、微风拂面与布料粗糙摩擦的触觉反馈。"
+                }
+            }
+        }"#;
+        wi_repo
+            .write_world_info_json(book_name, raw_book.as_bytes().to_vec())
+            .await
+            .expect("seed world book into isolated sqlite");
+
+        let meta = wi_repo
+            .get_world_book_meta(book_name)
+            .await
+            .expect("query book meta")
+            .expect("seeded book meta must exist");
+        let entries = wi_repo
+            .list_entries(book_name)
+            .await
+            .expect("load seeded entries");
+        assert_eq!(entries.len(), 5);
+
+        let (bundles, manifest) =
+            compile_book_locally(book_name, meta.revision, &entries, 1_700_001_000_000);
+        let live_entries: Vec<(i64, String)> = entries
+            .iter()
+            .map(|e| (e.uid, e.content_sha256.clone()))
+            .collect();
+
+        compiler_repo
+            .publish_compiled_book_snapshot(
+                book_name,
+                Some(meta.revision),
+                &live_entries,
+                bundles,
+                BookManifestUpdate::Upsert(manifest),
+            )
+            .await
+            .expect("publish compiled book snapshot");
+
+        let stored_entries = compiler_repo
+            .list_compiled_entries(&[book_name.to_string()])
+            .await
+            .expect("list compiled entries");
+        let direct_rec = stored_entries
+            .iter()
+            .find(|r| r.uid == 201)
+            .expect("direct lore entry #201 persisted");
+        let background_rec = stored_entries
+            .iter()
+            .find(|r| r.uid == 202)
+            .expect("background lore entry #202 persisted");
+
+        let direct_units = compiler_repo
+            .list_compiled_units_for_entries(&[(book_name.to_string(), 201)])
+            .await
+            .expect("list direct lore units");
+        let background_units = compiler_repo
+            .list_compiled_units_for_entries(&[(book_name.to_string(), 202)])
+            .await
+            .expect("list background lore units");
+
+        assert_eq!(direct_rec.role_kind, EntrySemanticRole::DeclarativeEntity);
+        assert!(!direct_units.is_empty());
+        assert!(direct_units.iter().all(|u| {
+            u.unit_kind == UnitKind::EntityFacet && u.domain_slot == DIRECT_LORE_DOMAIN_SLOT
+        }));
+        assert_eq!(
+            direct_rec.effective_execution_policy(&direct_units),
+            EntryExecutionPolicy::DirectLore
+        );
+
+        assert_eq!(
+            background_rec.role_kind,
+            EntrySemanticRole::DeclarativeEntity
+        );
+        assert!(!background_units.is_empty());
+        assert!(background_units.iter().all(|u| {
+            u.unit_kind == UnitKind::EntityFacet && u.domain_slot != DIRECT_LORE_DOMAIN_SLOT
+        }));
+        assert_eq!(
+            background_rec.effective_execution_policy(&background_units),
+            EntryExecutionPolicy::BackgroundLore
         );
     }
 }

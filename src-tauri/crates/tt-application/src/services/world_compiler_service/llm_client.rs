@@ -11,6 +11,7 @@ use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
 use crate::errors::ApplicationError;
 use crate::services::chat_completion_service::ChatCompletionService;
 use crate::services::chat_completion_service::exchange::NormalizedChatCompletionResponse;
+use crate::services::llm_connection_service::extract_connection_routing_fields;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_ports::repositories::settings_repository::SettingsRepository;
@@ -146,10 +147,12 @@ fn redact_named_secret_fields(input: &str) -> String {
 
     while i < input.len() {
         let prev_char = out.chars().next_back();
-        let at_word_start = prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')));
+        let at_word_start =
+            prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')));
 
         if at_word_start
-            && let Some((matched_name, after_name)) = match_ascii_ci_prefix(&input[i..], REDACTED_FIELD_NAMES)
+            && let Some((matched_name, after_name)) =
+                match_ascii_ci_prefix(&input[i..], REDACTED_FIELD_NAMES)
         {
             let name_end = i + after_name;
             let mut scan = name_end;
@@ -275,7 +278,8 @@ fn redact_prefixed_api_keys(input: &str) -> String {
 
     while i < input.len() {
         let prev_char = out.chars().next_back();
-        let at_word_start = prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')));
+        let at_word_start =
+            prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')));
 
         if at_word_start
             && let Some((_, prefix_len)) = match_ascii_ci_prefix(&input[i..], &["sk-", "key-"])
@@ -370,12 +374,17 @@ fn clip_chars_utf8(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Provider-agnostic single-turn completion request used by offline IR compilation
-/// and online Planned Reconstruction.
-#[derive(Debug, Clone)]
+/// Provider-agnostic completion request used by offline IR compilation
+/// and online Planned Reconstruction / Adaptive Multi-Step Retrieval Agent.
+///
+/// `followup_messages` holds optional `(role, content)` turns appended AFTER the
+/// byte-stable `[system_prompt, user(user_prompt)]` prefix so Steps 2..N of the
+/// multi-step Agent preserve prompt KV-prefix cache hits across providers.
+#[derive(Debug, Clone, Default)]
 pub struct CompilerLlmRequest {
     pub system_prompt: String,
     pub user_prompt: String,
+    pub followup_messages: Vec<(String, String)>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub json_mode: bool,
@@ -408,6 +417,7 @@ pub struct ChatCompletionCompilerLlmClient {
     settings_repository: Arc<dyn SettingsRepository>,
     model_id: String,
     source_override: Option<String>,
+    routing_override: Option<Map<String, Value>>,
 }
 
 /// Non-secret OpenAI-compatible provider routing settings extracted from `oai_settings`.
@@ -446,6 +456,29 @@ impl ChatCompletionCompilerLlmClient {
             source_override: source_override
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            routing_override: None,
+        }
+    }
+
+    pub fn new_with_routing_override(
+        chat_completion_service: Arc<ChatCompletionService>,
+        settings_repository: Arc<dyn SettingsRepository>,
+        model_id: impl Into<String>,
+        routing_override: Map<String, Value>,
+    ) -> Self {
+        let sanitized_routing = extract_connection_routing_fields(&routing_override);
+        let source_override = sanitized_routing
+            .get("chat_completion_source")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        Self {
+            chat_completion_service,
+            settings_repository,
+            model_id: model_id.into(),
+            source_override,
+            routing_override: Some(sanitized_routing),
         }
     }
 
@@ -497,7 +530,9 @@ impl ChatCompletionCompilerLlmClient {
         Ok(extract_compiler_llm_response(&exchange.normalized_response))
     }
 
-    async fn resolve_provider_settings(&self) -> Result<ResolvedProviderSettings, ApplicationError> {
+    async fn resolve_provider_settings(
+        &self,
+    ) -> Result<ResolvedProviderSettings, ApplicationError> {
         let settings_doc = match self.settings_repository.load_shared_user_settings().await {
             Ok(stored) => Some(stored.settings.clone()),
             Err(DomainError::NotFound(_)) => None,
@@ -554,30 +589,35 @@ impl ChatCompletionCompilerLlmClient {
         temperature: f32,
         json_mode: bool,
     ) -> Result<Map<String, Value>, ApplicationError> {
-        let provider = self.resolve_provider_settings().await?;
-        let mut payload = Map::new();
+        let mut payload = if let Some(override_map) = &self.routing_override {
+            override_map.clone()
+        } else {
+            let provider = self.resolve_provider_settings().await?;
+            let mut map = Map::new();
 
-        payload.insert(
-            "chat_completion_source".to_string(),
-            Value::String(provider.chat_completion_source.clone()),
-        );
-        if provider
-            .chat_completion_source
-            .eq_ignore_ascii_case("custom")
-        {
-            if let Some(url) = provider.custom_url {
-                payload.insert("custom_url".to_string(), Value::String(url));
+            map.insert(
+                "chat_completion_source".to_string(),
+                Value::String(provider.chat_completion_source.clone()),
+            );
+            if provider
+                .chat_completion_source
+                .eq_ignore_ascii_case("custom")
+            {
+                if let Some(url) = provider.custom_url {
+                    map.insert("custom_url".to_string(), Value::String(url));
+                }
+                if let Some(format) = provider.custom_api_format {
+                    map.insert("custom_api_format".to_string(), Value::String(format));
+                }
             }
-            if let Some(format) = provider.custom_api_format {
-                payload.insert("custom_api_format".to_string(), Value::String(format));
+            if let Some(proxy) = provider.reverse_proxy {
+                map.insert("reverse_proxy".to_string(), Value::String(proxy));
             }
-        }
-        if let Some(proxy) = provider.reverse_proxy {
-            payload.insert("reverse_proxy".to_string(), Value::String(proxy));
-        }
-        for (key, value) in provider.extra_routing_fields {
-            payload.insert(key.to_string(), Value::String(value));
-        }
+            for (key, value) in provider.extra_routing_fields {
+                map.insert(key.to_string(), Value::String(value));
+            }
+            map
+        };
 
         payload.insert("model".to_string(), Value::String(self.model_id.clone()));
         payload.insert("messages".to_string(), Value::Array(messages));
@@ -593,6 +633,8 @@ impl ChatCompletionCompilerLlmClient {
                 "response_format".to_string(),
                 json!({ "type": "json_object" }),
             );
+        } else {
+            payload.remove("response_format");
         }
 
         Ok(payload)
@@ -605,7 +647,7 @@ impl WorldCompilerLlmClient for ChatCompletionCompilerLlmClient {
         &self,
         req: CompilerLlmRequest,
     ) -> Result<CompilerLlmResponse, ApplicationError> {
-        let mut messages = Vec::<Value>::with_capacity(2);
+        let mut messages = Vec::<Value>::with_capacity(2 + req.followup_messages.len());
         if !req.system_prompt.trim().is_empty() {
             messages.push(json!({
                 "role": "system",
@@ -616,6 +658,17 @@ impl WorldCompilerLlmClient for ChatCompletionCompilerLlmClient {
             "role": "user",
             "content": req.user_prompt,
         }));
+        for (role, content) in &req.followup_messages {
+            let clean_role = match role.trim().to_ascii_lowercase().as_str() {
+                "assistant" => "assistant",
+                "system" => "system",
+                _ => "user",
+            };
+            messages.push(json!({
+                "role": clean_role,
+                "content": content,
+            }));
+        }
 
         let payload = self
             .build_payload(messages, req.max_tokens, req.temperature, req.json_mode)
@@ -723,5 +776,587 @@ fn extract_assistant_text(message: &Map<String, Value>) -> String {
             out
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::{Map, Value, json};
+    use tokio::sync::Mutex;
+
+    use super::{ChatCompletionCompilerLlmClient, CompilerLlmRequest, WorldCompilerLlmClient};
+    use crate::services::chat_completion_service::ChatCompletionService;
+    use crate::services::generation_runtime::GenerationRuntime;
+    use crate::services::llm_connection_service::extract_connection_routing_fields;
+    use crate::test_support::TestSecretRepository;
+    use tt_contracts::byte_commit::CommitBegin;
+    use tt_contracts::observability::{RequestDescriptionDto, RequestTransportDto};
+    use tt_domain::errors::DomainError;
+    use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+    use tt_domain::json_document::JsonDocument;
+    use tt_domain::models::persona::Personas;
+    use tt_domain::models::secret::SecretKeys;
+    use tt_domain::models::settings::revision::{SettingsRevisionTransition, UserSettingsRevision};
+    use tt_domain::models::settings::{ChatBackupSettings, SettingsSnapshot, TauriTavernSettings};
+    use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+    use tt_ports::repositories::chat_completion_repository::{
+        ChatCompletionApiConfig, ChatCompletionNormalizationReport, ChatCompletionRepository,
+        ChatCompletionRepositoryGenerateResponse, ChatCompletionSource, ChatCompletionStreamDelta,
+        ChatCompletionWireCodec, ChatCompletionWirePayloadRequest, EncodedWirePayload,
+        GenerationCall, WireRequest,
+    };
+    use tt_ports::repositories::prompt_cache_repository::{
+        PromptCacheKey, PromptCacheRepository, PromptDigestSnapshot,
+    };
+    use tt_ports::repositories::secret_repository::SecretRepository;
+    use tt_ports::repositories::settings_repository::{
+        PresetsSettingsSnapshot, SettingsAggregateSignature, SettingsCommitResult,
+        SettingsRepository, StoredUserSettings,
+    };
+
+    struct CountingSettingsRepo {
+        doc: JsonDocument,
+        load_calls: AtomicUsize,
+    }
+
+    impl CountingSettingsRepo {
+        fn from_json(value: Value) -> Arc<Self> {
+            Arc::new(Self {
+                doc: JsonDocument::from_serialize(&value).expect("valid settings json"),
+                load_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SettingsRepository for CountingSettingsRepo {
+        async fn save_tauritavern_settings(
+            &self,
+            _: &TauriTavernSettings,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load_tauritavern_settings(&self) -> Result<TauriTavernSettings, DomainError> {
+            Ok(TauriTavernSettings::default())
+        }
+        async fn reset_tauritavern_settings(
+            &self,
+            _: ChatBackupSettings,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_user_settings(&self, _: JsonDocument) -> Result<Personas, DomainError> {
+            unimplemented!()
+        }
+        async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(StoredUserSettings {
+                settings: self.doc.clone(),
+                revision: UserSettingsRevision {
+                    hash_algorithm: "sha256".to_string(),
+                    settings_hash: "stub".to_string(),
+                },
+                section_hashes: BTreeMap::new(),
+            })
+        }
+        async fn reset_user_settings(&self, _: &[String]) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn begin_commit(
+            &self,
+            _: Option<UserSettingsRevision>,
+        ) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish_commit(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<SettingsCommitResult, DomainError> {
+            unimplemented!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn create_snapshot(&self, _: JsonDocument) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn get_snapshots(&self) -> Result<Vec<SettingsSnapshot>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn load_snapshot(&self, _: &str) -> Result<JsonDocument, DomainError> {
+            unimplemented!()
+        }
+        async fn get_sillytavern_settings_signature(
+            &self,
+        ) -> Result<SettingsAggregateSignature, DomainError> {
+            Ok(SettingsAggregateSignature::default())
+        }
+        async fn get_themes(&self) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_moving_ui_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_quick_reply_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_reasoning_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            Ok((Vec::new(), Vec::new()))
+        }
+        async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {
+            Ok(PresetsSettingsSnapshot::default())
+        }
+        async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn update_global_worldbooks(
+            &self,
+            names: Vec<String>,
+        ) -> Result<(Vec<String>, SettingsRevisionTransition), DomainError> {
+            let rev = UserSettingsRevision {
+                hash_algorithm: "sha256".to_string(),
+                settings_hash: "stub".to_string(),
+            };
+            Ok((
+                names,
+                SettingsRevisionTransition {
+                    previous: rev.clone(),
+                    current: rev,
+                },
+            ))
+        }
+    }
+
+    struct NoopPromptCacheRepo;
+
+    #[async_trait]
+    impl PromptCacheRepository for NoopPromptCacheRepo {
+        async fn load_prompt_digests(
+            &self,
+            _: PromptCacheKey,
+        ) -> Result<Option<PromptDigestSnapshot>, DomainError> {
+            Ok(None)
+        }
+        async fn save_prompt_digests(
+            &self,
+            _: PromptCacheKey,
+            _: PromptDigestSnapshot,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct PassThroughWireCodec;
+
+    impl ChatCompletionWireCodec for PassThroughWireCodec {
+        fn encode_request(
+            &self,
+            request: ChatCompletionWirePayloadRequest,
+        ) -> Result<EncodedWirePayload, DomainError> {
+            Ok(EncodedWirePayload {
+                endpoint_path: "/chat/completions".to_string(),
+                body: Value::Object(request.payload),
+            })
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedGenerateCall {
+        source: ChatCompletionSource,
+        base_url: String,
+        api_key: String,
+        additional_headers: std::collections::HashMap<String, String>,
+        payload: Value,
+    }
+
+    #[derive(Default)]
+    struct RecordingChatRepo {
+        recorded: Mutex<Vec<RecordedGenerateCall>>,
+    }
+
+    #[async_trait]
+    impl ChatCompletionRepository for RecordingChatRepo {
+        async fn list_models(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({ "data": [] }))
+        }
+
+        async fn generate(
+            &self,
+            source: ChatCompletionSource,
+            config: &ChatCompletionApiConfig,
+            _endpoint_path: &str,
+            payload: &Value,
+        ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+            self.recorded.lock().await.push(RecordedGenerateCall {
+                source,
+                base_url: config.base_url.clone(),
+                api_key: config.api_key.clone(),
+                additional_headers: config.additional_headers.clone(),
+                payload: payload.clone(),
+            });
+
+            Ok(ChatCompletionRepositoryGenerateResponse::new(
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "{\"ok\":true}" }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5
+                    }
+                }),
+                ChatCompletionNormalizationReport::default(),
+            ))
+        }
+
+        async fn generate_stream(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+            _: GenerationStreamSender,
+            _: GenerationCancelReceiver,
+        ) -> Result<(), DomainError> {
+            unreachable!()
+        }
+
+        async fn generate_with_deltas(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+            _: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+        ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+            unreachable!()
+        }
+
+        async fn close_provider_session(&self, _: &str) {}
+
+        fn describe_request<'a>(
+            &self,
+            _: ChatCompletionSource,
+            config: &ChatCompletionApiConfig,
+            endpoint_path: &str,
+            payload: &'a Value,
+            _: GenerationCall,
+        ) -> Result<WireRequest<'a>, DomainError> {
+            Ok(WireRequest {
+                http: RequestDescriptionDto {
+                    transport: RequestTransportDto::Http,
+                    method: "POST".to_string(),
+                    url: format!("{}{endpoint_path}", config.base_url),
+                    headers: Vec::new(),
+                },
+                body: Cow::Borrowed(payload),
+            })
+        }
+    }
+
+    fn global_provider_b_settings() -> Value {
+        json!({
+            "oai_settings": {
+                "chat_completion_source": "custom",
+                "custom_url": "https://global-provider-b.example/v1",
+                "custom_api_format": "claude_messages",
+                "reverse_proxy": "https://global-proxy-b.example",
+                "siliconflow_endpoint": "cn",
+                "minimax_endpoint": "cn",
+                "moonshot_endpoint": "cn",
+                "zai_endpoint": "coding",
+                "pollinations_endpoint": "anonymous",
+                "opencode_endpoint": "go",
+                "opencode_api_format": "gemini",
+                "workers_ai_account_id": "global-cf-account-b",
+                "aws_bedrock_region": "eu-central-1",
+            }
+        })
+    }
+
+    fn build_chat_service(
+        chat_repo: Arc<RecordingChatRepo>,
+        settings_repo: Arc<dyn SettingsRepository>,
+        secret_repo: Arc<dyn SecretRepository>,
+    ) -> Arc<ChatCompletionService> {
+        Arc::new(ChatCompletionService::new(
+            chat_repo,
+            Arc::new(PassThroughWireCodec),
+            secret_repo,
+            settings_repo,
+            Arc::new(NoopPromptCacheRepo),
+            Arc::new(GenerationRuntime::new(None, false)),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None)
+                .expect("ignored ios policy"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn routing_override_isolates_custom_connection_a_from_global_provider_b() {
+        let settings_repo = CountingSettingsRepo::from_json(global_provider_b_settings());
+        let settings_dyn: Arc<dyn SettingsRepository> = settings_repo.clone();
+        let chat_repo = Arc::new(RecordingChatRepo::default());
+        let secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(TestSecretRepository::with_entries(&[
+                (SecretKeys::CUSTOM, Some("secret-conn-a"), "sk-conn-a"),
+                (SecretKeys::CUSTOM, None, "sk-global-b"),
+            ]));
+        let chat_service = build_chat_service(chat_repo.clone(), settings_dyn.clone(), secret_repo);
+
+        // Connection A payload with stray chat fields mixed in to verify strict whitelisting.
+        let connection_a_payload = json!({
+            "chat_completion_source": "custom",
+            "custom_url": "https://conn-a.private.example/v1",
+            "custom_api_format": "openai_responses",
+            "secret_id": "secret-conn-a",
+            "reverse_proxy": "https://proxy-conn-a.example",
+            "proxy_password": "proxy-password-a",
+            "custom_prompt_post_processing": "merge",
+            "custom_include_headers": "{\"X-Conn\":\"A\"}",
+            "custom_include_body": "{\"tenant\":\"conn-a\"}",
+            "custom_exclude_body": "[\"frequency_penalty\"]",
+            "custom_claude_prompt_caching": true,
+            "custom_openai_responses_websocket": true,
+            "model": "stale-chat-model",
+            "messages": [{"role": "user", "content": "private chat history"}],
+            "tools": [{"type": "function", "function": {"name": "leak_me"}}],
+            "stream": true,
+            "temperature": 1.8,
+            "max_tokens": 9999,
+            "response_format": {"type": "json_schema"},
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+
+        let client = ChatCompletionCompilerLlmClient::new_with_routing_override(
+            chat_service,
+            settings_dyn,
+            "compiler-model-a",
+            connection_a_payload,
+        );
+
+        assert_eq!(client.model_id(), "compiler-model-a");
+        assert_eq!(client.source_override(), Some("custom"));
+
+        let messages = vec![json!({"role": "user", "content": "Reconstruct brief"})];
+        let payload = client
+            .build_payload(messages.clone(), 512, 0.0, true)
+            .await
+            .expect("build_payload should succeed");
+
+        // Global settings repository must NEVER be consulted when routing_override is present.
+        assert_eq!(settings_repo.load_calls.load(Ordering::SeqCst), 0);
+
+        // Connection A routing/auth/proxy/adapter hints must be preserved verbatim.
+        assert_eq!(payload["chat_completion_source"], "custom");
+        assert_eq!(payload["custom_url"], "https://conn-a.private.example/v1");
+        assert_eq!(payload["custom_api_format"], "openai_responses");
+        assert_eq!(payload["secret_id"], "secret-conn-a");
+        assert_eq!(payload["reverse_proxy"], "https://proxy-conn-a.example");
+        assert_eq!(payload["proxy_password"], "proxy-password-a");
+        assert_eq!(payload["custom_prompt_post_processing"], "merge");
+        assert_eq!(payload["custom_include_headers"], "{\"X-Conn\":\"A\"}");
+        assert_eq!(payload["custom_include_body"], "{\"tenant\":\"conn-a\"}");
+        assert_eq!(payload["custom_exclude_body"], "[\"frequency_penalty\"]");
+        assert_eq!(payload["custom_claude_prompt_caching"], true);
+        assert_eq!(payload["custom_openai_responses_websocket"], true);
+
+        // Compiler generation fields must be set cleanly; stray chat fields must be stripped.
+        assert_eq!(payload["model"], "compiler-model-a");
+        assert_eq!(payload["messages"], Value::Array(messages.clone()));
+        assert_eq!(payload["max_tokens"], 512);
+        assert_eq!(payload["temperature"], 0.0);
+        assert_eq!(payload["stream"], false);
+        assert_eq!(payload["include_reasoning"], false);
+        assert_eq!(payload["response_format"], json!({ "type": "json_object" }));
+        assert!(payload.get("tools").is_none());
+
+        // Zero extra routing fields from global Provider B may leak into payload.
+        for leaked_global_key in [
+            "siliconflow_endpoint",
+            "minimax_endpoint",
+            "moonshot_endpoint",
+            "zai_endpoint",
+            "pollinations_endpoint",
+            "opencode_endpoint",
+            "opencode_api_format",
+            "workers_ai_account_id",
+            "aws_bedrock_region",
+        ] {
+            assert!(
+                payload.get(leaked_global_key).is_none(),
+                "global Provider B field `{leaked_global_key}` leaked into Connection A payload"
+            );
+        }
+
+        // json_mode=false must omit response_format cleanly.
+        let non_json_payload = client
+            .build_payload(messages, 256, 0.2, false)
+            .await
+            .expect("build_payload without json_mode should succeed");
+        assert!(non_json_payload.get("response_format").is_none());
+        assert_eq!(settings_repo.load_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn routing_override_preserves_source_specific_fields_without_global_oai_leakage() {
+        let settings_repo = CountingSettingsRepo::from_json(global_provider_b_settings());
+        let settings_dyn: Arc<dyn SettingsRepository> = settings_repo.clone();
+        let chat_repo = Arc::new(RecordingChatRepo::default());
+        let secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(TestSecretRepository::always("unused"));
+        let chat_service = build_chat_service(chat_repo, settings_dyn.clone(), secret_repo);
+
+        let bedrock_generation_params = json!({
+            "chat_completion_source": "aws_bedrock",
+            "model": "chat-bedrock-model",
+            "secret_id": "bedrock-secret-a",
+            "aws_bedrock_region": "us-west-2",
+            "aws_bedrock_use_custom_template": true,
+            "aws_bedrock_custom_template": "{\"messages\":{{messages}}}",
+            "aws_bedrock_custom_response_path": "output.text",
+            "aws_bedrock_custom_stream_path": "delta.text",
+            "messages": [{"role": "user", "content": "chat"}],
+            "stream": true,
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+
+        let routing_override = extract_connection_routing_fields(&bedrock_generation_params);
+        let client = ChatCompletionCompilerLlmClient::new_with_routing_override(
+            chat_service,
+            settings_dyn,
+            "us.amazon.nova-pro-v1:0",
+            routing_override,
+        );
+
+        let payload = client
+            .build_payload(
+                vec![json!({"role": "user", "content": "Compile"})],
+                400,
+                0.0,
+                false,
+            )
+            .await
+            .expect("build_payload should succeed");
+
+        assert_eq!(settings_repo.load_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(payload["chat_completion_source"], "aws_bedrock");
+        assert_eq!(payload["secret_id"], "bedrock-secret-a");
+        assert_eq!(payload["aws_bedrock_region"], "us-west-2");
+        assert_eq!(payload["aws_bedrock_use_custom_template"], true);
+        assert_eq!(
+            payload["aws_bedrock_custom_template"],
+            "{\"messages\":{{messages}}}"
+        );
+        assert_eq!(payload["aws_bedrock_custom_response_path"], "output.text");
+        assert_eq!(payload["aws_bedrock_custom_stream_path"], "delta.text");
+        assert_eq!(payload["model"], "us.amazon.nova-pro-v1:0");
+
+        // None of global Provider B's custom URL / format / proxy / other source_specific fields may leak.
+        for leaked_global_key in [
+            "custom_url",
+            "custom_api_format",
+            "reverse_proxy",
+            "proxy_password",
+            "siliconflow_endpoint",
+            "workers_ai_account_id",
+            "opencode_endpoint",
+            "opencode_api_format",
+        ] {
+            assert!(
+                payload.get(leaked_global_key).is_none(),
+                "global Provider B field `{leaked_global_key}` leaked into Bedrock Connection A payload"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_with_routing_override_dispatches_to_connection_a_endpoint_and_secret() {
+        let settings_repo = CountingSettingsRepo::from_json(global_provider_b_settings());
+        let settings_dyn: Arc<dyn SettingsRepository> = settings_repo.clone();
+        let chat_repo = Arc::new(RecordingChatRepo::default());
+        let secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(TestSecretRepository::with_entries(&[
+                (SecretKeys::CUSTOM, Some("secret-conn-a"), "sk-conn-a-only"),
+                (SecretKeys::CUSTOM, None, "sk-global-b-wrong"),
+            ]));
+        let chat_service = build_chat_service(chat_repo.clone(), settings_dyn.clone(), secret_repo);
+
+        let routing_override = extract_connection_routing_fields(
+            json!({
+                "chat_completion_source": "custom",
+                "custom_url": "https://conn-a.isolated.example/v1",
+                "custom_api_format": "openai_compat",
+                "secret_id": "secret-conn-a",
+                "custom_include_headers": "{\"X-Isolation\":\"conn-a\"}",
+            })
+            .as_object()
+            .expect("json object"),
+        );
+
+        let client = ChatCompletionCompilerLlmClient::new_with_routing_override(
+            chat_service,
+            settings_dyn,
+            "conn-a-model",
+            routing_override,
+        );
+
+        let response = client
+            .complete(CompilerLlmRequest {
+                system_prompt: "System".to_string(),
+                user_prompt: "Private scene".to_string(),
+                followup_messages: Vec::new(),
+                max_tokens: 256,
+                temperature: 0.0,
+                json_mode: true,
+            })
+            .await
+            .expect("complete with routing_override should succeed");
+
+        assert_eq!(response.text, "{\"ok\":true}");
+        assert_eq!(settings_repo.load_calls.load(Ordering::SeqCst), 0);
+
+        let calls = chat_repo.recorded.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].source, ChatCompletionSource::Custom);
+        assert_eq!(calls[0].base_url, "https://conn-a.isolated.example/v1");
+        assert_eq!(calls[0].api_key, "sk-conn-a-only");
+        assert_eq!(
+            calls[0]
+                .additional_headers
+                .get("X-Isolation")
+                .map(String::as_str),
+            Some("conn-a")
+        );
+        assert_eq!(calls[0].payload["model"], "conn-a-model");
+        assert!(calls[0].payload.get("siliconflow_endpoint").is_none());
+        assert!(calls[0].payload.get("reverse_proxy").is_none());
     }
 }

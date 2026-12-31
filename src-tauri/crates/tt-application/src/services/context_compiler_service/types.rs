@@ -30,6 +30,25 @@ pub(super) const DEFAULT_TOKENIZER_MODEL: &str = "gpt-4o";
 pub(super) const DEFAULT_WI_BUDGET_PCT: f64 = 0.25;
 pub(super) const DEFAULT_WI_HARD_TOKEN_CAP: usize = 4_096;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldInfoCompilerMode {
+    #[default]
+    Legacy,
+    CompilerLocal,
+    CompilerLlm,
+}
+
+impl WorldInfoCompilerMode {
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compiler_local" => Self::CompilerLocal,
+            "compiler_llm" => Self::CompilerLlm,
+            _ => Self::Legacy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextLimits {
     pub context: usize,
@@ -169,6 +188,8 @@ pub struct CompileChatContextInput {
     pub max_context: Option<usize>,
     /// Optional live response token limit override (takes precedence over `preset.openai_max_tokens`).
     pub max_response_tokens: Option<usize>,
+    /// Optional override for WorldInfo compilation strategy (`legacy` / `compiler_local` / `compiler_llm`).
+    pub world_info_compiler_mode: Option<WorldInfoCompilerMode>,
 }
 
 impl Default for CompileChatContextInput {
@@ -226,6 +247,7 @@ impl Default for CompileChatContextInput {
             reasoning_max_additions: None,
             max_context: None,
             max_response_tokens: None,
+            world_info_compiler_mode: None,
         }
     }
 }

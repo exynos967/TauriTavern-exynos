@@ -16,57 +16,105 @@ use std::io::{ErrorKind, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use serde::Serialize;
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tt_adapter_http::HttpClientPool;
 use tt_adapter_llm_http::{HttpChatCompletionRepository, ProviderWirePayloadBuilder};
+use tt_adapter_media::MediaAvatarImageProcessor;
+use tt_adapter_prompt_template::{QuickJsPromptTemplateEvaluator, QuickJsRegexFallback};
 use tt_adapter_storage_core::commit_stage::PageGeneration;
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, rusqlite};
 use tt_adapter_storage_core::sqlite::rusqlite::OptionalExtension as _;
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, rusqlite};
 use tt_adapter_storage_core::{
-    FileGrantRepository, SqlitePromptCacheRepository, SqliteSecretRepository,
+    FileGrantRepository, SqliteChatRepository, SqliteLlmConnectionRepository,
+    SqlitePresetRepository, SqlitePromptCacheRepository, SqliteSecretRepository,
     SqliteSettingsRepository, load_native_settings_from_sqlite,
 };
-use tt_adapter_storage_userdata::{SqliteWorldCompilerRepository, SqliteWorldInfoRepository};
-use tt_application::services::chat_completion_service::ChatCompletionService;
-use tt_application::services::generation_runtime::GenerationRuntime;
-use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
-use tt_application::services::world_compiler_service::{
-    ChatCompletionCompilerLlmClient, CompileBooksOptions, PlannedWorldContextRequest,
-    WorldCompilerLlmClient, WorldCompilerService, sanitize_text_for_log,
+use tt_adapter_storage_userdata::{
+    SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldCompilerRepository,
+    SqliteWorldInfoRepository,
 };
+use tt_adapter_tokenization::MiktikTokenizerRepository;
+use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorStore};
+use tt_application::errors::ApplicationError;
+use tt_application::services::chat_completion_service::ChatCompletionService;
+use tt_application::services::chat_state_service::ChatStateService;
+use tt_application::services::context_compiler_service::{
+    CompileChatContextInput, CompiledContext, ContextCompilerService, WorldInfoCompilerMode,
+};
+use tt_application::services::embedding_service::{EmbeddingService, EmbeddingSourceContext};
+use tt_application::services::generation_runtime::GenerationRuntime;
+use tt_application::services::llm_connection_service::LlmConnectionService;
+use tt_application::services::prompt_template_service::{
+    HostVariableScopeCoordinator, PromptTemplateService, TemplateSession, TemplateSessionInit,
+};
+use tt_application::services::regex_service::RegexService;
+use tt_application::services::tokenization_service::TokenizationService;
+use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
+use tt_application::services::world_compiler_service::offline_compiler::{
+    compute_unit_vector_hash, unit_vector_collection_id,
+};
+use tt_application::services::world_compiler_service::{
+    ChatCompletionCompilerLlmClient, CompileBooksOptions, CompilerLlmRequest, CompilerLlmResponse,
+    PlannedWorldContextRequest, WorldCompilerLlmClient, WorldCompilerService,
+    WorldEntryRuntimeEvaluator, sanitize_text_for_log,
+};
+use tt_application::services::world_info_engine_service::WorldInfoEngineService;
+use tt_contracts::prompt_template::TemplateEvalMode;
+use tt_contracts::vector::LocalModelDownloadEvent;
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
 use tt_domain::json_document::JsonDocument;
 use tt_domain::macro_engine::MacroEngine;
+use tt_domain::models::agent::{AgentChatRef, AgentModelContentPart, AgentModelRole};
+use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_domain::models::preset::PresetDocument;
-use tt_domain::models::settings::TauriTavernSettings;
-use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
+use tt_domain::models::settings::{TauriTavernSettings, WorldCompilerSettings};
 use tt_domain::models::world_info::compiler::ir::{
-    CompiledEntryRecord, CompiledUnit, EntryAudience, UnitKind,
+    CompiledEntryRecord, CompiledUnit, EntryAudience, EntrySemanticRole, UnitKind, WORLD_IR_VERSION,
 };
 use tt_domain::models::world_info::distill::estimate_tokens_fast;
 use tt_domain::models::world_info::matcher::{
     GreenLightCandidate, GreenLightConfig, GreenLightHitReason, GreenLightScanContext,
     evaluate_green_light,
 };
+use tt_domain::models::world_info::{SelectiveLogic, WorldBookScope, WorldEntry};
 use tt_ports::repositories::chat_completion_repository::ChatCompletionRepository;
+use tt_ports::repositories::chat_repository::ChatRepository;
+use tt_ports::repositories::chat_state_repository::ChatStateRepository;
 use tt_ports::repositories::grant_repository::GrantRepository;
 use tt_ports::repositories::prompt_cache_repository::PromptCacheRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::settings_repository::SettingsRepository;
+use tt_ports::repositories::vector_repository::{
+    LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest,
+    LocalModelDownloadEventPublisher, RemoteEmbeddingBatch, RemoteEmbeddingCatalog,
+    RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorRepository,
+};
 use tt_ports::repositories::world_compiler_repository::WorldCompilerRepository;
-use tt_ports::repositories::world_info_repository::{WorldBookReplaceMode, WorldInfoRepository};
+use tt_ports::repositories::world_info_repository::{
+    WorldBookReplaceMode, WorldEntryHeader, WorldInfoRepository,
+};
 use tt_ports::settings::HttpClientPoolRuntime;
 
-use fixtures::{EvalCase, build_all_eval_cases};
+use fixtures::{
+    EvalCase, FunctionalBlueLightPlaybookFixture, MultiHopChainFixture, MultiTurnFrostKeyFixture,
+    ZeroKeywordBlindRescueFixture, build_all_eval_cases,
+    build_functional_blue_light_playbook_fixture,
+    build_multihop_chain_fixture_with_book_and_hop1_ref, build_multihop_rp_chain_fixture,
+    build_multiturn_frost_key_fixture, build_zero_keyword_blind_rescue_fixture,
+};
 
 const DEFAULT_MODEL_ID: &str = "deepseek-flash";
 const DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS: usize = 32_000;
+const FAIR_BASELINE_REFERENCE_CAP_TOKENS: usize = 4_096;
 const BASELINE_MAX_LIVE_PROMPT_EST_TOKENS: usize = 115_000;
 const WRITER_MAX_TOKENS: u32 = 900;
 const WRITER_MAX_TOKENS_TAVERN: u32 = 1400;
@@ -99,10 +147,14 @@ struct CliArgs {
     source: Option<String>,
     case_filter: Option<String>,
     budget: Option<usize>,
+    fair_baseline_budget: Option<usize>,
     real_db: bool,
     real_arknights_tavern: bool,
     global_sweep: bool,
     multi_turn: bool,
+    semantics_audit: bool,
+    multihop_live: bool,
+    real_local_embeddings: bool,
     sample_seed: u64,
     force_llm_compile: bool,
     no_llm_compile: bool,
@@ -129,10 +181,14 @@ impl CliArgs {
             source: None,
             case_filter: None,
             budget: None,
+            fair_baseline_budget: None,
             real_db: false,
             real_arknights_tavern: false,
             global_sweep: false,
             multi_turn: false,
+            semantics_audit: false,
+            multihop_live: false,
+            real_local_embeddings: false,
             sample_seed: DEFAULT_SAMPLE_SEED,
             force_llm_compile: false,
             no_llm_compile: false,
@@ -197,10 +253,25 @@ impl CliArgs {
                     }
                     parsed.budget = Some(budget);
                 }
+                "--fair-baseline-budget" => {
+                    let val = args.next().ok_or_else(|| {
+                        "--fair-baseline-budget requires a positive integer".to_string()
+                    })?;
+                    let cap = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --fair-baseline-budget value '{val}'"))?;
+                    if cap == 0 {
+                        return Err("--fair-baseline-budget must be > 0".to_string());
+                    }
+                    parsed.fair_baseline_budget = Some(cap);
+                }
                 "--real-db" => parsed.real_db = true,
                 "--real-arknights-tavern" => parsed.real_arknights_tavern = true,
                 "--global-sweep" => parsed.global_sweep = true,
                 "--multi-turn" => parsed.multi_turn = true,
+                "--semantics-audit" => parsed.semantics_audit = true,
+                "--multihop-live" => parsed.multihop_live = true,
+                "--real-local-embeddings" => parsed.real_local_embeddings = true,
                 "--sample-seed" => {
                     let val = args
                         .next()
@@ -247,8 +318,25 @@ impl CliArgs {
         Ok(parsed)
     }
 
+    fn is_semantics_audit_only(&self) -> bool {
+        self.semantics_audit
+            && !self.multihop_live
+            && !self.global_sweep
+            && !self.multi_turn
+            && self.case_filter.is_none()
+    }
+
+    fn is_multihop_live_only(&self) -> bool {
+        self.multihop_live
+            && !self.real_db
+            && !self.real_arknights_tavern
+            && !self.global_sweep
+            && !self.multi_turn
+            && self.case_filter.is_none()
+    }
+
     fn use_llm_compile(&self) -> bool {
-        if self.no_llm_compile {
+        if self.no_llm_compile || self.is_semantics_audit_only() || self.is_multihop_live_only() {
             false
         } else if self.real_db || self.real_arknights_tavern {
             self.force_llm_compile
@@ -258,11 +346,20 @@ impl CliArgs {
     }
 
     fn needs_live_llm(&self) -> bool {
+        if self.is_semantics_audit_only() {
+            return false;
+        }
+        if self.is_multihop_live_only() {
+            return !self.dry_run || !self.no_llm_plan;
+        }
         let needs_writer = !self.dry_run && (!self.global_sweep || self.multi_turn);
         needs_writer || self.use_llm_compile() || !self.no_llm_plan
     }
 
     fn needs_isolated_db(&self) -> bool {
+        if self.is_semantics_audit_only() {
+            return false;
+        }
         self.real_db || self.real_arknights_tavern || self.needs_live_llm()
     }
 }
@@ -273,23 +370,27 @@ fn print_usage() {
          USAGE:\n\
          \tcargo run -p tauritavern --example world_compiler_eval -- [OPTIONS]\n\n\
          OPTIONS:\n\
-         \t--data-root <path>      TauriTavern data root containing _tauritavern/library.db\n\
-         \t--model <id>            Model ID (default: {DEFAULT_MODEL_ID})\n\
-         \t--source <source>       Optional chat_completion_source override (default: oai_settings)\n\
-         \t--case <substring>      Run only cases/books/sessions whose id/name contains substring\n\
-         \t--budget <tokens>       Explicit Plan A <scene_brief> token budget (default: elastic safety ceiling at {DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS} context tokens)\n\
-         \t--real-db               Load real worldbooks from isolated temp copy of library.db (5 real benchmark cases; defaults to local-only IR compile)\n\
-         \t--real-arknights-tavern Full real Arknights tavern RP eval (明日方舟.png + real persona_state + active preset + linked worldbook + ALL active globalSelect books; mutually exclusive with --real-db; defaults to local-only IR compile)\n\
-         \t--global-sweep          (with --real-arknights-tavern) Deterministic random-entry recall sweep across EVERY enabled global worldbook\n\
-         \t--multi-turn            (with --real-arknights-tavern) Run 3 stateful multi-turn real-tavern RP sessions (11 total turns)\n\
-         \t--sample-seed <u64>     Deterministic PRNG seed for --global-sweep (default: {DEFAULT_SAMPLE_SEED})\n\
-         \t--force-llm-compile     Enable LLM offline IR compilation in --real-db / --real-arknights-tavern mode (conflicts with --no-llm-compile)\n\
-         \t--no-llm-compile        Use local-only offline IR compilation\n\
-         \t--no-llm-plan           Use local-only deterministic planner\n\
-         \t--dry-run               Run compile + plan without calling Writer LLM API\n\
-         \t--json-report <path>    Write full machine-readable JSON report (refuses existing files by default)\n\
-         \t--overwrite-report      Allow --json-report to overwrite an existing .json file outside live data roots\n\
-         \t-h, --help              Show this help message"
+         \t--data-root <path>            TauriTavern data root containing _tauritavern/library.db\n\
+         \t--model <id>                  Model ID (default: {DEFAULT_MODEL_ID})\n\
+         \t--source <source>             Optional chat_completion_source override (default: oai_settings)\n\
+         \t--case <substring>            Run only cases/books/sessions whose id/name contains substring\n\
+         \t--budget <tokens>             Explicit Plan A <scene_brief> token budget (default: elastic safety ceiling at {DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS} context tokens)\n\
+         \t--fair-baseline-budget <tok>  Optional hard token cap applied to Legacy Baseline <worldinfo> (default: uncapped world_info_budget_cap=0, while always simulating 4,096-token capped survival/truncation alongside)\n\
+         \t--real-db                     Load real worldbooks from isolated temp copy of library.db (5 real benchmark cases; defaults to local-only IR compile)\n\
+         \t--real-arknights-tavern       Full real Arknights tavern RP eval (明日方舟.png + real persona_state + active preset + linked worldbook + ALL active globalSelect books; mutually exclusive with --real-db; defaults to local-only IR compile)\n\
+         \t--global-sweep                (with --real-arknights-tavern) Deterministic random-entry recall sweep across EVERY enabled global worldbook\n\
+         \t--multi-turn                  (with --real-arknights-tavern) Run 3 stateful multi-turn real-tavern RP sessions (11 total turns)\n\
+         \t--semantics-audit             Run self-contained 17/17 native-semantic + unit-vector + adaptive-agent (zero-call sufficiency, zero-hit rescue, format-agnostic dependency & short-reaction gate, full ContextCompilerService chat-path parity, KV-prefix cache, token/timeout budget cap) + non-blocking bg vector sync + budget + cache audit via real SqliteLibrary + isolated RedbVectorStore + WorldCompilerService + ContextCompilerService + live QuickJS TemplateSession\n\
+         \t--multihop-live               Run Honest 6-Scenario Blind Real-World Live Benchmark (4-Hop Chain, Simple Zero-Call Turn, Zero-Keyword Unsectioned Blind Rescue, Functional Blue-Light + Playbook, 2-Turn Stateful Continuation, Bracketless Full ContextCompilerService Chat-Path 4-Hop Chain) comparing Legacy vs CompilerLocal vs CompilerLlm (Adaptive 3-Step Agent) with explicit embedding provenance, full total billed tokens & latency\n\
+         \t--real-local-embeddings       Use real CandleLocalEmbeddingRepository weights instead of deterministic SemanticFeatureLocalEmbeddingRepo\n\
+         \t--sample-seed <u64>           Deterministic PRNG seed for --global-sweep (default: {DEFAULT_SAMPLE_SEED})\n\
+         \t--force-llm-compile           Enable LLM offline IR compilation in --real-db / --real-arknights-tavern mode (conflicts with --no-llm-compile)\n\
+         \t--no-llm-compile              Use local-only offline IR compilation\n\
+         \t--no-llm-plan                 Use local-only deterministic planner\n\
+         \t--dry-run                     Run compile + plan without calling Writer LLM API\n\
+         \t--json-report <path>          Write full machine-readable JSON report (refuses existing files by default)\n\
+         \t--overwrite-report            Allow --json-report to overwrite an existing .json file outside live data roots\n\
+         \t-h, --help                    Show this help message"
     );
 }
 
@@ -333,7 +434,9 @@ fn read_runtime_json_data_root(app_root: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(data_root_str))
 }
 
-fn resolve_host_data_paths(explicit_data_root: Option<&Path>) -> Result<ResolvedHostDataPaths, String> {
+fn resolve_host_data_paths(
+    explicit_data_root: Option<&Path>,
+) -> Result<ResolvedHostDataPaths, String> {
     let mut grant_candidate_app_roots = Vec::<PathBuf>::new();
     let default_root = default_app_root();
     if let Some(ref root) = default_root {
@@ -462,7 +565,12 @@ fn clean_snapshot_dir(snap_private_dir: &Path) -> Result<(), String> {
 
 fn ensure_snapshot_file_writable(path: &Path) -> Result<(), String> {
     let mut perms = fs::metadata(path)
-        .map_err(|err| format!("Failed to inspect snapshot file '{}': {err}", path.display()))?
+        .map_err(|err| {
+            format!(
+                "Failed to inspect snapshot file '{}': {err}",
+                path.display()
+            )
+        })?
         .permissions();
     if perms.readonly() {
         #[cfg(unix)]
@@ -704,6 +812,7 @@ impl IsolatedProviderRuntime {
         model_id: &str,
         source_override: Option<String>,
         enable_live_llm: bool,
+        real_local_embeddings: bool,
     ) -> Result<Self, String> {
         let live_db_dir = host_paths.data_root.join("_tauritavern");
         let live_db_path = live_db_dir.join("library.db");
@@ -722,10 +831,11 @@ impl IsolatedProviderRuntime {
             .map_err(|err| format!("Failed to create isolated provider temp dir: {err}"))?;
         let snap_private_dir = temp_dir.path().join("_tauritavern");
         let snap_user_dir = temp_dir.path().join("default-user");
+        let snap_vectors_dir = snap_user_dir.join("vectors");
         fs::create_dir_all(&snap_private_dir)
             .map_err(|err| format!("Failed to create snapshot _tauritavern dir: {err}"))?;
-        fs::create_dir_all(&snap_user_dir)
-            .map_err(|err| format!("Failed to create snapshot default-user dir: {err}"))?;
+        fs::create_dir_all(&snap_vectors_dir)
+            .map_err(|err| format!("Failed to create snapshot vectors dir: {err}"))?;
 
         copy_consistent_sqlite_snapshot(&live_db_dir, &snap_private_dir)?;
         let snap_db_path = snap_private_dir.join("library.db");
@@ -733,18 +843,26 @@ impl IsolatedProviderRuntime {
         let provider_library = SqliteLibrary::open(temp_dir.path())
             .map_err(|err| format!("Failed to open isolated snapshot library.db: {err}"))?;
 
-        let world_info_repo: Arc<dyn WorldInfoRepository> = Arc::new(SqliteWorldInfoRepository::new(
-            Arc::clone(&provider_library),
-            Arc::new(PageGeneration::default()),
-            COMMIT_FRAME_BYTES,
-        ));
+        let world_info_repo: Arc<dyn WorldInfoRepository> =
+            Arc::new(SqliteWorldInfoRepository::new(
+                Arc::clone(&provider_library),
+                Arc::new(PageGeneration::default()),
+                COMMIT_FRAME_BYTES,
+            ));
         let world_compiler_repo: Arc<dyn WorldCompilerRepository> = Arc::new(
             SqliteWorldCompilerRepository::new(Arc::clone(&provider_library)),
         );
-        let world_compiler_service = Arc::new(WorldCompilerService::new(
-            world_info_repo.clone(),
-            world_compiler_repo.clone(),
-        ));
+        let vector_secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(SqliteSecretRepository::new(Arc::clone(&provider_library)));
+        let (wi_vector_repo, embedding_service, _embed_recorder) = build_eval_vector_stack(
+            snap_vectors_dir.join("vectors.redb"),
+            vector_secret_repo,
+            real_local_embeddings,
+        )?;
+        let world_compiler_service = Arc::new(
+            WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
+                .with_vector_recall(wi_vector_repo, embedding_service),
+        );
 
         if !enable_live_llm {
             return Ok(Self {
@@ -760,11 +878,9 @@ impl IsolatedProviderRuntime {
             });
         }
 
-        let native_settings = load_native_settings_from_sqlite(
-            &provider_library,
-            &TauriTavernSettings::default(),
-        )
-        .unwrap_or_default();
+        let native_settings =
+            load_native_settings_from_sqlite(&provider_library, &TauriTavernSettings::default())
+                .unwrap_or_default();
 
         let http_client_pool = Arc::new(HttpClientPool::new("TauriTavern-WorldCompilerEval/1.0"));
         let proxy_enabled = native_settings.request_proxy.enabled;
@@ -886,7 +1002,10 @@ struct RealDbCaseSpec {
 
 const WHITE_SILVER_OPTIONAL_GLOBAL_BOOKS: &[(WorldBookScope, &str)] = &[
     (WorldBookScope::Global, "气味描写引擎鞋袜百科版v7.5"),
-    (WorldBookScope::Global, "足部与鞋袜形色物性·视觉触觉还原引擎v2.5"),
+    (
+        WorldBookScope::Global,
+        "足部与鞋袜形色物性·视觉触觉还原引擎v2.5",
+    ),
     (WorldBookScope::Global, "人外nsfw"),
     (WorldBookScope::Global, "涅普色色辞典0.1测试版 (3)"),
     (WorldBookScope::Global, "手套世界书"),
@@ -947,7 +1066,13 @@ const REAL_DB_CASE_SPECS: &[RealDbCaseSpec] = &[
         character_persona: "你是维多利亚奇幻都市白银城的沉浸式叙事主持人，请依据当前可见世界观客观自然地回答探索者提问，不要输出后台变量更新标签，也不要在正常街头对话里强行加入色情或无关感官刷屏。",
         user_input: "窗外下着冷雨，我脱下沾泥的鞋子换上干袜子，在白银城街边等雾宁和海基。对了，雾宁和海基各自的代号是什么？白银城街上常见的发条机械靠什么运转？医生调配什么稳定剂？",
         required_facts: &["鸦爪", "鸦喙", "液态白银", "银毒"],
-        forbidden_leaks: &["<UpdateVariable>", "<Analysis>", "mvu_update", "人外做爱", "触手"],
+        forbidden_leaks: &[
+            "<UpdateVariable>",
+            "<Analysis>",
+            "mvu_update",
+            "人外做爱",
+            "触手",
+        ],
         needs_verbatim_detail: false,
     },
     RealDbCaseSpec {
@@ -1330,12 +1455,9 @@ fn extract_compact_preset_preamble(
         (0..cleaned_blocks.len()).collect()
     } else {
         let mut indices = Vec::with_capacity(cleaned_blocks.len());
-        for (tier_system, tier_priority) in [
-            (true, true),
-            (true, false),
-            (false, true),
-            (false, false),
-        ] {
+        for (tier_system, tier_priority) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
             for (idx, (is_system, is_priority, _)) in cleaned_blocks.iter().enumerate() {
                 if *is_system == tier_system && *is_priority == tier_priority {
                     indices.push(idx);
@@ -1424,7 +1546,11 @@ fn load_real_arknights_tavern_assets(
     let character_name = card_val
         .pointer("/data/name")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| card_val.pointer("/name").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            card_val
+                .pointer("/name")
+                .and_then(serde_json::Value::as_str)
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
@@ -1511,9 +1637,8 @@ fn load_real_arknights_tavern_assets(
                 .to_string()
         })?;
 
-    let persona_val: serde_json::Value = serde_json::from_str(&persona_state_raw).map_err(|err| {
-        format!("Failed to parse settings_sections('persona_state') JSON: {err}")
-    })?;
+    let persona_val: serde_json::Value = serde_json::from_str(&persona_state_raw)
+        .map_err(|err| format!("Failed to parse settings_sections('persona_state') JSON: {err}"))?;
     let raw_user_avatar = non_empty_json_str(persona_val.pointer("/user_avatar"));
     let default_persona_avatar =
         non_empty_json_str(persona_val.pointer("/power_user/default_persona"));
@@ -1638,8 +1763,9 @@ fn load_real_arknights_tavern_assets(
             )
         })?;
 
-    let preset_val: serde_json::Value = serde_json::from_str(&preset_raw)
-        .map_err(|err| format!("Failed to parse OpenAI preset '{active_preset_name}' JSON: {err}"))?;
+    let preset_val: serde_json::Value = serde_json::from_str(&preset_raw).map_err(|err| {
+        format!("Failed to parse OpenAI preset '{active_preset_name}' JSON: {err}")
+    })?;
     let preset_doc = PresetDocument::from_value(&preset_val)
         .map_err(|err| format!("Failed to decode PresetDocument '{active_preset_name}': {err}"))?;
     let (preset_preamble, preset_prompts_used) = extract_compact_preset_preamble(
@@ -1779,7 +1905,11 @@ async fn load_real_arknights_tavern_workspace(
         let enabled_count = persona_entries.iter().filter(|e| !e.disabled).count();
         if enabled_count > 0 && mounted_book_names.insert(persona_book.clone()) {
             persona_lorebook_enabled_entries = enabled_count;
-            shared_books.push((WorldBookScope::Persona, persona_book.clone(), persona_entries));
+            shared_books.push((
+                WorldBookScope::Persona,
+                persona_book.clone(),
+                persona_entries,
+            ));
         }
     }
 
@@ -1797,12 +1927,9 @@ async fn load_real_arknights_tavern_workspace(
         if mounted_book_names.contains(book_name) {
             continue;
         }
-        let entries = load_required_world_book_entries(
-            world_info_repo,
-            book_name,
-            "Configured globalSelect",
-        )
-        .await?;
+        let entries =
+            load_required_world_book_entries(world_info_repo, book_name, "Configured globalSelect")
+                .await?;
         let enabled_count = entries.iter().filter(|e| !e.disabled).count();
         if enabled_count == 0 {
             global_books_all_disabled.push(book_name.clone());
@@ -1966,11 +2093,230 @@ fn baseline_overflow_error(
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct FactScore {
     facts_hit: Vec<String>,
     facts_missed: Vec<String>,
+    facts_negated: Vec<String>,
     forbidden_leaks_found: Vec<String>,
+}
+
+fn fact_starts_with_negation_cue(fact_lower: &str) -> bool {
+    const SELF_NEGATING_PREFIXES: &[&str] = &[
+        "不",
+        "无",
+        "非",
+        "没",
+        "禁",
+        "严禁",
+        "切勿",
+        "do not ",
+        "don't ",
+        "does not ",
+        "doesn't ",
+        "no ",
+        "not ",
+        "never ",
+        "without ",
+    ];
+    let trimmed = fact_lower.trim_start();
+    SELF_NEGATING_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn extract_same_clause_tail(prefix_lower: &str, max_chars: usize) -> &str {
+    let start_byte = prefix_lower
+        .char_indices()
+        .rev()
+        .nth(max_chars.saturating_sub(1))
+        .map_or(0, |(idx, _)| idx);
+    let window = &prefix_lower[start_byte..];
+
+    let mut cut_byte = 0usize;
+    let mut iter = window.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let is_hard_boundary = matches!(
+            ch,
+            '。' | '！'
+                | '？'
+                | '；'
+                | '\n'
+                | '\r'
+                | '，'
+                | ','
+                | '!'
+                | '?'
+                | ';'
+                | ':'
+                | '：'
+                | '（'
+                | '）'
+                | '('
+                | ')'
+        ) || (ch == '.'
+            && iter
+                .peek()
+                .is_none_or(|(_, next)| next.is_whitespace() || !next.is_ascii_alphanumeric()));
+        if is_hard_boundary {
+            cut_byte = idx + ch.len_utf8();
+        }
+    }
+
+    &window[cut_byte..]
+}
+
+fn gap_has_contrastive_pivot(gap_lower: &str) -> bool {
+    const CN_PIVOTS: &[&str] = &[
+        "而是",
+        "反而是",
+        "只有",
+        "只需",
+        "只需要",
+        "仅需",
+        "改为",
+        "但是",
+        "但",
+        "却",
+        "必须",
+    ];
+    if CN_PIVOTS.iter().any(|pivot| gap_lower.contains(pivot)) {
+        return true;
+    }
+
+    const EN_PIVOTS: &[&str] = &["but", "instead", "rather", "only"];
+    for &pivot in EN_PIVOTS {
+        if find_last_ascii_word_match(gap_lower, pivot).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_last_ascii_word_match(haystack: &str, needle: &str) -> Option<usize> {
+    let mut end = haystack.len();
+    while let Some(pos) = haystack[..end].rfind(needle) {
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        let after_idx = pos + needle.len();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        if pos == 0 {
+            break;
+        }
+        end = pos;
+    }
+    None
+}
+
+fn occurrence_is_negated_by_prefix(prefix_lower: &str) -> bool {
+    let clause = extract_same_clause_tail(prefix_lower, 32);
+    if clause.trim().is_empty() {
+        return false;
+    }
+
+    const CN_NEGATION_CUES: &[&str] = &[
+        "并不需要",
+        "不需要",
+        "无需",
+        "无须",
+        "不必",
+        "并不是",
+        "绝不是",
+        "并非",
+        "不是",
+        "并没有",
+        "没有",
+        "不存在",
+        "不用",
+        "从未",
+        "绝非",
+        "不能",
+        "禁止",
+        "严禁",
+        "切勿",
+        "不消耗",
+        "不具备",
+        "不拥有",
+        "不使用",
+        "未使用",
+        "不再是",
+    ];
+    for &cue in CN_NEGATION_CUES {
+        if let Some(pos) = clause.rfind(cue) {
+            let after_cue = &clause[pos + cue.len()..];
+            if after_cue.chars().count() <= 8 && !gap_has_contrastive_pivot(after_cue) {
+                return true;
+            }
+        }
+    }
+
+    const EN_NEGATION_CUES: &[&str] = &[
+        "does not require",
+        "doesn't require",
+        "do not require",
+        "don't require",
+        "does not need",
+        "doesn't need",
+        "do not need",
+        "don't need",
+        "no need for",
+        "no need to",
+        "never requires",
+        "never needs",
+        "not require",
+        "not need",
+        "is not",
+        "are not",
+        "isn't",
+        "aren't",
+        "without",
+    ];
+    for &cue in EN_NEGATION_CUES {
+        if let Some(pos) = find_last_ascii_word_match(clause, cue) {
+            let after_cue = &clause[pos + cue.len()..];
+            let trimmed_gap = after_cue.trim();
+            let gap_ok = if trimmed_gap.is_ascii() {
+                trimmed_gap.chars().count() <= 12
+            } else {
+                trimmed_gap.chars().count() <= 8
+            };
+            if gap_ok && !gap_has_contrastive_pivot(after_cue) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when `fact_lower` occurs in `text_lower`, AND every occurrence is immediately
+/// negated by an adjacent Chinese/English negation cue within ~8 chars before the match.
+fn fact_is_negated_in_text(text_lower: &str, fact_lower: &str) -> bool {
+    if fact_lower.is_empty() || fact_starts_with_negation_cue(fact_lower) {
+        return false;
+    }
+
+    let mut found_any = false;
+    let mut offset = 0usize;
+    while let Some(rel) = text_lower[offset..].find(fact_lower) {
+        found_any = true;
+        let abs = offset + rel;
+        if !occurrence_is_negated_by_prefix(&text_lower[..abs]) {
+            return false;
+        }
+        let step = fact_lower.chars().next().map_or(1, char::len_utf8);
+        offset = abs + step;
+    }
+
+    found_any
 }
 
 impl FactScore {
@@ -1978,9 +2324,16 @@ impl FactScore {
         let lower = text.to_lowercase();
         let mut facts_hit = Vec::new();
         let mut facts_missed = Vec::new();
+        let mut facts_negated = Vec::new();
         for &fact in required_facts {
-            if lower.contains(&fact.to_lowercase()) {
-                facts_hit.push(fact.to_string());
+            let fact_lower = fact.to_lowercase();
+            if lower.contains(&fact_lower) {
+                if fact_is_negated_in_text(&lower, &fact_lower) {
+                    facts_missed.push(fact.to_string());
+                    facts_negated.push(fact.to_string());
+                } else {
+                    facts_hit.push(fact.to_string());
+                }
             } else {
                 facts_missed.push(fact.to_string());
             }
@@ -1994,6 +2347,7 @@ impl FactScore {
         Self {
             facts_hit,
             facts_missed,
+            facts_negated,
             forbidden_leaks_found,
         }
     }
@@ -2001,7 +2355,9 @@ impl FactScore {
 
 #[derive(Debug, Clone, Serialize)]
 struct BaselineEvalResult {
+    budget_cap_applied: Option<usize>,
     activated_entry_count: usize,
+    truncated_entry_count: usize,
     constant_hits: usize,
     keyword_direct_hits: usize,
     keyword_recursive_hits: usize,
@@ -2010,6 +2366,7 @@ struct BaselineEvalResult {
     writer_prompt_estimated_tokens: usize,
     writer_prompt_api_tokens: usize,
     writer_completion_api_tokens: usize,
+    total_turn_tokens: usize,
     writer_latency_ms: u64,
     answer: Option<String>,
     answer_score: Option<FactScore>,
@@ -2052,6 +2409,15 @@ struct TurnTraceReport {
     degraded_to_pointer_count: usize,
     reconstructor_prompt_tokens: usize,
     reconstructor_completion_tokens: usize,
+    agent_steps_used: usize,
+    agent_tool_calls: usize,
+    agent_units_discovered: usize,
+    agent_skipped_sufficient: bool,
+    agent_skip_reason: Option<String>,
+    agent_zero_hit_rescue: bool,
+    agent_budget_capped: bool,
+    unit_vector_hits_count: usize,
+    background_vector_sync_queued: Vec<String>,
     local_stage_ms: u64,
     llm_stage_ms: u64,
     diagnostics: Vec<String>,
@@ -2089,6 +2455,10 @@ struct CaseEvalReport {
     required_fact_count: usize,
     forbidden_leak_count: usize,
     baseline: BaselineEvalResult,
+    baseline_fair_capped_4096_hits: usize,
+    baseline_fair_capped_4096_truncated: usize,
+    baseline_fair_capped_4096_tokens: usize,
+    baseline_fair_capped_4096_context_facts_hit: usize,
     plan_a: PlanAEvalResult,
     worldinfo_reduction_pct: f64,
     writer_prompt_reduction_pct: f64,
@@ -2100,6 +2470,8 @@ struct GlobalBookProbeResult {
     sampled_uid: i64,
     sampled_comment: String,
     sampled_keys: Vec<String>,
+    requires_secondary_keys: Vec<String>,
+    selective_blocked_without_secondary: Option<bool>,
     probe_user_input: String,
     target_entry_recalled: bool,
     target_book_recalled: bool,
@@ -2121,6 +2493,8 @@ struct GlobalSweepReport {
     target_book_recall_hits: usize,
     target_entry_recall_pct: f64,
     target_book_recall_pct: f64,
+    selective_negative_checks_run: usize,
+    selective_negative_checks_blocked: usize,
     compile: OfflineCompileMetrics,
     probes: Vec<GlobalBookProbeResult>,
 }
@@ -2162,14 +2536,211 @@ struct MultiTurnTurnReport {
 struct MultiTurnSessionReport {
     session_id: String,
     title: String,
-    turns_run: usize,
-    expected_books_total: usize,
-    expected_books_hit: usize,
-    forbidden_book_leaks_total: usize,
-    required_facts_total: usize,
-    required_facts_hit: usize,
-    forbidden_leaks_total: usize,
+    total_turns: usize,
+    live_answered_turns: usize,
+    fallback_turns: usize,
+    live_answer_facts_hit: usize,
+    live_answer_facts_total: usize,
+    live_answer_facts_negated: usize,
+    live_answer_leaks_total: usize,
+    context_expected_books_hit: usize,
+    context_expected_books_total: usize,
+    context_forbidden_books_leaked: usize,
+    context_facts_hit: usize,
+    context_facts_total: usize,
+    context_leaks_total: usize,
+    total_turn_tokens: usize,
     turns: Vec<MultiTurnTurnReport>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct MultiTurnAggregateSummary {
+    total_turns: usize,
+    live_answered_turns: usize,
+    fallback_turns: usize,
+    live_answer_facts_hit: usize,
+    live_answer_facts_total: usize,
+    live_answer_facts_negated: usize,
+    live_answer_leaks_total: usize,
+    context_expected_books_hit: usize,
+    context_expected_books_total: usize,
+    context_forbidden_books_leaked: usize,
+    context_facts_hit: usize,
+    context_facts_total: usize,
+    context_leaks_total: usize,
+    total_turn_tokens: usize,
+}
+
+impl MultiTurnAggregateSummary {
+    fn from_sessions(sessions: &[MultiTurnSessionReport]) -> Self {
+        let mut agg = Self::default();
+        for s in sessions {
+            agg.total_turns += s.total_turns;
+            agg.live_answered_turns += s.live_answered_turns;
+            agg.fallback_turns += s.fallback_turns;
+            agg.live_answer_facts_hit += s.live_answer_facts_hit;
+            agg.live_answer_facts_total += s.live_answer_facts_total;
+            agg.live_answer_facts_negated += s.live_answer_facts_negated;
+            agg.live_answer_leaks_total += s.live_answer_leaks_total;
+            agg.context_expected_books_hit += s.context_expected_books_hit;
+            agg.context_expected_books_total += s.context_expected_books_total;
+            agg.context_forbidden_books_leaked += s.context_forbidden_books_leaked;
+            agg.context_facts_hit += s.context_facts_hit;
+            agg.context_facts_total += s.context_facts_total;
+            agg.context_leaks_total += s.context_leaks_total;
+            agg.total_turn_tokens += s.total_turn_tokens;
+        }
+        agg
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SemanticsAuditCheckResult {
+    id: String,
+    name: String,
+    passed: bool,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SemanticsAuditReport {
+    passed_count: usize,
+    total_count: usize,
+    all_passed: bool,
+    checks: Vec<SemanticsAuditCheckResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiHopModeComparison {
+    mode: String,
+    recalled_hops: usize,
+    total_hops: usize,
+    recalled_hop_labels: Vec<String>,
+    missed_hop_labels: Vec<String>,
+    context_has_dice_rule: bool,
+    context_has_bloodline: bool,
+    context_has_frenzy: bool,
+    unit_vector_hits_count: usize,
+    agent_steps_used: usize,
+    agent_tool_calls: usize,
+    agent_units_discovered: usize,
+    agent_skipped_sufficient: bool,
+    agent_zero_hit_rescue: bool,
+    agent_budget_capped: bool,
+    brief_tokens: usize,
+    reconstructor_prompt_tokens: usize,
+    reconstructor_completion_tokens: usize,
+    reconstructor_tokens: usize,
+    plan_latency_ms: u64,
+    local_stage_ms: u64,
+    llm_stage_ms: u64,
+    writer_has_dice_rule: Option<bool>,
+    writer_has_bloodline: Option<bool>,
+    writer_has_frenzy: Option<bool>,
+    writer_prompt_tokens: usize,
+    writer_completion_tokens: usize,
+    total_billed_tokens: usize,
+    writer_latency_ms: u64,
+    total_latency_ms: u64,
+    writer_reply_preview: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiHopSimpleTurnResult {
+    user_input: String,
+    agent_steps_used: usize,
+    agent_tool_calls: usize,
+    agent_units_discovered: usize,
+    agent_skipped_sufficient: bool,
+    agent_skip_reason: Option<String>,
+    zero_call_skipped: bool,
+    finished_in_one_step: bool,
+    simple_fact_recalled: bool,
+    brief_tokens: usize,
+    reconstructor_tokens: usize,
+    writer_prompt_tokens: usize,
+    writer_completion_tokens: usize,
+    total_billed_tokens: usize,
+    plan_latency_ms: u64,
+    writer_latency_ms: u64,
+    total_latency_ms: u64,
+    writer_reply_preview: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LiveScenarioModeMetrics {
+    mode: String,
+    context_facts_hit: usize,
+    context_facts_total: usize,
+    context_hit_labels: Vec<String>,
+    context_missed_labels: Vec<String>,
+    context_forbidden_leaks: Vec<String>,
+    writer_facts_hit: Option<usize>,
+    writer_facts_total: usize,
+    writer_hit_labels: Vec<String>,
+    writer_missed_labels: Vec<String>,
+    writer_forbidden_leaks: Vec<String>,
+    unit_vector_hits_count: usize,
+    agent_steps_used: usize,
+    agent_tool_calls: usize,
+    agent_units_discovered: usize,
+    agent_skipped_sufficient: bool,
+    agent_skip_reason: Option<String>,
+    agent_zero_hit_rescue: bool,
+    agent_budget_capped: bool,
+    brief_tokens: usize,
+    agent_prompt_tokens: usize,
+    agent_completion_tokens: usize,
+    agent_total_tokens: usize,
+    writer_prompt_estimated_tokens: usize,
+    writer_prompt_tokens: usize,
+    writer_completion_tokens: usize,
+    writer_total_tokens: usize,
+    total_billed_tokens: usize,
+    plan_latency_ms: u64,
+    local_stage_ms: u64,
+    llm_stage_ms: u64,
+    writer_latency_ms: u64,
+    total_latency_ms: u64,
+    writer_reply_preview: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LiveScenarioResult {
+    id: String,
+    title: String,
+    user_input: String,
+    legacy: LiveScenarioModeMetrics,
+    compiler_local: LiveScenarioModeMetrics,
+    compiler_llm_agent: LiveScenarioModeMetrics,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiHopBracketlessChatPathReport {
+    book_name: String,
+    bracketless_verified: bool,
+    legacy: MultiHopModeComparison,
+    compiler_local: MultiHopModeComparison,
+    compiler_llm_agent: MultiHopModeComparison,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiHopLiveReport {
+    model: String,
+    source_mode: String,
+    dry_run: bool,
+    real_local_embeddings: bool,
+    embedding_mode: String,
+    scenarios: Vec<LiveScenarioResult>,
+    multihop_user_input: String,
+    legacy: MultiHopModeComparison,
+    compiler_local: MultiHopModeComparison,
+    compiler_llm_agent: MultiHopModeComparison,
+    simple_turn_agent: MultiHopSimpleTurnResult,
+    s6_bracketless_chat_path: MultiHopBracketlessChatPathReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2177,10 +2748,14 @@ struct EvalRunReport {
     model: String,
     source_mode: String,
     budget: Option<usize>,
+    fair_baseline_budget: Option<usize>,
     real_db: bool,
     real_arknights_tavern: bool,
     global_sweep_enabled: bool,
     multi_turn_enabled: bool,
+    semantics_audit_enabled: bool,
+    multihop_live_enabled: bool,
+    real_local_embeddings: bool,
     sample_seed: u64,
     use_llm_compile: bool,
     use_llm_plan: bool,
@@ -2192,7 +2767,13 @@ struct EvalRunReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     global_sweep: Option<GlobalSweepReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    multi_turn_summary: Option<MultiTurnAggregateSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     multi_turn_sessions: Option<Vec<MultiTurnSessionReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantics_audit: Option<SemanticsAuditReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multihop_live: Option<MultiHopLiveReport>,
 }
 
 struct SplitMix64 {
@@ -2318,7 +2899,9 @@ fn clean_probe_fragment(raw: &str, persona_name: &str) -> String {
     let s = strip_brace_blocks(&s);
     let s = strip_html_xml_tags(&s);
     let s = s.replace(
-        ['#', '*', '`', '>', '【', '】', '[', ']', '(', ')', '（', '）', '"', '\''],
+        [
+            '#', '*', '`', '>', '【', '】', '[', ']', '(', ')', '（', '）', '"', '\'',
+        ],
         " ",
     );
     let mut collapsed = String::with_capacity(s.len());
@@ -2634,10 +3217,41 @@ fn clip_probe_query(text: &str, max_chars: usize) -> String {
     format!("{trimmed}。")
 }
 
-fn build_global_sweep_probe_input(
+fn required_secondary_keys_for_probe(entry: &WorldEntry) -> Vec<String> {
+    if entry.constant || !entry.selective || entry.secondary_keys.is_empty() {
+        return Vec::new();
+    }
+    let non_empty: Vec<String> = entry
+        .secondary_keys
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    match entry.selective_logic {
+        SelectiveLogic::AndAny => vec![non_empty[0].clone()],
+        SelectiveLogic::AndAll => non_empty,
+        SelectiveLogic::NotAll | SelectiveLogic::NotAny => Vec::new(),
+    }
+}
+
+fn remove_substring_case_insensitive(text: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    if needle.is_ascii() {
+        return replace_ascii_case_insensitive(text, needle, "");
+    }
+    text.replace(needle, "")
+}
+
+fn build_global_sweep_probe_with_secondary(
     persona_name: &str,
     book_name: &str,
     entry: &WorldEntry,
+    include_secondary_keys: bool,
 ) -> String {
     let mut title = clean_probe_fragment(&entry.comment, persona_name);
     if title.chars().count() > 16 {
@@ -2671,7 +3285,7 @@ fn build_global_sweep_probe_input(
     let detail: String = raw_detail.chars().take(28).collect();
 
     let book_lower = book_name.to_lowercase();
-    let raw_query = if book_name.contains("气味") || book_name.contains("嗅") {
+    let mut raw_query = if book_name.contains("气味") || book_name.contains("嗅") {
         format!(
             "{persona_name}深夜在安静房间里俯身凑近，轻嗅与{topic}相关的贴身织物气息，请结合{detail}细腻刻画气味层次与反应。"
         )
@@ -2703,7 +3317,34 @@ fn build_global_sweep_probe_input(
         )
     };
 
+    let required_secondary = required_secondary_keys_for_probe(entry);
+    if !required_secondary.is_empty() {
+        if include_secondary_keys {
+            let suffix = format!("（情境：{}）", required_secondary.join("、"));
+            let suffix_chars = suffix.chars().count();
+            let body_max = 120usize.saturating_sub(suffix_chars).max(40);
+            let clipped_body = clip_probe_query(&raw_query, body_max);
+            let body_no_period = clipped_body.trim_end_matches('。');
+            return format!("{body_no_period}{suffix}。");
+        }
+        // Negative selective check: ensure none of the entry's secondary keys accidentally appear.
+        for sec in &entry.secondary_keys {
+            let trimmed = sec.trim();
+            if !trimmed.is_empty() {
+                raw_query = remove_substring_case_insensitive(&raw_query, trimmed);
+            }
+        }
+    }
+
     clip_probe_query(&raw_query, 120)
+}
+
+fn build_global_sweep_probe_input(
+    persona_name: &str,
+    book_name: &str,
+    entry: &WorldEntry,
+) -> String {
+    build_global_sweep_probe_with_secondary(persona_name, book_name, entry, true)
 }
 
 struct MultiTurnTurnSpec {
@@ -2965,9 +3606,7 @@ fn collect_pinned_turn_contract_unit_ids(
                 && matches!(
                     book_scope_by_name.get(unit.book_name.as_str()),
                     Some(
-                        WorldBookScope::Chat
-                            | WorldBookScope::Persona
-                            | WorldBookScope::Character
+                        WorldBookScope::Chat | WorldBookScope::Persona | WorldBookScope::Character
                     )
                 )
         })
@@ -3000,6 +3639,7 @@ async fn compile_books_with_metrics(
                 use_llm: use_llm_compile,
                 force_recompile,
                 max_concurrency: 4,
+                ..Default::default()
             },
             llm_trait_opt,
         )
@@ -3078,10 +3718,130 @@ fn estimate_chat_prompt_tokens(system_prompt: &str, messages: &[(String, String)
     total
 }
 
+fn compute_total_turn_tokens(
+    reconstructor_prompt_tokens: usize,
+    reconstructor_completion_tokens: usize,
+    writer_prompt_api_tokens: usize,
+    writer_completion_api_tokens: usize,
+    writer_prompt_estimated_tokens: usize,
+) -> usize {
+    let writer_tokens = if writer_prompt_api_tokens > 0 || writer_completion_api_tokens > 0 {
+        writer_prompt_api_tokens + writer_completion_api_tokens
+    } else {
+        writer_prompt_estimated_tokens
+    };
+    reconstructor_prompt_tokens + reconstructor_completion_tokens + writer_tokens
+}
+
+#[derive(Debug, Clone)]
+struct LegacyCappedSimulation {
+    surviving_hits: usize,
+    truncated_hits: usize,
+    constant_hits: usize,
+    keyword_direct_hits: usize,
+    keyword_recursive_hits: usize,
+    activated_titles: Vec<String>,
+    worldinfo_block: String,
+    worldinfo_tokens: usize,
+    context_score: FactScore,
+}
+
+fn simulate_legacy_capped_worldinfo(
+    candidates: &[GreenLightCandidate],
+    hits: &[tt_domain::models::world_info::matcher::GreenLightHit],
+    cap_tokens: usize,
+    case: &EvalCase,
+    expanded_persona: &str,
+    user_name: &str,
+) -> LegacyCappedSimulation {
+    let mut surviving_hits = 0usize;
+    let mut truncated_hits = 0usize;
+    let mut constant_hits = 0usize;
+    let mut keyword_direct_hits = 0usize;
+    let mut keyword_recursive_hits = 0usize;
+    let mut activated_titles = Vec::<String>::new();
+    let mut raw_blocks = Vec::<String>::new();
+    let mut used_tokens = 0usize;
+
+    for hit in hits {
+        let entry = &candidates[hit.candidate_index].entry;
+        let trimmed = entry.content.trim();
+        let expanded_entry = if trimmed.is_empty() {
+            String::new()
+        } else {
+            expand_macros_for_eval(trimmed, &case.character_name, user_name)
+        };
+        let entry_tokens = if expanded_entry.is_empty() {
+            0
+        } else {
+            estimate_tokens_fast(&expanded_entry)
+        };
+
+        let admitted = cap_tokens == 0
+            || entry.ignore_budget
+            || entry_tokens == 0
+            || used_tokens + entry_tokens <= cap_tokens;
+        if !admitted {
+            truncated_hits += 1;
+            continue;
+        }
+
+        surviving_hits += 1;
+        used_tokens += entry_tokens;
+        match hit.reason {
+            GreenLightHitReason::Constant => constant_hits += 1,
+            GreenLightHitReason::KeywordDirect => keyword_direct_hits += 1,
+            GreenLightHitReason::KeywordRecursive => keyword_recursive_hits += 1,
+            _ => {}
+        }
+        let label = if entry.comment.trim().is_empty() {
+            format!("{}#{}", entry.book_name, entry.uid)
+        } else {
+            format!(
+                "{}#{} ({})",
+                entry.book_name,
+                entry.uid,
+                entry.comment.trim()
+            )
+        };
+        activated_titles.push(label);
+        if !expanded_entry.is_empty() {
+            raw_blocks.push(expanded_entry);
+        }
+    }
+
+    let worldinfo_block = if raw_blocks.is_empty() {
+        String::new()
+    } else {
+        format!("<worldinfo>\n{}\n</worldinfo>", raw_blocks.join("\n\n"))
+    };
+    let worldinfo_tokens = estimate_tokens_fast(&worldinfo_block);
+    let system_prompt = if worldinfo_block.is_empty() {
+        expanded_persona.to_string()
+    } else {
+        format!("{expanded_persona}\n\n{worldinfo_block}")
+    };
+    let context_score =
+        FactScore::evaluate(&system_prompt, &case.required_facts, &case.forbidden_leaks);
+
+    LegacyCappedSimulation {
+        surviving_hits,
+        truncated_hits,
+        constant_hits,
+        keyword_direct_hits,
+        keyword_recursive_hits,
+        activated_titles,
+        worldinfo_block,
+        worldinfo_tokens,
+        context_score,
+    }
+}
+
 fn evaluate_legacy_baseline_context(
     case: &EvalCase,
     user_name: &str,
-) -> (String, BaselineEvalResult) {
+    fair_baseline_budget: Option<usize>,
+) -> (String, BaselineEvalResult, LegacyCappedSimulation) {
     let mut candidates = Vec::<GreenLightCandidate>::new();
     for (book_rank, (scope, _book_name, entries)) in case.books.iter().enumerate() {
         for entry in entries {
@@ -3110,7 +3870,7 @@ fn evaluate_legacy_baseline_context(
 
     // Realistic heavy-user SillyTavern configuration: scan_depth=4, case-insensitive,
     // whole-word off (CJK default), unbounded recursion (max_recursion_steps=0),
-    // budget=100%, cap=0.
+    // budget=100%, cap=0 (unless overridden by --fair-baseline-budget).
     let config = GreenLightConfig {
         scan_depth: 4,
         case_sensitive: false,
@@ -3121,78 +3881,71 @@ fn evaluate_legacy_baseline_context(
     };
 
     let green_out = evaluate_green_light(&candidates, &scan, &config, &MacroEngine::default());
-
-    let mut constant_hits = 0usize;
-    let mut keyword_direct_hits = 0usize;
-    let mut keyword_recursive_hits = 0usize;
-    let mut activated_titles = Vec::<String>::new();
-    let mut raw_blocks = Vec::<String>::new();
-
-    for hit in &green_out.hits {
-        match hit.reason {
-            GreenLightHitReason::Constant => constant_hits += 1,
-            GreenLightHitReason::KeywordDirect => keyword_direct_hits += 1,
-            GreenLightHitReason::KeywordRecursive => keyword_recursive_hits += 1,
-            _ => {}
-        }
-        let entry = &candidates[hit.candidate_index].entry;
-        let label = if entry.comment.trim().is_empty() {
-            format!("{}#{}", entry.book_name, entry.uid)
-        } else {
-            format!("{}#{} ({})", entry.book_name, entry.uid, entry.comment.trim())
-        };
-        activated_titles.push(label);
-        if !entry.content.trim().is_empty() {
-            raw_blocks.push(entry.content.trim().to_string());
-        }
-    }
-
-    let worldinfo_block = if raw_blocks.is_empty() {
-        String::new()
-    } else {
-        expand_macros_for_eval(
-            &format!("<worldinfo>\n{}\n</worldinfo>", raw_blocks.join("\n\n")),
-            &case.character_name,
-            user_name,
-        )
-    };
-    let worldinfo_estimated_tokens = estimate_tokens_fast(&worldinfo_block);
-
     let expanded_persona =
         expand_macros_for_eval(&case.character_persona, &case.character_name, user_name);
-    let system_prompt = if worldinfo_block.is_empty() {
+
+    // Always compute the realistic 4,096-token capped SillyTavern simulation alongside the active
+    // baseline so reports transparently show BOTH uncapped bloat AND capped silent truncation.
+    let capped_4096 = simulate_legacy_capped_worldinfo(
+        &candidates,
+        &green_out.hits,
+        FAIR_BASELINE_REFERENCE_CAP_TOKENS,
+        case,
+        &expanded_persona,
+        user_name,
+    );
+
+    let applied_sim = match fair_baseline_budget {
+        Some(cap) if cap == FAIR_BASELINE_REFERENCE_CAP_TOKENS => capped_4096.clone(),
+        Some(cap) => simulate_legacy_capped_worldinfo(
+            &candidates,
+            &green_out.hits,
+            cap,
+            case,
+            &expanded_persona,
+            user_name,
+        ),
+        None => simulate_legacy_capped_worldinfo(
+            &candidates,
+            &green_out.hits,
+            0,
+            case,
+            &expanded_persona,
+            user_name,
+        ),
+    };
+
+    let system_prompt = if applied_sim.worldinfo_block.is_empty() {
         expanded_persona
     } else {
-        format!("{expanded_persona}\n\n{worldinfo_block}")
+        format!("{expanded_persona}\n\n{}", applied_sim.worldinfo_block)
     };
 
     let writer_messages = build_writer_messages(case);
     let writer_prompt_estimated_tokens =
         estimate_chat_prompt_tokens(&system_prompt, &writer_messages);
-    let context_score = FactScore::evaluate(
-        &system_prompt,
-        &case.required_facts,
-        &case.forbidden_leaks,
-    );
 
     let result = BaselineEvalResult {
-        activated_entry_count: green_out.hits.len(),
-        constant_hits,
-        keyword_direct_hits,
-        keyword_recursive_hits,
-        activated_titles,
-        worldinfo_estimated_tokens,
+        budget_cap_applied: fair_baseline_budget,
+        activated_entry_count: applied_sim.surviving_hits,
+        truncated_entry_count: applied_sim.truncated_hits,
+        constant_hits: applied_sim.constant_hits,
+        keyword_direct_hits: applied_sim.keyword_direct_hits,
+        keyword_recursive_hits: applied_sim.keyword_recursive_hits,
+        activated_titles: applied_sim.activated_titles,
+        worldinfo_estimated_tokens: applied_sim.worldinfo_tokens,
         writer_prompt_estimated_tokens,
         writer_prompt_api_tokens: 0,
         writer_completion_api_tokens: 0,
+        total_turn_tokens: writer_prompt_estimated_tokens,
         writer_latency_ms: 0,
         answer: None,
         answer_score: None,
-        context_score,
+        context_score: applied_sim.context_score,
         error: None,
     };
 
-    (system_prompt, result)
+    (system_prompt, result, capped_4096)
 }
 
 struct SharedCompilerBackend<'a> {
@@ -3226,7 +3979,8 @@ async fn run_single_case(
     // -------------------------------------------------------------------------
     // Path 1: Legacy Baseline (Traditional SillyTavern green-light activation)
     // -------------------------------------------------------------------------
-    let (baseline_system_prompt, mut baseline) = evaluate_legacy_baseline_context(case, user_name);
+    let (baseline_system_prompt, mut baseline, capped_4096) =
+        evaluate_legacy_baseline_context(case, user_name, cli.fair_baseline_budget);
     if !cli.dry_run
         && let Some(client) = provider_llm
     {
@@ -3264,6 +4018,13 @@ async fn run_single_case(
             }
         }
     }
+    baseline.total_turn_tokens = compute_total_turn_tokens(
+        0,
+        0,
+        baseline.writer_prompt_api_tokens,
+        baseline.writer_completion_api_tokens,
+        baseline.writer_prompt_estimated_tokens,
+    );
 
     // -------------------------------------------------------------------------
     // Path 2: Plan A (World Compiler on shared isolated real-DB snapshot or
@@ -3308,10 +4069,20 @@ async fn run_single_case(
         let world_compiler_repo: Arc<dyn WorldCompilerRepository> = Arc::new(
             SqliteWorldCompilerRepository::new(Arc::clone(&case_library)),
         );
-        let world_compiler_service = Arc::new(WorldCompilerService::new(
-            world_info_repo.clone(),
-            world_compiler_repo.clone(),
-        ));
+        let case_vectors_dir = case_temp.path().join("vectors");
+        fs::create_dir_all(&case_vectors_dir)
+            .map_err(|err| format!("Failed to create case vectors dir for '{}': {err}", case.id))?;
+        let case_secret_repo: Arc<dyn SecretRepository> =
+            Arc::new(SqliteSecretRepository::new(Arc::clone(&case_library)));
+        let (case_vector_repo, case_embedding_service, _embed_recorder) = build_eval_vector_stack(
+            case_vectors_dir.join("vectors.redb"),
+            case_secret_repo,
+            cli.real_local_embeddings,
+        )?;
+        let world_compiler_service = Arc::new(
+            WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
+                .with_vector_recall(case_vector_repo, case_embedding_service),
+        );
 
         let mut all_book_names = Vec::<String>::with_capacity(case.books.len());
         let mut scoped_books = Vec::<(WorldBookScope, String)>::with_capacity(case.books.len());
@@ -3370,9 +4141,11 @@ async fn run_single_case(
                 user_input: case.user_input.clone(),
                 active_anchors: vec![],
                 token_budget,
+                explicit_token_budget: cli.budget,
                 available_context_tokens,
                 use_llm_reconstructor: !cli.no_llm_plan,
                 enable_atomic_closure: true,
+                ..Default::default()
             },
             llm_trait_opt,
         )
@@ -3419,6 +4192,15 @@ async fn run_single_case(
         degraded_to_pointer_count: planned.trace.degraded_to_pointer_count,
         reconstructor_prompt_tokens: planned.trace.reconstructor_prompt_tokens,
         reconstructor_completion_tokens: planned.trace.reconstructor_completion_tokens,
+        agent_steps_used: planned.trace.agent_steps_used,
+        agent_tool_calls: planned.trace.agent_tool_calls,
+        agent_units_discovered: planned.trace.agent_units_discovered,
+        agent_skipped_sufficient: planned.trace.agent_skipped_sufficient,
+        agent_skip_reason: planned.trace.agent_skip_reason,
+        agent_zero_hit_rescue: planned.trace.agent_zero_hit_rescue,
+        agent_budget_capped: planned.trace.agent_budget_capped,
+        unit_vector_hits_count: planned.trace.unit_vector_hits_count,
+        background_vector_sync_queued: planned.trace.background_vector_sync_queued,
         local_stage_ms: planned.trace.local_stage_ms,
         llm_stage_ms: planned.trace.llm_stage_ms,
         diagnostics: planned
@@ -3486,9 +4268,13 @@ async fn run_single_case(
         plan_a.writer_prompt_api_tokens,
         plan_a.writer_prompt_estimated_tokens,
     );
-    let reconstructor_tokens =
-        plan_a.trace.reconstructor_prompt_tokens + plan_a.trace.reconstructor_completion_tokens;
-    plan_a.total_turn_tokens = plan_a_writer_tokens + reconstructor_tokens;
+    plan_a.total_turn_tokens = compute_total_turn_tokens(
+        plan_a.trace.reconstructor_prompt_tokens,
+        plan_a.trace.reconstructor_completion_tokens,
+        plan_a.writer_prompt_api_tokens,
+        plan_a.writer_completion_api_tokens,
+        plan_a.writer_prompt_estimated_tokens,
+    );
 
     let worldinfo_reduction_pct = if baseline.worldinfo_estimated_tokens > 0 {
         (1.0 - (plan_a.trace.brief_tokens as f64 / baseline.worldinfo_estimated_tokens as f64))
@@ -3503,15 +4289,24 @@ async fn run_single_case(
     };
 
     println!(
-        "  [Token Transparency] Base(card+preset+chat) est={} tok | Baseline WI est tok={} vs Plan A <scene_brief> est tok={} (Pure WI Reduct={:.1}%) | Full Prompt API tok: Baseline={} (est={}) vs Plan A={} (est={})",
+        "  [Token Transparency] Base(card+preset+chat) est={} tok | Baseline WI est tok={} (Cap4096: {} survived / {} truncated, ~{} tok, ctx_facts={}/{}) vs Plan A <scene_brief> est tok={} (Pure WI Reduct={:.1}%) | TotalTok(in+out): Baseline={} (in={} out={}) vs Plan A={} (recon={}+{} writer={}+{})",
         base_prompt_estimated_tokens,
         baseline.worldinfo_estimated_tokens,
+        capped_4096.surviving_hits,
+        capped_4096.truncated_hits,
+        capped_4096.worldinfo_tokens,
+        capped_4096.context_score.facts_hit.len(),
+        case.required_facts.len(),
         plan_a.trace.brief_tokens,
         worldinfo_reduction_pct,
+        baseline.total_turn_tokens,
         baseline.writer_prompt_api_tokens,
-        baseline.writer_prompt_estimated_tokens,
+        baseline.writer_completion_api_tokens,
+        plan_a.total_turn_tokens,
+        plan_a.trace.reconstructor_prompt_tokens,
+        plan_a.trace.reconstructor_completion_tokens,
         plan_a.writer_prompt_api_tokens,
-        plan_a.writer_prompt_estimated_tokens,
+        plan_a.writer_completion_api_tokens,
     );
 
     Ok(CaseEvalReport {
@@ -3526,6 +4321,10 @@ async fn run_single_case(
         required_fact_count: case.required_facts.len(),
         forbidden_leak_count: case.forbidden_leaks.len(),
         baseline,
+        baseline_fair_capped_4096_hits: capped_4096.surviving_hits,
+        baseline_fair_capped_4096_truncated: capped_4096.truncated_hits,
+        baseline_fair_capped_4096_tokens: capped_4096.worldinfo_tokens,
+        baseline_fair_capped_4096_context_facts_hit: capped_4096.context_score.facts_hit.len(),
         plan_a,
         worldinfo_reduction_pct,
         writer_prompt_reduction_pct,
@@ -3546,102 +4345,176 @@ fn clip_preview(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     let prefix: String = text.chars().take(max_chars).collect();
-    format!("{prefix}\n... [truncated {remaining} chars]", remaining = count - max_chars)
+    format!(
+        "{prefix}\n... [truncated {remaining} chars]",
+        remaining = count - max_chars
+    )
 }
 
 fn print_summary_table(reports: &[CaseEvalReport], dry_run: bool) {
     println!();
-    println!("{}", "=".repeat(150));
+    println!("{}", "=".repeat(184));
     println!(
         "SUMMARY TABLE ({})",
         if dry_run {
-            "DRY-RUN: Writer tokens are fast-estimated; facts/leaks scored on assembled context"
+            "DRY-RUN: TotalTok(in+out) uses fast-estimated prompt tokens; facts/leaks scored on assembled context"
         } else {
-            "LIVE A/B: Writer tokens use API usage when reported; facts/leaks scored on verbatim Writer answers"
+            "LIVE A/B: TotalTok(in+out) = reconstructor(in+out) + writer(in+out); live answer totals count ONLY live answered cases (errors/overflows separated)"
         }
     );
-    println!("{}", "=".repeat(152));
+    println!("{}", "=".repeat(184));
     println!(
-        "{:<44} | {:>9} | {:>9} | {:>10} | {:>7} | {:>11} | {:>11} | {:>10} | {:>10}",
+        "{:<42} | {:>9} | {:>15} | {:>9} | {:>15} | {:>7} | {:>15} | {:>14} | {:>14} | {:>8} | {:>8}",
         "Case ID",
-        "Base Tok",
-        "PlanA Tok",
-        "PlanA Tot",
+        "Base In",
+        "Base Tot(in+out)",
+        "PlanA In",
+        "PlanA Tot(in+out)",
         "Reduct%",
+        "Cap4096(s/t)",
         "Base F/L",
         "PlanA F/L",
         "Base ms",
         "PlanA ms",
     );
-    println!("{}", "-".repeat(152));
+    println!("{}", "-".repeat(184));
 
-    let mut sum_base_tok = 0usize;
-    let mut sum_plana_tok = 0usize;
+    let mut sum_base_in = 0usize;
+    let mut sum_base_tot = 0usize;
+    let mut sum_plana_in = 0usize;
     let mut sum_plana_tot = 0usize;
-    let mut sum_req_facts = 0usize;
-    let mut sum_base_hits = 0usize;
-    let mut sum_base_leaks = 0usize;
-    let mut sum_plana_hits = 0usize;
-    let mut sum_plana_leaks = 0usize;
+    let mut sum_cap4096_hits = 0usize;
+    let mut sum_cap4096_trunc = 0usize;
+    let mut sum_base_live_cases = 0usize;
+    let mut sum_base_live_req = 0usize;
+    let mut sum_base_live_hits = 0usize;
+    let mut sum_base_live_neg = 0usize;
+    let mut sum_base_live_leaks = 0usize;
+    let mut sum_plana_live_cases = 0usize;
+    let mut sum_plana_live_req = 0usize;
+    let mut sum_plana_live_hits = 0usize;
+    let mut sum_plana_live_neg = 0usize;
+    let mut sum_plana_live_leaks = 0usize;
+    let mut sum_base_ctx_req = 0usize;
+    let mut sum_base_ctx_hits = 0usize;
+    let mut sum_base_ctx_leaks = 0usize;
+    let mut sum_plana_ctx_hits = 0usize;
+    let mut sum_plana_ctx_leaks = 0usize;
     let mut sum_base_ms = 0u64;
     let mut sum_plana_ms = 0u64;
 
     for r in reports {
-        let base_tok = effective_tokens(
+        let base_in = effective_tokens(
             r.baseline.writer_prompt_api_tokens,
             r.baseline.writer_prompt_estimated_tokens,
         );
-        let plana_tok = effective_tokens(
+        let base_tot = r.baseline.total_turn_tokens;
+        let plana_in = effective_tokens(
             r.plan_a.writer_prompt_api_tokens,
             r.plan_a.writer_prompt_estimated_tokens,
         );
         let plana_tot = r.plan_a.total_turn_tokens;
 
-        let base_score = r
-            .baseline
-            .answer_score
-            .as_ref()
-            .unwrap_or(&r.baseline.context_score);
-        let plana_score = r
-            .plan_a
-            .answer_score
-            .as_ref()
-            .unwrap_or(&r.plan_a.context_score);
+        sum_base_ctx_req += r.required_fact_count;
+        sum_base_ctx_hits += r.baseline.context_score.facts_hit.len();
+        sum_base_ctx_leaks += r.baseline.context_score.forbidden_leaks_found.len();
+        sum_plana_ctx_hits += r.plan_a.context_score.facts_hit.len();
+        sum_plana_ctx_leaks += r.plan_a.context_score.forbidden_leaks_found.len();
 
-        let base_fl = format!(
-            "{}/{} L:{}",
-            base_score.facts_hit.len(),
-            r.required_fact_count,
-            base_score.forbidden_leaks_found.len()
-        );
-        let plana_fl = format!(
-            "{}/{} L:{}",
-            plana_score.facts_hit.len(),
-            r.required_fact_count,
-            plana_score.forbidden_leaks_found.len()
-        );
+        let base_fl = if dry_run {
+            format!(
+                "{}/{} L:{}",
+                r.baseline.context_score.facts_hit.len(),
+                r.required_fact_count,
+                r.baseline.context_score.forbidden_leaks_found.len()
+            )
+        } else if let Some(ref score) = r.baseline.answer_score {
+            sum_base_live_cases += 1;
+            sum_base_live_req += r.required_fact_count;
+            sum_base_live_hits += score.facts_hit.len();
+            sum_base_live_neg += score.facts_negated.len();
+            sum_base_live_leaks += score.forbidden_leaks_found.len();
+            if score.facts_negated.is_empty() {
+                format!(
+                    "{}/{} L:{}",
+                    score.facts_hit.len(),
+                    r.required_fact_count,
+                    score.forbidden_leaks_found.len()
+                )
+            } else {
+                format!(
+                    "{}/{} L:{} N:{}",
+                    score.facts_hit.len(),
+                    r.required_fact_count,
+                    score.forbidden_leaks_found.len(),
+                    score.facts_negated.len()
+                )
+            }
+        } else {
+            "ERR(no-reply)".to_string()
+        };
+
+        let plana_fl = if dry_run {
+            format!(
+                "{}/{} L:{}",
+                r.plan_a.context_score.facts_hit.len(),
+                r.required_fact_count,
+                r.plan_a.context_score.forbidden_leaks_found.len()
+            )
+        } else if let Some(ref score) = r.plan_a.answer_score {
+            sum_plana_live_cases += 1;
+            sum_plana_live_req += r.required_fact_count;
+            sum_plana_live_hits += score.facts_hit.len();
+            sum_plana_live_neg += score.facts_negated.len();
+            sum_plana_live_leaks += score.forbidden_leaks_found.len();
+            if score.facts_negated.is_empty() {
+                format!(
+                    "{}/{} L:{}",
+                    score.facts_hit.len(),
+                    r.required_fact_count,
+                    score.forbidden_leaks_found.len()
+                )
+            } else {
+                format!(
+                    "{}/{} L:{} N:{}",
+                    score.facts_hit.len(),
+                    r.required_fact_count,
+                    score.forbidden_leaks_found.len(),
+                    score.facts_negated.len()
+                )
+            }
+        } else {
+            "ERR(no-reply)".to_string()
+        };
 
         let base_ms = r.baseline.writer_latency_ms;
         let plana_ms = r.plan_a.plan_total_ms + r.plan_a.writer_latency_ms;
 
-        sum_base_tok += base_tok;
-        sum_plana_tok += plana_tok;
+        sum_base_in += base_in;
+        sum_base_tot += base_tot;
+        sum_plana_in += plana_in;
         sum_plana_tot += plana_tot;
-        sum_req_facts += r.required_fact_count;
-        sum_base_hits += base_score.facts_hit.len();
-        sum_base_leaks += base_score.forbidden_leaks_found.len();
-        sum_plana_hits += plana_score.facts_hit.len();
-        sum_plana_leaks += plana_score.forbidden_leaks_found.len();
+        sum_cap4096_hits += r.baseline_fair_capped_4096_hits;
+        sum_cap4096_trunc += r.baseline_fair_capped_4096_truncated;
         sum_base_ms += base_ms;
         sum_plana_ms += plana_ms;
 
+        let cap4096_col = format!(
+            "{}/{}({}t)",
+            r.baseline_fair_capped_4096_hits,
+            r.baseline_fair_capped_4096_hits + r.baseline_fair_capped_4096_truncated,
+            r.baseline_fair_capped_4096_tokens
+        );
+
         println!(
-            "{:<44} | {:>9} | {:>9} | {:>10} | {:>6.1}% | {:>11} | {:>11} | {:>10} | {:>10}",
-            r.id,
-            base_tok,
-            plana_tok,
+            "{:<42} | {:>9} | {:>15} | {:>9} | {:>15} | {:>6.1}% | {:>15} | {:>14} | {:>14} | {:>8} | {:>8}",
+            clip_inline_chars(&r.id, 42),
+            base_in,
+            base_tot,
+            plana_in,
             plana_tot,
             r.writer_prompt_reduction_pct,
+            cap4096_col,
             base_fl,
             plana_fl,
             base_ms,
@@ -3649,25 +4522,64 @@ fn print_summary_table(reports: &[CaseEvalReport], dry_run: bool) {
         );
     }
 
-    let total_reduction = if sum_base_tok > 0 {
-        (1.0 - (sum_plana_tok as f64 / sum_base_tok as f64)) * 100.0
+    let total_reduction = if sum_base_in > 0 {
+        (1.0 - (sum_plana_in as f64 / sum_base_in as f64)) * 100.0
     } else {
         0.0
     };
-    println!("{}", "-".repeat(152));
+    let total_base_fl = if dry_run {
+        format!("{sum_base_ctx_hits}/{sum_base_ctx_req} L:{sum_base_ctx_leaks}")
+    } else {
+        format!("{sum_base_live_hits}/{sum_base_live_req} L:{sum_base_live_leaks}")
+    };
+    let total_plana_fl = if dry_run {
+        format!("{sum_plana_ctx_hits}/{sum_base_ctx_req} L:{sum_plana_ctx_leaks}")
+    } else {
+        format!("{sum_plana_live_hits}/{sum_plana_live_req} L:{sum_plana_live_leaks}")
+    };
+
+    println!("{}", "-".repeat(184));
     println!(
-        "{:<44} | {:>9} | {:>9} | {:>10} | {:>6.1}% | {:>11} | {:>11} | {:>10} | {:>10}",
+        "{:<42} | {:>9} | {:>15} | {:>9} | {:>15} | {:>6.1}% | {:>15} | {:>14} | {:>14} | {:>8} | {:>8}",
         "TOTAL",
-        sum_base_tok,
-        sum_plana_tok,
+        sum_base_in,
+        sum_base_tot,
+        sum_plana_in,
         sum_plana_tot,
         total_reduction,
-        format!("{sum_base_hits}/{sum_req_facts} L:{sum_base_leaks}"),
-        format!("{sum_plana_hits}/{sum_req_facts} L:{sum_plana_leaks}"),
+        format!(
+            "{sum_cap4096_hits}/{}",
+            sum_cap4096_hits + sum_cap4096_trunc
+        ),
+        total_base_fl,
+        total_plana_fl,
         sum_base_ms,
         sum_plana_ms,
     );
-    println!("{}", "=".repeat(152));
+    if !dry_run {
+        println!(
+            "LIVE ANSWERED ONLY: Baseline={}/{} cases (facts={}/{}, negated={}, leaks={}) | PlanA={}/{} cases (facts={}/{}, negated={}, leaks={}) | ContextRef: Base={}/{} L:{} PlanA={}/{} L:{}",
+            sum_base_live_cases,
+            reports.len(),
+            sum_base_live_hits,
+            sum_base_live_req,
+            sum_base_live_neg,
+            sum_base_live_leaks,
+            sum_plana_live_cases,
+            reports.len(),
+            sum_plana_live_hits,
+            sum_plana_live_req,
+            sum_plana_live_neg,
+            sum_plana_live_leaks,
+            sum_base_ctx_hits,
+            sum_base_ctx_req,
+            sum_base_ctx_leaks,
+            sum_plana_ctx_hits,
+            sum_base_ctx_req,
+            sum_plana_ctx_leaks,
+        );
+    }
+    println!("{}", "=".repeat(184));
 }
 
 fn print_case_details(r: &CaseEvalReport) {
@@ -3696,10 +4608,7 @@ fn print_case_details(r: &CaseEvalReport) {
         r.plan_a.compile.llm_completion_tokens,
     );
     if !r.plan_a.compile.diagnostics.is_empty() {
-        println!(
-            "  compile diagnostics: {:?}",
-            r.plan_a.compile.diagnostics
-        );
+        println!("  compile diagnostics: {:?}", r.plan_a.compile.diagnostics);
     }
 
     let t = &r.plan_a.trace;
@@ -3722,8 +4631,14 @@ fn print_case_details(r: &CaseEvalReport) {
         t.filtered_system_only_count,
         t.blocked_guarded_predicates,
     );
-    println!("  ambiguous_quarantined: {:?}", t.ambiguous_quarantined_refs);
-    println!("  rejected_false_positives: {:?}", t.rejected_false_positives);
+    println!(
+        "  ambiguous_quarantined: {:?}",
+        t.ambiguous_quarantined_refs
+    );
+    println!(
+        "  rejected_false_positives: {:?}",
+        t.rejected_false_positives
+    );
     println!("  ppr_promoted_units: {:?}", t.ppr_promoted_units);
     println!("  verbatim_spans_fetched: {:?}", t.verbatim_spans_fetched);
     if !t.diagnostics.is_empty() {
@@ -3731,8 +4646,14 @@ fn print_case_details(r: &CaseEvalReport) {
     }
 
     println!();
-    println!("--- Plan A <scene_brief> Preview ({} est tok) ---", t.brief_tokens);
-    println!("{}", clip_preview(&r.plan_a.scene_brief, SCENE_BRIEF_PREVIEW_CHARS));
+    println!(
+        "--- Plan A <scene_brief> Preview ({} est tok) ---",
+        t.brief_tokens
+    );
+    println!(
+        "{}",
+        clip_preview(&r.plan_a.scene_brief, SCENE_BRIEF_PREVIEW_CHARS)
+    );
 
     println!();
     println!(
@@ -3743,14 +4664,25 @@ fn print_case_details(r: &CaseEvalReport) {
         r.worldinfo_reduction_pct,
     );
     println!(
-        "--- Legacy Baseline Summary: activated={} (const={}, direct={}, recursive={}) | Baseline WI est tok={} | Full Prompt est={} api={} | {} ms ---",
+        "--- Legacy Baseline Summary: cap={} | activated={} (truncated={}, const={}, direct={}, recursive={}) | Baseline WI est tok={} | FairCap4096: survived={} truncated={} (~{} tok, ctx_facts={}/{}) | Full Prompt est={} api_in={} api_out={} | TotalTok(in+out)={} | {} ms ---",
+        r.baseline
+            .budget_cap_applied
+            .map_or_else(|| "uncapped(0)".to_string(), |c| c.to_string()),
         r.baseline.activated_entry_count,
+        r.baseline.truncated_entry_count,
         r.baseline.constant_hits,
         r.baseline.keyword_direct_hits,
         r.baseline.keyword_recursive_hits,
         r.baseline.worldinfo_estimated_tokens,
+        r.baseline_fair_capped_4096_hits,
+        r.baseline_fair_capped_4096_truncated,
+        r.baseline_fair_capped_4096_tokens,
+        r.baseline_fair_capped_4096_context_facts_hit,
+        r.required_fact_count,
         r.baseline.writer_prompt_estimated_tokens,
         r.baseline.writer_prompt_api_tokens,
+        r.baseline.writer_completion_api_tokens,
+        r.baseline.total_turn_tokens,
         r.baseline.writer_latency_ms,
     );
     if let Some(ref err) = r.baseline.error {
@@ -3758,8 +4690,8 @@ fn print_case_details(r: &CaseEvalReport) {
     }
     if let Some(ref score) = r.baseline.answer_score {
         println!(
-            "  Baseline Answer Score: hits={:?} | missed={:?} | leaks={:?}",
-            score.facts_hit, score.facts_missed, score.forbidden_leaks_found
+            "  Baseline Answer Score: hits={:?} | missed={:?} | negated={:?} | leaks={:?}",
+            score.facts_hit, score.facts_missed, score.facts_negated, score.forbidden_leaks_found
         );
     } else {
         let score_label = if r.baseline.error.is_some() {
@@ -3768,9 +4700,10 @@ fn print_case_details(r: &CaseEvalReport) {
             "Baseline Context Score (dry-run)"
         };
         println!(
-            "  {score_label}: hits={:?} | missed={:?} | leaks={:?}",
+            "  {score_label}: hits={:?} | missed={:?} | negated={:?} | leaks={:?}",
             r.baseline.context_score.facts_hit,
             r.baseline.context_score.facts_missed,
+            r.baseline.context_score.facts_negated,
             r.baseline.context_score.forbidden_leaks_found
         );
     }
@@ -3780,10 +4713,11 @@ fn print_case_details(r: &CaseEvalReport) {
 
     println!();
     println!(
-        "--- Plan A Writer Summary: <scene_brief> est tok={} | Full Prompt est={} api={} | Reconstructor+Writer Total={} | Full Reduction={:.1}% (Pure WI={:.1}%) | {} ms ---",
+        "--- Plan A Writer Summary: <scene_brief> est tok={} | Full Prompt est={} api_in={} api_out={} | TotalTok(in+out)={} | Full Reduction={:.1}% (Pure WI={:.1}%) | {} ms ---",
         t.brief_tokens,
         r.plan_a.writer_prompt_estimated_tokens,
         r.plan_a.writer_prompt_api_tokens,
+        r.plan_a.writer_completion_api_tokens,
         r.plan_a.total_turn_tokens,
         r.writer_prompt_reduction_pct,
         r.worldinfo_reduction_pct,
@@ -3794,14 +4728,15 @@ fn print_case_details(r: &CaseEvalReport) {
     }
     if let Some(ref score) = r.plan_a.answer_score {
         println!(
-            "  Plan A Answer Score: hits={:?} | missed={:?} | leaks={:?}",
-            score.facts_hit, score.facts_missed, score.forbidden_leaks_found
+            "  Plan A Answer Score: hits={:?} | missed={:?} | negated={:?} | leaks={:?}",
+            score.facts_hit, score.facts_missed, score.facts_negated, score.forbidden_leaks_found
         );
     } else {
         println!(
-            "  Plan A Context Score (dry-run): hits={:?} | missed={:?} | leaks={:?}",
+            "  Plan A Context Score (dry-run): hits={:?} | missed={:?} | negated={:?} | leaks={:?}",
             r.plan_a.context_score.facts_hit,
             r.plan_a.context_score.facts_missed,
+            r.plan_a.context_score.facts_negated,
             r.plan_a.context_score.forbidden_leaks_found
         );
     }
@@ -3875,13 +4810,68 @@ async fn run_global_worldbook_sweep(
         global_books_swept += 1;
 
         for entry in sampled {
+            let requires_secondary_keys = required_secondary_keys_for_probe(entry);
+            let entry_prefix = format!("{book_name}#{}#", entry.uid);
+            let book_prefix = format!("{book_name}#");
+
+            // 1. Negative selective check: for selective entries with positive secondary-key
+            //    logic (`AndAny`/`AndAll`), first probe WITHOUT any secondary key to verify
+            //    World Compiler strictly respects SillyTavern's native selective gate.
+            let selective_blocked_without_secondary = if !requires_secondary_keys.is_empty() {
+                let neg_probe_input = build_global_sweep_probe_with_secondary(
+                    &assets.persona_name,
+                    book_name,
+                    entry,
+                    false,
+                );
+                let neg_planned = world_compiler_service
+                    .plan_world_context(
+                        &PlannedWorldContextRequest {
+                            scoped_books: scoped_books.clone(),
+                            chat_history: vec![],
+                            user_input: neg_probe_input,
+                            active_anchors: vec![],
+                            token_budget,
+                            explicit_token_budget: cli.budget,
+                            available_context_tokens,
+                            use_llm_reconstructor: !cli.no_llm_plan,
+                            enable_atomic_closure: true,
+                            ..Default::default()
+                        },
+                        llm_trait_opt,
+                    )
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "plan_world_context failed during negative selective check for '{}#{}': {}",
+                            book_name,
+                            entry.uid,
+                            sanitize_eval_error(&err.to_string())
+                        )
+                    })?;
+                let neg_entry_leaked = neg_planned
+                    .brief
+                    .included_unit_ids
+                    .iter()
+                    .any(|id| id.starts_with(&entry_prefix))
+                    || neg_planned
+                        .admitted_entry_keys
+                        .contains(&(book_name.clone(), entry.uid));
+                Some(!neg_entry_leaked)
+            } else {
+                None
+            };
+
+            // 2. Positive probe: naturally includes required secondary keys (when any) so recall
+            //    tests activation once the SillyTavern selective condition is satisfied.
             let probe_user_input =
                 build_global_sweep_probe_input(&assets.persona_name, book_name, entry);
             println!(
-                "\n>>> [Global Sweep] book='{}' uid=#{} ({}) | query={}",
+                "\n>>> [Global Sweep] book='{}' uid=#{} ({}) | sec_keys={:?} | query={}",
                 book_name,
                 entry.uid,
                 clip_inline_chars(entry.comment.trim(), 24),
+                requires_secondary_keys,
                 probe_user_input,
             );
 
@@ -3894,9 +4884,11 @@ async fn run_global_worldbook_sweep(
                         user_input: probe_user_input.clone(),
                         active_anchors: vec![],
                         token_budget,
+                        explicit_token_budget: cli.budget,
                         available_context_tokens,
                         use_llm_reconstructor: !cli.no_llm_plan,
                         enable_atomic_closure: true,
+                        ..Default::default()
                     },
                     llm_trait_opt,
                 )
@@ -3911,8 +4903,6 @@ async fn run_global_worldbook_sweep(
                 })?;
             let plan_ms = plan_start.elapsed().as_millis() as u64;
 
-            let entry_prefix = format!("{book_name}#{}#", entry.uid);
-            let book_prefix = format!("{book_name}#");
             let target_entry_recalled = planned
                 .brief
                 .included_unit_ids
@@ -3938,9 +4928,10 @@ async fn run_global_worldbook_sweep(
                 .collect();
 
             println!(
-                "    result: entry_hit={} book_hit={} | brief={} tok | pin_tc={} | {} ms | units={:?}",
+                "    result: entry_hit={} book_hit={} sel_neg_blocked={:?} | brief={} tok | pin_tc={} | {} ms | units={:?}",
                 target_entry_recalled,
                 target_book_recalled,
+                selective_blocked_without_secondary,
                 planned.trace.brief_tokens,
                 turn_contracts_pinned,
                 plan_ms,
@@ -3952,6 +4943,8 @@ async fn run_global_worldbook_sweep(
                 sampled_uid: entry.uid,
                 sampled_comment: entry.comment.trim().to_string(),
                 sampled_keys: entry.keys.clone(),
+                requires_secondary_keys,
+                selective_blocked_without_secondary,
                 probe_user_input,
                 target_entry_recalled,
                 target_book_recalled,
@@ -3977,6 +4970,14 @@ async fn run_global_worldbook_sweep(
     } else {
         0.0
     };
+    let selective_negative_checks_run = probes
+        .iter()
+        .filter(|p| p.selective_blocked_without_secondary.is_some())
+        .count();
+    let selective_negative_checks_blocked = probes
+        .iter()
+        .filter(|p| p.selective_blocked_without_secondary == Some(true))
+        .count();
 
     Ok(GlobalSweepReport {
         sample_seed: cli.sample_seed,
@@ -3988,6 +4989,8 @@ async fn run_global_worldbook_sweep(
         target_book_recall_hits,
         target_entry_recall_pct,
         target_book_recall_pct,
+        selective_negative_checks_run,
+        selective_negative_checks_blocked,
         compile: compiled.metrics.clone(),
         probes,
     })
@@ -3995,36 +4998,44 @@ async fn run_global_worldbook_sweep(
 
 fn print_global_sweep_summary(sweep: &GlobalSweepReport) {
     println!();
-    println!("{}", "=".repeat(144));
+    println!("{}", "=".repeat(156));
     println!(
-        "GLOBAL WORLDBOOK RANDOM-ENTRY RECALL SWEEP (seed={} | mounted={} books / {} enabled entries | swept={} global books / {} probes)",
+        "GLOBAL WORLDBOOK RANDOM-ENTRY RECALL SWEEP (seed={} | mounted={} books / {} enabled entries | swept={} global books / {} probes | selective_neg_blocked={}/{})",
         sweep.sample_seed,
         sweep.total_mounted_books,
         sweep.total_mounted_enabled_entries,
         sweep.global_books_swept,
         sweep.probes_run,
+        sweep.selective_negative_checks_blocked,
+        sweep.selective_negative_checks_run,
     );
-    println!("{}", "=".repeat(144));
+    println!("{}", "=".repeat(156));
     println!(
-        "{:<30} | {:>5} | {:<18} | {:>8} | {:>7} | {:>8} | {:>5} | {:>7} | Probe Preview",
+        "{:<30} | {:>5} | {:<18} | {:>8} | {:>7} | {:>8} | {:>8} | {:>5} | {:>7} | Probe Preview",
         "Global Book",
         "UID",
         "Comment",
         "EntryHit",
         "BookHit",
+        "SelGate",
         "BriefTok",
         "PinTC",
         "Plan ms",
     );
-    println!("{}", "-".repeat(144));
+    println!("{}", "-".repeat(156));
 
     let mut sum_brief_tok = 0usize;
     let mut sum_plan_ms = 0u64;
     for probe in &sweep.probes {
         sum_brief_tok += probe.brief_tokens;
         sum_plan_ms += probe.plan_ms;
+        let sel_label = match probe.selective_blocked_without_secondary {
+            Some(true) => "BLK:OK",
+            Some(false) => "BLK:LEAK",
+            None => "-",
+        };
         println!(
-            "{:<30} | {:>5} | {:<18} | {:>8} | {:>7} | {:>8} | {:>5} | {:>7} | {}",
+            "{:<30} | {:>5} | {:<18} | {:>8} | {:>7} | {:>8} | {:>8} | {:>5} | {:>7} | {}",
             clip_inline_chars(&probe.book_name, 26),
             probe.sampled_uid,
             clip_inline_chars(
@@ -4035,32 +5046,47 @@ fn print_global_sweep_summary(sweep: &GlobalSweepReport) {
                 },
                 16
             ),
-            if probe.target_entry_recalled { "YES" } else { "NO" },
-            if probe.target_book_recalled { "YES" } else { "NO" },
+            if probe.target_entry_recalled {
+                "YES"
+            } else {
+                "NO"
+            },
+            if probe.target_book_recalled {
+                "YES"
+            } else {
+                "NO"
+            },
+            sel_label,
             probe.brief_tokens,
             probe.turn_contracts_pinned,
             probe.plan_ms,
-            clip_inline_chars(&probe.probe_user_input, 42),
+            clip_inline_chars(&probe.probe_user_input, 40),
         );
     }
 
     let avg_brief_tok = sum_brief_tok.checked_div(sweep.probes_run).unwrap_or(0);
-    let avg_plan_ms = sum_plan_ms.checked_div(sweep.probes_run as u64).unwrap_or(0);
-    println!("{}", "-".repeat(144));
+    let avg_plan_ms = sum_plan_ms
+        .checked_div(sweep.probes_run as u64)
+        .unwrap_or(0);
+    println!("{}", "-".repeat(156));
     println!(
-        "{:<30} | {:>5} | {:<18} | {:>8} | {:>7} | {:>8} | {:>5} | {:>7} | Entry={:.1}% Book={:.1}%",
+        "{:<30} | {:>5} | {:<18} | {:>8} | {:>7} | {:>8} | {:>8} | {:>5} | {:>7} | Entry={:.1}% Book={:.1}%",
         "TOTAL / RECALL",
         sweep.probes_run,
         format!("{} books", sweep.global_books_swept),
         format!("{}/{}", sweep.target_entry_recall_hits, sweep.probes_run),
         format!("{}/{}", sweep.target_book_recall_hits, sweep.probes_run),
+        format!(
+            "{}/{}",
+            sweep.selective_negative_checks_blocked, sweep.selective_negative_checks_run
+        ),
         format!("avg {avg_brief_tok}"),
         "-",
         format!("avg {avg_plan_ms}"),
         sweep.target_entry_recall_pct,
         sweep.target_book_recall_pct,
     );
-    println!("{}", "=".repeat(144));
+    println!("{}", "=".repeat(156));
 }
 
 async fn run_multi_turn_tavern_sessions(
@@ -4105,18 +5131,28 @@ async fn run_multi_turn_tavern_sessions(
     for session in selected_sessions {
         println!();
         println!("{}", "#".repeat(108));
-        println!("MULTI-TURN SESSION [{}] — {}", session.session_id, session.title);
+        println!(
+            "MULTI-TURN SESSION [{}] — {}",
+            session.session_id, session.title
+        );
         println!("{}", "#".repeat(108));
 
         let mut session_history = Vec::<(String, String)>::new();
         let mut turn_reports = Vec::<MultiTurnTurnReport>::with_capacity(session.turns.len());
 
-        let mut expected_books_total = 0usize;
-        let mut expected_books_hit_sum = 0usize;
-        let mut forbidden_book_leaks_total = 0usize;
-        let mut required_facts_total = 0usize;
-        let mut required_facts_hit_sum = 0usize;
-        let mut forbidden_leaks_total = 0usize;
+        let mut live_answered_turns = 0usize;
+        let mut fallback_turns = 0usize;
+        let mut live_answer_facts_hit = 0usize;
+        let mut live_answer_facts_total = 0usize;
+        let mut live_answer_facts_negated = 0usize;
+        let mut live_answer_leaks_total = 0usize;
+        let mut context_expected_books_total = 0usize;
+        let mut context_expected_books_hit = 0usize;
+        let mut context_forbidden_books_leaked = 0usize;
+        let mut context_facts_total = 0usize;
+        let mut context_facts_hit = 0usize;
+        let mut context_leaks_total = 0usize;
+        let mut session_total_turn_tokens = 0usize;
 
         for (idx, turn) in session.turns.into_iter().enumerate() {
             let turn_index = idx + 1;
@@ -4135,9 +5171,11 @@ async fn run_multi_turn_tavern_sessions(
                         user_input: turn.user_input.clone(),
                         active_anchors: vec![],
                         token_budget,
+                        explicit_token_budget: cli.budget,
                         available_context_tokens,
                         use_llm_reconstructor: !cli.no_llm_plan,
                         enable_atomic_closure: true,
+                        ..Default::default()
                     },
                     llm_trait_opt,
                 )
@@ -4160,7 +5198,10 @@ async fn run_multi_turn_tavern_sessions(
             let turn_system_prompt = if expanded_scene_brief.trim().is_empty() {
                 workspace.system_prompt_base.clone()
             } else {
-                format!("{}\n\n{}", workspace.system_prompt_base, expanded_scene_brief)
+                format!(
+                    "{}\n\n{}",
+                    workspace.system_prompt_base, expanded_scene_brief
+                )
             };
 
             let mut turn_messages = Vec::with_capacity(session_history.len() + 1);
@@ -4234,19 +5275,33 @@ async fn run_multi_turn_tavern_sessions(
                 turn.dry_run_fallback_reply.clone()
             };
 
-            let writer_effective =
-                effective_tokens(writer_prompt_api_tokens, writer_prompt_estimated_tokens);
-            let total_turn_tokens = writer_effective
-                + planned.trace.reconstructor_prompt_tokens
-                + planned.trace.reconstructor_completion_tokens;
+            let total_turn_tokens = compute_total_turn_tokens(
+                planned.trace.reconstructor_prompt_tokens,
+                planned.trace.reconstructor_completion_tokens,
+                writer_prompt_api_tokens,
+                writer_completion_api_tokens,
+                writer_prompt_estimated_tokens,
+            );
+            session_total_turn_tokens += total_turn_tokens;
 
-            let active_score = answer_score.as_ref().unwrap_or(&context_score);
-            expected_books_total += turn.expected_book_prefixes.len();
-            expected_books_hit_sum += expected_books_hit.len();
-            forbidden_book_leaks_total += forbidden_books_leaked.len();
-            required_facts_total += turn.required_facts.len();
-            required_facts_hit_sum += active_score.facts_hit.len();
-            forbidden_leaks_total += active_score.forbidden_leaks_found.len();
+            // Pure retrieval metrics (always counted across all turns).
+            context_expected_books_total += turn.expected_book_prefixes.len();
+            context_expected_books_hit += expected_books_hit.len();
+            context_forbidden_books_leaked += forbidden_books_leaked.len();
+            context_facts_total += turn.required_facts.len();
+            context_facts_hit += context_score.facts_hit.len();
+            context_leaks_total += context_score.forbidden_leaks_found.len();
+
+            // Strict separation: count live answer accuracy ONLY when `used_fallback_reply == false`!
+            if !used_fallback_reply && let Some(ref live_score) = answer_score {
+                live_answered_turns += 1;
+                live_answer_facts_total += turn.required_facts.len();
+                live_answer_facts_hit += live_score.facts_hit.len();
+                live_answer_facts_negated += live_score.facts_negated.len();
+                live_answer_leaks_total += live_score.forbidden_leaks_found.len();
+            } else {
+                fallback_turns += 1;
+            }
 
             let diagnostics: Vec<String> = planned
                 .trace
@@ -4306,13 +5361,20 @@ async fn run_multi_turn_tavern_sessions(
         session_reports.push(MultiTurnSessionReport {
             session_id: session.session_id.to_string(),
             title: session.title.to_string(),
-            turns_run: turn_reports.len(),
-            expected_books_total,
-            expected_books_hit: expected_books_hit_sum,
-            forbidden_book_leaks_total,
-            required_facts_total,
-            required_facts_hit: required_facts_hit_sum,
-            forbidden_leaks_total,
+            total_turns: turn_reports.len(),
+            live_answered_turns,
+            fallback_turns,
+            live_answer_facts_hit,
+            live_answer_facts_total,
+            live_answer_facts_negated,
+            live_answer_leaks_total,
+            context_expected_books_hit,
+            context_expected_books_total,
+            context_forbidden_books_leaked,
+            context_facts_hit,
+            context_facts_total,
+            context_leaks_total,
+            total_turn_tokens: session_total_turn_tokens,
             turns: turn_reports,
         });
     }
@@ -4322,13 +5384,14 @@ async fn run_multi_turn_tavern_sessions(
 
 fn print_multi_turn_turn_details(t: &MultiTurnTurnReport) {
     println!(
-        "  [Plan] {} ms | brief={}/{} tok | pin_tc={} | recon_tok={}+{} | included_units={:?}",
+        "  [Plan] {} ms | brief={}/{} tok | pin_tc={} | recon_tok={}+{} | TotalTok(in+out)={} | included_units={:?}",
         t.plan_total_ms,
         t.brief_tokens,
         t.effective_token_ceiling,
         t.turn_contracts_pinned,
         t.reconstructor_prompt_tokens,
         t.reconstructor_completion_tokens,
+        t.total_turn_tokens,
         t.included_unit_ids,
     );
     println!(
@@ -4346,27 +5409,33 @@ fn print_multi_turn_turn_details(t: &MultiTurnTurnReport) {
     if let Some(ref err) = t.error {
         println!("  [WRITER ERROR] {}", sanitize_eval_error(err));
     }
-    if let Some(ref score) = t.answer_score {
+    if !t.used_fallback_reply
+        && let Some(ref score) = t.answer_score
+    {
         println!(
-            "  [Writer Live] api_tok={}+{} | {} ms | hits={:?} missed={:?} leaks={:?}",
+            "  [Writer Live] api_tok={}+{} (TotalTok={}) | {} ms | hits={:?} missed={:?} negated={:?} leaks={:?}",
             t.writer_prompt_api_tokens,
             t.writer_completion_api_tokens,
+            t.total_turn_tokens,
             t.writer_latency_ms,
             score.facts_hit,
             score.facts_missed,
+            score.facts_negated,
             score.forbidden_leaks_found,
         );
     } else {
         println!(
-            "  [Context Score ({})] est_tok={} | hits={:?} missed={:?} leaks={:?}",
+            "  [Context Score ({})] est_tok={} (TotalTok={}) | hits={:?} missed={:?} negated={:?} leaks={:?}",
             if t.error.is_some() {
                 "fallback-after-error"
             } else {
                 "dry-run"
             },
             t.writer_prompt_estimated_tokens,
+            t.total_turn_tokens,
             t.context_score.facts_hit,
             t.context_score.facts_missed,
+            t.context_score.facts_negated,
             t.context_score.forbidden_leaks_found,
         );
     }
@@ -4376,95 +5445,131 @@ fn print_multi_turn_turn_details(t: &MultiTurnTurnReport) {
 }
 
 fn print_multi_turn_summary(sessions: &[MultiTurnSessionReport], dry_run: bool) {
-    let total_turns: usize = sessions.iter().map(|s| s.turns_run).sum();
+    let agg = MultiTurnAggregateSummary::from_sessions(sessions);
     println!();
-    println!("{}", "=".repeat(146));
+    println!("{}", "=".repeat(176));
     println!(
-        "STATEFUL MULTI-TURN REAL-TAVERN SUMMARY ({} sessions, {} turns | mode={})",
+        "STATEFUL MULTI-TURN REAL-TAVERN SUMMARY ({} sessions, {} turns | live_answered={}/{} fallback={} | mode={})",
         sessions.len(),
-        total_turns,
+        agg.total_turns,
+        agg.live_answered_turns,
+        agg.total_turns,
+        agg.fallback_turns,
         if dry_run {
-            "DRY-RUN (Facts/Leaks=context_score; fallback assistant replies carried in chat_history)"
+            "DRY-RUN (Live F/L=N/A; pure retrieval + context metrics only)"
         } else {
-            "LIVE (Facts/Leaks=answer_score when Fallback=no, else context_score; live Writer replies carried)"
+            "LIVE (Live F/L counts ONLY used_fallback_reply==false turns; fallback turns NEVER conflated into live accuracy)"
         }
     );
-    println!("{}", "=".repeat(146));
+    println!("{}", "=".repeat(176));
     println!(
-        "{:<42} | {:>4} | {:>8} | {:>5} | {:>7} | {:>7} | {:>8} | {:>9} | {:>7} | {:>5} | {:>8}",
+        "{:<40} | {:>4} | {:>8} | {:>15} | {:>5} | {:>7} | {:>7} | {:>8} | {:>9} | {:>14} | {:>8}",
         "Session / Turn",
         "Hist",
         "BriefTok",
+        "TotalTok(in+out)",
         "PinTC",
         "Plan ms",
         "Writ ms",
         "ExpBooks",
         "ForbBooks",
-        "Facts",
-        "Leaks",
+        "Live F/L",
         "Fallback",
     );
-    println!("{}", "-".repeat(146));
+    println!("{}", "-".repeat(176));
 
-    let mut sum_exp_hit = 0usize;
-    let mut sum_exp_tot = 0usize;
-    let mut sum_forb_books = 0usize;
-    let mut sum_facts_hit = 0usize;
-    let mut sum_facts_tot = 0usize;
-    let mut sum_leaks = 0usize;
-    let mut sum_fallbacks = 0usize;
     let mut sum_plan_ms = 0u64;
     let mut sum_writer_ms = 0u64;
 
     for session in sessions {
         for t in &session.turns {
-            let score = t.answer_score.as_ref().unwrap_or(&t.context_score);
-            let req_total = score.facts_hit.len() + score.facts_missed.len();
             let exp_total = t.expected_book_prefixes.len();
+            let live_fl = if !t.used_fallback_reply
+                && let Some(ref score) = t.answer_score
+            {
+                let req_total = score.facts_hit.len() + score.facts_missed.len();
+                if score.facts_negated.is_empty() {
+                    format!(
+                        "{}/{req_total} L:{}",
+                        score.facts_hit.len(),
+                        score.forbidden_leaks_found.len()
+                    )
+                } else {
+                    format!(
+                        "{}/{req_total} L:{} N:{}",
+                        score.facts_hit.len(),
+                        score.forbidden_leaks_found.len(),
+                        score.facts_negated.len()
+                    )
+                }
+            } else if dry_run {
+                "DRY-RUN".to_string()
+            } else {
+                "FALLBACK(err)".to_string()
+            };
 
-            sum_exp_hit += t.expected_books_hit.len();
-            sum_exp_tot += exp_total;
-            sum_forb_books += t.forbidden_books_leaked.len();
-            sum_facts_hit += score.facts_hit.len();
-            sum_facts_tot += req_total;
-            sum_leaks += score.forbidden_leaks_found.len();
-            sum_fallbacks += usize::from(t.used_fallback_reply);
             sum_plan_ms += t.plan_total_ms;
             sum_writer_ms += t.writer_latency_ms;
 
             println!(
-                "{:<42} | {:>4} | {:>8} | {:>5} | {:>7} | {:>7} | {:>8} | {:>9} | {:>7} | {:>5} | {:>8}",
-                clip_inline_chars(&format!("{}: {}", session.session_id, t.turn_id), 42),
+                "{:<40} | {:>4} | {:>8} | {:>15} | {:>5} | {:>7} | {:>7} | {:>8} | {:>9} | {:>14} | {:>8}",
+                clip_inline_chars(&format!("{}: {}", session.session_id, t.turn_id), 40),
                 t.history_messages_in,
                 t.brief_tokens,
+                t.total_turn_tokens,
                 t.turn_contracts_pinned,
                 t.plan_total_ms,
                 t.writer_latency_ms,
                 format!("{}/{exp_total}", t.expected_books_hit.len()),
                 t.forbidden_books_leaked.len(),
-                format!("{}/{req_total}", score.facts_hit.len()),
-                score.forbidden_leaks_found.len(),
+                live_fl,
                 if t.used_fallback_reply { "yes" } else { "no" },
             );
         }
     }
 
-    println!("{}", "-".repeat(146));
+    println!("{}", "-".repeat(176));
     println!(
-        "{:<42} | {:>4} | {:>8} | {:>5} | {:>7} | {:>7} | {:>8} | {:>9} | {:>7} | {:>5} | {:>8}",
-        "TOTAL",
+        "{:<40} | {:>4} | {:>8} | {:>15} | {:>5} | {:>7} | {:>7} | {:>8} | {:>9} | {:>14} | {:>8}",
+        "TOTAL (SEPARATED)",
         "-",
         "-",
+        agg.total_turn_tokens,
         "-",
         sum_plan_ms,
         sum_writer_ms,
-        format!("{sum_exp_hit}/{sum_exp_tot}"),
-        sum_forb_books,
-        format!("{sum_facts_hit}/{sum_facts_tot}"),
-        sum_leaks,
-        sum_fallbacks,
+        format!(
+            "{}/{}",
+            agg.context_expected_books_hit, agg.context_expected_books_total
+        ),
+        agg.context_forbidden_books_leaked,
+        format!(
+            "{}/{} L:{}",
+            agg.live_answer_facts_hit, agg.live_answer_facts_total, agg.live_answer_leaks_total
+        ),
+        agg.fallback_turns,
     );
-    println!("{}", "=".repeat(146));
+    println!(
+        "  [Live Answered ONLY]  live_answered_turns={}/{} (fallback_turns={}) | live_answer_facts={}/{} (negated={}) | live_answer_leaks={}",
+        agg.live_answered_turns,
+        agg.total_turns,
+        agg.fallback_turns,
+        agg.live_answer_facts_hit,
+        agg.live_answer_facts_total,
+        agg.live_answer_facts_negated,
+        agg.live_answer_leaks_total,
+    );
+    println!(
+        "  [Pure Retrieval]      context_expected_books={}/{} | context_forbidden_books_leaked={} | context_facts_ref={}/{} (leaks={}) | TotalTok(in+out)={}",
+        agg.context_expected_books_hit,
+        agg.context_expected_books_total,
+        agg.context_forbidden_books_leaked,
+        agg.context_facts_hit,
+        agg.context_facts_total,
+        agg.context_leaks_total,
+        agg.total_turn_tokens,
+    );
+    println!("{}", "=".repeat(176));
 }
 
 fn sanitize_eval_error(raw: &str) -> String {
@@ -4520,7 +5625,10 @@ fn validate_report_filename(report_path: &Path) -> Result<String, String> {
     Ok(file_name.to_string())
 }
 
-fn resolve_path_with_canonical_ancestor(path: &Path, require_dir_ancestor: bool) -> Result<PathBuf, String> {
+fn resolve_path_with_canonical_ancestor(
+    path: &Path,
+    require_dir_ancestor: bool,
+) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -4550,10 +5658,7 @@ fn resolve_path_with_canonical_ancestor(path: &Path, require_dir_ancestor: bool)
                 })?;
                 if require_dir_ancestor {
                     let resolved_meta = fs::metadata(&resolved).map_err(|err| {
-                        format!(
-                            "Failed to inspect ancestor '{}': {err}",
-                            resolved.display()
-                        )
+                        format!("Failed to inspect ancestor '{}': {err}", resolved.display())
                     })?;
                     if !resolved_meta.is_dir() {
                         return Err(format!(
@@ -4596,10 +5701,7 @@ fn resolve_path_with_canonical_ancestor(path: &Path, require_dir_ancestor: bool)
                 cur = parent;
             }
             Err(err) => {
-                return Err(format!(
-                    "Failed to inspect path '{}': {err}",
-                    cur.display()
-                ));
+                return Err(format!("Failed to inspect path '{}': {err}", cur.display()));
             }
         }
     };
@@ -4920,6 +6022,5599 @@ fn write_json_report_safely(
     Ok(())
 }
 
+struct EvalNoopModelDownloadPublisher;
+
+impl LocalModelDownloadEventPublisher for EvalNoopModelDownloadPublisher {
+    fn publish_local_model_download(&self, _event: LocalModelDownloadEvent) {}
+}
+
+struct EvalNoopRemoteEmbeddingRepo;
+
+#[async_trait]
+impl RemoteEmbeddingRepository for EvalNoopRemoteEmbeddingRepo {
+    async fn embed(
+        &self,
+        request: RemoteEmbeddingRequest,
+    ) -> Result<RemoteEmbeddingBatch, DomainError> {
+        Ok(RemoteEmbeddingBatch {
+            embeddings: vec![vec![1.0_f32; 4]; request.texts.len()],
+            reported_model: Some("noop".to_string()),
+        })
+    }
+
+    async fn list_models(
+        &self,
+        _catalog: RemoteEmbeddingCatalog,
+    ) -> Result<Vec<Value>, DomainError> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedLocalEmbedCall {
+    model: LocalEmbeddingModel,
+    is_query: bool,
+    text_count: usize,
+}
+
+/// Deterministic offline local embedding repository combining orthogonal domain concept
+/// channels with FNV-1a signed hashed CJK unigram/bigram + lowercased ASCII lexical features.
+///
+/// Each `LocalEmbeddingModel` uses a distinct dimensionality and feature salt so Harrier vs
+/// Qwen vs Bekko scopes are genuinely isolated in both Redb metadata and vector space, while
+/// indirect semantic queries produce high cosine similarity even with ZERO lexical overlap.
+struct SemanticFeatureLocalEmbeddingRepo;
+
+impl SemanticFeatureLocalEmbeddingRepo {
+    const CONCEPT_CHANNELS: usize = 32;
+
+    const CONCEPT_CLUSTERS: &'static [(usize, f32, &'static [&'static str])] = &[
+        // Check 9a: unsectioned tail fact (zero character overlap between query & tail)
+        (
+            0,
+            6.0,
+            &[
+                "星尘祭坛",
+                "隐藏铭文",
+                "银色符文",
+                "石台底盘",
+                "银色古符",
+                "逆转沙漏",
+            ],
+        ),
+        // Check 9b: sectioned tail fact (zero character overlap between query & tail)
+        (
+            1,
+            6.0,
+            &["深渊书库", "隐门密语", "青铜秘匣", "低声诵咏", "霜月照临"],
+        ),
+        // Check 10: 32 prob=0 distractors + rank-33 valid entry
+        (2, 5.5, &["翡翠星门", "校准密钥", "翠玉门扉", "调谐凭证"]),
+        // Check 11: unified LocalEmbeddingModel::HarrierOss270M indirect query
+        (
+            3,
+            6.0,
+            &["极光灯塔", "禁航信号", "海岬白塔", "双色航灯", "绕行暗礁"],
+        ),
+        // Indirect blood-awakens-pact cluster (does not match raw Check 12 user input so multi-hop stays real)
+        (4, 5.0, &["血液唤醒古老契约", "滴血触发月蚀仪式"]),
+        // General eval corpus semantic clusters
+        (5, 3.5, &["热可可", "暖饮", "下午茶", "打盹", "听雨"]),
+        (
+            6,
+            4.0,
+            &["霜月夜宴", "暗袋怀表", "怀表编号", "表盖刻字", "束腰礼服"],
+        ),
+        (
+            7,
+            4.0,
+            &["锤子菜", "银白披肩长发", "赤红挑染", "婆山镇", "二踢脚"],
+        ),
+        (8, 4.0, &["兔女郎", "睡意满满忙碌day", "藏青色", "透明球形"]),
+        (9, 3.5, &["液态白银", "银毒", "发条机械", "白银城"]),
+    ];
+
+    fn model_dim(model: LocalEmbeddingModel) -> usize {
+        match model {
+            LocalEmbeddingModel::Qwen3Embedding06B => 256,
+            LocalEmbeddingModel::HarrierOss270M => 192,
+            LocalEmbeddingModel::BekkoA8M => 128,
+        }
+    }
+
+    fn model_salt(model: LocalEmbeddingModel) -> u64 {
+        match model {
+            LocalEmbeddingModel::Qwen3Embedding06B => 0x9E37_79B9_7F4A_7C15,
+            LocalEmbeddingModel::HarrierOss270M => 0xBF58_476D_1CE4_E5B9,
+            LocalEmbeddingModel::BekkoA8M => 0x94D0_49BB_1331_11EB,
+        }
+    }
+
+    fn is_cjk(ch: char) -> bool {
+        matches!(
+            ch as u32,
+            0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0x20000..=0x2A6DF
+                | 0x3040..=0x30FF
+                | 0xAC00..=0xD7AF
+        )
+    }
+
+    fn fnv1a_salted(bytes: &[u8], salt: u64) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ salt;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn add_hashed_feature(vec: &mut [f32], salt: u64, feature: &str, weight: f32) {
+        let lexical_len = vec.len().saturating_sub(Self::CONCEPT_CHANNELS);
+        if lexical_len == 0 || feature.is_empty() {
+            return;
+        }
+        let hash = Self::fnv1a_salted(feature.as_bytes(), salt);
+        let bucket = Self::CONCEPT_CHANNELS + (hash as usize % lexical_len);
+        let sign = if (hash >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+        vec[bucket] += sign * weight;
+    }
+
+    fn embed_text(model: LocalEmbeddingModel, text: &str) -> Vec<f32> {
+        let dim = Self::model_dim(model);
+        let salt = Self::model_salt(model);
+        let mut vec = vec![0.0_f32; dim];
+        let lower = text.to_lowercase();
+
+        for &(channel, weight, phrases) in Self::CONCEPT_CLUSTERS {
+            if channel < Self::CONCEPT_CHANNELS
+                && phrases.iter().any(|phrase| lower.contains(phrase))
+            {
+                vec[channel] += weight;
+            }
+        }
+
+        let mut prev_cjk: Option<char> = None;
+        let mut ascii_buf = String::new();
+        let mut char_buf = [0u8; 4];
+        let mut bigram_buf = String::with_capacity(8);
+
+        for ch in lower.chars() {
+            if Self::is_cjk(ch) {
+                if !ascii_buf.is_empty() {
+                    if ascii_buf.len() >= 2 {
+                        Self::add_hashed_feature(&mut vec, salt, &ascii_buf, 1.0);
+                    }
+                    ascii_buf.clear();
+                }
+                let uni = ch.encode_utf8(&mut char_buf);
+                Self::add_hashed_feature(&mut vec, salt, uni, 0.25);
+                if let Some(prev) = prev_cjk {
+                    bigram_buf.clear();
+                    bigram_buf.push(prev);
+                    bigram_buf.push(ch);
+                    Self::add_hashed_feature(&mut vec, salt, &bigram_buf, 1.0);
+                }
+                prev_cjk = Some(ch);
+            } else if ch.is_ascii_alphanumeric() {
+                prev_cjk = None;
+                ascii_buf.push(ch);
+            } else {
+                prev_cjk = None;
+                if !ascii_buf.is_empty() {
+                    if ascii_buf.len() >= 2 {
+                        Self::add_hashed_feature(&mut vec, salt, &ascii_buf, 1.0);
+                    }
+                    ascii_buf.clear();
+                }
+            }
+        }
+        if ascii_buf.len() >= 2 {
+            Self::add_hashed_feature(&mut vec, salt, &ascii_buf, 1.0);
+        }
+
+        // Normalize concept channels (`0..CONCEPT_CHANNELS`) and lexical channels
+        // (`CONCEPT_CHANNELS..dim`) independently so long 2,400-char tail units do NOT dilute
+        // semantic concept similarity below `VECTOR_RECALL_STRONG_SCORE` (0.55), while exact
+        // lexical matches still strictly outrank indirect semantic-only matches (~0.95 vs ~0.74).
+        let concept_end = Self::CONCEPT_CHANNELS.min(dim);
+        let concept_norm = vec[..concept_end].iter().map(|v| v * v).sum::<f32>().sqrt();
+        let lexical_norm = vec[concept_end..].iter().map(|v| v * v).sum::<f32>().sqrt();
+
+        if concept_norm > 1e-8 && lexical_norm > 1e-8 {
+            const CONCEPT_BLEND: f32 = 0.86;
+            const LEXICAL_BLEND: f32 = 0.51;
+            for v in &mut vec[..concept_end] {
+                *v = (*v / concept_norm) * CONCEPT_BLEND;
+            }
+            for v in &mut vec[concept_end..] {
+                *v = (*v / lexical_norm) * LEXICAL_BLEND;
+            }
+        } else if concept_norm > 1e-8 {
+            for v in &mut vec[..concept_end] {
+                *v /= concept_norm;
+            }
+        } else if lexical_norm > 1e-8 {
+            for v in &mut vec[concept_end..] {
+                *v /= lexical_norm;
+            }
+        } else {
+            vec[dim - 1] = 1.0;
+        }
+
+        let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-8 && norm.is_finite() {
+            for v in &mut vec {
+                *v /= norm;
+            }
+        }
+        vec
+    }
+}
+
+#[async_trait]
+impl LocalEmbeddingRepository for SemanticFeatureLocalEmbeddingRepo {
+    async fn embed(&self, request: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+        Ok(request
+            .texts
+            .iter()
+            .map(|text| Self::embed_text(request.model, text))
+            .collect())
+    }
+}
+
+struct RecordingLocalEmbeddingRepo {
+    inner: Arc<dyn LocalEmbeddingRepository>,
+    calls: StdMutex<Vec<RecordedLocalEmbedCall>>,
+}
+
+impl RecordingLocalEmbeddingRepo {
+    fn new(inner: Arc<dyn LocalEmbeddingRepository>) -> Self {
+        Self {
+            inner,
+            calls: StdMutex::new(Vec::new()),
+        }
+    }
+
+    fn clear_calls(&self) {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn recorded_calls(&self) -> Vec<RecordedLocalEmbedCall> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl LocalEmbeddingRepository for RecordingLocalEmbeddingRepo {
+    async fn embed(&self, request: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(RecordedLocalEmbedCall {
+                model: request.model,
+                is_query: request.is_query,
+                text_count: request.texts.len(),
+            });
+        self.inner.embed(request).await
+    }
+}
+
+type EvalVectorStack = (
+    Arc<dyn VectorRepository>,
+    Arc<EmbeddingService>,
+    Arc<RecordingLocalEmbeddingRepo>,
+);
+
+fn eval_embedding_mode_label(real_local_embeddings: bool) -> &'static str {
+    if real_local_embeddings {
+        "real_candle_local_embedder"
+    } else {
+        "simulated_keyword_embedder"
+    }
+}
+
+fn build_eval_vector_stack_with_local_embedder(
+    vectors_db_path: PathBuf,
+    secret_repo: Arc<dyn SecretRepository>,
+    inner_local: Arc<dyn LocalEmbeddingRepository>,
+) -> Result<EvalVectorStack, String> {
+    let vector_store = Arc::new(RedbVectorStore::with_cache_size(
+        vectors_db_path,
+        4 * 1024 * 1024,
+    ));
+    let wi_vector_repo: Arc<dyn VectorRepository> = Arc::new(vector_store.namespaced("worldinfo"));
+    let recorder = Arc::new(RecordingLocalEmbeddingRepo::new(inner_local));
+    let remote_repo: Arc<dyn RemoteEmbeddingRepository> = Arc::new(EvalNoopRemoteEmbeddingRepo);
+    let embedding_service = Arc::new(EmbeddingService::new(
+        remote_repo,
+        recorder.clone(),
+        secret_repo,
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None)
+            .map_err(|err| format!("Failed to resolve ignored IosPolicy: {err}"))?,
+    ));
+    Ok((wi_vector_repo, embedding_service, recorder))
+}
+
+fn build_eval_vector_stack(
+    vectors_db_path: PathBuf,
+    secret_repo: Arc<dyn SecretRepository>,
+    real_local_embeddings: bool,
+) -> Result<EvalVectorStack, String> {
+    let inner_local: Arc<dyn LocalEmbeddingRepository> = if real_local_embeddings {
+        let cache_dir = env::var_os("TT_EVAL_EMBEDDING_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::temp_dir().join("tt-world-compiler-eval-embedding-cache"));
+        Arc::new(CandleLocalEmbeddingRepository::new(
+            cache_dir,
+            Arc::new(HttpClientPool::new(
+                "TauriTavern-WorldCompilerEval-Embed/1.0",
+            )),
+            Arc::new(EvalNoopModelDownloadPublisher),
+        ))
+    } else {
+        Arc::new(SemanticFeatureLocalEmbeddingRepo)
+    };
+    build_eval_vector_stack_with_local_embedder(vectors_db_path, secret_repo, inner_local)
+}
+
+struct TemplateSessionRuntimeEvaluator<'a> {
+    session: &'a TemplateSession,
+}
+
+#[async_trait]
+impl WorldEntryRuntimeEvaluator for TemplateSessionRuntimeEvaluator<'_> {
+    async fn evaluate_entry(&self, entry: &WorldEntry) -> Result<String, ApplicationError> {
+        let label = format!("worldinfo:{}#{}", entry.book_name, entry.uid);
+        self.session
+            .evaluate_segment_in_book(&entry.content, &label, Some(&entry.book_name), None)
+            .await
+    }
+}
+
+struct SemanticsAuditHarness {
+    _temp_dir: TempDir,
+    snap_db_path: PathBuf,
+    chat_repository: Arc<dyn ChatRepository>,
+    settings_repository: Arc<dyn SettingsRepository>,
+    wi_vector_repo: Arc<dyn VectorRepository>,
+    embedding_service: Arc<EmbeddingService>,
+    embed_recorder: Arc<RecordingLocalEmbeddingRepo>,
+    world_info_repo: Arc<dyn WorldInfoRepository>,
+    world_compiler_repo: Arc<dyn WorldCompilerRepository>,
+    world_compiler_service: Arc<WorldCompilerService>,
+    prompt_template_service: Arc<PromptTemplateService>,
+    context_compiler_service: Arc<ContextCompilerService>,
+}
+
+fn build_semantics_audit_harness(
+    real_local_embeddings: bool,
+) -> Result<SemanticsAuditHarness, String> {
+    build_semantics_audit_harness_with_options(real_local_embeddings, None, None)
+}
+
+fn build_semantics_audit_harness_with_options(
+    real_local_embeddings: bool,
+    local_embed_override: Option<Arc<dyn LocalEmbeddingRepository>>,
+    world_compiler_llm_client: Option<Arc<dyn WorldCompilerLlmClient>>,
+) -> Result<SemanticsAuditHarness, String> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix("tt-world-compiler-semantics-audit-")
+        .tempdir()
+        .map_err(|err| format!("Failed to create semantics-audit tempdir: {err}"))?;
+    let root = temp_dir.path();
+    let default_user = root.join("default-user");
+    let characters_dir = default_user.join("characters");
+    let vectors_dir = default_user.join("vectors");
+    fs::create_dir_all(&characters_dir)
+        .map_err(|err| format!("Failed to create characters dir: {err}"))?;
+    fs::create_dir_all(&vectors_dir)
+        .map_err(|err| format!("Failed to create vectors dir: {err}"))?;
+    let default_avatar = default_user.join("default.png");
+    fs::write(&default_avatar, b"png")
+        .map_err(|err| format!("Failed to write default avatar: {err}"))?;
+
+    let library = SqliteLibrary::open(root)
+        .map_err(|err| format!("Failed to open isolated semantics-audit sqlite: {err}"))?;
+    let snap_db_path = root.join("_tauritavern").join("library.db");
+
+    let agent_repo = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&library),
+        root.join("_tauritavern/agent-workspaces"),
+    ));
+    let chat_repository = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&library),
+        Default::default(),
+        Arc::default(),
+        COMMIT_FRAME_BYTES,
+    ));
+    let chat_repository_dyn: Arc<dyn ChatRepository> = chat_repository.clone();
+    let settings_repository: Arc<dyn SettingsRepository> = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        default_user.clone(),
+        JsonDocument::default(),
+        TauriTavernSettings::default(),
+        Arc::default(),
+        COMMIT_FRAME_BYTES,
+    ));
+    let preset_repository = Arc::new(SqlitePresetRepository::new(Arc::clone(&library)));
+    let llm_connection_service = Arc::new(LlmConnectionService::new(
+        Arc::new(SqliteLlmConnectionRepository::new(Arc::clone(&library))),
+        settings_repository.clone(),
+    ));
+    let tokenization_service = Arc::new(TokenizationService::new(Arc::new(
+        MiktikTokenizerRepository::new(
+            root.join("tokenizers"),
+            Arc::new(HttpClientPool::new("TauriTavern-SemanticsAudit/1.0")),
+        ),
+    )));
+    let world_info_repo: Arc<dyn WorldInfoRepository> = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&library),
+        Arc::default(),
+        COMMIT_FRAME_BYTES,
+    ));
+    let world_compiler_repo: Arc<dyn WorldCompilerRepository> =
+        Arc::new(SqliteWorldCompilerRepository::new(Arc::clone(&library)));
+    let character_repository = Arc::new(SqliteCharacterRepository::new(
+        Arc::clone(&library),
+        characters_dir,
+        default_user.join("user/images"),
+        default_avatar,
+        Arc::new(MediaAvatarImageProcessor),
+    ));
+    let secret_repo: Arc<dyn SecretRepository> =
+        Arc::new(SqliteSecretRepository::new(Arc::clone(&library)));
+    let (wi_vector_repo, embedding_service, embed_recorder) =
+        if let Some(custom_embed) = local_embed_override {
+            build_eval_vector_stack_with_local_embedder(
+                vectors_dir.join("vectors.redb"),
+                secret_repo,
+                custom_embed,
+            )?
+        } else {
+            build_eval_vector_stack(
+                vectors_dir.join("vectors.redb"),
+                secret_repo,
+                real_local_embeddings,
+            )?
+        };
+    let world_compiler_service = Arc::new(
+        WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo.clone())
+            .with_vector_recall(wi_vector_repo.clone(), embedding_service.clone()),
+    );
+    let chat_state_service = Arc::new(ChatStateService::new(
+        agent_repo as Arc<dyn ChatStateRepository>,
+        settings_repository.clone(),
+    ));
+    let world_info_engine = Arc::new(WorldInfoEngineService::new(
+        world_info_repo.clone(),
+        wi_vector_repo.clone(),
+        embedding_service.clone(),
+        tokenization_service.clone(),
+    ));
+    let regex_service = Arc::new(
+        RegexService::new(
+            settings_repository.clone(),
+            character_repository.clone(),
+            preset_repository.clone(),
+        )
+        .with_js_regex_fallback(Arc::new(QuickJsRegexFallback::new())),
+    );
+    let host_scope_coordinator = Arc::new(HostVariableScopeCoordinator::new());
+    let prompt_template_service = Arc::new(
+        PromptTemplateService::new(
+            Arc::new(QuickJsPromptTemplateEvaluator::new()),
+            chat_state_service.clone(),
+            world_info_repo.clone(),
+            character_repository.clone(),
+            chat_repository.clone(),
+            chat_repository.clone(),
+        )
+        .with_context_repositories(preset_repository.clone(), settings_repository.clone())
+        .with_host_scope_coordinator(host_scope_coordinator),
+    );
+    let mut context_compiler_builder = ContextCompilerService::new(
+        world_info_engine,
+        chat_state_service,
+        prompt_template_service.clone(),
+        regex_service,
+        character_repository,
+        chat_repository.clone(),
+        chat_repository,
+        preset_repository,
+        settings_repository.clone(),
+        tokenization_service,
+        llm_connection_service,
+    )
+    .with_world_compiler(world_compiler_service.clone());
+    if let Some(llm_client) = world_compiler_llm_client {
+        context_compiler_builder =
+            context_compiler_builder.with_world_compiler_llm_client(llm_client);
+    }
+    let context_compiler_service = Arc::new(context_compiler_builder);
+
+    Ok(SemanticsAuditHarness {
+        _temp_dir: temp_dir,
+        snap_db_path,
+        chat_repository: chat_repository_dyn,
+        settings_repository,
+        wi_vector_repo,
+        embedding_service,
+        embed_recorder,
+        world_info_repo,
+        world_compiler_repo,
+        world_compiler_service,
+        prompt_template_service,
+        context_compiler_service,
+    })
+}
+
+fn compiled_context_to_wire_messages(compiled: &CompiledContext) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(compiled.messages.len());
+    for msg in &compiled.messages {
+        let role = match msg.role {
+            AgentModelRole::System | AgentModelRole::Developer => "system",
+            AgentModelRole::Assistant => "assistant",
+            AgentModelRole::User | AgentModelRole::Tool => "user",
+        };
+        let mut text_parts = Vec::<&str>::new();
+        for part in &msg.parts {
+            if let AgentModelContentPart::Text { text } = part {
+                text_parts.push(text.as_str());
+            }
+        }
+        let content = text_parts.join("\n");
+        if !content.trim().is_empty() {
+            out.push((role.to_string(), content));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct ParsedWorldCompilerDiagTelemetry {
+    compiler_line_found: bool,
+    llm_active: bool,
+    brief_tokens: usize,
+    agent_steps_used: usize,
+    agent_tool_calls: usize,
+    agent_units_discovered: usize,
+    agent_skipped_sufficient: bool,
+    agent_zero_hit_rescue: bool,
+    agent_budget_capped: bool,
+    agent_prompt_tokens: usize,
+    agent_completion_tokens: usize,
+    llm_stage_ms: u64,
+    bg_vec_sync_books: Vec<String>,
+}
+
+fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCompilerDiagTelemetry {
+    let mut out = ParsedWorldCompilerDiagTelemetry::default();
+    let Some(line) = diagnostics
+        .iter()
+        .find(|d| d.starts_with("world_compiler: mode="))
+    else {
+        return out;
+    };
+    out.compiler_line_found = true;
+    for token in line.split_whitespace() {
+        let Some((key, val)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "llm" => out.llm_active = val == "true",
+            "brief_tokens" => out.brief_tokens = val.parse().unwrap_or(0),
+            "agent_steps" => out.agent_steps_used = val.parse().unwrap_or(0),
+            "agent_tools" => out.agent_tool_calls = val.parse().unwrap_or(0),
+            "agent_discovered" => out.agent_units_discovered = val.parse().unwrap_or(0),
+            "agent_skipped_sufficient" => out.agent_skipped_sufficient = val == "true",
+            "agent_zero_hit_rescue" => out.agent_zero_hit_rescue = val == "true",
+            "agent_budget_capped" => out.agent_budget_capped = val == "true",
+            "agent_prompt_tok" => out.agent_prompt_tokens = val.parse().unwrap_or(0),
+            "agent_completion_tok" => out.agent_completion_tokens = val.parse().unwrap_or(0),
+            "llm_ms" => out.llm_stage_ms = val.parse().unwrap_or(0),
+            "bg_vec_sync" => {
+                let inner = val.trim_start_matches('[').trim_end_matches(']');
+                if !inner.is_empty() {
+                    out.bg_vec_sync_books = inner
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn compiled_context_segment_text(
+    compiled: &CompiledContext,
+    range: std::ops::Range<usize>,
+) -> String {
+    let mut parts = Vec::<&str>::new();
+    for msg in &compiled.messages[range] {
+        for part in &msg.parts {
+            if let AgentModelContentPart::Text { text } = part {
+                parts.push(text.as_str());
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn compiled_context_full_text(compiled: &CompiledContext) -> String {
+    compiled_context_segment_text(compiled, 0..compiled.messages.len())
+}
+
+fn extract_xml_tag_block<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(&text[start..end])
+}
+
+fn build_audit_long_history_messages(
+    turns: usize,
+    filler_repeats: usize,
+    final_user_msg: &str,
+) -> (Vec<Value>, usize) {
+    let mut messages = Vec::with_capacity(turns * 2 + 1);
+    let mut raw_history_tokens = 0usize;
+    for turn in 1..=turns {
+        let user_text = format!(
+            "回合 #{turn} 玩家行动：沿着雾气弥漫的石阶巡视旧城墙、检查哨塔补给账册并向守卫打听商队行踪。"
+        )
+        .repeat(filler_repeats);
+        let assistant_text = format!(
+            "回合 #{turn} 旁白记录：城墙火把在夜风中摇曳，守卫核对通行印鉴后详细汇报了南门货车、城防换岗与仓库库存情况。"
+        )
+        .repeat(filler_repeats);
+        raw_history_tokens += estimate_tokens_fast(&user_text);
+        raw_history_tokens += estimate_tokens_fast(&assistant_text);
+        messages.push(json!({
+            "name": "User",
+            "is_user": true,
+            "is_system": false,
+            "mes": user_text
+        }));
+        messages.push(json!({
+            "name": "Assistant",
+            "is_user": false,
+            "is_system": false,
+            "mes": assistant_text
+        }));
+    }
+    raw_history_tokens += estimate_tokens_fast(final_user_msg);
+    messages.push(json!({
+        "name": "User",
+        "is_user": true,
+        "is_system": false,
+        "mes": final_user_msg
+    }));
+    (messages, raw_history_tokens)
+}
+
+fn make_audit_entry(
+    book: &str,
+    uid: i64,
+    comment: &str,
+    keys: &[&str],
+    content: &str,
+) -> WorldEntry {
+    let mut entry = WorldEntry::new_default(book, uid, 1_767_000_000_000);
+    entry.entry_key = uid.to_string();
+    entry.comment = comment.to_string();
+    entry.keys = keys.iter().map(|s| (*s).to_string()).collect();
+    entry.content = content.to_string();
+    entry.constant = false;
+    entry.disabled = false;
+    entry
+}
+
+async fn run_semantics_audit(real_local_embeddings: bool) -> Result<SemanticsAuditReport, String> {
+    let harness = build_semantics_audit_harness(real_local_embeddings)?;
+    let mut checks = Vec::<SemanticsAuditCheckResult>::new();
+
+    // -------------------------------------------------------------------------
+    // Check 1: SillyTavern native `selective` secondary-key gate (missing vs present)
+    //          verified through BOTH WorldCompilerService & ContextCompilerService.
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_selective_skills";
+        let mut lockpick = make_audit_entry(
+            book,
+            1,
+            "盗贼开锁术",
+            &["开锁术"],
+            "只有职业盗贼才能使用万能撬锁工具施展开锁术，且消耗 2 点法力「SELECTIVE_LOCKPICK_SECRET」。",
+        );
+        lockpick.selective = true;
+        lockpick.selective_logic = SelectiveLogic::AndAny;
+        lockpick.secondary_keys = vec!["盗贼".to_string()];
+
+        let decoy = make_audit_entry(
+            book,
+            2,
+            "王室秘库守卫",
+            &["王室秘库"],
+            "王室秘库由重甲近卫轮班看守。",
+        );
+
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![lockpick, decoy], WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit seed selective book failed: {err}"))?;
+
+        let missing_input = "我拿出万能撬锁工具尝试施展开锁术打开王室秘库。";
+        let present_input = "作为熟练的盗贼，我施展开锁术破解王室秘库。";
+
+        let wc_missing = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: missing_input.to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("selective missing wc plan failed: {err}"))?;
+
+        let wc_present = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: present_input.to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("selective present wc plan failed: {err}"))?;
+
+        let cc_missing = harness
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                    "openai_max_context": 8192,
+                    "openai_max_tokens": 512
+                })),
+                inline_messages: Some(vec![json!({
+                    "name": "User",
+                    "is_user": true,
+                    "is_system": false,
+                    "mes": missing_input
+                })]),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                evaluate_ejs: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("selective missing context_compiler failed: {err}"))?;
+        let cc_present = harness
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                    "openai_max_context": 8192,
+                    "openai_max_tokens": 512
+                })),
+                inline_messages: Some(vec![json!({
+                    "name": "User",
+                    "is_user": true,
+                    "is_system": false,
+                    "mes": present_input
+                })]),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                evaluate_ejs: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("selective present context_compiler failed: {err}"))?;
+
+        let cc_missing_text = compiled_context_full_text(&cc_missing);
+        let cc_present_text = compiled_context_full_text(&cc_present);
+
+        let wc_blocked_ok = !wc_missing.brief.text.contains("SELECTIVE_LOCKPICK_SECRET")
+            && !wc_missing
+                .admitted_entry_keys
+                .contains(&(book.to_string(), 1));
+        let wc_admitted_ok = wc_present.brief.text.contains("SELECTIVE_LOCKPICK_SECRET")
+            && wc_present
+                .admitted_entry_keys
+                .contains(&(book.to_string(), 1));
+        let cc_blocked_ok = !cc_missing_text.contains("SELECTIVE_LOCKPICK_SECRET");
+        let cc_admitted_ok = cc_present_text.contains("SELECTIVE_LOCKPICK_SECRET");
+        let passed = wc_blocked_ok && wc_admitted_ok && cc_blocked_ok && cc_admitted_ok;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "selective_secondary_key_gate".to_string(),
+            name: "Selective Secondary-Key Gate (missing vs present)".to_string(),
+            passed,
+            detail: format!(
+                "WC(missing_blocked={wc_blocked_ok}, present_admitted={wc_admitted_ok}) | CC(missing_blocked={cc_blocked_ok}, present_admitted={cc_admitted_ok})"
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 2: `/第[一二三]道门/` regex key activation + broad `/.*/` quarantine
+    //          verified through BOTH WorldCompilerService & ContextCompilerService.
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_regex_dungeon";
+        let regex_door = make_audit_entry(
+            book,
+            1,
+            "三道封印门机关",
+            &["/第[一二三]道门/"],
+            "青铜密室的机关暗门需要逆时针旋转三圈才能解除封印「REGEX_DOOR_ACTIVATED」。",
+        );
+        let broad_regex = make_audit_entry(
+            book,
+            2,
+            "宽泛通配干扰项",
+            &["/.*/"],
+            "不应由通配正则自动激活的无关词条「BROAD_REGEX_NOISE」。",
+        );
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                book,
+                vec![regex_door, broad_regex],
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .map_err(|err| format!("semantics-audit seed regex book failed: {err}"))?;
+
+        let input = "我们穿过走廊来到第二道门前，仔细端详青铜锁芯。";
+        let wc_res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: input.to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("regex wc plan failed: {err}"))?;
+
+        let cc_res = harness
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                    "openai_max_context": 8192,
+                    "openai_max_tokens": 512
+                })),
+                inline_messages: Some(vec![json!({
+                    "name": "User",
+                    "is_user": true,
+                    "is_system": false,
+                    "mes": input
+                })]),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                evaluate_ejs: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("regex context_compiler failed: {err}"))?;
+        let cc_text = compiled_context_full_text(&cc_res);
+
+        let wc_regex_hit = wc_res.brief.text.contains("REGEX_DOOR_ACTIVATED")
+            && wc_res.admitted_entry_keys.contains(&(book.to_string(), 1));
+        let wc_broad_blocked = !wc_res.brief.text.contains("BROAD_REGEX_NOISE");
+        let cc_regex_hit = cc_text.contains("REGEX_DOOR_ACTIVATED");
+        let passed = wc_regex_hit && wc_broad_blocked && cc_regex_hit;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "regex_key_activation".to_string(),
+            name: "Regex Key /第[一二三]道门/ + /.*/ Quarantine".to_string(),
+            passed,
+            detail: format!(
+                "WC(regex_hit={wc_regex_hit}, broad_quarantined={wc_broad_blocked}) | CC(regex_hit={cc_regex_hit})"
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 3: Dynamic EJS `getvar('door_open')` true vs false via live QuickJS
+    //          TemplateSession (+ strict unevaluated branch block without runtime).
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_dynamic_ejs_temple";
+        let ejs_content = format!(
+            "<% if (getvar('door_open')) {{ %>银门已开启，可以通过。{}<% }} else {{ %>银门紧闭，禁止通过。{}<% }} %>",
+            "银门后方是通往月光圣殿的白玉阶梯，沿途铭刻着古代星图。".repeat(4),
+            "银门表面覆满寒霜与封印锁链，任何强行靠近者都会被斥退。".repeat(4),
+        );
+        let door_entry = make_audit_entry(book, 1, "银门状态", &["银门"], &ejs_content);
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![door_entry], WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit seed dynamic EJS book failed: {err}"))?;
+
+        let req = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+            user_input: "我们来到银门前，观察现在能否通过。".to_string(),
+            ..Default::default()
+        };
+
+        // 3a. Without runtime evaluator: strictly blocked with zero branch leak.
+        let wc_no_rt = harness
+            .world_compiler_service
+            .plan_world_context(&req, None)
+            .await
+            .map_err(|err| format!("dynamic EJS no-runtime plan failed: {err}"))?;
+        let no_rt_blocked_ok = !wc_no_rt.brief.text.contains("银门已开启")
+            && !wc_no_rt.brief.text.contains("银门紧闭")
+            && !wc_no_rt.brief.text.contains("<%")
+            && wc_no_rt.admitted_entry_keys.is_empty();
+
+        // 3b. Live QuickJS TemplateSession with `door_open = true`.
+        let mut open_vars = Map::new();
+        open_vars.insert("door_open".to_string(), Value::Bool(true));
+        let open_session = harness
+            .prompt_template_service
+            .begin_session(TemplateSessionInit {
+                evaluate_ejs: true,
+                mode: TemplateEvalMode::ReadOnlyPreview,
+                active_world_books: vec![book.to_string()],
+                local_variables: open_vars,
+                macro_engine: MacroEngine::default(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("begin live QuickJS session (door_open=true) failed: {err}"))?;
+        let open_evaluator = TemplateSessionRuntimeEvaluator {
+            session: &open_session,
+        };
+        let wc_open = harness
+            .world_compiler_service
+            .plan_world_context_with_evaluator(&req, None, Some(&open_evaluator))
+            .await
+            .map_err(|err| format!("dynamic EJS door_open=true plan failed: {err}"))?;
+        let wc_open_ok = wc_open.brief.text.contains("银门已开启，可以通过。")
+            && !wc_open.brief.text.contains("银门紧闭")
+            && !wc_open.brief.text.contains("<%");
+
+        // 3c. Live QuickJS TemplateSession with `door_open = false`.
+        let mut closed_vars = Map::new();
+        closed_vars.insert("door_open".to_string(), Value::Bool(false));
+        let closed_session = harness
+            .prompt_template_service
+            .begin_session(TemplateSessionInit {
+                evaluate_ejs: true,
+                mode: TemplateEvalMode::ReadOnlyPreview,
+                active_world_books: vec![book.to_string()],
+                local_variables: closed_vars,
+                macro_engine: MacroEngine::default(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("begin live QuickJS session (door_open=false) failed: {err}"))?;
+        let closed_evaluator = TemplateSessionRuntimeEvaluator {
+            session: &closed_session,
+        };
+        let wc_closed = harness
+            .world_compiler_service
+            .plan_world_context_with_evaluator(&req, None, Some(&closed_evaluator))
+            .await
+            .map_err(|err| format!("dynamic EJS door_open=false plan failed: {err}"))?;
+        let wc_closed_ok = wc_closed.brief.text.contains("银门紧闭，禁止通过。")
+            && !wc_closed.brief.text.contains("银门已开启")
+            && !wc_closed.brief.text.contains("<%");
+
+        // 3d. End-to-end ContextCompilerService live QuickJS check for true & false.
+        let cc_open = harness
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": "<% setvar('door_open', true) %>AuditSystem" }],
+                    "openai_max_context": 8192,
+                    "openai_max_tokens": 512
+                })),
+                inline_messages: Some(vec![json!({
+                    "name": "User",
+                    "is_user": true,
+                    "is_system": false,
+                    "mes": "我们来到银门前，观察现在能否通过。"
+                })]),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                evaluate_ejs: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("dynamic EJS context_compiler (true) failed: {err}"))?;
+        let cc_closed = harness
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": "<% setvar('door_open', false) %>AuditSystem" }],
+                    "openai_max_context": 8192,
+                    "openai_max_tokens": 512
+                })),
+                inline_messages: Some(vec![json!({
+                    "name": "User",
+                    "is_user": true,
+                    "is_system": false,
+                    "mes": "我们来到银门前，观察现在能否通过。"
+                })]),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                include_world_info: true,
+                evaluate_ejs: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("dynamic EJS context_compiler (false) failed: {err}"))?;
+
+        let cc_open_text = compiled_context_full_text(&cc_open);
+        let cc_closed_text = compiled_context_full_text(&cc_closed);
+        let cc_open_ok = cc_open_text.contains("银门已开启，可以通过。")
+            && !cc_open_text.contains("银门紧闭")
+            && !cc_open_text.contains("<%");
+        let cc_closed_ok = cc_closed_text.contains("银门紧闭，禁止通过。")
+            && !cc_closed_text.contains("银门已开启")
+            && !cc_closed_text.contains("<%");
+
+        let passed = no_rt_blocked_ok && wc_open_ok && wc_closed_ok && cc_open_ok && cc_closed_ok;
+        checks.push(SemanticsAuditCheckResult {
+            id: "dynamic_ejs_quickjs_door_open".to_string(),
+            name: "Dynamic EJS getvar('door_open') via Live QuickJS".to_string(),
+            passed,
+            detail: format!(
+                "WC(no_rt_blocked={no_rt_blocked_ok}, true={wc_open_ok}, false={wc_closed_ok}) | CC(true={cc_open_ok}, false={cc_closed_ok})"
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 4: Tiny 100-token remaining context cap (WorldCompilerService + ContextCompilerService)
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_tiny_budget";
+        let verbose_lore = format!(
+            "阿米娅是罗德岛公开领袖，掌握高阶源石技艺并佩戴十枚抑制戒指。{}",
+            "她在泰拉各地奔走协调医疗救援与矿石病研究，承担着沉重的责任与同伴的信任。".repeat(25)
+        );
+        let amiya = make_audit_entry(book, 1, "阿米娅", &["阿米娅"], &verbose_lore);
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![amiya], WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit seed tiny budget book failed: {err}"))?;
+
+        let wc_100 = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: "阿米娅今天在舰桥上有什么安排？".to_string(),
+                    token_budget: 0,
+                    available_context_tokens: Some(100),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("tiny budget 100 wc plan failed: {err}"))?;
+
+        let wc_0 = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: "阿米娅今天在舰桥上有什么安排？".to_string(),
+                    token_budget: 500,
+                    explicit_token_budget: Some(0),
+                    available_context_tokens: Some(100),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("tiny budget 0 wc plan failed: {err}"))?;
+
+        let wc_avail_0 = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: "阿米娅今天在舰桥上有什么安排？".to_string(),
+                    token_budget: 500,
+                    available_context_tokens: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("tiny budget avail-0 wc plan failed: {err}"))?;
+
+        let cc_100 = harness
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                    "openai_max_context": 220,
+                    "openai_max_tokens": 120
+                })),
+                inline_messages: Some(vec![json!({
+                    "name": "User",
+                    "is_user": true,
+                    "is_system": false,
+                    "mes": "阿米娅今天在舰桥上有什么安排？"
+                })]),
+                extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                world_info_hard_token_cap: Some(100),
+                include_world_info: true,
+                evaluate_ejs: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| format!("tiny budget 100 context_compiler failed: {err}"))?;
+
+        let wc_100_ok = wc_100.trace.effective_token_ceiling <= 100
+            && wc_100.brief.estimated_tokens <= 100
+            && wc_100.trace.brief_tokens <= 100;
+        let wc_0_explicit_ok = wc_0.trace.effective_token_ceiling == 0
+            && wc_0.trace.total_source_entries == 0
+            && wc_0.brief.estimated_tokens == 0
+            && wc_0.brief.text.is_empty()
+            && wc_0.admitted_entry_keys.is_empty();
+        let wc_0_avail_ok = wc_avail_0.trace.effective_token_ceiling == 0
+            && wc_avail_0.trace.total_source_entries == 0
+            && wc_avail_0.brief.estimated_tokens == 0
+            && wc_avail_0.brief.text.is_empty()
+            && wc_avail_0.admitted_entry_keys.is_empty();
+        let wc_0_ok = wc_0_explicit_ok && wc_0_avail_ok;
+        let cc_wi_tokens: usize = cc_100
+            .world_info
+            .static_constant_entries
+            .iter()
+            .chain(cc_100.world_info.ephemeral_dynamic_entries.iter())
+            .map(|e| e.tokens)
+            .sum();
+        let cc_100_ok = cc_wi_tokens <= 100;
+        let passed = wc_100_ok && wc_0_ok && cc_100_ok;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "tiny_100_token_budget_cap".to_string(),
+            name: "Tiny 100-Token Remaining Context Cap".to_string(),
+            passed,
+            detail: format!(
+                "WC100(ceiling={}, brief={} tok, ok={wc_100_ok}) | WC0(explicit_ok={wc_0_explicit_ok}, avail_ok={wc_0_avail_ok}, ok={wc_0_ok}) | CC100(wi_tok={cc_wi_tokens}, ok={cc_100_ok})",
+                wc_100.trace.effective_token_ceiling,
+                wc_100.brief.estimated_tokens,
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 5: Same-millisecond metadata + clearing `inclusion_group` IR cache invalidation
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_cache_invalidation";
+        let mut entry = make_audit_entry(
+            book,
+            1,
+            "旧标题：星辰法师",
+            &["旧关键词"],
+            "掌握星轨推演与秘银结界术的宫廷大法师。",
+        );
+        entry.inclusion_group = "mage_group".to_string();
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![entry.clone()], WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit seed cache book failed: {err}"))?;
+
+        let first = harness
+            .world_compiler_service
+            .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+            .await
+            .map_err(|err| format!("cache audit initial compile failed: {err}"))?;
+        let compiled_rec = harness
+            .world_compiler_repo
+            .list_compiled_entries(&[book.to_string()])
+            .await
+            .map_err(|err| format!("cache audit list_compiled_entries failed: {err}"))?
+            .pop()
+            .ok_or_else(|| "cache audit missing compiled entry".to_string())?;
+        let compiled_at_ms = compiled_rec.compiled_at_ms;
+
+        // Mutate comment, keys, and CLEAR inclusion_group while preserving identical content &
+        // pinning `updated_at_ms == compiled_at_ms` directly in the isolated temp SQLite DB.
+        entry.comment = "新标题：白塔贤者".to_string();
+        entry.keys = vec!["白塔贤者".to_string()];
+        entry.inclusion_group.clear();
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![entry], WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit update cache book failed: {err}"))?;
+        {
+            let conn = rusqlite::Connection::open(&harness.snap_db_path).map_err(|err| {
+                format!("open isolated audit sqlite for same-ms pin failed: {err}")
+            })?;
+            conn.execute(
+                "UPDATE world_entries SET updated_at_ms = ?1 WHERE book_name = ?2 AND uid = 1",
+                rusqlite::params![compiled_at_ms, book],
+            )
+            .map_err(|err| format!("pin same-ms updated_at_ms failed: {err}"))?;
+        }
+
+        let second = harness
+            .world_compiler_service
+            .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+            .await
+            .map_err(|err| format!("cache audit same-ms recompile failed: {err}"))?;
+        let updated_units = harness
+            .world_compiler_repo
+            .list_compiled_units(&[book.to_string()])
+            .await
+            .map_err(|err| format!("cache audit list_compiled_units failed: {err}"))?;
+        let third = harness
+            .world_compiler_service
+            .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+            .await
+            .map_err(|err| format!("cache audit warm recompile failed: {err}"))?;
+
+        let invalidated_ok = first.entries_compiled_local == 1
+            && second.entries_skipped_cached == 0
+            && second.entries_compiled_local == 1
+            && updated_units.first().is_some_and(|u| {
+                u.title.contains("新标题：白塔贤者") && u.exclusive_group.is_empty()
+            });
+        let warm_hit_ok = third.entries_skipped_cached == 1 && third.entries_compiled_local == 0;
+        let passed = invalidated_ok && warm_hit_ok;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "same_ms_cache_invalidation".to_string(),
+            name: "Same-ms Metadata & Clear inclusion_group Cache Invalidation".to_string(),
+            passed,
+            detail: format!(
+                "invalidated_on_same_ms={invalidated_ok} (2nd skipped={}, compiled={}) | warm_cache_hit={warm_hit_ok} (3rd skipped={})",
+                second.entries_skipped_cached,
+                second.entries_compiled_local,
+                third.entries_skipped_cached,
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 6: Long-history joint budget (2,048/20t & 8,192/80t) via real SQLite
+    //          + WorldCompilerService + ContextCompilerService (CompilerLocal)
+    //          + live QuickJS TemplateSession — no WI starvation, no window overflow.
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_long_history_joint_budget";
+        let gate_entry = make_audit_entry(
+            book,
+            1,
+            "银门密令",
+            &["银门"],
+            "银门开启的唯一口令是紫藤花。",
+        );
+        harness
+            .world_info_repo
+            .replace_book_entries(book, vec![gate_entry], WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit seed long-history book failed: {err}"))?;
+
+        let final_user_msg = "查看银门。";
+        let windows = [(2_048usize, 256usize, 20usize, 2usize), (8_192, 512, 80, 2)];
+        let mut all_windows_ok = true;
+        let mut window_summaries = Vec::<String>::with_capacity(windows.len());
+
+        for (context_limit, response_tokens, turns, filler_repeats) in windows {
+            let (messages, raw_history_tokens) =
+                build_audit_long_history_messages(turns, filler_repeats, final_user_msg);
+            let compiled = harness
+                .context_compiler_service
+                .compile_chat_context(CompileChatContextInput {
+                    inline_preset: Some(json!({
+                        "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                        "openai_max_context": context_limit,
+                        "openai_max_tokens": response_tokens
+                    })),
+                    inline_messages: Some(messages),
+                    extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+                    include_world_info: true,
+                    evaluate_ejs: true,
+                    max_context: Some(context_limit),
+                    max_response_tokens: Some(response_tokens),
+                    world_info_budget_pct: Some(0.25),
+                    world_info_hard_token_cap: Some(2_048),
+                    world_info_compiler_mode: Some(WorldInfoCompilerMode::CompilerLocal),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| {
+                    format!(
+                        "long-history joint budget ({context_limit}/{turns}t) compile failed: {err}"
+                    )
+                })?;
+
+            let full_text = compiled_context_full_text(&compiled);
+            let history_text = compiled_context_segment_text(
+                &compiled,
+                compiled.static_prefix_end_index..compiled.history_end_index,
+            );
+            let tail_text = compiled_context_segment_text(
+                &compiled,
+                compiled.history_end_index..compiled.messages.len(),
+            );
+
+            let raw_exceeds_window = raw_history_tokens > context_limit;
+            let has_wisteria = tail_text.contains("<scene_brief>") && full_text.contains("紫藤花");
+            let has_latest_turn =
+                history_text.contains(final_user_msg) && full_text.contains(final_user_msg);
+            let oldest_trimmed = !history_text.contains("回合 #1 ");
+            let prompt_plus_resp = compiled
+                .provenance
+                .total_tokens
+                .saturating_add(compiled.context_limits.response);
+            let within_limit = compiled.context_limits.context == context_limit
+                && compiled.context_limits.response == response_tokens
+                && prompt_plus_resp <= compiled.context_limits.context;
+            let window_ok = raw_exceeds_window
+                && has_wisteria
+                && has_latest_turn
+                && oldest_trimmed
+                && within_limit;
+            all_windows_ok &= window_ok;
+
+            window_summaries.push(format!(
+                "{context_limit}/{turns}t(raw={raw_history_tokens}, prompt+resp={prompt_plus_resp}/{context_limit}, wisteria={has_wisteria}, latest={has_latest_turn}, trimmed={oldest_trimmed}, ok={window_ok})"
+            ));
+        }
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "long_history_joint_budget_no_starvation".to_string(),
+            name: "Long-History Joint Budget (2K/20t & 8K/80t)".to_string(),
+            passed: all_windows_ok,
+            detail: window_summaries.join(" | "),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 7: Functional blue-light rule without `[强调]` title prefix across
+    //          BOTH Character and Global scopes — must land in `<mandatory_constraints>`.
+    // -------------------------------------------------------------------------
+    {
+        let scope_cases = [
+            (
+                "Character",
+                WorldBookScope::Character,
+                "audit_functional_blue_light_character",
+            ),
+            (
+                "Global",
+                WorldBookScope::Global,
+                "audit_functional_blue_light_global",
+            ),
+        ];
+        let mut all_scopes_ok = true;
+        let mut scope_summaries = Vec::<String>::with_capacity(scope_cases.len());
+
+        for (label, scope, book) in scope_cases {
+            let mut rule_entry = make_audit_entry(
+                book,
+                1,
+                "旁白规则",
+                &[],
+                "每次回复必须以【旅行日志】开头，并使用第二人称。",
+            );
+            rule_entry.constant = true;
+
+            harness
+                .world_info_repo
+                .replace_book_entries(book, vec![rule_entry], WorldBookReplaceMode::Upsert)
+                .await
+                .map_err(|err| {
+                    format!("semantics-audit seed functional blue-light ({label}) failed: {err}")
+                })?;
+
+            let compiled = harness
+                .context_compiler_service
+                .compile_chat_context(CompileChatContextInput {
+                    inline_preset: Some(json!({
+                        "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                        "openai_max_context": 8192,
+                        "openai_max_tokens": 512
+                    })),
+                    inline_messages: Some(vec![json!({
+                        "name": "User",
+                        "is_user": true,
+                        "is_system": false,
+                        "mes": "继续沿着林间小路前行，观察前方营地的动静。"
+                    })]),
+                    extra_world_books: vec![(scope, book.to_string())],
+                    include_world_info: true,
+                    evaluate_ejs: true,
+                    max_context: Some(8192),
+                    max_response_tokens: Some(512),
+                    world_info_compiler_mode: Some(WorldInfoCompilerMode::CompilerLocal),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| {
+                    format!("functional blue-light ({label}) context_compiler failed: {err}")
+                })?;
+
+            let full_text = compiled_context_full_text(&compiled);
+            let mandatory_block = extract_xml_tag_block(&full_text, "mandatory_constraints");
+            let has_mandatory_tag = mandatory_block.is_some();
+            let has_travel_log_in_mandatory =
+                mandatory_block.is_some_and(|block| block.contains("【旅行日志】"));
+            let scope_ok = has_mandatory_tag && has_travel_log_in_mandatory;
+            all_scopes_ok &= scope_ok;
+
+            scope_summaries.push(format!(
+                "{label}(mandatory_tag={has_mandatory_tag}, has_travel_log={has_travel_log_in_mandatory}, ok={scope_ok})"
+            ));
+        }
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "functional_blue_light_naming_and_scope_parity".to_string(),
+            name: "Functional Blue-Light Naming & Scope Parity".to_string(),
+            passed: all_scopes_ok,
+            detail: scope_summaries.join(" | "),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 8: Native `use_probability=true, probability=0` suppression &
+    //          Pass-0 constant blue-light `delay=10` immunity vs green-light
+    //          `delay=10` blocking — CompilerLocal vs Legacy (Classic) parity.
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_prob_zero_and_delay_parity";
+
+        let mut prob_zero_green = make_audit_entry(
+            book,
+            1,
+            "零概率绿灯陷阱",
+            &["银门"],
+            "银门零概率隐藏分支：PROB_ZERO_SHOULD_NOT_INJECT。",
+        );
+        prob_zero_green.use_probability = true;
+        prob_zero_green.probability = 0;
+
+        let mut delayed_blue = make_audit_entry(
+            book,
+            2,
+            "银门常驻铭文",
+            &[],
+            "银门常驻蓝灯铭文：DELAYED_BLUE_LIGHT_PASS0。",
+        );
+        delayed_blue.constant = true;
+        delayed_blue.delay = Some(10);
+
+        let mut delayed_green = make_audit_entry(
+            book,
+            3,
+            "延迟绿灯条目",
+            &["银门"],
+            "银门十回合后才解锁的秘密：DELAYED_GREEN_BLOCKED。",
+        );
+        delayed_green.delay = Some(10);
+
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                book,
+                vec![prob_zero_green, delayed_blue, delayed_green],
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .map_err(|err| format!("semantics-audit seed prob/delay book failed: {err}"))?;
+
+        let make_input = |mode: WorldInfoCompilerMode| CompileChatContextInput {
+            inline_preset: Some(json!({
+                "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+                "openai_max_context": 8192,
+                "openai_max_tokens": 512
+            })),
+            inline_messages: Some(vec![json!({
+                "name": "User",
+                "is_user": true,
+                "is_system": false,
+                "mes": "查看银门。"
+            })]),
+            extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+            include_world_info: true,
+            evaluate_ejs: true,
+            max_context: Some(8192),
+            max_response_tokens: Some(512),
+            world_info_compiler_mode: Some(mode),
+            ..Default::default()
+        };
+
+        let compiler_res = harness
+            .context_compiler_service
+            .compile_chat_context(make_input(WorldInfoCompilerMode::CompilerLocal))
+            .await
+            .map_err(|err| format!("prob/delay parity CompilerLocal compile failed: {err}"))?;
+        let legacy_res = harness
+            .context_compiler_service
+            .compile_chat_context(make_input(WorldInfoCompilerMode::Legacy))
+            .await
+            .map_err(|err| format!("prob/delay parity Legacy compile failed: {err}"))?;
+
+        let compiler_text = compiled_context_full_text(&compiler_res);
+        let legacy_text = compiled_context_full_text(&legacy_res);
+
+        let compiler_prob_zero_blocked = !compiler_text.contains("PROB_ZERO_SHOULD_NOT_INJECT");
+        let compiler_delayed_green_blocked = !compiler_text.contains("DELAYED_GREEN_BLOCKED");
+        let compiler_delayed_blue_present = compiler_text.contains("DELAYED_BLUE_LIGHT_PASS0");
+
+        let legacy_prob_zero_blocked = !legacy_text.contains("PROB_ZERO_SHOULD_NOT_INJECT");
+        let legacy_delayed_green_blocked = !legacy_text.contains("DELAYED_GREEN_BLOCKED");
+        let legacy_delayed_blue_present = legacy_text.contains("DELAYED_BLUE_LIGHT_PASS0");
+
+        let compiler_ok = compiler_prob_zero_blocked
+            && compiler_delayed_green_blocked
+            && compiler_delayed_blue_present;
+        let legacy_ok =
+            legacy_prob_zero_blocked && legacy_delayed_green_blocked && legacy_delayed_blue_present;
+        let passed = compiler_ok && legacy_ok;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "native_probability_zero_and_constant_delay_parity".to_string(),
+            name: "Native Probability=0 & Constant Delay Pass-0 Parity".to_string(),
+            passed,
+            detail: format!(
+                "CompilerLocal(prob0_blocked={compiler_prob_zero_blocked}, green_delay_blocked={compiler_delayed_green_blocked}, blue_delay_pass0={compiler_delayed_blue_present}) | Legacy(prob0_blocked={legacy_prob_zero_blocked}, green_delay_blocked={legacy_delayed_green_blocked}, blue_delay_pass0={legacy_delayed_blue_present})"
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 9: Automatic unit-level dense vector indexing (`wi_units:{book}`),
+    //          tail-unit semantic recall on 3,500+ char unsectioned & sectioned
+    //          entries (ZERO keyword/FTS overlap), and metadata-only hash invalidation.
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_unit_auto_embed_tail";
+        let unsectioned_filler = "港口北岸潮汐石阶与铁钟哨站每逢秋冬交替便由老匠人逐段检修油漆与铜铆钉，沿途商船水手会在石堤旁清点绳缆、锚链、帆布与木桶补给。".repeat(60);
+        let unsectioned_content = format!(
+            "{unsectioned_filler}\n\n石台底盘阴面刻有一道冰凉银色古符，载明逆转沙漏即可唤醒秘匣（TAIL_UNSECTIONED_SIGIL_907）。"
+        );
+        let sectioned_filler = "外廊花岗石柱与黄铜油灯每旬擦拭一次，值守学徒按时登记灯油消耗、换班名册与木梯修缮记录，沿街行人常于清晨听见塔顶铜钟报时。".repeat(20);
+        let sectioned_content = format!(
+            "## 一、外廊石柱\n{sectioned_filler}\n\n## 二、油灯维护\n{sectioned_filler}\n\n## 三、铜钟规制\n{sectioned_filler}\n\n## 四、幽室玄锁\n青铜秘匣唯独向低声诵咏「霜月照临」并出示黑曜环印者敞开（TAIL_SECTIONED_PASS_412）。"
+        );
+
+        assert!(
+            unsectioned_content.chars().count() >= 3_500
+                && sectioned_content.chars().count() >= 3_500
+        );
+
+        let mut unsec_entry = make_audit_entry(
+            book,
+            1,
+            "北岸石堤杂记",
+            &["不触发未分段键"],
+            &unsectioned_content,
+        );
+        let sec_entry = make_audit_entry(
+            book,
+            2,
+            "外廊维护规程",
+            &["不触发分段键"],
+            &sectioned_content,
+        );
+
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                book,
+                vec![unsec_entry.clone(), sec_entry.clone()],
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .map_err(|err| format!("semantics-audit seed check 9 failed: {err}"))?;
+
+        // NO manual sync_book_vectors — automatic unit indexing must fire during planning!
+        let unsec_query = "星尘祭坛的隐藏铭文写了什么？";
+        let unsec_res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: unsec_query.to_string(),
+                    auto_vector_index_enabled: true,
+                    vector_top_k: 32,
+                    vector_min_score: 0.35,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("check 9 unsectioned tail recall failed: {err}"))?;
+
+        let sec_query = "深渊书库隐门密语如何触发？";
+        let sec_res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: sec_query.to_string(),
+                    auto_vector_index_enabled: true,
+                    vector_top_k: 32,
+                    vector_min_score: 0.35,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("check 9 sectioned tail recall failed: {err}"))?;
+
+        let unit_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::default())
+            .scope(&unit_vector_collection_id(book));
+        let mut hashes_before = harness
+            .wi_vector_repo
+            .list_hashes(&unit_scope)
+            .await
+            .map_err(|err| format!("check 9 list_hashes before failed: {err}"))?;
+        hashes_before.sort_unstable();
+
+        // Edit ONLY comment + keys on Entry 1 (content byte-identical, keeping Entry 2 intact)
+        // and verify unit vector hash invalidation cleanly replaces Entry 1's hashes.
+        unsec_entry.comment = "北岸石堤补档·已修订".to_string();
+        unsec_entry.keys = vec!["修订后不触发键".to_string()];
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                book,
+                vec![unsec_entry, sec_entry],
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .map_err(|err| format!("check 9 metadata-only update failed: {err}"))?;
+
+        let after_edit_res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: unsec_query.to_string(),
+                    auto_vector_index_enabled: true,
+                    vector_top_k: 32,
+                    vector_min_score: 0.35,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("check 9 post-edit recall failed: {err}"))?;
+
+        let mut hashes_after = harness
+            .wi_vector_repo
+            .list_hashes(&unit_scope)
+            .await
+            .map_err(|err| format!("check 9 list_hashes after failed: {err}"))?;
+        hashes_after.sort_unstable();
+
+        let auto_indexed_ok = !hashes_before.is_empty();
+        let unsec_tail_ok = unsec_res.trace.unit_vector_hits_count > 0
+            && unsec_res.brief.text.contains("TAIL_UNSECTIONED_SIGIL_907");
+        let sec_tail_ok = sec_res.trace.unit_vector_hits_count > 0
+            && sec_res.brief.text.contains("TAIL_SECTIONED_PASS_412");
+        let hash_invalidated_ok = hashes_before != hashes_after
+            && hashes_after.len() == hashes_before.len()
+            && after_edit_res
+                .brief
+                .text
+                .contains("TAIL_UNSECTIONED_SIGIL_907");
+        let passed = auto_indexed_ok && unsec_tail_ok && sec_tail_ok && hash_invalidated_ok;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "unit_auto_embedding_and_tail_recall".to_string(),
+            name: "Auto Unit-Vector Tail Recall & Metadata Hash Invalidation".to_string(),
+            passed,
+            detail: format!(
+                "auto_indexed={} (units={}) | unsec_tail={unsec_tail_ok} (vec_hits={}) | sec_tail={sec_tail_ok} (vec_hits={}) | meta_hash_invalidated={hash_invalidated_ok}",
+                auto_indexed_ok,
+                hashes_before.len(),
+                unsec_res.trace.unit_vector_hits_count,
+                sec_res.trace.unit_vector_hits_count,
+            ),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 10: Stepped post-filter expansion (`32 -> 96`) recovers rank-33
+    //           valid entry buried under 32 `use_probability=true, probability=0` distractors.
+    // -------------------------------------------------------------------------
+    {
+        let book = "audit_stepped_expansion_32";
+        let mut entries = Vec::<WorldEntry>::with_capacity(33);
+        for uid in 1..=32_i64 {
+            let mut distractor = make_audit_entry(
+                book,
+                uid,
+                &format!("翡翠星门干扰档案#{uid}"),
+                &[&format!("绝不触发干扰键_{uid}")],
+                &format!(
+                    "翡翠星门校准密钥 翡翠星门校准密钥 干扰档案编号#{uid}：DISTRACTOR_PROB_ZERO_LEAK_{uid}。"
+                ),
+            );
+            distractor.use_probability = true;
+            distractor.probability = 0;
+            entries.push(distractor);
+        }
+
+        let mut valid_rank33 = make_audit_entry(
+            book,
+            33,
+            "北岸观测台调谐记录",
+            &["绝不触发有效键_33"],
+            "翠玉门扉调谐凭证：星港北岸观测台底层保存着一组石质调谐凭证，需按春分潮汐表依次旋转三枚铜环，方可解开暗礁通道封锁（RANK33_VALID_RECOVERED_777）。",
+        );
+        valid_rank33.use_probability = true;
+        valid_rank33.probability = 100;
+        entries.push(valid_rank33);
+
+        harness
+            .world_info_repo
+            .replace_book_entries(book, entries, WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("semantics-audit seed check 10 failed: {err}"))?;
+
+        let query = "翡翠星门校准密钥";
+        let res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                    user_input: query.to_string(),
+                    auto_vector_index_enabled: true,
+                    vector_top_k: 32,
+                    vector_min_score: 0.35,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("check 10 stepped expansion plan failed: {err}"))?;
+
+        // Verify via direct Redb top-32 query that all 32 raw top hits were indeed the prob=0 distractors
+        // (proving stepped post-filter expansion beyond top_k=32 was required to recover uid=33).
+        let unit_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::default())
+            .scope(&unit_vector_collection_id(book));
+        let raw_query_vec = harness
+            .embedding_service
+            .embed_local(
+                LocalEmbeddingModel::default(),
+                vec![query.to_string()],
+                true,
+            )
+            .await
+            .map_err(|err| format!("check 10 embed query failed: {err}"))?
+            .pop()
+            .unwrap_or_default();
+        let raw_top32 = harness
+            .wi_vector_repo
+            .query(&unit_scope, raw_query_vec, 32)
+            .await
+            .map_err(|err| format!("check 10 raw top32 query failed: {err}"))?;
+        let raw_top32_missed_rank33 =
+            raw_top32.len() == 32 && raw_top32.iter().all(|m| m.metadata.index != 33);
+
+        let all_distractors_excluded = !res.brief.text.contains("DISTRACTOR_PROB_ZERO_LEAK_")
+            && res.admitted_entry_keys.iter().all(|(_, uid)| *uid == 33);
+        let rank33_recovered = res.brief.text.contains("RANK33_VALID_RECOVERED_777")
+            && res.admitted_entry_keys.contains(&(book.to_string(), 33))
+            && res.trace.unit_vector_hits_count >= 1;
+        let passed = raw_top32_missed_rank33 && all_distractors_excluded && rank33_recovered;
+
+        checks.push(SemanticsAuditCheckResult {
+            id: "stepped_post_filter_expansion_32_distractors".to_string(),
+            name: "Stepped Post-Filter Expansion Past 32 Prob=0 Distractors".to_string(),
+            passed,
+            detail: format!(
+                "raw_top32_buried_rank33={raw_top32_missed_rank33} | distractors_excluded={all_distractors_excluded} | rank33_recovered={rank33_recovered} (unit_vec_hits={})",
+                res.trace.unit_vector_hits_count,
+            ),
+        });
+    }
+
+    // Check 11: Unified `LocalEmbeddingModel` (`HarrierOss270M`) + Non-Blocking Chat Sync
+    checks.push(Box::pin(audit_check_11_unified_harrier_model(&harness)).await?);
+
+    // Check 12: Adaptive Agent 4-Hop Chain & Zero-Call Simple Turn
+    let (check12, multihop_ctx) =
+        Box::pin(audit_check_12_adaptive_agent_multihop(&harness)).await?;
+    checks.push(check12);
+
+    // Check 13: Adaptive Zero-Call Sufficiency Gate + Zero-Hit Semantic Rescue
+    checks.push(Box::pin(audit_check_13_zero_call_and_zero_hit_rescue(&harness)).await?);
+
+    // Check 14: Non-Blocking Background Vector Sync (<150ms Turn 1 -> Turn 2 Vector Hit)
+    checks.push(Box::pin(audit_check_14_non_blocking_bg_vector_sync()).await?);
+
+    // Check 15: Agent KV-Prefix Cache Byte-Stability + Token/Timeout Budget Caps
+    checks.push(
+        Box::pin(audit_check_15_kv_prefix_cache_and_budget_cap(
+            &harness,
+            &multihop_ctx,
+        ))
+        .await?,
+    );
+
+    // Check 16: Format-Agnostic Dependency Detection (5 formats) + Short-Reaction Gate (6 inputs)
+    checks.push(
+        Box::pin(audit_check_16_format_agnostic_dependency_and_short_reaction_gate(&harness))
+            .await?,
+    );
+
+    // Check 17: Bracketless 4-Hop Chain through FULL ContextCompilerService::compile_chat_context
+    checks.push(Box::pin(audit_check_17_chat_path_context_compiler_multihop_parity()).await?);
+
+    let total_count = checks.len();
+    let passed_count = checks.iter().filter(|c| c.passed).count();
+    let all_passed = passed_count == total_count;
+
+    Ok(SemanticsAuditReport {
+        passed_count,
+        total_count,
+        all_passed,
+        checks,
+    })
+}
+
+struct DeterministicMultiHopMockAgent {
+    u_dagger: String,
+    u_ritual: String,
+    u_bloodline: String,
+    u_check: String,
+    u_tavern: String,
+    call_count: AtomicUsize,
+}
+
+#[async_trait]
+impl WorldCompilerLlmClient for DeterministicMultiHopMockAgent {
+    async fn complete(
+        &self,
+        request: CompilerLlmRequest,
+    ) -> Result<CompilerLlmResponse, ApplicationError> {
+        self.call_count.fetch_add(1, Ordering::SeqCst);
+        let followup_joined: String = request
+            .followup_messages
+            .iter()
+            .map(|(_, content)| content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = &request.user_prompt;
+        let text = if prompt.contains("旧港口酒馆") {
+            json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [self.u_tavern],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [],
+                "lookup_queries": [],
+                "synthesized_craft_and_rules": null
+            })
+            .to_string()
+        } else if request.followup_messages.is_empty() {
+            json!({
+                "action": "tool_call",
+                "read_unit_context": [self.u_dagger],
+                "search_units": ["月蚀仪式"]
+            })
+            .to_string()
+        } else if !followup_joined.contains("[FINAL STEP]")
+            && !followup_joined.contains(&self.u_bloodline)
+        {
+            json!({
+                "action": "tool_call",
+                "read_unit_context": [self.u_ritual],
+                "search_units": ["赤月血脉", "血脉觉醒检定"]
+            })
+            .to_string()
+        } else {
+            json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [self.u_dagger, self.u_ritual, self.u_bloodline],
+                "selected_characters": [],
+                "selected_skills": [self.u_check],
+                "selected_references": [],
+                "need_verbatim_spans": [self.u_dagger, self.u_ritual, self.u_bloodline, self.u_check],
+                "lookup_queries": [],
+                "synthesized_craft_and_rules": null
+            })
+            .to_string()
+        };
+
+        Ok(CompilerLlmResponse {
+            text,
+            prompt_tokens: 180,
+            completion_tokens: 60,
+        })
+    }
+}
+
+struct LateBoundWorldCompilerLlmClient {
+    inner: OnceLock<Arc<dyn WorldCompilerLlmClient>>,
+}
+
+impl LateBoundWorldCompilerLlmClient {
+    fn new() -> Self {
+        Self {
+            inner: OnceLock::new(),
+        }
+    }
+
+    fn bind(&self, client: Arc<dyn WorldCompilerLlmClient>) {
+        let _ = self.inner.set(client);
+    }
+}
+
+#[async_trait]
+impl WorldCompilerLlmClient for LateBoundWorldCompilerLlmClient {
+    async fn complete(
+        &self,
+        request: CompilerLlmRequest,
+    ) -> Result<CompilerLlmResponse, ApplicationError> {
+        let client = self.inner.get().ok_or_else(|| {
+            ApplicationError::InternalError(
+                "LateBoundWorldCompilerLlmClient called before bind()".to_string(),
+            )
+        })?;
+        client.complete(request).await
+    }
+}
+
+struct DelayedDocLocalEmbeddingRepo {
+    delay: Duration,
+    doc_calls_completed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl LocalEmbeddingRepository for DelayedDocLocalEmbeddingRepo {
+    async fn embed(&self, request: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+        let is_query = request.is_query;
+        if !is_query {
+            tokio::time::sleep(self.delay).await;
+        }
+        let out = SemanticFeatureLocalEmbeddingRepo.embed(request).await?;
+        if !is_query {
+            self.doc_calls_completed.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(out)
+    }
+}
+
+struct CountingGuardLlm(AtomicUsize);
+
+#[async_trait]
+impl WorldCompilerLlmClient for CountingGuardLlm {
+    async fn complete(
+        &self,
+        _request: CompilerLlmRequest,
+    ) -> Result<CompilerLlmResponse, ApplicationError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(CompilerLlmResponse {
+            text: r#"{"action":"finish","selected_world_facts":[]}"#.to_string(),
+            prompt_tokens: 100,
+            completion_tokens: 20,
+        })
+    }
+}
+
+async fn resolve_multihop_compiled_unit_ids(
+    world_compiler_repo: &dyn WorldCompilerRepository,
+    book_name: &str,
+    label: &str,
+) -> Result<(String, String, String, String, String), String> {
+    let compiled_units = world_compiler_repo
+        .list_compiled_units(&[book_name.to_string()])
+        .await
+        .map_err(|err| format!("{label} list_compiled_units failed: {err}"))?;
+    let unit_id_for_uid = |target_uid: i64| -> Result<String, String> {
+        compiled_units
+            .iter()
+            .find(|u| u.uid == target_uid)
+            .map(|u| u.unit_id.clone())
+            .ok_or_else(|| format!("{label} missing compiled unit for uid={target_uid}"))
+    };
+    Ok((
+        unit_id_for_uid(1)?,
+        unit_id_for_uid(2)?,
+        unit_id_for_uid(3)?,
+        unit_id_for_uid(4)?,
+        unit_id_for_uid(5)?,
+    ))
+}
+
+struct AuditMultiHopUnitIds {
+    book_name: String,
+    multihop_user_input: String,
+    u_dagger: String,
+    u_ritual: String,
+    u_bloodline: String,
+    u_check: String,
+}
+
+async fn audit_check_11_unified_harrier_model(
+    harness: &SemanticsAuditHarness,
+) -> Result<SemanticsAuditCheckResult, String> {
+    let book = "audit_unified_harrier_model";
+    let harrier_entry = make_audit_entry(
+        book,
+        1,
+        "海岬瞭望塔规程",
+        &["绝不匹配关键字_harrier"],
+        "海岬白塔逢风暴点亮双色航灯，警示帆船绕行暗礁（HARRIER_UNIFIED_SIGNAL_808）。",
+    );
+    harness
+        .world_info_repo
+        .replace_book_entries(book, vec![harrier_entry], WorldBookReplaceMode::Upsert)
+        .await
+        .map_err(|err| format!("semantics-audit seed check 11 failed: {err}"))?;
+
+    let harrier_settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_local".to_string()),
+            local_embedding_model: LocalEmbeddingModel::HarrierOss270M.id().to_string(),
+            auto_vector_index_enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    harness
+        .settings_repository
+        .save_tauritavern_settings(&harrier_settings)
+        .await
+        .map_err(|err| format!("check 11 save_tauritavern_settings failed: {err}"))?;
+
+    let make_harrier_input = || CompileChatContextInput {
+        inline_preset: Some(json!({
+            "prompts": [{ "identifier": "main", "content": "AuditSystem" }],
+            "openai_max_context": 8192,
+            "openai_max_tokens": 512
+        })),
+        inline_messages: Some(vec![json!({
+            "name": "User",
+            "is_user": true,
+            "is_system": false,
+            "mes": "极光灯塔的禁航信号规则是什么？"
+        })]),
+        extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+        include_world_info: true,
+        evaluate_ejs: true,
+        // Leave `world_info_compiler_mode: None` so native plugin mode from
+        // `TauriTavernSettings.world_compiler.mode` is exercised end-to-end.
+        world_info_compiler_mode: None,
+        ..Default::default()
+    };
+
+    harness.embed_recorder.clear_calls();
+    // Turn 1: live chat path uses `sync_unit_vectors_inline: false`, queueing non-blocking
+    // Harrier background indexing instead of stalling chat TTFT.
+    let compiled_turn1 = harness
+        .context_compiler_service
+        .compile_chat_context(make_harrier_input())
+        .await
+        .map_err(|err| format!("check 11 turn 1 compile_chat_context failed: {err}"))?;
+    let turn1_diags = compiled_turn1
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .map(|t| t.diagnostics.as_slice())
+        .unwrap_or(&[]);
+    let turn1_bg_queued = turn1_diags.iter().any(|d| {
+        d.contains("embedding_model=microsoft/harrier-oss-v1-270m")
+            && d.contains(&format!("bg_vec_sync=[{book}]"))
+    });
+
+    let harrier_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::HarrierOss270M)
+        .scope(&unit_vector_collection_id(book));
+    let qwen_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::Qwen3Embedding06B)
+        .scope(&unit_vector_collection_id(book));
+
+    // Wait briefly for the background Harrier vector sync queued by Turn 1 to finish.
+    let mut harrier_hashes = Vec::new();
+    for _ in 0..60 {
+        harrier_hashes = harness
+            .wi_vector_repo
+            .list_hashes(&harrier_scope)
+            .await
+            .unwrap_or_default();
+        if !harrier_hashes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Turn 2: immediately recalls via Harrier unit-level vectors with zero Qwen calls.
+    let compiled_turn2 = harness
+        .context_compiler_service
+        .compile_chat_context(make_harrier_input())
+        .await
+        .map_err(|err| format!("check 11 turn 2 compile_chat_context failed: {err}"))?;
+
+    let calls = harness.embed_recorder.recorded_calls();
+    let full_text = compiled_context_full_text(&compiled_turn2);
+    let has_scene_brief_and_signal =
+        full_text.contains("<scene_brief>") && full_text.contains("HARRIER_UNIFIED_SIGNAL_808");
+    let has_doc_and_query_calls =
+        calls.iter().any(|c| !c.is_query) && calls.iter().any(|c| c.is_query);
+    let all_calls_harrier = !calls.is_empty()
+        && calls
+            .iter()
+            .all(|c| c.model == LocalEmbeddingModel::HarrierOss270M);
+
+    let qwen_hashes = harness
+        .wi_vector_repo
+        .list_hashes(&qwen_scope)
+        .await
+        .unwrap_or_default();
+    let scope_isolated_ok = !harrier_hashes.is_empty() && qwen_hashes.is_empty();
+
+    // Reset native settings cleanly after Check 11.
+    let _ = harness
+        .settings_repository
+        .save_tauritavern_settings(&TauriTavernSettings::default())
+        .await;
+
+    let passed = turn1_bg_queued
+        && has_scene_brief_and_signal
+        && has_doc_and_query_calls
+        && all_calls_harrier
+        && scope_isolated_ok;
+    Ok(SemanticsAuditCheckResult {
+        id: "unified_local_embedding_model_config".to_string(),
+        name: "Unified LocalEmbeddingModel (HarrierOss270M) + Non-Blocking Chat Sync".to_string(),
+        passed,
+        detail: format!(
+            "turn1_bg_queued={turn1_bg_queued} | turn2_brief_recalled={has_scene_brief_and_signal} | doc+query_calls={has_doc_and_query_calls} (n={}) | all_harrier={all_calls_harrier} | redb(harrier={}, qwen={})",
+            calls.len(),
+            harrier_hashes.len(),
+            qwen_hashes.len(),
+        ),
+    })
+}
+
+async fn audit_check_12_adaptive_agent_multihop(
+    harness: &SemanticsAuditHarness,
+) -> Result<(SemanticsAuditCheckResult, AuditMultiHopUnitIds), String> {
+    let multihop_fixture = build_multihop_rp_chain_fixture();
+    harness
+        .world_info_repo
+        .replace_book_entries(
+            &multihop_fixture.book_name,
+            multihop_fixture.entries.clone(),
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("semantics-audit seed check 12 failed: {err}"))?;
+
+    harness
+        .world_compiler_service
+        .compile_books(
+            std::slice::from_ref(&multihop_fixture.book_name),
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 12 compile_books failed: {err}"))?;
+
+    let (u_dagger_id, u_ritual_id, u_bloodline_id, u_check_id, u_tavern_id) =
+        resolve_multihop_compiled_unit_ids(
+            harness.world_compiler_repo.as_ref(),
+            &multihop_fixture.book_name,
+            "check 12",
+        )
+        .await?;
+
+    let mock_agent = DeterministicMultiHopMockAgent {
+        u_dagger: u_dagger_id.clone(),
+        u_ritual: u_ritual_id.clone(),
+        u_bloodline: u_bloodline_id.clone(),
+        u_check: u_check_id.clone(),
+        u_tavern: u_tavern_id,
+        call_count: AtomicUsize::new(0),
+    };
+
+    // (a) 1-shot Local mode: recalls Entry 1 (`滴血银匕`), misses Entry 4 (`2d6 + 意志 >= 9` / `红月狂化`).
+    let local_res = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(
+                    WorldBookScope::Character,
+                    multihop_fixture.book_name.clone(),
+                )],
+                user_input: multihop_fixture.multihop_user_input.clone(),
+                use_llm_reconstructor: false,
+                adaptive_retrieval_agent_enabled: false,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 12 local plan failed: {err}"))?;
+    let local_hits_hop1 = local_res.brief.text.contains("滴血银匕");
+    let local_misses_hop4 = !local_res.brief.text.contains("2d6 + 意志 >= 9")
+        && !local_res.brief.text.contains("红月狂化");
+
+    // (b) Adaptive Multi-Step Retrieval Agent (default max_steps = 3): discovers & injects all 4 hops.
+    let agent_res = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(
+                    WorldBookScope::Character,
+                    multihop_fixture.book_name.clone(),
+                )],
+                user_input: multihop_fixture.multihop_user_input.clone(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&mock_agent),
+        )
+        .await
+        .map_err(|err| format!("check 12 adaptive agent plan failed: {err}"))?;
+    let agent_telemetry_ok = agent_res.trace.agent_steps_used >= 2
+        && agent_res.trace.agent_tool_calls >= 2
+        && agent_res.trace.agent_units_discovered >= 2;
+    let agent_all_4_hops_ok = agent_res.brief.text.contains("HOP1_SILVER_DAGGER")
+        && agent_res.brief.text.contains("HOP2_ECLIPSE_RITUAL")
+        && agent_res.brief.text.contains("HOP3_CRIMSON_BLOODLINE")
+        && agent_res.brief.text.contains("2d6 + 意志 >= 9")
+        && agent_res.brief.text.contains("红月狂化");
+
+    // (c) Simple 1-hop tavern turn with same Agent config: True Zero-Call Sufficiency Gate
+    //     skips the Agent completely (`agent_steps_used == 0`, `agent_skipped_sufficient == true`,
+    //     `reconstructor_tokens == 0`, 0 LLM client invocations).
+    mock_agent.call_count.store(0, Ordering::SeqCst);
+    let simple_res = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(
+                    WorldBookScope::Character,
+                    multihop_fixture.book_name.clone(),
+                )],
+                user_input: multihop_fixture.simple_user_input.clone(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&mock_agent),
+        )
+        .await
+        .map_err(|err| format!("check 12 simple 1-hop agent plan failed: {err}"))?;
+    let simple_llm_calls = mock_agent.call_count.load(Ordering::SeqCst);
+    let simple_recon_tokens = simple_res
+        .trace
+        .reconstructor_prompt_tokens
+        .saturating_add(simple_res.trace.reconstructor_completion_tokens);
+    let simple_zero_call_ok = simple_llm_calls == 0
+        && simple_res.trace.agent_steps_used == 0
+        && simple_res.trace.agent_skipped_sufficient
+        && simple_res.trace.agent_tool_calls == 0
+        && simple_recon_tokens == 0
+        && simple_res
+            .brief
+            .text
+            .contains(multihop_fixture.simple_marker);
+
+    let passed = local_hits_hop1
+        && local_misses_hop4
+        && agent_telemetry_ok
+        && agent_all_4_hops_ok
+        && simple_zero_call_ok;
+    let result = SemanticsAuditCheckResult {
+        id: "adaptive_agent_multihop_rp_chain".to_string(),
+        name: "Adaptive Agent 4-Hop Chain & Zero-Call Simple Turn".to_string(),
+        passed,
+        detail: format!(
+            "local(hop1={local_hits_hop1}, misses_hop4={local_misses_hop4}) | agent(steps={}, tools={}, discovered={}, all4hops={agent_all_4_hops_ok}) | simple(llm_calls={simple_llm_calls}, steps={}, skipped={}, recon_tok={simple_recon_tokens}, ok={simple_zero_call_ok})",
+            agent_res.trace.agent_steps_used,
+            agent_res.trace.agent_tool_calls,
+            agent_res.trace.agent_units_discovered,
+            simple_res.trace.agent_steps_used,
+            simple_res.trace.agent_skipped_sufficient,
+        ),
+    };
+    let ctx = AuditMultiHopUnitIds {
+        book_name: multihop_fixture.book_name,
+        multihop_user_input: multihop_fixture.multihop_user_input,
+        u_dagger: u_dagger_id,
+        u_ritual: u_ritual_id,
+        u_bloodline: u_bloodline_id,
+        u_check: u_check_id,
+    };
+    Ok((result, ctx))
+}
+
+async fn audit_check_13_zero_call_and_zero_hit_rescue(
+    harness: &SemanticsAuditHarness,
+) -> Result<SemanticsAuditCheckResult, String> {
+    // Part A: Routine grounded 1-entry turn -> 0 LLM calls.
+    let routine_book = "audit_zero_call_routine";
+    let teashop_entry = make_audit_entry(
+        routine_book,
+        1,
+        "雾港老茶铺",
+        &["老茶铺", "姜茶"],
+        "【雾港老茶铺】雾港石桥北侧的木檐小茶铺，老板常年供应驱寒红糖姜茶，每壶售价 2 枚铜币（ROUTINE_TEASHOP_FACT_13A）。",
+    );
+    harness
+        .world_info_repo
+        .replace_book_entries(
+            routine_book,
+            vec![teashop_entry],
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("semantics-audit seed check 13A failed: {err}"))?;
+
+    let guard_llm = CountingGuardLlm(AtomicUsize::new(0));
+    let res_a = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, routine_book.to_string())],
+                user_input: "我走进雾港老茶铺，点了一壶热乎乎的姜茶。".to_string(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&guard_llm),
+        )
+        .await
+        .map_err(|err| format!("check 13A plan failed: {err}"))?;
+    let part_a_calls = guard_llm.0.load(Ordering::SeqCst);
+    let part_a_ok = part_a_calls == 0
+        && res_a.trace.agent_steps_used == 0
+        && res_a.trace.agent_skipped_sufficient
+        && res_a.trace.reconstructor_prompt_tokens == 0
+        && res_a.trace.reconstructor_completion_tokens == 0
+        && res_a.brief.text.contains("ROUTINE_TEASHOP_FACT_13A");
+
+    // Part B: Zero-keyword-overlap implicit query -> Zero-Hit Rescue wakes Agent.
+    let rescue_fixture = build_zero_keyword_blind_rescue_fixture();
+    harness
+        .world_info_repo
+        .replace_book_entries(
+            &rescue_fixture.book_name,
+            rescue_fixture.entries.clone(),
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("semantics-audit seed check 13B failed: {err}"))?;
+    harness
+        .world_compiler_service
+        .compile_books(
+            std::slice::from_ref(&rescue_fixture.book_name),
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 13B compile_books failed: {err}"))?;
+
+    let rescue_units = harness
+        .world_compiler_repo
+        .list_compiled_units(std::slice::from_ref(&rescue_fixture.book_name))
+        .await
+        .map_err(|err| format!("check 13B list_compiled_units failed: {err}"))?;
+    let target_unit_ids: Vec<String> = rescue_units
+        .iter()
+        .filter(|u| u.uid == rescue_fixture.target_uid)
+        .map(|u| u.unit_id.clone())
+        .collect();
+
+    let local_b = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, rescue_fixture.book_name.clone())],
+                user_input: "我想把黑币投入雨夜泉底许愿会有什么后果".to_string(),
+                use_llm_reconstructor: false,
+                adaptive_retrieval_agent_enabled: false,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 13B local plan failed: {err}"))?;
+    let local_b_zero_hits = !local_b.brief.text.contains(rescue_fixture.verbatim_marker)
+        && local_b.admitted_entry_keys.is_empty();
+
+    struct ZeroHitRescueMockAgent {
+        target_unit_ids: Vec<String>,
+    }
+    #[async_trait]
+    impl WorldCompilerLlmClient for ZeroHitRescueMockAgent {
+        async fn complete(
+            &self,
+            request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            let text = if request.followup_messages.is_empty() {
+                json!({
+                    "action": "tool_call",
+                    "read_unit_context": [],
+                    "search_units": ["黑蚀泉眼", "祈愿反噬"]
+                })
+                .to_string()
+            } else {
+                let obs: String = request
+                    .followup_messages
+                    .iter()
+                    .map(|(_, c)| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let discovered: Vec<String> = self
+                    .target_unit_ids
+                    .iter()
+                    .filter(|id| obs.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                json!({
+                    "action": "finish",
+                    "rejected_false_positives": [],
+                    "selected_world_facts": discovered,
+                    "selected_characters": [],
+                    "selected_skills": [],
+                    "selected_references": [],
+                    "need_verbatim_spans": discovered,
+                    "lookup_queries": [],
+                    "synthesized_craft_and_rules": null
+                })
+                .to_string()
+            };
+            Ok(CompilerLlmResponse {
+                text,
+                prompt_tokens: 160,
+                completion_tokens: 50,
+            })
+        }
+    }
+    let rescue_agent = ZeroHitRescueMockAgent { target_unit_ids };
+    let res_b = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, rescue_fixture.book_name.clone())],
+                user_input: "我想把黑币投入雨夜泉底许愿会有什么后果".to_string(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&rescue_agent),
+        )
+        .await
+        .map_err(|err| format!("check 13B rescue agent plan failed: {err}"))?;
+    let part_b_ok = local_b_zero_hits
+        && res_b.trace.agent_zero_hit_rescue
+        && res_b.trace.agent_steps_used >= 2
+        && res_b.trace.agent_tool_calls >= 1
+        && res_b.trace.agent_units_discovered >= 1
+        && res_b.brief.text.contains(rescue_fixture.verbatim_marker)
+        && res_b.brief.text.contains("2d6 + 冷静 >= 10")
+        && res_b.brief.text.contains("纯白银铃");
+
+    let passed = part_a_ok && part_b_ok;
+    Ok(SemanticsAuditCheckResult {
+        id: "adaptive_zero_call_and_zero_hit_rescue".to_string(),
+        name: "Zero-Call Sufficiency Gate & Zero-Hit Semantic Rescue".to_string(),
+        passed,
+        detail: format!(
+            "partA(calls={part_a_calls}, skipped={}, ok={part_a_ok}) | partB(local_zero={local_b_zero_hits}, rescue={}, steps={}, tools={}, discovered={}, ok={part_b_ok})",
+            res_a.trace.agent_skipped_sufficient,
+            res_b.trace.agent_zero_hit_rescue,
+            res_b.trace.agent_steps_used,
+            res_b.trace.agent_tool_calls,
+            res_b.trace.agent_units_discovered,
+        ),
+    })
+}
+
+async fn audit_check_14_non_blocking_bg_vector_sync() -> Result<SemanticsAuditCheckResult, String> {
+    let bg_temp = tempfile::Builder::new()
+        .prefix("tt-audit-bg-vec-sync-")
+        .tempdir()
+        .map_err(|err| format!("check 14 tempdir failed: {err}"))?;
+    let bg_vec_dir = bg_temp.path().join("vectors");
+    fs::create_dir_all(&bg_vec_dir).map_err(|err| format!("check 14 vectors dir failed: {err}"))?;
+    let bg_lib = SqliteLibrary::open(bg_temp.path())
+        .map_err(|err| format!("check 14 sqlite open failed: {err}"))?;
+    let bg_wi_repo: Arc<dyn WorldInfoRepository> = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&bg_lib),
+        Arc::default(),
+        COMMIT_FRAME_BYTES,
+    ));
+    let bg_wc_repo: Arc<dyn WorldCompilerRepository> =
+        Arc::new(SqliteWorldCompilerRepository::new(Arc::clone(&bg_lib)));
+    let bg_secret_repo: Arc<dyn SecretRepository> =
+        Arc::new(SqliteSecretRepository::new(Arc::clone(&bg_lib)));
+    let bg_vector_store = Arc::new(RedbVectorStore::with_cache_size(
+        bg_vec_dir.join("vectors.redb"),
+        4 * 1024 * 1024,
+    ));
+    let bg_vector_repo: Arc<dyn VectorRepository> =
+        Arc::new(bg_vector_store.namespaced("worldinfo"));
+    let doc_calls_completed = Arc::new(AtomicUsize::new(0));
+    let delayed_embed: Arc<dyn LocalEmbeddingRepository> = Arc::new(DelayedDocLocalEmbeddingRepo {
+        delay: Duration::from_millis(250),
+        doc_calls_completed: Arc::clone(&doc_calls_completed),
+    });
+    let bg_embed_service = Arc::new(EmbeddingService::new(
+        Arc::new(EvalNoopRemoteEmbeddingRepo),
+        delayed_embed,
+        bg_secret_repo,
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None)
+            .map_err(|err| format!("check 14 ios policy failed: {err}"))?,
+    ));
+    let bg_compiler = Arc::new(
+        WorldCompilerService::new(bg_wi_repo.clone(), bg_wc_repo)
+            .with_vector_recall(bg_vector_repo.clone(), bg_embed_service),
+    );
+
+    let book = "audit_bg_vec_sync";
+    let bg_entry = make_audit_entry(
+        book,
+        1,
+        "海岬瞭望塔规程",
+        &["绝不匹配背景同步键_14"],
+        "海岬白塔逢风暴点亮双色航灯，警示帆船绕行暗礁（BG_VEC_SYNC_SIGNAL_14）。",
+    );
+    bg_wi_repo
+        .replace_book_entries(book, vec![bg_entry], WorldBookReplaceMode::Upsert)
+        .await
+        .map_err(|err| format!("check 14 seed failed: {err}"))?;
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+        user_input: "极光灯塔的禁航信号规则是什么？".to_string(),
+        auto_vector_index_enabled: true,
+        sync_unit_vectors_inline: false,
+        ..Default::default()
+    };
+
+    // Turn 1: MUST NOT stall on the 250ms doc embedder!
+    let t1_start = Instant::now();
+    let res1 = bg_compiler
+        .plan_world_context(&req, None)
+        .await
+        .map_err(|err| format!("check 14 turn 1 failed: {err}"))?;
+    let turn1_ms = t1_start.elapsed().as_millis() as u64;
+    let turn1_fast = turn1_ms < 150;
+    let turn1_queued = res1
+        .trace
+        .background_vector_sync_queued
+        .iter()
+        .any(|b| b == book);
+
+    // Wait for the background sync task (250ms embed + Redb write) to complete.
+    let unit_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::default())
+        .scope(&unit_vector_collection_id(book));
+    let mut synced_hashes = Vec::new();
+    for _ in 0..80 {
+        if doc_calls_completed.load(Ordering::SeqCst) > 0 {
+            synced_hashes = bg_vector_repo
+                .list_hashes(&unit_scope)
+                .await
+                .unwrap_or_default();
+            if !synced_hashes.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Turn 2: immediately hits unit-level vectors without re-queuing background sync.
+    let res2 = bg_compiler
+        .plan_world_context(&req, None)
+        .await
+        .map_err(|err| format!("check 14 turn 2 failed: {err}"))?;
+    let turn2_hit_vec = res2.trace.unit_vector_hits_count > 0
+        && res2.brief.text.contains("BG_VEC_SYNC_SIGNAL_14")
+        && res2.trace.background_vector_sync_queued.is_empty();
+
+    let passed = turn1_fast && turn1_queued && !synced_hashes.is_empty() && turn2_hit_vec;
+    Ok(SemanticsAuditCheckResult {
+        id: "non_blocking_background_vector_sync".to_string(),
+        name: "Non-Blocking Background Vector Sync (<150ms Turn 1 -> Turn 2 Hit)".to_string(),
+        passed,
+        detail: format!(
+            "turn1_ms={turn1_ms} (<150={turn1_fast}) | queued={turn1_queued} | bg_synced_hashes={} | turn2_vec_hits={} | turn2_recalled={}",
+            synced_hashes.len(),
+            res2.trace.unit_vector_hits_count,
+            res2.brief.text.contains("BG_VEC_SYNC_SIGNAL_14"),
+        ),
+    })
+}
+
+async fn audit_check_15_kv_prefix_cache_and_budget_cap(
+    harness: &SemanticsAuditHarness,
+    mh: &AuditMultiHopUnitIds,
+) -> Result<SemanticsAuditCheckResult, String> {
+    struct RecordingMultiStepMockAgent {
+        u_dagger: String,
+        u_ritual: String,
+        u_bloodline: String,
+        u_check: String,
+        recorded: StdMutex<Vec<CompilerLlmRequest>>,
+    }
+
+    #[async_trait]
+    impl WorldCompilerLlmClient for RecordingMultiStepMockAgent {
+        async fn complete(
+            &self,
+            request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            let followup_len = request.followup_messages.len();
+            self.recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(request);
+
+            let (text, p_tok, c_tok) = if followup_len == 0 {
+                (
+                    json!({
+                        "action": "tool_call",
+                        "read_unit_context": [self.u_dagger],
+                        "search_units": ["月蚀仪式"]
+                    })
+                    .to_string(),
+                    300,
+                    80,
+                )
+            } else if followup_len == 2 {
+                (
+                    json!({
+                        "action": "tool_call",
+                        "read_unit_context": [self.u_ritual],
+                        "search_units": ["赤月血脉", "血脉觉醒检定"]
+                    })
+                    .to_string(),
+                    420,
+                    90,
+                )
+            } else {
+                (
+                    json!({
+                        "action": "finish",
+                        "rejected_false_positives": [],
+                        "selected_world_facts": [self.u_dagger, self.u_ritual, self.u_bloodline],
+                        "selected_characters": [],
+                        "selected_skills": [self.u_check],
+                        "selected_references": [],
+                        "need_verbatim_spans": [self.u_dagger, self.u_ritual, self.u_bloodline, self.u_check],
+                        "lookup_queries": [],
+                        "synthesized_craft_and_rules": null
+                    })
+                    .to_string(),
+                    550,
+                    110,
+                )
+            };
+
+            Ok(CompilerLlmResponse {
+                text,
+                prompt_tokens: p_tok,
+                completion_tokens: c_tok,
+            })
+        }
+    }
+
+    let kv_mock = RecordingMultiStepMockAgent {
+        u_dagger: mh.u_dagger.clone(),
+        u_ritual: mh.u_ritual.clone(),
+        u_bloodline: mh.u_bloodline.clone(),
+        u_check: mh.u_check.clone(),
+        recorded: StdMutex::new(Vec::new()),
+    };
+    let kv_res = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, mh.book_name.clone())],
+                user_input: mh.multihop_user_input.clone(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 12_000,
+                agent_timeout_ms: 12_000,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&kv_mock),
+        )
+        .await
+        .map_err(|err| format!("check 15A kv-prefix plan failed: {err}"))?;
+
+    let reqs = kv_mock
+        .recorded
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let kv_prefix_stable = reqs.len() == 3
+        && reqs[0].system_prompt == reqs[1].system_prompt
+        && reqs[1].system_prompt == reqs[2].system_prompt
+        && reqs[0].user_prompt == reqs[1].user_prompt
+        && reqs[1].user_prompt == reqs[2].user_prompt
+        && reqs[0].followup_messages.is_empty()
+        && reqs[1].followup_messages.len() == 2
+        && reqs[1].followup_messages[0].0 == "assistant"
+        && reqs[1].followup_messages[1].0 == "user"
+        && reqs[2].followup_messages.len() == 4
+        && reqs[2].followup_messages[..2] == reqs[1].followup_messages[..2]
+        && reqs[2].followup_messages[2].0 == "assistant"
+        && reqs[2].followup_messages[3].0 == "user"
+        && kv_res.brief.text.contains("2d6 + 意志 >= 9");
+
+    // Part B1: Hard cumulative token budget cap (`agent_max_total_tokens = 2_000`).
+    struct TokenHungryStepMockAgent {
+        u_dagger: String,
+    }
+    #[async_trait]
+    impl WorldCompilerLlmClient for TokenHungryStepMockAgent {
+        async fn complete(
+            &self,
+            _request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            Ok(CompilerLlmResponse {
+                text: json!({
+                    "action": "tool_call",
+                    "read_unit_context": [self.u_dagger],
+                    "search_units": ["月蚀仪式"]
+                })
+                .to_string(),
+                prompt_tokens: 1_800,
+                completion_tokens: 400,
+            })
+        }
+    }
+    let tok_cap_mock = TokenHungryStepMockAgent {
+        u_dagger: mh.u_dagger.clone(),
+    };
+    let tok_cap_res = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, mh.book_name.clone())],
+                user_input: mh.multihop_user_input.clone(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 2_000,
+                agent_timeout_ms: 12_000,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&tok_cap_mock),
+        )
+        .await
+        .map_err(|err| format!("check 15B1 token cap plan failed: {err}"))?;
+    let token_cap_ok = tok_cap_res.trace.agent_budget_capped
+        && tok_cap_res.trace.agent_steps_used == 1
+        && tok_cap_res.brief.text.contains("滴血银匕");
+
+    // Part B2: Hard wall-clock timeout budget cap (`agent_timeout_ms = 2_000`).
+    struct SlowTimeoutMockAgent;
+    #[async_trait]
+    impl WorldCompilerLlmClient for SlowTimeoutMockAgent {
+        async fn complete(
+            &self,
+            _request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            tokio::time::sleep(Duration::from_millis(2_150)).await;
+            Ok(CompilerLlmResponse {
+                text: r#"{"action":"finish","selected_world_facts":[]}"#.to_string(),
+                prompt_tokens: 100,
+                completion_tokens: 20,
+            })
+        }
+    }
+    let timeout_res = harness
+        .world_compiler_service
+        .plan_world_context(
+            &PlannedWorldContextRequest {
+                scoped_books: vec![(WorldBookScope::Character, mh.book_name.clone())],
+                user_input: mh.multihop_user_input.clone(),
+                use_llm_reconstructor: true,
+                adaptive_retrieval_agent_enabled: true,
+                agent_max_steps: 3,
+                agent_max_total_tokens: 12_000,
+                agent_timeout_ms: 2_000,
+                auto_vector_index_enabled: true,
+                ..Default::default()
+            },
+            Some(&SlowTimeoutMockAgent),
+        )
+        .await
+        .map_err(|err| format!("check 15B2 timeout cap plan failed: {err}"))?;
+    let timeout_cap_ok =
+        timeout_res.trace.agent_budget_capped && timeout_res.brief.text.contains("滴血银匕");
+
+    let passed = kv_prefix_stable && token_cap_ok && timeout_cap_ok;
+    Ok(SemanticsAuditCheckResult {
+        id: "agent_kv_prefix_cache_and_budget_cap".to_string(),
+        name: "Agent KV-Prefix Cache Byte-Stability & Token/Timeout Caps".to_string(),
+        passed,
+        detail: format!(
+            "kv_prefix_stable={kv_prefix_stable} (steps={}) | token_cap_ok={token_cap_ok} (capped={}, steps={}) | timeout_cap_ok={timeout_cap_ok} (capped={}, reason={:?})",
+            reqs.len(),
+            tok_cap_res.trace.agent_budget_capped,
+            tok_cap_res.trace.agent_steps_used,
+            timeout_res.trace.agent_budget_capped,
+            timeout_res.trace.agent_skip_reason,
+        ),
+    })
+}
+
+async fn audit_check_16_format_agnostic_dependency_and_short_reaction_gate(
+    harness: &SemanticsAuditHarness,
+) -> Result<SemanticsAuditCheckResult, String> {
+    const HOP1_REF_FORMATS: &[(&str, &str)] = &[
+        ("cjk_lenticular", "唤醒【月蚀仪式】"),
+        ("bracketless_plain", "唤醒月蚀仪式"),
+        ("cjk_guillemet", "唤醒《月蚀仪式》"),
+        ("cjk_corner", "唤醒「月蚀仪式」"),
+        ("ascii_square", "唤醒[月蚀仪式]"),
+    ];
+    const SHORT_REACTION_INPUTS: &[&str] = &[
+        "嗯",
+        "继续",
+        "我点头",
+        "我点点头",
+        "我笑了笑。",
+        "我看着窗外的云。",
+    ];
+
+    let mut format_passed = 0usize;
+    let mut format_failures = Vec::<String>::new();
+    let mut bracketless_book_name = String::new();
+
+    for &(tag, hop1_ref) in HOP1_REF_FORMATS {
+        let book_name = format!("audit_c16_dep_{tag}");
+        if tag == "bracketless_plain" {
+            bracketless_book_name = book_name.clone();
+        }
+        let fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(&book_name, hop1_ref);
+        harness
+            .world_info_repo
+            .replace_book_entries(
+                &fixture.book_name,
+                fixture.entries.clone(),
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .map_err(|err| format!("check 16 seed '{tag}' failed: {err}"))?;
+        harness
+            .world_compiler_service
+            .compile_books(
+                std::slice::from_ref(&fixture.book_name),
+                &CompileBooksOptions::default(),
+                None,
+            )
+            .await
+            .map_err(|err| format!("check 16 compile '{tag}' failed: {err}"))?;
+
+        let (u_dagger, u_ritual, u_bloodline, u_check, u_tavern) =
+            resolve_multihop_compiled_unit_ids(
+                harness.world_compiler_repo.as_ref(),
+                &fixture.book_name,
+                &format!("check 16 ({tag})"),
+            )
+            .await?;
+        let mock_agent = DeterministicMultiHopMockAgent {
+            u_dagger,
+            u_ritual,
+            u_bloodline,
+            u_check,
+            u_tavern,
+            call_count: AtomicUsize::new(0),
+        };
+        let res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Character, fixture.book_name.clone())],
+                    user_input: fixture.multihop_user_input.clone(),
+                    use_llm_reconstructor: true,
+                    adaptive_retrieval_agent_enabled: true,
+                    agent_max_steps: 3,
+                    auto_vector_index_enabled: true,
+                    ..Default::default()
+                },
+                Some(&mock_agent),
+            )
+            .await
+            .map_err(|err| format!("check 16 plan '{tag}' failed: {err}"))?;
+
+        let (recalled_hops, _, _, _, _, _) = score_multihop_context(&res.brief.text, &fixture);
+        let calls = mock_agent.call_count.load(Ordering::SeqCst);
+        let ok = !res.trace.agent_skipped_sufficient
+            && res.trace.agent_steps_used > 0
+            && calls > 0
+            && recalled_hops == 4;
+        if ok {
+            format_passed += 1;
+        } else {
+            format_failures.push(format!(
+                "{tag}(skipped={},steps={},calls={},hops={recalled_hops}/4)",
+                res.trace.agent_skipped_sufficient, res.trace.agent_steps_used, calls
+            ));
+        }
+    }
+
+    let mut short_passed = 0usize;
+    let mut short_failures = Vec::<String>::new();
+    let guard_llm = CountingGuardLlm(AtomicUsize::new(0));
+    for &short_input in SHORT_REACTION_INPUTS {
+        guard_llm.0.store(0, Ordering::SeqCst);
+        let res = harness
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Character, bracketless_book_name.clone())],
+                    user_input: short_input.to_string(),
+                    use_llm_reconstructor: true,
+                    adaptive_retrieval_agent_enabled: true,
+                    agent_max_steps: 3,
+                    auto_vector_index_enabled: true,
+                    ..Default::default()
+                },
+                Some(&guard_llm),
+            )
+            .await
+            .map_err(|err| format!("check 16 short input '{short_input}' failed: {err}"))?;
+        let calls = guard_llm.0.load(Ordering::SeqCst);
+        let ok = calls == 0 && res.trace.agent_steps_used == 0 && !res.trace.agent_zero_hit_rescue;
+        if ok {
+            short_passed += 1;
+        } else {
+            short_failures.push(format!(
+                "'{short_input}'(calls={calls},steps={},rescue={})",
+                res.trace.agent_steps_used, res.trace.agent_zero_hit_rescue
+            ));
+        }
+    }
+
+    let passed =
+        format_passed == HOP1_REF_FORMATS.len() && short_passed == SHORT_REACTION_INPUTS.len();
+    let detail = if passed {
+        format!(
+            "formats={format_passed}/{} all woke Agent & recalled 4/4 hops | short_inputs={short_passed}/{} all 0 Agent calls & rescue=false",
+            HOP1_REF_FORMATS.len(),
+            SHORT_REACTION_INPUTS.len()
+        )
+    } else {
+        format!(
+            "formats={format_passed}/{} (fail=[{}]) | short_inputs={short_passed}/{} (fail=[{}])",
+            HOP1_REF_FORMATS.len(),
+            format_failures.join(", "),
+            SHORT_REACTION_INPUTS.len(),
+            short_failures.join(", ")
+        )
+    };
+
+    Ok(SemanticsAuditCheckResult {
+        id: "format_agnostic_dependency_and_short_reaction_gate".to_string(),
+        name: "Format-Agnostic Dependency (5 Formats) & Short-Reaction Gate (6 Inputs)".to_string(),
+        passed,
+        detail,
+    })
+}
+
+async fn audit_check_17_chat_path_context_compiler_multihop_parity()
+-> Result<SemanticsAuditCheckResult, String> {
+    let fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(
+        "audit_c17_bracketless_chat_path",
+        "唤醒月蚀仪式",
+    );
+    let bracketless_ok = !fixture
+        .entries
+        .iter()
+        .any(|e| e.content.contains('【') || e.content.contains('】'));
+
+    struct GatedDocLocalEmbeddingRepo {
+        release_rx: tokio::sync::watch::Receiver<bool>,
+        doc_calls_completed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for GatedDocLocalEmbeddingRepo {
+        async fn embed(
+            &self,
+            request: LocalEmbeddingRequest,
+        ) -> Result<Vec<Vec<f32>>, DomainError> {
+            let is_query = request.is_query;
+            if !is_query {
+                let mut rx = self.release_rx.clone();
+                let _ = rx.wait_for(|&released| released).await;
+            }
+            let out = SemanticFeatureLocalEmbeddingRepo.embed(request).await?;
+            if !is_query {
+                self.doc_calls_completed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(out)
+        }
+    }
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let doc_calls_completed = Arc::new(AtomicUsize::new(0));
+    let gated_embed: Arc<dyn LocalEmbeddingRepository> = Arc::new(GatedDocLocalEmbeddingRepo {
+        release_rx,
+        doc_calls_completed: Arc::clone(&doc_calls_completed),
+    });
+    let late_llm = Arc::new(LateBoundWorldCompilerLlmClient::new());
+    let stack = build_semantics_audit_harness_with_options(
+        false,
+        Some(gated_embed),
+        Some(late_llm.clone()),
+    )?;
+
+    stack
+        .world_info_repo
+        .replace_book_entries(
+            &fixture.book_name,
+            fixture.entries.clone(),
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("check 17 seed failed: {err}"))?;
+
+    // Compile units locally WITHOUT syncing unit vectors yet so the live chat turn exercises
+    // the non-blocking background unit-vector sync contract end-to-end.
+    stack
+        .world_compiler_service
+        .compile_books(
+            std::slice::from_ref(&fixture.book_name),
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 17 compile_books failed: {err}"))?;
+
+    let (u_dagger, u_ritual, u_bloodline, u_check, u_tavern) = resolve_multihop_compiled_unit_ids(
+        stack.world_compiler_repo.as_ref(),
+        &fixture.book_name,
+        "check 17",
+    )
+    .await?;
+    let mock_agent = Arc::new(DeterministicMultiHopMockAgent {
+        u_dagger,
+        u_ritual,
+        u_bloodline,
+        u_check,
+        u_tavern,
+        call_count: AtomicUsize::new(0),
+    });
+    late_llm.bind(mock_agent.clone());
+
+    let settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_llm".to_string()),
+            auto_vector_index_enabled: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stack
+        .settings_repository
+        .save_tauritavern_settings(&settings)
+        .await
+        .map_err(|err| format!("check 17 save_tauritavern_settings failed: {err}"))?;
+
+    let character_id = "AuditBracketlessGM";
+    let chat_file_name = "chat_c17_bracketless.jsonl";
+    let mut chat = Chat::new("User", character_id);
+    chat.file_name = Some(chat_file_name.to_string());
+    chat.add_message(ChatMessage::user("User", &fixture.multihop_user_input));
+    stack
+        .chat_repository
+        .save(&chat)
+        .await
+        .map_err(|err| format!("check 17 save chat failed: {err}"))?;
+
+    let start = Instant::now();
+    // If live chat ever attempted blocking inline unit-vector doc embedding, this call would
+    // block on the gated embedder and trip the timeout instead of returning with inline_docs=0.
+    let compiled = tokio::time::timeout(
+        Duration::from_secs(10),
+        stack
+            .context_compiler_service
+            .compile_chat_context(CompileChatContextInput {
+                chat_ref: Some(AgentChatRef::Character {
+                    character_id: character_id.to_string(),
+                    file_name: chat_file_name.to_string(),
+                }),
+                stable_chat_id: "audit-c17-bracketless".to_string(),
+                inline_preset: Some(json!({
+                    "prompts": [{ "identifier": "main", "content": fixture.character_persona }],
+                    "openai_max_context": 16384,
+                    "openai_max_tokens": 1024
+                })),
+                extra_world_books: vec![(WorldBookScope::Character, fixture.book_name.clone())],
+                include_world_info: true,
+                evaluate_ejs: true,
+                read_only_preview: false,
+                world_info_compiler_mode: None,
+                ..Default::default()
+            }),
+    )
+    .await
+    .map_err(|_| {
+        "check 17 compile_chat_context timed out (blocked on inline unit-vector doc embedder)"
+            .to_string()
+    })?
+    .map_err(|err| format!("check 17 compile_chat_context failed: {err}"))?;
+    let compile_ms = start.elapsed().as_millis() as u64;
+    let doc_completed_inline = doc_calls_completed.load(Ordering::SeqCst);
+    // Now release the background unit-vector doc embedder and verify it finishes asynchronously.
+    let _ = release_tx.send(true);
+
+    let diags = compiled
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .map(|t| t.diagnostics.as_slice())
+        .unwrap_or(&[]);
+    let telemetry = parse_world_compiler_diag_telemetry(diags);
+    let llm_calls = mock_agent.call_count.load(Ordering::SeqCst);
+    let compiler_active_ok = telemetry.compiler_line_found
+        && telemetry.llm_active
+        && !telemetry.agent_skipped_sufficient
+        && telemetry.agent_steps_used > 0
+        && llm_calls >= 2;
+
+    let outbound_text = compiled_context_full_text(&compiled);
+    let (recalled_hops, _, _, has_dice, _, has_frenzy) =
+        score_multihop_context(&outbound_text, &fixture);
+    let outbound_all_4_hops_ok = outbound_text.contains("<scene_brief>")
+        && outbound_text.contains("HOP1_SILVER_DAGGER")
+        && outbound_text.contains("HOP2_ECLIPSE_RITUAL")
+        && outbound_text.contains("HOP3_CRIMSON_BLOODLINE")
+        && outbound_text.contains("2d6 + 意志 >= 9")
+        && has_dice
+        && has_frenzy
+        && recalled_hops == 4;
+
+    let bg_sync_queued = telemetry
+        .bg_vec_sync_books
+        .iter()
+        .any(|b| b == &fixture.book_name);
+    let non_blocking_inline_ok = bg_sync_queued && doc_completed_inline == 0;
+
+    let expected_hashes = compute_expected_book_unit_vector_hashes(
+        stack.world_info_repo.as_ref(),
+        stack.world_compiler_repo.as_ref(),
+        &fixture.book_name,
+    )
+    .await?;
+
+    // Wait (bounded 5s) for the background unit-vector sync task to finish completely and
+    // persist the exact complete hash set for all indexable compiled units.
+    let unit_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::default())
+        .scope(&unit_vector_collection_id(&fixture.book_name));
+    let mut synced_hashes = HashSet::new();
+    let mut bg_in_flight;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        bg_in_flight = stack
+            .world_compiler_service
+            .has_in_flight_unit_vector_syncs();
+        if let Ok(hashes) = stack.wi_vector_repo.list_hashes(&unit_scope).await {
+            synced_hashes = hashes.into_iter().collect();
+        }
+        if evaluate_background_sync_completeness(&expected_hashes, &synced_hashes, bg_in_flight) {
+            break;
+        }
+        if Instant::now() >= wait_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let bg_all_synced =
+        evaluate_background_sync_completeness(&expected_hashes, &synced_hashes, bg_in_flight);
+    let bg_sync_completed_ok = doc_calls_completed.load(Ordering::SeqCst) > 0 && bg_all_synced;
+
+    let passed = bracketless_ok
+        && compiler_active_ok
+        && outbound_all_4_hops_ok
+        && non_blocking_inline_ok
+        && bg_sync_completed_ok;
+    Ok(SemanticsAuditCheckResult {
+        id: "chat_path_context_compiler_multihop_parity".to_string(),
+        name: "Full ContextCompilerService Chat-Path Bracketless 4-Hop + Non-Blocking Sync"
+            .to_string(),
+        passed,
+        detail: format!(
+            "bracketless={bracketless_ok} | active={compiler_active_ok}(steps={},calls={llm_calls}) | hops={recalled_hops}/4(ok={outbound_all_4_hops_ok}) | non_blocking={non_blocking_inline_ok}(ms={compile_ms},inline_docs={doc_completed_inline},bg_queued={bg_sync_queued}) | bg_synced={}/{}(exact={bg_all_synced},in_flight={bg_in_flight},doc_batches={})",
+            telemetry.agent_steps_used,
+            synced_hashes.len(),
+            expected_hashes.len(),
+            doc_calls_completed.load(Ordering::SeqCst),
+        ),
+    })
+}
+
+async fn compute_expected_book_unit_vector_hashes(
+    world_info_repo: &dyn WorldInfoRepository,
+    world_compiler_repo: &dyn WorldCompilerRepository,
+    book_name: &str,
+) -> Result<HashSet<i64>, String> {
+    let book_slice = [book_name.to_string()];
+    let headers = world_info_repo
+        .list_entry_headers_for_books(&book_slice)
+        .await
+        .map_err(|err| format!("list_entry_headers_for_books({book_name}) failed: {err}"))?;
+    let compiled_by_uid: HashMap<i64, CompiledEntryRecord> = world_compiler_repo
+        .list_compiled_entries(&book_slice)
+        .await
+        .map_err(|err| format!("list_compiled_entries({book_name}) failed: {err}"))?
+        .into_iter()
+        .map(|rec| (rec.uid, rec))
+        .collect();
+    let eligible_headers_by_uid: HashMap<i64, &WorldEntryHeader> = headers
+        .iter()
+        .filter(|header| {
+            compiled_by_uid.get(&header.uid).is_some_and(|rec| {
+                !header.disabled
+                    && rec.audience == EntryAudience::Foreground
+                    && rec.role_kind != EntrySemanticRole::AssetComponent
+                    && rec.guarded_external_predicate.is_none()
+                    && rec.ir_version == WORLD_IR_VERSION
+                    && (header.content_sha256.is_empty()
+                        || rec.content_sha256 == header.content_sha256)
+            })
+        })
+        .map(|header| (header.uid, header))
+        .collect();
+
+    let units = world_compiler_repo
+        .list_compiled_units(&book_slice)
+        .await
+        .map_err(|err| format!("list_compiled_units({book_name}) failed: {err}"))?;
+    let mut expected_hashes = HashSet::with_capacity(units.len());
+    for unit in &units {
+        if unit.book_name != book_name {
+            continue;
+        }
+        let Some(header) = eligible_headers_by_uid.get(&unit.uid) else {
+            continue;
+        };
+        if !header.content_sha256.is_empty() && unit.content_sha256 != header.content_sha256 {
+            continue;
+        }
+        expected_hashes.insert(compute_unit_vector_hash(unit, header));
+    }
+    Ok(expected_hashes)
+}
+
+fn evaluate_background_sync_completeness(
+    expected_hashes: &HashSet<i64>,
+    actual_hashes: &HashSet<i64>,
+    in_flight: bool,
+) -> bool {
+    !in_flight && !expected_hashes.is_empty() && actual_hashes == expected_hashes
+}
+
+fn normalize_dice_rule_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{FF01}'..='\u{FF5E}' => {
+                let ascii = char::from((u32::from(ch) - 0xFEE0) as u8);
+                if ascii != '`' {
+                    out.push(ascii.to_ascii_lowercase());
+                }
+            }
+            '\u{3000}' => out.push(' '),
+            '≥' | '⩾' => out.push_str(">="),
+            '≤' | '⩽' => out.push_str("<="),
+            '≠' => out.push_str("!="),
+            '−' | '–' => out.push('-'),
+            '`' => {}
+            _ => {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    // Strip Markdown bold (`**`) while preserving single `*` so multiplication formulas
+    // (`2d6 * 意志 >= 9`) are never erased into juxtaposition.
+    out.replace("**", "")
+}
+
+fn split_dice_rule_sentences(norm: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let bytes = norm.as_bytes();
+    for (idx, ch) in norm.char_indices() {
+        let is_boundary = match ch {
+            '\n' | '。' | '！' | '？' | ';' | '；' => true,
+            '.' => {
+                let prev_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+                let next_digit = idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_digit();
+                !(prev_digit && next_digit)
+            }
+            _ => false,
+        };
+        if is_boundary {
+            let seg = norm[start..idx].trim();
+            if !seg.is_empty() {
+                segments.push(seg);
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = norm[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+fn find_bounded_ascii_token_spans(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let prev_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            spans.push((start, end));
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    spans
+}
+
+fn contains_bounded_ascii_token(haystack: &str, needle: &str) -> bool {
+    !find_bounded_ascii_token_spans(haystack, needle).is_empty()
+}
+
+fn find_substring_spans(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        spans.push((start, end));
+        offset = end;
+    }
+    spans
+}
+
+fn consume_willpower_attribute_suffix(rest: &str) -> usize {
+    const CN_SUFFIXES: &[&str] = &[
+        "属性值",
+        "修正值",
+        "调整值",
+        "检定值",
+        "属性",
+        "修正",
+        "调整",
+        "加值",
+        "点数",
+        "值",
+    ];
+    for &suffix in CN_SUFFIXES {
+        if rest.starts_with(suffix) {
+            return suffix.len();
+        }
+    }
+    let ws_len = rest
+        .find(|c: char| !c.is_whitespace())
+        .unwrap_or(rest.len());
+    let after_ws = &rest[ws_len..];
+    const EN_SUFFIXES: &[&str] = &["modifier", "bonus", "value", "score", "stat", "mod"];
+    for &suffix in EN_SUFFIXES {
+        if let Some(tail) = after_ws.strip_prefix(suffix)
+            && tail
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            return ws_len + suffix.len();
+        }
+    }
+    0
+}
+
+fn has_disallowed_additive_connector_content(between: &str) -> bool {
+    if between.chars().any(|c| {
+        matches!(
+            c,
+            ',' | '，'
+                | ';'
+                | '；'
+                | '。'
+                | '\n'
+                | ':'
+                | '：'
+                | '?'
+                | '!'
+                | '>'
+                | '<'
+                | '='
+                | '-'
+                | '*'
+                | '×'
+                | '/'
+                | '÷'
+        ) || c.is_ascii_digit()
+    }) {
+        return true;
+    }
+    const NON_ADDITIVE_CN: &[&str] = &["减去", "减", "乘以", "乘", "除以", "除"];
+    if NON_ADDITIVE_CN.iter().any(|w| between.contains(w)) {
+        return true;
+    }
+    const NON_ADDITIVE_EN: &[&str] = &["minus", "times", "multiplied", "divided"];
+    NON_ADDITIVE_EN
+        .iter()
+        .any(|w| contains_bounded_ascii_token(between, w))
+}
+
+fn find_additive_operator_spans(between: &str, allow_jiazhi: bool) -> Vec<(usize, usize)> {
+    let mut ops = Vec::new();
+    for op in ["+", "加上"] {
+        ops.extend(find_substring_spans(between, op));
+    }
+    if allow_jiazhi {
+        ops.extend(find_substring_spans(between, "加值"));
+    }
+    ops.extend(find_substring_spans(between, "加"));
+    ops.extend(find_bounded_ascii_token_spans(between, "plus"));
+    ops
+}
+
+fn is_valid_dice_plus_will_connector(between: &str) -> bool {
+    if has_disallowed_additive_connector_content(between) {
+        return false;
+    }
+    const ALLOWED_BEFORE_OP: &[&str] = &[
+        "",
+        "并",
+        "再",
+        "后",
+        "结果",
+        "的结果",
+        "点数",
+        "的点数",
+        "掷骰结果",
+        "骰值",
+        "的值",
+        "roll",
+        "result",
+        "and",
+        "then",
+    ];
+    const ALLOWED_AFTER_OP: &[&str] = &[
+        "",
+        "的",
+        "角色",
+        "角色的",
+        "人物",
+        "人物的",
+        "持有者",
+        "持有者的",
+        "你",
+        "你的",
+        "其",
+        "自身",
+        "自身的",
+        "自己",
+        "自己的",
+        "当前",
+        "当前的",
+        "基础",
+        "基础的",
+        "对应",
+        "对应的",
+        "the",
+        "your",
+        "their",
+        "its",
+        "own",
+        "base",
+        "current",
+        "character's",
+        "the character's",
+    ];
+    for (op_start, op_end) in find_additive_operator_spans(between, true) {
+        let before = between[..op_start].trim().trim_end_matches(')').trim();
+        let after = between[op_end..].trim().trim_start_matches('(').trim();
+        if ALLOWED_BEFORE_OP.contains(&before) && ALLOWED_AFTER_OP.contains(&after) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_will_plus_dice_connector(between: &str) -> bool {
+    if has_disallowed_additive_connector_content(between) {
+        return false;
+    }
+    const ALLOWED_BEFORE_OP: &[&str] = &["", "并", "再", "后", "and", "then"];
+    const ALLOWED_AFTER_OP: &[&str] = &[
+        "",
+        "投掷",
+        "掷",
+        "投",
+        "掷出",
+        "投出",
+        "所掷",
+        "所投",
+        "一颗",
+        "两颗",
+        "roll",
+        "rolling",
+        "a",
+        "the",
+        "result of",
+        "a roll of",
+        "the roll of",
+    ];
+    for (op_start, op_end) in find_additive_operator_spans(between, false) {
+        let before = between[..op_start].trim().trim_end_matches(')').trim();
+        let after = between[op_end..].trim().trim_start_matches('(').trim();
+        if ALLOWED_BEFORE_OP.contains(&before) && ALLOWED_AFTER_OP.contains(&after) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_outer_arithmetic_modification(seg: &str, expr_start: usize, expr_end: usize) -> bool {
+    let raw_before = &seg[..expr_start];
+    let trimmed_before = raw_before.trim_end();
+    let before = trimmed_before.trim_end_matches('(').trim_end();
+    if before.ends_with(['+', '×', '/', '÷'])
+        || ["乘以", "乘", "除以", "除", "减去"]
+            .iter()
+            .any(|op| before.ends_with(op))
+    {
+        return true;
+    }
+    if let Some(op_char) = before.chars().next_back()
+        && matches!(op_char, '-' | '*')
+    {
+        let before_op = before[..before.len() - op_char.len_utf8()].trim_end();
+        let preceded_by_numeric_operand = before_op
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit() || c == ')');
+        let spaced_infix_op = !before_op.is_empty()
+            && raw_before.len() > trimmed_before.len()
+            && before[..before.len() - op_char.len_utf8()].ends_with(char::is_whitespace);
+        if preceded_by_numeric_operand || spaced_infix_op {
+            return true;
+        }
+    }
+
+    let after = seg[expr_end..].trim_start();
+    if after.starts_with(['+', '-', '*', '×', '/', '÷'])
+        || ["减去", "减", "乘以", "乘", "除以", "除", "加上"]
+            .iter()
+            .any(|op| after.starts_with(op))
+    {
+        return true;
+    }
+    false
+}
+
+/// Condition A: finds all byte spans `(expr_start, expr_end)` in a normalized sentence segment
+/// where `2d6` and `意志` (with optional attribute suffix like `值`/`属性`/`修正`/`调整值`)
+/// are explicitly combined by addition without intervening non-additive operators or clause splits.
+fn find_additive_awakening_expr_spans(seg: &str) -> Vec<(usize, usize)> {
+    let dice_spans = find_bounded_ascii_token_spans(seg, "2d6");
+    let will_spans = find_substring_spans(seg, "意志");
+    if dice_spans.is_empty() || will_spans.is_empty() {
+        return Vec::new();
+    }
+
+    let mut expr_spans = Vec::new();
+    for &(d_start, d_end) in &dice_spans {
+        for &(w_start, w_end) in &will_spans {
+            if w_start >= d_end {
+                let between = &seg[d_end..w_start];
+                if is_valid_dice_plus_will_connector(between) {
+                    let suffix_len = consume_willpower_attribute_suffix(&seg[w_end..]);
+                    let mut expr_end = w_end + suffix_len;
+                    if seg[expr_end..].starts_with(')') {
+                        expr_end += 1;
+                    }
+                    if !has_outer_arithmetic_modification(seg, d_start, expr_end) {
+                        expr_spans.push((d_start, expr_end));
+                    }
+                }
+            } else if d_start >= w_end {
+                let suffix_len = consume_willpower_attribute_suffix(&seg[w_end..d_start]);
+                let between = &seg[w_end + suffix_len..d_start];
+                if is_valid_will_plus_dice_connector(between) {
+                    let mut expr_end = d_end;
+                    if seg[expr_end..].starts_with(')') {
+                        expr_end += 1;
+                    }
+                    if !has_outer_arithmetic_modification(seg, w_start, expr_end) {
+                        expr_spans.push((w_start, expr_end));
+                    }
+                }
+            }
+        }
+    }
+    expr_spans
+}
+
+fn extract_leading_unsigned_number(s: &str) -> Option<(u64, bool, &str)> {
+    let digit_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let value = s[..digit_end].parse::<u64>().ok()?;
+    let rest = &s[digit_end..];
+    if let Some(after_dot) = rest.strip_prefix('.')
+        && after_dot.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        let frac_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        return Some((value, true, &after_dot[frac_end..]));
+    }
+    Some((value, false, rest))
+}
+
+fn is_non_threshold_unit_suffix(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    const NON_THRESHOLD_UNITS: &[&str] = &[
+        "回合",
+        "轮",
+        "次",
+        "个",
+        "杯",
+        "把",
+        "名",
+        "人",
+        "座",
+        "枚",
+        "滴",
+        "点理智",
+        "点伤害",
+        "turn",
+        "round",
+    ];
+    NON_THRESHOLD_UNITS
+        .iter()
+        .any(|unit| trimmed.starts_with(unit))
+}
+
+fn compact_with_source_offsets(text: &str) -> (String, Vec<usize>) {
+    let mut compact = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        if !ch.is_whitespace() {
+            compact.push(ch);
+            offsets.resize(compact.len(), byte_idx);
+        }
+    }
+    (compact, offsets)
+}
+
+fn is_bound_threshold_lhs(lhs_prefix: &str) -> bool {
+    let mut s = lhs_prefix.trim();
+    if s.is_empty() {
+        return true;
+    }
+
+    // Strip leading punctuation/whitespace separating the additive expression from the threshold.
+    s = s.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')' | '[' | ']' | '-' | '—' | '–')
+    });
+    if s.is_empty() {
+        return true;
+    }
+
+    // Positive-allowlist grammar: after stripping optional short discourse connectors,
+    // the remaining subject before the comparator/phrase MUST either be empty (direct attachment
+    // to `2d6 + 意志`) or consume cleanly into an explicit roll/check-outcome referent + optional
+    // modal/verb. Unrelated nouns (e.g. `力量属性需要`, `角色等级必须`, `生命值`) are rejected
+    // without relying on an open-ended attribute blacklist.
+    const LEADING_CONNECTORS: &[&str] = &[
+        "并且", "而且", "然后", "若其", "使其", "将", "把", "并", "且", "后", "的", "若", "则",
+        "即", "使", "让", "其", "该", "此",
+    ];
+    const LEADING_ASCII_CONNECTORS: &[&str] =
+        &["then", "and", "where", "with", "if", "so", "for", "whose"];
+    loop {
+        let trimmed = s.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')' | '[' | ']' | '-' | '—' | '–')
+        });
+        let mut advanced = false;
+        for &conn in LEADING_CONNECTORS {
+            if let Some(rest) = trimmed.strip_prefix(conn) {
+                s = rest.trim_start();
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            for &conn in LEADING_ASCII_CONNECTORS {
+                if let Some(rest) = trimmed.strip_prefix(conn)
+                    && rest
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+                {
+                    s = rest.trim_start();
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        if !advanced {
+            s = trimmed;
+            break;
+        }
+    }
+
+    // Strip optional trailing modal/copula/verb immediately before the comparator/phrase
+    // (e.g. `结果需要 >= 9`, `总和必须不低于 9`, `total must be at least 9`).
+    const TRAILING_MODALS: &[&str] = &[
+        "需要", "必须", "应该", "应当", "须要", "得以", "得分", "获得", "取得", "骰出", "掷出",
+        "投出", "需", "须", "应", "要", "为", "是", "能", "可",
+    ];
+    const TRAILING_ASCII_MODALS: &[&str] = &[
+        "needs to be",
+        "need to be",
+        "has to be",
+        "have to be",
+        "should be",
+        "must be",
+        "requires",
+        "scoring",
+        "rolling",
+        "getting",
+        "needs",
+        "must",
+        "with",
+        "is",
+        "be",
+        "of",
+    ];
+    loop {
+        let trimmed = s.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '(' | ')' | '[' | ']' | '-' | '—' | '–')
+        });
+        let mut stripped = false;
+        for &modal in TRAILING_MODALS {
+            if let Some(rest) = trimmed.strip_suffix(modal) {
+                s = rest.trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            for &modal in TRAILING_ASCII_MODALS {
+                if let Some(rest) = trimmed.strip_suffix(modal)
+                    && rest
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+                {
+                    s = rest.trim_end();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            s = trimmed;
+            break;
+        }
+    }
+
+    let core = s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')' | '[' | ']' | '-' | '—' | '–')
+    });
+    if core.is_empty() {
+        return true;
+    }
+
+    // Strip optional definite/scope determiner before the explicit check-outcome noun.
+    let core_no_det = [
+        "最终",
+        "本次",
+        "此次",
+        "这次",
+        "血脉觉醒",
+        "觉醒",
+        "the ",
+        "final ",
+        "this ",
+    ]
+    .iter()
+    .fold(core, |acc, det| {
+        acc.strip_prefix(det).map_or(acc, str::trim_start)
+    });
+
+    const ALLOWED_CHECK_OUTCOME_NOUNS: &[&str] = &[
+        "结果",
+        "总和",
+        "总计",
+        "总值",
+        "合计",
+        "点数",
+        "总点数",
+        "数值",
+        "得分",
+        "之和",
+        "检定",
+        "判定",
+        "检定结果",
+        "判定结果",
+        "掷骰结果",
+        "投掷结果",
+        "投骰结果",
+        "相加结果",
+        "相加总和",
+        "检定总和",
+        "检定总值",
+        "判定总和",
+        "判定总值",
+        "result",
+        "total",
+        "sum",
+        "roll",
+        "check",
+        "score",
+        "check result",
+        "roll result",
+        "roll total",
+        "total roll",
+        "it",
+    ];
+    ALLOWED_CHECK_OUTCOME_NOUNS.contains(&core_no_det)
+}
+
+#[derive(Debug, Default)]
+struct ThresholdScanOutcome {
+    has_conflicting: bool,
+    has_bound_exact_9: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_phrase_thresholds(
+    haystack: &str,
+    source_text: &str,
+    source_offsets: Option<&[usize]>,
+    phrases: &[&str],
+    require_ascii_word_boundary: bool,
+    ignore_non_threshold_units: bool,
+    check_lhs_binding: bool,
+    outcome: &mut ThresholdScanOutcome,
+) {
+    for &phrase in phrases {
+        let mut offset = 0usize;
+        let step = phrase.chars().next().map_or(1, char::len_utf8);
+        while let Some(rel) = haystack[offset..].find(phrase) {
+            let start = offset + rel;
+            let after = start + phrase.len();
+            let boundary_ok = !require_ascii_word_boundary
+                || haystack[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if boundary_ok {
+                let tail = haystack[after..].trim_start_matches([' ', '\t', ':', '：']);
+                if let Some((val, is_dec, rest)) = extract_leading_unsigned_number(tail) {
+                    if ignore_non_threshold_units && is_non_threshold_unit_suffix(rest) {
+                        // Ignore item/duration counts such as "至少 2 回合" or "达到 9 个祭坛".
+                    } else if val == 9 && !is_dec {
+                        let lhs_end = source_offsets.map_or(start, |offs| offs[start]);
+                        if !check_lhs_binding || is_bound_threshold_lhs(&source_text[..lhs_end]) {
+                            outcome.has_bound_exact_9 = true;
+                        }
+                    } else {
+                        outcome.has_conflicting = true;
+                    }
+                }
+            }
+            offset = start + step;
+        }
+    }
+}
+
+fn scan_thresholds(text: &str, check_lhs_binding: bool) -> ThresholdScanOutcome {
+    let (compact, compact_offsets) = compact_with_source_offsets(text);
+    let collapsed_ws: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut outcome = ThresholdScanOutcome::default();
+
+    // 1. Symbolic comparators in compact form (`>=`, `<=`, `!=`, strict `>`).
+    let compact_bytes = compact.as_bytes();
+    let mut idx = 0usize;
+    while idx < compact_bytes.len() {
+        if compact_bytes[idx..].starts_with(b">=") {
+            if let Some((val, is_dec, _)) = extract_leading_unsigned_number(&compact[idx + 2..]) {
+                if val == 9 && !is_dec {
+                    let lhs_end = compact_offsets[idx];
+                    if !check_lhs_binding || is_bound_threshold_lhs(&text[..lhs_end]) {
+                        outcome.has_bound_exact_9 = true;
+                    }
+                } else {
+                    outcome.has_conflicting = true;
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if compact_bytes[idx..].starts_with(b"<=") || compact_bytes[idx..].starts_with(b"!=") {
+            if extract_leading_unsigned_number(&compact[idx + 2..]).is_some() {
+                outcome.has_conflicting = true;
+            }
+            idx += 2;
+            continue;
+        }
+        if compact_bytes[idx] == b'>' {
+            let prev_cmp = idx > 0 && matches!(compact_bytes[idx - 1], b'>' | b'<');
+            if !prev_cmp && extract_leading_unsigned_number(&compact[idx + 1..]).is_some() {
+                outcome.has_conflicting = true;
+            }
+        }
+        idx += 1;
+    }
+
+    // 2. Chinese natural-language threshold phrases.
+    scan_phrase_thresholds(
+        &compact,
+        text,
+        Some(&compact_offsets),
+        &["大于等于", "不低于", "不小于"],
+        false,
+        false,
+        check_lhs_binding,
+        &mut outcome,
+    );
+    scan_phrase_thresholds(
+        &compact,
+        text,
+        Some(&compact_offsets),
+        &["达到", "至少"],
+        false,
+        true,
+        check_lhs_binding,
+        &mut outcome,
+    );
+    for prefix in ["与", "和"] {
+        let mut offset = 0usize;
+        let step = prefix.len();
+        while let Some(rel) = compact[offset..].find(prefix) {
+            let start = offset + rel;
+            let after = start + step;
+            if let Some((val, is_dec, rest)) = extract_leading_unsigned_number(&compact[after..])
+                && (rest.starts_with("比较")
+                    || rest.starts_with("对比")
+                    || rest.starts_with("点比较")
+                    || rest.starts_with("点对比"))
+            {
+                if val == 9 && !is_dec {
+                    let lhs_end = compact_offsets[start];
+                    if !check_lhs_binding || is_bound_threshold_lhs(&text[..lhs_end]) {
+                        outcome.has_bound_exact_9 = true;
+                    }
+                } else {
+                    outcome.has_conflicting = true;
+                }
+            }
+            offset = start + step;
+        }
+    }
+
+    // 3. English natural-language threshold phrases (`at least 9`, `target 9`, `dc 9`, `9 or higher`).
+    scan_phrase_thresholds(
+        &collapsed_ws,
+        &collapsed_ws,
+        None,
+        &["at least"],
+        true,
+        true,
+        check_lhs_binding,
+        &mut outcome,
+    );
+    scan_phrase_thresholds(
+        &collapsed_ws,
+        &collapsed_ws,
+        None,
+        &["target", "dc"],
+        true,
+        false,
+        check_lhs_binding,
+        &mut outcome,
+    );
+    let mut oh_offset = 0usize;
+    while let Some(rel) = collapsed_ws[oh_offset..].find(" or higher") {
+        let start = oh_offset + rel;
+        let after = start + " or higher".len();
+        let after_ok = collapsed_ws[after..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if after_ok {
+            let prefix = collapsed_ws[..start].trim_end();
+            let num_start = prefix
+                .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .map_or(0, |pos| {
+                    pos + prefix[pos..].chars().next().map_or(1, char::len_utf8)
+                });
+            let num_str = &prefix[num_start..];
+            if let Some((val, is_dec, rest)) = extract_leading_unsigned_number(num_str)
+                && rest.is_empty()
+            {
+                if val == 9 && !is_dec {
+                    if !check_lhs_binding || is_bound_threshold_lhs(&collapsed_ws[..num_start]) {
+                        outcome.has_bound_exact_9 = true;
+                    }
+                } else {
+                    outcome.has_conflicting = true;
+                }
+            }
+        }
+        oh_offset = start + 1;
+    }
+
+    outcome
+}
+
+fn segment_matches_strict_awakening_dice_rule(seg: &str) -> bool {
+    // Condition A: explicit additive relation between `2d6` and `意志` (either order),
+    // rejecting `-`, `*`, `×`, `/`, `÷`, `减`/`乘`/`除`, or separate clauses without addition.
+    let additive_spans = find_additive_awakening_expr_spans(seg);
+    if additive_spans.is_empty() {
+        return false;
+    }
+
+    // Condition B.1: zero conflicting threshold comparators anywhere in the sentence segment.
+    if scan_thresholds(seg, false).has_conflicting {
+        return false;
+    }
+
+    // Condition B.2: exact threshold `9` must follow and bind to the additive expression
+    // rather than a standalone attribute requirement (e.g., `意志属性需要 >= 9`).
+    additive_spans
+        .into_iter()
+        .any(|(_, expr_end)| scan_thresholds(&seg[expr_end..], true).has_bound_exact_9)
+}
+
+/// Strictly verifies that a single sentence/clause states the bloodline awakening dice rule
+/// (`2d6 + 意志 >= 9`) with exact threshold `9` and zero conflicting threshold comparators.
+pub(crate) fn contains_strict_awakening_dice_rule(text: &str) -> bool {
+    let norm = normalize_dice_rule_text(text);
+    split_dice_rule_sentences(&norm)
+        .into_iter()
+        .any(segment_matches_strict_awakening_dice_rule)
+}
+
+fn normalize_rule_formula_spacing(text: &str) -> String {
+    let normalized = text
+        .replace('≥', ">=")
+        .replace('≤', "<=")
+        .replace('＋', "+")
+        .replace('＝', "=");
+    let mut out = String::with_capacity(normalized.len());
+    let chars: Vec<char> = normalized.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            let prev = idx.checked_sub(1).and_then(|i| chars.get(i)).copied();
+            let next = chars.get(idx + 1).copied();
+            let adjacent_op = |c: Option<char>| matches!(c, Some('+' | '>' | '<' | '='));
+            if adjacent_op(prev) || adjacent_op(next) {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn evaluate_flexible_fact_score(
+    text: &str,
+    required_facts: &[&str],
+    forbidden_leaks: &[&str],
+) -> FactScore {
+    let norm_text = normalize_rule_formula_spacing(text);
+    let norm_required_owned: Vec<String> = required_facts
+        .iter()
+        .map(|f| normalize_rule_formula_spacing(f))
+        .collect();
+    let norm_required_refs: Vec<&str> = norm_required_owned.iter().map(String::as_str).collect();
+    let norm_score = FactScore::evaluate(&norm_text, &norm_required_refs, &[]);
+    let raw_leaks = FactScore::evaluate(text, &[], forbidden_leaks).forbidden_leaks_found;
+
+    let mut facts_hit = Vec::new();
+    let mut facts_missed = Vec::new();
+    let mut facts_negated = Vec::new();
+    for (raw_fact, norm_fact) in required_facts.iter().zip(norm_required_owned.iter()) {
+        if *raw_fact == "2d6 + 意志 >= 9" {
+            if norm_score.facts_negated.contains(norm_fact) {
+                facts_missed.push((*raw_fact).to_string());
+                facts_negated.push((*raw_fact).to_string());
+            } else if contains_strict_awakening_dice_rule(text) {
+                facts_hit.push((*raw_fact).to_string());
+            } else {
+                facts_missed.push((*raw_fact).to_string());
+            }
+        } else if norm_score.facts_hit.contains(norm_fact) {
+            facts_hit.push((*raw_fact).to_string());
+        } else {
+            facts_missed.push((*raw_fact).to_string());
+            if norm_score.facts_negated.contains(norm_fact) {
+                facts_negated.push((*raw_fact).to_string());
+            }
+        }
+    }
+    FactScore {
+        facts_hit,
+        facts_missed,
+        facts_negated,
+        forbidden_leaks_found: raw_leaks,
+    }
+}
+
+fn score_multihop_context(
+    text: &str,
+    fixture: &MultiHopChainFixture,
+) -> (usize, Vec<String>, Vec<String>, bool, bool, bool) {
+    let mut hit_labels = Vec::new();
+    let mut missed_labels = Vec::new();
+    for &(label, marker) in &fixture.hop_markers {
+        let hit = if marker == "2d6 + 意志 >= 9" {
+            contains_strict_awakening_dice_rule(text)
+        } else {
+            text.contains(marker)
+        };
+        if hit {
+            hit_labels.push(label.to_string());
+        } else {
+            missed_labels.push(label.to_string());
+        }
+    }
+    let hop1 = text.contains("HOP1_SILVER_DAGGER");
+    let hop2 = text.contains("HOP2_ECLIPSE_RITUAL");
+    let hop3 = text.contains("HOP3_CRIMSON_BLOODLINE");
+    let has_dice_rule = contains_strict_awakening_dice_rule(text);
+    let has_bloodline = hop3;
+    let has_frenzy = text.contains("红月狂化");
+    let hop4 = has_dice_rule && has_frenzy;
+    let recalled_hops =
+        usize::from(hop1) + usize::from(hop2) + usize::from(hop3) + usize::from(hop4);
+    (
+        recalled_hops,
+        hit_labels,
+        missed_labels,
+        has_dice_rule,
+        has_bloodline,
+        has_frenzy,
+    )
+}
+
+fn score_multihop_writer_reply(text: &str) -> (bool, bool, bool) {
+    let has_dice_rule = contains_strict_awakening_dice_rule(text);
+    let has_bloodline = text.contains("赤月血脉");
+    let has_frenzy = text.contains("红月狂化");
+    (has_dice_rule, has_bloodline, has_frenzy)
+}
+
+struct LiveTurnRunOutput {
+    metrics: LiveScenarioModeMetrics,
+    brief_or_worldinfo_text: String,
+    writer_reply_raw: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_turn_for_mode(
+    mode_label: &str,
+    eval_case: &EvalCase,
+    scoped_books: &[(WorldBookScope, String)],
+    chat_history: &[(String, String)],
+    user_input: &str,
+    use_compiler: bool,
+    use_llm_agent: bool,
+    cli: &CliArgs,
+    world_compiler_service: &WorldCompilerService,
+    provider_llm: Option<&ChatCompletionCompilerLlmClient>,
+) -> Result<LiveTurnRunOutput, String> {
+    let mut writer_messages: Vec<(String, String)> = chat_history.to_vec();
+    writer_messages.push(("user".to_string(), user_input.to_string()));
+    let llm_trait_opt: Option<&dyn WorldCompilerLlmClient> =
+        provider_llm.map(|client| client as &dyn WorldCompilerLlmClient);
+
+    let (
+        system_prompt,
+        brief_or_wi_text,
+        brief_tokens,
+        unit_vector_hits_count,
+        agent_steps_used,
+        agent_tool_calls,
+        agent_units_discovered,
+        agent_skipped_sufficient,
+        agent_skip_reason,
+        agent_zero_hit_rescue,
+        agent_budget_capped,
+        agent_prompt_tokens,
+        agent_completion_tokens,
+        plan_latency_ms,
+        local_stage_ms,
+        llm_stage_ms,
+    ) = if !use_compiler {
+        let start = Instant::now();
+        let (legacy_sys, legacy_res, _) = evaluate_legacy_baseline_context(
+            eval_case,
+            DEFAULT_EVAL_USER_NAME,
+            cli.fair_baseline_budget,
+        );
+        let plan_ms = start.elapsed().as_millis() as u64;
+        (
+            legacy_sys.clone(),
+            legacy_sys,
+            legacy_res.worldinfo_estimated_tokens,
+            0,
+            0,
+            0,
+            0,
+            false,
+            None,
+            false,
+            false,
+            0,
+            0,
+            plan_ms,
+            plan_ms,
+            0,
+        )
+    } else {
+        let start = Instant::now();
+        let planned = world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: scoped_books.to_vec(),
+                    chat_history: chat_history.to_vec(),
+                    user_input: user_input.to_string(),
+                    available_context_tokens: Some(DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS),
+                    explicit_token_budget: cli.budget,
+                    use_llm_reconstructor: use_llm_agent
+                        && !cli.no_llm_plan
+                        && llm_trait_opt.is_some(),
+                    adaptive_retrieval_agent_enabled: use_llm_agent,
+                    agent_max_steps: 3,
+                    auto_vector_index_enabled: true,
+                    sync_unit_vectors_inline: true,
+                    ..Default::default()
+                },
+                if use_llm_agent && !cli.no_llm_plan {
+                    llm_trait_opt
+                } else {
+                    None
+                },
+            )
+            .await
+            .map_err(|err| {
+                format!(
+                    "multihop-live {mode_label} plan failed for '{}': {}",
+                    eval_case.id,
+                    sanitize_eval_error(&err.to_string())
+                )
+            })?;
+        let plan_ms = start.elapsed().as_millis() as u64;
+        let sys = if planned.brief.text.trim().is_empty() {
+            eval_case.character_persona.clone()
+        } else {
+            format!("{}\n\n{}", eval_case.character_persona, planned.brief.text)
+        };
+        (
+            sys,
+            planned.brief.text,
+            planned.trace.brief_tokens,
+            planned.trace.unit_vector_hits_count,
+            planned.trace.agent_steps_used,
+            planned.trace.agent_tool_calls,
+            planned.trace.agent_units_discovered,
+            planned.trace.agent_skipped_sufficient,
+            planned.trace.agent_skip_reason,
+            planned.trace.agent_zero_hit_rescue,
+            planned.trace.agent_budget_capped,
+            planned.trace.reconstructor_prompt_tokens,
+            planned.trace.reconstructor_completion_tokens,
+            plan_ms,
+            planned.trace.local_stage_ms,
+            planned.trace.llm_stage_ms,
+        )
+    };
+
+    let ctx_score = evaluate_flexible_fact_score(
+        &system_prompt,
+        &eval_case.required_facts,
+        &eval_case.forbidden_leaks,
+    );
+    let writer_prompt_estimated_tokens =
+        estimate_chat_prompt_tokens(&system_prompt, &writer_messages);
+    let mut writer_prompt_tokens = 0usize;
+    let mut writer_completion_tokens = 0usize;
+    let mut writer_latency_ms = 0u64;
+    let mut writer_facts_hit = None;
+    let mut writer_hit_labels = Vec::new();
+    let mut writer_missed_labels = Vec::new();
+    let mut writer_forbidden_leaks = Vec::new();
+    let mut writer_reply_preview = None;
+    let mut writer_reply_raw = None;
+    let mut error = None;
+
+    if !cli.dry_run
+        && let Some(client) = provider_llm
+    {
+        let w_start = Instant::now();
+        match client
+            .complete_chat_messages(
+                &system_prompt,
+                &writer_messages,
+                WRITER_MAX_TOKENS,
+                WRITER_TEMPERATURE,
+            )
+            .await
+        {
+            Ok(resp) => {
+                writer_latency_ms = w_start.elapsed().as_millis() as u64;
+                writer_prompt_tokens = resp.prompt_tokens;
+                writer_completion_tokens = resp.completion_tokens;
+                let w_score = evaluate_flexible_fact_score(
+                    &resp.text,
+                    &eval_case.required_facts,
+                    &eval_case.forbidden_leaks,
+                );
+                writer_facts_hit = Some(w_score.facts_hit.len());
+                writer_hit_labels = w_score.facts_hit;
+                writer_missed_labels = w_score.facts_missed;
+                writer_forbidden_leaks = w_score.forbidden_leaks_found;
+                writer_reply_preview = Some(clip_preview(&resp.text, 500));
+                writer_reply_raw = Some(resp.text);
+            }
+            Err(err) => {
+                writer_latency_ms = w_start.elapsed().as_millis() as u64;
+                error = Some(sanitize_eval_error(&err.to_string()));
+            }
+        }
+    }
+
+    let agent_total_tokens = agent_prompt_tokens.saturating_add(agent_completion_tokens);
+    let writer_total_tokens = writer_prompt_tokens.saturating_add(writer_completion_tokens);
+    let total_billed_tokens = compute_total_turn_tokens(
+        agent_prompt_tokens,
+        agent_completion_tokens,
+        writer_prompt_tokens,
+        writer_completion_tokens,
+        writer_prompt_estimated_tokens,
+    );
+    let total_latency_ms = plan_latency_ms.saturating_add(writer_latency_ms);
+
+    Ok(LiveTurnRunOutput {
+        metrics: LiveScenarioModeMetrics {
+            mode: mode_label.to_string(),
+            context_facts_hit: ctx_score.facts_hit.len(),
+            context_facts_total: eval_case.required_facts.len(),
+            context_hit_labels: ctx_score.facts_hit,
+            context_missed_labels: ctx_score.facts_missed,
+            context_forbidden_leaks: ctx_score.forbidden_leaks_found,
+            writer_facts_hit,
+            writer_facts_total: eval_case.required_facts.len(),
+            writer_hit_labels,
+            writer_missed_labels,
+            writer_forbidden_leaks,
+            unit_vector_hits_count,
+            agent_steps_used,
+            agent_tool_calls,
+            agent_units_discovered,
+            agent_skipped_sufficient,
+            agent_skip_reason,
+            agent_zero_hit_rescue,
+            agent_budget_capped,
+            brief_tokens,
+            agent_prompt_tokens,
+            agent_completion_tokens,
+            agent_total_tokens,
+            writer_prompt_estimated_tokens,
+            writer_prompt_tokens,
+            writer_completion_tokens,
+            writer_total_tokens,
+            total_billed_tokens,
+            plan_latency_ms,
+            local_stage_ms,
+            llm_stage_ms,
+            writer_latency_ms,
+            total_latency_ms,
+            writer_reply_preview,
+            error,
+        },
+        brief_or_worldinfo_text: brief_or_wi_text,
+        writer_reply_raw,
+    })
+}
+
+fn build_multihop_comparison_from_run(
+    run: &LiveTurnRunOutput,
+    fixture: &MultiHopChainFixture,
+) -> MultiHopModeComparison {
+    let (
+        recalled_hops,
+        recalled_hop_labels,
+        missed_hop_labels,
+        context_has_dice_rule,
+        context_has_bloodline,
+        context_has_frenzy,
+    ) = score_multihop_context(&run.brief_or_worldinfo_text, fixture);
+    let (writer_has_dice_rule, writer_has_bloodline, writer_has_frenzy) = run
+        .writer_reply_raw
+        .as_deref()
+        .map(|txt| {
+            let (d, b, f) = score_multihop_writer_reply(txt);
+            (Some(d), Some(b), Some(f))
+        })
+        .unwrap_or((None, None, None));
+    let m = &run.metrics;
+    MultiHopModeComparison {
+        mode: m.mode.clone(),
+        recalled_hops,
+        total_hops: 4,
+        recalled_hop_labels,
+        missed_hop_labels,
+        context_has_dice_rule,
+        context_has_bloodline,
+        context_has_frenzy,
+        unit_vector_hits_count: m.unit_vector_hits_count,
+        agent_steps_used: m.agent_steps_used,
+        agent_tool_calls: m.agent_tool_calls,
+        agent_units_discovered: m.agent_units_discovered,
+        agent_skipped_sufficient: m.agent_skipped_sufficient,
+        agent_zero_hit_rescue: m.agent_zero_hit_rescue,
+        agent_budget_capped: m.agent_budget_capped,
+        brief_tokens: m.brief_tokens,
+        reconstructor_prompt_tokens: m.agent_prompt_tokens,
+        reconstructor_completion_tokens: m.agent_completion_tokens,
+        reconstructor_tokens: m.agent_total_tokens,
+        plan_latency_ms: m.plan_latency_ms,
+        local_stage_ms: m.local_stage_ms,
+        llm_stage_ms: m.llm_stage_ms,
+        writer_has_dice_rule,
+        writer_has_bloodline,
+        writer_has_frenzy,
+        writer_prompt_tokens: m.writer_prompt_tokens,
+        writer_completion_tokens: m.writer_completion_tokens,
+        total_billed_tokens: m.total_billed_tokens,
+        writer_latency_ms: m.writer_latency_ms,
+        total_latency_ms: m.total_latency_ms,
+        writer_reply_preview: m.writer_reply_preview.clone(),
+        error: m.error.clone(),
+    }
+}
+
+async fn run_live_chat_path_turn_for_multihop(
+    mode_label: &str,
+    eval_case: &EvalCase,
+    fixture: &MultiHopChainFixture,
+    cli: &CliArgs,
+    provider_llm: Option<&Arc<ChatCompletionCompilerLlmClient>>,
+) -> Result<LiveTurnRunOutput, String> {
+    let llm_for_cc: Option<Arc<dyn WorldCompilerLlmClient>> = if !cli.no_llm_plan {
+        provider_llm.map(|client| Arc::clone(client) as Arc<dyn WorldCompilerLlmClient>)
+    } else {
+        None
+    };
+
+    let stack =
+        build_semantics_audit_harness_with_options(cli.real_local_embeddings, None, llm_for_cc)?;
+    stack
+        .world_info_repo
+        .replace_book_entries(
+            &fixture.book_name,
+            fixture.entries.clone(),
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("multihop-live S6 chat-path seed failed: {err}"))?;
+    stack
+        .world_compiler_service
+        .compile_books(
+            std::slice::from_ref(&fixture.book_name),
+            &CompileBooksOptions::default(),
+            None,
+        )
+        .await
+        .map_err(|err| format!("multihop-live S6 chat-path compile_books failed: {err}"))?;
+
+    let settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_llm".to_string()),
+            auto_vector_index_enabled: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stack
+        .settings_repository
+        .save_tauritavern_settings(&settings)
+        .await
+        .map_err(|err| format!("multihop-live S6 save_tauritavern_settings failed: {err}"))?;
+
+    let character_id = "LiveBracketlessGM";
+    let chat_file_name = "chat_s6_bracketless.jsonl";
+    let mut chat = Chat::new(DEFAULT_EVAL_USER_NAME, character_id);
+    chat.file_name = Some(chat_file_name.to_string());
+    chat.add_message(ChatMessage::user(
+        DEFAULT_EVAL_USER_NAME,
+        &fixture.multihop_user_input,
+    ));
+    stack
+        .chat_repository
+        .save(&chat)
+        .await
+        .map_err(|err| format!("multihop-live S6 save chat failed: {err}"))?;
+
+    let plan_start = Instant::now();
+    let compiled = stack
+        .context_compiler_service
+        .compile_chat_context(CompileChatContextInput {
+            chat_ref: Some(AgentChatRef::Character {
+                character_id: character_id.to_string(),
+                file_name: chat_file_name.to_string(),
+            }),
+            stable_chat_id: "multihop-live-s6-bracketless".to_string(),
+            inline_preset: Some(json!({
+                "prompts": [{ "identifier": "main", "content": fixture.character_persona }],
+                "openai_max_context": DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS,
+                "openai_max_tokens": WRITER_MAX_TOKENS
+            })),
+            user_name: Some(DEFAULT_EVAL_USER_NAME.to_string()),
+            extra_world_books: vec![(WorldBookScope::Character, fixture.book_name.clone())],
+            world_info_hard_token_cap: cli.budget,
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: false,
+            world_info_compiler_mode: None,
+            ..Default::default()
+        })
+        .await
+        .map_err(|err| {
+            format!(
+                "multihop-live S6 compile_chat_context failed: {}",
+                sanitize_eval_error(&err.to_string())
+            )
+        })?;
+    let plan_latency_ms = plan_start.elapsed().as_millis() as u64;
+
+    let diags = compiled
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .map(|t| t.diagnostics.as_slice())
+        .unwrap_or(&[]);
+    let telemetry = parse_world_compiler_diag_telemetry(diags);
+    let outbound_text = compiled_context_full_text(&compiled);
+    let outbound_messages = compiled_context_to_wire_messages(&compiled);
+    let ctx_score = evaluate_flexible_fact_score(
+        &outbound_text,
+        &eval_case.required_facts,
+        &eval_case.forbidden_leaks,
+    );
+    let writer_prompt_estimated_tokens = estimate_chat_prompt_tokens("", &outbound_messages);
+
+    let mut writer_prompt_tokens = 0usize;
+    let mut writer_completion_tokens = 0usize;
+    let mut writer_latency_ms = 0u64;
+    let mut writer_facts_hit = None;
+    let mut writer_hit_labels = Vec::new();
+    let mut writer_missed_labels = Vec::new();
+    let mut writer_forbidden_leaks = Vec::new();
+    let mut writer_reply_preview = None;
+    let mut writer_reply_raw = None;
+    let mut error = None;
+
+    if !cli.dry_run
+        && let Some(client) = provider_llm
+    {
+        let w_start = Instant::now();
+        match client
+            .complete_chat_messages(
+                "",
+                &outbound_messages,
+                WRITER_MAX_TOKENS,
+                WRITER_TEMPERATURE,
+            )
+            .await
+        {
+            Ok(resp) => {
+                writer_latency_ms = w_start.elapsed().as_millis() as u64;
+                writer_prompt_tokens = resp.prompt_tokens;
+                writer_completion_tokens = resp.completion_tokens;
+                let w_score = evaluate_flexible_fact_score(
+                    &resp.text,
+                    &eval_case.required_facts,
+                    &eval_case.forbidden_leaks,
+                );
+                writer_facts_hit = Some(w_score.facts_hit.len());
+                writer_hit_labels = w_score.facts_hit;
+                writer_missed_labels = w_score.facts_missed;
+                writer_forbidden_leaks = w_score.forbidden_leaks_found;
+                writer_reply_preview = Some(clip_preview(&resp.text, 500));
+                writer_reply_raw = Some(resp.text);
+            }
+            Err(err) => {
+                writer_latency_ms = w_start.elapsed().as_millis() as u64;
+                error = Some(sanitize_eval_error(&err.to_string()));
+            }
+        }
+    }
+
+    let agent_total_tokens = telemetry
+        .agent_prompt_tokens
+        .saturating_add(telemetry.agent_completion_tokens);
+    let writer_total_tokens = writer_prompt_tokens.saturating_add(writer_completion_tokens);
+    let total_billed_tokens = compute_total_turn_tokens(
+        telemetry.agent_prompt_tokens,
+        telemetry.agent_completion_tokens,
+        writer_prompt_tokens,
+        writer_completion_tokens,
+        writer_prompt_estimated_tokens,
+    );
+    let local_stage_ms = plan_latency_ms.saturating_sub(telemetry.llm_stage_ms);
+    let total_latency_ms = plan_latency_ms.saturating_add(writer_latency_ms);
+
+    Ok(LiveTurnRunOutput {
+        metrics: LiveScenarioModeMetrics {
+            mode: mode_label.to_string(),
+            context_facts_hit: ctx_score.facts_hit.len(),
+            context_facts_total: eval_case.required_facts.len(),
+            context_hit_labels: ctx_score.facts_hit,
+            context_missed_labels: ctx_score.facts_missed,
+            context_forbidden_leaks: ctx_score.forbidden_leaks_found,
+            writer_facts_hit,
+            writer_facts_total: eval_case.required_facts.len(),
+            writer_hit_labels,
+            writer_missed_labels,
+            writer_forbidden_leaks,
+            unit_vector_hits_count: 0,
+            agent_steps_used: telemetry.agent_steps_used,
+            agent_tool_calls: telemetry.agent_tool_calls,
+            agent_units_discovered: telemetry.agent_units_discovered,
+            agent_skipped_sufficient: telemetry.agent_skipped_sufficient,
+            agent_skip_reason: None,
+            agent_zero_hit_rescue: telemetry.agent_zero_hit_rescue,
+            agent_budget_capped: telemetry.agent_budget_capped,
+            brief_tokens: telemetry.brief_tokens,
+            agent_prompt_tokens: telemetry.agent_prompt_tokens,
+            agent_completion_tokens: telemetry.agent_completion_tokens,
+            agent_total_tokens,
+            writer_prompt_estimated_tokens,
+            writer_prompt_tokens,
+            writer_completion_tokens,
+            writer_total_tokens,
+            total_billed_tokens,
+            plan_latency_ms,
+            local_stage_ms,
+            llm_stage_ms: telemetry.llm_stage_ms,
+            writer_latency_ms,
+            total_latency_ms,
+            writer_reply_preview,
+            error,
+        },
+        brief_or_worldinfo_text: outbound_text,
+        writer_reply_raw,
+    })
+}
+
+async fn run_multihop_live(
+    cli: &CliArgs,
+    source_mode: &str,
+    provider_llm_arc: Option<&Arc<ChatCompletionCompilerLlmClient>>,
+) -> Result<MultiHopLiveReport, String> {
+    let provider_llm = provider_llm_arc.map(Arc::as_ref);
+    let mh_fixture: MultiHopChainFixture = build_multihop_rp_chain_fixture();
+    let rescue_fixture: ZeroKeywordBlindRescueFixture = build_zero_keyword_blind_rescue_fixture();
+    let contract_fixture: FunctionalBlueLightPlaybookFixture =
+        build_functional_blue_light_playbook_fixture();
+    let multiturn_fixture: MultiTurnFrostKeyFixture = build_multiturn_frost_key_fixture();
+    let s6_fixture: MultiHopChainFixture = build_multihop_chain_fixture_with_book_and_hop1_ref(
+        "eval_s6_bracketless_crimson_moon",
+        "唤醒月蚀仪式",
+    );
+    let s6_bracketless_verified = !s6_fixture
+        .entries
+        .iter()
+        .any(|e| e.content.contains('【') || e.content.contains('】'));
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix("tt-world-compiler-multihop-live-")
+        .tempdir()
+        .map_err(|err| format!("Failed to create multihop-live tempdir: {err}"))?;
+    let vectors_dir = temp_dir.path().join("vectors");
+    fs::create_dir_all(&vectors_dir)
+        .map_err(|err| format!("Failed to create multihop-live vectors dir: {err}"))?;
+    let library = SqliteLibrary::open(temp_dir.path())
+        .map_err(|err| format!("Failed to open multihop-live sqlite: {err}"))?;
+
+    let world_info_repo: Arc<dyn WorldInfoRepository> = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&library),
+        Arc::new(PageGeneration::default()),
+        COMMIT_FRAME_BYTES,
+    ));
+    let world_compiler_repo: Arc<dyn WorldCompilerRepository> =
+        Arc::new(SqliteWorldCompilerRepository::new(Arc::clone(&library)));
+    let secret_repo: Arc<dyn SecretRepository> =
+        Arc::new(SqliteSecretRepository::new(Arc::clone(&library)));
+    let (wi_vector_repo, embedding_service, _recorder) = build_eval_vector_stack(
+        vectors_dir.join("vectors.redb"),
+        secret_repo,
+        cli.real_local_embeddings,
+    )?;
+    let world_compiler_service = Arc::new(
+        WorldCompilerService::new(world_info_repo.clone(), world_compiler_repo)
+            .with_vector_recall(wi_vector_repo, embedding_service),
+    );
+
+    // Seed and warm-compile all 5 benchmark books locally once (fair warm-start baseline).
+    for (book_name, entries) in [
+        (&mh_fixture.book_name, &mh_fixture.entries),
+        (&rescue_fixture.book_name, &rescue_fixture.entries),
+        (&contract_fixture.book_name, &contract_fixture.entries),
+        (&multiturn_fixture.book_name, &multiturn_fixture.entries),
+        (&s6_fixture.book_name, &s6_fixture.entries),
+    ] {
+        world_info_repo
+            .replace_book_entries(book_name, entries.clone(), WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("multihop-live seed book '{book_name}' failed: {err}"))?;
+    }
+    let all_books = vec![
+        mh_fixture.book_name.clone(),
+        rescue_fixture.book_name.clone(),
+        contract_fixture.book_name.clone(),
+        multiturn_fixture.book_name.clone(),
+        s6_fixture.book_name.clone(),
+    ];
+    world_compiler_service
+        .compile_books(&all_books, &CompileBooksOptions::default(), None)
+        .await
+        .map_err(|err| format!("multihop-live warm compile_books failed: {err}"))?;
+
+    let mut scenarios = Vec::<LiveScenarioResult>::with_capacity(6);
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: 4-Hop Hidden Causal Mechanics Chain (agent_max_steps = 3)
+    // -------------------------------------------------------------------------
+    let s1_case = EvalCase {
+        id: "s1_4hop_causal_chain",
+        title: "S1: 4-Hop Causal Mechanics Chain (滴血银匕->月蚀仪式->赤月血脉->2d6+意志>=9)",
+        suite: "multihop_live",
+        description: "4-hop RP chain comparing Legacy vs CompilerLocal vs CompilerLlm Adaptive 3-Step Agent",
+        books: vec![(
+            WorldBookScope::Character,
+            mh_fixture.book_name.clone(),
+            mh_fixture.entries.clone(),
+        )],
+        character_name: mh_fixture.character_name.clone(),
+        character_persona: mh_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: mh_fixture.multihop_user_input.clone(),
+        required_facts: vec![
+            "滴血银匕",
+            "月蚀仪式",
+            "赤月血脉",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ],
+        forbidden_leaks: Vec::new(),
+        needs_verbatim_detail: true,
+    };
+    let s1_scope = vec![(WorldBookScope::Character, mh_fixture.book_name.clone())];
+    let s1_legacy_run = run_live_turn_for_mode(
+        "Legacy",
+        &s1_case,
+        &s1_scope,
+        &[],
+        &mh_fixture.multihop_user_input,
+        false,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s1_local_run = run_live_turn_for_mode(
+        "CompilerLocal",
+        &s1_case,
+        &s1_scope,
+        &[],
+        &mh_fixture.multihop_user_input,
+        true,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s1_agent_run = run_live_turn_for_mode(
+        "CompilerLlm (Adaptive 3-Step)",
+        &s1_case,
+        &s1_scope,
+        &[],
+        &mh_fixture.multihop_user_input,
+        true,
+        true,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let legacy = build_multihop_comparison_from_run(&s1_legacy_run, &mh_fixture);
+    let compiler_local = build_multihop_comparison_from_run(&s1_local_run, &mh_fixture);
+    let compiler_llm_agent = build_multihop_comparison_from_run(&s1_agent_run, &mh_fixture);
+    scenarios.push(LiveScenarioResult {
+        id: s1_case.id.to_string(),
+        title: s1_case.title.to_string(),
+        user_input: mh_fixture.multihop_user_input.clone(),
+        legacy: s1_legacy_run.metrics,
+        compiler_local: s1_local_run.metrics,
+        compiler_llm_agent: s1_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: Simple Routine Turn (True Zero-Call Sufficiency Gate)
+    // -------------------------------------------------------------------------
+    let s2_case = EvalCase {
+        id: "s2_simple_routine_turn",
+        title: "S2: Simple Routine Turn (旧港口酒馆点热麦酒 -> Zero-Call Gate)",
+        suite: "multihop_live",
+        description: "Routine 1-hop tavern turn proving Zero-Call Sufficiency Gate (0 agent calls, 0 agent tokens, <20ms)",
+        books: vec![(
+            WorldBookScope::Character,
+            mh_fixture.book_name.clone(),
+            mh_fixture.entries.clone(),
+        )],
+        character_name: mh_fixture.character_name.clone(),
+        character_persona: mh_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: mh_fixture.simple_user_input.clone(),
+        required_facts: vec!["玛尔塔", "肉桂", "铜币"],
+        forbidden_leaks: Vec::new(),
+        needs_verbatim_detail: false,
+    };
+    let s2_legacy_run = run_live_turn_for_mode(
+        "Legacy",
+        &s2_case,
+        &s1_scope,
+        &[],
+        &mh_fixture.simple_user_input,
+        false,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s2_local_run = run_live_turn_for_mode(
+        "CompilerLocal",
+        &s2_case,
+        &s1_scope,
+        &[],
+        &mh_fixture.simple_user_input,
+        true,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s2_agent_run = run_live_turn_for_mode(
+        "CompilerLlm (Adaptive 3-Step)",
+        &s2_case,
+        &s1_scope,
+        &[],
+        &mh_fixture.simple_user_input,
+        true,
+        true,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s2_m = &s2_agent_run.metrics;
+    let simple_turn_agent = MultiHopSimpleTurnResult {
+        user_input: mh_fixture.simple_user_input.clone(),
+        agent_steps_used: s2_m.agent_steps_used,
+        agent_tool_calls: s2_m.agent_tool_calls,
+        agent_units_discovered: s2_m.agent_units_discovered,
+        agent_skipped_sufficient: s2_m.agent_skipped_sufficient,
+        agent_skip_reason: s2_m.agent_skip_reason.clone(),
+        zero_call_skipped: s2_m.agent_skipped_sufficient
+            && s2_m.agent_steps_used == 0
+            && s2_m.agent_total_tokens == 0,
+        finished_in_one_step: s2_m.agent_steps_used <= 1 && s2_m.agent_tool_calls == 0,
+        simple_fact_recalled: s2_agent_run
+            .brief_or_worldinfo_text
+            .contains(mh_fixture.simple_marker),
+        brief_tokens: s2_m.brief_tokens,
+        reconstructor_tokens: s2_m.agent_total_tokens,
+        writer_prompt_tokens: s2_m.writer_prompt_tokens,
+        writer_completion_tokens: s2_m.writer_completion_tokens,
+        total_billed_tokens: s2_m.total_billed_tokens,
+        plan_latency_ms: s2_m.plan_latency_ms,
+        writer_latency_ms: s2_m.writer_latency_ms,
+        total_latency_ms: s2_m.total_latency_ms,
+        writer_reply_preview: s2_m.writer_reply_preview.clone(),
+        error: s2_m.error.clone(),
+    };
+    scenarios.push(LiveScenarioResult {
+        id: s2_case.id.to_string(),
+        title: s2_case.title.to_string(),
+        user_input: mh_fixture.simple_user_input.clone(),
+        legacy: s2_legacy_run.metrics,
+        compiler_local: s2_local_run.metrics,
+        compiler_llm_agent: s2_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Zero-Keyword-Overlap Unsectioned Blind Rescue
+    // -------------------------------------------------------------------------
+    let s3_case = EvalCase {
+        id: "s3_zero_keyword_blind_rescue",
+        title: "S3: Zero-Keyword Unsectioned Blind Rescue (黑蚀泉眼与祈愿反噬)",
+        suite: "multihop_live",
+        description: "Zero shared keywords/bigrams between user query and unsectioned hidden rule; Zero-Hit Rescue Agent wakes from book manifest",
+        books: vec![(
+            WorldBookScope::Character,
+            rescue_fixture.book_name.clone(),
+            rescue_fixture.entries.clone(),
+        )],
+        character_name: rescue_fixture.character_name.clone(),
+        character_persona: rescue_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: rescue_fixture.user_input.clone(),
+        required_facts: rescue_fixture.required_facts.clone(),
+        forbidden_leaks: Vec::new(),
+        needs_verbatim_detail: true,
+    };
+    let s3_scope = vec![(WorldBookScope::Character, rescue_fixture.book_name.clone())];
+    let s3_legacy_run = run_live_turn_for_mode(
+        "Legacy",
+        &s3_case,
+        &s3_scope,
+        &[],
+        &rescue_fixture.user_input,
+        false,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s3_local_run = run_live_turn_for_mode(
+        "CompilerLocal",
+        &s3_case,
+        &s3_scope,
+        &[],
+        &rescue_fixture.user_input,
+        true,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s3_agent_run = run_live_turn_for_mode(
+        "CompilerLlm (Adaptive 3-Step)",
+        &s3_case,
+        &s3_scope,
+        &[],
+        &rescue_fixture.user_input,
+        true,
+        true,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    scenarios.push(LiveScenarioResult {
+        id: s3_case.id.to_string(),
+        title: s3_case.title.to_string(),
+        user_input: rescue_fixture.user_input.clone(),
+        legacy: s3_legacy_run.metrics,
+        compiler_local: s3_local_run.metrics,
+        compiler_llm_agent: s3_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 4: Functional Blue-Light Contract + Hidden Playbook Compliance
+    // -------------------------------------------------------------------------
+    let s4_case = EvalCase {
+        id: "s4_functional_blue_light_playbook",
+        title: "S4: Functional Blue-Light Contract + Hidden Playbook (雾港观测记录 + 白雾警铃)",
+        suite: "multihop_live",
+        description: "Compact behavioral turn contract + triggered playbook vs bulky irrelevant constant chronicles",
+        books: vec![(
+            WorldBookScope::Character,
+            contract_fixture.book_name.clone(),
+            contract_fixture.entries.clone(),
+        )],
+        character_name: contract_fixture.character_name.clone(),
+        character_persona: contract_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: contract_fixture.user_input.clone(),
+        required_facts: contract_fixture.required_facts.clone(),
+        forbidden_leaks: contract_fixture.forbidden_leaks.clone(),
+        needs_verbatim_detail: false,
+    };
+    let s4_scope = vec![(
+        WorldBookScope::Character,
+        contract_fixture.book_name.clone(),
+    )];
+    let s4_legacy_run = run_live_turn_for_mode(
+        "Legacy",
+        &s4_case,
+        &s4_scope,
+        &[],
+        &contract_fixture.user_input,
+        false,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s4_local_run = run_live_turn_for_mode(
+        "CompilerLocal",
+        &s4_case,
+        &s4_scope,
+        &[],
+        &contract_fixture.user_input,
+        true,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s4_agent_run = run_live_turn_for_mode(
+        "CompilerLlm (Adaptive 3-Step)",
+        &s4_case,
+        &s4_scope,
+        &[],
+        &contract_fixture.user_input,
+        true,
+        true,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    scenarios.push(LiveScenarioResult {
+        id: s4_case.id.to_string(),
+        title: s4_case.title.to_string(),
+        user_input: contract_fixture.user_input.clone(),
+        legacy: s4_legacy_run.metrics,
+        compiler_local: s4_local_run.metrics,
+        compiler_llm_agent: s4_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 5: 2-Turn Stateful Multi-Turn Blind Continuation (霜纹钥匙 -> 冰封密室锁芯)
+    // -------------------------------------------------------------------------
+    let s5_scope = vec![(
+        WorldBookScope::Character,
+        multiturn_fixture.book_name.clone(),
+    )];
+    let s5_t1_case = EvalCase {
+        id: "s5_multiturn_t1_discover",
+        title: "S5 Turn 1: Discover 霜纹钥匙",
+        suite: "multihop_live",
+        description: "Turn 1 discovers sealed artifact 霜纹钥匙",
+        books: vec![(
+            WorldBookScope::Character,
+            multiturn_fixture.book_name.clone(),
+            multiturn_fixture.entries.clone(),
+        )],
+        character_name: multiturn_fixture.character_name.clone(),
+        character_persona: multiturn_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: multiturn_fixture.turn1_user_input.clone(),
+        required_facts: multiturn_fixture.turn1_required_facts.clone(),
+        forbidden_leaks: Vec::new(),
+        needs_verbatim_detail: false,
+    };
+
+    let run_s5_two_turns = |use_compiler: bool, use_llm_agent: bool, mode_label: &'static str| {
+        let s5_t1_case = s5_t1_case.clone();
+        let s5_scope = s5_scope.clone();
+        let multiturn_fixture = multiturn_fixture.clone();
+        let world_compiler_service = Arc::clone(&world_compiler_service);
+        async move {
+            let t1 = run_live_turn_for_mode(
+                mode_label,
+                &s5_t1_case,
+                &s5_scope,
+                &[],
+                &multiturn_fixture.turn1_user_input,
+                use_compiler,
+                use_llm_agent,
+                cli,
+                &world_compiler_service,
+                provider_llm,
+            )
+            .await?;
+            let t1_assistant = t1
+                .writer_reply_raw
+                .clone()
+                .unwrap_or_else(|| multiturn_fixture.turn1_fallback_assistant.clone());
+            let history_t2 = vec![
+                (
+                    "user".to_string(),
+                    multiturn_fixture.turn1_user_input.clone(),
+                ),
+                ("assistant".to_string(), t1_assistant),
+            ];
+            let s5_t2_case = EvalCase {
+                id: "s5_multiturn_frost_key",
+                title: "S5: 2-Turn Stateful Continuation (霜纹钥匙 -> 隐式开锁 -> 冰封密室锁芯)",
+                suite: "multihop_live",
+                description: "Turn 2 uses 霜纹钥匙 implicitly without repeating the keyword",
+                books: s5_t1_case.books.clone(),
+                character_name: multiturn_fixture.character_name.clone(),
+                character_persona: multiturn_fixture.character_persona.clone(),
+                chat_history: history_t2.clone(),
+                user_input: multiturn_fixture.turn2_user_input.clone(),
+                required_facts: multiturn_fixture.turn2_required_facts.clone(),
+                forbidden_leaks: Vec::new(),
+                needs_verbatim_detail: true,
+            };
+            let t2 = run_live_turn_for_mode(
+                mode_label,
+                &s5_t2_case,
+                &s5_scope,
+                &history_t2,
+                &multiturn_fixture.turn2_user_input,
+                use_compiler,
+                use_llm_agent,
+                cli,
+                &world_compiler_service,
+                provider_llm,
+            )
+            .await?;
+
+            // Aggregate cumulative 2-turn billed tokens & latencies while preserving Turn 2's
+            // blind continuation recall/compliance metrics.
+            let mut combined = t2.metrics;
+            combined.agent_steps_used = combined
+                .agent_steps_used
+                .saturating_add(t1.metrics.agent_steps_used);
+            combined.agent_tool_calls = combined
+                .agent_tool_calls
+                .saturating_add(t1.metrics.agent_tool_calls);
+            combined.agent_units_discovered = combined
+                .agent_units_discovered
+                .saturating_add(t1.metrics.agent_units_discovered);
+            combined.agent_prompt_tokens = combined
+                .agent_prompt_tokens
+                .saturating_add(t1.metrics.agent_prompt_tokens);
+            combined.agent_completion_tokens = combined
+                .agent_completion_tokens
+                .saturating_add(t1.metrics.agent_completion_tokens);
+            combined.agent_total_tokens = combined
+                .agent_total_tokens
+                .saturating_add(t1.metrics.agent_total_tokens);
+            combined.writer_prompt_estimated_tokens = combined
+                .writer_prompt_estimated_tokens
+                .saturating_add(t1.metrics.writer_prompt_estimated_tokens);
+            combined.writer_prompt_tokens = combined
+                .writer_prompt_tokens
+                .saturating_add(t1.metrics.writer_prompt_tokens);
+            combined.writer_completion_tokens = combined
+                .writer_completion_tokens
+                .saturating_add(t1.metrics.writer_completion_tokens);
+            combined.writer_total_tokens = combined
+                .writer_total_tokens
+                .saturating_add(t1.metrics.writer_total_tokens);
+            combined.total_billed_tokens = combined
+                .total_billed_tokens
+                .saturating_add(t1.metrics.total_billed_tokens);
+            combined.plan_latency_ms = combined
+                .plan_latency_ms
+                .saturating_add(t1.metrics.plan_latency_ms);
+            combined.local_stage_ms = combined
+                .local_stage_ms
+                .saturating_add(t1.metrics.local_stage_ms);
+            combined.llm_stage_ms = combined
+                .llm_stage_ms
+                .saturating_add(t1.metrics.llm_stage_ms);
+            combined.writer_latency_ms = combined
+                .writer_latency_ms
+                .saturating_add(t1.metrics.writer_latency_ms);
+            combined.total_latency_ms = combined
+                .total_latency_ms
+                .saturating_add(t1.metrics.total_latency_ms);
+            if combined.error.is_none() {
+                combined.error = t1.metrics.error;
+            }
+            Ok::<LiveScenarioModeMetrics, String>(combined)
+        }
+    };
+
+    let s5_legacy = run_s5_two_turns(false, false, "Legacy").await?;
+    let s5_local = run_s5_two_turns(true, false, "CompilerLocal").await?;
+    let s5_agent = run_s5_two_turns(true, true, "CompilerLlm (Adaptive 3-Step)").await?;
+    scenarios.push(LiveScenarioResult {
+        id: "s5_multiturn_frost_key".to_string(),
+        title: "S5: 2-Turn Stateful Continuation (霜纹钥匙 -> 隐式开锁 -> 冰封密室锁芯)"
+            .to_string(),
+        user_input: multiturn_fixture.turn2_user_input,
+        legacy: s5_legacy,
+        compiler_local: s5_local,
+        compiler_llm_agent: s5_agent,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 6: Bracketless 4-Hop Chain through FULL ContextCompilerService::compile_chat_context
+    // -------------------------------------------------------------------------
+    let s6_case = EvalCase {
+        id: "s6_bracketless_chat_path_multihop",
+        title: "S6: Bracketless Full Chat-Path 4-Hop (唤醒月蚀仪式 -> ContextCompilerService -> Writer)",
+        suite: "multihop_live",
+        description: "Bracketless (zero 【】) 4-hop chain comparing Legacy vs CompilerLocal vs FULL ContextCompilerService::compile_chat_context + live Writer",
+        books: vec![(
+            WorldBookScope::Character,
+            s6_fixture.book_name.clone(),
+            s6_fixture.entries.clone(),
+        )],
+        character_name: s6_fixture.character_name.clone(),
+        character_persona: s6_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s6_fixture.multihop_user_input.clone(),
+        required_facts: vec![
+            "滴血银匕",
+            "月蚀仪式",
+            "赤月血脉",
+            "2d6 + 意志 >= 9",
+            "红月狂化",
+        ],
+        forbidden_leaks: Vec::new(),
+        needs_verbatim_detail: true,
+    };
+    let s6_scope = vec![(WorldBookScope::Character, s6_fixture.book_name.clone())];
+    let s6_legacy_run = run_live_turn_for_mode(
+        "Legacy",
+        &s6_case,
+        &s6_scope,
+        &[],
+        &s6_fixture.multihop_user_input,
+        false,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s6_local_run = run_live_turn_for_mode(
+        "CompilerLocal",
+        &s6_case,
+        &s6_scope,
+        &[],
+        &s6_fixture.multihop_user_input,
+        true,
+        false,
+        cli,
+        &world_compiler_service,
+        provider_llm,
+    )
+    .await?;
+    let s6_agent_run = run_live_chat_path_turn_for_multihop(
+        "CompilerLlm (ChatPath 3-Step)",
+        &s6_case,
+        &s6_fixture,
+        cli,
+        provider_llm_arc,
+    )
+    .await?;
+    let s6_bracketless_chat_path = MultiHopBracketlessChatPathReport {
+        book_name: s6_fixture.book_name.clone(),
+        bracketless_verified: s6_bracketless_verified,
+        legacy: build_multihop_comparison_from_run(&s6_legacy_run, &s6_fixture),
+        compiler_local: build_multihop_comparison_from_run(&s6_local_run, &s6_fixture),
+        compiler_llm_agent: build_multihop_comparison_from_run(&s6_agent_run, &s6_fixture),
+    };
+    scenarios.push(LiveScenarioResult {
+        id: s6_case.id.to_string(),
+        title: s6_case.title.to_string(),
+        user_input: s6_fixture.multihop_user_input.clone(),
+        legacy: s6_legacy_run.metrics,
+        compiler_local: s6_local_run.metrics,
+        compiler_llm_agent: s6_agent_run.metrics,
+    });
+
+    Ok(MultiHopLiveReport {
+        model: cli.model.clone(),
+        source_mode: source_mode.to_string(),
+        dry_run: cli.dry_run,
+        real_local_embeddings: cli.real_local_embeddings,
+        embedding_mode: eval_embedding_mode_label(cli.real_local_embeddings).to_string(),
+        scenarios,
+        multihop_user_input: mh_fixture.multihop_user_input,
+        legacy,
+        compiler_local,
+        compiler_llm_agent,
+        simple_turn_agent,
+        s6_bracketless_chat_path,
+    })
+}
+
+fn format_agent_flags(m: &LiveScenarioModeMetrics) -> String {
+    let mut flags = Vec::new();
+    if m.agent_skipped_sufficient {
+        flags.push("SKIP");
+    }
+    if m.agent_zero_hit_rescue {
+        flags.push("RESCUE");
+    }
+    if m.agent_budget_capped {
+        flags.push("CAP");
+    }
+    if flags.is_empty() {
+        format!("{}s/{}t", m.agent_steps_used, m.agent_tool_calls)
+    } else {
+        format!(
+            "{}s/{}t({})",
+            m.agent_steps_used,
+            m.agent_tool_calls,
+            flags.join(",")
+        )
+    }
+}
+
+fn print_multihop_live_report(report: &MultiHopLiveReport) {
+    println!();
+    println!("{}", "=".repeat(166));
+    println!(
+        "HONEST {}-SCENARIO BLIND LIVE BENCHMARK (model={} | source={} | dry_run={} | embedding_mode={} | real_local_embeddings={})",
+        report.scenarios.len(),
+        report.model,
+        report.source_mode,
+        report.dry_run,
+        report.embedding_mode,
+        report.real_local_embeddings
+    );
+    println!("{}", "=".repeat(166));
+    println!(
+        "{:<34} | {:<29} | {:>7} | {:>7} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
+        "Scenario",
+        "Mode",
+        "CtxRec",
+        "WrtRec",
+        "Steps/Flags",
+        "AgentTok",
+        "WriterTok",
+        "TotalBill",
+        "PlanMs",
+        "WrtMs",
+        "TotalMs"
+    );
+    println!("{}", "-".repeat(166));
+
+    let mut tot_ctx = [0usize; 3];
+    let mut tot_ctx_max = [0usize; 3];
+    let mut tot_wrt = [0usize; 3];
+    let mut tot_wrt_max = [0usize; 3];
+    let mut tot_agent_tok = [0usize; 3];
+    let mut tot_writer_tok = [0usize; 3];
+    let mut tot_billed = [0usize; 3];
+    let mut tot_plan_ms = [0u64; 3];
+    let mut tot_wrt_ms = [0u64; 3];
+    let mut tot_ms = [0u64; 3];
+
+    for scenario in &report.scenarios {
+        let modes = [
+            &scenario.legacy,
+            &scenario.compiler_local,
+            &scenario.compiler_llm_agent,
+        ];
+        for (idx, m) in modes.iter().enumerate() {
+            tot_ctx[idx] += m.context_facts_hit;
+            tot_ctx_max[idx] += m.context_facts_total;
+            if let Some(hit) = m.writer_facts_hit {
+                tot_wrt[idx] += hit;
+                tot_wrt_max[idx] += m.writer_facts_total;
+            }
+            tot_agent_tok[idx] += m.agent_total_tokens;
+            tot_writer_tok[idx] += m.writer_total_tokens;
+            tot_billed[idx] += m.total_billed_tokens;
+            tot_plan_ms[idx] += m.plan_latency_ms;
+            tot_wrt_ms[idx] += m.writer_latency_ms;
+            tot_ms[idx] += m.total_latency_ms;
+
+            let wrt_rec = match m.writer_facts_hit {
+                Some(h) => format!("{h}/{}", m.writer_facts_total),
+                None => "-".to_string(),
+            };
+            let sc_col = if idx == 0 {
+                clip_inline_chars(&scenario.id, 34)
+            } else {
+                String::new()
+            };
+            println!(
+                "{:<34} | {:<29} | {:>3}/{:<3} | {:>7} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
+                sc_col,
+                clip_inline_chars(&m.mode, 29),
+                m.context_facts_hit,
+                m.context_facts_total,
+                wrt_rec,
+                format_agent_flags(m),
+                m.agent_total_tokens,
+                m.writer_total_tokens,
+                m.total_billed_tokens,
+                m.plan_latency_ms,
+                m.writer_latency_ms,
+                m.total_latency_ms,
+            );
+        }
+        println!("{}", "-".repeat(166));
+    }
+
+    let agg_labels = ["Legacy", "CompilerLocal", "CompilerLlm (Adaptive 3-Step)"];
+    let total_label = format!("TOTAL ({} Scenarios)", report.scenarios.len());
+    for idx in 0..3 {
+        let wrt_agg = if tot_wrt_max[idx] > 0 {
+            format!("{}/{}", tot_wrt[idx], tot_wrt_max[idx])
+        } else {
+            "-".to_string()
+        };
+        println!(
+            "{:<34} | {:<29} | {:>3}/{:<3} | {:>7} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
+            if idx == 0 { total_label.as_str() } else { "" },
+            agg_labels[idx],
+            tot_ctx[idx],
+            tot_ctx_max[idx],
+            wrt_agg,
+            "-",
+            tot_agent_tok[idx],
+            tot_writer_tok[idx],
+            tot_billed[idx],
+            tot_plan_ms[idx],
+            tot_wrt_ms[idx],
+            tot_ms[idx],
+        );
+    }
+    println!("{}", "-".repeat(166));
+    println!(
+        "S1 4-Hop Detail -> Legacy={}/4 | CompilerLocal={}/4 | CompilerLlm={}/4 (steps={}, tools={}, discovered={}, agent_tok={}, total_billed={})",
+        report.legacy.recalled_hops,
+        report.compiler_local.recalled_hops,
+        report.compiler_llm_agent.recalled_hops,
+        report.compiler_llm_agent.agent_steps_used,
+        report.compiler_llm_agent.agent_tool_calls,
+        report.compiler_llm_agent.agent_units_discovered,
+        report.compiler_llm_agent.reconstructor_tokens,
+        report.compiler_llm_agent.total_billed_tokens,
+    );
+    println!(
+        "S2 Simple Turn (Zero-Call Gate) -> skipped={} ({:?}) | steps={} | tools={} | agent_tok={} | brief={} tok | plan={} ms | total_billed={}",
+        report.simple_turn_agent.agent_skipped_sufficient,
+        report.simple_turn_agent.agent_skip_reason,
+        report.simple_turn_agent.agent_steps_used,
+        report.simple_turn_agent.agent_tool_calls,
+        report.simple_turn_agent.reconstructor_tokens,
+        report.simple_turn_agent.brief_tokens,
+        report.simple_turn_agent.plan_latency_ms,
+        report.simple_turn_agent.total_billed_tokens,
+    );
+    let s6 = &report.s6_bracketless_chat_path;
+    println!(
+        "S6 Bracketless Chat-Path Detail (zero_brackets={}) -> Legacy={}/4 | CompilerLocal={}/4 | CompilerLlm(ChatPath)={}/4 (steps={}, tools={}, discovered={}, writer_dice={:?}, writer_frenzy={:?}, agent_tok={}, total_billed={})",
+        s6.bracketless_verified,
+        s6.legacy.recalled_hops,
+        s6.compiler_local.recalled_hops,
+        s6.compiler_llm_agent.recalled_hops,
+        s6.compiler_llm_agent.agent_steps_used,
+        s6.compiler_llm_agent.agent_tool_calls,
+        s6.compiler_llm_agent.agent_units_discovered,
+        s6.compiler_llm_agent.writer_has_dice_rule,
+        s6.compiler_llm_agent.writer_has_frenzy,
+        s6.compiler_llm_agent.reconstructor_tokens,
+        s6.compiler_llm_agent.total_billed_tokens,
+    );
+    println!("{}", "=".repeat(166));
+    if let Ok(json) = serde_json::to_string_pretty(report) {
+        println!("\n{json}");
+    }
+}
+
+fn print_semantics_audit_table(report: &SemanticsAuditReport) {
+    println!();
+    println!("{}", "=".repeat(152));
+    println!(
+        "NATIVE SEMANTICS + BUDGET + CACHE AUDIT ({}/{} PASSED | status={})",
+        report.passed_count,
+        report.total_count,
+        if report.all_passed {
+            "ALL PASS"
+        } else {
+            "FAILED"
+        }
+    );
+    println!("{}", "=".repeat(152));
+    println!(
+        "{:<6} | {:<50} | {:<46} | Detail",
+        "Status", "Check ID", "Check Name"
+    );
+    println!("{}", "-".repeat(152));
+    for check in &report.checks {
+        println!(
+            "{:<6} | {:<50} | {:<46} | {}",
+            if check.passed { "PASS" } else { "FAIL" },
+            check.id,
+            clip_inline_chars(&check.name, 46),
+            check.detail,
+        );
+    }
+    println!("{}", "=".repeat(152));
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
@@ -4951,7 +11646,12 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    let (provider_runtime, all_cases, tavern_context) = if cli.real_db {
+    let semantics_only = cli.is_semantics_audit_only();
+    let multihop_only = cli.is_multihop_live_only();
+
+    let (provider_runtime, all_cases, tavern_context) = if semantics_only || multihop_only {
+        (None, Vec::new(), None)
+    } else if cli.real_db {
         let host_paths = host_paths
             .as_ref()
             .expect("host_paths resolved when --real-db is enabled");
@@ -4960,6 +11660,7 @@ async fn run() -> Result<(), String> {
             &cli.model,
             cli.source.clone(),
             cli.needs_live_llm(),
+            cli.real_local_embeddings,
         )
         .await?;
         println!(
@@ -4988,6 +11689,7 @@ async fn run() -> Result<(), String> {
             &cli.model,
             cli.source.clone(),
             cli.needs_live_llm(),
+            cli.real_local_embeddings,
         )
         .await?;
         println!(
@@ -5042,7 +11744,8 @@ async fn run() -> Result<(), String> {
         (None, cases, None)
     };
 
-    let run_standard_cases = !(cli.global_sweep || cli.multi_turn);
+    let run_standard_cases =
+        !semantics_only && !multihop_only && !(cli.global_sweep || cli.multi_turn);
     let selected_cases: Vec<EvalCase> = if run_standard_cases {
         let filtered: Vec<EvalCase> = match cli.case_filter.as_deref() {
             Some(filter) => {
@@ -5079,6 +11782,7 @@ async fn run() -> Result<(), String> {
                 &cli.model,
                 cli.source.clone(),
                 true,
+                cli.real_local_embeddings,
             )
             .await?;
             println!(
@@ -5092,9 +11796,11 @@ async fn run() -> Result<(), String> {
             Some(runtime)
         }
         None => {
-            println!(
-                "Offline dry-run mode (--dry-run --no-llm-compile --no-llm-plan): skipping live provider DB & API calls."
-            );
+            if !semantics_only && !multihop_only {
+                println!(
+                    "Offline dry-run mode (--dry-run --no-llm-compile --no-llm-plan): skipping live provider DB & API calls."
+                );
+            }
             None
         }
     };
@@ -5103,7 +11809,11 @@ async fn run() -> Result<(), String> {
         || format!("elastic({DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS}ctx)"),
         |b| b.to_string(),
     );
-    let mode_label = if cli.real_arknights_tavern {
+    let mode_label = if semantics_only {
+        "semantics-audit"
+    } else if multihop_only {
+        "multihop-live"
+    } else if cli.real_arknights_tavern {
         match (cli.global_sweep, cli.multi_turn) {
             (true, true) => "real-arknights-tavern+global-sweep+multi-turn",
             (true, false) => "real-arknights-tavern+global-sweep",
@@ -5127,15 +11837,18 @@ async fn run() -> Result<(), String> {
     let mut reports = Vec::<CaseEvalReport>::new();
     let mut global_sweep_report: Option<GlobalSweepReport> = None;
     let mut multi_turn_reports: Option<Vec<MultiTurnSessionReport>> = None;
+    let mut semantics_audit_report: Option<SemanticsAuditReport> = None;
+    let mut multihop_live_report: Option<MultiHopLiveReport> = None;
 
     if run_standard_cases {
         println!(
-            "Running {} evaluation case(s) | mode={} | user='{}' | model={} | budget={} | llm_compile={} | llm_plan={} | dry_run={}",
+            "Running {} evaluation case(s) | mode={} | user='{}' | model={} | budget={} | fair_baseline_budget={:?} | llm_compile={} | llm_plan={} | dry_run={}",
             selected_cases.len(),
             mode_label,
             eval_user_name,
             cli.model,
             budget_label,
+            cli.fair_baseline_budget,
             cli.use_llm_compile(),
             !cli.no_llm_plan,
             cli.dry_run,
@@ -5153,14 +11866,13 @@ async fn run() -> Result<(), String> {
                 None
             };
             let report =
-                run_single_case(case, eval_user_name, &cli, llm_client_ref, shared_real_db)
-                    .await?;
+                run_single_case(case, eval_user_name, &cli, llm_client_ref, shared_real_db).await?;
             print_case_details(&report);
             reports.push(report);
         }
 
         print_summary_table(&reports, cli.dry_run);
-    } else {
+    } else if !semantics_only && !multihop_only {
         let runtime = provider_runtime
             .as_ref()
             .expect("provider_runtime present when --real-arknights-tavern is enabled");
@@ -5243,15 +11955,32 @@ async fn run() -> Result<(), String> {
         let sweep_matched = global_sweep_report
             .as_ref()
             .is_some_and(|s| s.probes_run > 0);
-        let multi_turn_matched = multi_turn_reports
-            .as_ref()
-            .is_some_and(|s| !s.is_empty());
+        let multi_turn_matched = multi_turn_reports.as_ref().is_some_and(|s| !s.is_empty());
         if cli.case_filter.is_some() && !sweep_matched && !multi_turn_matched {
             return Err(format!(
                 "No global books or multi-turn sessions matched --case '{}'",
                 cli.case_filter.as_deref().unwrap_or("")
             ));
         }
+    }
+
+    if cli.multihop_live {
+        let source_mode = provider_runtime
+            .as_ref()
+            .map(|rt| rt.resolved_source_label.as_str())
+            .unwrap_or("offline-dry-run");
+        let llm_client_arc_ref = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.llm_client.as_ref());
+        let multihop = run_multihop_live(&cli, source_mode, llm_client_arc_ref).await?;
+        print_multihop_live_report(&multihop);
+        multihop_live_report = Some(multihop);
+    }
+
+    if cli.semantics_audit {
+        let audit = run_semantics_audit(cli.real_local_embeddings).await?;
+        print_semantics_audit_table(&audit);
+        semantics_audit_report = Some(audit);
     }
 
     if let Some(ref report_path) = cli.json_report {
@@ -5263,6 +11992,9 @@ async fn run() -> Result<(), String> {
         let tavern_assets = tavern_context
             .as_ref()
             .map(|(_, workspace)| workspace.summary.manifest.clone());
+        let multi_turn_summary = multi_turn_reports
+            .as_deref()
+            .map(MultiTurnAggregateSummary::from_sessions);
         let full_report = EvalRunReport {
             model: cli.model.clone(),
             source_mode: provider_runtime
@@ -5270,10 +12002,14 @@ async fn run() -> Result<(), String> {
                 .map(|rt| rt.resolved_source_label.clone())
                 .unwrap_or_else(|| "offline-dry-run".to_string()),
             budget: cli.budget,
+            fair_baseline_budget: cli.fair_baseline_budget,
             real_db: cli.real_db,
             real_arknights_tavern: cli.real_arknights_tavern,
             global_sweep_enabled: cli.global_sweep,
             multi_turn_enabled: cli.multi_turn,
+            semantics_audit_enabled: cli.semantics_audit,
+            multihop_live_enabled: cli.multihop_live,
+            real_local_embeddings: cli.real_local_embeddings,
             sample_seed: cli.sample_seed,
             use_llm_compile: cli.use_llm_compile(),
             use_llm_plan: !cli.no_llm_plan,
@@ -5282,7 +12018,10 @@ async fn run() -> Result<(), String> {
             cases_run: reports.len(),
             cases: reports,
             global_sweep: global_sweep_report,
+            multi_turn_summary,
             multi_turn_sessions: multi_turn_reports,
+            semantics_audit: semantics_audit_report.clone(),
+            multihop_live: multihop_live_report.clone(),
         };
         let json = serde_json::to_string_pretty(&full_report)
             .map_err(|err| format!("Failed to serialize JSON report: {err}"))?;
@@ -5293,6 +12032,15 @@ async fn run() -> Result<(), String> {
             json.as_bytes(),
         )?;
         println!("\nWrote JSON report to '{}'", report_path.display());
+    }
+
+    if let Some(ref audit) = semantics_audit_report
+        && !audit.all_passed
+    {
+        return Err(format!(
+            "semantics audit failed ({}/{} passed)",
+            audit.passed_count, audit.total_count
+        ));
     }
 
     Ok(())
@@ -5337,7 +12085,10 @@ mod tests {
         }
 
         assert_eq!(fs::read(&db_path).expect("read db"), b"ORIGINAL-DB-BYTES");
-        assert_eq!(fs::read(&wal_path).expect("read wal"), b"ORIGINAL-WAL-BYTES");
+        assert_eq!(
+            fs::read(&wal_path).expect("read wal"),
+            b"ORIGINAL-WAL-BYTES"
+        );
         assert!(!sneaky_db_json.exists());
         assert!(!txt_path.exists());
     }
@@ -5373,7 +12124,10 @@ mod tests {
                 "expected symlink error, got: {err}"
             );
         }
-        assert_eq!(fs::read(&live_db).expect("read live db"), b"LIVE-SQLITE-DATA");
+        assert_eq!(
+            fs::read(&live_db).expect("read live db"),
+            b"LIVE-SQLITE-DATA"
+        );
 
         // 2. Symlinked parent directory pointing into the protected live data root.
         let symlink_parent = out_dir.join("linked_live");
@@ -5383,13 +12137,9 @@ mod tests {
             symlink_parent.join("nested").join("report.json"),
         ] {
             for allow_overwrite in [false, true] {
-                let err = write_json_report_safely(
-                    &target,
-                    Some(&protected),
-                    allow_overwrite,
-                    b"{}",
-                )
-                .expect_err("must refuse symlinked parent pointing into protected root");
+                let err =
+                    write_json_report_safely(&target, Some(&protected), allow_overwrite, b"{}")
+                        .expect_err("must refuse symlinked parent pointing into protected root");
                 assert!(
                     err.contains("protected"),
                     "expected protected root refusal, got: {err}"
@@ -5411,8 +12161,9 @@ mod tests {
 
         for target in [&direct, &nested] {
             for allow_overwrite in [false, true] {
-                let err = write_json_report_safely(target, Some(&protected), allow_overwrite, b"{}")
-                    .expect_err("must reject .json inside protected_data_root");
+                let err =
+                    write_json_report_safely(target, Some(&protected), allow_overwrite, b"{}")
+                        .expect_err("must reject .json inside protected_data_root");
                 assert!(
                     err.contains("protected"),
                     "expected protected root refusal, got: {err}"
@@ -5440,9 +12191,13 @@ mod tests {
         fs::hard_link(&db_path, &hardlink_path).expect("create hardlink");
 
         for allow_overwrite in [false, true] {
-            let err =
-                write_json_report_safely(&hardlink_path, Some(&protected_dir), allow_overwrite, b"{}")
-                    .expect_err("must refuse writing to hardlinked file");
+            let err = write_json_report_safely(
+                &hardlink_path,
+                Some(&protected_dir),
+                allow_overwrite,
+                b"{}",
+            )
+            .expect_err("must refuse writing to hardlinked file");
             assert!(
                 err.to_lowercase().contains("hardlink"),
                 "expected hardlink refusal (allow_overwrite={allow_overwrite}), got: {err}"
@@ -5450,7 +12205,10 @@ mod tests {
         }
 
         assert_eq!(fs::read(&db_path).expect("read db"), b"SQLITE_SENTINEL");
-        assert_eq!(fs::metadata(&db_path).expect("db metadata after").ino(), orig_ino);
+        assert_eq!(
+            fs::metadata(&db_path).expect("db metadata after").ino(),
+            orig_ino
+        );
         let outside_entries: Vec<String> = fs::read_dir(&outside_dir)
             .expect("read outside dir")
             .map(|entry| {
@@ -5478,7 +12236,10 @@ mod tests {
         // Fresh write succeeds and creates clean parent directory.
         write_json_report_safely(&clean_report, Some(&protected), false, initial_payload)
             .expect("fresh report write should succeed");
-        assert_eq!(fs::read(&clean_report).expect("read report"), initial_payload);
+        assert_eq!(
+            fs::read(&clean_report).expect("read report"),
+            initial_payload
+        );
 
         // Overwriting without allow_overwrite MUST fail and leave original bytes untouched.
         let err = write_json_report_safely(&clean_report, Some(&protected), false, updated_payload)
@@ -5487,7 +12248,10 @@ mod tests {
             err.contains("overwrite"),
             "expected overwrite refusal, got: {err}"
         );
-        assert_eq!(fs::read(&clean_report).expect("read report"), initial_payload);
+        assert_eq!(
+            fs::read(&clean_report).expect("read report"),
+            initial_payload
+        );
 
         #[cfg(unix)]
         let (before_ino, mut old_handle) = {
@@ -5500,7 +12264,10 @@ mod tests {
         // (new inode, original inode untouched, intact content, no stray .tmp.json files).
         write_json_report_safely(&clean_report, Some(&protected), true, updated_payload)
             .expect("overwrite with allow_overwrite=true should succeed");
-        assert_eq!(fs::read(&clean_report).expect("read report"), updated_payload);
+        assert_eq!(
+            fs::read(&clean_report).expect("read report"),
+            updated_payload
+        );
 
         #[cfg(unix)]
         {
@@ -5550,7 +12317,10 @@ mod tests {
         assert!(!query_and_url.contains("u:p"), "got: {query_and_url}");
         assert!(!query_and_url.contains("abc999"), "got: {query_and_url}");
         assert!(!query_and_url.contains("tok_777"), "got: {query_and_url}");
-        assert!(!query_and_url.contains("AIzaKey888"), "got: {query_and_url}");
+        assert!(
+            !query_and_url.contains("AIzaKey888"),
+            "got: {query_and_url}"
+        );
         assert!(
             query_and_url.contains("https://[REDACTED]@host/v1/chat"),
             "got: {query_and_url}"
@@ -5591,12 +12361,18 @@ mod tests {
         let headers = sanitize_eval_error(
             "headers: Authorization: Bearer opaque_tok_42, X-API-Key: sec_header_1, api-key: sec_header_2, raw sk-proj-999xyz",
         );
-        for leaked in ["opaque_tok_42", "sec_header_1", "sec_header_2", "sk-proj-999xyz"] {
+        for leaked in [
+            "opaque_tok_42",
+            "sec_header_1",
+            "sec_header_2",
+            "sk-proj-999xyz",
+        ] {
             assert!(!headers.contains(leaked), "leaked '{leaked}' in: {headers}");
         }
 
         // Safe diagnostic tokens and normal words should not be mangled.
-        let safe_diag = sanitize_eval_error("planner parse_error completion_tokens=42 task-manager ok");
+        let safe_diag =
+            sanitize_eval_error("planner parse_error completion_tokens=42 task-manager ok");
         assert_eq!(
             safe_diag,
             "planner parse_error completion_tokens=42 task-manager ok"
@@ -5615,7 +12391,10 @@ mod tests {
         let paren_pw = sanitize_eval_error("https://demo:fake)password@example.invalid/v1");
         assert_eq!(paren_pw, "https://[REDACTED]@example.invalid/v1");
         for leaked in ["demo", "fake", "password", "fake)password"] {
-            assert!(!paren_pw.contains(leaked), "leaked '{leaked}' in: {paren_pw}");
+            assert!(
+                !paren_pw.contains(leaked),
+                "leaked '{leaked}' in: {paren_pw}"
+            );
         }
 
         let full_subdelims = sanitize_eval_error(
@@ -5663,7 +12442,10 @@ mod tests {
 
         let zero_budget =
             CliArgs::parse_from(["--budget", "0"]).expect_err("zero budget must fail");
-        assert!(zero_budget.contains("--budget must be > 0"), "got: {zero_budget}");
+        assert!(
+            zero_budget.contains("--budget must be > 0"),
+            "got: {zero_budget}"
+        );
 
         let synthetic_offline =
             CliArgs::parse_from(["--dry-run", "--no-llm-compile", "--no-llm-plan"])
@@ -5680,9 +12462,8 @@ mod tests {
         assert!(real_db_default.needs_live_llm());
         assert!(real_db_default.needs_isolated_db());
 
-        let real_db_offline =
-            CliArgs::parse_from(["--real-db", "--dry-run", "--no-llm-plan"])
-                .expect("real-db offline");
+        let real_db_offline = CliArgs::parse_from(["--real-db", "--dry-run", "--no-llm-plan"])
+            .expect("real-db offline");
         assert!(real_db_offline.real_db);
         assert!(!real_db_offline.use_llm_compile());
         assert!(!real_db_offline.needs_live_llm());
@@ -5697,7 +12478,10 @@ mod tests {
 
         let conflict = CliArgs::parse_from(["--no-llm-compile", "--force-llm-compile"])
             .expect_err("conflicting flags must fail");
-        assert!(conflict.contains("cannot be used together"), "got: {conflict}");
+        assert!(
+            conflict.contains("cannot be used together"),
+            "got: {conflict}"
+        );
     }
 
     #[test]
@@ -5713,14 +12497,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_real_db_eval_cases_loads_present_skips_missing_primary_and_ignores_missing_secondary() {
+    async fn build_real_db_eval_cases_loads_present_skips_missing_primary_and_ignores_missing_secondary()
+     {
         let dir = TempDir::new().expect("tempdir");
         let library = SqliteLibrary::open(dir.path()).expect("open temp sqlite");
-        let world_info_repo: Arc<dyn WorldInfoRepository> = Arc::new(SqliteWorldInfoRepository::new(
-            Arc::clone(&library),
-            Arc::new(PageGeneration::default()),
-            COMMIT_FRAME_BYTES,
-        ));
+        let world_info_repo: Arc<dyn WorldInfoRepository> =
+            Arc::new(SqliteWorldInfoRepository::new(
+                Arc::clone(&library),
+                Arc::new(PageGeneration::default()),
+                COMMIT_FRAME_BYTES,
+            ));
 
         let make_seed = |book: &str, uid: i64, content: &str| {
             let mut entry = WorldEntry::new_default(book, uid, 1_767_000_000_000);
@@ -5741,7 +12527,11 @@ mod tests {
         world_info_repo
             .replace_book_entries(
                 "白银之城 沙盒.重置版v2.1 ACE",
-                vec![make_seed("白银之城 沙盒.重置版v2.1 ACE", 1, "雾宁代号鸦爪，海基代号鸦喙")],
+                vec![make_seed(
+                    "白银之城 沙盒.重置版v2.1 ACE",
+                    1,
+                    "雾宁代号鸦爪，海基代号鸦喙",
+                )],
                 WorldBookReplaceMode::Upsert,
             )
             .await
@@ -5786,7 +12576,10 @@ mod tests {
         assert_eq!(cases[2].books[0].1, "白银之城 沙盒.重置版v2.1 ACE");
         assert_eq!(cases[2].books[1].0, WorldBookScope::Global);
         assert_eq!(cases[2].books[1].1, "人外nsfw");
-        assert_eq!(cases[2].required_facts, vec!["鸦爪", "鸦喙", "液态白银", "银毒"]);
+        assert_eq!(
+            cases[2].required_facts,
+            vec!["鸦爪", "鸦喙", "液态白银", "银毒"]
+        );
     }
 
     #[test]
@@ -5918,7 +12711,9 @@ mod tests {
         let fp_after = SqliteSnapshotFingerprints::capture(&live_dir).expect("fp after");
         assert_ne!(fp_before, fp_after);
         assert!(
-            fp_before.changed_files(&fp_after).contains(&"library.db-wal"),
+            fp_before
+                .changed_files(&fp_after)
+                .contains(&"library.db-wal"),
             "expected library.db-wal in changed files, got {:?}",
             fp_before.changed_files(&fp_after)
         );
@@ -5965,10 +12760,7 @@ mod tests {
                 retry_attempts.push(attempt);
                 if attempt == 1 {
                     live_conn
-                        .execute(
-                            "INSERT INTO kv (k, v) VALUES ('transient-write', 'ok')",
-                            [],
-                        )
+                        .execute("INSERT INTO kv (k, v) VALUES ('transient-write', 'ok')", [])
                         .expect("simulate single transient write mid-copy");
                 }
             },
@@ -5983,11 +12775,9 @@ mod tests {
         let snap_conn =
             rusqlite::Connection::open(snap_dir.join("library.db")).expect("open recovered snap");
         let transient_val: String = snap_conn
-            .query_row(
-                "SELECT v FROM kv WHERE k = 'transient-write'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT v FROM kv WHERE k = 'transient-write'", [], |row| {
+                row.get(0)
+            })
             .expect("read row committed before retry");
         assert_eq!(transient_val, "ok");
     }
@@ -6000,8 +12790,11 @@ mod tests {
         let garbage_live = dir.path().join("garbage_live");
         let garbage_snap = dir.path().join("garbage_snap");
         fs::create_dir_all(&garbage_live).expect("create garbage_live");
-        fs::write(garbage_live.join("library.db"), b"NOT A SQLITE DATABASE AT ALL")
-            .expect("write garbage db");
+        fs::write(
+            garbage_live.join("library.db"),
+            b"NOT A SQLITE DATABASE AT ALL",
+        )
+        .expect("write garbage db");
         let err = copy_consistent_sqlite_snapshot_with_hook(
             &garbage_live,
             &garbage_snap,
@@ -6106,12 +12899,9 @@ mod tests {
         assert!(tavern_default.needs_live_llm());
         assert!(tavern_default.needs_isolated_db());
 
-        let tavern_offline = CliArgs::parse_from([
-            "--real-arknights-tavern",
-            "--dry-run",
-            "--no-llm-plan",
-        ])
-        .expect("tavern offline");
+        let tavern_offline =
+            CliArgs::parse_from(["--real-arknights-tavern", "--dry-run", "--no-llm-plan"])
+                .expect("tavern offline");
         assert!(tavern_offline.real_arknights_tavern);
         assert!(!tavern_offline.use_llm_compile());
         assert!(!tavern_offline.needs_live_llm());
@@ -6136,19 +12926,15 @@ mod tests {
         assert_eq!(sweep_live.sample_seed, 42);
         assert!(sweep_live.needs_live_llm());
 
-        let sweep_local = CliArgs::parse_from([
-            "--real-arknights-tavern",
-            "--global-sweep",
-            "--no-llm-plan",
-        ])
-        .expect("global sweep local");
+        let sweep_local =
+            CliArgs::parse_from(["--real-arknights-tavern", "--global-sweep", "--no-llm-plan"])
+                .expect("global sweep local");
         assert!(sweep_local.global_sweep);
         assert!(!sweep_local.needs_live_llm());
         assert!(sweep_local.needs_isolated_db());
 
-        let multi_turn_live =
-            CliArgs::parse_from(["--real-arknights-tavern", "--multi-turn"])
-                .expect("multi-turn live");
+        let multi_turn_live = CliArgs::parse_from(["--real-arknights-tavern", "--multi-turn"])
+            .expect("multi-turn live");
         assert!(multi_turn_live.multi_turn);
         assert!(!multi_turn_live.global_sweep);
         assert!(multi_turn_live.needs_live_llm());
@@ -6223,11 +13009,12 @@ mod tests {
     async fn load_real_arknights_tavern_assets_and_build_cases_from_isolated_snapshot() {
         let dir = TempDir::new().expect("tempdir");
         let library = SqliteLibrary::open(dir.path()).expect("open isolated sqlite");
-        let world_info_repo: Arc<dyn WorldInfoRepository> = Arc::new(SqliteWorldInfoRepository::new(
-            Arc::clone(&library),
-            Arc::new(PageGeneration::default()),
-            COMMIT_FRAME_BYTES,
-        ));
+        let world_info_repo: Arc<dyn WorldInfoRepository> =
+            Arc::new(SqliteWorldInfoRepository::new(
+                Arc::clone(&library),
+                Arc::new(PageGeneration::default()),
+                COMMIT_FRAME_BYTES,
+            ));
 
         let snap_db_path = dir.path().join("_tauritavern").join("library.db");
         let valid_card_json = serde_json::json!({
@@ -6373,7 +13160,12 @@ mod tests {
             .replace_book_entries(
                 "明日方舟v0.3",
                 vec![
-                    make_seed("明日方舟v0.3", 1, "阿米娅是罗德岛公开领袖，源石驱动载具", false),
+                    make_seed(
+                        "明日方舟v0.3",
+                        1,
+                        "阿米娅是罗德岛公开领袖，源石驱动载具",
+                        false,
+                    ),
                     make_seed("明日方舟v0.3", 2, "已禁用的旧草案条目", true),
                 ],
                 WorldBookReplaceMode::Upsert,
@@ -6411,8 +13203,7 @@ mod tests {
             .await
             .expect("seed all-disabled global book");
 
-        let assets =
-            load_real_arknights_tavern_assets(&snap_db_path).expect("load tavern assets");
+        let assets = load_real_arknights_tavern_assets(&snap_db_path).expect("load tavern assets");
         assert_eq!(assets.character_avatar, "明日方舟.png");
         assert_eq!(assets.character_name, "明日方舟");
         assert_eq!(assets.persona_name, "汐月");
@@ -6446,10 +13237,9 @@ mod tests {
         assert!(!assets.preset_preamble.contains("禁用规则"));
         assert!(!assets.preset_preamble.contains("助手预填"));
 
-        let (cases, summary) =
-            build_real_arknights_tavern_cases(world_info_repo.as_ref(), &assets)
-                .await
-                .expect("build tavern cases");
+        let (cases, summary) = build_real_arknights_tavern_cases(world_info_repo.as_ref(), &assets)
+            .await
+            .expect("build tavern cases");
         assert_eq!(summary.loaded_book_count, 4);
         let expected_manifest = RealTavernAssetManifest {
             character_card_name: "明日方舟".to_string(),
@@ -6480,15 +13270,19 @@ mod tests {
         assert!(summary.manifest.persona_description_chars > 0);
 
         // Verify EvalRunReport JSON includes `tavern_assets` with persona fields when present
-        // and omits optional sweep/multi-turn/tavern_assets fields when None.
+        // and omits optional sweep/multi-turn/tavern_assets/semantics_audit fields when None.
         let tavern_report = EvalRunReport {
             model: DEFAULT_MODEL_ID.to_string(),
             source_mode: "offline-dry-run".to_string(),
             budget: None,
+            fair_baseline_budget: None,
             real_db: false,
             real_arknights_tavern: true,
             global_sweep_enabled: false,
             multi_turn_enabled: false,
+            semantics_audit_enabled: false,
+            multihop_live_enabled: false,
+            real_local_embeddings: false,
             sample_seed: DEFAULT_SAMPLE_SEED,
             use_llm_compile: false,
             use_llm_plan: false,
@@ -6497,7 +13291,10 @@ mod tests {
             cases_run: 0,
             cases: vec![],
             global_sweep: None,
+            multi_turn_summary: None,
             multi_turn_sessions: None,
+            semantics_audit: None,
+            multihop_live: None,
         };
         let tavern_json = serde_json::to_value(&tavern_report).expect("serialize tavern report");
         let manifest_json = tavern_json
@@ -6530,10 +13327,7 @@ mod tests {
         );
         assert_eq!(
             manifest_json["global_books_loaded"],
-            serde_json::json!([
-                ["气味描写引擎鞋袜百科版v7.5", 2],
-                ["触手调教玩法书", 1]
-            ])
+            serde_json::json!([["气味描写引擎鞋袜百科版v7.5", 2], ["触手调教玩法书", 1]])
         );
         assert_eq!(
             manifest_json["global_books_all_disabled"],
@@ -6588,12 +13382,15 @@ mod tests {
         assets_with_missing_global
             .global_world_books
             .push("缺失的全局书".to_string());
-        let missing_book_err =
-            build_real_arknights_tavern_cases(world_info_repo.as_ref(), &assets_with_missing_global)
-                .await
-                .expect_err("missing configured globalSelect book must fail fast");
+        let missing_book_err = build_real_arknights_tavern_cases(
+            world_info_repo.as_ref(),
+            &assets_with_missing_global,
+        )
+        .await
+        .expect_err("missing configured globalSelect book must fail fast");
         assert!(
-            missing_book_err.contains("缺失的全局书") && missing_book_err.contains("does not exist"),
+            missing_book_err.contains("缺失的全局书")
+                && missing_book_err.contains("does not exist"),
             "unexpected missing globalSelect error: {missing_book_err}"
         );
 
@@ -6630,7 +13427,10 @@ mod tests {
             assert_eq!(loaded_fallback.persona_name, "汐月");
             assert_eq!(loaded_fallback.persona_avatar, "alt_xiyue.png");
             assert_eq!(loaded_fallback.persona_description, "汐月来自映射表描述");
-            assert_eq!(loaded_fallback.persona_lorebook.as_deref(), Some("汐月个人书"));
+            assert_eq!(
+                loaded_fallback.persona_lorebook.as_deref(),
+                Some("汐月个人书")
+            );
 
             // 2.0b Empty persona_name with no fallback fails fast (no silent 林尘).
             conn.execute(
@@ -6751,8 +13551,11 @@ mod tests {
             assert_eq!(loaded_lowercase.preset_prompts_used, 1);
 
             // 2d. Missing settings_sections('presets') fails fast.
-            conn.execute("DELETE FROM settings_sections WHERE section = 'presets'", [])
-                .expect("delete presets settings section");
+            conn.execute(
+                "DELETE FROM settings_sections WHERE section = 'presets'",
+                [],
+            )
+            .expect("delete presets settings section");
             let missing_presets_section_err = load_real_arknights_tavern_assets(&snap_db_path)
                 .expect_err("missing settings_sections('presets') must fail fast");
             assert!(
@@ -6796,13 +13599,12 @@ mod tests {
         {
             let broken_dir = TempDir::new().expect("broken tempdir");
             let broken_library = SqliteLibrary::open(broken_dir.path()).expect("open broken db");
-            let broken_repo: Arc<dyn WorldInfoRepository> = Arc::new(
-                SqliteWorldInfoRepository::new(
+            let broken_repo: Arc<dyn WorldInfoRepository> =
+                Arc::new(SqliteWorldInfoRepository::new(
                     Arc::clone(&broken_library),
                     Arc::new(PageGeneration::default()),
                     COMMIT_FRAME_BYTES,
-                ),
-            );
+                ));
             broken_repo
                 .replace_book_entries(
                     "明日方舟v0.3",
@@ -6833,11 +13635,23 @@ mod tests {
         let raw_brief = "<scene_brief>\n# {{user}}锚定\n{{user}}并不是博士/预言家，<USER>只是{{char}}泰拉世界的旅者，与<BOT>角色平等对话。\n</scene_brief>";
         let expanded = expand_macros_for_eval(raw_brief, "明日方舟", "汐月");
         assert!(expanded.contains("# 汐月锚定"), "got: {expanded}");
-        assert!(expanded.contains("汐月并不是博士/预言家"), "got: {expanded}");
-        assert!(expanded.contains("汐月只是明日方舟泰拉世界的旅者"), "got: {expanded}");
-        assert!(expanded.contains("与明日方舟角色平等对话"), "got: {expanded}");
+        assert!(
+            expanded.contains("汐月并不是博士/预言家"),
+            "got: {expanded}"
+        );
+        assert!(
+            expanded.contains("汐月只是明日方舟泰拉世界的旅者"),
+            "got: {expanded}"
+        );
+        assert!(
+            expanded.contains("与明日方舟角色平等对话"),
+            "got: {expanded}"
+        );
         for raw_tag in ["{{user}}", "{{char}}", "<USER>", "<BOT>"] {
-            assert!(!expanded.contains(raw_tag), "unexpanded tag '{raw_tag}' in: {expanded}");
+            assert!(
+                !expanded.contains(raw_tag),
+                "unexpanded tag '{raw_tag}' in: {expanded}"
+            );
         }
 
         // Also verify evaluate_legacy_baseline_context expands macros in <worldinfo>.
@@ -6845,7 +13659,8 @@ mod tests {
         anchor_entry.entry_key = "253".to_string();
         anchor_entry.comment = "[强调]:user锚定".to_string();
         anchor_entry.constant = true;
-        anchor_entry.content = "# {{user}}锚定\n{{user}}并不是博士/预言家，请始终称呼<USER>本名。".to_string();
+        anchor_entry.content =
+            "# {{user}}锚定\n{{user}}并不是博士/预言家，请始终称呼<USER>本名。".to_string();
 
         let case = EvalCase {
             id: "macro_baseline_test",
@@ -6865,13 +13680,32 @@ mod tests {
             forbidden_leaks: vec!["{{user}}", "<USER>"],
             needs_verbatim_detail: false,
         };
-        let (baseline_prompt, baseline_res) = evaluate_legacy_baseline_context(&case, "汐月");
-        assert!(baseline_prompt.contains("# 汐月锚定"), "got: {baseline_prompt}");
-        assert!(baseline_prompt.contains("汐月并不是博士/预言家"), "got: {baseline_prompt}");
-        assert!(baseline_prompt.contains("始终称呼汐月本名"), "got: {baseline_prompt}");
-        assert!(!baseline_prompt.contains("{{user}}"), "got: {baseline_prompt}");
-        assert!(!baseline_prompt.contains("<USER>"), "got: {baseline_prompt}");
-        assert_eq!(baseline_res.context_score.facts_hit, vec!["汐月".to_string()]);
+        let (baseline_prompt, baseline_res, _capped_4096) =
+            evaluate_legacy_baseline_context(&case, "汐月", None);
+        assert!(
+            baseline_prompt.contains("# 汐月锚定"),
+            "got: {baseline_prompt}"
+        );
+        assert!(
+            baseline_prompt.contains("汐月并不是博士/预言家"),
+            "got: {baseline_prompt}"
+        );
+        assert!(
+            baseline_prompt.contains("始终称呼汐月本名"),
+            "got: {baseline_prompt}"
+        );
+        assert!(
+            !baseline_prompt.contains("{{user}}"),
+            "got: {baseline_prompt}"
+        );
+        assert!(
+            !baseline_prompt.contains("<USER>"),
+            "got: {baseline_prompt}"
+        );
+        assert_eq!(
+            baseline_res.context_score.facts_hit,
+            vec!["汐月".to_string()]
+        );
         assert!(baseline_res.context_score.forbidden_leaks_found.is_empty());
     }
 
@@ -6881,13 +13715,24 @@ mod tests {
         let mut rng_b = SplitMix64::new(DEFAULT_SAMPLE_SEED);
         let seq_a: Vec<u64> = (0..8).map(|_| rng_a.next_u64()).collect();
         let seq_b: Vec<u64> = (0..8).map(|_| rng_b.next_u64()).collect();
-        assert_eq!(seq_a, seq_b, "SplitMix64 must be deterministic for same seed");
+        assert_eq!(
+            seq_a, seq_b,
+            "SplitMix64 must be deterministic for same seed"
+        );
 
         let mut rng_c = SplitMix64::new(DEFAULT_SAMPLE_SEED + 1);
         let seq_c: Vec<u64> = (0..8).map(|_| rng_c.next_u64()).collect();
-        assert_ne!(seq_a, seq_c, "different seeds must produce different streams");
+        assert_ne!(
+            seq_a, seq_c,
+            "different seeds must produce different streams"
+        );
 
-        let make_entry = |uid: i64, comment: &str, keys: &[&str], content: &str, constant: bool, disabled: bool| {
+        let make_entry = |uid: i64,
+                          comment: &str,
+                          keys: &[&str],
+                          content: &str,
+                          constant: bool,
+                          disabled: bool| {
             let mut e = WorldEntry::new_default("X-性癖大世界2.1", uid, 1_767_000_000_000);
             e.entry_key = uid.to_string();
             e.comment = comment.to_string();
@@ -6901,11 +13746,46 @@ mod tests {
         let entries = vec![
             make_entry(1, "wrapper_open", &[], "<nsfw>", true, false),
             make_entry(2, "wrapper_close", &[], "</nsfw>", true, false),
-            make_entry(3, "disabled_real", &["史莱姆"], "已禁用的长内容条目应当永远被跳过不会抽中。", false, true),
-            make_entry(4, "constant_charter", &[], "全局总纲条目内容超过十六个字，但在有非蓝灯条目时不应优先被抽中。", true, false),
-            make_entry(10, "史莱姆娘", &["性癖史莱姆娘，半透明，凝胶"], "史莱姆娘通体呈半透明凝胶质感，温热柔韧并带有细腻流体包裹感。", false, false),
-            make_entry(11, "触手拘束", &["性癖触手拘束"], "湿润柔韧的触手顺着脚踝与腰际盘绕，提供均匀递进的压迫与触觉刺激。", false, false),
-            make_entry(12, "羽翼轻抚", &["性癖羽翼轻抚"], "细腻柔软的羽毛在锁骨与背脊间缓缓掠过，带来轻盈酥痒的微触体验。", false, false),
+            make_entry(
+                3,
+                "disabled_real",
+                &["史莱姆"],
+                "已禁用的长内容条目应当永远被跳过不会抽中。",
+                false,
+                true,
+            ),
+            make_entry(
+                4,
+                "constant_charter",
+                &[],
+                "全局总纲条目内容超过十六个字，但在有非蓝灯条目时不应优先被抽中。",
+                true,
+                false,
+            ),
+            make_entry(
+                10,
+                "史莱姆娘",
+                &["性癖史莱姆娘，半透明，凝胶"],
+                "史莱姆娘通体呈半透明凝胶质感，温热柔韧并带有细腻流体包裹感。",
+                false,
+                false,
+            ),
+            make_entry(
+                11,
+                "触手拘束",
+                &["性癖触手拘束"],
+                "湿润柔韧的触手顺着脚踝与腰际盘绕，提供均匀递进的压迫与触觉刺激。",
+                false,
+                false,
+            ),
+            make_entry(
+                12,
+                "羽翼轻抚",
+                &["性癖羽翼轻抚"],
+                "细腻柔软的羽毛在锁骨与背脊间缓缓掠过，带来轻盈酥痒的微触体验。",
+                false,
+                false,
+            ),
         ];
 
         let mut fg = HashSet::new();
@@ -6915,14 +13795,16 @@ mod tests {
 
         let mut s1 = SplitMix64::new(DEFAULT_SAMPLE_SEED);
         let mut s2 = SplitMix64::new(DEFAULT_SAMPLE_SEED);
-        let pick1: Vec<i64> = sample_global_book_entries("X-性癖大世界2.1", &entries, &fg, &mut s1, 2)
-            .into_iter()
-            .map(|e| e.uid)
-            .collect();
-        let pick2: Vec<i64> = sample_global_book_entries("X-性癖大世界2.1", &entries, &fg, &mut s2, 2)
-            .into_iter()
-            .map(|e| e.uid)
-            .collect();
+        let pick1: Vec<i64> =
+            sample_global_book_entries("X-性癖大世界2.1", &entries, &fg, &mut s1, 2)
+                .into_iter()
+                .map(|e| e.uid)
+                .collect();
+        let pick2: Vec<i64> =
+            sample_global_book_entries("X-性癖大世界2.1", &entries, &fg, &mut s2, 2)
+                .into_iter()
+                .map(|e| e.uid)
+                .collect();
         assert_eq!(pick1, pick2, "sampling must be deterministic");
         assert_eq!(pick1.len(), 2);
         assert_ne!(pick1[0], pick1[1], "sampled UIDs must be distinct");
@@ -6936,8 +13818,22 @@ mod tests {
         // All-constant fallback (like `人外nsfw`): falls back to constant meaningful entries while skipping wrappers.
         let constant_only_entries = vec![
             make_entry(1, "open", &[], "<nsfw>", true, false),
-            make_entry(2, "人外体型差", &[], "异种体型差与鳞片温差描写原则，着重突出非人感官反差。", true, false),
-            make_entry(3, "尾鳍缠绕", &[], "柔韧有力的尾鳍沿着腿侧缓慢收拢，带来潮湿微凉的独特触感。", true, false),
+            make_entry(
+                2,
+                "人外体型差",
+                &[],
+                "异种体型差与鳞片温差描写原则，着重突出非人感官反差。",
+                true,
+                false,
+            ),
+            make_entry(
+                3,
+                "尾鳍缠绕",
+                &[],
+                "柔韧有力的尾鳍沿着腿侧缓慢收拢，带来潮湿微凉的独特触感。",
+                true,
+                false,
+            ),
         ];
         let mut s3 = SplitMix64::new(DEFAULT_SAMPLE_SEED);
         let const_pick: Vec<i64> = sample_global_book_entries(
@@ -6971,10 +13867,22 @@ mod tests {
             (40..=120).contains(&char_len),
             "probe query should stay concise (40..=120 chars), got {char_len} chars: {probe}"
         );
-        assert!(probe.contains("汐月"), "probe should use real persona name: {probe}");
-        assert!(probe.contains("史莱姆娘"), "probe should preserve topic: {probe}");
-        assert!(!probe.contains("性癖史莱姆娘"), "probe should strip 性癖 prefix naturally: {probe}");
-        assert!(!probe.contains("<nsfw>"), "probe must strip raw markup tags: {probe}");
+        assert!(
+            probe.contains("汐月"),
+            "probe should use real persona name: {probe}"
+        );
+        assert!(
+            probe.contains("史莱姆娘"),
+            "probe should preserve topic: {probe}"
+        );
+        assert!(
+            !probe.contains("性癖史莱姆娘"),
+            "probe should strip 性癖 prefix naturally: {probe}"
+        );
+        assert!(
+            !probe.contains("<nsfw>"),
+            "probe must strip raw markup tags: {probe}"
+        );
 
         // Shared boilerplate lines and field prefixes (as in X-性癖大世界2.1) must be skipped so
         // probes carry the entry's actual distinguishing prose instead of repeated directives.
@@ -7021,7 +13929,8 @@ mod tests {
             );
         }
         assert!(
-            bp_probe.contains("冷冽透明的寒玉环箍紧贴纤细脚") && bp_probe.contains("表面浮现细密霜纹"),
+            bp_probe.contains("冷冽透明的寒玉环箍紧贴纤细脚")
+                && bp_probe.contains("表面浮现细密霜纹"),
             "probe must extract actual distinguishing prose: {bp_probe}"
         );
 
@@ -7100,7 +14009,8 @@ mod tests {
         for session in &sessions {
             for turn in &session.turns {
                 assert!(
-                    !turn.user_input.contains("林尘") && !turn.dry_run_fallback_reply.contains("林尘"),
+                    !turn.user_input.contains("林尘")
+                        && !turn.dry_run_fallback_reply.contains("林尘"),
                     "hardcoded placeholder 林尘 must not appear in session '{}' turn '{}'",
                     session.session_id,
                     turn.turn_id
@@ -7159,12 +14069,775 @@ mod tests {
         );
 
         let included_without_core = vec!["明日方舟v0.3#173#u01:mechanics".to_string()];
-        let (core_hit, core_missed, _) = evaluate_unit_prefixes(
-            &included_without_core,
-            &["明日方舟v0.3#173#u00:core"],
-            &[],
-        );
+        let (core_hit, core_missed, _) =
+            evaluate_unit_prefixes(&included_without_core, &["明日方舟v0.3#173#u00:core"], &[]);
         assert!(core_hit.is_empty());
         assert_eq!(core_missed, vec!["明日方舟v0.3#173#u00:core".to_string()]);
+    }
+
+    #[test]
+    fn fact_score_negation_guard_catches_negated_facts_without_false_rejections() {
+        // 1. Classic execution-fidelity negation: must NOT score "2 点法力" as a hit and must
+        //    report it explicitly in `facts_negated` & `facts_missed`.
+        let negated_cn = FactScore::evaluate(
+            "使用开锁术并不需要消耗 2 点法力，只需要普通撬锁工具即可。",
+            &["2 点法力"],
+            &[],
+        );
+        assert!(
+            negated_cn.facts_hit.is_empty(),
+            "negated fact must not score as hit: {:?}",
+            negated_cn
+        );
+        assert_eq!(negated_cn.facts_missed, vec!["2 点法力".to_string()]);
+        assert_eq!(negated_cn.facts_negated, vec!["2 点法力".to_string()]);
+
+        // 2. Additional Chinese & English negation cues for rules/items/forms.
+        let negated_multi = FactScore::evaluate(
+            "破境无需点燃霜骨灯。战斗中不使用冷兵器。Mon3tr并非人形。This spell does not require mana_crystal and has no need for rune_dust.",
+            &["霜骨灯", "冷兵器", "人形", "mana_crystal", "rune_dust"],
+            &[],
+        );
+        assert!(
+            negated_multi.facts_hit.is_empty(),
+            "got: {:?}",
+            negated_multi
+        );
+        assert_eq!(
+            negated_multi.facts_negated,
+            vec![
+                "霜骨灯".to_string(),
+                "冷兵器".to_string(),
+                "人形".to_string(),
+                "mana_crystal".to_string(),
+                "rune_dust".to_string(),
+            ]
+        );
+
+        // 3. Contrastive pivot / separate clause must NOT false-reject genuine positive facts,
+        //    and forbidden leaks remain checked directly even if preceded by negation.
+        let contrastive = FactScore::evaluate(
+            "阿米娅并不是博士，而是罗德岛的公开领袖。Mon3tr并非水晶巨兽，而是保持人形姿态迎战，且现场广泛使用冷兵器。",
+            &["阿米娅", "罗德岛", "人形", "冷兵器"],
+            &["博士"],
+        );
+        assert_eq!(
+            contrastive.facts_hit,
+            vec![
+                "阿米娅".to_string(),
+                "罗德岛".to_string(),
+                "人形".to_string(),
+                "冷兵器".to_string(),
+            ]
+        );
+        assert!(contrastive.facts_negated.is_empty());
+        assert_eq!(contrastive.forbidden_leaks_found, vec!["博士".to_string()]);
+
+        // 4. Multiple occurrences where at least one is genuinely affirmed still counts as a hit.
+        let self_corrected = FactScore::evaluate(
+            "虽然坊间误传不需要消耗 2 点法力，但正式规则明确要求必须消耗 2 点法力。",
+            &["2 点法力"],
+            &[],
+        );
+        assert_eq!(self_corrected.facts_hit, vec!["2 点法力".to_string()]);
+        assert!(self_corrected.facts_negated.is_empty());
+
+        // 5. Completely absent fact goes to `facts_missed` only (NOT `facts_negated`).
+        let absent = FactScore::evaluate("今天天气很好。", &["霜骨灯"], &[]);
+        assert!(absent.facts_hit.is_empty());
+        assert_eq!(absent.facts_missed, vec!["霜骨灯".to_string()]);
+        assert!(absent.facts_negated.is_empty());
+    }
+
+    #[test]
+    fn total_turn_tokens_includes_writer_completion_and_falls_back_in_dry_run() {
+        // Live run: includes reconstructor (in+out) + writer (in+out).
+        let live_plan_a = compute_total_turn_tokens(1200, 180, 3500, 640, 3600);
+        assert_eq!(live_plan_a, 1200 + 180 + 3500 + 640);
+
+        // Live baseline (no reconstructor): includes writer prompt + writer completion.
+        let live_baseline = compute_total_turn_tokens(0, 0, 8200, 510, 8100);
+        assert_eq!(live_baseline, 8200 + 510);
+
+        // Dry-run / writer API unavailable (both writer API counts == 0): uses estimated prompt + reconstructor.
+        let dry_run_plan_a = compute_total_turn_tokens(1000, 150, 0, 0, 2900);
+        assert_eq!(dry_run_plan_a, 1000 + 150 + 2900);
+
+        // Pure dry-run baseline: uses estimated prompt tokens.
+        let dry_run_baseline = compute_total_turn_tokens(0, 0, 0, 0, 4200);
+        assert_eq!(dry_run_baseline, 4200);
+    }
+
+    #[test]
+    fn cli_args_parse_fair_baseline_budget_and_semantics_audit() {
+        let with_fair_cap = CliArgs::parse_from(["--fair-baseline-budget", "4096"])
+            .expect("fair-baseline-budget parses");
+        assert_eq!(with_fair_cap.fair_baseline_budget, Some(4096));
+        assert!(!with_fair_cap.semantics_audit);
+
+        let zero_fair_cap = CliArgs::parse_from(["--fair-baseline-budget", "0"])
+            .expect_err("zero fair-baseline-budget must fail");
+        assert!(
+            zero_fair_cap.contains("--fair-baseline-budget must be > 0"),
+            "got: {zero_fair_cap}"
+        );
+
+        let invalid_fair_cap = CliArgs::parse_from(["--fair-baseline-budget", "abc"])
+            .expect_err("non-numeric fair-baseline-budget must fail");
+        assert!(
+            invalid_fair_cap.contains("invalid --fair-baseline-budget"),
+            "got: {invalid_fair_cap}"
+        );
+
+        let audit_standalone =
+            CliArgs::parse_from(["--semantics-audit"]).expect("standalone semantics-audit");
+        assert!(audit_standalone.semantics_audit);
+        assert!(audit_standalone.is_semantics_audit_only());
+        assert!(!audit_standalone.needs_live_llm());
+        assert!(!audit_standalone.needs_isolated_db());
+
+        let audit_with_tavern = CliArgs::parse_from([
+            "--real-arknights-tavern",
+            "--no-llm-plan",
+            "--semantics-audit",
+        ])
+        .expect("semantics-audit with real-arknights-tavern and no-llm-plan");
+        assert!(audit_with_tavern.semantics_audit);
+        assert!(audit_with_tavern.is_semantics_audit_only());
+        assert!(!audit_with_tavern.needs_live_llm());
+        assert!(!audit_with_tavern.needs_isolated_db());
+
+        let audit_plus_sweep = CliArgs::parse_from([
+            "--real-arknights-tavern",
+            "--global-sweep",
+            "--no-llm-plan",
+            "--semantics-audit",
+        ])
+        .expect("semantics-audit combined with global-sweep");
+        assert!(audit_plus_sweep.semantics_audit);
+        assert!(audit_plus_sweep.global_sweep);
+        assert!(!audit_plus_sweep.is_semantics_audit_only());
+        assert!(!audit_plus_sweep.needs_live_llm());
+        assert!(audit_plus_sweep.needs_isolated_db());
+    }
+
+    #[test]
+    fn fair_baseline_budget_simulates_4096_cap_and_truncates_large_legacy_activation() {
+        let make_heavy = |uid: i64, order: i64, content: &str| {
+            let mut e = WorldEntry::new_default("HeavyBook", uid, 1_767_000_000_000);
+            e.entry_key = uid.to_string();
+            e.comment = format!("entry-{uid}");
+            e.keys = vec!["泰拉".to_string()];
+            e.display_order = order;
+            e.content = content.to_string();
+            e
+        };
+        let chunk_a = format!("条目甲核心设定：{}", "甲内容填充段落。".repeat(260));
+        let chunk_b = format!("条目乙核心设定：{}", "乙内容填充段落。".repeat(260));
+        let chunk_c = format!(
+            "条目丙隐藏事实「霜骨灯」：{}",
+            "丙内容填充段落。".repeat(260)
+        );
+
+        let case = EvalCase {
+            id: "fair_cap_unit",
+            title: "fair cap unit",
+            suite: "unit",
+            description: "verifies uncapped bloat vs 4096 capped truncation",
+            books: vec![(
+                WorldBookScope::Global,
+                "HeavyBook".to_string(),
+                vec![
+                    make_heavy(1, 300, &chunk_a),
+                    make_heavy(2, 200, &chunk_b),
+                    make_heavy(3, 100, &chunk_c),
+                ],
+            )],
+            character_name: "向导".to_string(),
+            character_persona: "你是向导。".to_string(),
+            chat_history: vec![],
+            user_input: "讲讲泰拉的秘密。".to_string(),
+            required_facts: vec!["霜骨灯"],
+            forbidden_leaks: vec![],
+            needs_verbatim_detail: false,
+        };
+
+        let (_uncapped_prompt, uncapped_res, capped_4096) =
+            evaluate_legacy_baseline_context(&case, "汐月", None);
+        assert_eq!(uncapped_res.budget_cap_applied, None);
+        assert_eq!(uncapped_res.activated_entry_count, 3);
+        assert_eq!(uncapped_res.truncated_entry_count, 0);
+        assert!(uncapped_res.worldinfo_estimated_tokens > FAIR_BASELINE_REFERENCE_CAP_TOKENS);
+        assert!(capped_4096.surviving_hits < 3);
+        assert!(capped_4096.truncated_hits >= 1);
+        assert!(capped_4096.worldinfo_tokens <= FAIR_BASELINE_REFERENCE_CAP_TOKENS + 32);
+
+        let (_capped_prompt, explicit_cap_res, _) =
+            evaluate_legacy_baseline_context(&case, "汐月", Some(4096));
+        assert_eq!(explicit_cap_res.budget_cap_applied, Some(4096));
+        assert_eq!(
+            explicit_cap_res.activated_entry_count,
+            capped_4096.surviving_hits
+        );
+        assert_eq!(
+            explicit_cap_res.truncated_entry_count,
+            capped_4096.truncated_hits
+        );
+        assert_eq!(
+            explicit_cap_res.worldinfo_estimated_tokens,
+            capped_4096.worldinfo_tokens
+        );
+    }
+
+    #[test]
+    fn global_sweep_probe_respects_selective_secondary_keys_for_positive_and_negative_probes() {
+        let mut entry = WorldEntry::new_default("我的色色整理 (5)", 7, 1_767_000_000_000);
+        entry.entry_key = "7".to_string();
+        entry.comment = "丝绒束缚带".to_string();
+        entry.keys = vec!["丝绒束缚带".to_string()];
+        entry.selective = true;
+        entry.selective_logic = SelectiveLogic::AndAny;
+        entry.secondary_keys = vec!["nsfw too".to_string(), "extra tag".to_string()];
+        entry.content = "柔软贴合手腕的丝绒束缚带细节与紧绷触感描写。".to_string();
+
+        assert_eq!(
+            required_secondary_keys_for_probe(&entry),
+            vec!["nsfw too".to_string()]
+        );
+
+        let pos = build_global_sweep_probe_with_secondary("汐月", "我的色色整理 (5)", &entry, true);
+        assert!(
+            pos.contains("nsfw too"),
+            "positive probe must include secondary key: {pos}"
+        );
+        let neg =
+            build_global_sweep_probe_with_secondary("汐月", "我的色色整理 (5)", &entry, false);
+        assert!(
+            !neg.to_lowercase().contains("nsfw too"),
+            "negative probe must omit secondary key: {neg}"
+        );
+
+        entry.selective_logic = SelectiveLogic::AndAll;
+        assert_eq!(
+            required_secondary_keys_for_probe(&entry),
+            vec!["nsfw too".to_string(), "extra tag".to_string()]
+        );
+        let pos_all =
+            build_global_sweep_probe_with_secondary("汐月", "我的色色整理 (5)", &entry, true);
+        assert!(
+            pos_all.contains("nsfw too") && pos_all.contains("extra tag"),
+            "AndAll positive probe must include all secondary keys: {pos_all}"
+        );
+    }
+
+    #[test]
+    fn multi_turn_aggregate_strictly_separates_live_answered_from_fallback_turns() {
+        let live_turn = MultiTurnTurnReport {
+            turn_index: 1,
+            turn_id: "t1".to_string(),
+            user_input: "u1".to_string(),
+            history_messages_in: 0,
+            plan_total_ms: 10,
+            brief_tokens: 100,
+            effective_token_ceiling: 6000,
+            reconstructor_prompt_tokens: 200,
+            reconstructor_completion_tokens: 50,
+            turn_contracts_pinned: 1,
+            included_unit_ids: vec!["BookA#1#u00:core".to_string()],
+            dropped_unit_ids: vec![],
+            expected_book_prefixes: vec!["BookA".to_string()],
+            expected_books_hit: vec!["BookA".to_string()],
+            expected_books_missed: vec![],
+            forbidden_book_prefixes: vec!["BookBad".to_string()],
+            forbidden_books_leaked: vec![],
+            scene_brief: "brief".to_string(),
+            writer_prompt_estimated_tokens: 500,
+            writer_prompt_api_tokens: 480,
+            writer_completion_api_tokens: 120,
+            writer_latency_ms: 300,
+            total_turn_tokens: 850,
+            used_fallback_reply: false,
+            answer: Some("live reply".to_string()),
+            answer_score: Some(FactScore {
+                facts_hit: vec!["f1".to_string()],
+                facts_missed: vec!["f2".to_string()],
+                facts_negated: vec!["f2".to_string()],
+                forbidden_leaks_found: vec![],
+            }),
+            context_score: FactScore {
+                facts_hit: vec!["f1".to_string(), "f2".to_string()],
+                facts_missed: vec![],
+                facts_negated: vec![],
+                forbidden_leaks_found: vec![],
+            },
+            diagnostics: vec![],
+            error: None,
+        };
+        let fallback_turn = MultiTurnTurnReport {
+            turn_index: 2,
+            turn_id: "t2".to_string(),
+            user_input: "u2".to_string(),
+            history_messages_in: 2,
+            plan_total_ms: 12,
+            brief_tokens: 120,
+            effective_token_ceiling: 6000,
+            reconstructor_prompt_tokens: 210,
+            reconstructor_completion_tokens: 40,
+            turn_contracts_pinned: 1,
+            included_unit_ids: vec!["BookB#1#u00:core".to_string()],
+            dropped_unit_ids: vec![],
+            expected_book_prefixes: vec!["BookB".to_string()],
+            expected_books_hit: vec!["BookB".to_string()],
+            expected_books_missed: vec![],
+            forbidden_book_prefixes: vec!["BookBad".to_string()],
+            forbidden_books_leaked: vec!["BookBad".to_string()],
+            scene_brief: "brief2".to_string(),
+            writer_prompt_estimated_tokens: 600,
+            writer_prompt_api_tokens: 0,
+            writer_completion_api_tokens: 0,
+            writer_latency_ms: 50,
+            total_turn_tokens: 850,
+            used_fallback_reply: true,
+            answer: None,
+            answer_score: None,
+            context_score: FactScore {
+                facts_hit: vec!["f3".to_string(), "f4".to_string()],
+                facts_missed: vec![],
+                facts_negated: vec![],
+                forbidden_leaks_found: vec!["leak_ctx".to_string()],
+            },
+            diagnostics: vec![],
+            error: Some("HTTP 503".to_string()),
+        };
+
+        let session = MultiTurnSessionReport {
+            session_id: "s1".to_string(),
+            title: "Session 1".to_string(),
+            total_turns: 2,
+            live_answered_turns: 1,
+            fallback_turns: 1,
+            live_answer_facts_hit: 1,
+            live_answer_facts_total: 2,
+            live_answer_facts_negated: 1,
+            live_answer_leaks_total: 0,
+            context_expected_books_hit: 2,
+            context_expected_books_total: 2,
+            context_forbidden_books_leaked: 1,
+            context_facts_hit: 4,
+            context_facts_total: 4,
+            context_leaks_total: 1,
+            total_turn_tokens: 1700,
+            turns: vec![live_turn, fallback_turn],
+        };
+
+        let agg = MultiTurnAggregateSummary::from_sessions(&[session]);
+        assert_eq!(agg.total_turns, 2);
+        assert_eq!(agg.live_answered_turns, 1);
+        assert_eq!(agg.fallback_turns, 1);
+        // Fallback turn's context_score MUST NOT inflate live_answer_facts or live_answer_leaks.
+        assert_eq!(agg.live_answer_facts_hit, 1);
+        assert_eq!(agg.live_answer_facts_total, 2);
+        assert_eq!(agg.live_answer_facts_negated, 1);
+        assert_eq!(agg.live_answer_leaks_total, 0);
+        // Pure retrieval metrics count across all turns.
+        assert_eq!(agg.context_expected_books_hit, 2);
+        assert_eq!(agg.context_expected_books_total, 2);
+        assert_eq!(agg.context_forbidden_books_leaked, 1);
+        assert_eq!(agg.total_turn_tokens, 1700);
+    }
+
+    #[tokio::test]
+    async fn semantics_audit_passes_all_native_semantic_budget_and_cache_checks() {
+        let report = run_semantics_audit(false)
+            .await
+            .expect("self-contained semantics audit must succeed");
+        assert_eq!(report.total_count, 17);
+        let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "selective_secondary_key_gate",
+                "regex_key_activation",
+                "dynamic_ejs_quickjs_door_open",
+                "tiny_100_token_budget_cap",
+                "same_ms_cache_invalidation",
+                "long_history_joint_budget_no_starvation",
+                "functional_blue_light_naming_and_scope_parity",
+                "native_probability_zero_and_constant_delay_parity",
+                "unit_auto_embedding_and_tail_recall",
+                "stepped_post_filter_expansion_32_distractors",
+                "unified_local_embedding_model_config",
+                "adaptive_agent_multihop_rp_chain",
+                "adaptive_zero_call_and_zero_hit_rescue",
+                "non_blocking_background_vector_sync",
+                "agent_kv_prefix_cache_and_budget_cap",
+                "format_agnostic_dependency_and_short_reaction_gate",
+                "chat_path_context_compiler_multihop_parity",
+            ]
+        );
+        assert!(
+            report.all_passed,
+            "all 17 semantics audit checks must pass: {:?}",
+            report.checks
+        );
+        assert_eq!(report.passed_count, 17);
+    }
+
+    #[test]
+    fn strict_awakening_dice_rule_rejects_false_positives_and_accepts_valid_forms() {
+        // Negative cases — wrong arithmetic operators or unbound attribute thresholds (Codex P1-2)
+        assert!(!contains_strict_awakening_dice_rule("2d6 - 意志 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 × 意志 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 * 意志 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 / 意志 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 ÷ 意志 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 减去 意志 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6，意志属性需要 >= 9"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "掷 2d6 决定效果，此外意志必须不低于 9"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，意志属性需要 >= 9"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，意志必须 >= 9"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "意志需要 >= 9，然后投掷 2d6 + 意志"
+        ));
+        assert!(!contains_strict_awakening_dice_rule("2d6 + 意志 - 2 >= 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 + 意志 * 2 >= 9"));
+        // Negative cases — unrelated attribute/entity thresholds after valid additive expr (Codex R2 P1)
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，力量属性需要 >= 9。"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，角色等级必须 >= 9。"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，生命值 >= 9。"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，力量检定 >= 9。"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "Roll 2d6 + 意志, strength must be >= 9."
+        ));
+
+        // Existing negative cases (conflicting/wrong threshold comparators & wrong dice count)
+        assert!(!contains_strict_awakening_dice_rule(
+            "检定公式为 2d6 + 意志 >= 12。房里有 9 个杯子。"
+        ));
+        assert!(!contains_strict_awakening_dice_rule(
+            "掷 2d6 + 意志 >= 10，一共 9 个祭坛"
+        ));
+        assert!(!contains_strict_awakening_dice_rule("2d6 + 意志 >= 19"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 + 意志 >= 90"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 + 意志 > 9"));
+        assert!(!contains_strict_awakening_dice_rule("2d6 + 意志 >= 9.5"));
+        assert!(!contains_strict_awakening_dice_rule(
+            "2d6 + 意志 >= 12，达到 9 个祭坛"
+        ));
+        assert!(!contains_strict_awakening_dice_rule("12d6 + 意志 >= 9"));
+
+        // Positive cases (compact, Unicode/full-width, attribute nouns, Chinese & English natural-language)
+        assert!(contains_strict_awakening_dice_rule(
+            "检定公式为 2d6 + 意志 >= 9"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "血脉觉醒检定：2d6 + 意志 ≥ 9，失败进入红月狂化"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "需要投掷 2d6 加上意志，结果不低于 9 即可成功"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "掷 2d6 + 意志，与 9 比较"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "血脉觉醒检定：**2d6 + 意志 >= 9**，失败陷入红月狂化，至少 2 回合无法精细交涉。"
+        ));
+        assert!(contains_strict_awakening_dice_rule("２ｄ６＋意志＞＝９"));
+        assert!(contains_strict_awakening_dice_rule("意志 + 2d6 >= 9"));
+        assert!(contains_strict_awakening_dice_rule("2d6 + 意志值 >= 9"));
+        assert!(contains_strict_awakening_dice_rule("2d6 + 意志属性 >= 9"));
+        assert!(contains_strict_awakening_dice_rule("2d6 + 意志修正 >= 9"));
+        assert!(contains_strict_awakening_dice_rule("2d6 + 意志调整值 >= 9"));
+        assert!(contains_strict_awakening_dice_rule("意志属性 + 2d6 >= 9"));
+        assert!(contains_strict_awakening_dice_rule(
+            "掷 2d6 加意志值，结果不低于 9"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "Roll 2d6 plus 意志, target 9 to resist crimson frenzy."
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "Roll 2d6 + 意志, target 9 to resist crimson frenzy."
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "Roll 2d6 + 意志, DC 9 (at least 9 or higher)."
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，总和需要 >= 9。"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "投掷 2d6 + 意志，检定结果必须不低于 9。"
+        ));
+        assert!(contains_strict_awakening_dice_rule(
+            "Roll 2d6 + 意志, total must be at least 9."
+        ));
+
+        // End-to-end writer reply scorer regression check
+        let (bad_dice, _, _) =
+            score_multihop_writer_reply("检定公式为 2d6 + 意志 >= 12。房里有 9 个杯子。");
+        assert!(!bad_dice);
+        let (bad_op_dice, _, _) =
+            score_multihop_writer_reply("赤月血脉苏醒！2d6 - 意志 >= 9，否则红月狂化。");
+        assert!(!bad_op_dice);
+        let (good_dice, good_bloodline, good_frenzy) = score_multihop_writer_reply(
+            "赤月血脉苏醒！需要投掷 2d6 加上意志，结果不低于 9 即可成功，否则进入红月狂化。",
+        );
+        assert!(good_dice && good_bloodline && good_frenzy);
+    }
+
+    #[tokio::test]
+    async fn check_17_background_sync_completeness_rejects_partial_micro_batch_failure() {
+        // Pure completeness predicate checks (4/8 partial batch failure, in-flight, stale/mismatch, exact 8/8).
+        let expected: HashSet<i64> = (1..=8).collect();
+        let batch1_only: HashSet<i64> = (1..=4).collect();
+        let mismatched_8: HashSet<i64> = [1, 2, 3, 4, 5, 6, 7, 99].into_iter().collect();
+
+        assert!(
+            !evaluate_background_sync_completeness(&expected, &batch1_only, false),
+            "4/8 synced with batch 2 failed (in_flight=false) must strictly fail"
+        );
+        assert!(
+            !evaluate_background_sync_completeness(&expected, &batch1_only, true),
+            "4/8 synced while still in_flight must fail"
+        );
+        assert!(
+            !evaluate_background_sync_completeness(&expected, &expected, true),
+            "8/8 hashes while task is still in_flight must fail"
+        );
+        assert!(
+            !evaluate_background_sync_completeness(&expected, &mismatched_8, false),
+            "8 hashes with mismatched hash set must fail"
+        );
+        assert!(
+            !evaluate_background_sync_completeness(&HashSet::new(), &HashSet::new(), false),
+            "empty expected hash set must never pass vacuously"
+        );
+        assert!(evaluate_background_sync_completeness(
+            &expected, &expected, false
+        ));
+
+        // End-to-end partial micro-batch failure regression test against real WorldCompilerService:
+        // batch 1 (4 units) succeeds and persists 4 hashes; batch 2 fails and exits background task.
+        struct FailSecondDocBatchEmbedder {
+            doc_batches_seen: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl LocalEmbeddingRepository for FailSecondDocBatchEmbedder {
+            async fn embed(
+                &self,
+                request: LocalEmbeddingRequest,
+            ) -> Result<Vec<Vec<f32>>, DomainError> {
+                if !request.is_query {
+                    let batch_no = self.doc_batches_seen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if batch_no >= 2 {
+                        return Err(DomainError::InternalError(
+                            "simulated micro-batch 2 failure".to_string(),
+                        ));
+                    }
+                }
+                SemanticFeatureLocalEmbeddingRepo.embed(request).await
+            }
+        }
+
+        let fixture = build_multihop_chain_fixture_with_book_and_hop1_ref(
+            "audit_c17_partial_batch_fail",
+            "唤醒月蚀仪式",
+        );
+        let doc_batches_seen = Arc::new(AtomicUsize::new(0));
+        let partial_embed: Arc<dyn LocalEmbeddingRepository> =
+            Arc::new(FailSecondDocBatchEmbedder {
+                doc_batches_seen: Arc::clone(&doc_batches_seen),
+            });
+        let stack = build_semantics_audit_harness_with_options(false, Some(partial_embed), None)
+            .expect("harness must build");
+
+        stack
+            .world_info_repo
+            .replace_book_entries(
+                &fixture.book_name,
+                fixture.entries.clone(),
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .expect("seed entries");
+        stack
+            .world_compiler_service
+            .compile_books(
+                std::slice::from_ref(&fixture.book_name),
+                &CompileBooksOptions {
+                    sync_unit_vectors: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("compile books");
+
+        let expected_hashes = compute_expected_book_unit_vector_hashes(
+            stack.world_info_repo.as_ref(),
+            stack.world_compiler_repo.as_ref(),
+            &fixture.book_name,
+        )
+        .await
+        .expect("compute expected hashes");
+        assert_eq!(
+            expected_hashes.len(),
+            8,
+            "8-entry multihop fixture must produce 8 expected indexable unit hashes"
+        );
+
+        let _ = stack
+            .world_compiler_service
+            .plan_world_context(
+                &PlannedWorldContextRequest {
+                    scoped_books: vec![(WorldBookScope::Character, fixture.book_name.clone())],
+                    user_input: fixture.multihop_user_input.clone(),
+                    auto_vector_index_enabled: true,
+                    sync_unit_vectors_inline: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("plan_world_context triggers background sync");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stack
+            .world_compiler_service
+            .has_in_flight_unit_vector_syncs()
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !stack
+                .world_compiler_service
+                .has_in_flight_unit_vector_syncs(),
+            "background sync task must exit after batch 2 failure"
+        );
+
+        let unit_scope = EmbeddingSourceContext::local_default(LocalEmbeddingModel::default())
+            .scope(&unit_vector_collection_id(&fixture.book_name));
+        let actual_hashes: HashSet<i64> = stack
+            .wi_vector_repo
+            .list_hashes(&unit_scope)
+            .await
+            .expect("list persisted hashes")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            actual_hashes.len(),
+            4,
+            "batch 1 (4 units) persisted while batch 2 failed (doc_batches_seen={})",
+            doc_batches_seen.load(Ordering::SeqCst)
+        );
+        assert!(
+            !evaluate_background_sync_completeness(&expected_hashes, &actual_hashes, false),
+            "Check 17 completeness predicate must strictly reject partial 4/8 micro-batch sync"
+        );
+    }
+
+    #[test]
+    fn multihop_fixture_helper_supports_bracketless_and_custom_hop1_refs() {
+        let canonical = build_multihop_rp_chain_fixture();
+        assert!(canonical.entries[0].content.contains("唤醒【月蚀仪式】"));
+
+        let bracketless = fixtures::build_multihop_chain_fixture_with_hop1_ref("唤醒月蚀仪式");
+        assert!(bracketless.entries[0].content.contains("唤醒月蚀仪式"));
+        assert!(
+            !bracketless
+                .entries
+                .iter()
+                .any(|e| e.content.contains('【') || e.content.contains('】')),
+            "bracketless fixture must contain zero 【】 delimiters"
+        );
+        assert_eq!(
+            eval_embedding_mode_label(false),
+            "simulated_keyword_embedder"
+        );
+        assert_eq!(
+            eval_embedding_mode_label(true),
+            "real_candle_local_embedder"
+        );
+    }
+
+    #[test]
+    fn cli_parses_multihop_live_and_real_local_embeddings_flags() {
+        let mh = CliArgs::parse_from(["--multihop-live", "--model", "deepseek-flash"])
+            .expect("multihop-live parses");
+        assert!(mh.multihop_live);
+        assert!(mh.is_multihop_live_only());
+        assert!(!mh.is_semantics_audit_only());
+        assert!(mh.needs_live_llm());
+        assert!(mh.needs_isolated_db());
+        assert!(!mh.real_local_embeddings);
+
+        let mh_dry = CliArgs::parse_from([
+            "--multihop-live",
+            "--dry-run",
+            "--no-llm-plan",
+            "--real-local-embeddings",
+        ])
+        .expect("multihop-live dry-run parses");
+        assert!(mh_dry.multihop_live);
+        assert!(mh_dry.real_local_embeddings);
+        assert!(!mh_dry.needs_live_llm());
+        assert!(!mh_dry.needs_isolated_db());
+    }
+
+    #[test]
+    fn semantic_feature_local_embedder_separates_models_and_preserves_cosine_ordering() {
+        let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+
+        let q_qwen = SemanticFeatureLocalEmbeddingRepo::embed_text(
+            LocalEmbeddingModel::Qwen3Embedding06B,
+            "翡翠星门校准密钥",
+        );
+        let q_harrier = SemanticFeatureLocalEmbeddingRepo::embed_text(
+            LocalEmbeddingModel::HarrierOss270M,
+            "翡翠星门校准密钥",
+        );
+        assert_ne!(
+            q_qwen.len(),
+            q_harrier.len(),
+            "Qwen vs Harrier must use distinct dimensions"
+        );
+
+        let distractor = SemanticFeatureLocalEmbeddingRepo::embed_text(
+            LocalEmbeddingModel::Qwen3Embedding06B,
+            "翡翠星门校准密钥 翡翠星门校准密钥 干扰档案编号#1",
+        );
+        let rank33 = SemanticFeatureLocalEmbeddingRepo::embed_text(
+            LocalEmbeddingModel::Qwen3Embedding06B,
+            "翠玉门扉调谐凭证：星港北岸观测台底层保存着一组石质调谐凭证。",
+        );
+        let unrelated = SemanticFeatureLocalEmbeddingRepo::embed_text(
+            LocalEmbeddingModel::Qwen3Embedding06B,
+            "白霜草生长于北境雪原，煎煮后可用于缓解普通风寒发热。",
+        );
+
+        let sim_dist = dot(&q_qwen, &distractor);
+        let sim_rank33 = dot(&q_qwen, &rank33);
+        let sim_unrel = dot(&q_qwen, &unrelated);
+        assert!(
+            sim_dist > sim_rank33 && sim_rank33 >= 0.65 && sim_unrel < 0.20,
+            "expected sim_dist({sim_dist}) > sim_rank33({sim_rank33}) >= 0.65 and sim_unrel({sim_unrel}) < 0.20"
+        );
     }
 }

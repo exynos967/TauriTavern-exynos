@@ -39,6 +39,22 @@ pub const MAX_AGENT_RETENTION_KEEP_RUNS: u32 = 10_000;
 pub const DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX: i64 = 20;
 pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_FILES: i64 = 500;
 pub const DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES: i64 = 1024 * 1024 * 1024;
+pub const DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL: &str = "Qwen/Qwen3-Embedding-0.6B";
+pub const DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 3;
+pub const MIN_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 1;
+pub const MAX_WORLD_COMPILER_AGENT_MAX_STEPS: u8 = 4;
+pub const DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 12_000;
+pub const MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 2_000;
+pub const MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS: u32 = 64_000;
+pub const DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS: u32 = 12_000;
+pub const MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS: u32 = 2_000;
+pub const MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS: u32 = 60_000;
+pub const DEFAULT_WORLD_COMPILER_VECTOR_TOP_K: u16 = 32;
+pub const MIN_WORLD_COMPILER_VECTOR_TOP_K: u16 = 8;
+pub const MAX_WORLD_COMPILER_VECTOR_TOP_K: u16 = 128;
+pub const DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE: f32 = 0.35;
+pub const MIN_WORLD_COMPILER_VECTOR_MIN_SCORE: f32 = 0.10;
+pub const MAX_WORLD_COMPILER_VECTOR_MIN_SCORE: f32 = 0.90;
 
 fn default_agent_retention_keep_recent_terminal_runs() -> u32 {
     DEFAULT_AGENT_RETENTION_KEEP_RECENT_TERMINAL_RUNS
@@ -359,6 +375,126 @@ fn default_chat_backup_max_total_bytes() -> i64 {
     DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES
 }
 
+fn default_world_compiler_auto_vector_index_enabled() -> bool {
+    true
+}
+
+fn default_world_compiler_local_embedding_model() -> String {
+    DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL.to_string()
+}
+
+fn default_world_compiler_adaptive_agent_enabled() -> bool {
+    true
+}
+
+fn default_world_compiler_agent_max_steps() -> u8 {
+    DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS
+}
+
+fn default_world_compiler_agent_max_total_tokens() -> u32 {
+    DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
+}
+
+fn default_world_compiler_agent_timeout_ms() -> u32 {
+    DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS
+}
+
+fn default_world_compiler_vector_top_k() -> u16 {
+    DEFAULT_WORLD_COMPILER_VECTOR_TOP_K
+}
+
+fn default_world_compiler_vector_min_score() -> f32 {
+    DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldCompilerSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default = "default_world_compiler_auto_vector_index_enabled")]
+    pub auto_vector_index_enabled: bool,
+    #[serde(default = "default_world_compiler_local_embedding_model")]
+    pub local_embedding_model: String,
+    #[serde(default = "default_world_compiler_adaptive_agent_enabled")]
+    pub adaptive_retrieval_agent_enabled: bool,
+    #[serde(default = "default_world_compiler_agent_max_steps")]
+    pub agent_max_steps: u8,
+    #[serde(default = "default_world_compiler_agent_max_total_tokens")]
+    pub agent_max_total_tokens: u32,
+    #[serde(default = "default_world_compiler_agent_timeout_ms")]
+    pub agent_timeout_ms: u32,
+    #[serde(default = "default_world_compiler_vector_top_k")]
+    pub vector_top_k: u16,
+    #[serde(default = "default_world_compiler_vector_min_score")]
+    pub vector_min_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model_override: Option<String>,
+}
+
+impl Default for WorldCompilerSettings {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            auto_vector_index_enabled: default_world_compiler_auto_vector_index_enabled(),
+            local_embedding_model: default_world_compiler_local_embedding_model(),
+            adaptive_retrieval_agent_enabled: default_world_compiler_adaptive_agent_enabled(),
+            agent_max_steps: default_world_compiler_agent_max_steps(),
+            agent_max_total_tokens: default_world_compiler_agent_max_total_tokens(),
+            agent_timeout_ms: default_world_compiler_agent_timeout_ms(),
+            vector_top_k: default_world_compiler_vector_top_k(),
+            vector_min_score: default_world_compiler_vector_min_score(),
+            agent_model_override: None,
+        }
+    }
+}
+
+impl WorldCompilerSettings {
+    pub fn normalize_mode(raw: &str) -> Option<&'static str> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("legacy") {
+            Some("legacy")
+        } else if trimmed.eq_ignore_ascii_case("compiler_local") {
+            Some("compiler_local")
+        } else if trimmed.eq_ignore_ascii_case("compiler_llm") {
+            Some("compiler_llm")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_valid_agent_max_steps(v: u8) -> bool {
+        (MIN_WORLD_COMPILER_AGENT_MAX_STEPS..=MAX_WORLD_COMPILER_AGENT_MAX_STEPS).contains(&v)
+    }
+
+    pub fn is_valid_agent_max_total_tokens(v: u32) -> bool {
+        (MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS..=MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS)
+            .contains(&v)
+    }
+
+    pub fn is_valid_agent_timeout_ms(v: u32) -> bool {
+        (MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS..=MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS).contains(&v)
+    }
+
+    pub fn is_valid_vector_top_k(v: u16) -> bool {
+        (MIN_WORLD_COMPILER_VECTOR_TOP_K..=MAX_WORLD_COMPILER_VECTOR_TOP_K).contains(&v)
+    }
+
+    pub fn is_valid_vector_min_score(v: f32) -> bool {
+        v.is_finite()
+            && (MIN_WORLD_COMPILER_VECTOR_MIN_SCORE..=MAX_WORLD_COMPILER_VECTOR_MIN_SCORE)
+                .contains(&v)
+    }
+
+    pub fn normalize_optional_model_override(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TauriTavernSettings {
     #[serde(default)]
@@ -393,6 +529,8 @@ pub struct TauriTavernSettings {
     pub models: ModelSettings,
     #[serde(default)]
     pub agent: AgentSettings,
+    #[serde(default)]
+    pub world_compiler: WorldCompilerSettings,
     /// iOS-only distribution policy (profile + capability overrides).
     ///
     /// NOTE: This field is intentionally stored as raw JSON to ensure:
@@ -422,6 +560,7 @@ impl Default for TauriTavernSettings {
             dynamic_theme: DynamicThemeSettings::default(),
             models: default_model_settings(),
             agent: AgentSettings::default(),
+            world_compiler: WorldCompilerSettings::default(),
             ios_policy: None,
         }
     }
@@ -491,7 +630,15 @@ mod tests {
         AgentRunRetentionSettings, DEFAULT_AGENT_RETENTION_KEEP_FULL_RECENT_RUNS,
         DEFAULT_AGENT_RETENTION_KEEP_RECENT_TERMINAL_RUNS,
         DEFAULT_CHAT_BACKUP_MAX_FILES_PER_PREFIX, DEFAULT_CHAT_BACKUP_MAX_TOTAL_BYTES,
-        MAX_AGENT_RETENTION_KEEP_RUNS, TauriTavernSettings,
+        DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS, DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
+        DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS, DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL,
+        DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE, DEFAULT_WORLD_COMPILER_VECTOR_TOP_K,
+        MAX_AGENT_RETENTION_KEEP_RUNS, MAX_WORLD_COMPILER_AGENT_MAX_STEPS,
+        MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS, MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS,
+        MAX_WORLD_COMPILER_VECTOR_MIN_SCORE, MAX_WORLD_COMPILER_VECTOR_TOP_K,
+        MIN_WORLD_COMPILER_AGENT_MAX_STEPS, MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS,
+        MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS, MIN_WORLD_COMPILER_VECTOR_MIN_SCORE,
+        MIN_WORLD_COMPILER_VECTOR_TOP_K, TauriTavernSettings, WorldCompilerSettings,
     };
 
     #[test]
@@ -576,5 +723,192 @@ mod tests {
         assert!(AgentRunRetentionSettings::is_valid_full_retention(20, 100));
         assert!(AgentRunRetentionSettings::is_valid_full_retention(0, 0));
         assert!(!AgentRunRetentionSettings::is_valid_full_retention(21, 20));
+    }
+
+    #[test]
+    fn world_compiler_settings_default_when_missing_or_partial() {
+        let legacy = TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
+            "perf_profile": "auto"
+        }))
+        .expect("parse legacy settings without world_compiler");
+
+        assert_eq!(legacy.world_compiler, WorldCompilerSettings::default());
+        assert_eq!(legacy.world_compiler.mode, None);
+        assert!(legacy.world_compiler.auto_vector_index_enabled);
+        assert_eq!(
+            legacy.world_compiler.local_embedding_model,
+            DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL
+        );
+        assert!(legacy.world_compiler.adaptive_retrieval_agent_enabled);
+        assert_eq!(legacy.world_compiler.agent_max_steps, 3);
+        assert_eq!(
+            legacy.world_compiler.agent_max_steps,
+            DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS
+        );
+        assert_eq!(legacy.world_compiler.agent_max_total_tokens, 12_000);
+        assert_eq!(
+            legacy.world_compiler.agent_max_total_tokens,
+            DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
+        );
+        assert_eq!(legacy.world_compiler.agent_timeout_ms, 12_000);
+        assert_eq!(
+            legacy.world_compiler.agent_timeout_ms,
+            DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            legacy.world_compiler.vector_top_k,
+            DEFAULT_WORLD_COMPILER_VECTOR_TOP_K
+        );
+        assert_eq!(
+            legacy.world_compiler.vector_min_score,
+            DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE
+        );
+        assert_eq!(legacy.world_compiler.agent_model_override, None);
+
+        let serialized = serde_json::to_value(&legacy.world_compiler).expect("serialize defaults");
+        assert!(serialized.get("mode").is_none());
+        assert!(serialized.get("agent_model_override").is_none());
+
+        let partial = TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
+            "world_compiler": {
+                "mode": "compiler_local",
+                "vector_top_k": 48
+            }
+        }))
+        .expect("parse partial world_compiler settings");
+
+        assert_eq!(
+            partial.world_compiler.mode.as_deref(),
+            Some("compiler_local")
+        );
+        assert_eq!(partial.world_compiler.vector_top_k, 48);
+        assert!(partial.world_compiler.auto_vector_index_enabled);
+        assert_eq!(
+            partial.world_compiler.local_embedding_model,
+            DEFAULT_WORLD_COMPILER_LOCAL_EMBEDDING_MODEL
+        );
+        assert!(partial.world_compiler.adaptive_retrieval_agent_enabled);
+        assert_eq!(
+            partial.world_compiler.agent_max_steps,
+            DEFAULT_WORLD_COMPILER_AGENT_MAX_STEPS
+        );
+        assert_eq!(
+            partial.world_compiler.agent_max_total_tokens,
+            DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
+        );
+        assert_eq!(
+            partial.world_compiler.agent_timeout_ms,
+            DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS
+        );
+        assert_eq!(
+            partial.world_compiler.vector_min_score,
+            DEFAULT_WORLD_COMPILER_VECTOR_MIN_SCORE
+        );
+        assert_eq!(partial.world_compiler.agent_model_override, None);
+    }
+
+    #[test]
+    fn world_compiler_validation_and_normalization_helpers_enforce_bounds() {
+        assert_eq!(
+            WorldCompilerSettings::normalize_mode(" legacy "),
+            Some("legacy")
+        );
+        assert_eq!(
+            WorldCompilerSettings::normalize_mode("COMPILER_LOCAL"),
+            Some("compiler_local")
+        );
+        assert_eq!(
+            WorldCompilerSettings::normalize_mode("Compiler_LLM"),
+            Some("compiler_llm")
+        );
+        assert_eq!(WorldCompilerSettings::normalize_mode(""), None);
+        assert_eq!(WorldCompilerSettings::normalize_mode("   "), None);
+        assert_eq!(WorldCompilerSettings::normalize_mode("invalid"), None);
+
+        assert!(!WorldCompilerSettings::is_valid_agent_max_steps(0));
+        assert!(WorldCompilerSettings::is_valid_agent_max_steps(
+            MIN_WORLD_COMPILER_AGENT_MAX_STEPS
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_max_steps(3));
+        assert!(WorldCompilerSettings::is_valid_agent_max_steps(
+            MAX_WORLD_COMPILER_AGENT_MAX_STEPS
+        ));
+        assert!(!WorldCompilerSettings::is_valid_agent_max_steps(
+            MAX_WORLD_COMPILER_AGENT_MAX_STEPS + 1
+        ));
+
+        assert!(!WorldCompilerSettings::is_valid_agent_max_total_tokens(
+            MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS - 1
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_max_total_tokens(
+            MIN_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_max_total_tokens(
+            DEFAULT_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_max_total_tokens(
+            MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS
+        ));
+        assert!(!WorldCompilerSettings::is_valid_agent_max_total_tokens(
+            MAX_WORLD_COMPILER_AGENT_MAX_TOTAL_TOKENS + 1
+        ));
+
+        assert!(!WorldCompilerSettings::is_valid_agent_timeout_ms(
+            MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS - 1
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_timeout_ms(
+            MIN_WORLD_COMPILER_AGENT_TIMEOUT_MS
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_timeout_ms(
+            DEFAULT_WORLD_COMPILER_AGENT_TIMEOUT_MS
+        ));
+        assert!(WorldCompilerSettings::is_valid_agent_timeout_ms(
+            MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS
+        ));
+        assert!(!WorldCompilerSettings::is_valid_agent_timeout_ms(
+            MAX_WORLD_COMPILER_AGENT_TIMEOUT_MS + 1
+        ));
+
+        assert!(!WorldCompilerSettings::is_valid_vector_top_k(
+            MIN_WORLD_COMPILER_VECTOR_TOP_K - 1
+        ));
+        assert!(WorldCompilerSettings::is_valid_vector_top_k(
+            MIN_WORLD_COMPILER_VECTOR_TOP_K
+        ));
+        assert!(WorldCompilerSettings::is_valid_vector_top_k(
+            MAX_WORLD_COMPILER_VECTOR_TOP_K
+        ));
+        assert!(!WorldCompilerSettings::is_valid_vector_top_k(
+            MAX_WORLD_COMPILER_VECTOR_TOP_K + 1
+        ));
+
+        assert!(!WorldCompilerSettings::is_valid_vector_min_score(0.09));
+        assert!(WorldCompilerSettings::is_valid_vector_min_score(
+            MIN_WORLD_COMPILER_VECTOR_MIN_SCORE
+        ));
+        assert!(WorldCompilerSettings::is_valid_vector_min_score(
+            MAX_WORLD_COMPILER_VECTOR_MIN_SCORE
+        ));
+        assert!(!WorldCompilerSettings::is_valid_vector_min_score(0.91));
+        assert!(!WorldCompilerSettings::is_valid_vector_min_score(f32::NAN));
+        assert!(!WorldCompilerSettings::is_valid_vector_min_score(
+            f32::INFINITY
+        ));
+        assert!(!WorldCompilerSettings::is_valid_vector_min_score(
+            f32::NEG_INFINITY
+        ));
+
+        assert_eq!(
+            WorldCompilerSettings::normalize_optional_model_override(""),
+            None
+        );
+        assert_eq!(
+            WorldCompilerSettings::normalize_optional_model_override("  \t\n "),
+            None
+        );
+        assert_eq!(
+            WorldCompilerSettings::normalize_optional_model_override("  gpt-4o-mini  "),
+            Some("gpt-4o-mini".to_string())
+        );
     }
 }

@@ -162,7 +162,7 @@ pub(super) fn vector_collection_id(book_name: &str) -> String {
     format!("wi:{book_name}")
 }
 
-pub(super) fn entry_vector_hash(uid: i64, content_sha256: &str) -> i64 {
+pub(crate) fn entry_vector_hash(uid: i64, content_sha256: &str) -> i64 {
     let mut hasher = Sha256::new();
     hasher.update(uid.to_le_bytes());
     hasher.update(content_sha256.as_bytes());

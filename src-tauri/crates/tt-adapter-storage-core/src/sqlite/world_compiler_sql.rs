@@ -2,9 +2,10 @@
 //! `world_ir_entries`, `world_ir_units`, `world_ir_units_fts`, `world_ir_triples`,
 //! and `world_ir_book_manifests`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
@@ -14,7 +15,9 @@ use tt_domain::models::world_info::compiler::{
     CompilerSourceMode, EntryAudience, EntrySemanticRole, TripleViewKind, UnitKind,
 };
 use tt_domain::text_search::normalize_search_query;
-use tt_ports::repositories::world_compiler_repository::{BookManifestUpdate, CompiledUnitFtsHit};
+use tt_ports::repositories::world_compiler_repository::{
+    BookIrFreshnessSummary, BookManifestUpdate, CompiledUnitFtsHit,
+};
 
 use super::{map_sqlite_error, query_optional, query_vec};
 
@@ -22,15 +25,16 @@ const MAX_FTS_QUERY_FRAGMENTS: usize = 32;
 const SQLITE_IN_BATCH_SIZE: usize = 500;
 
 pub const WORLD_IR_ENTRY_SELECT_COLUMNS: &str = "
-    book_name, uid, content_sha256, ir_version, role_kind, audience,
+    book_name, uid, content_sha256, input_fingerprint, ir_version, role_kind, audience,
     compiler_mode, core_card, disambiguation_hints_json,
-    guarded_external_predicate, compiled_at_ms
+    guarded_external_predicate, requires_runtime_eval, compiled_at_ms
 ";
 
 pub const WORLD_IR_UNIT_SELECT_COLUMNS: &str = "
     unit_id, book_name, uid, content_sha256, unit_kind, facet, domain_slot,
     exclusive_group, title, compact_text, activation_condition,
-    termination_condition, trigger_intents_json, byte_start, byte_end, token_count
+    termination_condition, trigger_intents_json, byte_start, byte_end,
+    token_count, requires_runtime_eval
 ";
 
 pub const WORLD_IR_TRIPLE_SELECT_COLUMNS: &str = "
@@ -43,24 +47,26 @@ pub const WORLD_IR_MANIFEST_SELECT_COLUMNS: &str = "
 ";
 
 pub fn decode_compiled_entry_row(row: &Row<'_>) -> rusqlite::Result<CompiledEntryRecord> {
-    let ir_version_raw: i64 = row.get(3)?;
-    let role_raw: String = row.get(4)?;
-    let audience_raw: String = row.get(5)?;
-    let mode_raw: String = row.get(6)?;
-    let hints_json: String = row.get(8)?;
+    let ir_version_raw: i64 = row.get(4)?;
+    let role_raw: String = row.get(5)?;
+    let audience_raw: String = row.get(6)?;
+    let mode_raw: String = row.get(7)?;
+    let hints_json: String = row.get(9)?;
 
     Ok(CompiledEntryRecord {
         book_name: row.get(0)?,
         uid: row.get(1)?,
         content_sha256: row.get(2)?,
+        input_fingerprint: row.get(3)?,
         ir_version: u32::try_from(ir_version_raw.max(0)).unwrap_or(u32::MAX),
         role_kind: EntrySemanticRole::parse_str(&role_raw),
         audience: EntryAudience::parse_str(&audience_raw),
         compiler_mode: CompilerSourceMode::parse_str(&mode_raw),
-        core_card: row.get(7)?,
+        core_card: row.get(8)?,
         disambiguation_hints: serde_json::from_str(&hints_json).unwrap_or_default(),
-        guarded_external_predicate: row.get(9)?,
-        compiled_at_ms: row.get(10)?,
+        guarded_external_predicate: row.get(10)?,
+        requires_runtime_eval: row.get::<_, i64>(11)? != 0,
+        compiled_at_ms: row.get(12)?,
     })
 }
 
@@ -88,6 +94,7 @@ pub fn decode_compiled_unit_row(row: &Row<'_>) -> rusqlite::Result<CompiledUnit>
         byte_start: usize::try_from(byte_start_raw.max(0)).unwrap_or(0),
         byte_end: usize::try_from(byte_end_raw.max(0)).unwrap_or(0),
         token_count: usize::try_from(token_count_raw.max(0)).unwrap_or(0),
+        requires_runtime_eval: row.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -143,6 +150,398 @@ fn build_trigger_intents_text(trigger_intents: &[String]) -> String {
 
 fn usize_to_sqlite_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn group_keys_by_book(keys: &[(String, i64)]) -> BTreeMap<&str, Vec<i64>> {
+    let mut grouped = BTreeMap::<&str, BTreeSet<i64>>::new();
+    for (book_name, uid) in keys {
+        if !book_name.is_empty() {
+            grouped.entry(book_name.as_str()).or_default().insert(*uid);
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(book_name, uid_set)| (book_name, uid_set.into_iter().collect()))
+        .collect()
+}
+
+fn build_book_uids_params<'a>(
+    book_name: &'a str,
+    uids: &[i64],
+    trailing_limit: Option<i64>,
+) -> Vec<ValueRef<'a>> {
+    let mut bound =
+        Vec::<ValueRef<'a>>::with_capacity(1 + uids.len() + usize::from(trailing_limit.is_some()));
+    bound.push(ValueRef::Text(book_name.as_bytes()));
+    for &uid in uids {
+        bound.push(ValueRef::Integer(uid));
+    }
+    if let Some(limit) = trailing_limit {
+        bound.push(ValueRef::Integer(limit));
+    }
+    bound
+}
+
+/// Computes per-book compiled entry counts and `(min, max)` `ir_version` bounds directly from
+/// covering index `idx_world_ir_entries_book_ver`.
+pub fn check_books_ir_summary_conn(
+    conn: &Connection,
+    book_names: &[String],
+) -> Result<Vec<BookIrFreshnessSummary>, DomainError> {
+    let unique_books = unique_sorted_book_names(book_names);
+    if unique_books.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT book_name, COUNT(*), COALESCE(MIN(ir_version), 0), COALESCE(MAX(ir_version), 0)
+             FROM world_ir_entries
+             WHERE book_name = ?1
+             GROUP BY book_name",
+        )
+        .map_err(|error| map_sqlite_error("Prepare check world_ir_entries summary", error))?;
+    let mut results = Vec::with_capacity(unique_books.len());
+    for book_name in unique_books {
+        if let Some(summary) = stmt
+            .query_row([book_name], |row| {
+                let count_raw: i64 = row.get(1)?;
+                let min_raw: i64 = row.get(2)?;
+                let max_raw: i64 = row.get(3)?;
+                Ok(BookIrFreshnessSummary {
+                    book_name: row.get(0)?,
+                    entry_count: usize::try_from(count_raw.max(0)).unwrap_or(0),
+                    min_ir_version: u32::try_from(min_raw.max(0)).unwrap_or(u32::MAX),
+                    max_ir_version: u32::try_from(max_raw.max(0)).unwrap_or(u32::MAX),
+                })
+            })
+            .optional()
+            .map_err(|error| map_sqlite_error("Query check world_ir_entries summary", error))?
+        {
+            results.push(summary);
+        }
+    }
+    Ok(results)
+}
+
+/// Sums compiled unit counts across unique requested books via `idx_world_ir_units_book_uid`.
+pub fn count_compiled_units_for_books_conn(
+    conn: &Connection,
+    book_names: &[String],
+) -> Result<usize, DomainError> {
+    let unique_books = unique_sorted_book_names(book_names);
+    if unique_books.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare_cached("SELECT COUNT(*) FROM world_ir_units WHERE book_name = ?1")
+        .map_err(|error| map_sqlite_error("Prepare count world_ir_units for books", error))?;
+    let mut total = 0usize;
+    for book_name in unique_books {
+        let count_raw: i64 = stmt
+            .query_row([book_name], |row| row.get(0))
+            .map_err(|error| map_sqlite_error("Query count world_ir_units for book", error))?;
+        total = total.saturating_add(usize::try_from(count_raw.max(0)).unwrap_or(0));
+    }
+    Ok(total)
+}
+
+/// Batch-fetches `CompiledEntryRecord` rows for `(book_name, uid)` keys via `PRIMARY KEY (book_name, uid)`.
+pub fn list_compiled_entries_for_keys_conn(
+    conn: &Connection,
+    keys: &[(String, i64)],
+) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+    let grouped = group_keys_by_book(keys);
+    if grouped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::new();
+    for (book_name, uids) in grouped {
+        for chunk in uids.chunks(SQLITE_IN_BATCH_SIZE) {
+            let placeholders = sql_numbered_placeholders(2, chunk.len());
+            let sql = format!(
+                "SELECT {WORLD_IR_ENTRY_SELECT_COLUMNS}
+                 FROM world_ir_entries
+                 WHERE book_name = ?1 AND uid IN ({placeholders})
+                 ORDER BY uid ASC"
+            );
+            let bound = build_book_uids_params(book_name, chunk, None);
+            results.extend(query_vec(
+                conn,
+                &sql,
+                params_from_iter(bound),
+                decode_compiled_entry_row,
+                [
+                    "Prepare list world_ir_entries for keys",
+                    "Query list world_ir_entries for keys",
+                    "Read world_ir_entries for keys row",
+                ],
+            )?);
+        }
+    }
+    Ok(results)
+}
+
+/// Batch-fetches `CompiledUnit` rows for `(book_name, uid)` keys via `idx_world_ir_units_book_uid`.
+pub fn list_compiled_units_for_entries_conn(
+    conn: &Connection,
+    keys: &[(String, i64)],
+) -> Result<Vec<CompiledUnit>, DomainError> {
+    let grouped = group_keys_by_book(keys);
+    if grouped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::new();
+    for (book_name, uids) in grouped {
+        for chunk in uids.chunks(SQLITE_IN_BATCH_SIZE) {
+            let placeholders = sql_numbered_placeholders(2, chunk.len());
+            let sql = format!(
+                "SELECT {WORLD_IR_UNIT_SELECT_COLUMNS}
+                 FROM world_ir_units
+                 WHERE book_name = ?1 AND uid IN ({placeholders})
+                 ORDER BY uid ASC, id ASC"
+            );
+            let bound = build_book_uids_params(book_name, chunk, None);
+            results.extend(query_vec(
+                conn,
+                &sql,
+                params_from_iter(bound),
+                decode_compiled_unit_row,
+                [
+                    "Prepare list world_ir_units for entries",
+                    "Query list world_ir_units for entries",
+                    "Read world_ir_units for entries row",
+                ],
+            )?);
+        }
+    }
+    Ok(results)
+}
+
+fn build_units_by_slot_sql(book_placeholders: &str, limit_placeholder: usize) -> String {
+    // Unary `+uid` in ORDER BY is SQLite's documented barrier against choosing
+    // `idx_world_ir_units_book_uid` merely to avoid a small sort when `LIMIT` is present;
+    // it preserves exact numeric `uid ASC` ordering while guaranteeing SQLite probes
+    // `idx_world_ir_units_book_domain_slot (book_name=? AND domain_slot=?)`.
+    format!(
+        "SELECT {WORLD_IR_UNIT_SELECT_COLUMNS}
+         FROM world_ir_units
+         WHERE book_name IN ({book_placeholders}) AND domain_slot = ?1
+         ORDER BY book_name ASC, +uid ASC, id ASC
+         LIMIT ?{limit_placeholder}"
+    )
+}
+
+/// Fetches up to `limit_per_slot` compiled units per unique `domain_slot` across `book_names`
+/// via `idx_world_ir_units_book_domain_slot`.
+pub fn list_compiled_units_by_slots_conn(
+    conn: &Connection,
+    book_names: &[String],
+    domain_slots: &[&str],
+    limit_per_slot: usize,
+) -> Result<Vec<CompiledUnit>, DomainError> {
+    if book_names.is_empty() || domain_slots.is_empty() || limit_per_slot == 0 {
+        return Ok(Vec::new());
+    }
+    let scoped_books: Vec<&str> = unique_sorted_book_names(book_names).into_iter().collect();
+    if scoped_books.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut unique_slots = Vec::<&str>::new();
+    let mut seen_slots = HashSet::<&str>::new();
+    for &slot in domain_slots {
+        if !slot.is_empty() && seen_slots.insert(slot) {
+            unique_slots.push(slot);
+        }
+    }
+    if unique_slots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut results = Vec::new();
+    for slot in unique_slots {
+        let mut remaining = limit_per_slot;
+        for chunk in scoped_books.chunks(SQLITE_IN_BATCH_SIZE) {
+            if remaining == 0 {
+                break;
+            }
+            let book_placeholders = sql_numbered_placeholders(2, chunk.len());
+            let limit_placeholder = 2 + chunk.len();
+            let sql = build_units_by_slot_sql(&book_placeholders, limit_placeholder);
+            let mut bound = Vec::<ValueRef<'_>>::with_capacity(2 + chunk.len());
+            bound.push(ValueRef::Text(slot.as_bytes()));
+            for &book in chunk {
+                bound.push(ValueRef::Text(book.as_bytes()));
+            }
+            bound.push(ValueRef::Integer(usize_to_sqlite_i64(remaining)));
+
+            let rows = query_vec(
+                conn,
+                &sql,
+                params_from_iter(bound),
+                decode_compiled_unit_row,
+                [
+                    "Prepare list world_ir_units by slots",
+                    "Query list world_ir_units by slots",
+                    "Read world_ir_units by slots row",
+                ],
+            )?;
+            remaining = remaining.saturating_sub(rows.len());
+            results.extend(rows);
+        }
+    }
+    Ok(results)
+}
+
+/// Batch-fetches up to `limit` compiled triples for `(book_name, uid)` keys via
+/// `idx_world_ir_triples_book_uid`.
+pub fn list_compiled_triples_for_entries_conn(
+    conn: &Connection,
+    keys: &[(String, i64)],
+    limit: usize,
+) -> Result<Vec<CompiledTriple>, DomainError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let grouped = group_keys_by_book(keys);
+    if grouped.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut results = Vec::new();
+    for (book_name, uids) in grouped {
+        if results.len() >= limit {
+            break;
+        }
+        for chunk in uids.chunks(SQLITE_IN_BATCH_SIZE) {
+            let remaining = limit.saturating_sub(results.len());
+            if remaining == 0 {
+                break;
+            }
+            let placeholders = sql_numbered_placeholders(2, chunk.len());
+            let limit_placeholder = 2 + chunk.len();
+            let sql = format!(
+                "SELECT {WORLD_IR_TRIPLE_SELECT_COLUMNS}
+                 FROM world_ir_triples
+                 WHERE book_name = ?1 AND uid IN ({placeholders})
+                 ORDER BY uid ASC, id ASC
+                 LIMIT ?{limit_placeholder}"
+            );
+            let bound =
+                build_book_uids_params(book_name, chunk, Some(usize_to_sqlite_i64(remaining)));
+            results.extend(query_vec(
+                conn,
+                &sql,
+                params_from_iter(bound),
+                decode_compiled_triple_row,
+                [
+                    "Prepare list world_ir_triples for entries",
+                    "Query list world_ir_triples for entries",
+                    "Read world_ir_triples for entries row",
+                ],
+            )?);
+        }
+    }
+    Ok(results)
+}
+
+fn build_entity_triples_union_sql(entity_placeholders: &str, limit_placeholder: usize) -> String {
+    format!(
+        "SELECT {WORLD_IR_TRIPLE_SELECT_COLUMNS}, id
+         FROM world_ir_triples
+         WHERE book_name = ?1 AND LOWER(subject) IN ({entity_placeholders})
+         UNION
+         SELECT {WORLD_IR_TRIPLE_SELECT_COLUMNS}, id
+         FROM world_ir_triples
+         WHERE book_name = ?1 AND LOWER(object) IN ({entity_placeholders})
+         ORDER BY weight DESC, id ASC
+         LIMIT ?{limit_placeholder}"
+    )
+}
+
+/// Fetches up to `limit` deduplicated compiled triples matching any entity in `entities`
+/// (case-insensitively on `subject` or `object`) via `idx_world_ir_triples_book_subject_lower`
+/// and `idx_world_ir_triples_book_object_lower`, ordered by `weight DESC, id ASC`.
+pub fn list_compiled_triples_for_entities_conn(
+    conn: &Connection,
+    book_names: &[String],
+    entities: &[String],
+    limit: usize,
+) -> Result<Vec<CompiledTriple>, DomainError> {
+    if book_names.is_empty() || entities.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let unique_books = unique_sorted_book_names(book_names);
+    if unique_books.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let normalized_entities: Vec<String> = entities
+        .iter()
+        .map(|entity| entity.trim().to_lowercase())
+        .filter(|entity| !entity.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if normalized_entities.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let limit_i64 = usize_to_sqlite_i64(limit);
+    let mut raw_hits = Vec::<(i64, CompiledTriple)>::new();
+    for book_name in unique_books {
+        for chunk in normalized_entities.chunks(SQLITE_IN_BATCH_SIZE) {
+            let entity_placeholders = sql_numbered_placeholders(2, chunk.len());
+            let limit_placeholder = 2 + chunk.len();
+            let sql = build_entity_triples_union_sql(&entity_placeholders, limit_placeholder);
+            let mut bound = Vec::<ValueRef<'_>>::with_capacity(2 + chunk.len());
+            bound.push(ValueRef::Text(book_name.as_bytes()));
+            for entity in chunk {
+                bound.push(ValueRef::Text(entity.as_bytes()));
+            }
+            bound.push(ValueRef::Integer(limit_i64));
+
+            let rows = query_vec(
+                conn,
+                &sql,
+                params_from_iter(bound),
+                |row| Ok((row.get::<_, i64>(8)?, decode_compiled_triple_row(row)?)),
+                [
+                    "Prepare list world_ir_triples for entities",
+                    "Query list world_ir_triples for entities",
+                    "Read world_ir_triples for entities row",
+                ],
+            )?;
+            raw_hits.extend(rows);
+        }
+    }
+
+    raw_hits.sort_by(|a, b| {
+        b.1.weight
+            .total_cmp(&a.1.weight)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut seen = HashSet::with_capacity(limit.min(raw_hits.len()));
+    let mut results = Vec::with_capacity(limit.min(raw_hits.len()));
+    for (_, triple) in raw_hits {
+        let dedup_key = (
+            triple.book_name.clone(),
+            triple.uid,
+            triple.unit_id.clone(),
+            triple.subject.clone(),
+            triple.predicate.clone(),
+            triple.object.clone(),
+            triple.view_kind.as_str(),
+        );
+        if seen.insert(dedup_key) {
+            results.push(triple);
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(results)
 }
 
 pub fn list_compiled_entries_for_books_conn(
@@ -343,12 +742,13 @@ pub fn upsert_compiled_entry_bundle_in_tx(
 
     tx.execute(
         "INSERT INTO world_ir_entries (
-            book_name, uid, content_sha256, ir_version, role_kind, audience,
+            book_name, uid, content_sha256, input_fingerprint, ir_version, role_kind, audience,
             compiler_mode, core_card, disambiguation_hints_json,
-            guarded_external_predicate, compiled_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            guarded_external_predicate, requires_runtime_eval, compiled_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(book_name, uid) DO UPDATE SET
             content_sha256 = excluded.content_sha256,
+            input_fingerprint = excluded.input_fingerprint,
             ir_version = excluded.ir_version,
             role_kind = excluded.role_kind,
             audience = excluded.audience,
@@ -356,11 +756,13 @@ pub fn upsert_compiled_entry_bundle_in_tx(
             core_card = excluded.core_card,
             disambiguation_hints_json = excluded.disambiguation_hints_json,
             guarded_external_predicate = excluded.guarded_external_predicate,
+            requires_runtime_eval = excluded.requires_runtime_eval,
             compiled_at_ms = excluded.compiled_at_ms",
         params![
             entry.book_name,
             entry.uid,
             entry.content_sha256,
+            entry.input_fingerprint,
             i64::from(entry.ir_version),
             entry.role_kind.as_str(),
             entry.audience.as_str(),
@@ -368,6 +770,7 @@ pub fn upsert_compiled_entry_bundle_in_tx(
             entry.core_card,
             hints_json,
             entry.guarded_external_predicate,
+            i64::from(entry.requires_runtime_eval),
             entry.compiled_at_ms,
         ],
     )
@@ -394,9 +797,9 @@ pub fn upsert_compiled_entry_bundle_in_tx(
                     unit_id, book_name, uid, content_sha256, unit_kind, facet, domain_slot,
                     exclusive_group, title, compact_text, activation_condition,
                     termination_condition, trigger_intents_json, trigger_intents_text,
-                    byte_start, byte_end, token_count
+                    byte_start, byte_end, token_count, requires_runtime_eval
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
                  )",
             )
             .map_err(|error| map_sqlite_error("Prepare insert world_ir_units", error))?;
@@ -428,6 +831,7 @@ pub fn upsert_compiled_entry_bundle_in_tx(
                     usize_to_sqlite_i64(unit.byte_start),
                     usize_to_sqlite_i64(unit.byte_end),
                     usize_to_sqlite_i64(unit.token_count),
+                    i64::from(unit.requires_runtime_eval),
                 ])
                 .map_err(|error| map_sqlite_error("Insert world_ir_units row", error))?;
         }
@@ -725,7 +1129,10 @@ pub fn publish_compiled_book_snapshot(
 }
 
 /// Deletes the derived book manifest row for `book_name`, if present.
-pub fn delete_book_manifest_in_tx(tx: &Transaction<'_>, book_name: &str) -> Result<(), DomainError> {
+pub fn delete_book_manifest_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+) -> Result<(), DomainError> {
     if book_name.is_empty() {
         return Ok(());
     }
@@ -931,9 +1338,9 @@ pub fn search_compiled_units_fts_conn(
                 let Some(sql) = fts_sql.as_deref() else {
                     continue;
                 };
-                let mut stmt = conn
-                    .prepare_cached(sql)
-                    .map_err(|error| map_sqlite_error("Prepare world_ir_units_fts search", error))?;
+                let mut stmt = conn.prepare_cached(sql).map_err(|error| {
+                    map_sqlite_error("Prepare world_ir_units_fts search", error)
+                })?;
                 let args = std::iter::once(fts_expr.as_str()).chain(chunk.iter().copied());
                 let rows = stmt
                     .query_map(params_from_iter(args), |row| {
@@ -1029,9 +1436,8 @@ pub fn search_compiled_units_fts_conn(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let select_sql = format!(
-        "SELECT {WORLD_IR_UNIT_SELECT_COLUMNS} FROM world_ir_units WHERE id = ?1"
-    );
+    let select_sql =
+        format!("SELECT {WORLD_IR_UNIT_SELECT_COLUMNS} FROM world_ir_units WHERE id = ?1");
     let mut stmt = conn
         .prepare_cached(&select_sql)
         .map_err(|error| map_sqlite_error("Prepare hydrate world_ir_units FTS hit", error))?;
@@ -1058,19 +1464,25 @@ mod tests {
     use tt_ports::repositories::world_compiler_repository::BookManifestUpdate;
 
     use super::{
-        SQLITE_IN_BATCH_SIZE, bm25_to_relevance_score, build_scoped_fts_trigram_sql,
-        build_scoped_short_instr_sql, build_scoped_unit_count_sql, compute_scoped_idf,
-        list_book_manifests_for_books_conn, list_compiled_entries_for_books_conn,
-        list_compiled_triples_for_books_conn, list_compiled_units_for_books_conn,
+        SQLITE_IN_BATCH_SIZE, bm25_to_relevance_score, build_entity_triples_union_sql,
+        build_scoped_fts_trigram_sql, build_scoped_short_instr_sql, build_scoped_unit_count_sql,
+        build_units_by_slot_sql, check_books_ir_summary_conn, compute_scoped_idf,
+        count_compiled_units_for_books_conn, list_book_manifests_for_books_conn,
+        list_compiled_entries_for_books_conn, list_compiled_entries_for_keys_conn,
+        list_compiled_triples_for_books_conn, list_compiled_triples_for_entities_conn,
+        list_compiled_triples_for_entries_conn, list_compiled_units_by_slots_conn,
+        list_compiled_units_for_books_conn, list_compiled_units_for_entries_conn,
         publish_compiled_book_snapshot, search_compiled_units_fts_conn, sql_numbered_placeholders,
     };
     use crate::sqlite::{SqliteLibrary, library_db_path};
+    use tt_ports::repositories::world_compiler_repository::BookIrFreshnessSummary;
 
     fn make_entry(book: &str, uid: i64, sha: &str) -> CompiledEntryRecord {
         CompiledEntryRecord {
             book_name: book.to_string(),
             uid,
             content_sha256: sha.to_string(),
+            input_fingerprint: format!("fp-{book}-{uid}-{sha}"),
             ir_version: WORLD_IR_VERSION,
             role_kind: EntrySemanticRole::DeclarativeEntity,
             audience: EntryAudience::Foreground,
@@ -1078,6 +1490,7 @@ mod tests {
             core_card: format!("Core card {book}#{uid}"),
             disambiguation_hints: vec!["hint".to_string()],
             guarded_external_predicate: None,
+            requires_runtime_eval: false,
             compiled_at_ms: 1_700_000_000_000 + uid,
         }
     }
@@ -1110,6 +1523,7 @@ mod tests {
             byte_start: 0,
             byte_end: compact_text.len(),
             token_count: 24,
+            requires_runtime_eval: false,
         }
     }
 
@@ -1146,7 +1560,10 @@ mod tests {
             .collect();
 
         for score in &scores {
-            assert!(*score > 0.0 && *score <= 1.0, "score out of (0, 1]: {score}");
+            assert!(
+                *score > 0.0 && *score <= 1.0,
+                "score out of (0, 1]: {score}"
+            );
         }
         for pair in scores.windows(2) {
             assert!(
@@ -1219,8 +1636,11 @@ mod tests {
         assert_eq!(pruned0, 0);
 
         // Advance world_books revision to 4 and verify stale revision 3 conflicts and rolls back.
-        conn.execute("UPDATE world_books SET revision = 4 WHERE name = 'BookA'", [])
-            .expect("bump world_books revision");
+        conn.execute(
+            "UPDATE world_books SET revision = 4 WHERE name = 'BookA'",
+            [],
+        )
+        .expect("bump world_books revision");
 
         let replacement_b3 = CompiledEntryBundle {
             entry: make_entry("BookA", 3, "sha-3"),
@@ -1376,7 +1796,8 @@ mod tests {
     }
 
     #[test]
-    fn publish_compiled_book_snapshot_guards_all_option_revision_transitions_and_deletes_manifest() {
+    fn publish_compiled_book_snapshot_guards_all_option_revision_transitions_and_deletes_manifest()
+    {
         let temp = tempfile::tempdir().expect("tempdir");
         drop(SqliteLibrary::open(temp.path()).expect("init v12 db"));
         let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
@@ -1693,7 +2114,9 @@ mod tests {
             )
             .expect("prepare raw bm25");
         let raw_scores: std::collections::HashMap<String, f64> = raw_stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })
             .expect("query raw bm25")
             .map(|r| r.expect("read raw bm25"))
             .collect();
@@ -1756,7 +2179,9 @@ mod tests {
         );
         let mut short_stmt = conn.prepare(&short_plan_sql).expect("prepare short plan");
         let short_details: Vec<String> = short_stmt
-            .query_map(params!["星", "BookA", "BookB"], |row| row.get::<_, String>(3))
+            .query_map(params!["星", "BookA", "BookB"], |row| {
+                row.get::<_, String>(3)
+            })
             .expect("query short plan")
             .map(|r| r.expect("read short plan"))
             .collect();
@@ -1991,7 +2416,10 @@ mod tests {
                     &sha,
                     "u00:profile",
                     &format!("罗德岛干员代号档案{idx}·生日"),
-                    &format!("代号：干员{idx}。所属阵营：罗德岛。生日：5月{}日。日常档案记录。", (idx % 28) + 1),
+                    &format!(
+                        "代号：干员{idx}。所属阵营：罗德岛。生日：5月{}日。日常档案记录。",
+                        (idx % 28) + 1
+                    ),
                     "提及罗德岛干员代号或生日",
                     &["罗德岛", "生日", "代号"],
                 )],
@@ -2033,13 +2461,17 @@ mod tests {
 
         // Partial fallback query: 45 boilerplate units match 3 ubiquitous terms
         // (`罗德岛`, `生日`, `代号`), while the target matches 2 rare clues (`锤子菜`, `弟弟`).
-        let hits = search_compiled_units_fts_conn(&conn, "罗德岛 生日 代号 锤子菜 弟弟", &books, 10)
-            .expect("IDF-weighted partial search");
+        let hits =
+            search_compiled_units_fts_conn(&conn, "罗德岛 生日 代号 锤子菜 弟弟", &books, 10)
+                .expect("IDF-weighted partial search");
         assert_eq!(hits.len(), 10);
         assert_eq!(
-            hits[0].unit.unit_id, rare_unit.unit_id,
+            hits[0].unit.unit_id,
+            rare_unit.unit_id,
             "rare IDF target must rank #1 ahead of 45 3-term boilerplate rows, got: {:?}",
-            hits.iter().map(|h| (&h.unit.unit_id, h.rank)).collect::<Vec<_>>()
+            hits.iter()
+                .map(|h| (&h.unit.unit_id, h.rank))
+                .collect::<Vec<_>>()
         );
         assert!(
             hits[0].rank > hits[1].rank,
@@ -2061,5 +2493,359 @@ mod tests {
             .expect("full conjunction search");
         assert_eq!(full_and_hits.len(), 1);
         assert_eq!(full_and_hits[0].unit.unit_id, rare_unit.unit_id);
+    }
+
+    #[test]
+    fn v13_on_demand_queries_use_indexes_and_roundtrip_v13_fields() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v13 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "BookA", 1);
+        seed_world_book(&conn, "BookB", 1);
+
+        let mut e1 = make_entry("BookA", 1, "sha-a1");
+        e1.ir_version = 4;
+        e1.input_fingerprint = "fp-custom-a1".to_string();
+        e1.requires_runtime_eval = true;
+        let mut u1 = make_unit(
+            "BookA",
+            1,
+            "sha-a1",
+            "u00:style",
+            "文风规则",
+            "保持冷峻节奏与感官描写",
+            "叙事展开时",
+            &["文风", "感官"],
+        );
+        u1.domain_slot = "prose_style".to_string();
+        u1.requires_runtime_eval = true;
+
+        let mut e2 = make_entry("BookA", 2, "sha-a2");
+        e2.ir_version = WORLD_IR_VERSION;
+        e2.input_fingerprint = "fp-custom-a2".to_string();
+        e2.requires_runtime_eval = false;
+        let mut u2a = make_unit(
+            "BookA",
+            2,
+            "sha-a2",
+            "u00:style",
+            "文风补充",
+            "限制修辞堆砌",
+            "",
+            &["修辞"],
+        );
+        u2a.domain_slot = "prose_style".to_string();
+        let mut u2b = make_unit(
+            "BookA",
+            2,
+            "sha-a2",
+            "u01:mech",
+            "战斗机制",
+            "回合制体力消耗规则",
+            "",
+            &["体力"],
+        );
+        u2b.domain_slot = "gameplay_mechanics".to_string();
+
+        let t1 = CompiledTriple {
+            book_name: "BookA".to_string(),
+            uid: 1,
+            subject: "Laffey".to_string(),
+            predicate: "belongs_to".to_string(),
+            object: "EagleUnion".to_string(),
+            view_kind: TripleViewKind::World,
+            unit_id: u1.unit_id.clone(),
+            weight: 0.95,
+        };
+        let t2 = CompiledTriple {
+            book_name: "BookA".to_string(),
+            uid: 2,
+            subject: "Enterprise".to_string(),
+            predicate: "allies_with".to_string(),
+            object: "Laffey".to_string(),
+            view_kind: TripleViewKind::World,
+            unit_id: u2a.unit_id.clone(),
+            weight: 0.80,
+        };
+        let t3 = CompiledTriple {
+            book_name: "BookA".to_string(),
+            uid: 2,
+            subject: "Unrelated".to_string(),
+            predicate: "rel".to_string(),
+            object: "Other".to_string(),
+            view_kind: TripleViewKind::World,
+            unit_id: u2b.unit_id.clone(),
+            weight: 0.99,
+        };
+
+        let e3 = make_entry("BookB", 10, "sha-b10");
+        let mut u3 = make_unit(
+            "BookB",
+            10,
+            "sha-b10",
+            "u00:style",
+            "乙书文风",
+            "对话简洁自然",
+            "",
+            &["对话"],
+        );
+        u3.domain_slot = "prose_style".to_string();
+        let t4 = CompiledTriple {
+            book_name: "BookB".to_string(),
+            uid: 10,
+            subject: "Commander".to_string(),
+            predicate: "commands".to_string(),
+            object: "LAFFEY".to_string(),
+            view_kind: TripleViewKind::World,
+            unit_id: u3.unit_id.clone(),
+            weight: 0.90,
+        };
+
+        publish_compiled_book_snapshot(
+            &mut conn,
+            "BookA",
+            Some(1),
+            &[(1, "sha-a1".to_string()), (2, "sha-a2".to_string())],
+            &[
+                CompiledEntryBundle {
+                    entry: e1.clone(),
+                    units: vec![u1.clone()],
+                    triples: vec![t1.clone()],
+                },
+                CompiledEntryBundle {
+                    entry: e2.clone(),
+                    units: vec![u2a.clone(), u2b.clone()],
+                    triples: vec![t2.clone(), t3.clone()],
+                },
+            ],
+            &BookManifestUpdate::Keep,
+        )
+        .expect("publish BookA");
+
+        publish_compiled_book_snapshot(
+            &mut conn,
+            "BookB",
+            Some(1),
+            &[(10, "sha-b10".to_string())],
+            &[CompiledEntryBundle {
+                entry: e3.clone(),
+                units: vec![u3.clone()],
+                triples: vec![t4.clone()],
+            }],
+            &BookManifestUpdate::Keep,
+        )
+        .expect("publish BookB");
+
+        let books = vec![
+            "BookA".to_string(),
+            "BookB".to_string(),
+            "MissingBook".to_string(),
+        ];
+
+        // 1. check_books_ir_summary_conn
+        let summaries = check_books_ir_summary_conn(&conn, &books).expect("summary");
+        assert_eq!(
+            summaries,
+            vec![
+                BookIrFreshnessSummary {
+                    book_name: "BookA".to_string(),
+                    entry_count: 2,
+                    min_ir_version: 4,
+                    max_ir_version: WORLD_IR_VERSION,
+                },
+                BookIrFreshnessSummary {
+                    book_name: "BookB".to_string(),
+                    entry_count: 1,
+                    min_ir_version: WORLD_IR_VERSION,
+                    max_ir_version: WORLD_IR_VERSION,
+                },
+            ]
+        );
+
+        // 2. count_compiled_units_for_books_conn
+        assert_eq!(
+            count_compiled_units_for_books_conn(&conn, &books).expect("count"),
+            4
+        );
+
+        // 3. list_compiled_entries_for_keys_conn (verifies input_fingerprint & requires_runtime_eval)
+        let keyed_entries = list_compiled_entries_for_keys_conn(
+            &conn,
+            &[
+                ("BookA".to_string(), 1),
+                ("BookB".to_string(), 10),
+                ("BookA".to_string(), 1),
+                ("BookA".to_string(), 999),
+            ],
+        )
+        .expect("entries for keys");
+        assert_eq!(keyed_entries, vec![e1.clone(), e3.clone()]);
+        assert_eq!(keyed_entries[0].input_fingerprint, "fp-custom-a1");
+        assert!(keyed_entries[0].requires_runtime_eval);
+
+        // 4. list_compiled_units_for_entries_conn & FTS round-trip of requires_runtime_eval
+        let keyed_units = list_compiled_units_for_entries_conn(
+            &conn,
+            &[("BookA".to_string(), 1), ("BookB".to_string(), 10)],
+        )
+        .expect("units for entries");
+        assert_eq!(keyed_units, vec![u1.clone(), u3.clone()]);
+        assert!(keyed_units[0].requires_runtime_eval);
+        assert!(!keyed_units[1].requires_runtime_eval);
+
+        let fts_hits = search_compiled_units_fts_conn(&conn, "冷峻节奏", &["BookA".to_string()], 5)
+            .expect("fts hit");
+        assert_eq!(fts_hits.len(), 1);
+        assert!(fts_hits[0].unit.requires_runtime_eval);
+
+        // 5. list_compiled_units_by_slots_conn (limit_per_slot = 2 on prose_style, plus gameplay_mechanics)
+        let slot_units = list_compiled_units_by_slots_conn(
+            &conn,
+            &books,
+            &["prose_style", "gameplay_mechanics", "prose_style"],
+            2,
+        )
+        .expect("units by slots");
+        assert_eq!(slot_units, vec![u1, u2a, u2b]);
+
+        // 6. list_compiled_triples_for_entries_conn
+        let entry_triples =
+            list_compiled_triples_for_entries_conn(&conn, &[("BookA".to_string(), 2)], 1)
+                .expect("triples for entries");
+        assert_eq!(entry_triples, vec![t2.clone()]);
+
+        // 7. list_compiled_triples_for_entities_conn (case-insensitive across subject & object, weight DESC)
+        let entity_triples = list_compiled_triples_for_entities_conn(
+            &conn,
+            &books,
+            &["laffey".to_string(), "LAFFEY".to_string()],
+            2,
+        )
+        .expect("triples for entities");
+        assert_eq!(entity_triples, vec![t1.clone(), t4.clone()]);
+
+        // Matching BOTH subject and object on the same triple must still deduplicate to 1 row.
+        let both_ends = list_compiled_triples_for_entities_conn(
+            &conn,
+            &["BookA".to_string()],
+            &["laffey".to_string(), "eagleunion".to_string()],
+            10,
+        )
+        .expect("triples matching both subject and object");
+        assert_eq!(both_ends, vec![t1, t2]);
+
+        // 8. Verify EXPLAIN QUERY PLAN uses the exact indexed paths (zero full table scans).
+        for (label, sql, expected_index) in [
+            (
+                "check_books_ir_summary",
+                "EXPLAIN QUERY PLAN
+                 SELECT book_name, COUNT(*), COALESCE(MIN(ir_version), 0), COALESCE(MAX(ir_version), 0)
+                 FROM world_ir_entries WHERE book_name = 'BookA' GROUP BY book_name",
+                "idx_world_ir_entries_book_ver",
+            ),
+            (
+                "count_compiled_units_for_books",
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*) FROM world_ir_units WHERE book_name = 'BookA'",
+                "idx_world_ir_units_book_uid",
+            ),
+            (
+                "list_compiled_entries_for_keys",
+                "EXPLAIN QUERY PLAN
+                 SELECT book_name, uid FROM world_ir_entries
+                 WHERE book_name = 'BookA' AND uid IN (1, 2) ORDER BY uid ASC",
+                "sqlite_autoindex_world_ir_entries_1",
+            ),
+            (
+                "list_compiled_units_for_entries",
+                "EXPLAIN QUERY PLAN
+                 SELECT unit_id FROM world_ir_units
+                 WHERE book_name = 'BookA' AND uid IN (1, 2) ORDER BY uid ASC, id ASC",
+                "idx_world_ir_units_book_uid",
+            ),
+            (
+                "list_compiled_units_by_slots",
+                "EXPLAIN QUERY PLAN
+                 SELECT unit_id FROM world_ir_units
+                 WHERE book_name IN ('BookA', 'BookB') AND domain_slot = 'prose_style'
+                 ORDER BY book_name ASC, +uid ASC, id ASC LIMIT 5",
+                "idx_world_ir_units_book_domain_slot",
+            ),
+            (
+                "list_compiled_triples_for_entries",
+                "EXPLAIN QUERY PLAN
+                 SELECT subject FROM world_ir_triples
+                 WHERE book_name = 'BookA' AND uid IN (1, 2) ORDER BY uid ASC, id ASC LIMIT 5",
+                "idx_world_ir_triples_book_uid",
+            ),
+        ] {
+            let mut plan_stmt = conn.prepare(sql).expect("prepare plan");
+            let lines: Vec<String> = plan_stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .expect("query plan")
+                .map(|r| r.expect("read plan"))
+                .collect();
+            assert!(
+                lines.iter().any(|d| d.contains(expected_index)),
+                "{label} must use `{expected_index}`, got: {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|d| d.starts_with("SCAN world_ir_")),
+                "{label} must not full-scan world_ir tables, got: {lines:?}"
+            );
+        }
+
+        let slot_placeholders = sql_numbered_placeholders(2, 2);
+        let slot_explain_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            build_units_by_slot_sql(&slot_placeholders, 4)
+        );
+        let mut slot_stmt = conn.prepare(&slot_explain_sql).expect("prepare slot plan");
+        let slot_plan_lines: Vec<String> = slot_stmt
+            .query_map(params!["prose_style", "BookA", "BookB", 5_i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .expect("query slot plan")
+            .map(|r| r.expect("read slot plan"))
+            .collect();
+        assert!(
+            slot_plan_lines
+                .iter()
+                .any(|d| d.contains("idx_world_ir_units_book_domain_slot")),
+            "build_units_by_slot_sql must use idx_world_ir_units_book_domain_slot, got: {slot_plan_lines:?}"
+        );
+
+        let entity_placeholders = sql_numbered_placeholders(2, 2);
+        let explain_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            build_entity_triples_union_sql(&entity_placeholders, 4)
+        );
+        let mut stmt = conn.prepare(&explain_sql).expect("prepare entity plan");
+        let plan_lines: Vec<String> = stmt
+            .query_map(params!["BookA", "laffey", "eagleunion", 10_i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .expect("query entity plan")
+            .map(|r| r.expect("read entity plan"))
+            .collect();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|d| d.contains("idx_world_ir_triples_book_subject_lower")),
+            "entity triples query must use idx_world_ir_triples_book_subject_lower, got: {plan_lines:?}"
+        );
+        assert!(
+            plan_lines
+                .iter()
+                .any(|d| d.contains("idx_world_ir_triples_book_object_lower")),
+            "entity triples query must use idx_world_ir_triples_book_object_lower, got: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines
+                .iter()
+                .any(|d| d.starts_with("SCAN world_ir_triples")),
+            "entity triples query must not full-scan world_ir_triples, got: {plan_lines:?}"
+        );
     }
 }

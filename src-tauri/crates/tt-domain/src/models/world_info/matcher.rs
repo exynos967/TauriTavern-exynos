@@ -131,21 +131,12 @@ pub fn evaluate_green_light(
     // @@activate decorator, and active sticky entries.
     for &idx in &order {
         let entry = &candidates[idx].entry;
-        if entry.disabled {
-            continue;
-        }
-        if has_decorator(entry, "@@dont_activate") {
-            continue;
-        }
-
-        let is_forced = !config.forced_refs.is_empty()
+        let is_forced = !entry.disabled
+            && !config.forced_refs.is_empty()
             && config
                 .forced_refs
                 .contains(&(entry.book_name.clone(), entry.uid.to_string()));
-        if !is_forced
-            && (!passes_triggers(entry, &config.generation_type)
-                || !passes_character_filter(entry, scan))
-        {
+        if !entry_passes_constant_activation_guards(entry, scan, config, is_forced) {
             continue;
         }
 
@@ -157,7 +148,7 @@ pub fn evaluate_green_light(
             .copied()
             .unwrap_or(0)
             > 0;
-        let is_decorator = has_decorator(entry, "@@activate");
+        let is_decorator = entry_has_activate_decorator(entry);
 
         let reason = if entry.constant {
             Some(GreenLightHitReason::Constant)
@@ -227,28 +218,8 @@ pub fn evaluate_green_light(
                     continue;
                 }
                 let entry = &candidates[idx].entry;
-                if entry.disabled || entry.constant || has_decorator(entry, "@@dont_activate") {
-                    continue;
-                }
-                if !passes_triggers(entry, &config.generation_type)
-                    || !passes_character_filter(entry, scan)
-                {
-                    continue;
-                }
-                if let Some(delay) = entry.delay
-                    && delay > 0
-                    && scan.total_chat_messages < delay as usize
-                {
-                    continue;
-                }
-                let timed_key = entry.timed_key();
-                if scan
-                    .timed_state
-                    .cooldown
-                    .get(&timed_key)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
+                if entry.constant
+                    || !entry_passes_native_activation_guards(entry, scan, config, false)
                 {
                     continue;
                 }
@@ -274,23 +245,20 @@ pub fn evaluate_green_light(
                 }
 
                 let (haystack, haystack_lower): (&str, &str) = if step == 0 {
-                    let effective_depth = entry
-                        .scan_depth
-                        .filter(|&d| d >= 0)
-                        .map(|d| d as usize)
-                        .unwrap_or(config.scan_depth)
-                        .saturating_add(depth_skew)
-                        .min(scan.messages.len());
+                    let effective_depth = resolve_native_entry_scan_depth(
+                        entry.scan_depth,
+                        config,
+                        scan.messages.len(),
+                        depth_skew,
+                    );
                     let (cached, cached_lower) = step0_haystack_cache
                         .entry((effective_depth, entry.match_sources_mask))
                         .or_insert_with(|| {
-                            let h = build_step0_haystack(
+                            build_native_entry_scan_haystack(
                                 effective_depth,
                                 entry.match_sources_mask,
                                 scan,
-                            );
-                            let h_lower = h.to_lowercase();
-                            (h, h_lower)
+                            )
                         });
                     (cached.as_str(), cached_lower.as_str())
                 } else {
@@ -340,19 +308,8 @@ pub fn evaluate_green_light(
 
             for (idx, score, matched_keys) in winners {
                 let entry = &candidates[idx].entry;
-                if entry.use_probability && entry.probability < 100 {
-                    if entry.probability <= 0 {
-                        continue;
-                    }
-                    let roll = deterministic_percent(
-                        config.deterministic_seed,
-                        &entry.book_name,
-                        entry.uid,
-                        "prob",
-                    );
-                    if roll >= entry.probability as u32 {
-                        continue;
-                    }
+                if !entry_passes_probability_roll(entry, config) {
+                    continue;
                 }
 
                 activated_indices.insert(idx);
@@ -444,6 +401,174 @@ fn scope_priority(scope: WorldBookScope, strategy: WorldInfoInsertionStrategy) -
             WorldInfoInsertionStrategy::GlobalFirst | WorldInfoInsertionStrategy::Evenly => 2,
         },
     }
+}
+
+/// Resolves an entry's effective SillyTavern step-0 scan depth from optional entry-level
+/// `scan_depth` override (when `>= 0`) or global `config.scan_depth`, plus `depth_skew`,
+/// clamped to `total_scan_messages`.
+pub fn resolve_native_entry_scan_depth(
+    entry_scan_depth: Option<i32>,
+    config: &GreenLightConfig,
+    total_scan_messages: usize,
+    depth_skew: usize,
+) -> usize {
+    entry_scan_depth
+        .filter(|&d| d >= 0)
+        .map(|d| d as usize)
+        .unwrap_or(config.scan_depth)
+        .saturating_add(depth_skew)
+        .min(total_scan_messages)
+}
+
+/// Builds the SillyTavern step-0 scan haystack and its lowercased companion for an entry from
+/// the last `effective_depth` items in `scan.messages` (including any `scan`-enabled extension
+/// prompt messages already appended there) plus any extended fields enabled in
+/// `match_sources_mask`.
+pub fn build_native_entry_scan_haystack(
+    effective_depth: usize,
+    match_sources_mask: u32,
+    scan: &GreenLightScanContext,
+) -> (String, String) {
+    let haystack = build_step0_haystack(effective_depth, match_sources_mask, scan);
+    let haystack_lower = haystack.to_lowercase();
+    (haystack, haystack_lower)
+}
+
+/// Returns `true` if `entry` declares the `@@activate` decorator (case-insensitive).
+pub fn entry_has_activate_decorator(entry: &WorldEntry) -> bool {
+    has_decorator(entry, "@@activate")
+}
+
+/// Checks SillyTavern Pass-0 activation guards for `constant` (blue-light), forced,
+/// `@@activate`, and active sticky entries:
+/// - `disabled` and `@@dont_activate` always block activation (even when `is_forced` is true).
+/// - Unless `is_forced`, enforces `triggers` and `character_filter`.
+/// - Consistent with SillyTavern Pass 0, does NOT enforce `delay` or `cooldown`.
+pub fn entry_passes_constant_activation_guards(
+    entry: &WorldEntry,
+    scan: &GreenLightScanContext,
+    config: &GreenLightConfig,
+    is_forced: bool,
+) -> bool {
+    if entry.disabled || has_decorator(entry, "@@dont_activate") {
+        return false;
+    }
+    if is_forced {
+        return true;
+    }
+    passes_triggers(entry, &config.generation_type) && passes_character_filter(entry, scan)
+}
+
+/// Evaluates SillyTavern deterministic seeded probability roll for `entry`.
+pub fn entry_passes_probability_roll(entry: &WorldEntry, config: &GreenLightConfig) -> bool {
+    if !entry.use_probability || entry.probability >= 100 {
+        return true;
+    }
+    if entry.probability <= 0 {
+        return false;
+    }
+    deterministic_percent(
+        config.deterministic_seed,
+        &entry.book_name,
+        entry.uid,
+        "prob",
+    ) < entry.probability as u32
+}
+
+/// Checks SillyTavern native activation eligibility guards for `entry`:
+/// - `disabled` and `@@dont_activate` always block activation (even when `is_forced` is true).
+/// - Unless `is_forced`, enforces `triggers`, `character_filter`, `delay` vs `total_chat_messages`,
+///   and `cooldown` (when `!entry.constant` and not continuing an active `sticky` turn).
+pub fn entry_passes_native_activation_guards(
+    entry: &WorldEntry,
+    scan: &GreenLightScanContext,
+    config: &GreenLightConfig,
+    is_forced: bool,
+) -> bool {
+    if !entry_passes_constant_activation_guards(entry, scan, config, is_forced) {
+        return false;
+    }
+    if is_forced {
+        return true;
+    }
+    if let Some(delay) = entry.delay
+        && delay > 0
+        && scan.total_chat_messages < delay as usize
+    {
+        return false;
+    }
+    if !entry.constant {
+        let timed_key = entry.timed_key();
+        let is_sticky = scan
+            .timed_state
+            .sticky
+            .get(&timed_key)
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        if !is_sticky
+            && scan
+                .timed_state
+                .cooldown
+                .get(&timed_key)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Matches a single WorldInfo trigger key (literal CJK/whole-word key or `/pattern/flags` JS regex
+/// literal) against `haystack` / `haystack_lower`.
+pub fn match_single_world_key(
+    key: &str,
+    haystack: &str,
+    haystack_lower: &str,
+    case_sensitive: bool,
+    whole_words: bool,
+    regex_cache: &mut HashMap<(String, u8), Option<Regex>>,
+    diagnostics: &mut Vec<String>,
+) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    key_matches(
+        trimmed,
+        haystack,
+        haystack_lower,
+        case_sensitive,
+        whole_words,
+        regex_cache,
+        diagnostics,
+    )
+}
+
+/// Evaluates an entry's secondary `selective_keys` gate using exact SillyTavern
+/// `SelectiveLogic::{AndAny, NotAll, NotAny, AndAll}` semantics with macro expansion,
+/// `/pattern/flags` regex literals, `case_sensitive`, and CJK-aware `match_whole_words`.
+pub fn entry_passes_secondary_selective_gate(
+    entry: &WorldEntry,
+    haystack: &str,
+    haystack_lower: &str,
+    config: &GreenLightConfig,
+    macros: &MacroEngine,
+    regex_cache: &mut HashMap<(String, u8), Option<Regex>>,
+    diagnostics: &mut Vec<String>,
+) -> bool {
+    evaluate_secondary_selective_keys(
+        entry,
+        haystack,
+        haystack_lower,
+        config,
+        macros,
+        regex_cache,
+        diagnostics,
+    )
+    .is_some()
 }
 
 fn has_decorator(entry: &WorldEntry, target: &str) -> bool {
@@ -652,10 +777,40 @@ fn match_entry_keys(
         return None;
     }
 
-    if !entry.selective || entry.secondary_keys.is_empty() {
+    let secondary_hits = evaluate_secondary_selective_keys(
+        entry,
+        haystack,
+        haystack_lower,
+        config,
+        macros,
+        regex_cache,
+        diagnostics,
+    )?;
+
+    if uses_positive_secondary_keys(entry) {
+        let score = primary_hits.len() + secondary_hits.len();
+        primary_hits.extend(secondary_hits);
+        Some((score, primary_hits))
+    } else {
         let score = primary_hits.len();
-        return Some((score, primary_hits));
+        Some((score, primary_hits))
     }
+}
+
+fn evaluate_secondary_selective_keys(
+    entry: &WorldEntry,
+    haystack: &str,
+    haystack_lower: &str,
+    config: &GreenLightConfig,
+    macros: &MacroEngine,
+    regex_cache: &mut HashMap<(String, u8), Option<Regex>>,
+    diagnostics: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    if !entry.selective || entry.secondary_keys.is_empty() {
+        return Some(Vec::new());
+    }
+    let case_sensitive = entry.case_sensitive.unwrap_or(config.case_sensitive);
+    let whole_words = entry.match_whole_words.unwrap_or(config.match_whole_words);
 
     let mut secondary_total = 0usize;
     let mut secondary_hits = Vec::new();
@@ -679,8 +834,7 @@ fn match_entry_keys(
     }
 
     if secondary_total == 0 {
-        let score = primary_hits.len();
-        return Some((score, primary_hits));
+        return Some(Vec::new());
     }
 
     let passed = match entry.selective_logic {
@@ -690,18 +844,7 @@ fn match_entry_keys(
         SelectiveLogic::AndAll => secondary_hits.len() == secondary_total,
     };
 
-    if !passed {
-        return None;
-    }
-
-    if uses_positive_secondary_keys(entry) {
-        let score = primary_hits.len() + secondary_hits.len();
-        primary_hits.extend(secondary_hits);
-        Some((score, primary_hits))
-    } else {
-        let score = primary_hits.len();
-        Some((score, primary_hits))
-    }
+    passed.then_some(secondary_hits)
 }
 
 fn expand_key<'a>(raw_key: &'a str, macros: &MacroEngine) -> Cow<'a, str> {
@@ -1473,5 +1616,584 @@ mod tests {
         // uid 5 was on cooldown -> decrements cooldown and does not start sticky or reset cooldown.
         assert!(!next.sticky.contains_key("Lore#5"));
         assert_eq!(next.cooldown.get("Lore#5"), Some(&1));
+    }
+
+    #[test]
+    fn exported_single_key_and_secondary_selective_gate_helpers_match_sillytavern_rules() {
+        let mut cache = HashMap::new();
+        let mut diagnostics = Vec::new();
+
+        let haystack = "我们抵达了第二道门前的祭坛，旁边刻着火与冰的印记。";
+        let haystack_lower = haystack.to_lowercase();
+        assert!(match_single_world_key(
+            "/第[一二三]道门/",
+            haystack,
+            &haystack_lower,
+            false,
+            true,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(!match_single_world_key(
+            "/第[四五]道门/",
+            haystack,
+            &haystack_lower,
+            false,
+            true,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(!match_single_world_key(
+            "   ",
+            haystack,
+            &haystack_lower,
+            false,
+            true,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(diagnostics.is_empty());
+
+        let cfg = GreenLightConfig::default();
+        let macros = MacroEngine::default();
+        let gate_text = "火元素在祭坛燃烧，却没有雷电。";
+        let gate_lower = gate_text.to_lowercase();
+
+        let make_selective = |logic: SelectiveLogic, keys: &[&str]| {
+            let mut e = make_entry(99, &["祭坛"], "内容");
+            e.selective = true;
+            e.selective_logic = logic;
+            e.secondary_keys = keys.iter().map(|k| (*k).to_string()).collect();
+            e
+        };
+
+        // AndAny: at least one secondary key matches.
+        assert!(entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::AndAny, &["火元素", "风元素"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(!entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::AndAny, &["风元素", "水元素"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+
+        // AndAll: every secondary key must match.
+        assert!(entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::AndAll, &["火元素", "/祭坛/"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(!entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::AndAll, &["火元素", "风元素"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+
+        // NotAny: zero secondary keys may match.
+        assert!(entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::NotAny, &["风元素", "水元素"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(!entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::NotAny, &["火元素", "风元素"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+
+        // NotAll: passes unless ALL secondary keys match.
+        assert!(entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::NotAll, &["火元素", "风元素"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+        assert!(!entry_passes_secondary_selective_gate(
+            &make_selective(SelectiveLogic::NotAll, &["火元素", "祭坛"]),
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+
+        // Non-selective bypasses secondary keys unconditionally.
+        let mut non_selective = make_selective(SelectiveLogic::AndAll, &["不存在的词"]);
+        non_selective.selective = false;
+        assert!(entry_passes_secondary_selective_gate(
+            &non_selective,
+            gate_text,
+            &gate_lower,
+            &cfg,
+            &macros,
+            &mut cache,
+            &mut diagnostics,
+        ));
+    }
+
+    #[test]
+    fn exported_native_activation_guards_and_activate_decorator_enforce_constraints() {
+        use crate::models::world_info::WorldEntryCharacterFilter;
+
+        let mut entry = make_entry(7, &["银门"], "门后秘室");
+        entry.decorators = vec!["@@Activate".into()];
+        assert!(entry_has_activate_decorator(&entry));
+
+        let mut scan = GreenLightScanContext {
+            total_chat_messages: 3,
+            character_name: Some("阿米娅".into()),
+            ..Default::default()
+        };
+        let cfg = GreenLightConfig::default();
+
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+
+        // `disabled` and `@@dont_activate` block even when forced.
+        entry.disabled = true;
+        assert!(!entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, true
+        ));
+        entry.disabled = false;
+
+        entry.decorators.push("@@DONT_ACTIVATE".into());
+        assert!(!entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, true
+        ));
+        entry.decorators.pop();
+
+        // `triggers` blocks mismatched generation types unless forced.
+        entry.triggers = vec!["swipe".into()];
+        assert!(!entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, true
+        ));
+        entry.triggers.clear();
+
+        // `character_filter` blocks excluded characters unless forced.
+        entry.character_filter = Some(WorldEntryCharacterFilter {
+            is_exclude: true,
+            names: vec!["阿米娅".into()],
+            tags: Vec::new(),
+        });
+        assert!(!entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, true
+        ));
+        entry.character_filter = None;
+
+        // `delay` blocks when chat has fewer messages than configured delay.
+        entry.delay = Some(5);
+        assert!(!entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, true
+        ));
+        scan.total_chat_messages = 5;
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+
+        // `cooldown` blocks non-constant, non-sticky entries unless forced.
+        scan.timed_state.cooldown.insert(entry.timed_key(), 2);
+        assert!(!entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, true
+        ));
+
+        // Constant entries ignore cooldown.
+        entry.constant = true;
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+        entry.constant = false;
+
+        // Active sticky entries continue despite active cooldown (matching `evaluate_green_light`).
+        scan.timed_state.sticky.insert(entry.timed_key(), 1);
+        assert!(entry_passes_native_activation_guards(
+            &entry, &scan, &cfg, false
+        ));
+    }
+
+    #[test]
+    fn exported_native_scan_window_helpers_match_evaluate_green_light_exactly() {
+        let cfg = GreenLightConfig {
+            scan_depth: 2,
+            recursive: false,
+            ..Default::default()
+        };
+
+        // `scan.messages` holds chronological chat history followed by scan-enabled extension
+        // prompt messages (matching SillyTavern / ContextCompilerService layout).
+        let scan = GreenLightScanContext {
+            messages: vec![
+                "Turn 1: OLD_RELIC mentioned long ago.".into(),
+                "Turn 2: MID_SIGNAL mentioned earlier.".into(),
+                "Turn 3: RECENT_CHAT_TOKEN spoken just now.".into(),
+                "[ExtensionPrompt] EXT_SCAN_BEACON active.".into(),
+            ],
+            total_chat_messages: 3,
+            persona_description: Some("Persona: SILVER_ALCHEMIST".into()),
+            character_description: Some("CharDesc: CLOCKWORK_ARCHIVIST".into()),
+            character_personality: Some("CharPersonality: STOIC_OBSERVER".into()),
+            character_depth_prompt: Some("CharDepth: MIDNIGHT_BELL".into()),
+            scenario: Some("Scenario: SUNKEN_LIBRARY".into()),
+            creator_notes: Some("CreatorNotes: VAULT_BLUEPRINT".into()),
+            ..Default::default()
+        };
+
+        // 1. Verify `resolve_native_entry_scan_depth` overrides, negative fallback, skew, clamping.
+        assert_eq!(
+            resolve_native_entry_scan_depth(None, &cfg, scan.messages.len(), 0),
+            2
+        );
+        assert_eq!(
+            resolve_native_entry_scan_depth(Some(-1), &cfg, scan.messages.len(), 0),
+            2
+        );
+        assert_eq!(
+            resolve_native_entry_scan_depth(Some(0), &cfg, scan.messages.len(), 0),
+            0
+        );
+        assert_eq!(
+            resolve_native_entry_scan_depth(Some(1), &cfg, scan.messages.len(), 0),
+            1
+        );
+        assert_eq!(
+            resolve_native_entry_scan_depth(Some(1), &cfg, scan.messages.len(), 2),
+            3
+        );
+        assert_eq!(
+            resolve_native_entry_scan_depth(Some(99), &cfg, scan.messages.len(), 5),
+            scan.messages.len()
+        );
+        assert_eq!(
+            resolve_native_entry_scan_depth(None, &cfg, scan.messages.len(), usize::MAX),
+            scan.messages.len()
+        );
+
+        // 2. Verify exact haystack + lowercase construction for each window configuration.
+        let (h_global, hl_global) = build_native_entry_scan_haystack(2, 0, &scan);
+        assert_eq!(
+            h_global,
+            "Turn 3: RECENT_CHAT_TOKEN spoken just now.\n[ExtensionPrompt] EXT_SCAN_BEACON active."
+        );
+        assert_eq!(hl_global, h_global.to_lowercase());
+        assert!(!h_global.contains("MID_SIGNAL"));
+        assert!(!h_global.contains("OLD_RELIC"));
+
+        let (h_ext_only, hl_ext_only) = build_native_entry_scan_haystack(1, 0, &scan);
+        assert_eq!(h_ext_only, "[ExtensionPrompt] EXT_SCAN_BEACON active.");
+        assert_eq!(hl_ext_only, h_ext_only.to_lowercase());
+
+        let mask_persona_char_scenario =
+            MATCH_SOURCE_PERSONA_DESC | MATCH_SOURCE_CHAR_DESC | MATCH_SOURCE_SCENARIO;
+        let (h_sources_only, hl_sources_only) =
+            build_native_entry_scan_haystack(0, mask_persona_char_scenario, &scan);
+        assert_eq!(
+            h_sources_only,
+            "Persona: SILVER_ALCHEMIST\nCharDesc: CLOCKWORK_ARCHIVIST\nScenario: SUNKEN_LIBRARY"
+        );
+        assert_eq!(hl_sources_only, h_sources_only.to_lowercase());
+        assert!(!h_sources_only.contains("EXT_SCAN_BEACON"));
+
+        let mask_other_sources = MATCH_SOURCE_CHAR_PERSONALITY
+            | MATCH_SOURCE_CHAR_DEPTH_PROMPT
+            | MATCH_SOURCE_CREATOR_NOTES;
+        let (h_combined, hl_combined) =
+            build_native_entry_scan_haystack(1, mask_other_sources, &scan);
+        assert_eq!(
+            h_combined,
+            "[ExtensionPrompt] EXT_SCAN_BEACON active.\nCharPersonality: STOIC_OBSERVER\nCharDepth: MIDNIGHT_BELL\nCreatorNotes: VAULT_BLUEPRINT"
+        );
+        assert_eq!(hl_combined, h_combined.to_lowercase());
+
+        // 3. Verify 100% activation parity with `evaluate_green_light` across all entry variants.
+        // Global depth=2 covers Turn 3 + ExtensionPrompt, excluding Turn 1 & Turn 2.
+        let global_recent_hit = make_entry(1, &["RECENT_CHAT_TOKEN"], "Global depth hits recent.");
+        let global_ext_hit = make_entry(2, &["EXT_SCAN_BEACON"], "Global depth hits ext prompt.");
+        let global_mid_miss = make_entry(3, &["MID_SIGNAL"], "Global depth misses Turn 2.");
+
+        // Entry-level `scan_depth = Some(1)` narrows to ExtensionPrompt only.
+        let mut override_narrow_miss =
+            make_entry(4, &["RECENT_CHAT_TOKEN"], "Override depth=1 misses Turn 3.");
+        override_narrow_miss.scan_depth = Some(1);
+        let mut override_narrow_ext_hit =
+            make_entry(5, &["EXT_SCAN_BEACON"], "Override depth=1 hits ext prompt.");
+        override_narrow_ext_hit.scan_depth = Some(1);
+
+        // Entry-level `scan_depth = Some(4)` widens to include Turn 1.
+        let mut override_wide_hit = make_entry(6, &["OLD_RELIC"], "Override depth=4 hits Turn 1.");
+        override_wide_hit.scan_depth = Some(4);
+
+        // Entry-level `scan_depth = Some(0)` scans no messages, only enabled match_sources_mask.
+        let mut depth_zero_msg_miss = make_entry(7, &["EXT_SCAN_BEACON"], "Depth=0 misses msgs.");
+        depth_zero_msg_miss.scan_depth = Some(0);
+
+        let mut depth_zero_sources_hit = make_entry(
+            8,
+            &["SILVER_ALCHEMIST"],
+            "Depth=0 hits persona + scenario via selective AndAll.",
+        );
+        depth_zero_sources_hit.scan_depth = Some(0);
+        depth_zero_sources_hit.match_sources_mask = mask_persona_char_scenario;
+        depth_zero_sources_hit.selective = true;
+        depth_zero_sources_hit.selective_logic = SelectiveLogic::AndAll;
+        depth_zero_sources_hit.secondary_keys =
+            vec!["CLOCKWORK_ARCHIVIST".into(), "SUNKEN_LIBRARY".into()];
+
+        // Unmasked persona/scenario fields must NOT match.
+        let unmasked_persona_miss =
+            make_entry(9, &["SILVER_ALCHEMIST"], "Mask=0 must not scan persona.");
+
+        // Combined window: scan-enabled extension prompt + personality/depth/creator notes.
+        let mut combined_mask_hit = make_entry(10, &["MIDNIGHT_BELL"], "Hits char depth prompt.");
+        combined_mask_hit.scan_depth = Some(1);
+        combined_mask_hit.match_sources_mask = mask_other_sources;
+        combined_mask_hit.selective = true;
+        combined_mask_hit.selective_logic = SelectiveLogic::AndAll;
+        combined_mask_hit.secondary_keys = vec![
+            "EXT_SCAN_BEACON".into(),
+            "STOIC_OBSERVER".into(),
+            "VAULT_BLUEPRINT".into(),
+        ];
+
+        let candidates: Vec<GreenLightCandidate> = [
+            global_recent_hit,
+            global_ext_hit,
+            global_mid_miss,
+            override_narrow_miss,
+            override_narrow_ext_hit,
+            override_wide_hit,
+            depth_zero_msg_miss,
+            depth_zero_sources_hit,
+            unmasked_persona_miss,
+            combined_mask_hit,
+        ]
+        .into_iter()
+        .map(|entry| GreenLightCandidate {
+            scope: WorldBookScope::Global,
+            book_rank: 0,
+            entry,
+        })
+        .collect();
+
+        let macros = MacroEngine::default();
+        let green_out = evaluate_green_light(&candidates, &scan, &cfg, &macros);
+        let green_uids: Vec<i64> = green_out
+            .hits
+            .iter()
+            .map(|h| candidates[h.candidate_index].entry.uid)
+            .collect();
+
+        let mut helper_uids = Vec::new();
+        let mut regex_cache = HashMap::new();
+        let mut diagnostics = Vec::new();
+        for cand in &candidates {
+            let entry = &cand.entry;
+            let depth =
+                resolve_native_entry_scan_depth(entry.scan_depth, &cfg, scan.messages.len(), 0);
+            let (haystack, haystack_lower) =
+                build_native_entry_scan_haystack(depth, entry.match_sources_mask, &scan);
+            if haystack.is_empty() {
+                continue;
+            }
+            let case_sensitive = entry.case_sensitive.unwrap_or(cfg.case_sensitive);
+            let whole_words = entry.match_whole_words.unwrap_or(cfg.match_whole_words);
+            let primary_hit = entry.keys.iter().any(|key| {
+                match_single_world_key(
+                    key,
+                    &haystack,
+                    &haystack_lower,
+                    case_sensitive,
+                    whole_words,
+                    &mut regex_cache,
+                    &mut diagnostics,
+                )
+            });
+            if primary_hit
+                && entry_passes_secondary_selective_gate(
+                    entry,
+                    &haystack,
+                    &haystack_lower,
+                    &cfg,
+                    &macros,
+                    &mut regex_cache,
+                    &mut diagnostics,
+                )
+            {
+                helper_uids.push(entry.uid);
+            }
+        }
+
+        assert_eq!(helper_uids, vec![1, 2, 5, 6, 8, 10]);
+        assert_eq!(green_uids, helper_uids);
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn constant_activation_guards_ignore_delay_and_cooldown_matching_pass_zero() {
+        use crate::models::world_info::WorldEntryCharacterFilter;
+
+        let mut constant_with_delay = make_entry(1, &[], "Always active blue-light rule.");
+        constant_with_delay.constant = true;
+        constant_with_delay.delay = Some(10);
+        constant_with_delay.cooldown = Some(5);
+
+        let mut scan = GreenLightScanContext {
+            messages: vec!["Opening turn.".into()],
+            total_chat_messages: 1,
+            character_name: Some("阿米娅".into()),
+            ..Default::default()
+        };
+        scan.timed_state
+            .cooldown
+            .insert(constant_with_delay.timed_key(), 4);
+        let cfg = GreenLightConfig::default();
+
+        assert!(entry_passes_constant_activation_guards(
+            &constant_with_delay,
+            &scan,
+            &cfg,
+            false
+        ));
+
+        let candidates = vec![GreenLightCandidate {
+            scope: WorldBookScope::Global,
+            book_rank: 0,
+            entry: constant_with_delay.clone(),
+        }];
+        let out = evaluate_green_light(&candidates, &scan, &cfg, &MacroEngine::default());
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].reason, GreenLightHitReason::Constant);
+
+        // `triggers` and `character_filter` block unless forced, while `disabled` / `@@dont_activate`
+        // always block even when forced.
+        let mut filtered = constant_with_delay.clone();
+        filtered.triggers = vec!["swipe".into()];
+        assert!(!entry_passes_constant_activation_guards(
+            &filtered, &scan, &cfg, false
+        ));
+        assert!(entry_passes_constant_activation_guards(
+            &filtered, &scan, &cfg, true
+        ));
+
+        filtered.triggers.clear();
+        filtered.character_filter = Some(WorldEntryCharacterFilter {
+            is_exclude: true,
+            names: vec!["阿米娅".into()],
+            tags: Vec::new(),
+        });
+        assert!(!entry_passes_constant_activation_guards(
+            &filtered, &scan, &cfg, false
+        ));
+        assert!(entry_passes_constant_activation_guards(
+            &filtered, &scan, &cfg, true
+        ));
+
+        filtered.character_filter = None;
+        filtered.decorators = vec!["@@DONT_ACTIVATE".into()];
+        assert!(!entry_passes_constant_activation_guards(
+            &filtered, &scan, &cfg, true
+        ));
+
+        filtered.decorators.clear();
+        filtered.disabled = true;
+        assert!(!entry_passes_constant_activation_guards(
+            &filtered, &scan, &cfg, true
+        ));
+    }
+
+    #[test]
+    fn probability_roll_helper_matches_evaluate_green_light_gating() {
+        let cfg = GreenLightConfig {
+            deterministic_seed: 42,
+            ..Default::default()
+        };
+
+        let mut zero_prob = make_entry(1, &["dragon"], "Never rolls.");
+        zero_prob.use_probability = true;
+        zero_prob.probability = 0;
+        assert!(!entry_passes_probability_roll(&zero_prob, &cfg));
+
+        let mut disabled_prob = make_entry(2, &["dragon"], "Probability disabled.");
+        disabled_prob.use_probability = false;
+        disabled_prob.probability = 0;
+        assert!(entry_passes_probability_roll(&disabled_prob, &cfg));
+
+        let mut full_prob = make_entry(3, &["dragon"], "Always rolls.");
+        full_prob.use_probability = true;
+        full_prob.probability = 100;
+        assert!(entry_passes_probability_roll(&full_prob, &cfg));
+
+        let mut partial_prob = make_entry(4, &["dragon"], "Deterministic seeded roll.");
+        partial_prob.use_probability = true;
+        partial_prob.probability = 50;
+        let expected_partial = entry_passes_probability_roll(&partial_prob, &cfg);
+
+        let candidates: Vec<GreenLightCandidate> =
+            [zero_prob, disabled_prob, full_prob, partial_prob]
+                .into_iter()
+                .map(|entry| GreenLightCandidate {
+                    scope: WorldBookScope::Global,
+                    book_rank: 0,
+                    entry,
+                })
+                .collect();
+
+        let scan = GreenLightScanContext {
+            messages: vec!["A dragon descended.".into()],
+            total_chat_messages: 1,
+            ..Default::default()
+        };
+        let out = evaluate_green_light(&candidates, &scan, &cfg, &MacroEngine::default());
+        let hit_uids: HashSet<i64> = out
+            .hits
+            .iter()
+            .map(|h| candidates[h.candidate_index].entry.uid)
+            .collect();
+
+        assert!(!hit_uids.contains(&1));
+        assert!(hit_uids.contains(&2));
+        assert!(hit_uids.contains(&3));
+        assert_eq!(hit_uids.contains(&4), expected_partial);
     }
 }

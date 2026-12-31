@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 use tt_domain::models::settings::{
     AgentRunRetentionSettings, AgentSettings, AppUpdateSettings, ChatBackupSettings,
     ClaudeModelSettings, DevLoggingSettings, DynamicThemeSettings, ModelSettings, PromptCacheTtl,
-    RequestProxySettings, SettingsSnapshot, TauriTavernSettings,
+    RequestProxySettings, SettingsSnapshot, TauriTavernSettings, WorldCompilerSettings,
 };
 use tt_domain::models::update::UpdateChannel;
 
@@ -17,6 +17,68 @@ pub type RequestProxySettingsDto = RequestProxySettings;
 pub type ClaudeModelSettingsDto = ClaudeModelSettings;
 pub type ModelSettingsDto = ModelSettings;
 pub type SettingsSnapshotDto = SettingsSnapshot;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldCompilerSettingsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Effective runtime mode after applying legacy `settings.json` fallback:
+    /// `"legacy"`, `"compiler_local"`, or `"compiler_llm"`.
+    pub effective_mode: String,
+    /// `true` iff native `mode` is unset and legacy `settings.json` explicitly selects
+    /// a non-legacy `world_info_compiler_mode` (so the backend currently inherits it).
+    pub mode_inherited_from_legacy: bool,
+    pub auto_vector_index_enabled: bool,
+    pub local_embedding_model: String,
+    pub adaptive_retrieval_agent_enabled: bool,
+    pub agent_max_steps: u8,
+    pub agent_max_total_tokens: u32,
+    pub agent_timeout_ms: u32,
+    pub vector_top_k: u16,
+    pub vector_min_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model_override: Option<String>,
+}
+
+impl WorldCompilerSettingsDto {
+    fn normalize_optional_mode(raw: Option<&str>) -> Option<&'static str> {
+        raw.map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| WorldCompilerSettings::normalize_mode(value).unwrap_or("legacy"))
+    }
+
+    pub fn from_settings_with_legacy(
+        settings: WorldCompilerSettings,
+        legacy_mode: Option<&str>,
+    ) -> Self {
+        let explicit = Self::normalize_optional_mode(settings.mode.as_deref());
+        let legacy = Self::normalize_optional_mode(legacy_mode);
+        let effective_mode = explicit.or(legacy).unwrap_or("legacy").to_string();
+        let mode_inherited_from_legacy =
+            explicit.is_none() && legacy.is_some_and(|mode| mode != "legacy");
+
+        Self {
+            mode: explicit.map(str::to_string),
+            effective_mode,
+            mode_inherited_from_legacy,
+            auto_vector_index_enabled: settings.auto_vector_index_enabled,
+            local_embedding_model: settings.local_embedding_model,
+            adaptive_retrieval_agent_enabled: settings.adaptive_retrieval_agent_enabled,
+            agent_max_steps: settings.agent_max_steps,
+            agent_max_total_tokens: settings.agent_max_total_tokens,
+            agent_timeout_ms: settings.agent_timeout_ms,
+            vector_top_k: settings.vector_top_k,
+            vector_min_score: settings.vector_min_score,
+            agent_model_override: settings.agent_model_override,
+        }
+    }
+}
+
+impl From<WorldCompilerSettings> for WorldCompilerSettingsDto {
+    fn from(settings: WorldCompilerSettings) -> Self {
+        Self::from_settings_with_legacy(settings, None)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TauriTavernSettingsDto {
@@ -35,6 +97,7 @@ pub struct TauriTavernSettingsDto {
     pub dynamic_theme: DynamicThemeSettingsDto,
     pub models: ModelSettingsDto,
     pub agent: AgentSettingsDto,
+    pub world_compiler: WorldCompilerSettingsDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +130,24 @@ pub struct UpdateTauriTavernSettingsDto {
     pub dynamic_theme: Option<UpdateDynamicThemeSettingsDto>,
     pub models: Option<UpdateModelSettingsDto>,
     pub agent: Option<UpdateAgentSettingsDto>,
+    #[serde(default)]
+    pub world_compiler: Option<UpdateWorldCompilerSettingsDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateWorldCompilerSettingsDto {
+    pub mode: Option<String>,
+    pub auto_vector_index_enabled: Option<bool>,
+    pub local_embedding_model: Option<String>,
+    pub adaptive_retrieval_agent_enabled: Option<bool>,
+    pub agent_max_steps: Option<u8>,
+    #[serde(default)]
+    pub agent_max_total_tokens: Option<u32>,
+    #[serde(default)]
+    pub agent_timeout_ms: Option<u32>,
+    pub vector_top_k: Option<u16>,
+    pub vector_min_score: Option<f32>,
+    pub agent_model_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,8 +287,11 @@ pub struct SillyTavernSettingsResponseDto {
     pub enable_accounts: bool,
 }
 
-impl From<TauriTavernSettings> for TauriTavernSettingsDto {
-    fn from(settings: TauriTavernSettings) -> Self {
+impl TauriTavernSettingsDto {
+    pub fn from_settings_with_legacy_world_compiler_mode(
+        settings: TauriTavernSettings,
+        legacy_mode: Option<&str>,
+    ) -> Self {
         Self {
             updates: AppUpdateSettingsDto::from(settings.updates),
             perf_profile: settings.perf_profile,
@@ -224,7 +308,17 @@ impl From<TauriTavernSettings> for TauriTavernSettingsDto {
             dynamic_theme: settings.dynamic_theme,
             models: settings.models,
             agent: settings.agent,
+            world_compiler: WorldCompilerSettingsDto::from_settings_with_legacy(
+                settings.world_compiler,
+                legacy_mode,
+            ),
         }
+    }
+}
+
+impl From<TauriTavernSettings> for TauriTavernSettingsDto {
+    fn from(settings: TauriTavernSettings) -> Self {
+        Self::from_settings_with_legacy_world_compiler_mode(settings, None)
     }
 }
 

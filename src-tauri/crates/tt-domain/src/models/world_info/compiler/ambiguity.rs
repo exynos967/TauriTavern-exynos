@@ -1,13 +1,16 @@
 //! Key ambiguity detection, ACU skill metadata parsing, guarded SQL predicate checks,
 //! and semantic role/audience classification for WorldInfo entries.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use super::ir::{EntryAudience, EntrySemanticRole};
+use super::ir::{EntryAudience, EntryExecutionPolicy, EntrySemanticRole};
 use crate::models::world_info::WorldEntry;
+use crate::models::world_info::distill::{estimate_tokens_fast, sha256_hex};
 
 /// Specificity classification of a WorldInfo trigger key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,14 +43,18 @@ const ACU_META_END: &str = "ACU_SKILL_META_END";
 const BASE64_BLOB_MIN_RUN: usize = 1500;
 const OUTLET_POSITION: i32 = 7;
 const MAX_STRUCTURAL_WRAPPER_BYTES: usize = 128;
+const COMPACT_TURN_CONSTRAINT_MAX_TOKENS: usize = 260;
+const ENTRY_COMPILE_FINGERPRINT_DOMAIN: &[u8] = b"tt_world_entry_compile_fp_v2\0";
 
 const GENERIC_EN_WORDS: &[&str] = &[
+    "air",
     "all",
     "an",
     "and",
     "as",
     "at",
     "back",
+    "barefoot",
     "battle",
     "be",
     "big",
@@ -56,29 +63,41 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "blue",
     "body",
     "boy",
+    "breath",
     "by",
     "character",
     "city",
+    "clothes",
+    "clothing",
+    "coat",
     "dark",
     "day",
     "death",
     "do",
     "door",
+    "dress",
     "earth",
     "enemy",
     "eye",
     "eyes",
     "face",
     "fight",
+    "finger",
+    "fingers",
     "fire",
+    "footsteps",
     "for",
     "friend",
     "from",
     "girl",
+    "glove",
+    "gloves",
     "go",
     "god",
     "good",
+    "hair",
     "hand",
+    "hands",
     "have",
     "he",
     "head",
@@ -89,6 +108,7 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "in",
     "is",
     "it",
+    "jacket",
     "king",
     "life",
     "light",
@@ -96,10 +116,12 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "look",
     "lord",
     "love",
+    "machine",
     "magic",
     "man",
     "master",
     "me",
+    "meeting",
     "mind",
     "my",
     "name",
@@ -111,6 +133,7 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "on",
     "one",
     "or",
+    "pants",
     "part",
     "people",
     "person",
@@ -118,18 +141,30 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "player",
     "power",
     "queen",
+    "rain",
     "red",
     "room",
     "rule",
     "rules",
+    "scarf",
     "scene",
     "shadow",
+    "shirt",
+    "shoe",
+    "shoes",
     "skill",
+    "skin",
+    "skirt",
     "small",
+    "smell",
     "so",
+    "sock",
+    "socks",
+    "sound",
     "status",
     "story",
     "system",
+    "temperature",
     "that",
     "the",
     "their",
@@ -149,6 +184,7 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "way",
     "we",
     "weapon",
+    "weather",
     "what",
     "when",
     "where",
@@ -156,6 +192,7 @@ const GENERIC_EN_WORDS: &[&str] = &[
     "white",
     "will",
     "wind",
+    "window",
     "with",
     "woman",
     "word",
@@ -171,23 +208,30 @@ const GENERIC_ZH_WORDS: &[&str] = &[
     "一起",
     "上午",
     "下午",
+    "下雨",
     "世界",
     "东西",
     "人物",
     "今天",
     "但是",
     "关系",
+    "冷雨",
     "开始",
     "可以",
+    "呼吸",
+    "味道",
     "因为",
+    "围巾",
     "国家",
     "地方",
     "城市",
     "大家",
     "大人",
     "大陆",
+    "天气",
     "头发",
     "女人",
+    "外套",
     "好感",
     "如果",
     "学校",
@@ -206,6 +250,8 @@ const GENERIC_ZH_WORDS: &[&str] = &[
     "情况",
     "我们",
     "战斗",
+    "手指",
+    "手套",
     "技能",
     "描写",
     "攻击",
@@ -219,6 +265,9 @@ const GENERIC_ZH_WORDS: &[&str] = &[
     "晚上",
     "白天",
     "昨天",
+    "会议",
+    "机械",
+    "温度",
     "属性",
     "名字",
     "声音",
@@ -232,7 +281,6 @@ const GENERIC_ZH_WORDS: &[&str] = &[
     "他们",
     "这里",
     "那里",
-    "今天",
     "过去",
     "未来",
     "现在",
@@ -260,7 +308,20 @@ const GENERIC_ZH_WORDS: &[&str] = &[
     "眼神",
     "表情",
     "身体",
+    "皮肤",
+    "光脚",
+    "光线",
+    "空气",
+    "穿好",
+    "窗外",
+    "脱下",
+    "脚步",
     "衣服",
+    "袜子",
+    "裙子",
+    "裤子",
+    "皮鞋",
+    "鞋子",
     "结束",
     "问题",
     "任务",
@@ -283,71 +344,87 @@ const GENERIC_ZH_WORDS: &[&str] = &[
     "需要",
 ];
 
+/// Common single-character Chinese adjective/state modifiers that combine with a 2-character
+/// everyday noun in `GENERIC_ZH_WORDS` (e.g., `"旧皮鞋"`, `"新外套"`, `"湿鞋子"`) without
+/// forming a domain-specific term.
+const GENERIC_ZH_MODIFIER_PREFIXES: &[char] = &[
+    '旧', '新', '黑', '白', '红', '蓝', '绿', '黄', '灰', '大', '小', '长', '短', '湿', '干', '冷',
+    '热', '轻', '重', '厚', '薄', '破', '脏',
+];
+
 const SKILL_COMMENT_CUES: &[&str] = &[
-    "文风",
-    "笔法",
-    "描写",
-    "引擎",
-    "叙事美学",
-    "叙事规范",
-    "反八股",
-    "规则",
-    "规则书",
-    "铁律",
-    "玩法",
-    "判定",
-    "检定",
-    "机制",
-    "心理模型",
-    "写作指导",
-    "写作规范",
-    "感官",
-    "叙事",
-    "防抢话",
-    "输出规范",
-    "格式要求",
+    // Turn contract & override anchors
     "[强调]",
     "锚定",
     "防全知",
+    "防抢话",
     "状态栏",
-    "变量输出契约",
     "输出契约",
     "语言规范",
-    "语言输出规范",
-    "事件演出手册",
-    "演出手册",
-    "消费协议",
+    "输出规范",
+    "格式要求",
     "行动选项",
     "turn contract",
     "status bar",
     "output contract",
-    "学说",
-    "修炼体系",
-    "战力分级",
-    "回合制",
-    "掉落结算",
-    "业务契约",
-    "专属名词替换",
-    "style",
+    "contract",
+    "override",
+    "protocol",
+    "directive",
+    // Prose & narrative craft
+    "文风",
+    "笔法",
+    "描写",
+    "引擎",
+    "叙事",
+    "反八股",
+    "写作",
     "prose",
-    "mechanics",
-    "gameplay",
-    "sensory",
-    "writing rule",
+    "style",
+    "writing",
     "narrative",
     "anti-cliche",
-    "directive",
-    "protocol",
     "pacing",
-    "combat system",
-    "skill",
+    // Sensory, atmosphere & generic mature craft
+    "感官",
+    "五感",
+    "特写",
+    "氛围",
     "nsfw",
-    "色色",
-    "做爱",
-    "性癖",
-    "调教",
-    "足部",
-    "鞋袜",
+    "色情",
+    "情色",
+    "sensory",
+    "tactile",
+    "atmosphere",
+    // Mechanics, gameplay & rules
+    "玩法",
+    "规则",
+    "铁律",
+    "禁忌",
+    "判定",
+    "检定",
+    "机制",
+    "骰",
+    "结算",
+    "分级",
+    "体系",
+    "战斗系统",
+    "回合制",
+    "心理模型",
+    "mechanics",
+    "gameplay",
+    "rules",
+    "rule",
+    "combat system",
+    "dice",
+    "skill",
+];
+
+/// Generic meta-structural words that confirm a procedural skill when paired with
+/// content/structural rule signals or global/conditional trigger metadata, preventing
+/// false positives on purely descriptive worldbuilding entries (e.g. "轨道防御系统").
+const QUALIFIED_SKILL_COMMENT_CUES: &[&str] = &[
+    "系统", "战斗", "数值", "视觉", "触觉", "嗅觉", "听觉", "味觉", "combat", "check", "system",
 ];
 
 const STRONG_SKILL_COMMENT_CUES: &[&str] = &[
@@ -369,20 +446,15 @@ const STRONG_SKILL_COMMENT_CUES: &[&str] = &[
     "锚定",
     "防全知",
     "状态栏",
-    "变量输出契约",
     "输出契约",
     "语言规范",
-    "语言输出规范",
-    "事件演出手册",
-    "演出手册",
-    "消费协议",
     "行动选项",
     "turn contract",
     "status bar",
     "output contract",
+    "override",
     "心理模型",
     "玩法",
-    "玩法规则",
     "规则书",
     "铁律",
     "判定规则",
@@ -402,31 +474,30 @@ const STRONG_SKILL_COMMENT_CUES: &[&str] = &[
 const SKILL_BOOK_CUES: &[&str] = &[
     "文风",
     "笔法",
+    "描写引擎",
     "引擎",
     "叙事美学",
+    "叙事规范",
     "反八股",
     "写作",
     "感官",
+    "五感",
     "玩法",
+    "规则书",
     "判定",
+    "检定",
     "机制",
     "心理模型",
+    "nsfw",
+    "色情",
+    "情色",
     "prose",
     "style",
     "mechanics",
+    "gameplay",
+    "rulebook",
     "sensory",
     "skills",
-    "nsfw",
-    "色色",
-    "做爱",
-    "性癖",
-    "调教",
-    "足部",
-    "鞋袜",
-    "女袜",
-    "小玩具",
-    "各类触手",
-    "手套世界书",
 ];
 
 const SKILL_CONTENT_CUES: &[&str] = &[
@@ -434,31 +505,73 @@ const SKILL_CONTENT_CUES: &[&str] = &[
     "笔法",
     "描写",
     "引擎",
-    "叙事美学",
+    "叙事",
     "反八股",
     "规则",
+    "铁律",
+    "禁忌",
     "玩法",
     "判定",
+    "检定",
     "机制",
+    "结算",
+    "回合制",
     "心理模型",
     "严禁",
     "必须遵循",
     "禁止使用",
     "输出格式",
+    "输出契约",
+    "状态栏",
     "五感",
+    "感官",
     "每楼必须",
     "每次行动结束后",
     "每次输出",
     "绝对禁止人物拥有上帝视角",
     "<combat_system>",
-    "回合制",
     "先手",
     "prose style",
     "writing style",
     "mechanics",
+    "gameplay",
     "do not write",
     "always describe",
     "sensory",
+    "skill check",
+    "saving throw",
+    "combat system",
+    "turn contract",
+    "output contract",
+];
+
+const IMPERATIVE_DIRECTIVE_CUES: &[&str] = &[
+    "必须",
+    "严禁",
+    "禁止",
+    "不得",
+    "务必",
+    "每次",
+    "每楼",
+    "每回合",
+    "一律",
+    "强制",
+    "不可替",
+    "不可擅自",
+    "must ",
+    "must not",
+    "never ",
+    "forbid",
+    "forbidden",
+    "prohibit",
+    "mandatory",
+    "strictly",
+    "always ",
+    "do not ",
+    "don't ",
+    "every turn",
+    "each turn",
+    "per turn",
 ];
 
 const REFERENCE_CUES: &[&str] = &[
@@ -495,15 +608,42 @@ const REFERENCE_CUES: &[&str] = &[
 
 const EXPLICIT_ENTITY_PROFILE_HEADER_CUES: &[&str] = &[
     "[角色]",
+    "[人物]",
     "人物档案",
     "人物核心档案",
     "角色档案",
     "角色设定",
-    "干员档案",
-    "干员核心档案",
-    "舰装档案",
     "character profile",
     "character_information",
+];
+
+/// Explicit declarative worldbuilding/entity category tags used as entry comment prefixes
+/// (e.g. `[设定]:...`, `【世界观】：...`, `［武器］：...`, `[lore]: ...`, `设定:...`).
+const EXPLICIT_DECLARATIVE_LORE_PREFIX_TAGS: &[&str] = &[
+    "设定",
+    "世界观",
+    "角色",
+    "人物",
+    "干员",
+    "组织",
+    "势力",
+    "阵营",
+    "地点",
+    "地区",
+    "城市",
+    "历史",
+    "物品",
+    "武器",
+    "装备",
+    "载具",
+    "种族",
+    "生物",
+    "lore",
+    "world",
+    "character",
+    "faction",
+    "location",
+    "item",
 ];
 
 const ENTITY_PROFILE_CUES: &[&str] = &[
@@ -515,12 +655,6 @@ const ENTITY_PROFILE_CUES: &[&str] = &[
     "人际关系",
     "人物档案",
     "人物核心档案",
-    "干员档案",
-    "干员核心档案",
-    "舰装档案",
-    "舰船全称",
-    "舰船代号",
-    "舷号",
     "角色设定",
     "立绘",
     "口癖",
@@ -545,6 +679,412 @@ const ENTITY_PROFILE_CUES: &[&str] = &[
     "矿石病感染情况",
 ];
 
+const SENSORY_OR_NSFW_BOOK_CUES: &[&str] = &[
+    "感官",
+    "五感",
+    "描写引擎",
+    "nsfw",
+    "色情",
+    "情色",
+    "情欲",
+    "成人",
+    "肉文",
+    "sensory",
+    "tactile",
+    "atmosphere",
+    "erotic",
+    "smut",
+];
+
+const SENSORY_OR_NSFW_ENTRY_CUES: &[&str] = &[
+    "感官",
+    "五感",
+    "描写引擎",
+    "视觉",
+    "触觉",
+    "嗅觉",
+    "气味",
+    "氛围",
+    "听觉",
+    "味觉",
+    "特写",
+    "质感",
+    "nsfw",
+    "色情",
+    "情色",
+    "亲密描写",
+    "sensory",
+    "tactile",
+    "atmosphere",
+    "erotic",
+];
+
+const SENSORY_CONTENT_CUES: &[&str] = &[
+    "感官",
+    "五感",
+    "视觉",
+    "触觉",
+    "触感",
+    "嗅觉",
+    "听觉",
+    "味觉",
+    "气味",
+    "材质",
+    "质感",
+    "光影",
+    "肌理",
+    "体温",
+    "呼吸节奏",
+    "氛围",
+    "特写",
+    "色情",
+    "情色",
+    "nsfw",
+    "sensory",
+    "tactile",
+    "scent",
+    "texture",
+    "atmosphere",
+    "erotic",
+];
+
+const SENSORY_DEPICT_VERBS: &[&str] = &["描写", "刻画", "描摹", "describe", "depict"];
+
+const MECHANICS_NON_CONTRACT_COMMENT_CUES: &[&str] = &[
+    "战斗系统",
+    "属性克制",
+    "判定规则",
+    "检定规则",
+    "检定机制",
+    "战斗结算",
+    "数值规则",
+    "玩法规则",
+    "玩法机制",
+    "骰",
+    "回合制",
+    "combat system",
+    "skill check",
+    "dice",
+    "mechanics",
+];
+
+const MECHANICS_DIRECT_BODY_CUES: &[&str] = &[
+    "掷骰",
+    "骰子",
+    "骰点",
+    "检定",
+    "先手",
+    "回合制",
+    "伤害计算",
+    "暴击",
+    "<combat_system>",
+    "roll d",
+    "skill check",
+    "saving throw",
+    "damage roll",
+    "hit points",
+];
+
+const PROSE_STYLE_NON_CONTRACT_CUES: &[&str] = &[
+    "文风",
+    "笔法",
+    "反八股",
+    "叙事美学",
+    "prose style",
+    "writing style",
+    "anti-cliche",
+];
+
+const TURN_CONSTRAINT_SUBJECT_CUES: &[&str] = &[
+    "回复",
+    "回答",
+    "输出",
+    "叙述",
+    "叙事",
+    "人称",
+    "视角",
+    "格式",
+    "开头",
+    "结尾",
+    "文末",
+    "旁白",
+    "台词",
+    "选项",
+    "行动建议",
+    "状态栏",
+    "每楼",
+    "每轮",
+    "每回合",
+    "用户",
+    "玩家",
+    "上帝视角",
+    "抢话",
+    "全知",
+    "reply",
+    "replies",
+    "response",
+    "responses",
+    "output",
+    "narration",
+    "narrative",
+    "perspective",
+    "pov",
+    "person",
+    "format",
+    "opening",
+    "ending",
+    "narrator",
+    "dialogue",
+    "choices",
+    "options",
+    "status bar",
+    "each turn",
+    "every turn",
+    "per turn",
+    "speak for",
+    "act for",
+    "for the user",
+    "for the player",
+];
+
+const TURN_CONSTRAINT_MODAL_CUES: &[&str] = &[
+    "必须",
+    "严禁",
+    "禁止",
+    "不得",
+    "务必",
+    "一律",
+    "强制",
+    "只能",
+    "不可",
+    "始终",
+    "绝不",
+    "绝对不",
+    "切忌",
+    "不要",
+    "must",
+    "never",
+    "always",
+    "forbid",
+    "forbidden",
+    "prohibit",
+    "prohibited",
+    "mandatory",
+    "do not",
+    "don't",
+];
+
+const HISTORICAL_LORE_NARRATION_CUES: &[&str] = &[
+    "历史",
+    "千年",
+    "百年",
+    "先民",
+    "传说",
+    "纪元",
+    "编年史",
+    "年表",
+    "地理志",
+    "风俗",
+    "history",
+    "legend",
+    "century",
+    "centuries",
+    "chronicle",
+    "almanac",
+];
+
+/// Parses an explicit user-configured [`EntryExecutionPolicy`] override from `entry.decorators`,
+/// `entry.comment` (`@@policy:<name>`, case-insensitive), or optional JSON fields
+/// `"world_compiler_policy"` / `"worldCompilerPolicy"` inside `entry.extra_raw_json`.
+pub fn parse_explicit_execution_policy(entry: &WorldEntry) -> Option<EntryExecutionPolicy> {
+    for decorator in &entry.decorators {
+        if let Some(policy) = extract_policy_directive_from_text(decorator) {
+            return Some(policy);
+        }
+    }
+    if let Some(policy) = extract_policy_directive_from_text(&entry.comment) {
+        return Some(policy);
+    }
+    parse_policy_from_extra_raw_json(&entry.extra_raw_json)
+}
+
+fn extract_policy_directive_from_text(text: &str) -> Option<EntryExecutionPolicy> {
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let needle = "@@policy:";
+    let mut cursor = 0usize;
+    while let Some(rel_pos) = lower[cursor..].find(needle) {
+        let after_colon = cursor + rel_pos + needle.len();
+        let rest = lower[after_colon..].trim_start_matches([' ', '\t']);
+        let token_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        if token_len > 0
+            && let Some(policy) = EntryExecutionPolicy::try_parse_str(&rest[..token_len])
+        {
+            return Some(policy);
+        }
+        cursor = after_colon;
+    }
+    None
+}
+
+fn parse_policy_from_extra_raw_json(raw: &str) -> Option<EntryExecutionPolicy> {
+    if raw.is_empty()
+        || (!raw.contains("world_compiler_policy") && !raw.contains("worldCompilerPolicy"))
+    {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = value.as_object()?;
+    let raw_policy = obj
+        .get("world_compiler_policy")
+        .or_else(|| obj.get("worldCompilerPolicy"))
+        .or_else(|| {
+            obj.get("extensions")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|ext| {
+                    ext.get("world_compiler_policy")
+                        .or_else(|| ext.get("worldCompilerPolicy"))
+                })
+        })
+        .and_then(serde_json::Value::as_str)?;
+    EntryExecutionPolicy::try_parse_str(raw_policy)
+}
+
+/// Computes a deterministic SHA-256 hex digest over all compilation-relevant fields of `entry`.
+///
+/// Uses length-prefixed framing and hashes the effective content SHA-256 so lightweight header
+/// stubs (`WorldEntryHeader::to_matcher_stub()`, where `content` is empty and `content_sha256`
+/// holds the persisted body hash) produce byte-identical fingerprints to full `WorldEntry`
+/// records, while still detecting stale in-memory mutations whenever `entry.content` is non-empty.
+pub fn compute_entry_compile_fingerprint(entry: &WorldEntry) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ENTRY_COMPILE_FINGERPRINT_DOMAIN);
+
+    let effective_sha256: Cow<'_, str> = if !entry.content.is_empty() {
+        Cow::Owned(sha256_hex(&entry.content))
+    } else if !entry.content_sha256.is_empty() {
+        Cow::Borrowed(entry.content_sha256.as_str())
+    } else {
+        Cow::Owned(sha256_hex(""))
+    };
+
+    hash_fp_str(&mut hasher, &entry.book_name);
+    hasher.update(entry.uid.to_le_bytes());
+    hash_fp_str(&mut hasher, effective_sha256.as_ref());
+    hash_fp_str(&mut hasher, &entry.comment);
+    hash_fp_str_slice(&mut hasher, &entry.keys);
+    hash_fp_str_slice(&mut hasher, &entry.secondary_keys);
+    hash_fp_bool(&mut hasher, entry.selective);
+    hasher.update(entry.selective_logic.as_i32().to_le_bytes());
+    hash_fp_bool(&mut hasher, entry.constant);
+    hash_fp_bool(&mut hasher, entry.disabled);
+    hasher.update(entry.position.to_le_bytes());
+    hasher.update(entry.depth.to_le_bytes());
+    hasher.update(entry.role.to_le_bytes());
+    hash_fp_str(&mut hasher, &entry.outlet_name);
+    hash_fp_str(&mut hasher, &entry.inclusion_group);
+    hash_fp_bool(&mut hasher, entry.group_override);
+    hasher.update(entry.group_weight.to_le_bytes());
+    hash_fp_opt_bool(&mut hasher, entry.use_group_scoring);
+    hash_fp_str_slice(&mut hasher, &entry.decorators);
+    match &entry.character_filter {
+        None => hasher.update([0u8]),
+        Some(filter) => {
+            hasher.update([1u8]);
+            hash_fp_bool(&mut hasher, filter.is_exclude);
+            hash_fp_str_slice(&mut hasher, &filter.names);
+            hash_fp_str_slice(&mut hasher, &filter.tags);
+        }
+    }
+    hash_fp_str_slice(&mut hasher, &entry.triggers);
+    hash_fp_opt_i32(&mut hasher, entry.scan_depth);
+    hash_fp_opt_bool(&mut hasher, entry.case_sensitive);
+    hash_fp_opt_bool(&mut hasher, entry.match_whole_words);
+    hash_fp_bool(&mut hasher, entry.exclude_recursion);
+    hash_fp_bool(&mut hasher, entry.prevent_recursion);
+    hasher.update(entry.delay_until_recursion.to_le_bytes());
+    hash_fp_opt_i32(&mut hasher, entry.delay);
+    hash_fp_opt_i32(&mut hasher, entry.sticky);
+    hash_fp_opt_i32(&mut hasher, entry.cooldown);
+    hasher.update(entry.probability.to_le_bytes());
+    hash_fp_bool(&mut hasher, entry.use_probability);
+    hasher.update(entry.match_sources_mask.to_le_bytes());
+
+    if let Some(extra_policy) = parse_policy_from_extra_raw_json(&entry.extra_raw_json) {
+        hash_fp_str(&mut hasher, "extra_policy");
+        hash_fp_str(&mut hasher, extra_policy.as_str());
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn hash_fp_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_fp_str_slice(hasher: &mut Sha256, values: &[String]) {
+    hasher.update((values.len() as u64).to_le_bytes());
+    for item in values {
+        hash_fp_str(hasher, item);
+    }
+}
+
+fn hash_fp_bool(hasher: &mut Sha256, value: bool) {
+    hasher.update([u8::from(value)]);
+}
+
+fn hash_fp_opt_bool(hasher: &mut Sha256, value: Option<bool>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(false) => hasher.update([1u8]),
+        Some(true) => hasher.update([2u8]),
+    }
+}
+
+fn hash_fp_opt_i32(hasher: &mut Sha256, value: Option<i32>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+    }
+}
+
+/// Returns `true` if `content` contains any closed `<% ... %>` EJS tag that is neither a pure
+/// EJS comment (`<%# ... %>`) nor pure whitespace inside `<% %>`.
+pub fn has_dynamic_ejs_logic(content: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(rel_open) = content[cursor..].find("<%") {
+        let after_open = cursor + rel_open + 2;
+        let Some(rel_close) = content[after_open..].find("%>") else {
+            break;
+        };
+        let raw_body = &content[after_open..after_open + rel_close];
+        cursor = after_open + rel_close + 2;
+
+        if raw_body.starts_with('#') {
+            continue;
+        }
+        if !raw_body.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Splits a single WorldInfo key slot on full-width/Chinese compound separators
 /// (`，`, `、`, `；`) while leaving regex literals (e.g. `/foo/i`) untouched.
 pub fn split_compound_world_key(raw_key: &str) -> Vec<&str> {
@@ -560,6 +1100,32 @@ pub fn split_compound_world_key(raw_key: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|seg| !seg.is_empty())
         .collect()
+}
+
+/// Returns `true` if `term` is an empty/single-character token, a high-frequency generic
+/// everyday Chinese or English word (`GENERIC_ZH_WORDS` / `GENERIC_EN_WORDS`), or a 3-character
+/// Chinese phrase formed by a common single-character modifier prefix (`GENERIC_ZH_MODIFIER_PREFIXES`)
+/// plus a 2-character everyday word in `GENERIC_ZH_WORDS` (e.g., `"旧皮鞋"`, `"新外套"`, `"湿鞋子"`).
+pub fn is_generic_everyday_term(term: &str) -> bool {
+    let normalized = term.trim().to_lowercase();
+    if normalized.is_empty() || normalized.chars().count() <= 1 {
+        return true;
+    }
+    if GENERIC_ZH_WORDS.contains(&normalized.as_str())
+        || GENERIC_EN_WORDS.contains(&normalized.as_str())
+    {
+        return true;
+    }
+    let mut chars = normalized.chars();
+    if let (Some(first), Some(_second), Some(_third), None) =
+        (chars.next(), chars.next(), chars.next(), chars.next())
+    {
+        let suffix = &normalized[first.len_utf8()..];
+        if GENERIC_ZH_MODIFIER_PREFIXES.contains(&first) && GENERIC_ZH_WORDS.contains(&suffix) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Classifies the specificity of a WorldInfo trigger key using lexical properties and corpus DF.
@@ -849,7 +1415,17 @@ pub fn detect_entry_role_and_audience(
         );
     }
 
-    // 4. Entries guarded by external SQL / TavernDB predicates.
+    // 4.5. Explicit user execution policy override (`@@policy:<name>` or `extra_raw_json`).
+    let explicit_policy = parse_explicit_execution_policy(entry);
+    if explicit_policy == Some(EntryExecutionPolicy::AssetLibrary) {
+        return (
+            EntrySemanticRole::AssetComponent,
+            EntryAudience::SystemOnly,
+            None,
+        );
+    }
+
+    // 5. Entries guarded by external SQL / TavernDB predicates.
     if let Some(reason) = detect_guarded_external_predicate(&entry.content) {
         return (
             EntrySemanticRole::Executable,
@@ -858,7 +1434,21 @@ pub fn detect_entry_role_and_audience(
         );
     }
 
-    // 5. Outlet entries (`position == 7`) or pure EJS controller scripts.
+    if let Some(policy) = explicit_policy {
+        let role = match policy {
+            EntryExecutionPolicy::MandatoryConstraint
+            | EntryExecutionPolicy::MechanicsRule
+            | EntryExecutionPolicy::StyleExample => EntrySemanticRole::ProceduralSkill,
+            EntryExecutionPolicy::StateRule => EntrySemanticRole::Executable,
+            EntryExecutionPolicy::DirectLore | EntryExecutionPolicy::BackgroundLore => {
+                EntrySemanticRole::DeclarativeEntity
+            }
+            EntryExecutionPolicy::AssetLibrary => EntrySemanticRole::AssetComponent,
+        };
+        return (role, EntryAudience::Foreground, None);
+    }
+
+    // 6. Outlet entries (`position == 7`) or pure EJS controller scripts.
     if entry.position == OUTLET_POSITION || is_pure_ejs_controller(&entry.content) {
         return (
             EntrySemanticRole::Executable,
@@ -867,13 +1457,22 @@ pub fn detect_entry_role_and_audience(
         );
     }
 
-    // 6. Procedural skills: ACU skill metadata with explicit `trigger_when` (for non-entity entries)
+    // 6.5. Compact blue-light behavioral turn constraints (independent of entry title naming).
+    if is_compact_behavioral_turn_constraint(entry) {
+        return (
+            EntrySemanticRole::ProceduralSkill,
+            EntryAudience::Foreground,
+            None,
+        );
+    }
+
+    // 7. Procedural skills: ACU skill metadata with explicit `trigger_when` (for non-entity entries)
     // or style/sensory/mechanics directives.
     let cleaned_comment_lower = strip_acu_meta_comment(&entry.comment).to_lowercase();
     let content_lower = entry.content.to_lowercase();
     let book_lower = entry.book_name.to_lowercase();
     let is_entity_profile = if contains_any_cue(&book_lower, SKILL_BOOK_CUES) {
-        has_explicit_entity_profile_header(&cleaned_comment_lower, &content_lower)
+        is_entity_profile_exempt_in_skill_book(entry, &cleaned_comment_lower, &content_lower)
     } else {
         looks_like_entity_profile(&cleaned_comment_lower, &content_lower)
     };
@@ -881,7 +1480,7 @@ pub fn detect_entry_role_and_audience(
         parse_acu_skill_meta(&entry.comment).is_some_and(|meta| !meta.trigger_when.is_empty());
 
     if (has_acu_skill_trigger && !is_entity_profile)
-        || is_procedural_skill_entry(&book_lower, &cleaned_comment_lower, &content_lower)
+        || is_procedural_skill_entry(entry, &book_lower, &cleaned_comment_lower, &content_lower)
     {
         return (
             EntrySemanticRole::ProceduralSkill,
@@ -930,10 +1529,7 @@ fn is_trivially_broad_regex(pattern: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let stripped = trimmed
-        .trim_start_matches('^')
-        .trim_end_matches('$')
-        .trim();
+    let stripped = trimmed.trim_start_matches('^').trim_end_matches('$').trim();
     if stripped.is_empty() {
         return true;
     }
@@ -1088,20 +1684,90 @@ fn non_ws_byte_count(text: &str) -> usize {
         .sum()
 }
 
-fn has_explicit_entity_profile_header(
+fn has_explicit_entity_profile_header(cleaned_comment_lower: &str, content_lower: &str) -> bool {
+    if contains_any_cue(cleaned_comment_lower, EXPLICIT_ENTITY_PROFILE_HEADER_CUES) {
+        return true;
+    }
+    let trimmed_content =
+        content_lower.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
+    if trimmed_content.starts_with("<character_information") {
+        return true;
+    }
+    let Some(first_line) = trimmed_content.lines().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let normalized_header = first_line
+        .trim()
+        .trim_start_matches(['#', '*', '-', '>', '【', '《', '「'])
+        .trim_start();
+    EXPLICIT_ENTITY_PROFILE_HEADER_CUES.iter().any(|&cue| {
+        let Some(rest) = normalized_header.strip_prefix(cue) else {
+            return false;
+        };
+        if cue.ends_with(']') {
+            return true;
+        }
+        match rest.chars().next() {
+            None => true,
+            Some(ch) => {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ':' | '：'
+                            | '-'
+                            | '—'
+                            | '–'
+                            | '|'
+                            | '/'
+                            | '·'
+                            | ']'
+                            | '】'
+                            | '》'
+                            | '」'
+                            | '>'
+                            | '('
+                            | '（'
+                    )
+            }
+        }
+    })
+}
+
+fn is_entity_profile_exempt_in_skill_book(
+    entry: &WorldEntry,
     cleaned_comment_lower: &str,
     content_lower: &str,
 ) -> bool {
-    contains_any_cue(cleaned_comment_lower, EXPLICIT_ENTITY_PROFILE_HEADER_CUES)
-        || content_lower
-            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}')
-            .starts_with("<character_information")
+    if contains_any_cue(cleaned_comment_lower, EXPLICIT_ENTITY_PROFILE_HEADER_CUES) {
+        return true;
+    }
+    if contains_any_cue(cleaned_comment_lower, STRONG_SKILL_COMMENT_CUES) {
+        return false;
+    }
+    if has_explicit_entity_profile_header(cleaned_comment_lower, content_lower) {
+        return true;
+    }
+    if !looks_like_entity_profile(cleaned_comment_lower, content_lower) {
+        return false;
+    }
+    if contains_any_cue(cleaned_comment_lower, SKILL_COMMENT_CUES)
+        || contains_any_cue(cleaned_comment_lower, QUALIFIED_SKILL_COMMENT_CUES)
+    {
+        return false;
+    }
+    let (imp_lines, imp_cues) = count_imperative_directive_lines(content_lower);
+    let mech_signals = structured_mechanics_signal_count(&entry.content, content_lower);
+    let content_skill_hits = count_matching_cues(content_lower, SKILL_CONTENT_CUES);
+    content_skill_hits == 0 && imp_lines < 2 && imp_cues < 2 && mech_signals < 2
 }
 
 fn looks_like_entity_profile(cleaned_comment_lower: &str, content_lower: &str) -> bool {
     if has_explicit_entity_profile_header(cleaned_comment_lower, content_lower)
         || contains_any_cue(cleaned_comment_lower, ENTITY_PROFILE_CUES)
     {
+        return true;
+    }
+    if has_structured_entity_profile_kv_header(content_lower) {
         return true;
     }
     let mut hits = count_matching_cues(content_lower, ENTITY_PROFILE_CUES);
@@ -1112,13 +1778,511 @@ fn looks_like_entity_profile(cleaned_comment_lower: &str, content_lower: &str) -
     hits >= 2
 }
 
+/// Detects domain-agnostic structured entity profile headers in the opening lines of `content_lower`
+/// (e.g. `姓名: ...`, `种族: ...`, `阵营: ...`, `武器: ...`, or inline `【代号】...｜【阵营归属】...`).
+fn has_structured_entity_profile_kv_header(content_lower: &str) -> bool {
+    let mut slot_mask = 0u16;
+    let mut inspected_lines = 0usize;
+
+    for raw_line in content_lower.lines() {
+        let trimmed = raw_line
+            .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}')
+            .trim_start_matches(['-', '*', '•', '·', ' ']);
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('<') {
+            continue;
+        }
+        inspected_lines += 1;
+        if inspected_lines > 12 {
+            break;
+        }
+
+        for segment in trimmed.split(['｜', '|']) {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            if let Some((label, value)) = split_profile_kv_segment(seg)
+                && !value.is_empty()
+                && label.chars().count() <= 14
+                && let Some(slot_bit) = entity_profile_kv_slot_bit(label)
+            {
+                slot_mask |= slot_bit;
+            }
+        }
+        if slot_mask.count_ones() >= 3 {
+            return true;
+        }
+    }
+
+    slot_mask.count_ones() >= 3
+}
+
+fn split_profile_kv_segment(seg: &str) -> Option<(&str, &str)> {
+    if let Some(after_open) = seg.strip_prefix('【')
+        && let Some(close_idx) = after_open.find('】')
+    {
+        let label = after_open[..close_idx].trim();
+        let value = after_open[close_idx + '】'.len_utf8()..]
+            .trim()
+            .trim_start_matches([':', '：'])
+            .trim();
+        if !label.is_empty() {
+            return Some((label, value));
+        }
+    }
+    let sep_pos = seg.find(['：', ':'])?;
+    let sep_len = seg[sep_pos..].chars().next()?.len_utf8();
+    let label = seg[..sep_pos]
+        .trim()
+        .trim_matches(['[', ']', '【', '】', '*', '`']);
+    let value = seg[sep_pos + sep_len..].trim();
+    if label.is_empty() {
+        None
+    } else {
+        Some((label, value))
+    }
+}
+
+fn entity_profile_kv_slot_bit(label_lower: &str) -> Option<u16> {
+    if contains_any_cue(
+        label_lower,
+        &[
+            "姓名", "名字", "全名", "名称", "代号", "称号", "name", "codename", "alias",
+        ],
+    ) {
+        return Some(1 << 0);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "性别", "年龄", "种族", "物种", "身高", "体重", "体型", "出身", "gender", "age",
+            "race", "species", "height",
+        ],
+    ) {
+        return Some(1 << 1);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "阵营",
+            "势力",
+            "所属",
+            "归属",
+            "组织",
+            "faction",
+            "affiliation",
+            "organization",
+        ],
+    ) {
+        return Some(1 << 2);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "职业",
+            "定位",
+            "身份",
+            "职位",
+            "头衔",
+            "class",
+            "occupation",
+        ],
+    ) {
+        return Some(1 << 3);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "外貌",
+            "外观",
+            "相貌",
+            "容貌",
+            "发色",
+            "瞳色",
+            "appearance",
+            "looks",
+        ],
+    ) {
+        return Some(1 << 4);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "性格",
+            "性情",
+            "个性",
+            "习惯",
+            "喜好",
+            "personality",
+            "traits",
+        ],
+    ) {
+        return Some(1 << 5);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "服装",
+            "服饰",
+            "衣着",
+            "武器",
+            "装备",
+            "outfit",
+            "attire",
+            "weapon",
+            "equipment",
+        ],
+    ) {
+        return Some(1 << 6);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "背景",
+            "经历",
+            "履历",
+            "身世",
+            "backstory",
+            "background",
+            "biography",
+        ],
+    ) {
+        return Some(1 << 7);
+    }
+    if contains_any_cue(
+        label_lower,
+        &[
+            "语音",
+            "口癖",
+            "台词",
+            "人际关系",
+            "voice",
+            "dialogue",
+            "relationships",
+        ],
+    ) {
+        return Some(1 << 8);
+    }
+    None
+}
+
+/// Identifies compact blue-light (`constant == true`) behavioral turn constraints purely from
+/// structural and linguistic properties, independent of whether the entry comment carries a
+/// `[强调]` or other convention-specific title tag.
+pub fn is_compact_behavioral_turn_constraint(entry: &WorldEntry) -> bool {
+    if !entry.constant || entry.disabled {
+        return false;
+    }
+
+    let comment_ascii_lower = entry.comment.to_ascii_lowercase();
+    if comment_ascii_lower.contains("[mvu_update]")
+        || comment_ascii_lower.contains("[mvu_code]")
+        || comment_ascii_lower.contains("[initvar]")
+        || is_plugin_blob_entry(entry)
+        || entry.position == OUTLET_POSITION
+    {
+        return false;
+    }
+
+    let trimmed_content = entry
+        .content
+        .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
+    if trimmed_content.is_empty()
+        || is_pure_structural_wrapper_entry(&entry.content)
+        || detect_guarded_external_predicate(&entry.content).is_some()
+        || is_pure_ejs_controller(&entry.content)
+    {
+        return false;
+    }
+
+    if estimate_tokens_fast(trimmed_content) > COMPACT_TURN_CONSTRAINT_MAX_TOKENS {
+        return false;
+    }
+
+    let cleaned_comment = strip_acu_meta_comment(&entry.comment);
+    let cleaned_comment_lower = cleaned_comment.to_lowercase();
+    let content_lower = trimmed_content.to_lowercase();
+    let book_lower = entry.book_name.to_lowercase();
+
+    if has_explicit_declarative_lore_prefix(&cleaned_comment_lower)
+        || looks_like_entity_profile(&cleaned_comment_lower, &content_lower)
+    {
+        return false;
+    }
+
+    // Exclude sensory/NSFW craft modules so sensory packs never leak into turn_contract.
+    if contains_any_cue(&book_lower, SENSORY_OR_NSFW_BOOK_CUES)
+        || contains_any_cue(&cleaned_comment_lower, SENSORY_OR_NSFW_ENTRY_CUES)
+        || is_sensory_craft_directive_body(&content_lower)
+    {
+        return false;
+    }
+
+    // Exclude explicit prose-style charters so style guides (e.g. `文风规范：古韵叙事法16`)
+    // fall through to `prose_style` (`style_rule`) instead of being promoted to `turn_contract`.
+    if contains_any_cue(&cleaned_comment_lower, PROSE_STYLE_NON_CONTRACT_CUES)
+        || contains_any_cue(&book_lower, PROSE_STYLE_NON_CONTRACT_CUES)
+    {
+        return false;
+    }
+
+    // Exclude RPG numeric/dice/multi-section gameplay mechanics rule tables and mechanics books.
+    if has_structured_mechanics_pattern(&entry.content, &content_lower)
+        || contains_any_cue(&cleaned_comment_lower, MECHANICS_NON_CONTRACT_COMMENT_CUES)
+        || contains_any_cue(&book_lower, &["机制书"])
+        || contains_any_cue_word_aware(&content_lower, MECHANICS_DIRECT_BODY_CUES)
+        || has_multi_section_mechanics_structure(trimmed_content, &content_lower)
+    {
+        return false;
+    }
+
+    // Condition 1: Reply/output/narration/perspective/person/format/turn subject paired with
+    // deontic/mandatory modal cue.
+    if contains_any_cue_word_aware(&content_lower, TURN_CONSTRAINT_SUBJECT_CUES)
+        && contains_any_cue_word_aware(&content_lower, TURN_CONSTRAINT_MODAL_CUES)
+    {
+        return true;
+    }
+
+    // Condition 2: Multiple imperative directive lines without entity-profile, reference,
+    // or historical world-lore cues.
+    let (imp_lines, _imp_cues) = count_imperative_directive_lines(&content_lower);
+    if imp_lines >= 2
+        && !is_reference_knowledge_entry(&book_lower, &cleaned_comment_lower, &content_lower)
+        && !contains_any_cue(&cleaned_comment_lower, HISTORICAL_LORE_NARRATION_CUES)
+        && !contains_any_cue(&content_lower, HISTORICAL_LORE_NARRATION_CUES)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_sensory_craft_directive_body(content_lower: &str) -> bool {
+    let sensory_hits = count_matching_cues(content_lower, SENSORY_CONTENT_CUES);
+    if sensory_hits >= 2 {
+        return true;
+    }
+    sensory_hits >= 1 && contains_any_cue_word_aware(content_lower, SENSORY_DEPICT_VERBS)
+}
+
+fn has_multi_section_mechanics_structure(content: &str, content_lower: &str) -> bool {
+    let heading_count = content
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            t.starts_with("##") || (t.starts_with('【') && t.contains('】'))
+        })
+        .count();
+    heading_count >= 2 && structured_mechanics_signal_count(content, content_lower) >= 1
+}
+
+fn contains_any_cue_word_aware(haystack_lower: &str, cues: &[&str]) -> bool {
+    cues.iter()
+        .any(|cue| contains_cue_word_aware(haystack_lower, cue))
+}
+
+fn contains_cue_word_aware(haystack_lower: &str, cue: &str) -> bool {
+    if !cue.is_ascii() {
+        return haystack_lower.contains(cue);
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(cue) {
+        let pos = start + rel;
+        let end = pos + cue.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+pub(crate) fn is_entity_profile_entry(entry: &WorldEntry) -> bool {
+    let cleaned_comment_lower = strip_acu_meta_comment(&entry.comment).to_lowercase();
+    let content_lower = entry.content.to_lowercase();
+    looks_like_entity_profile(&cleaned_comment_lower, &content_lower)
+}
+
+/// Counts `(matching_lines, distinct_cues)` of domain-agnostic imperative rule directives
+/// (`必须`/`严禁`/`禁止`/`不得`/`每次`/`每楼`/`must`/`never`/`forbid`, etc.).
+pub(crate) fn count_imperative_directive_lines(content_lower: &str) -> (usize, usize) {
+    let mut matching_lines = 0usize;
+    for raw_line in content_lower.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() && contains_any_cue(trimmed, IMPERATIVE_DIRECTIVE_CUES) {
+            matching_lines += 1;
+        }
+    }
+    let distinct_cues = count_matching_cues(content_lower, IMPERATIVE_DIRECTIVE_CUES);
+    (matching_lines, distinct_cues)
+}
+
+/// Scores domain-agnostic structural mechanics patterns in `content`:
+/// dice notation (`1d20`, `1d100`, `2d6`), multi-line numeric/tier/level rows (`层级:`, `Lv.5`,
+/// `DC 15`, `AC 18`, `+20%`, `Tier 2`), conditional rule branches (`若...则...`, `On failure:`),
+/// and structured Markdown stat/rule tables.
+pub(crate) fn structured_mechanics_signal_count(content: &str, content_lower: &str) -> usize {
+    static DICE_RE: OnceLock<Regex> = OnceLock::new();
+    static STAT_TIER_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static CONDITIONAL_RULE_LINE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let dice_re = DICE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9_])\d{0,2}d(?:4|6|8|10|12|20|100)(?:$|[^a-z0-9_])")
+            .expect("valid static dice regex")
+    });
+    let stat_tier_re = STAT_TIER_LINE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:dc|ac|cr|hp|mp|sp|ap|san|xp|lv\.?)\s*[:=+\-]?\s*\d+|\b(?:tier|rank|stage|level|phase)\s*[:=\-]?\s*(?:\d+|[ivx]+|[sabcdef])\b|(?:层级|等级|等阶|阶级|阶段)\s*[:：]|[+\-]\s*\d+\s*(?:%|点|hp|mp|san|ap|伤害|修正|加成|惩罚|成功率)|第[一二三四五六七八九十\d]+[阶层重级])",
+        )
+        .expect("valid static stat_tier regex")
+    });
+    let cond_re = CONDITIONAL_RULE_LINE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:若|如果|当|每当).{1,48}(?:则|必须|触发|获得|扣除|损失|降低|提升|进入|判定|检定)|(?:成功|失败|大成功|大失败|暴击|触发条件|结算|惩罚|代价)\s*[:：]|\b(?:if|when|whenever|on\s+(?:a\s+)?(?:success|failure|hit|miss|crit|critical(?:\s+failure|\s+success)?|roll))\b.{0,48}(?:then|must|gain|lose|take|roll|check|suffer|trigger|:))",
+        )
+        .expect("valid static conditional rule regex")
+    });
+
+    let mut signals = 0usize;
+
+    let dice_hits = dice_re.find_iter(content).take(3).count();
+    if dice_hits >= 2 {
+        signals += 2;
+    } else if dice_hits == 1 {
+        signals += 1;
+    }
+
+    let mut stat_tier_lines = 0usize;
+    let mut cond_lines = 0usize;
+    let mut table_rows = 0usize;
+    let mut has_table_separator = false;
+
+    for raw_line in content_lower.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if stat_tier_re.is_match(trimmed) {
+            stat_tier_lines += 1;
+        }
+        if cond_re.is_match(trimmed) {
+            cond_lines += 1;
+        }
+        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 3 {
+            table_rows += 1;
+            if trimmed.contains("---") {
+                has_table_separator = true;
+            }
+        }
+    }
+
+    if stat_tier_lines >= 2 {
+        signals += 2;
+    } else if stat_tier_lines == 1 {
+        signals += 1;
+    }
+
+    if cond_lines >= 2 {
+        signals += 2;
+    } else if cond_lines == 1 {
+        signals += 1;
+    }
+
+    if table_rows >= 3
+        && has_table_separator
+        && (stat_tier_lines >= 1 || cond_lines >= 1 || dice_hits >= 1)
+    {
+        signals += 1;
+    }
+
+    signals
+}
+
+pub(crate) fn has_structured_mechanics_pattern(content: &str, content_lower: &str) -> bool {
+    structured_mechanics_signal_count(content, content_lower) >= 2
+}
+
+/// Returns `true` when `cleaned_comment_lower` starts with an explicit declarative lore/entity
+/// category prefix such as `[设定]:...`, `［世界观］：...`, `【武器】：...`, `[lore]: ...`,
+/// or a bare `tag:` / `tag：` prefix (optionally preceded by a numeric index like `01_`).
+pub(crate) fn has_explicit_declarative_lore_prefix(cleaned_comment_lower: &str) -> bool {
+    let trimmed =
+        cleaned_comment_lower.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let candidate = strip_optional_numeric_index_prefix(trimmed);
+
+    for (open, close) in [('[', ']'), ('［', '］'), ('【', '】')] {
+        if let Some(after_open) = candidate.strip_prefix(open)
+            && let Some(close_idx) = after_open.find(close)
+        {
+            let inside = after_open[..close_idx].trim();
+            return EXPLICIT_DECLARATIVE_LORE_PREFIX_TAGS.contains(&inside)
+                || matches_declarative_lore_tag_with_colon(inside);
+        }
+    }
+
+    matches_declarative_lore_tag_with_colon(candidate)
+}
+
+fn strip_optional_numeric_index_prefix(text: &str) -> &str {
+    let digit_end = text
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(text.len());
+    if digit_end == 0 {
+        return text;
+    }
+    let after_digits = &text[digit_end..];
+    if let Some(first) = after_digits.chars().next()
+        && (first.is_whitespace() || matches!(first, '_' | '-' | '.' | '、'))
+    {
+        return after_digits[first.len_utf8()..].trim_start();
+    }
+    text
+}
+
+fn matches_declarative_lore_tag_with_colon(text: &str) -> bool {
+    EXPLICIT_DECLARATIVE_LORE_PREFIX_TAGS.iter().any(|&tag| {
+        text.strip_prefix(tag).is_some_and(|rest| {
+            let rest_trimmed = rest.trim_start();
+            rest_trimmed.starts_with(':') || rest_trimmed.starts_with('：')
+        })
+    })
+}
+
+fn has_high_density_imperative_directives(
+    content_lower: &str,
+    imp_lines: usize,
+    imp_cues: usize,
+) -> bool {
+    if imp_lines < 3 || imp_cues < 3 {
+        return false;
+    }
+    let non_empty_lines = content_lower
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    non_empty_lines > 0 && imp_lines.saturating_mul(2) >= non_empty_lines
+}
+
 fn is_procedural_skill_entry(
+    entry: &WorldEntry,
     book_lower: &str,
     cleaned_comment_lower: &str,
     content_lower: &str,
 ) -> bool {
     if contains_any_cue(book_lower, SKILL_BOOK_CUES) {
-        return !has_explicit_entity_profile_header(cleaned_comment_lower, content_lower);
+        return !is_entity_profile_exempt_in_skill_book(
+            entry,
+            cleaned_comment_lower,
+            content_lower,
+        );
     }
 
     if looks_like_entity_profile(cleaned_comment_lower, content_lower) {
@@ -1132,7 +2296,54 @@ fn is_procedural_skill_entry(
         return true;
     }
 
-    count_matching_cues(content_lower, SKILL_CONTENT_CUES) >= 2
+    let (imp_lines, imp_cues) = count_imperative_directive_lines(content_lower);
+    let mech_signals = structured_mechanics_signal_count(&entry.content, content_lower);
+    let content_skill_hits = count_matching_cues(content_lower, SKILL_CONTENT_CUES);
+    let is_global_directive_meta = entry.constant || (!entry.selective && entry.keys.is_empty());
+    let has_selective_condition = entry.selective && !entry.secondary_keys.is_empty();
+
+    if has_explicit_declarative_lore_prefix(cleaned_comment_lower) {
+        // Explicit declarative lore entries (e.g. `[设定]:泰拉个体武器`) must not be promoted
+        // to ProceduralSkill merely because body prose happens to mention weak content cues like
+        // `"描写"` / `"文风"` or occasional in-universe constraints; only structured mechanics
+        // tables, qualified system/mechanics titles with rule signals, or high-density imperative
+        // directive blocks qualify.
+        if contains_any_cue(cleaned_comment_lower, QUALIFIED_SKILL_COMMENT_CUES)
+            && (mech_signals >= 1 || imp_lines >= 2 || imp_cues >= 2)
+        {
+            return true;
+        }
+        if mech_signals >= 2 {
+            return true;
+        }
+        return has_high_density_imperative_directives(content_lower, imp_lines, imp_cues);
+    }
+
+    if contains_any_cue(cleaned_comment_lower, QUALIFIED_SKILL_COMMENT_CUES)
+        && (content_skill_hits >= 1
+            || imp_cues >= 1
+            || mech_signals >= 1
+            || is_global_directive_meta
+            || has_selective_condition)
+    {
+        return true;
+    }
+
+    if mech_signals >= 2 {
+        return true;
+    }
+    if imp_lines >= 3 || (imp_lines >= 2 && imp_cues >= 2) || imp_cues >= 3 {
+        return true;
+    }
+    if (is_global_directive_meta || has_selective_condition)
+        && (imp_lines >= 2
+            || imp_cues >= 2
+            || (imp_cues >= 1 && (mech_signals >= 1 || content_skill_hits >= 1)))
+    {
+        return true;
+    }
+
+    content_skill_hits >= 2
 }
 
 fn is_reference_knowledge_entry(
@@ -1160,7 +2371,9 @@ fn contains_any_cue(haystack_lower: &str, cues: &[&str]) -> bool {
 }
 
 fn count_matching_cues(haystack_lower: &str, cues: &[&str]) -> usize {
-    cues.iter().filter(|&&cue| haystack_lower.contains(cue)).count()
+    cues.iter()
+        .filter(|&&cue| haystack_lower.contains(cue))
+        .count()
 }
 
 #[cfg(test)]
@@ -1221,8 +2434,10 @@ mod tests {
     #[test]
     fn detect_guarded_external_predicate_catches_sql_if_and_taverndb_blocks() {
         assert!(
-            detect_guarded_external_predicate(r#"<if sql="SELECT hp FROM party WHERE hp > 0">ok</if>"#)
-                .is_some()
+            detect_guarded_external_predicate(
+                r#"<if sql="SELECT hp FROM party WHERE hp > 0">ok</if>"#
+            )
+            .is_some()
         );
         assert!(
             detect_guarded_external_predicate(r#"<IF  SQL = 'SELECT 1'>secret</IF>"#).is_some()
@@ -1234,14 +2449,10 @@ mod tests {
             Some("guarded_sql_if_predicate".to_string())
         );
         assert_eq!(
-            detect_guarded_external_predicate(
-                r#"<IF cond = 'sql:SELECT 1 FROM flags'>分支</IF>"#
-            ),
+            detect_guarded_external_predicate(r#"<IF cond = 'sql:SELECT 1 FROM flags'>分支</IF>"#),
             Some("guarded_sql_if_predicate".to_string())
         );
-        assert!(
-            detect_guarded_external_predicate("<sql>SELECT * FROM inventory</sql>").is_some()
-        );
+        assert!(detect_guarded_external_predicate("<sql>SELECT * FROM inventory</sql>").is_some());
         assert!(
             detect_guarded_external_predicate("TavernDB.query('SELECT name FROM npcs')").is_some()
         );
@@ -1267,20 +2478,32 @@ mod tests {
         let mvu_code = sample_entry("[mvu_code] 初始化脚本", "<% setvar('hp', 100); %>");
         assert_eq!(
             detect_entry_role_and_audience(&mvu_code),
-            (EntrySemanticRole::Executable, EntryAudience::SystemOnly, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::SystemOnly,
+                None
+            )
         );
 
         let initvar = sample_entry("[initvar] 默认变量", "{}");
         assert_eq!(
             detect_entry_role_and_audience(&initvar),
-            (EntrySemanticRole::Executable, EntryAudience::SystemOnly, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::SystemOnly,
+                None
+            )
         );
 
         let acu_blob = sample_entry("__ACU_TEMPLATE_DATA__", r#"{"version":1}"#);
         assert!(is_plugin_blob_entry(&acu_blob));
         assert_eq!(
             detect_entry_role_and_audience(&acu_blob),
-            (EntrySemanticRole::Executable, EntryAudience::SystemOnly, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::SystemOnly,
+                None
+            )
         );
 
         let b64_payload = "A".repeat(1800);
@@ -1288,7 +2511,11 @@ mod tests {
         assert!(is_plugin_blob_entry(&b64_entry));
         assert_eq!(
             detect_entry_role_and_audience(&b64_entry),
-            (EntrySemanticRole::Executable, EntryAudience::SystemOnly, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::SystemOnly,
+                None
+            )
         );
 
         let mut disabled_asset = sample_entry("备用设定草稿", "这是一段暂未启用的草稿");
@@ -1315,7 +2542,11 @@ mod tests {
         outlet.position = 7;
         assert_eq!(
             detect_entry_role_and_audience(&outlet),
-            (EntrySemanticRole::Executable, EntryAudience::Foreground, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::Foreground,
+                None
+            )
         );
 
         let ejs_ctrl = sample_entry(
@@ -1324,10 +2555,17 @@ mod tests {
         );
         assert_eq!(
             detect_entry_role_and_audience(&ejs_ctrl),
-            (EntrySemanticRole::Executable, EntryAudience::Foreground, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::Foreground,
+                None
+            )
         );
 
-        let skill = sample_entry("叙事美学与反八股文风引擎", "避免模板化比喻，优先动作与细节。");
+        let skill = sample_entry(
+            "叙事美学与反八股文风引擎",
+            "避免模板化比喻，优先动作与细节。",
+        );
         assert_eq!(
             detect_entry_role_and_audience(&skill),
             (
@@ -1362,14 +2600,22 @@ mod tests {
         assert!(is_plugin_blob_entry(&taverndb_blob));
         assert_eq!(
             detect_entry_role_and_audience(&taverndb_blob),
-            (EntrySemanticRole::Executable, EntryAudience::SystemOnly, None)
+            (
+                EntrySemanticRole::Executable,
+                EntryAudience::SystemOnly,
+                None
+            )
         );
 
         // Rich character lore embedding a base64 icon should NOT be misclassified as a blob.
-        let rich_prose = "凯尔希是罗德岛医疗项目领头人，拥有极其渊博的泰拉历史与源石医学知识。".repeat(20);
+        let rich_prose =
+            "凯尔希是罗德岛医疗项目领头人，拥有极其渊博的泰拉历史与源石医学知识。".repeat(20);
         let mixed_b64 = sample_entry(
             "凯尔希",
-            &format!("{rich_prose}\n<!-- data:image/png;base64,{} -->", "B".repeat(1600)),
+            &format!(
+                "{rich_prose}\n<!-- data:image/png;base64,{} -->",
+                "B".repeat(1600)
+            ),
         );
         assert!(!is_plugin_blob_entry(&mixed_b64));
 
@@ -1491,8 +2737,9 @@ mod tests {
 
     #[test]
     fn real_world_nsfw_sensory_books_and_acu_story_entries_classify_accurately() {
-        // 1. Global NSFW / sensual-craft packs classify as ProceduralSkill (even if name includes `辞典`).
-        let mut nsfw_entry = sample_entry("人外做爱特化", "注重触感、体温与呼吸节奏的细致刻画。");
+        // 1. Generic NSFW / sensory-craft packs classify as ProceduralSkill (even if name includes `辞典`).
+        let mut nsfw_entry =
+            sample_entry("异种亲密感官描写", "注重触感、体温与呼吸节奏的细致刻画。");
         nsfw_entry.book_name = "人外nsfw".to_string();
         assert_eq!(
             detect_entry_role_and_audience(&nsfw_entry),
@@ -1503,8 +2750,9 @@ mod tests {
             )
         );
 
-        let mut adult_dict = sample_entry("常见体位与细节词库", "提供感官互动时的动词与部位细节参考。");
-        adult_dict.book_name = "涅普色色辞典0.1测试版 (3)".to_string();
+        let mut adult_dict =
+            sample_entry("感官细节词库", "提供亲密互动时的动作与五感细节描写参考。");
+        adult_dict.book_name = "通用情色感官辞典v1.0".to_string();
         assert_eq!(
             detect_entry_role_and_audience(&adult_dict),
             (
@@ -1586,8 +2834,8 @@ mod tests {
             ),
             (
                 "都市物语",
-                "事件演出手册",
-                "主线冲突需按起承转合三幕结构展开并在文末给出三个行动选项。",
+                "回合行动选项",
+                "每次回复必须在文末给出三个行动选项，严禁替玩家决定台词。",
             ),
         ] {
             let mut entry = sample_entry(comment, content);
@@ -1603,22 +2851,22 @@ mod tests {
             );
         }
 
-        // 2. RPG / gameplay mechanics entries classify as ProceduralSkill.
+        // 2. RPG / gameplay mechanics entries classify as ProceduralSkill via generic cues & structure.
         for (book, comment, content) in [
             (
                 "魔龙物语",
-                "【魔龙·属性学说】",
-                "火、水、风、土四大元素属性存在克制循环，高阶法术需消耗双倍魔力。",
+                "【魔龙·属性克制规则】",
+                "火、水、风、土四大元素属性存在克制循环：\n- 若顺属性施法：伤害 +25%。\n- 若逆属性施法：消耗双倍魔力且必须进行反噬判定。",
             ),
             (
                 "魔龙物语",
-                "[设定]:战力分级标准",
-                "战力自一阶至九阶逐级递增，跨两阶交战默认压制先手判定。",
+                "[设定]:能力分级标准",
+                "能力自第1阶至第9阶逐级递增，跨两阶交战默认压制先手判定。",
             ),
             (
                 "玄渊界",
-                "世界观/修炼体系",
-                "炼气、筑基、金丹、元婴四境需逐层突破，每境对应独立功法上限。",
+                "世界观/灵能体系",
+                "层级: 第1重 淬体 (Lv.1)\n层级: 第2重 引气 (Lv.2)\n每重对应独立上限，越级施展必须通过反噬检定。",
             ),
             (
                 "魔龙物语",
@@ -1674,10 +2922,13 @@ mod tests {
 
         // 1. Explicit entity profile headers & topic-noun titles on entity profiles stay DeclarativeEntity.
         for (comment, content) in [
-            ("人物档案：某角色的修炼体系与战力分级", profile_body),
-            ("林清霜的修炼体系与战力分级", profile_body),
+            ("人物档案：某角色的能量体系与实力分级", profile_body),
+            ("林清霜的能量体系与实力分级", profile_body),
             ("[角色]:某角色（含状态栏说明）", profile_body),
-            ("Character Profile: Status Bar & Turn Contract Notes", profile_body),
+            (
+                "Character Profile: Status Bar & Turn Contract Notes",
+                profile_body,
+            ),
         ] {
             let entry = sample_entry(comment, content);
             assert_eq!(
@@ -1695,18 +2946,18 @@ mod tests {
         for (book, comment, content) in [
             (
                 "魔龙物语",
-                "【魔龙·属性学说】",
-                "火、水、风、土四大元素属性存在克制循环，高阶法术需消耗双倍魔力。",
+                "【魔龙·属性判定规则】",
+                "火、水、风、土四大元素属性存在克制循环，逆属性施法必须消耗双倍魔力。",
             ),
             (
                 "魔龙物语",
-                "[设定]:战力分级标准",
-                "战力自一阶至九阶逐级递增，跨两阶交战默认压制先手判定。",
+                "[设定]:能力分级标准",
+                "能力自第1阶至第9阶逐级递增，跨两阶交战默认压制先手判定。",
             ),
             (
                 "玄渊界",
-                "世界观/修炼体系",
-                "炼气、筑基、金丹、元婴四境需逐层突破，每境对应独立功法上限。",
+                "世界观/灵能体系",
+                "层级: 第1重\n层级: 第2重\n每重需逐层突破并匹配对应上限。",
             ),
             (
                 "明日方舟v0.3",
@@ -1749,15 +3000,15 @@ mod tests {
         // Regex literals remain completely untouched even if containing Chinese separators.
         assert_eq!(split_compound_world_key("/foo/i"), vec!["/foo/i"]);
         assert_eq!(
-            split_compound_world_key(" /触手，乳头|束缚/gi "),
-            vec!["/触手，乳头|束缚/gi"]
+            split_compound_world_key(" /烈焰，寒冰|雷霆/gi "),
+            vec!["/烈焰，寒冰|雷霆/gi"]
         );
 
         // Full-width/Chinese compound key separators split cleanly and drop empty segments.
-        assert_eq!(split_compound_world_key("触手，乳头"), vec!["触手", "乳头"]);
+        assert_eq!(split_compound_world_key("烈焰，寒冰"), vec!["烈焰", "寒冰"]);
         assert_eq!(
-            split_compound_world_key(" 触手 ， 乳头 、 束缚 ； 催眠 ， "),
-            vec!["触手", "乳头", "束缚", "催眠"]
+            split_compound_world_key(" 烈焰 ， 寒冰 、 雷霆 ； 暗影 ， "),
+            vec!["烈焰", "寒冰", "雷霆", "暗影"]
         );
     }
 
@@ -1829,14 +3080,14 @@ mod tests {
     fn skill_book_entries_mentioning_entity_words_stay_procedural_skill_unless_explicit_profile() {
         for (book, comment, content) in [
             (
-                "X-性癖大世界2.1",
-                "K128 - 屌打屁股",
-                "围绕对象的外貌羞红、服装凌乱、性格屈服与人际关系压迫展开细致描写。",
+                "通用感官描写引擎",
+                "近景氛围特写模板",
+                "围绕对象的外貌光影、服装材质、性格反应与人际关系张力展开细致描写。",
             ),
             (
-                "_极品调教大世界书_十二卷版",
-                "女仆劳动的多重束缚",
-                "身穿繁复女仆服装，外貌仪态与性格在长时间家务束缚中逐步顺从，并削弱原有社交人际关系。",
+                "成人情色NSFW描写包",
+                "室内光影与触觉节奏",
+                "通过服装褶皱、外貌神态与性格反应在静谧空间中层层递进氛围描写。",
             ),
         ] {
             let mut entry = sample_entry(comment, content);
@@ -1855,12 +3106,12 @@ mod tests {
         // Explicit entity profile headers remain DeclarativeEntity even inside a skill-named book.
         for (book, comment, content) in [
             (
-                "X-性癖大世界2.1",
+                "通用感官描写引擎",
                 "[角色]:阿米娅",
                 "外貌：棕色长发与兔耳。\n性格：温和坚韧。\n服装：罗德岛黑色外套。",
             ),
             (
-                "_极品调教大世界书_十二卷版",
+                "成人情色NSFW描写包",
                 "沧溟-苍蓝舰装档案",
                 "外貌：银蓝长发。\n性格：冷静沉稳。\n服装：深蓝礼装与披风。",
             ),
@@ -1877,5 +3128,632 @@ mod tests {
                 "explicit entity profile `{book}/{comment}` must stay DeclarativeEntity"
             );
         }
+    }
+
+    #[test]
+    fn compute_entry_compile_fingerprint_tracks_metadata_and_content_without_updated_at_change() {
+        use crate::models::world_info::{SelectiveLogic, WorldEntryCharacterFilter};
+
+        let mut base = sample_entry("银门", "位于神殿北侧的古老银门。");
+        base.keys = vec!["银门".into()];
+        base.secondary_keys = vec!["钥匙".into()];
+        base.inclusion_group = "grp".into();
+        base.updated_at_ms = 1_000;
+
+        let fp_base = compute_entry_compile_fingerprint(&base);
+        assert_eq!(fp_base.len(), 64);
+
+        // Changing `updated_at_ms` alone does not change compilation input fingerprint.
+        let mut only_timestamp = base.clone();
+        only_timestamp.updated_at_ms = 9_999;
+        assert_eq!(compute_entry_compile_fingerprint(&only_timestamp), fp_base);
+
+        // Modifying `comment` changes fingerprint with identical `updated_at_ms` and `content`.
+        let mut comment_changed = base.clone();
+        comment_changed.comment = "银门·修改后".into();
+        assert_ne!(compute_entry_compile_fingerprint(&comment_changed), fp_base);
+
+        // Modifying `keys` changes fingerprint with identical `updated_at_ms` and `content`.
+        let mut keys_changed = base.clone();
+        keys_changed.keys = vec!["银门".into(), "北门".into()];
+        assert_ne!(compute_entry_compile_fingerprint(&keys_changed), fp_base);
+
+        // Clearing `inclusion_group` from `"grp"` to `""` changes fingerprint.
+        let mut group_cleared = base.clone();
+        group_cleared.inclusion_group.clear();
+        assert_ne!(compute_entry_compile_fingerprint(&group_cleared), fp_base);
+
+        // Modifying selective / selective_logic / constant / disabled / character_filter changes fingerprint.
+        let mut selective_changed = base.clone();
+        selective_changed.selective = false;
+        assert_ne!(
+            compute_entry_compile_fingerprint(&selective_changed),
+            fp_base
+        );
+
+        let mut logic_changed = base.clone();
+        logic_changed.selective_logic = SelectiveLogic::AndAll;
+        assert_ne!(compute_entry_compile_fingerprint(&logic_changed), fp_base);
+
+        let mut constant_changed = base.clone();
+        constant_changed.constant = true;
+        assert_ne!(
+            compute_entry_compile_fingerprint(&constant_changed),
+            fp_base
+        );
+
+        let mut disabled_changed = base.clone();
+        disabled_changed.disabled = true;
+        assert_ne!(
+            compute_entry_compile_fingerprint(&disabled_changed),
+            fp_base
+        );
+
+        let mut filter_changed = base.clone();
+        filter_changed.character_filter = Some(WorldEntryCharacterFilter {
+            is_exclude: false,
+            names: vec!["阿米娅".into()],
+            tags: vec!["罗德岛".into()],
+        });
+        assert_ne!(compute_entry_compile_fingerprint(&filter_changed), fp_base);
+
+        // Updating `content` while keeping a stale `content_sha256` MUST still change fingerprint.
+        let mut stale_sha = base.clone();
+        stale_sha.content = "内容已被直接篡改，但缓存的 content_sha256 未刷新。".into();
+        assert_eq!(stale_sha.content_sha256, base.content_sha256);
+        assert_ne!(compute_entry_compile_fingerprint(&stale_sha), fp_base);
+
+        // Length-prefixed framing prevents boundary collisions across adjacent fields / slice elements.
+        let mut split_a = base.clone();
+        split_a.keys = vec!["ab".into(), "c".into()];
+        let mut split_b = base.clone();
+        split_b.keys = vec!["a".into(), "bc".into()];
+        assert_ne!(
+            compute_entry_compile_fingerprint(&split_a),
+            compute_entry_compile_fingerprint(&split_b)
+        );
+    }
+
+    #[test]
+    fn has_dynamic_ejs_logic_distinguishes_comments_whitespace_and_executable_tags() {
+        assert!(!has_dynamic_ejs_logic("普通世界观设定文本，无模板标签。"));
+        assert!(!has_dynamic_ejs_logic(
+            "<%# 纯注释：if (getvar('x')) { %>静态正文"
+        ));
+        assert!(!has_dynamic_ejs_logic("<%   \n\t  %>静态正文"));
+        assert!(!has_dynamic_ejs_logic("未闭合的 <% if (x) 文本"));
+
+        assert!(has_dynamic_ejs_logic(
+            "当前好感：<%= getvar('affection') %>"
+        ));
+        assert!(has_dynamic_ejs_logic("名称：<%- name -%>"));
+        assert!(has_dynamic_ejs_logic(
+            "<% if (getvar('door_open')) { %>开<% } else { %>关<% } %>"
+        ));
+        assert!(has_dynamic_ejs_logic("<% setvar('visited', true); %>"));
+        assert!(has_dynamic_ejs_logic("<%# 注释 %><%= trust %>"));
+    }
+
+    #[test]
+    fn mixed_rulebook_entity_profiles_stay_declarative_entity() {
+        // Explicit body profile header inside a rulebook-named book stays DeclarativeEntity.
+        let mut amiya_in_rulebook = sample_entry(
+            "阿米娅",
+            "人物档案：阿米娅是罗德岛公开领袖，外貌为棕发兔耳，性格温和坚定地同行。",
+        );
+        amiya_in_rulebook.book_name = "错槽规则书".to_string();
+        assert_eq!(
+            detect_entry_role_and_audience(&amiya_in_rulebook),
+            (
+                EntrySemanticRole::DeclarativeEntity,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+
+        // Profile-like character sheet without explicit header or skill cues in a rulebook stays DeclarativeEntity.
+        let mut plain_profile_in_rulebook = sample_entry(
+            "拉菲",
+            "外貌：银白色长发与兔耳发饰。\n性格：慵懒嗜睡但战斗冷静。\n服装：红白水手服与披风。",
+        );
+        plain_profile_in_rulebook.book_name = "混合规则书".to_string();
+        assert_eq!(
+            detect_entry_role_and_audience(&plain_profile_in_rulebook),
+            (
+                EntrySemanticRole::DeclarativeEntity,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+
+        // Entry with a strong skill title in a rulebook remains ProceduralSkill even if body mentions profile cues.
+        let mut strong_skill_in_rulebook = sample_entry(
+            "感官描写规范",
+            "人物档案：示范模板。描写外貌、性格与服装时需结合五感细节。",
+        );
+        strong_skill_in_rulebook.book_name = "错槽规则书".to_string();
+        assert_eq!(
+            detect_entry_role_and_audience(&strong_skill_in_rulebook),
+            (
+                EntrySemanticRole::ProceduralSkill,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn generic_everyday_term_distinguishes_common_words_from_domain_terms() {
+        // Empty, whitespace, and single-char terms.
+        for trivial in ["", "   ", "鞋", "a", "A"] {
+            assert!(
+                is_generic_everyday_term(trivial),
+                "expected trivial term `{trivial}` to be generic"
+            );
+        }
+
+        // High-frequency everyday Chinese & English words (including case/whitespace normalization).
+        for everyday in [
+            "冷雨", "脱下", "穿好", "鞋子", "皮鞋", "袜子", "光脚", "手套", "围巾", "外套", "衣服",
+            "裙子", "裤子", "头发", "手指", "皮肤", "呼吸", "眼神", "脚步", "声音", "光线", "空气",
+            "味道", "温度", "天气", "下雨", "窗外", "会议", "机械", "shoes", "  Shoes ", "socks",
+            "clothes", "gloves", "hair", "hand", "eyes", "voice", "breath",
+        ] {
+            assert!(
+                is_generic_everyday_term(everyday),
+                "expected everyday term `{everyday}` to be generic"
+            );
+        }
+
+        // 3-char CJK words composed of a single-char modifier prefix + 2-char everyday word.
+        for modified in ["旧皮鞋", "新外套", "湿鞋子", "黑手套", "破袜子", "脏衣服"]
+        {
+            assert!(
+                is_generic_everyday_term(modified),
+                "expected modified everyday term `{modified}` to be generic"
+            );
+        }
+
+        // Compound domain terms & specific non-everyday concepts must strictly return false.
+        for specific in [
+            "半指手套",
+            "触手",
+            "鞋交",
+            "克苏鲁",
+            "深潜者",
+            "密斯卡托尼克",
+            "eldritch",
+            "阿米娅",
+            "罗德岛",
+        ] {
+            assert!(
+                !is_generic_everyday_term(specific),
+                "expected specific domain term `{specific}` to NOT be generic"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_declarative_lore_prefix_helper_handles_brackets_colons_and_non_lore_tags() {
+        for matched in [
+            "[设定]:泰拉个体武器",
+            "[设定]：泰拉个体武器",
+            "[设定] 泰拉个体武器",
+            "［设定］：泰拉个体武器",
+            "【世界观】：泰拉地理",
+            "【设定：泰拉个体武器】",
+            "[角色]:阿米娅",
+            "[人物]:博士",
+            "[干员]:凯尔希",
+            "[组织]:罗德岛",
+            "[势力]:企鹅物流",
+            "[阵营]:乌萨斯",
+            "[地点]:龙门",
+            "[地区]:卡西米尔",
+            "[城市]:切尔诺伯格",
+            "[历史]:泰拉历法",
+            "[物品]:源石锭",
+            "[武器]:制式弩",
+            "[装备]:战术护甲",
+            "[载具]:移动城市",
+            "[种族]:萨科塔",
+            "[生物]:源石虫",
+            "[lore]: terra weapons",
+            "[world]：terra",
+            "[character]: amiya",
+            "[faction]: rhodes island",
+            "[location]: lungmen",
+            "[item]: originium",
+            "设定:泰拉个体武器",
+            "世界观：泰拉地理",
+            "lore: terra weapons",
+            "01_[设定]:泰拉个体武器",
+        ] {
+            assert!(
+                has_explicit_declarative_lore_prefix(matched),
+                "expected declarative lore prefix for `{matched}`"
+            );
+        }
+
+        for non_matched in [
+            "",
+            "   ",
+            "[强调]:防全知",
+            "[mvu_update] 状态更新",
+            "【魔龙·状态栏】",
+            "[规则]:战斗规则",
+            "[设定集]:泰拉",
+            "设定集：泰拉",
+            "泰拉个体武器",
+            "世界观文风规范",
+        ] {
+            assert!(
+                !has_explicit_declarative_lore_prefix(non_matched),
+                "expected non-declarative prefix for `{non_matched}`"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_declarative_lore_entries_stay_declarative_without_breaking_mechanics_tables() {
+        // 1. Declarative lore entry whose intro casually says "请参考以下条目来描写..."
+        //    and whose body mentions occasional in-universe constraints/mechanisms must remain
+        //    DeclarativeEntity (never misclassified as ProceduralSkill / skill:prose_style).
+        let weapon_lore = "本条目总结了在明日方舟世界观下个体使用的常见武器种类，请参考以下条目来描写明日方舟世界观下不同个体所持有的武器。\n\
+            一、冷兵器：刀剑枪戟与重装盾牌在泰拉各国广泛使用，常以源石工艺强化。\n\
+            二、弓弩：受制于铳械造价与管制，各国常规部队多配备复合弓与机械弩，激发机制稳定。\n\
+            三、铳械：拉特兰特有远程武器，使用前必须具备源石技艺适应性，拉特兰法律禁止非萨科塔私自仿制。\n\
+            四、施术单元：术师借助法杖、短杖或便携法阵稳定施展源石技艺，其核心类似微型源石引擎。\n\
+            五、日常佩戴：雇佣兵与信使往往兼备近战匕首与便携弩具，文风上按人物出身自然呈现即可。";
+
+        for (comment, constant) in [
+            ("[设定]:泰拉个体武器", false),
+            ("[设定]:泰拉个体武器", true),
+            ("【设定】：泰拉个体武器", false),
+            ("［武器］：泰拉个体武器", true),
+            ("[lore]: terra individual weapons", true),
+        ] {
+            let mut entry = sample_entry(comment, weapon_lore);
+            entry.book_name = "明日方舟v0.3".to_string();
+            entry.constant = constant;
+            assert_eq!(
+                detect_entry_role_and_audience(&entry),
+                (
+                    EntrySemanticRole::DeclarativeEntity,
+                    EntryAudience::Foreground,
+                    None
+                ),
+                "declarative lore `{comment}` (constant={constant}) must remain DeclarativeEntity"
+            );
+        }
+
+        // Qualified title cue (`系统`) on pure descriptive lore must not misfire on `"描写"` alone.
+        let mut orbital_lore = sample_entry(
+            "[设定]:轨道防御系统",
+            "本条目介绍帝国环绕行星部署的防御阵列，请参考以下条目来描写其外观与部署位置。",
+        );
+        orbital_lore.constant = true;
+        assert_eq!(
+            detect_entry_role_and_audience(&orbital_lore),
+            (
+                EntrySemanticRole::DeclarativeEntity,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+
+        // 2. Power tier / mechanics tables with `[设定]:` prefix MUST remain ProceduralSkill.
+        let power_tier_table = "层级：0 凡人：普通平民与未受训练者。\n\
+            层级：1 精锐干员：具备专业战术素养或源石技艺的常规战力。\n\
+            层级：2 高阶强者：可独自影响局部战局的顶尖作战单位。";
+
+        for (comment, content) in [
+            ("[设定]:战力分级标准", power_tier_table),
+            ("[设定]:战力标准", power_tier_table),
+            (
+                "[设定]:战斗系统规则",
+                "双方按敏捷先后行动，若闪避失败则承受全额伤害。",
+            ),
+            (
+                "[设定]:魔法系统",
+                "每次施法消耗魔力；若魔力归零则强制触发枯竭判定。",
+            ),
+            (
+                "[设定]:补充约束",
+                "1. 每楼必须保持时间线与空间位置连续。\n2. 严禁替用户做出行动或对话决策。\n3. 不得在未铺垫情况下泄露幕后秘密。\n4. 务必在文末保留当前位置线索。",
+            ),
+        ] {
+            let mut entry = sample_entry(comment, content);
+            entry.book_name = "明日方舟v0.3".to_string();
+            assert_eq!(
+                detect_entry_role_and_audience(&entry),
+                (
+                    EntrySemanticRole::ProceduralSkill,
+                    EntryAudience::Foreground,
+                    None
+                ),
+                "mechanics/rule entry `{comment}` must stay ProceduralSkill"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_fingerprint_is_header_isomorphic_between_stub_and_full_entry() {
+        use crate::models::world_info::distill::refresh_entry_derived_fields;
+
+        let mut full = sample_entry(
+            "银门守则 @@policy:mandatory",
+            "每次回复必须以【银门】开头。",
+        );
+        full.keys = vec!["银门".into(), "守则".into()];
+        full.secondary_keys = vec!["神殿".into()];
+        full.decorators = vec!["@@activate".into(), "@@policy:mandatory".into()];
+        full.constant = true;
+        full.inclusion_group = "grp_a".into();
+        full.extra_raw_json = r#"{"uid":1,"comment":"银门守则"}"#.to_string();
+        refresh_entry_derived_fields(&mut full, false);
+
+        // Simulate `WorldEntryHeader::to_matcher_stub()`: empty `content`/`extra_raw_json`/L0/L1,
+        // preserving `content_sha256` and all header fields.
+        let mut stub = full.clone();
+        stub.id = None;
+        stub.content.clear();
+        stub.l0_line.clear();
+        stub.l1_card.clear();
+        stub.l1_content_sha256.clear();
+        stub.keys_text.clear();
+        stub.extra_raw_json.clear();
+
+        assert_eq!(
+            compute_entry_compile_fingerprint(&stub),
+            compute_entry_compile_fingerprint(&full),
+            "header stub with persisted content_sha256 must match full entry fingerprint byte-for-byte"
+        );
+
+        // Adding `world_compiler_policy` inside `extra_raw_json` changes the fingerprint only when present.
+        let mut with_extra_policy = full.clone();
+        with_extra_policy.extra_raw_json =
+            r#"{"uid":1,"world_compiler_policy":"mechanics"}"#.to_string();
+        assert_ne!(
+            compute_entry_compile_fingerprint(&with_extra_policy),
+            compute_entry_compile_fingerprint(&full)
+        );
+    }
+
+    #[test]
+    fn parse_explicit_execution_policy_supports_decorators_comment_and_extra_raw_json() {
+        // 1. Decorator takes highest precedence (case-insensitive + aliases).
+        let mut dec_entry = sample_entry("普通条目标题 @@policy:background", "正文");
+        dec_entry.decorators = vec!["@@POLICY:Mandatory".into()];
+        dec_entry.extra_raw_json = r#"{"world_compiler_policy":"asset"}"#.to_string();
+        assert_eq!(
+            parse_explicit_execution_policy(&dec_entry),
+            Some(EntryExecutionPolicy::MandatoryConstraint)
+        );
+
+        // 2. Comment directive fallback.
+        for (comment, expected) in [
+            (
+                "旁白规则 @@policy:mandatory",
+                EntryExecutionPolicy::MandatoryConstraint,
+            ),
+            (
+                "背景设定 @@POLICY:Background_Lore",
+                EntryExecutionPolicy::BackgroundLore,
+            ),
+            (
+                "文风示范 [@@policy:style]",
+                EntryExecutionPolicy::StyleExample,
+            ),
+            (
+                "检定表 @@policy:mechanics",
+                EntryExecutionPolicy::MechanicsRule,
+            ),
+            (
+                "备用素材 @@policy:asset",
+                EntryExecutionPolicy::AssetLibrary,
+            ),
+            ("动态规则 @@policy:state", EntryExecutionPolicy::StateRule),
+            ("直触条目 @@policy:direct", EntryExecutionPolicy::DirectLore),
+        ] {
+            let entry = sample_entry(comment, "正文内容");
+            assert_eq!(
+                parse_explicit_execution_policy(&entry),
+                Some(expected),
+                "comment `{comment}` should parse to {expected:?}"
+            );
+        }
+
+        // 3. `extra_raw_json` snake_case & camelCase & nested `extensions`.
+        let mut raw_snake = sample_entry("标题", "正文");
+        raw_snake.extra_raw_json =
+            r#"{"world_compiler_policy":"mandatory_constraint"}"#.to_string();
+        assert_eq!(
+            parse_explicit_execution_policy(&raw_snake),
+            Some(EntryExecutionPolicy::MandatoryConstraint)
+        );
+
+        let mut raw_camel = sample_entry("标题", "正文");
+        raw_camel.extra_raw_json = r#"{"worldCompilerPolicy":"style"}"#.to_string();
+        assert_eq!(
+            parse_explicit_execution_policy(&raw_camel),
+            Some(EntryExecutionPolicy::StyleExample)
+        );
+
+        let mut raw_ext = sample_entry("标题", "正文");
+        raw_ext.extra_raw_json =
+            r#"{"extensions":{"worldCompilerPolicy":"mechanics"}}"#.to_string();
+        assert_eq!(
+            parse_explicit_execution_policy(&raw_ext),
+            Some(EntryExecutionPolicy::MechanicsRule)
+        );
+
+        // 4. Unknown or absent policy yields None.
+        let mut none_entry = sample_entry("普通条目 @@policy:invalid", "正文");
+        none_entry.extra_raw_json = r#"{"world_compiler_policy":"not_a_policy"}"#.to_string();
+        assert_eq!(parse_explicit_execution_policy(&none_entry), None);
+    }
+
+    #[test]
+    fn compact_behavioral_turn_constraint_detects_titleless_rules_without_false_positives() {
+        let make_blue = |book: &str, comment: &str, content: &str| {
+            let mut e = sample_entry(comment, content);
+            e.book_name = book.to_string();
+            e.constant = true;
+            e
+        };
+
+        // Positive cases: title-independent functional blue-light turn constraints.
+        for (book, comment, content) in [
+            (
+                "通用旅行书",
+                "旁白规则",
+                "每次回复必须以【旅行日志】开头，并使用第二人称。",
+            ),
+            (
+                "通用旅行书",
+                "",
+                "每轮回答结尾必须附带三项行动建议，严禁替玩家决定台词。",
+            ),
+            (
+                "Adventure Pack",
+                "Narrative Patch",
+                "Always write responses in second person and never speak for the user.",
+            ),
+            (
+                "通用旅行书",
+                "基础约束",
+                "1. 必须保持时间线与空间位置前后连续。\n2. 严禁未铺垫直接跨场景瞬移。",
+            ),
+        ] {
+            let entry = make_blue(book, comment, content);
+            assert!(
+                is_compact_behavioral_turn_constraint(&entry),
+                "expected compact behavioral turn constraint for `{book}/{comment}`"
+            );
+            assert_eq!(
+                detect_entry_role_and_audience(&entry),
+                (
+                    EntrySemanticRole::ProceduralSkill,
+                    EntryAudience::Foreground,
+                    None
+                )
+            );
+        }
+
+        // Non-constant entry must NOT qualify.
+        let mut green_only = make_blue(
+            "通用旅行书",
+            "旁白规则",
+            "每次回复必须以【旅行日志】开头，并使用第二人称。",
+        );
+        green_only.constant = false;
+        assert!(!is_compact_behavioral_turn_constraint(&green_only));
+
+        // Negative cases: ordinary blue-light facts, historical lore, declarative prefixes,
+        // sensory/NSFW packs, entity profiles, and RPG numeric tables MUST return false.
+        for (book, comment, content) in [
+            ("古老神殿", "银门", "银门开启的唯一口令是紫藤花。"),
+            (
+                "泰拉通史",
+                "卡兹戴尔历史",
+                "卡兹戴尔历史：千年以前萨卡兹先民在荒原建立高塔，世代传承血脉与古老律法。",
+            ),
+            (
+                "明日方舟v0.3",
+                "[设定]:泰拉个体武器",
+                "每次回复请参考本条目，拉特兰法律禁止非萨科塔私自仿制铳械。",
+            ),
+            (
+                "通用感官描写引擎",
+                "感官总纲",
+                "每次回复必须细致描写材质与气味，强化五感层次。",
+            ),
+            (
+                "人外nsfw",
+                "亲密描写总纲",
+                "每次输出必须细致描写材质、体温与气味变化。",
+            ),
+            (
+                "日常世界书",
+                "环境描写要求",
+                "每次回复必须细致描写材质与气味。",
+            ),
+            (
+                "剑湾规则书",
+                "战斗检定表",
+                "每次攻击必须掷 1d20 检定目标 AC 15，若命中则造成 +2 点伤害。",
+            ),
+            (
+                "冒险世界",
+                "艾拉拉",
+                "姓名：艾拉拉\n种族：高等精灵\n阵营：银月议会\n武器：星辉长弓\n台词必须保持优雅。",
+            ),
+            (
+                "叙事宪章",
+                "反八股文风",
+                "1. 必须避免模板化比喻。\n2. 严禁堆砌华丽辞藻。",
+            ),
+            (
+                "全局异界机制书",
+                "文风规范：古韵叙事法16",
+                "【文风规范·古韵叙事法16】所有对白与旁白必须使用半文言古风句式与骈散结合韵律。",
+            ),
+            (
+                "日常世界书",
+                "文风规范：古韵叙事法16",
+                "【文风规范·古韵叙事法16】所有对白与旁白必须使用半文言古风句式与骈散结合韵律。",
+            ),
+        ] {
+            let entry = make_blue(book, comment, content);
+            assert!(
+                !is_compact_behavioral_turn_constraint(&entry),
+                "negative case `{book}/{comment}` must NOT be misclassified as turn constraint"
+            );
+        }
+
+        // Prose-style guide stays ProceduralSkill so local_compiler routes it to `prose_style`.
+        let prose_guide = make_blue(
+            "全局异界机制书",
+            "文风规范：古韵叙事法16",
+            "【文风规范·古韵叙事法16】所有对白与旁白必须使用半文言古风句式与骈散结合韵律。",
+        );
+        assert_eq!(
+            detect_entry_role_and_audience(&prose_guide),
+            (
+                EntrySemanticRole::ProceduralSkill,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn structured_kv_entity_profiles_classify_without_fandom_hardcoding() {
+        let generic_rpg = sample_entry(
+            "艾拉拉",
+            "姓名：艾拉拉\n种族：高等精灵\n阵营：银月议会\n武器：星辉长弓\n擅长远距离狙击与星象占卜。",
+        );
+        assert_eq!(
+            detect_entry_role_and_audience(&generic_rpg),
+            (
+                EntrySemanticRole::DeclarativeEntity,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+
+        let inline_arknights = sample_entry(
+            "年",
+            "# 核心记录：年\n【代号】年｜【阵营归属】炎国·岁家｜【职业定位】重装\n【核心身份与外貌标签】红衣锻造师，龙角红瞳。",
+        );
+        assert_eq!(
+            detect_entry_role_and_audience(&inline_arknights),
+            (
+                EntrySemanticRole::DeclarativeEntity,
+                EntryAudience::Foreground,
+                None
+            )
+        );
     }
 }

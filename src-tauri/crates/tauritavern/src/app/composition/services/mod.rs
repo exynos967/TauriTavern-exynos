@@ -243,13 +243,19 @@ pub(super) async fn build(
     let world_info_engine_service = Arc::new(WorldInfoEngineService::new(
         repositories.world_info_repository.clone(),
         repositories.worldinfo_vector_repository.clone(),
-        embedding_service,
+        embedding_service.clone(),
         tokenization_service.clone(),
     ));
-    let world_compiler_service = Arc::new(WorldCompilerService::new(
-        repositories.world_info_repository.clone(),
-        repositories.world_compiler_repository.clone(),
-    ));
+    let world_compiler_service = Arc::new(
+        WorldCompilerService::new(
+            repositories.world_info_repository.clone(),
+            repositories.world_compiler_repository.clone(),
+        )
+        .with_vector_recall(
+            repositories.worldinfo_vector_repository.clone(),
+            embedding_service,
+        ),
+    );
     let regex_service = Arc::new(
         RegexService::new(
             repositories.settings_repository.clone(),
@@ -287,7 +293,8 @@ pub(super) async fn build(
             tokenization_service.clone(),
             llm_connection_service.clone(),
         )
-        .with_world_compiler(world_compiler_service.clone()),
+        .with_world_compiler(world_compiler_service.clone())
+        .with_world_compiler_chat_completion(chat_completion_service.clone()),
     );
     let compiled_turn_coordinator = Arc::new(CompiledTurnCoordinator::new(
         context_compiler_service.clone(),

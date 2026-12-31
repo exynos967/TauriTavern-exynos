@@ -405,21 +405,24 @@ impl ContextCompilerService {
         regex_scripts: &[RegexScript],
         context_limits: &ContextLimits,
         assembly: &mut PromptAssemblyState,
+        include_world_info: bool,
     ) -> Result<(), ApplicationError> {
         let mut tail_sections = Vec::<String>::new();
         let mut pending_piece_indices = Vec::<usize>::new();
 
-        let wi_pieces_before = assembly.pieces.len();
-        self.append_ephemeral_world_info_section(
-            world_info_session,
-            template_session,
-            regex_scripts,
-            context_limits,
-            assembly,
-            &mut tail_sections,
-        )
-        .await?;
-        pending_piece_indices.extend(wi_pieces_before..assembly.pieces.len());
+        if include_world_info {
+            let wi_pieces_before = assembly.pieces.len();
+            self.append_ephemeral_world_info_section(
+                world_info_session,
+                template_session,
+                regex_scripts,
+                context_limits,
+                assembly,
+                &mut tail_sections,
+            )
+            .await?;
+            pending_piece_indices.extend(wi_pieces_before..assembly.pieces.len());
+        }
 
         // Dynamic persisted `@INJECT` entries from branch state.
         let mut dynamic_injects: Vec<_> = effective_state

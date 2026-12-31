@@ -13,7 +13,80 @@ use serde::{Deserialize, Serialize};
 /// Version 4 adds compound Chinese key splitting, pure structural XML/HTML wrapper
 /// filtering, and structured rule metadata (`rule_name`/`rule_key`/`tags`) trigger intent
 /// extraction, automatically invalidating and recompiling stale v3 persisted IR.
-pub const WORLD_IR_VERSION: u32 = 4;
+/// Version 5 adds complete entry compilation fingerprinting (`input_fingerprint`), dynamic EJS
+/// runtime evaluation flags (`requires_runtime_eval`), and safe non-contradictory conditional
+/// EJS compaction, automatically invalidating and recompiling stale v4 persisted IR.
+/// Version 6 invalidates and recompiles stale v5 persisted IR so cached guarded-branch dynamic
+/// summaries from earlier compilations are cleanly regenerated without bumping SQLite schema.
+/// Version 7 removes hardcoded book/genre cues in favor of domain-agnostic structural
+/// classification and raises the long-entry split threshold to reduce over-fragmentation,
+/// automatically invalidating and recompiling stale v6 persisted IR without bumping SQLite schema.
+/// Version 8 invalidates and recompiles stale v7 persisted IR so book-level sensory propagation
+/// remaps all triple `unit_id`s cleanly to `:sensory_rule` units and eliminates any historical
+/// dangling triples without bumping SQLite schema.
+/// Version 9 upgrades compile fingerprinting to header-isomorphic v2, introduces `EntryExecutionPolicy`
+/// explicit overrides and derivation, removes card-circle hardcoded cues, and adds title-independent
+/// compact behavioral turn-constraint detection without bumping SQLite schema.
+pub const WORLD_IR_VERSION: u32 = 9;
+
+/// Persisted `CompiledUnit::domain_slot` marker for `DeclarativeEntity` entries compiled under an
+/// explicit [`EntryExecutionPolicy::DirectLore`] override (preserving SQLite schema v13).
+pub const DIRECT_LORE_DOMAIN_SLOT: &str = "entity:direct_lore";
+
+/// Execution policy governing how a compiled WorldInfo entry participates in planning and budget
+/// allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryExecutionPolicy {
+    /// Mandatory turn constraint pinned in `<mandatory_constraints>` and exempt from ordinary
+    /// relevance eviction.
+    MandatoryConstraint,
+    /// Dynamic EJS / executable state rule requiring runtime evaluation.
+    StateRule,
+    /// Directly triggered foreground lore.
+    DirectLore,
+    /// Gameplay mechanics rule requiring intact dependency closure.
+    MechanicsRule,
+    /// Relevance-recalled background lore.
+    #[default]
+    BackgroundLore,
+    /// On-demand prose or sensory style example.
+    StyleExample,
+    /// Asset component whose body is omitted from foreground context by default.
+    AssetLibrary,
+}
+
+impl EntryExecutionPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MandatoryConstraint => "mandatory_constraint",
+            Self::StateRule => "state_rule",
+            Self::DirectLore => "direct_lore",
+            Self::MechanicsRule => "mechanics_rule",
+            Self::BackgroundLore => "background_lore",
+            Self::StyleExample => "style_example",
+            Self::AssetLibrary => "asset_library",
+        }
+    }
+
+    pub fn try_parse_str(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "mandatory" | "mandatory_constraint" => Some(Self::MandatoryConstraint),
+            "state" | "state_rule" => Some(Self::StateRule),
+            "direct" | "direct_lore" => Some(Self::DirectLore),
+            "mechanics" | "mechanics_rule" => Some(Self::MechanicsRule),
+            "background" | "background_lore" => Some(Self::BackgroundLore),
+            "style" | "style_example" => Some(Self::StyleExample),
+            "asset" | "asset_library" => Some(Self::AssetLibrary),
+            _ => None,
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Self {
+        Self::try_parse_str(value).unwrap_or_default()
+    }
+}
 
 /// Semantic role inferred or compiled for a WorldInfo entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -217,6 +290,8 @@ pub struct CompiledEntryRecord {
     pub book_name: String,
     pub uid: i64,
     pub content_sha256: String,
+    #[serde(default)]
+    pub input_fingerprint: String,
     pub ir_version: u32,
     pub role_kind: EntrySemanticRole,
     pub audience: EntryAudience,
@@ -226,7 +301,70 @@ pub struct CompiledEntryRecord {
     pub disambiguation_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guarded_external_predicate: Option<String>,
+    #[serde(default)]
+    pub requires_runtime_eval: bool,
     pub compiled_at_ms: i64,
+}
+
+impl CompiledEntryRecord {
+    /// Derives the effective [`EntryExecutionPolicy`] from persisted IR fields and compiled units
+    /// without requiring additional SQLite schema columns.
+    pub fn effective_execution_policy(&self, units: &[CompiledUnit]) -> EntryExecutionPolicy {
+        if self.role_kind == EntrySemanticRole::AssetComponent {
+            return EntryExecutionPolicy::AssetLibrary;
+        }
+
+        let has_turn_contract = self.role_kind == EntrySemanticRole::ProceduralSkill
+            && units
+                .iter()
+                .any(|u| u.domain_slot == "turn_contract" || u.facet == "contract");
+        if has_turn_contract {
+            return EntryExecutionPolicy::MandatoryConstraint;
+        }
+
+        if self.role_kind == EntrySemanticRole::Executable
+            || self.requires_runtime_eval
+            || self.guarded_external_predicate.is_some()
+            || units.iter().any(|u| u.requires_runtime_eval)
+        {
+            return EntryExecutionPolicy::StateRule;
+        }
+
+        match self.role_kind {
+            EntrySemanticRole::ProceduralSkill => {
+                if units
+                    .iter()
+                    .any(|u| u.domain_slot == "gameplay_mechanics" || u.facet == "mechanics")
+                {
+                    EntryExecutionPolicy::MechanicsRule
+                } else {
+                    EntryExecutionPolicy::StyleExample
+                }
+            }
+            EntrySemanticRole::ReferenceKnowledge => {
+                if units
+                    .iter()
+                    .any(|u| u.domain_slot == "gameplay_mechanics" || u.facet == "mechanics")
+                {
+                    EntryExecutionPolicy::MechanicsRule
+                } else {
+                    EntryExecutionPolicy::BackgroundLore
+                }
+            }
+            EntrySemanticRole::DeclarativeEntity => {
+                if units
+                    .iter()
+                    .any(|u| u.domain_slot == DIRECT_LORE_DOMAIN_SLOT)
+                {
+                    EntryExecutionPolicy::DirectLore
+                } else {
+                    EntryExecutionPolicy::BackgroundLore
+                }
+            }
+            EntrySemanticRole::Executable => EntryExecutionPolicy::StateRule,
+            EntrySemanticRole::AssetComponent => EntryExecutionPolicy::AssetLibrary,
+        }
+    }
 }
 
 /// Structural unit compiled from a WorldInfo entry (`world_compiled_units`).
@@ -251,6 +389,8 @@ pub struct CompiledUnit {
     pub byte_start: usize,
     pub byte_end: usize,
     pub token_count: usize,
+    #[serde(default)]
+    pub requires_runtime_eval: bool,
 }
 
 impl CompiledUnit {
@@ -401,5 +541,198 @@ mod tests {
             byte_end: content.len() + 1,
         };
         assert_eq!(oob.extract_slice(content), None);
+    }
+
+    #[test]
+    fn ir_v5_fields_default_cleanly_from_legacy_json() {
+        assert_eq!(WORLD_IR_VERSION, 9);
+
+        let legacy_entry_json = serde_json::json!({
+            "bookName": "测试书",
+            "uid": 1,
+            "contentSha256": "abc",
+            "irVersion": 4,
+            "roleKind": "declarative_entity",
+            "audience": "foreground",
+            "compilerMode": "local_heuristic",
+            "coreCard": "card",
+            "compiledAtMs": 123
+        });
+        let entry: CompiledEntryRecord =
+            serde_json::from_value(legacy_entry_json).expect("legacy entry deserializes");
+        assert!(entry.input_fingerprint.is_empty());
+        assert!(!entry.requires_runtime_eval);
+
+        let legacy_unit_json = serde_json::json!({
+            "unitId": "测试书#1#u00:core",
+            "bookName": "测试书",
+            "uid": 1,
+            "contentSha256": "abc",
+            "unitKind": "entity_facet",
+            "facet": "core",
+            "domainSlot": "entity:core",
+            "title": "标题",
+            "compactText": "摘要",
+            "activationCondition": "always",
+            "terminationCondition": "never",
+            "byteStart": 0,
+            "byteEnd": 6,
+            "tokenCount": 3
+        });
+        let unit: CompiledUnit =
+            serde_json::from_value(legacy_unit_json).expect("legacy unit deserializes");
+        assert!(!unit.requires_runtime_eval);
+    }
+
+    #[test]
+    fn entry_execution_policy_roundtrips_aliases_and_derives_from_ir() {
+        assert_eq!(
+            EntryExecutionPolicy::default(),
+            EntryExecutionPolicy::BackgroundLore
+        );
+
+        for (policy, aliases) in [
+            (
+                EntryExecutionPolicy::MandatoryConstraint,
+                ["mandatory", "mandatory_constraint", "MANDATORY-CONSTRAINT"].as_slice(),
+            ),
+            (
+                EntryExecutionPolicy::StateRule,
+                ["state", "state_rule"].as_slice(),
+            ),
+            (
+                EntryExecutionPolicy::DirectLore,
+                ["direct", "direct_lore"].as_slice(),
+            ),
+            (
+                EntryExecutionPolicy::MechanicsRule,
+                ["mechanics", "mechanics_rule"].as_slice(),
+            ),
+            (
+                EntryExecutionPolicy::BackgroundLore,
+                ["background", "background_lore"].as_slice(),
+            ),
+            (
+                EntryExecutionPolicy::StyleExample,
+                ["style", "style_example"].as_slice(),
+            ),
+            (
+                EntryExecutionPolicy::AssetLibrary,
+                ["asset", "asset_library"].as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                EntryExecutionPolicy::try_parse_str(policy.as_str()),
+                Some(policy)
+            );
+            assert_eq!(EntryExecutionPolicy::parse_str(policy.as_str()), policy);
+            for alias in aliases {
+                assert_eq!(
+                    EntryExecutionPolicy::try_parse_str(alias),
+                    Some(policy),
+                    "alias `{alias}` should parse to {policy:?}"
+                );
+            }
+            let serialized = serde_json::to_string(&policy).expect("serialize policy");
+            let deserialized: EntryExecutionPolicy =
+                serde_json::from_str(&serialized).expect("deserialize policy");
+            assert_eq!(deserialized, policy);
+        }
+        assert_eq!(EntryExecutionPolicy::try_parse_str("unknown"), None);
+        assert_eq!(
+            EntryExecutionPolicy::parse_str("unknown"),
+            EntryExecutionPolicy::BackgroundLore
+        );
+
+        let make_rec =
+            |role_kind: EntrySemanticRole, requires_runtime_eval: bool| CompiledEntryRecord {
+                book_name: "Book".to_string(),
+                uid: 1,
+                content_sha256: "sha".to_string(),
+                input_fingerprint: "fp".to_string(),
+                ir_version: WORLD_IR_VERSION,
+                role_kind,
+                audience: EntryAudience::Foreground,
+                compiler_mode: CompilerSourceMode::LocalHeuristic,
+                core_card: "card".to_string(),
+                disambiguation_hints: Vec::new(),
+                guarded_external_predicate: None,
+                requires_runtime_eval,
+                compiled_at_ms: 1,
+            };
+        let make_unit = |unit_kind: UnitKind, facet: &str, domain_slot: &str| CompiledUnit {
+            unit_id: format!("Book#1#u00:{facet}"),
+            book_name: "Book".to_string(),
+            uid: 1,
+            content_sha256: "sha".to_string(),
+            unit_kind,
+            facet: facet.to_string(),
+            domain_slot: domain_slot.to_string(),
+            exclusive_group: String::new(),
+            title: "t".to_string(),
+            compact_text: "c".to_string(),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            trigger_intents: Vec::new(),
+            byte_start: 0,
+            byte_end: 1,
+            token_count: 1,
+            requires_runtime_eval: false,
+        };
+
+        assert_eq!(
+            make_rec(EntrySemanticRole::AssetComponent, false).effective_execution_policy(&[]),
+            EntryExecutionPolicy::AssetLibrary
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::Executable, false).effective_execution_policy(&[]),
+            EntryExecutionPolicy::StateRule
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::DeclarativeEntity, true).effective_execution_policy(&[]),
+            EntryExecutionPolicy::StateRule
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::DeclarativeEntity, false).effective_execution_policy(&[
+                make_unit(UnitKind::EntityFacet, "core", "entity:core")
+            ]),
+            EntryExecutionPolicy::BackgroundLore
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::DeclarativeEntity, false).effective_execution_policy(&[
+                make_unit(UnitKind::EntityFacet, "core", DIRECT_LORE_DOMAIN_SLOT)
+            ]),
+            EntryExecutionPolicy::DirectLore
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::DeclarativeEntity, true).effective_execution_policy(&[
+                make_unit(UnitKind::EntityFacet, "core", DIRECT_LORE_DOMAIN_SLOT)
+            ]),
+            EntryExecutionPolicy::StateRule
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::ProceduralSkill, false).effective_execution_policy(&[
+                make_unit(UnitKind::SkillDirective, "contract", "turn_contract")
+            ]),
+            EntryExecutionPolicy::MandatoryConstraint
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::ProceduralSkill, false).effective_execution_policy(&[
+                make_unit(UnitKind::SkillDirective, "mechanics", "gameplay_mechanics")
+            ]),
+            EntryExecutionPolicy::MechanicsRule
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::ProceduralSkill, false).effective_execution_policy(&[
+                make_unit(UnitKind::SkillDirective, "style_rule", "prose_style")
+            ]),
+            EntryExecutionPolicy::StyleExample
+        );
+        assert_eq!(
+            make_rec(EntrySemanticRole::ProceduralSkill, false).effective_execution_policy(&[
+                make_unit(UnitKind::SkillDirective, "sensory_rule", "sensory_craft")
+            ]),
+            EntryExecutionPolicy::StyleExample
+        );
     }
 }

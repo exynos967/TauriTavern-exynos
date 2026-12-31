@@ -265,12 +265,199 @@ fn group_evictable_history_turns(
     .collect()
 }
 
+struct Segment2EvictableGroups {
+    turn_groups: Vec<Vec<usize>>,
+    group_has_chat: Vec<bool>,
+    protected_chat_group_idx: Option<usize>,
+    protected_tail_start_idx: usize,
+    protected_tail_tokens: usize,
+    tokens_by_msg_idx: HashMap<usize, usize>,
+}
+
+impl Segment2EvictableGroups {
+    fn group_tokens(&self, group: &[usize]) -> usize {
+        group.iter().fold(0usize, |acc, idx| {
+            acc.saturating_add(self.tokens_by_msg_idx.get(idx).copied().unwrap_or(0))
+        })
+    }
+}
+
+/// Identifies evictable Segment 2 (`History`) messages and groups them into atomic turns.
+///
+/// Shared between [`compute_joint_world_info_available_tokens`] and
+/// [`enforce_history_token_budget`] so both phases agree on exact Segment 2 bounds,
+/// evictable source kinds (`Chat | Preset`), atomic tool/fields turn boundaries, and the
+/// protected tail anchored at the latest real `Chat` turn group (so trailing `depth=0`
+/// `Preset` injections never steal protection from the latest user/tool turn).
+fn collect_segment2_evictable_groups(assembly: &PromptAssemblyState) -> Segment2EvictableGroups {
+    let history_start = assembly.static_prefix_end_index;
+    let history_end = assembly.history_end_index.min(assembly.messages.len());
+    if history_start >= history_end {
+        return Segment2EvictableGroups {
+            turn_groups: Vec::new(),
+            group_has_chat: Vec::new(),
+            protected_chat_group_idx: None,
+            protected_tail_start_idx: 0,
+            protected_tail_tokens: 0,
+            tokens_by_msg_idx: HashMap::new(),
+        };
+    }
+
+    // Identify evictable chat and in-chat preset message indices inside Segment 2 so
+    // runtime extension prompts / `@INJECT` / group depth prompts stay untouched while
+    // in-chat preset tool turns evict atomically alongside old chat history.
+    let mut evictable_index_set = HashSet::<usize>::new();
+    let mut chat_index_set = HashSet::<usize>::new();
+    let mut tokens_by_msg_idx = HashMap::<usize, usize>::new();
+    for piece in &assembly.pieces {
+        let Some(msg_idx) = piece.message_index else {
+            continue;
+        };
+        if msg_idx >= history_start && msg_idx < history_end {
+            *tokens_by_msg_idx.entry(msg_idx).or_insert(0) += piece.tokens;
+            if matches!(
+                piece.source_kind,
+                ProvenanceSourceKind::Chat | ProvenanceSourceKind::Preset
+            ) {
+                evictable_index_set.insert(msg_idx);
+                if piece.source_kind == ProvenanceSourceKind::Chat {
+                    chat_index_set.insert(msg_idx);
+                }
+            }
+        }
+    }
+
+    if evictable_index_set.is_empty() {
+        return Segment2EvictableGroups {
+            turn_groups: Vec::new(),
+            group_has_chat: Vec::new(),
+            protected_chat_group_idx: None,
+            protected_tail_start_idx: 0,
+            protected_tail_tokens: 0,
+            tokens_by_msg_idx,
+        };
+    }
+
+    let mut evictable_indices: Vec<usize> = evictable_index_set.into_iter().collect();
+    evictable_indices.sort_unstable();
+    let turn_groups = group_evictable_history_turns(&evictable_indices, &assembly.messages);
+    let group_has_chat: Vec<bool> = turn_groups
+        .iter()
+        .map(|group| group.iter().any(|idx| chat_index_set.contains(idx)))
+        .collect();
+    let protected_chat_group_idx = group_has_chat.iter().rposition(|&has_chat| has_chat);
+    let protected_tail_start_idx =
+        protected_chat_group_idx.unwrap_or_else(|| turn_groups.len().saturating_sub(1));
+    let protected_tail_tokens =
+        turn_groups[protected_tail_start_idx..]
+            .iter()
+            .fold(0usize, |acc, group| {
+                group.iter().fold(acc, |group_acc, idx| {
+                    group_acc.saturating_add(tokens_by_msg_idx.get(idx).copied().unwrap_or(0))
+                })
+            });
+
+    Segment2EvictableGroups {
+        turn_groups,
+        group_has_chat,
+        protected_chat_group_idx,
+        protected_tail_start_idx,
+        protected_tail_tokens,
+        tokens_by_msg_idx,
+    }
+}
+
+/// Computes the joint context token headroom available to WorldCompiler before Segment 2 history
+/// trimming runs in [`enforce_history_token_budget`].
+///
+/// Shares [`collect_segment2_evictable_groups`] with `enforce_history_token_budget`:
+/// - Returns `usize::MAX` when `context_limits.context == 0` (callers cap via WorldInfo budget).
+/// - Reserves fixed non-evictable overhead (`static_prefix`, non-evictable Segment 2 items such
+///   as `TemplateInject`/`Worldinfo*`, and already-assembled `ephemeral_tail`).
+/// - Protects at least `min(evictable_history_tokens, max(protected_tail_tokens, flexible_pool / 3))`
+///   for recent history so the latest real `Chat` atomic turn (together with any trailing `depth=0`
+///   `Preset` injections) is never displaced, while single-turn tight budgets remain mathematically
+///   identical to `max_prompt_tokens - (static + history + tail)`.
+pub(super) fn compute_joint_world_info_available_tokens(
+    assembly: &PromptAssemblyState,
+    context_limits: &ContextLimits,
+    tool_token_overhead: usize,
+) -> usize {
+    if context_limits.context == 0 {
+        return usize::MAX;
+    }
+
+    let max_prompt_tokens = context_limits
+        .context
+        .saturating_sub(context_limits.response)
+        .saturating_sub(tool_token_overhead);
+    let segment2 = collect_segment2_evictable_groups(assembly);
+    let evictable_history_tokens = segment2.turn_groups.iter().fold(0usize, |acc, group| {
+        acc.saturating_add(segment2.group_tokens(group))
+    });
+    let non_evictable_history_tokens = assembly
+        .history_tokens
+        .saturating_sub(evictable_history_tokens);
+
+    let fixed_non_history = assembly
+        .static_prefix_tokens
+        .saturating_add(non_evictable_history_tokens)
+        .saturating_add(assembly.ephemeral_tail_tokens);
+    let flexible_pool = max_prompt_tokens.saturating_sub(fixed_non_history);
+    let protected_recent_history_floor =
+        evictable_history_tokens.min(segment2.protected_tail_tokens.max(flexible_pool / 3));
+
+    flexible_pool.saturating_sub(protected_recent_history_floor)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct BudgetEnforcementOutcome {
+    pub(super) reclaimed_world_compiler_scene_brief: bool,
+    pub(super) reclaimed_scene_brief_tokens: usize,
+}
+
+/// Identifies standalone `EphemeralTail` messages exclusively owned by
+/// `world_compiler:scene_brief` so budget enforcement can reclaim compiled WorldInfo
+/// before ever evicting the latest atomic turn group.
+fn find_reclaimable_scene_brief_messages(assembly: &PromptAssemblyState) -> Vec<(usize, usize)> {
+    let mut brief_tokens_by_msg = HashMap::<usize, usize>::new();
+    let mut non_brief_msgs = HashSet::<usize>::new();
+
+    for piece in &assembly.pieces {
+        let Some(msg_idx) = piece.message_index else {
+            continue;
+        };
+        if piece.segment == ProvenanceSegmentKind::EphemeralTail
+            && piece.identifier == "world_compiler:scene_brief"
+        {
+            *brief_tokens_by_msg.entry(msg_idx).or_insert(0) += piece.tokens;
+        } else {
+            non_brief_msgs.insert(msg_idx);
+        }
+    }
+
+    let mut reclaimable: Vec<(usize, usize)> = brief_tokens_by_msg
+        .into_iter()
+        .filter(|&(msg_idx, tokens)| {
+            tokens > 0
+                && msg_idx >= assembly.history_end_index
+                && msg_idx < assembly.messages.len()
+                && !non_brief_msgs.contains(&msg_idx)
+        })
+        .collect();
+    reclaimable.sort_unstable_by_key(|&(msg_idx, _)| msg_idx);
+    reclaimable
+}
+
 /// Enforces the hard context token budget across Segment 2 (`History`) after all segments are assembled.
 ///
 /// Trims oldest chat turns first while preserving:
 /// - **Local sequential tool-turn atomicity**: an assistant message with `ToolCall` parts and its
 ///   immediately following matching `role == "tool"` results are evicted together without ever
 ///   absorbing matching `call_id`s from later turns.
+/// - **Latest-turn protection against WorldInfo overflow**: older turn groups are evicted first; if
+///   the prompt still overflows, standalone `world_compiler:scene_brief` messages in `EphemeralTail`
+///   are reclaimed before ever touching the latest atomic turn group.
 /// - **Hard budget invariant**: when `context_limits.context > 0`, the final prompt tokens plus
 ///   `response` and `tool_token_overhead` MUST NOT exceed `context_limits.context`; if fixed
 ///   non-evictable content exceeds the budget, fails fast with `ApplicationError::ValidationError`.
@@ -280,9 +467,9 @@ pub(super) fn enforce_history_token_budget(
     assembly: &mut PromptAssemblyState,
     context_limits: &ContextLimits,
     tool_token_overhead: usize,
-) -> Result<(), ApplicationError> {
+) -> Result<BudgetEnforcementOutcome, ApplicationError> {
     if context_limits.context == 0 {
-        return Ok(());
+        return Ok(BudgetEnforcementOutcome::default());
     }
 
     let max_prompt_tokens = context_limits
@@ -297,86 +484,113 @@ pub(super) fn enforce_history_token_budget(
             .saturating_add(tool_token_overhead)
             <= context_limits.context
     {
-        return Ok(());
+        return Ok(BudgetEnforcementOutcome::default());
     }
 
-    let history_start = assembly.static_prefix_end_index;
-    let history_end = assembly.history_end_index.min(assembly.messages.len());
-    if history_start < history_end {
-        // Identify evictable chat and in-chat preset message indices inside Segment 2 so
-        // runtime extension prompts / `@INJECT` / group depth prompts stay untouched while
-        // in-chat preset tool turns evict atomically alongside old chat history.
-        let mut evictable_index_set = HashSet::<usize>::new();
-        let mut tokens_by_msg_idx = HashMap::<usize, usize>::new();
-        for piece in &assembly.pieces {
-            let Some(msg_idx) = piece.message_index else {
+    let segment2 = collect_segment2_evictable_groups(assembly);
+    let mut remaining_total = current_total;
+    let mut drop_set = HashSet::<usize>::new();
+    let mut outcome = BudgetEnforcementOutcome::default();
+
+    // 1. Evict older atomic turn groups strictly BEFORE the latest real Chat turn (or the
+    //    final group when Segment 2 has no Chat messages).
+    for group in &segment2.turn_groups[..segment2.protected_tail_start_idx] {
+        if remaining_total <= max_prompt_tokens {
+            break;
+        }
+        let group_tokens = segment2.group_tokens(group);
+        for &idx in group {
+            drop_set.insert(idx);
+        }
+        remaining_total = remaining_total.saturating_sub(group_tokens);
+    }
+
+    // 2. Hard invariant fallback: reclaim standalone `world_compiler:scene_brief` messages
+    //    before ever evicting the latest real Chat turn or trailing `depth=0` preset groups.
+    if remaining_total > max_prompt_tokens {
+        for (brief_msg_idx, brief_tokens) in find_reclaimable_scene_brief_messages(assembly) {
+            if remaining_total <= max_prompt_tokens {
+                break;
+            }
+            drop_set.insert(brief_msg_idx);
+            remaining_total = remaining_total.saturating_sub(brief_tokens);
+            outcome.reclaimed_world_compiler_scene_brief = true;
+            outcome.reclaimed_scene_brief_tokens = outcome
+                .reclaimed_scene_brief_tokens
+                .saturating_add(brief_tokens);
+        }
+    }
+
+    // 3. If no reclaimable `world_compiler:scene_brief` remains and we still overflow,
+    //    evict standalone trailing non-Chat preset groups after `protected_chat_group_idx`
+    //    before ever touching the latest real Chat turn.
+    if remaining_total > max_prompt_tokens
+        && let Some(chat_idx) = segment2.protected_chat_group_idx
+    {
+        for (offset, group) in segment2.turn_groups[(chat_idx + 1)..].iter().enumerate() {
+            let group_idx = chat_idx + 1 + offset;
+            if segment2.group_has_chat[group_idx] {
                 continue;
-            };
-            if msg_idx >= history_start && msg_idx < history_end {
-                *tokens_by_msg_idx.entry(msg_idx).or_insert(0) += piece.tokens;
-                if matches!(
-                    piece.source_kind,
-                    ProvenanceSourceKind::Chat | ProvenanceSourceKind::Preset
-                ) {
-                    evictable_index_set.insert(msg_idx);
-                }
             }
+            if remaining_total <= max_prompt_tokens {
+                break;
+            }
+            let group_tokens = segment2.group_tokens(group);
+            for &idx in group {
+                drop_set.insert(idx);
+            }
+            remaining_total = remaining_total.saturating_sub(group_tokens);
         }
+    }
 
-        if !evictable_index_set.is_empty() {
-            let mut evictable_indices: Vec<usize> = evictable_index_set.into_iter().collect();
-            evictable_indices.sort_unstable();
-
-            let turn_groups = group_evictable_history_turns(&evictable_indices, &assembly.messages);
-
-            let mut remaining_total = current_total;
-            let mut drop_set = HashSet::<usize>::new();
-
-            for group in &turn_groups {
-                if remaining_total <= max_prompt_tokens {
-                    break;
-                }
-                let group_tokens: usize = group
-                    .iter()
-                    .map(|idx| tokens_by_msg_idx.get(idx).copied().unwrap_or(0))
-                    .sum();
-                for &idx in group {
-                    drop_set.insert(idx);
-                }
-                remaining_total = remaining_total.saturating_sub(group_tokens);
-            }
-
-            if !drop_set.is_empty() {
-                let old_len = assembly.messages.len();
-                let mut index_remap: Vec<Option<usize>> = vec![None; old_len];
-                let mut kept_messages = Vec::with_capacity(old_len.saturating_sub(drop_set.len()));
-                for (old_idx, msg) in assembly.messages.drain(..).enumerate() {
-                    if drop_set.contains(&old_idx) {
-                        continue;
-                    }
-                    let new_idx = kept_messages.len();
-                    index_remap[old_idx] = Some(new_idx);
-                    kept_messages.push(msg);
-                }
-                assembly.messages = kept_messages;
-
-                let mut kept_pieces = Vec::with_capacity(assembly.pieces.len());
-                for mut piece in assembly.pieces.drain(..) {
-                    if let Some(old_idx) = piece.message_index {
-                        if drop_set.contains(&old_idx) {
-                            continue;
-                        }
-                        piece.message_index = index_remap.get(old_idx).copied().flatten();
-                    }
-                    kept_pieces.push(piece);
-                }
-                assembly.pieces = kept_pieces;
-
-                assembly.history_end_index =
-                    assembly.history_end_index.saturating_sub(drop_set.len());
-                recompute_segment_token_totals(assembly);
-            }
+    // 4. Only when no reclaimable `world_compiler:scene_brief` or trailing preset remains and
+    //    `fixed_non_evictable + protected_group` still exceeds `max_prompt_tokens`, evict the
+    //    protected group to uphold the hard context budget invariant (identical to WI-off).
+    if remaining_total > max_prompt_tokens
+        && let Some(protected_group) = segment2.turn_groups.get(segment2.protected_tail_start_idx)
+    {
+        for &idx in protected_group {
+            drop_set.insert(idx);
         }
+    }
+
+    if !drop_set.is_empty() {
+        let dropped_history_count = drop_set
+            .iter()
+            .filter(|&&idx| {
+                idx >= assembly.static_prefix_end_index && idx < assembly.history_end_index
+            })
+            .count();
+
+        let old_len = assembly.messages.len();
+        let mut index_remap: Vec<Option<usize>> = vec![None; old_len];
+        let mut kept_messages = Vec::with_capacity(old_len.saturating_sub(drop_set.len()));
+        for (old_idx, msg) in assembly.messages.drain(..).enumerate() {
+            if drop_set.contains(&old_idx) {
+                continue;
+            }
+            let new_idx = kept_messages.len();
+            index_remap[old_idx] = Some(new_idx);
+            kept_messages.push(msg);
+        }
+        assembly.messages = kept_messages;
+
+        let mut kept_pieces = Vec::with_capacity(assembly.pieces.len());
+        for mut piece in assembly.pieces.drain(..) {
+            if let Some(old_idx) = piece.message_index {
+                if drop_set.contains(&old_idx) {
+                    continue;
+                }
+                piece.message_index = index_remap.get(old_idx).copied().flatten();
+            }
+            kept_pieces.push(piece);
+        }
+        assembly.pieces = kept_pieces;
+
+        assembly.history_end_index = assembly
+            .history_end_index
+            .saturating_sub(dropped_history_count);
+        recompute_segment_token_totals(assembly);
     }
 
     let final_total =
@@ -393,7 +607,7 @@ pub(super) fn enforce_history_token_budget(
             context_limits.response, context_limits.context
         )));
     }
-    Ok(())
+    Ok(outcome)
 }
 
 pub(super) fn recompute_segment_token_totals(assembly: &mut PromptAssemblyState) {
@@ -1056,5 +1270,512 @@ mod tests {
         assert!(groups[3].is_tool_turn);
         assert!(!groups[4].is_tool_turn && !groups[4].is_unmatched_tool_result);
         assert!(groups[5].is_unmatched_tool_result);
+    }
+
+    #[test]
+    fn joint_world_info_budget_handles_zero_context_and_single_turn_tight_cap() {
+        let mut assembly = PromptAssemblyState::default();
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::System, "sys"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::StaticPrefix,
+            source_kind: ProvenanceSourceKind::Preset,
+            identifier: "main".into(),
+            label: "Main".into(),
+            tokens: 60,
+            cache_pinned: true,
+            message_index: Some(0),
+        });
+        assembly.static_prefix_end_index = 1;
+        assembly.static_prefix_tokens = 60;
+
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::User, "single turn"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:0".into(),
+            label: "Message #0".into(),
+            tokens: 40,
+            cache_pinned: true,
+            message_index: Some(1),
+        });
+        assembly.history_end_index = 2;
+        assembly.history_tokens = 40;
+
+        // Unlimited context (`context == 0`) defers cap to caller's total WorldInfo budget.
+        let unlimited = ContextLimits {
+            context: 0,
+            response: 128,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        assert_eq!(
+            compute_joint_world_info_available_tokens(&assembly, &unlimited, 20),
+            usize::MAX
+        );
+
+        // Single-turn tight 100-token remaining context:
+        // context=300, response=80, tool=20 => max_prompt=200; static(60)+single_turn(40)=100 => 100 exact.
+        let tight = ContextLimits {
+            context: 300,
+            response: 80,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        assert_eq!(
+            compute_joint_world_info_available_tokens(&assembly, &tight, 20),
+            100
+        );
+    }
+
+    #[test]
+    fn joint_world_info_budget_unlocks_pool_in_long_history_while_protecting_latest_tool_turn_and_non_evictable()
+     {
+        let mut assembly = PromptAssemblyState::default();
+        // 0: static prefix (100 tok)
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::System, "sys"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::StaticPrefix,
+            source_kind: ProvenanceSourceKind::Preset,
+            identifier: "main".into(),
+            label: "Main".into(),
+            tokens: 100,
+            cache_pinned: true,
+            message_index: Some(0),
+        });
+        assembly.static_prefix_end_index = 1;
+        assembly.static_prefix_tokens = 100;
+
+        // 1..=20: 20 old evictable chat turns (150 tok each = 3,000 tok > 2,048 window)
+        for i in 0..20 {
+            let msg_idx = assembly.messages.len();
+            assembly.messages.push(text_msg(
+                if i % 2 == 0 {
+                    AgentModelRole::User
+                } else {
+                    AgentModelRole::Assistant
+                },
+                "old turn",
+            ));
+            assembly.pieces.push(ProvenancePieceDto {
+                segment: ProvenanceSegmentKind::History,
+                source_kind: ProvenanceSourceKind::Chat,
+                identifier: format!("chat:{i}"),
+                label: format!("Message #{i}"),
+                tokens: 150,
+                cache_pinned: true,
+                message_index: Some(msg_idx),
+            });
+        }
+
+        // 21: non-evictable extension/@INJECT prompt inside Segment 2 (80 tok)
+        let ext_idx = assembly.messages.len();
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::System, "extension prompt"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::TemplateInject,
+            identifier: "ext:depth".into(),
+            label: "Extension".into(),
+            tokens: 80,
+            cache_pinned: false,
+            message_index: Some(ext_idx),
+        });
+
+        // 22..=23: latest atomic tool turn (250 + 250 = 500 tok)
+        let call_idx = assembly.messages.len();
+        assembly.messages.push(tool_call_msg("call_latest", "scan"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:20".into(),
+            label: "Tool Call".into(),
+            tokens: 250,
+            cache_pinned: true,
+            message_index: Some(call_idx),
+        });
+        let res_idx = assembly.messages.len();
+        assembly
+            .messages
+            .push(tool_result_msg("call_latest", "scan", "ok"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:21".into(),
+            label: "Tool Result".into(),
+            tokens: 250,
+            cache_pinned: true,
+            message_index: Some(res_idx),
+        });
+
+        assembly.history_end_index = assembly.messages.len();
+        assembly.history_tokens = 3_000 + 80 + 500;
+        assembly.ephemeral_tail_tokens = 20;
+
+        // context=2048, response=248, tool=100 => max_prompt=1700.
+        // fixed_non_history = static(100) + non_evictable_history(80) + tail(20) = 200.
+        // flexible_pool = 1700 - 200 = 1500.
+        // latest_turn_group_tokens = 250 + 250 = 500 == flexible_pool / 3 (500).
+        // protected_recent_history_floor = min(3500, max(500, 500)) = 500.
+        // available = 1500 - 500 = 1000.
+        let limits = ContextLimits {
+            context: 2048,
+            response: 248,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        assert_eq!(
+            compute_joint_world_info_available_tokens(&assembly, &limits, 100),
+            1000
+        );
+    }
+
+    #[test]
+    fn joint_world_info_budget_protects_oversized_latest_turn_without_starving_or_overflowing() {
+        let mut assembly = PromptAssemblyState::default();
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::System, "sys"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::StaticPrefix,
+            source_kind: ProvenanceSourceKind::Preset,
+            identifier: "main".into(),
+            label: "Main".into(),
+            tokens: 100,
+            cache_pinned: true,
+            message_index: Some(0),
+        });
+        assembly.static_prefix_end_index = 1;
+        assembly.static_prefix_tokens = 100;
+
+        // Old turn (1,000 tok) + huge latest user turn (1,200 tok)
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::User, "old"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:0".into(),
+            label: "Old".into(),
+            tokens: 1_000,
+            cache_pinned: true,
+            message_index: Some(1),
+        });
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::User, "huge latest"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:1".into(),
+            label: "Latest".into(),
+            tokens: 1_200,
+            cache_pinned: true,
+            message_index: Some(2),
+        });
+        assembly.history_end_index = 3;
+        assembly.history_tokens = 2_200;
+
+        // context=2048, response=248 => max_prompt=1800, flexible_pool=1700.
+        // latest_turn_group_tokens=1200 > flexible_pool/3 (566) => protected=1200 => available=500.
+        let limits = ContextLimits {
+            context: 2048,
+            response: 248,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        assert_eq!(
+            compute_joint_world_info_available_tokens(&assembly, &limits, 0),
+            500
+        );
+
+        // If latest turn exceeds flexible_pool (e.g. context=1400, response=200 => flexible_pool=1100),
+        // available saturates safely to 0.
+        let overflowing = ContextLimits {
+            context: 1400,
+            response: 200,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        assert_eq!(
+            compute_joint_world_info_available_tokens(&assembly, &overflowing, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn budget_fallback_reclaims_world_compiler_scene_brief_before_evicting_latest_atomic_tool_turn()
+    {
+        // Reproduces Codex P1-01 counterexample directly against `enforce_history_token_budget`:
+        // max_prompt_tokens = 1_000 = static(200) + old_history(600) + latest_tool_turn(150+150)
+        // + world_compiler:scene_brief(500) + post_wi_dynamic_inject(100).
+        // Evicting old_history(600) leaves 1_100 > 1_000; fallback MUST reclaim scene_brief(500)
+        // instead of evicting the latest atomic ToolCall+ToolResult turn (300)!
+        let mut assembly = PromptAssemblyState::default();
+
+        // 0: static prefix (200 tok)
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::System, "static prefix"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::StaticPrefix,
+            source_kind: ProvenanceSourceKind::Preset,
+            identifier: "main".into(),
+            label: "Main".into(),
+            tokens: 200,
+            cache_pinned: true,
+            message_index: Some(0),
+        });
+        assembly.static_prefix_end_index = 1;
+        assembly.static_prefix_tokens = 200;
+
+        // 1: old history (600 tok)
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::User, "old history"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:0".into(),
+            label: "Old".into(),
+            tokens: 600,
+            cache_pinned: true,
+            message_index: Some(1),
+        });
+
+        // 2..=3: latest atomic tool turn (150 + 150 = 300 tok)
+        assembly
+            .messages
+            .push(tool_call_msg("call_latest", "inspect"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:1".into(),
+            label: "Latest Call".into(),
+            tokens: 150,
+            cache_pinned: true,
+            message_index: Some(2),
+        });
+        assembly
+            .messages
+            .push(tool_result_msg("call_latest", "inspect", "tool payload"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::History,
+            source_kind: ProvenanceSourceKind::Chat,
+            identifier: "chat:2".into(),
+            label: "Latest Result".into(),
+            tokens: 150,
+            cache_pinned: true,
+            message_index: Some(3),
+        });
+        assembly.history_end_index = 4;
+        assembly.history_tokens = 900;
+
+        // 4: standalone world_compiler:scene_brief (500 tok)
+        assembly.messages.push(text_msg(
+            AgentModelRole::System,
+            "<scene_brief>lore</scene_brief>",
+        ));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::EphemeralTail,
+            source_kind: ProvenanceSourceKind::WorldinfoL2,
+            identifier: "world_compiler:scene_brief".into(),
+            label: "World Compiler Scene Brief".into(),
+            tokens: 500,
+            cache_pinned: false,
+            message_index: Some(4),
+        });
+
+        // 5: post-WI dynamic @INJECT (100 tok)
+        assembly
+            .messages
+            .push(text_msg(AgentModelRole::System, "dynamic inject"));
+        assembly.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::EphemeralTail,
+            source_kind: ProvenanceSourceKind::TemplateInject,
+            identifier: "dyn_inject".into(),
+            label: "Dynamic Inject".into(),
+            tokens: 100,
+            cache_pinned: false,
+            message_index: Some(5),
+        });
+        assembly.ephemeral_tail_tokens = 600;
+
+        let limits = ContextLimits {
+            context: 1_200,
+            response: 200,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        let outcome = enforce_history_token_budget(&mut assembly, &limits, 0)
+            .expect("reclaiming scene_brief preserves latest atomic tool turn within budget");
+
+        assert!(outcome.reclaimed_world_compiler_scene_brief);
+        assert_eq!(outcome.reclaimed_scene_brief_tokens, 500);
+        assert_eq!(assembly.static_prefix_end_index, 1);
+        assert_eq!(assembly.history_end_index, 3);
+        assert_eq!(assembly.messages.len(), 4);
+        assert_eq!(assembly.static_prefix_tokens, 200);
+        assert_eq!(assembly.history_tokens, 300);
+        assert_eq!(assembly.ephemeral_tail_tokens, 100);
+        assert_eq!(assembly.messages[1].role, AgentModelRole::Assistant);
+        assert_eq!(assembly.messages[2].role, AgentModelRole::Tool);
+        assert!(
+            assembly
+                .pieces
+                .iter()
+                .all(|p| p.identifier != "world_compiler:scene_brief"),
+            "reclaimed scene_brief piece must be removed"
+        );
+        let dyn_piece = assembly
+            .pieces
+            .iter()
+            .find(|p| p.identifier == "dyn_inject")
+            .expect("dynamic inject preserved");
+        assert_eq!(dyn_piece.message_index, Some(3));
+        assert_eq!(
+            assembly.messages[3].parts[0],
+            AgentModelContentPart::Text {
+                text: "dynamic inject".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn depth0_preset_never_steals_protected_tail_budget_or_eviction_priority_from_latest_chat() {
+        // Codex P1-R2-01 counterexample:
+        // available = 1000, old = 800, latest_user = 600, depth=0 preset = 20.
+        let make_base_assembly = || {
+            let mut assembly = PromptAssemblyState::default();
+            assembly
+                .messages
+                .push(text_msg(AgentModelRole::User, "old history"));
+            assembly.pieces.push(ProvenancePieceDto {
+                segment: ProvenanceSegmentKind::History,
+                source_kind: ProvenanceSourceKind::Chat,
+                identifier: "chat:0".into(),
+                label: "Old".into(),
+                tokens: 800,
+                cache_pinned: true,
+                message_index: Some(0),
+            });
+            assembly
+                .messages
+                .push(text_msg(AgentModelRole::User, "latest user turn"));
+            assembly.pieces.push(ProvenancePieceDto {
+                segment: ProvenanceSegmentKind::History,
+                source_kind: ProvenanceSourceKind::Chat,
+                identifier: "chat:1".into(),
+                label: "Latest".into(),
+                tokens: 600,
+                cache_pinned: true,
+                message_index: Some(1),
+            });
+            assembly
+                .messages
+                .push(text_msg(AgentModelRole::System, "depth0 preset"));
+            assembly.pieces.push(ProvenancePieceDto {
+                segment: ProvenanceSegmentKind::History,
+                source_kind: ProvenanceSourceKind::Preset,
+                identifier: "depth0_guard".into(),
+                label: "Depth0 Guard".into(),
+                tokens: 20,
+                cache_pinned: false,
+                message_index: Some(2),
+            });
+            assembly.history_end_index = 3;
+            assembly.history_tokens = 1420;
+            assembly
+        };
+
+        let limits = ContextLimits {
+            context: 1000,
+            response: 0,
+            tokenizer_model: "gpt-4o".into(),
+        };
+        let assembly = make_base_assembly();
+        let segment2 = collect_segment2_evictable_groups(&assembly);
+        assert_eq!(segment2.group_has_chat, vec![true, true, false]);
+        assert_eq!(segment2.protected_chat_group_idx, Some(1));
+        assert_eq!(segment2.protected_tail_start_idx, 1);
+        assert_eq!(segment2.protected_tail_tokens, 620);
+
+        // Joint headroom reserves both latest_user (600) + depth=0 preset (20) = 620 => 380 exact.
+        assert_eq!(
+            compute_joint_world_info_available_tokens(&assembly, &limits, 0),
+            380
+        );
+
+        // Add a 380-token scene_brief -> evicting old (800) keeps latest_user (600) + depth0 (20)
+        // + scene_brief (380) = 1000 <= 1000.
+        let mut exact_fit = make_base_assembly();
+        exact_fit.messages.push(text_msg(
+            AgentModelRole::System,
+            "<scene_brief>ok</scene_brief>",
+        ));
+        exact_fit.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::EphemeralTail,
+            source_kind: ProvenanceSourceKind::WorldinfoL2,
+            identifier: "world_compiler:scene_brief".into(),
+            label: "Scene Brief".into(),
+            tokens: 380,
+            cache_pinned: false,
+            message_index: Some(3),
+        });
+        exact_fit.ephemeral_tail_tokens = 380;
+
+        let outcome_fit =
+            enforce_history_token_budget(&mut exact_fit, &limits, 0).expect("exact fit succeeds");
+        assert!(!outcome_fit.reclaimed_world_compiler_scene_brief);
+        assert_eq!(exact_fit.messages.len(), 3);
+        assert_eq!(exact_fit.history_end_index, 2);
+        assert_eq!(exact_fit.history_tokens, 620);
+        assert_eq!(exact_fit.ephemeral_tail_tokens, 380);
+
+        // Overflowing scene_brief (500 tok) MUST be reclaimed in Stage 2 before touching either
+        // latest_user or depth=0 preset!
+        let mut overflow_brief = make_base_assembly();
+        overflow_brief.messages.push(text_msg(
+            AgentModelRole::System,
+            "<scene_brief>oversized</scene_brief>",
+        ));
+        overflow_brief.pieces.push(ProvenancePieceDto {
+            segment: ProvenanceSegmentKind::EphemeralTail,
+            source_kind: ProvenanceSourceKind::WorldinfoL2,
+            identifier: "world_compiler:scene_brief".into(),
+            label: "Scene Brief".into(),
+            tokens: 500,
+            cache_pinned: false,
+            message_index: Some(3),
+        });
+        overflow_brief.ephemeral_tail_tokens = 500;
+
+        let outcome_reclaim = enforce_history_token_budget(&mut overflow_brief, &limits, 0)
+            .expect("reclaiming scene_brief protects latest user and depth0 preset");
+        assert!(outcome_reclaim.reclaimed_world_compiler_scene_brief);
+        assert_eq!(outcome_reclaim.reclaimed_scene_brief_tokens, 500);
+        assert_eq!(overflow_brief.messages.len(), 2);
+        assert_eq!(overflow_brief.history_end_index, 2);
+        assert_eq!(overflow_brief.history_tokens, 620);
+        assert_eq!(overflow_brief.ephemeral_tail_tokens, 0);
+
+        // When even without scene_brief, `latest_user (600) + huge_depth0_preset (500) > 1000`,
+        // Stage 3 evicts the trailing preset before ever touching `latest_user`!
+        let mut oversized_trailing_preset = make_base_assembly();
+        oversized_trailing_preset.pieces[2].tokens = 500;
+        oversized_trailing_preset.history_tokens = 800 + 600 + 500;
+        let outcome_stage3 =
+            enforce_history_token_budget(&mut oversized_trailing_preset, &limits, 0)
+                .expect("stage 3 evicts trailing preset to preserve latest chat turn");
+        assert!(!outcome_stage3.reclaimed_world_compiler_scene_brief);
+        assert_eq!(oversized_trailing_preset.messages.len(), 1);
+        assert_eq!(oversized_trailing_preset.history_end_index, 1);
+        assert_eq!(oversized_trailing_preset.history_tokens, 600);
+        assert_eq!(
+            oversized_trailing_preset.messages[0].parts[0],
+            AgentModelContentPart::Text {
+                text: "latest user turn".to_string()
+            }
+        );
     }
 }

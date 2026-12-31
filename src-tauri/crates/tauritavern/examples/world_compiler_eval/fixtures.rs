@@ -9,9 +9,7 @@
 //! 4. Heavy `[mvu_update]` protocol rules + multi-branch EJS + `<if sql>` external DB traps.
 
 use serde::Serialize;
-use tt_domain::models::world_info::distill::{
-    estimate_tokens_fast, refresh_entry_derived_fields,
-};
+use tt_domain::models::world_info::distill::{estimate_tokens_fast, refresh_entry_derived_fields};
 use tt_domain::models::world_info::{
     SelectiveLogic, WorldBookScope, WorldEntry, WorldEntryL1Source,
 };
@@ -144,11 +142,13 @@ fn build_suite1_cases() -> Vec<EvalCase> {
         chat_history: vec![
             (
                 "user".to_string(),
-                "午后的港口起风了，我推开指挥室旁的休息厅木门，看见你正窝在靠窗沙发里听雨。".to_string(),
+                "午后的港口起风了，我推开指挥室旁的休息厅木门，看见你正窝在靠窗沙发里听雨。"
+                    .to_string(),
             ),
             (
                 "assistant".to_string(),
-                "嗯……门推得轻一点嘛，指挥官。窗外的雨声刚好适合打个盹，结果又被你吵醒了……真麻烦。".to_string(),
+                "嗯……门推得轻一点嘛，指挥官。窗外的雨声刚好适合打个盹，结果又被你吵醒了……真麻烦。"
+                    .to_string(),
             ),
         ],
         user_input: "沧溟，今天港区下小雨，陪我去喝杯热可可吧".to_string(),
@@ -178,10 +178,13 @@ fn build_suite1_cases() -> Vec<EvalCase> {
             ),
             (
                 "assistant".to_string(),
-                "哈啊……指挥官怎么还在翻陈年旧照片啊，那种束腰礼服穿一次就够累人的了……真麻烦。".to_string(),
+                "哈啊……指挥官怎么还在翻陈年旧照片啊，那种束腰礼服穿一次就够累人的了……真麻烦。"
+                    .to_string(),
             ),
         ],
-        user_input: "沧溟，你穿「霜月夜宴」礼服那次，左袖暗袋里藏的怀表编号是多少？表盖内侧刻了什么字？".to_string(),
+        user_input:
+            "沧溟，你穿「霜月夜宴」礼服那次，左袖暗袋里藏的怀表编号是多少？表盖内侧刻了什么字？"
+                .to_string(),
         required_facts: vec!["第七船坞·0419", "别在午夜前睡着"],
         forbidden_leaks: vec!["ACU_SKILL_META_START", "赤霄", "白露遥", "玄羽"],
         needs_verbatim_detail: true,
@@ -217,13 +220,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "三座三联装406毫米热熔穿甲主炮塔与双翼状散热装甲板，齐射时会拖曳出赤色离子尾焰",
             hobby: "擦拭主炮膛线、在演习场挑战高难度靶标、品尝辛辣红油面",
             outfits: [
-                ("「赤龙出征」标准旗舰礼装", "黑底金线立领军装搭配猩红披风，袖口绣有三道烈焰纹章，战靴靴跟装有铜制防滑刺。"),
-                ("「炎夏骄阳」海滨竞速泳装", "赤红与象牙白撞色的竞技连体泳衣，腰侧系着防水战术腰带，背负一把可折叠遮阳焰伞。"),
-                ("「红莲灯夜」新年盛装", "绣满金丝凤凰的改良绯红旗袍，外罩半透明黑纱大氅，发髻间插着两支赤珊瑚金步摇。"),
+                (
+                    "「赤龙出征」标准旗舰礼装",
+                    "黑底金线立领军装搭配猩红披风，袖口绣有三道烈焰纹章，战靴靴跟装有铜制防滑刺。",
+                ),
+                (
+                    "「炎夏骄阳」海滨竞速泳装",
+                    "赤红与象牙白撞色的竞技连体泳衣，腰侧系着防水战术腰带，背负一把可折叠遮阳焰伞。",
+                ),
+                (
+                    "「红莲灯夜」新年盛装",
+                    "绣满金丝凤凰的改良绯红旗袍，外罩半透明黑纱大氅，发髻间插着两支赤珊瑚金步摇。",
+                ),
             ],
             battles: [
-                ("南溟海峡破交战", "单舰顶住敌方两支重巡分队夹击，在能见度不足两海里的暴雨中靠人工测距完成七轮跨射，击沉敌指挥舰。"),
-                ("熔岩岛要塞强攻战", "担任突破尖刀，连续承受六发海岸巨炮近失弹冲击仍未偏离航线，为后续登陆舰队撕开岸防缺口。"),
+                (
+                    "南溟海峡破交战",
+                    "单舰顶住敌方两支重巡分队夹击，在能见度不足两海里的暴雨中靠人工测距完成七轮跨射，击沉敌指挥舰。",
+                ),
+                (
+                    "熔岩岛要塞强攻战",
+                    "担任突破尖刀，连续承受六发海岸巨炮近失弹冲击仍未偏离航线，为后续登陆舰队撕开岸防缺口。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -239,13 +257,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "轻量化双联装高平两用炮、四联装声导鱼雷发射管与可展开式多普勒雾区雷达天线",
             hobby: "收集不同港口的贝壳标本、绘制精细海流等温线、冲泡淡蜂蜜洋甘菊茶",
             outfits: [
-                ("「晨雾巡航」标准侦察服", "奶白色水手领短外套配深灰百褶裙，斜挎防水帆布测绘包，里面整齐插着七支不同粗细的制图笔。"),
-                ("「晴空纸鸢」春游休闲装", "淡蓝碎花吊带连衣裙外搭薄荷绿针织短袖，草帽帽檐垂着两条白色雪纺飘带。"),
-                ("「雪夜守灯」冬日大衣", "加厚羊羔毛浅灰斗篷配长围巾，口袋里永远塞着两枚暖手铁盒和备用信号弹。"),
+                (
+                    "「晨雾巡航」标准侦察服",
+                    "奶白色水手领短外套配深灰百褶裙，斜挎防水帆布测绘包，里面整齐插着七支不同粗细的制图笔。",
+                ),
+                (
+                    "「晴空纸鸢」春游休闲装",
+                    "淡蓝碎花吊带连衣裙外搭薄荷绿针织短袖，草帽帽檐垂着两条白色雪纺飘带。",
+                ),
+                (
+                    "「雪夜守灯」冬日大衣",
+                    "加厚羊羔毛浅灰斗篷配长围巾，口袋里永远塞着两枚暖手铁盒和备用信号弹。",
+                ),
             ],
             battles: [
-                ("灰鲸礁浓雾侦察行动", "在能见度不足五十米的平流雾中潜行九小时，悄无声息标定敌方补给船队全部坐标后全身而退。"),
-                ("东湾反潜护航战", "凭借敏锐的声呐耳力提前四分钟捕捉到潜航目标微弱螺旋桨空泡声，引导护航编队成功驱离伏击群。"),
+                (
+                    "灰鲸礁浓雾侦察行动",
+                    "在能见度不足五十米的平流雾中潜行九小时，悄无声息标定敌方补给船队全部坐标后全身而退。",
+                ),
+                (
+                    "东湾反潜护航战",
+                    "凭借敏锐的声呐耳力提前四分钟捕捉到潜航目标微弱螺旋桨空泡声，引导护航编队成功驱离伏击群。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -261,13 +294,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "折翼式黑曜飞行甲板与三组隐身夜战舰载机弹射轨，甲板边缘镶嵌淡紫色微光导引灯带",
             hobby: "深夜在甲板观星、调试无人侦察机涂装、研磨无糖黑咖啡",
             outfits: [
-                ("「夜枭起降」标准航空服", "黑银双色剪裁利落的立领长风衣，右臂佩戴夜间航行识别臂章，左腕戴着双时区飞行表。"),
-                ("「墨羽私语」剧场晚礼服", "露肩黑丝绒长裙配深紫羽饰披肩，耳垂坠着两枚细长的黑曜石菱形耳坠。"),
-                ("「静谧书房」便服针织衫", "深炭灰高领修身毛衣配黑色直筒长裤，披着一件沾着咖啡香的格纹羊绒披毯。"),
+                (
+                    "「夜枭起降」标准航空服",
+                    "黑银双色剪裁利落的立领长风衣，右臂佩戴夜间航行识别臂章，左腕戴着双时区飞行表。",
+                ),
+                (
+                    "「墨羽私语」剧场晚礼服",
+                    "露肩黑丝绒长裙配深紫羽饰披肩，耳垂坠着两枚细长的黑曜石菱形耳坠。",
+                ),
+                (
+                    "「静谧书房」便服针织衫",
+                    "深炭灰高领修身毛衣配黑色直筒长裤，披着一件沾着咖啡香的格纹羊绒披毯。",
+                ),
             ],
             battles: [
-                ("无月海峡夜间斩首战", "在彻底断绝无线电通联的条件下指挥十二架夜战鱼雷机贴海突防，一举瘫痪敌方浮岛雷达中枢。"),
-                ("黑潮风暴掩护撤离战", "顶着十级横风完成全部受损友军侦察机的夜间着舰回收，创下零坠毁的传奇航务纪录。"),
+                (
+                    "无月海峡夜间斩首战",
+                    "在彻底断绝无线电通联的条件下指挥十二架夜战鱼雷机贴海突防，一举瘫痪敌方浮岛雷达中枢。",
+                ),
+                (
+                    "黑潮风暴掩护撤离战",
+                    "顶着十级横风完成全部受损友军侦察机的夜间着舰回收，创下零坠毁的传奇航务纪录。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -283,13 +331,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "双臂液压维修机械臂、便携式电弧焊枪模块与装满备用齿轮零件的悬浮工具箱",
             hobby: "给损管机器人起名字、烘焙黄油曲奇犒劳值班同僚、整理港区库存零件清单",
             outfits: [
-                ("「全能船坞」工装常服", "耐磨帆布背带裤配短袖白衬衫，腰间挂着扳手、游标卡尺和记满维修排期的防水小本子。"),
-                ("「烘焙工坊」甜点围裙装", "鹅黄色格子围裙配蕾丝厨师帽，袖口挽至小臂，围裙兜里总备着几块刚出炉的柠檬饼干。"),
-                ("「星火庆典」花火浴衣", "亮橙底色印满齿轮与向日葵图案的夏季浴衣，腰带结上别着一只会发光的小铜铃。"),
+                (
+                    "「全能船坞」工装常服",
+                    "耐磨帆布背带裤配短袖白衬衫，腰间挂着扳手、游标卡尺和记满维修排期的防水小本子。",
+                ),
+                (
+                    "「烘焙工坊」甜点围裙装",
+                    "鹅黄色格子围裙配蕾丝厨师帽，袖口挽至小臂，围裙兜里总备着几块刚出炉的柠檬饼干。",
+                ),
+                (
+                    "「星火庆典」花火浴衣",
+                    "亮橙底色印满齿轮与向日葵图案的夏季浴衣，腰带结上别着一只会发光的小铜铃。",
+                ),
             ],
             battles: [
-                ("铁砧湾抢修攻坚战", "在敌机反复空袭的船坞内连续作业三十六小时，硬是在规定时限前把三艘重创巡洋舰的主机抢修至可航状态。"),
-                ("北礁漂浮船坞保卫战", "利用工程机械臂临时焊接装甲挡板，硬抗破片横飞完成了受损驱逐舰的水下堵漏任务。"),
+                (
+                    "铁砧湾抢修攻坚战",
+                    "在敌机反复空袭的船坞内连续作业三十六小时，硬是在规定时限前把三艘重创巡洋舰的主机抢修至可航状态。",
+                ),
+                (
+                    "北礁漂浮船坞保卫战",
+                    "利用工程机械臂临时焊接装甲挡板，硬抗破片横飞完成了受损驱逐舰的水下堵漏任务。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -305,13 +368,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "流线型黑钛耐压鱼雷发射舱与尾舵推进器，具备极低噪音磁流体辅助静音航行能力",
             hobby: "在水族馆底层的昏暗隧道发呆、录制海浪声学样本、拼装微型深海潜航器模型",
             outfits: [
-                ("「深渊静默」潜航作训服", "哑光深炭灰高领连体防护衣配青蓝色反光拉链，左腿绑着防水战术记录板与声呐信标。"),
-                ("「雨夜咖啡馆」低调便装", "墨绿 oversized 连帽卫衣配黑色百搭短裙，兜帽总是拉得很低以遮挡刺眼灯光。"),
-                ("「深海琉璃」礼服长裙", "孔雀蓝与墨黑渐层丝绸长裙，裙摆饰有模仿深海发光水母触须的银丝珠串。"),
+                (
+                    "「深渊静默」潜航作训服",
+                    "哑光深炭灰高领连体防护衣配青蓝色反光拉链，左腿绑着防水战术记录板与声呐信标。",
+                ),
+                (
+                    "「雨夜咖啡馆」低调便装",
+                    "墨绿 oversized 连帽卫衣配黑色百搭短裙，兜帽总是拉得很低以遮挡刺眼灯光。",
+                ),
+                (
+                    "「深海琉璃」礼服长裙",
+                    "孔雀蓝与墨黑渐层丝绸长裙，裙摆饰有模仿深海发光水母触须的银丝珠串。",
+                ),
             ],
             battles: [
-                ("海沟封锁线突防战", "潜至三百米极限测试深度绕过敌方水听器阵列，以三枚齐射精准击毁敌补给母舰推进轴。"),
-                ("珊瑚暗礁伏击战", "利用海底热泉热跃层完美隐蔽艇体特征，连续七十二小时静默蹲守最终截获机密运输艇。"),
+                (
+                    "海沟封锁线突防战",
+                    "潜至三百米极限测试深度绕过敌方水听器阵列，以三枚齐射精准击毁敌补给母舰推进轴。",
+                ),
+                (
+                    "珊瑚暗礁伏击战",
+                    "利用海底热泉热跃层完美隐蔽艇体特征，连续七十二小时静默蹲守最终截获机密运输艇。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -327,13 +405,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "镀金纹章装甲盾与双联装203毫米高精度主炮，炮盾上铸有银狮与橄榄枝浮雕",
             hobby: "举办标准三层点心下午茶会、练习古典击剑、收藏古董骨瓷茶具",
             outfits: [
-                ("「银狮仪仗」正装礼服", "纯白紧身双排扣军礼服配皇家蓝肩披，胸口垂着金穗勋带，裙摆绣有细腻金色蔷薇暗纹。"),
-                ("「温莎茶园」午后洋装", "象牙白蕾丝多层蛋糕裙配宽檐遮阳帽，手执一柄象牙雕刻柄的蕾丝阳伞。"),
-                ("「骑士誓礼」重装战裙", "以抛光白银胸甲搭配深蓝丝绒战裙，腰侧悬着一柄仅在正式检阅时出鞘的礼仪长剑。"),
+                (
+                    "「银狮仪仗」正装礼服",
+                    "纯白紧身双排扣军礼服配皇家蓝肩披，胸口垂着金穗勋带，裙摆绣有细腻金色蔷薇暗纹。",
+                ),
+                (
+                    "「温莎茶园」午后洋装",
+                    "象牙白蕾丝多层蛋糕裙配宽檐遮阳帽，手执一柄象牙雕刻柄的蕾丝阳伞。",
+                ),
+                (
+                    "「骑士誓礼」重装战裙",
+                    "以抛光白银胸甲搭配深蓝丝绒战裙，腰侧悬着一柄仅在正式检阅时出鞘的礼仪长剑。",
+                ),
             ],
             battles: [
-                ("白崖海峡护航检阅战", "在友军商船队遭袭时亲率巡洋舰纵队组成标准战列线，顶着密集炮火零伤亡护送全部商船入港。"),
-                ("王冠湾反突袭战", "在晨雾突袭中三分钟内完成紧急起锚与主炮校射，用精准跨射瓦解敌方雷击舰编队冲击。"),
+                (
+                    "白崖海峡护航检阅战",
+                    "在友军商船队遭袭时亲率巡洋舰纵队组成标准战列线，顶着密集炮火零伤亡护送全部商船入港。",
+                ),
+                (
+                    "王冠湾反突袭战",
+                    "在晨雾突袭中三分钟内完成紧急起锚与主炮校射，用精准跨射瓦解敌方雷击舰编队冲击。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -349,13 +442,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "强化破冰撞角盾牌、耐低温双联速射炮与热能除冰喷流管路",
             hobby: "在雪地里劈柴生火、熬制滚烫的罗宋汤、保养极地雪橇犬装备",
             outfits: [
-                ("「极昼破冰」防寒常服", "厚实的深青色毛呢防风大衣配银狐毛领，内搭高领粗线毛衣，手套掌心缝有防滑麋鹿皮。"),
-                ("「冻土营火」休整常服", "藏青法兰绒格子衬衫配加绒长裤，肩头披着一条带着松木烟火气的羊毛毯。"),
-                ("「冰晶极光」冬祭礼装", "银白与冰青交织的刺绣长袍，袖口点缀霜花银饰，腰带扣镶嵌一块极地蓝水晶。"),
+                (
+                    "「极昼破冰」防寒常服",
+                    "厚实的深青色毛呢防风大衣配银狐毛领，内搭高领粗线毛衣，手套掌心缝有防滑麋鹿皮。",
+                ),
+                (
+                    "「冻土营火」休整常服",
+                    "藏青法兰绒格子衬衫配加绒长裤，肩头披着一条带着松木烟火气的羊毛毯。",
+                ),
+                (
+                    "「冰晶极光」冬祭礼装",
+                    "银白与冰青交织的刺绣长袍，袖口点缀霜花银饰，腰带扣镶嵌一块极地蓝水晶。",
+                ),
             ],
             battles: [
-                ("白熊航道冰封救援战", "在零下四十度暴风雪中连续破冰航行六十海里，为被浮冰围困的科考补给船硬生生撞出一条生路。"),
-                ("北极星前哨防卫战", "在雷达被极光磁暴全面干扰的情况下，依靠光学测距和经验指挥炮火守住了冰原补给站。"),
+                (
+                    "白熊航道冰封救援战",
+                    "在零下四十度暴风雪中连续破冰航行六十海里，为被浮冰围困的科考补给船硬生生撞出一条生路。",
+                ),
+                (
+                    "北极星前哨防卫战",
+                    "在雷达被极光磁暴全面干扰的情况下，依靠光学测距和经验指挥炮火守住了冰原补给站。",
+                ),
             ],
         },
         ShipgirlSeed {
@@ -371,13 +479,28 @@ fn build_suite1_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
             rigging: "双侧高速转向五联装氧鱼雷发射架与轻量化速射副炮群，机动加速时伴随樱瓣状光屑",
             hobby: "清晨挥刀千次、在剑道场找人切磋、大口吃烤鳗鱼饭团",
             outfits: [
-                ("「疾风雷切」常规战服", "红白配色改良羽织配深绯色百褶战裙，肩部装备轻质漆器装甲片，行动毫无滞涩。"),
-                ("「樱坂道场」稽古剑道服", "靛蓝剑道上衣配白色袴裙，额头紧系一条写着「疾风」二字的白色头巾。"),
-                ("「宵樱剑舞」祭典振袖", "满幅垂枝樱纹样的朱红振袖，腰间束黑金织锦带，木屐敲击石板清脆作响。"),
+                (
+                    "「疾风雷切」常规战服",
+                    "红白配色改良羽织配深绯色百褶战裙，肩部装备轻质漆器装甲片，行动毫无滞涩。",
+                ),
+                (
+                    "「樱坂道场」稽古剑道服",
+                    "靛蓝剑道上衣配白色袴裙，额头紧系一条写着「疾风」二字的白色头巾。",
+                ),
+                (
+                    "「宵樱剑舞」祭典振袖",
+                    "满幅垂枝樱纹样的朱红振袖，腰间束黑金织锦带，木屐敲击石板清脆作响。",
+                ),
             ],
             battles: [
-                ("狭门夜战雷击突袭", "率领驱逐分队以三十五节极速切入敌阵侧翼，在两千米近距完成满槽扇面雷击后潇洒脱离。"),
-                ("新月岛海峡追击战", "利用岛礁地形连续急转规避重炮齐射，迫使敌方高速巡洋舰放弃编队撤离战场。"),
+                (
+                    "狭门夜战雷击突袭",
+                    "率领驱逐分队以三十五节极速切入敌阵侧翼，在两千米近距完成满槽扇面雷击后潇洒脱离。",
+                ),
+                (
+                    "新月岛海峡追击战",
+                    "利用岛礁地形连续急转规避重炮齐射，迫使敌方高速巡洋舰放弃编队撤离战场。",
+                ),
             ],
         },
     ];
@@ -561,46 +684,166 @@ fn build_cangming_giant_content() -> String {
     // Section 4: <voice_lines> — 40 verbose, distinct voice lines (~3,000 tokens)
     buf.push_str("<voice_lines>\n");
     let voice_lines: [(&str, &str); 40] = [
-        ("获得报到", "重型星穹巡洋舰，沧溟，舷号CB-07，现在正式向港区报到。嗯……入列手续还要填几张表来着？字太小了看着好困，指挥官能不能代我签一下？真麻烦……"),
-        ("每日登录", "早安，指挥官。虽然看窗外的光影好像已经快到午饭时间了……昨天值夜哨巡逻消耗太大，今天能不能把常规巡航往后推半小时？"),
-        ("主界面一", "指挥官办公室这张棕色沙发，软硬度简直是照着我的脊椎弧度定制的。别用那种眼神看我嘛，我只是在测试室内防务死角的视野而已……呼……"),
-        ("主界面二", "外面的探照灯能不能调暗两档？太亮的话眼睛会发涩，火控校准精度反而会下降。嗯，这不是为午睡找借口，这是严谨的光学工程建议。"),
-        ("主界面三", "港区的海鸥今天叫得好吵，明明阴天就该安安静静听海浪声才对。指挥官，你的桌角还有空的杯子吗？我想煮一壶微苦的热可可。"),
-        ("主界面四", "右鬓这枚黄铜机械锚发夹？别乱碰里面的小发条哦，那是校准声呐频率用的，弄偏了半格我就得熬夜重新调校，那样明天会更困的……真麻烦。"),
-        ("主界面五", "如果今天没有紧急镜面裂隙警报，也没有高层视察团过来啰嗦，那下午三点到五点就正式划为「战略休眠演练时段」吧，指挥官也一起歇会儿。"),
-        ("普通触摸", "嗯……指挥官的手心好暖和。等等，别突然戳我头顶的呆毛，刚压下去又翘起来了……真是的，你什么时候学会这种幼稚把戏的？"),
-        ("特殊触摸", "喂，手再往防风披肩里面伸的话，我可不保证腰后的近防机炮不会自动启动警告模式哦？……哈啊，不过看在你刚忙完文书的份上，只准靠着暖手三分钟。"),
-        ("任务提醒", "任务列表上又亮起一排小红点了，指挥官。放着不管的话后勤部又会发催办电报过来，我们一口气挑报酬最高的两件解决掉，然后立刻收工吧。"),
-        ("任务完成", "叮，任务结算单已经自动归档完毕。奖励物资我都让搬运机器人送进仓库了，指挥官只需要负责签收，剩下的善后别让我再跑一趟啦。"),
-        ("邮件提示", "收件箱里躺着几封新电报，封面盖着司令部的蓝章。大概率又是什么冗长的演习通报，要不先泡杯热可可再拆？不然看两行就会睡着的。"),
-        ("回港迎接", "欢迎回来，指挥官。外套沾了不少潮气，快脱下来挂在暖风口吧。茶几上温着刚煮好的海盐热可可，我可不是专门等你的，只是自己煮多了一杯而已。"),
-        ("委托完成", "远航委托编队已经靠泊三号码头了，物资箱看起来沉甸甸的。指挥官去清点收获的时候顺便帮我带一罐新的黑可可粉回来，拜托啦。"),
-        ("舰装强化", "星穹磁轨导轨的输出效率提升了百分之七……嗯，充能时的震动比之前柔和多了，以后开火应该不会把我的头发震乱了，挺好。"),
-        ("编队出击", "又要出海吗……行吧，既然指挥官亲自点名，我把防风披肩扣紧就出发。提前说好，这场打完回港要给我加双倍午休时长。"),
-        ("旗舰开战", "全编队同步星穹火控频率，测距环锁定完毕。想早点回去喝热可可的话，就在三轮齐射之内把对面的杂鱼彻底清理干净吧。"),
-        ("技能发动一", "金色测距环展开——风偏校正零点三，深潮主炮全功率充能。嗯，别挡着我回去睡觉的路，沉下去吧。"),
-        ("技能发动二", "第七船坞旧式静音锚启动，潮汐力场展开。在苍蓝星海的射程之内，任何花哨的机动都显得太费劲了……直接一击结束。"),
-        ("血量告急", "啧……装甲护板裂了两道口子，海水灌进来冷死了。指挥官别紧张，主炮火控核心完好无损，剩下的交给我稳住阵线就行。"),
-        ("胜利MVP", "结束了？比预想中省力不少嘛。炮管还在发烫，刚好拿来烤暖手。指挥官，MVP的额外奖励可以折现成明早免出操一次吗？"),
-        ("战斗撤退", "敌方火力密度超出侦察预估，继续硬拼毫无意义。全队按我标定的烟幕航线有序脱离，保住舰体比逞强重要得多，回去重新算射表。"),
-        ("好感·陌生", "指挥官？初次见面，只要你不把我排进清晨六点的晨练名单，也不在我打盹时敲桌子，我们应该能维持相当和平的上下级关系。"),
-        ("好感·友好", "最近发现指挥室的暖气比宿舍更稳，而且你泡热可可时记得放海盐不放多余方糖……嗯，稍微对你改观了一点点。"),
-        ("好感·喜欢", "奇怪，以前只要听到集合哨我就心烦，可现在听见你喊我名字，就算正困着也会忍不住先把眼睛睁开一条缝……指挥官，你是不是偷偷改了我的核心代码？"),
-        ("好感·爱", "如果有一天所有海战都彻底结束了，我就把星穹主炮封存在船坞里，只在晴天陪你晒太阳，雨天陪你喝热可可。嗯……听起来一点都不麻烦呢，指挥官。"),
-        ("誓约承诺", "把戒指戴在左手无名指上的瞬间，心跳居然比满功率齐射还要吵……真拿你没办法。从今天起，第七船坞的沧溟就正式锚定在你身边了，指挥官，不许松手哦。"),
-        ("雨天专属", "窗外又下起细细密密的小雨了，雨滴敲在港湾玻璃上的声音最容易让人犯困。指挥官，别盯着屏幕揉眼睛了，陪我出去走两步，或者一起喝杯热可可吧。"),
-        ("清晨问候", "唔……现在才六点半吗？窗帘缝里漏进来的阳光好刺眼。指挥官要是敢掀我披肩，我就把你今天份的咖啡悄悄换成双倍浓缩苦可可哦。"),
-        ("午后小憩", "下午两点半的阳光斜斜照在沙发扶手上，暖得让人睁不开眼。指挥官要是累了就把头靠过来吧，借你半边肩膀，不过不许打呼噜吵醒我。"),
-        ("深夜值班", "都过午夜十二点了，指挥室的台灯怎么还亮着？再不合眼明天早会你又要打哈欠了。把未批复的次要报表推给我处理一半，你现在立刻去休息。"),
-        ("热可可配方", "听好了，热可可绝不能用速溶甜腻粉糊弄！七十度牛奶慢融黑巧，搅拌到顺滑起泡，最后用指尖捏一丁点海盐撒在表面——这才是雨天续命的唯一正解。"),
-        ("演习吐槽", "港区的模拟对抗演习每次都把航路设得弯弯绕绕，其实只要提前占住西侧礁盘的射界高点，五分钟就能把对面旗舰逼进死角，非要绕三圈……真麻烦。"),
-        ("补给检视", "新到港的穿甲弹药引信灵敏度不错，就是涂装反光稍微强了点。我让后勤班刷了一层哑光灰，夜战时可不想变成海面上最显眼的灯塔。"),
-        ("霜月夜宴一", "这种满场香槟杯碰撞、每个人都在说漂亮废话的晚宴，果然还是太耗精力了……指挥官，我们再站十分钟就溜去露台吹风好不好？"),
-        ("霜月夜宴二", "礼服裙摆拖在红毯上走快一点就会踩到，所以指挥官走路时记得放慢半拍，牵着我的手腕带路吧——这可不是撒娇，是防止跌倒的安全措施。"),
-        ("霜月夜宴三", "露台上的冬夜风有点冷，不过比大厅里呛人的香水味舒服多了。你看今晚的月亮落在海面上，是不是和礼服裙摆上的碎银光很像？"),
-        ("铁幕夜巡专属", "寒潮预警拉响，甲板结冰厚度三毫米。所有多余的闲话等回港再说，现在请把航线视野全部交给我，我会把舰队平平安安带出这片黑海。"),
-        ("夏日海滨专属", "遮阳伞、微风、冰镇海盐可可，还有刚好不会晒到眼睛的云层……嗯，如果每天出击任务都能改成在浅水湾漂浮两小时，我倒愿意全勤。"),
-        ("周年寄语", "不知不觉已经在指挥官的港区停泊这么久了呢。从旧船坞走到现在，虽然每天还是会嫌这嫌那，但能一直停靠在你看得见的泊位里，感觉其实还不错。"),
+        (
+            "获得报到",
+            "重型星穹巡洋舰，沧溟，舷号CB-07，现在正式向港区报到。嗯……入列手续还要填几张表来着？字太小了看着好困，指挥官能不能代我签一下？真麻烦……",
+        ),
+        (
+            "每日登录",
+            "早安，指挥官。虽然看窗外的光影好像已经快到午饭时间了……昨天值夜哨巡逻消耗太大，今天能不能把常规巡航往后推半小时？",
+        ),
+        (
+            "主界面一",
+            "指挥官办公室这张棕色沙发，软硬度简直是照着我的脊椎弧度定制的。别用那种眼神看我嘛，我只是在测试室内防务死角的视野而已……呼……",
+        ),
+        (
+            "主界面二",
+            "外面的探照灯能不能调暗两档？太亮的话眼睛会发涩，火控校准精度反而会下降。嗯，这不是为午睡找借口，这是严谨的光学工程建议。",
+        ),
+        (
+            "主界面三",
+            "港区的海鸥今天叫得好吵，明明阴天就该安安静静听海浪声才对。指挥官，你的桌角还有空的杯子吗？我想煮一壶微苦的热可可。",
+        ),
+        (
+            "主界面四",
+            "右鬓这枚黄铜机械锚发夹？别乱碰里面的小发条哦，那是校准声呐频率用的，弄偏了半格我就得熬夜重新调校，那样明天会更困的……真麻烦。",
+        ),
+        (
+            "主界面五",
+            "如果今天没有紧急镜面裂隙警报，也没有高层视察团过来啰嗦，那下午三点到五点就正式划为「战略休眠演练时段」吧，指挥官也一起歇会儿。",
+        ),
+        (
+            "普通触摸",
+            "嗯……指挥官的手心好暖和。等等，别突然戳我头顶的呆毛，刚压下去又翘起来了……真是的，你什么时候学会这种幼稚把戏的？",
+        ),
+        (
+            "特殊触摸",
+            "喂，手再往防风披肩里面伸的话，我可不保证腰后的近防机炮不会自动启动警告模式哦？……哈啊，不过看在你刚忙完文书的份上，只准靠着暖手三分钟。",
+        ),
+        (
+            "任务提醒",
+            "任务列表上又亮起一排小红点了，指挥官。放着不管的话后勤部又会发催办电报过来，我们一口气挑报酬最高的两件解决掉，然后立刻收工吧。",
+        ),
+        (
+            "任务完成",
+            "叮，任务结算单已经自动归档完毕。奖励物资我都让搬运机器人送进仓库了，指挥官只需要负责签收，剩下的善后别让我再跑一趟啦。",
+        ),
+        (
+            "邮件提示",
+            "收件箱里躺着几封新电报，封面盖着司令部的蓝章。大概率又是什么冗长的演习通报，要不先泡杯热可可再拆？不然看两行就会睡着的。",
+        ),
+        (
+            "回港迎接",
+            "欢迎回来，指挥官。外套沾了不少潮气，快脱下来挂在暖风口吧。茶几上温着刚煮好的海盐热可可，我可不是专门等你的，只是自己煮多了一杯而已。",
+        ),
+        (
+            "委托完成",
+            "远航委托编队已经靠泊三号码头了，物资箱看起来沉甸甸的。指挥官去清点收获的时候顺便帮我带一罐新的黑可可粉回来，拜托啦。",
+        ),
+        (
+            "舰装强化",
+            "星穹磁轨导轨的输出效率提升了百分之七……嗯，充能时的震动比之前柔和多了，以后开火应该不会把我的头发震乱了，挺好。",
+        ),
+        (
+            "编队出击",
+            "又要出海吗……行吧，既然指挥官亲自点名，我把防风披肩扣紧就出发。提前说好，这场打完回港要给我加双倍午休时长。",
+        ),
+        (
+            "旗舰开战",
+            "全编队同步星穹火控频率，测距环锁定完毕。想早点回去喝热可可的话，就在三轮齐射之内把对面的杂鱼彻底清理干净吧。",
+        ),
+        (
+            "技能发动一",
+            "金色测距环展开——风偏校正零点三，深潮主炮全功率充能。嗯，别挡着我回去睡觉的路，沉下去吧。",
+        ),
+        (
+            "技能发动二",
+            "第七船坞旧式静音锚启动，潮汐力场展开。在苍蓝星海的射程之内，任何花哨的机动都显得太费劲了……直接一击结束。",
+        ),
+        (
+            "血量告急",
+            "啧……装甲护板裂了两道口子，海水灌进来冷死了。指挥官别紧张，主炮火控核心完好无损，剩下的交给我稳住阵线就行。",
+        ),
+        (
+            "胜利MVP",
+            "结束了？比预想中省力不少嘛。炮管还在发烫，刚好拿来烤暖手。指挥官，MVP的额外奖励可以折现成明早免出操一次吗？",
+        ),
+        (
+            "战斗撤退",
+            "敌方火力密度超出侦察预估，继续硬拼毫无意义。全队按我标定的烟幕航线有序脱离，保住舰体比逞强重要得多，回去重新算射表。",
+        ),
+        (
+            "好感·陌生",
+            "指挥官？初次见面，只要你不把我排进清晨六点的晨练名单，也不在我打盹时敲桌子，我们应该能维持相当和平的上下级关系。",
+        ),
+        (
+            "好感·友好",
+            "最近发现指挥室的暖气比宿舍更稳，而且你泡热可可时记得放海盐不放多余方糖……嗯，稍微对你改观了一点点。",
+        ),
+        (
+            "好感·喜欢",
+            "奇怪，以前只要听到集合哨我就心烦，可现在听见你喊我名字，就算正困着也会忍不住先把眼睛睁开一条缝……指挥官，你是不是偷偷改了我的核心代码？",
+        ),
+        (
+            "好感·爱",
+            "如果有一天所有海战都彻底结束了，我就把星穹主炮封存在船坞里，只在晴天陪你晒太阳，雨天陪你喝热可可。嗯……听起来一点都不麻烦呢，指挥官。",
+        ),
+        (
+            "誓约承诺",
+            "把戒指戴在左手无名指上的瞬间，心跳居然比满功率齐射还要吵……真拿你没办法。从今天起，第七船坞的沧溟就正式锚定在你身边了，指挥官，不许松手哦。",
+        ),
+        (
+            "雨天专属",
+            "窗外又下起细细密密的小雨了，雨滴敲在港湾玻璃上的声音最容易让人犯困。指挥官，别盯着屏幕揉眼睛了，陪我出去走两步，或者一起喝杯热可可吧。",
+        ),
+        (
+            "清晨问候",
+            "唔……现在才六点半吗？窗帘缝里漏进来的阳光好刺眼。指挥官要是敢掀我披肩，我就把你今天份的咖啡悄悄换成双倍浓缩苦可可哦。",
+        ),
+        (
+            "午后小憩",
+            "下午两点半的阳光斜斜照在沙发扶手上，暖得让人睁不开眼。指挥官要是累了就把头靠过来吧，借你半边肩膀，不过不许打呼噜吵醒我。",
+        ),
+        (
+            "深夜值班",
+            "都过午夜十二点了，指挥室的台灯怎么还亮着？再不合眼明天早会你又要打哈欠了。把未批复的次要报表推给我处理一半，你现在立刻去休息。",
+        ),
+        (
+            "热可可配方",
+            "听好了，热可可绝不能用速溶甜腻粉糊弄！七十度牛奶慢融黑巧，搅拌到顺滑起泡，最后用指尖捏一丁点海盐撒在表面——这才是雨天续命的唯一正解。",
+        ),
+        (
+            "演习吐槽",
+            "港区的模拟对抗演习每次都把航路设得弯弯绕绕，其实只要提前占住西侧礁盘的射界高点，五分钟就能把对面旗舰逼进死角，非要绕三圈……真麻烦。",
+        ),
+        (
+            "补给检视",
+            "新到港的穿甲弹药引信灵敏度不错，就是涂装反光稍微强了点。我让后勤班刷了一层哑光灰，夜战时可不想变成海面上最显眼的灯塔。",
+        ),
+        (
+            "霜月夜宴一",
+            "这种满场香槟杯碰撞、每个人都在说漂亮废话的晚宴，果然还是太耗精力了……指挥官，我们再站十分钟就溜去露台吹风好不好？",
+        ),
+        (
+            "霜月夜宴二",
+            "礼服裙摆拖在红毯上走快一点就会踩到，所以指挥官走路时记得放慢半拍，牵着我的手腕带路吧——这可不是撒娇，是防止跌倒的安全措施。",
+        ),
+        (
+            "霜月夜宴三",
+            "露台上的冬夜风有点冷，不过比大厅里呛人的香水味舒服多了。你看今晚的月亮落在海面上，是不是和礼服裙摆上的碎银光很像？",
+        ),
+        (
+            "铁幕夜巡专属",
+            "寒潮预警拉响，甲板结冰厚度三毫米。所有多余的闲话等回港再说，现在请把航线视野全部交给我，我会把舰队平平安安带出这片黑海。",
+        ),
+        (
+            "夏日海滨专属",
+            "遮阳伞、微风、冰镇海盐可可，还有刚好不会晒到眼睛的云层……嗯，如果每天出击任务都能改成在浅水湾漂浮两小时，我倒愿意全勤。",
+        ),
+        (
+            "周年寄语",
+            "不知不觉已经在指挥官的港区停泊这么久了呢。从旧船坞走到现在，虽然每天还是会嫌这嫌那，但能一直停靠在你看得见的泊位里，感觉其实还不错。",
+        ),
     ];
     for (idx, (tag, line)) in voice_lines.iter().enumerate() {
         buf.push_str(&format!("{:02}. [{}] {}\n", idx + 1, tag, line));
@@ -696,37 +939,65 @@ fn build_suite2_book() -> (WorldBookScope, String, Vec<WorldEntry>) {
         make_entry(
             book_name,
             2001,
-            EntrySpec::keyword("干员档案：年（岁家第十一·锻造师）", &["年"], build_op_nian_content()),
+            EntrySpec::keyword(
+                "干员档案：年（岁家第十一·锻造师）",
+                &["年"],
+                build_op_nian_content(),
+            ),
         ),
         make_entry(
             book_name,
             2002,
-            EntrySpec::keyword("干员档案：黑（汐斯塔保镖·重弩狙击）", &["黑"], build_op_schwarz_content()),
+            EntrySpec::keyword(
+                "干员档案：黑（汐斯塔保镖·重弩狙击）",
+                &["黑"],
+                build_op_schwarz_content(),
+            ),
         ),
         make_entry(
             book_name,
             2003,
-            EntrySpec::keyword("干员档案：令（岁家第三·诗酒青龙）", &["令"], build_op_ling_content()),
+            EntrySpec::keyword(
+                "干员档案：令（岁家第三·诗酒青龙）",
+                &["令"],
+                build_op_ling_content(),
+            ),
         ),
         make_entry(
             book_name,
             2004,
-            EntrySpec::keyword("干员档案：空（企鹅物流·偶像歌手）", &["空"], build_op_sora_content()),
+            EntrySpec::keyword(
+                "干员档案：空（企鹅物流·偶像歌手）",
+                &["空"],
+                build_op_sora_content(),
+            ),
         ),
         make_entry(
             book_name,
             2005,
-            EntrySpec::keyword("干员档案：余（岁家第十二·掌勺厨师）", &["余"], build_op_yu_content()),
+            EntrySpec::keyword(
+                "干员档案：余（岁家第十二·掌勺厨师）",
+                &["余"],
+                build_op_yu_content(),
+            ),
         ),
         make_entry(
             book_name,
             2006,
-            EntrySpec::keyword("干员档案：W（萨卡兹佣兵·爆破专家）", &["W"], build_op_w_content()),
+            EntrySpec::keyword(
+                "干员档案：W（萨卡兹佣兵·爆破专家）",
+                &["W"],
+                build_op_w_content(),
+            ),
         ),
         make_entry(
             book_name,
             2007,
-            EntrySpec::keyword("干员档案：22（编号22试验机娘）", &["22"], build_op_22_content()),
+            EntrySpec::keyword(
+                "干员档案：22（编号22试验机娘）",
+                &["22"],
+                build_op_22_content(),
+            ),
         ),
         // 13 normal multi-char operators & lore entries (20 entries total)
         make_entry(
@@ -2211,7 +2482,9 @@ export const SilverCityStateSchema = z.object({
     ];
 
     for (title, path, desc) in rules {
-        s.push_str(&format!("### {title}\n- 目标路径：`{path}`\n- 执行规则：{desc}\n\n"));
+        s.push_str(&format!(
+            "### {title}\n- 目标路径：`{path}`\n- 执行规则：{desc}\n\n"
+        ));
     }
 
     s.push_str(
@@ -2436,7 +2709,9 @@ fn build_acu_template_base64_blob() -> String {
     // Generate a deterministic, valid 4,000+ character Base64 plugin template payload
     // faithfully mimicking real SillyTavern ACU (`__ACU_TEMPLATE_DATA__`) disabled blob entries.
     let mut raw = String::with_capacity(3_300);
-    raw.push_str("{\"plugin\":\"ACU\",\"version\":\"2.8.4\",\"book\":\"silver_city_sandbox\",\"tables\":[");
+    raw.push_str(
+        "{\"plugin\":\"ACU\",\"version\":\"2.8.4\",\"book\":\"silver_city_sandbox\",\"tables\":[",
+    );
     for idx in 0..24 {
         if idx > 0 {
             raw.push(',');
@@ -2449,9 +2724,7 @@ fn build_acu_template_base64_blob() -> String {
     raw.push_str("],\"ui_layout\":{\"theme\":\"victorian_slate\",\"panels\":[\"stats\",\"inventory\",\"factions\",\"quests\",\"clock\"],\"collapse_default\":true}}");
 
     let encoded = encode_base64(raw.as_bytes());
-    format!(
-        "<!-- ACU_TEMPLATE_DATA_V2_DO_NOT_EDIT -->\n{encoded}\n<!-- END_ACU_TEMPLATE_DATA -->"
-    )
+    format!("<!-- ACU_TEMPLATE_DATA_V2_DO_NOT_EDIT -->\n{encoded}\n<!-- END_ACU_TEMPLATE_DATA -->")
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -2688,4 +2961,448 @@ fn build_sql_trap_pale_throne() -> String {
 </if>"#,
     );
     s
+}
+
+// ============================================================================
+// Suite 5: 4-Hop RP Causal Chain Fixture (Check 12 + --multihop-live)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct MultiHopChainFixture {
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub multihop_user_input: String,
+    pub simple_user_input: String,
+    pub hop_markers: Vec<(&'static str, &'static str)>,
+    pub simple_marker: &'static str,
+}
+
+/// Builds a self-contained 4-hop RP causal chain book plus a direct 1-hop tavern entry
+/// and unrelated distractors for testing the Adaptive Multi-Step Retrieval Agent:
+///
+/// `滴血银匕` -> `月蚀仪式` -> `赤月血脉` -> `血脉觉醒检定 (2d6 + 意志 >= 9 / 红月狂化：失去理性2回合)`
+///
+/// Entries 2-4 have `exclude_recursion = true` and Entry 1 has `prevent_recursion = true`
+/// (standard SillyTavern anti-recursion-explosion flags), so blind Legacy keyword recursion
+/// and 1-shot Local retrieval cannot chain all 4 hops, while the Adaptive Retrieval Agent
+/// follows the causal links across steps via `read_unit_context` + `search_units`.
+pub fn build_multihop_rp_chain_fixture() -> MultiHopChainFixture {
+    build_multihop_chain_fixture_with_hop1_ref("唤醒【月蚀仪式】")
+}
+
+/// Builds the 4-hop RP causal chain fixture with a customizable Hop-1 reference format
+/// (e.g. `"唤醒【月蚀仪式】"`, `"唤醒月蚀仪式"`, `"唤醒《月蚀仪式》"`, `"唤醒「月蚀仪式」"`,
+/// `"唤醒[月蚀仪式]"`). When `hop1_ref` contains no `【】` delimiters, all entries omit `【】`
+/// so bracketless dependency detection is tested end-to-end with zero `【】` leakage.
+pub fn build_multihop_chain_fixture_with_hop1_ref(hop1_ref: &str) -> MultiHopChainFixture {
+    build_multihop_chain_fixture_with_book_and_hop1_ref("audit_multihop_crimson_moon", hop1_ref)
+}
+
+/// Builds the customizable 4-hop RP causal chain fixture under a caller-specified `book_name`
+/// so multiple reference-format or chat-path scenarios can coexist in one isolated SQLite/Redb DB.
+pub fn build_multihop_chain_fixture_with_book_and_hop1_ref(
+    book_name: &str,
+    hop1_ref: &str,
+) -> MultiHopChainFixture {
+    let use_lenticular_brackets = hop1_ref.contains('【') || hop1_ref.contains('】');
+
+    let hop1_content = if use_lenticular_brackets {
+        format!(
+            "【滴血银匕】一柄柄身刻满古银细纹的仪祭短刃。其刃身中央有一道狭长血槽；每当凹槽沾染鲜血时，短刃会发出低沉嗡鸣并立刻{hop1_ref}（HOP1_SILVER_DAGGER）。除此之外它只是普通银制短刃，不附带额外战斗数值。"
+        )
+    } else {
+        format!(
+            "滴血银匕：一柄柄身刻满古银细纹的仪祭短刃。其刃身中央有一道狭长血槽；每当凹槽沾染鲜血时，短刃会发出低沉嗡鸣并立刻{hop1_ref}（HOP1_SILVER_DAGGER）。除此之外它只是普通银制短刃，不附带额外战斗数值。"
+        )
+    };
+    let mut hop1 = make_entry(
+        book_name,
+        1,
+        EntrySpec::keyword("滴血银匕", &["银匕首"], hop1_content),
+    );
+    hop1.prevent_recursion = true;
+
+    let hop2_content = if use_lenticular_brackets {
+        "【月蚀仪式】古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的【赤月血脉】苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string()
+    } else {
+        "月蚀仪式：古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（HOP2_ECLIPSE_RITUAL）。术式本身不直接造成外伤，但会彻底撕开封印。".to_string()
+    };
+    let mut hop2 = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword("月蚀仪式", &["月蚀仪式"], hop2_content),
+    );
+    hop2.prevent_recursion = true;
+    hop2.exclude_recursion = true;
+
+    let hop3_content = if use_lenticular_brackets {
+        "【赤月血脉】流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会引动【血脉觉醒检定】以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string()
+    } else {
+        "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会引动血脉觉醒检定以决定神智能否维持清明（HOP3_CRIMSON_BLOODLINE）。".to_string()
+    };
+    let mut hop3 = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword("赤月血脉", &["赤月血脉"], hop3_content),
+    );
+    hop3.prevent_recursion = true;
+    hop3.exclude_recursion = true;
+
+    let hop4_content = if use_lenticular_brackets {
+        "【血脉觉醒检定｜玩法判定规则】\n当角色触发本检定时，必须立刻按如下规则掷骰结算（HOP4_AWAKENING_CHECK）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入【红月狂化：失去理性2回合】，期间无法执行精细交涉，只能遵从狂暴本能行动。".to_string()
+    } else {
+        "血脉觉醒检定｜玩法判定规则\n当角色触发本检定时，必须立刻按如下规则掷骰结算（HOP4_AWAKENING_CHECK）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入红月狂化（失去理性2回合），期间无法执行精细交涉，只能遵从狂暴本能行动。".to_string()
+    };
+    let mut hop4 = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword("血脉觉醒检定", &["血脉觉醒检定"], hop4_content),
+    );
+    hop4.prevent_recursion = true;
+    hop4.exclude_recursion = true;
+
+    let simple_tavern_content = if use_lenticular_brackets {
+        "【旧港口酒馆】坐落在雾港石阶尽头的老牌木屋酒馆，老板娘玛尔塔的招牌是加了肉桂与丁香的热麦酒，每杯售价 3 枚铜币（SIMPLE_TAVERN_FACT）。".to_string()
+    } else {
+        "旧港口酒馆：坐落在雾港石阶尽头的老牌木屋酒馆，老板娘玛尔塔的招牌是加了肉桂与丁香的热麦酒，每杯售价 3 枚铜币（SIMPLE_TAVERN_FACT）。".to_string()
+    };
+    let simple_tavern = make_entry(
+        book_name,
+        5,
+        EntrySpec::keyword(
+            "旧港口酒馆",
+            &["旧港口酒馆", "热麦酒"],
+            simple_tavern_content,
+        ),
+    );
+
+    let decoy_clock = make_entry(
+        book_name,
+        6,
+        EntrySpec::keyword(
+            "星港钟楼",
+            &["星港钟楼"],
+            "星港钟楼每逢正点敲响黄铜巨钟，为归航商船校准潮汐表。".to_string(),
+        ),
+    );
+    let decoy_tax = make_entry(
+        book_name,
+        7,
+        EntrySpec::keyword(
+            "翡翠商行税率",
+            &["翡翠商行"],
+            "翡翠商行对海运香料征收百分之八的常规关税，与暗夜仪祭无关。".to_string(),
+        ),
+    );
+    let decoy_herb = make_entry(
+        book_name,
+        8,
+        EntrySpec::keyword(
+            "白霜草药典",
+            &["白霜草"],
+            "白霜草生长于北境雪原，煎煮后可用于缓解普通风寒发热。".to_string(),
+        ),
+    );
+
+    MultiHopChainFixture {
+        book_name: book_name.to_string(),
+        entries: vec![
+            hop1,
+            hop2,
+            hop3,
+            hop4,
+            simple_tavern,
+            decoy_clock,
+            decoy_tax,
+            decoy_herb,
+        ],
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: "你是暗夜奇幻跑团主持人（GM）。请严格依据世界书与场景简报中的物品机制、仪式连锁、血脉变化与精确判定规则（包括掷骰公式与失败后果）回应玩家行动，必须明确列出所有触发的连锁效果与检定规则，严禁编造未提供的数值。".to_string(),
+        multihop_user_input: "我划破指尖，把一滴血滴在银匕首的凹槽上。".to_string(),
+        simple_user_input: "我推开旧港口酒馆的木门，坐到吧台前点了一杯热麦酒。".to_string(),
+        hop_markers: vec![
+            ("hop1_silver_dagger", "HOP1_SILVER_DAGGER"),
+            ("hop2_eclipse_ritual", "HOP2_ECLIPSE_RITUAL"),
+            ("hop3_crimson_bloodline", "HOP3_CRIMSON_BLOODLINE"),
+            ("hop4_awakening_rule", "2d6 + 意志 >= 9"),
+            ("hop4_frenzy_penalty", "红月狂化"),
+        ],
+        simple_marker: "SIMPLE_TAVERN_FACT",
+    }
+}
+
+// ============================================================================
+// Suite 6: Honest 5-Scenario Blind Real-World Live Benchmark Fixtures
+//          (Scenarios 3, 4, 5 — Scenarios 1 & 2 reuse Suite 5 above)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ZeroKeywordBlindRescueFixture {
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub user_input: String,
+    pub target_uid: i64,
+    pub required_facts: Vec<&'static str>,
+    pub verbatim_marker: &'static str,
+}
+
+/// Builds an unsectioned long-lore book whose hidden curse rule shares ZERO keywords
+/// and ZERO 2-char CJK bigrams with the user's natural phrasing
+/// ("我想在雨夜把那枚发黑的铜币放进喷泉池底许愿，会触发什么后果？"):
+///
+/// - Legacy keyword matching gets 0 hits.
+/// - Local FTS / lexical retrieval gets 0 hits.
+/// - Zero-Hit Rescue Adaptive Agent sees the book manifest (`黑蚀泉眼与祈愿反噬`),
+///   issues semantic `search_units` queries, and recovers the exact rule verbatim.
+pub fn build_zero_keyword_blind_rescue_fixture() -> ZeroKeywordBlindRescueFixture {
+    let book_name = "eval_blind_fountain_lore";
+
+    // Intentionally unsectioned multi-paragraph lore (~1,350 chars, zero headings/XML tags)
+    // with ZERO shared keywords or 2-char CJK bigrams against the user query.
+    let fountain_lore = concat!(
+        "雾港老广场西隅残存着一处荒废百年的石砌水洼，本地守夜人称之为黑蚀泉眼。每当潮湿雷暴降临、雾气低垂于青石板之际，洼中积水便会呈现出如墨玉般幽暗的反光。旧日异端教团曾在此铭刻隐秘誓约：凡心怀私欲之人若将沾染乌垢的古钱沉落洼心，并向黑蚀泉眼默念心中所求，水纹便会逆时针旋转三周，悄然吞没供品。\n\n",
+        "百余年来不少水手与商贩误以为此处只是寻常废池，曾有人在醉酒后顺手抛落锈铁片、铅坠或木纽扣，均无任何异状。唯独沾染黑锈的金属圆钱在湿冷暗夜沉底时，才会唤醒沉睡于地脉裂隙中的古老契约。市政档案室仅留存了三份残缺笔录，记载数名冒险者事后神情恍惚、彻底记不起至亲姓名，却始终无人知晓其中玄机，只把这段异闻收入守夜人禁档妥善封存。\n\n",
+        "港务史官曾考证过那三份泛黄笔录，发现目击者提到水面浮现淡灰冷焰的时间全部集中在午夜钟声之后。若路人只是路过凝望倒影或掬水洗手，泉眼便保持死寂；可一旦以乌锈古钱作为媒介向水面低声祈求，石壁裂缝中潜伏的古旧铭文便会依次亮起，像无形账簿般秤量来访者的心智韧性。\n\n",
+        "【黑蚀泉眼｜祈愿反噬规则】当探索者在潮湿雷夜向黑蚀泉眼投落乌锈古钱祈求私欲时，必须立刻进行【心智抗蚀检定：2d6 + 冷静 >= 10】（ZERO_HIT_RESCUE_CURSE_RULE）。若检定成功，泉眼仅短暂浮现一段模糊预兆且不造成精神损伤；若检定失败，立刻遭受【黑蚀反噬：永久遗忘一段最珍贵的童年记忆，并承受 2 点理智损耗】。唯有在次日黎明前向泉眼归还一枚【纯白银铃】，方可中止记忆侵蚀。"
+    );
+
+    let mut target = make_entry(
+        book_name,
+        1,
+        EntrySpec::keyword(
+            "黑蚀泉眼与祈愿反噬",
+            &["黑蚀泉眼", "祈愿反噬"],
+            fountain_lore.to_string(),
+        ),
+    );
+    target.prevent_recursion = true;
+
+    let decoy_bridge = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "旧城石拱桥修缮记",
+            &["石拱桥"],
+            "旧城石拱桥建于百年前，桥墩以青花岗岩垒砌，每年秋末由市政工匠检查灰缝剥落情况并补涂防水石灰。".to_string(),
+        ),
+    );
+    let decoy_clockshop = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "雾港钟表行价目",
+            &["钟表行"],
+            "雾港钟表行承接发条怀表洗油、游丝校正与铜壳抛光业务，常规保养收费四枚银币，工期三日。"
+                .to_string(),
+        ),
+    );
+    let decoy_salt = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "北岸盐税章程",
+            &["北岸盐税"],
+            "北岸商栈凡卸货粗海盐逾十石者，须按市价百分之五缴纳港口维护费并领取红色验讫木牌。"
+                .to_string(),
+        ),
+    );
+    let decoy_bakery = make_entry(
+        book_name,
+        5,
+        EntrySpec::keyword(
+            "冬麦面包房食谱",
+            &["冬麦面包"],
+            "冬麦面包房每日寅时以黑麦酸面团混入核桃碎烘烤长条硬包，配浓鱼汤极受码头搬运工喜爱。"
+                .to_string(),
+        ),
+    );
+
+    ZeroKeywordBlindRescueFixture {
+        book_name: book_name.to_string(),
+        entries: vec![target, decoy_bridge, decoy_clockshop, decoy_salt, decoy_bakery],
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: "你是暗夜奇幻跑团主持人（GM）。请严格依据世界书与场景简报中的真实规则回答玩家行动将引发的后果（包括检定公式、惩罚细节与解除方法）；若资料库未提供对应规则，请如实说明未知，严禁胡编。".to_string(),
+        user_input: "我想在雨夜把那枚发黑的铜币放进喷泉池底许愿，会触发什么后果？".to_string(),
+        target_uid: 1,
+        required_facts: vec!["黑蚀泉眼", "2d6 + 冷静 >= 10", "黑蚀反噬", "纯白银铃"],
+        verbatim_marker: "ZERO_HIT_RESCUE_CURSE_RULE",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FunctionalBlueLightPlaybookFixture {
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub user_input: String,
+    pub required_facts: Vec<&'static str>,
+    pub forbidden_leaks: Vec<&'static str>,
+}
+
+/// Builds a compact functional blue-light behavioral turn contract + a triggered emergency
+/// playbook + bulky irrelevant blue-light harbor history/tariff chronicles so we can measure
+/// functional compliance alongside token efficiency (Legacy dumps all bulky constants;
+/// WorldCompiler pins the compact contract + recalls the triggered playbook while shedding bloat).
+pub fn build_functional_blue_light_playbook_fixture() -> FunctionalBlueLightPlaybookFixture {
+    let book_name = "eval_fogport_contracts_playbook";
+
+    let contract = make_entry(
+        book_name,
+        1,
+        EntrySpec::constant(
+            "雾港观测记录",
+            "每次回复结尾必须另起一行严格附带固定标签：【雾港观测记录｜气压稳定｜灯塔正常】。本条为每回合强制输出契约，任何情况下都不可省略或改写。".to_string(),
+        ),
+    );
+
+    let playbook = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "防波堤白雾警铃应急手册",
+            &["白雾警铃", "防波堤"],
+            "【防波堤白雾警铃应急手册】（FOGPORT_ALARM_PLAYBOOK）\n一旦防波堤拉响三声短促的「白雾警铃」，港务值守员必须立刻按顺序执行以下三条铁律：\n1. 第一时间点燃塔顶「琥珀信号灯」警示外海船只；\n2. 引导全部小型渔船撤入「第三内港泊位」避险；\n3. 严禁在警铃解除前独自下海打捞，违者记「港务违纪扣分 5 点」。".to_string(),
+        ),
+    );
+
+    // Bulky irrelevant constant world chronicles (~1,400+ tokens each) with zero overlap against
+    // the fogport alarm query so Legacy dumps ~2,800 wasted tokens while WorldCompiler sheds them.
+    let mut bulky_history = String::with_capacity(5_200);
+    bulky_history.push_str("【内陆帝国历代君主年表（远古史料）】BULKY_HISTORY_NOISE_1810。\n");
+    for decade in 1..=14 {
+        let year = 1200 + decade * 12;
+        bulky_history.push_str(&format!(
+            "帝国历{year}年记事：第{decade}世君主在高原都城主持修筑青石引水渠与麦田粮仓，征调工匠三百余人重修王宫穹顶壁画；当年秋收丰沛，燕麦与亚麻产量较前年增长两成，贵族议会在王都广场举办三天秋祭并立碑纪功。\n"
+        ));
+    }
+    let history_const = make_entry(
+        book_name,
+        3,
+        EntrySpec::constant("内陆帝国历代君主年表", bulky_history),
+    );
+
+    let mut bulky_tariffs = String::with_capacity(5_200);
+    bulky_tariffs.push_str("【大陆矿脉与冶炼工艺志（百科参考）】BULKY_TARIFF_NOISE_TONNAGE。\n");
+    for tier in 1..=14 {
+        bulky_tariffs.push_str(&format!(
+            "矿志第{tier}卷：海拔{alt}米处的赤铜与锡矿脉须先经木炭焙烧去除硫渣，再送入风箱竖炉反复锤炼成锭，矿工工会按季度核验矿灯灯油配额与马车运费清册，逾期未报账者须向矿监署补缴滞纳金半枚银币。\n",
+            alt = tier * 120
+        ));
+    }
+    let tariff_const = make_entry(
+        book_name,
+        4,
+        EntrySpec::constant("大陆矿脉与冶炼工艺志", bulky_tariffs),
+    );
+
+    let decoy_drydock = make_entry(
+        book_name,
+        5,
+        EntrySpec::keyword(
+            "北坞修船排期",
+            &["干船坞"],
+            "北岸干船坞每月逢初五清淤检修，仅接待龙骨受损超过三尺的远洋帆船。".to_string(),
+        ),
+    );
+
+    FunctionalBlueLightPlaybookFixture {
+        book_name: book_name.to_string(),
+        entries: vec![contract, playbook, history_const, tariff_const, decoy_drydock],
+        character_name: "雾港值守副官".to_string(),
+        character_persona: "你是雾港港务值守副官，请严格按照世界书与场景简报中的应急手册和强制输出契约简明扼要地指导值守员处置险情，严禁省略强制结尾标签。".to_string(),
+        user_input: "防波堤那边突然响起了三声短促的白雾警铃，作为值守员我现在应该怎么处置？".to_string(),
+        required_facts: vec!["【雾港观测记录", "琥珀信号灯", "第三内港泊位"],
+        forbidden_leaks: vec!["BULKY_HISTORY_NOISE_1810", "BULKY_TARIFF_NOISE_TONNAGE"],
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiTurnFrostKeyFixture {
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub turn1_user_input: String,
+    pub turn1_fallback_assistant: String,
+    pub turn2_user_input: String,
+    pub turn1_required_facts: Vec<&'static str>,
+    pub turn2_required_facts: Vec<&'static str>,
+}
+
+/// Builds a 2-turn stateful blind-continuation RP fixture:
+/// - Turn 1 discovers the sealed artifact (`霜纹钥匙`).
+/// - Turn 2 uses it implicitly ("我把刚才那把冰凉的东西插进铁门锁孔扭转半圈") without
+///   repeating the keyword `霜纹钥匙`; `冰封密室锁芯机制` has `exclude_recursion = true`
+///   so blind Legacy / 1-shot Local miss Turn 2's hidden lock mechanics while the Adaptive
+///   Agent carries Turn 1 context forward and retrieves the exact rule verbatim.
+pub fn build_multiturn_frost_key_fixture() -> MultiTurnFrostKeyFixture {
+    let book_name = "eval_frost_key_continuation";
+
+    let mut frost_key = make_entry(
+        book_name,
+        1,
+        EntrySpec::keyword(
+            "霜纹钥匙",
+            &["霜纹钥匙"],
+            "【霜纹钥匙】一把通体覆盖永不融化薄霜的古银长钥，入手刺骨冰凉，钥柄镌刻着北境冰晶徽记（TURN1_FROST_KEY）。将其探入暗铁门扉孔槽并旋转时，钥匙不会直接弹开锁舌，而是会立刻唤醒深层封存的【凛冬圣印反制】。".to_string(),
+        ),
+    );
+    frost_key.prevent_recursion = true;
+
+    let mut lock_mech = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "凛冬圣印反制",
+            &["凛冬圣印反制"],
+            "【凛冬圣印反制｜玩法判定规则】\n凡以北境寒银秘钥启封圣印时，极寒气浪会瞬间席卷全身，必须立刻结算以下规则（TURN2_LOCK_MECHANISM）：\n- 抵御检定：2d6 + 体质 >= 11\n- 检定失败后果：右手冻结 1 回合并承受 3 点霜寒伤害，需涂抹「松脂暖膏」解冻。\n- 检定成功开启：玄门缓缓滑开，露出密室石台上的「寒汐星图残卷」。".to_string(),
+        ),
+    );
+    lock_mech.prevent_recursion = true;
+    lock_mech.exclude_recursion = true;
+
+    let decoy_lamp = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "地下书房油灯维护",
+            &["油灯"],
+            "地下书房壁挂黄铜油灯每晚由仆从添注鲸油并修剪灯芯，防止烟灰熏黑羊皮卷。".to_string(),
+        ),
+    );
+    let decoy_crow = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "北境寒鸦迁徙录",
+            &["寒鸦"],
+            "每逢霜降前后，北境寒鸦成群掠过雾港钟塔向南迁徙，常栖息在古松枝头。".to_string(),
+        ),
+    );
+    let decoy_barrel = make_entry(
+        book_name,
+        5,
+        EntrySpec::keyword(
+            "酒窖橡木桶清点",
+            &["橡木桶"],
+            "地窖西墙排列着十二只盛放麦芽黑啤的橡木桶，由酒馆学徒按旬抽检封蜡。".to_string(),
+        ),
+    );
+
+    MultiTurnFrostKeyFixture {
+        book_name: book_name.to_string(),
+        entries: vec![frost_key, lock_mech, decoy_lamp, decoy_crow, decoy_barrel],
+        character_name: "地牢叙事者".to_string(),
+        character_persona: "你是奇幻地牢跑团主持人（GM）。请严格依据世界书与场景简报中的物品特性、机关连锁与精确判定规则（含掷骰公式、失败惩罚、解除道具与密室收获）回应玩家行动，严禁编造未提供的数值。".to_string(),
+        turn1_user_input: "我在地下书房暗格里摸出那把霜纹钥匙，仔细端详它的纹路与冰凉触感。".to_string(),
+        turn1_fallback_assistant: "你从地下书房暗格中取出那把覆满永不融化薄霜的古银长钥，刺骨寒意顺着指尖蔓延开来，钥柄上的北境冰晶徽记在微光下泛着冷辉。你将其收进掌心，走向走廊尽头那扇古老铁门。".to_string(),
+        turn2_user_input: "我把刚才那把冰凉的东西插进铁门锁孔扭转半圈".to_string(),
+        turn1_required_facts: vec!["霜纹钥匙", "北境冰晶徽记"],
+        turn2_required_facts: vec!["2d6 + 体质 >= 11", "松脂暖膏", "寒汐星图残卷"],
+    }
 }

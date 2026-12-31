@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS world_ir_entries (
     book_name                   TEXT NOT NULL,
     uid                         INTEGER NOT NULL,
     content_sha256              TEXT NOT NULL,
+    input_fingerprint           TEXT NOT NULL DEFAULT '',
     ir_version                  INTEGER NOT NULL,
     role_kind                   TEXT NOT NULL,
     audience                    TEXT NOT NULL,
@@ -248,6 +249,7 @@ CREATE TABLE IF NOT EXISTS world_ir_entries (
     core_card                   TEXT NOT NULL DEFAULT '',
     disambiguation_hints_json   TEXT NOT NULL DEFAULT '[]',
     guarded_external_predicate  TEXT,
+    requires_runtime_eval       INTEGER NOT NULL DEFAULT 0,
     compiled_at_ms              INTEGER NOT NULL,
     PRIMARY KEY (book_name, uid)
 );
@@ -270,7 +272,8 @@ CREATE TABLE IF NOT EXISTS world_ir_units (
     trigger_intents_text    TEXT NOT NULL DEFAULT '',
     byte_start              INTEGER NOT NULL DEFAULT 0,
     byte_end                INTEGER NOT NULL DEFAULT 0,
-    token_count             INTEGER NOT NULL DEFAULT 0
+    token_count             INTEGER NOT NULL DEFAULT 0,
+    requires_runtime_eval   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_world_ir_units_book_uid
@@ -315,6 +318,15 @@ CREATE TABLE IF NOT EXISTS world_ir_book_manifests (
     compiled_entry_count INTEGER NOT NULL DEFAULT 0,
     updated_at_ms        INTEGER NOT NULL
 );
+"#;
+
+const WORLD_IR_V13_INDEXES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_world_ir_entries_book_ver
+    ON world_ir_entries(book_name, ir_version);
+CREATE INDEX IF NOT EXISTS idx_world_ir_triples_book_subject_lower
+    ON world_ir_triples(book_name, LOWER(subject));
+CREATE INDEX IF NOT EXISTS idx_world_ir_triples_book_object_lower
+    ON world_ir_triples(book_name, LOWER(object));
 "#;
 
 /// Covering / partial indexes that let warm `SqliteSyncProjection::scan_selected_metadata`
@@ -900,6 +912,7 @@ pub(super) fn apply_migrations(
         ensure_v9_schema(conn)?;
         let dropped_retired = ensure_v10_sync_projection_cache(conn)?;
         ensure_v12_world_ir_schema(conn)?;
+        ensure_v13_world_ir_schema(conn)?;
         return Ok(dropped_retired);
     }
 
@@ -938,6 +951,7 @@ pub(super) fn apply_migrations(
         ensure_v9_schema_in_tx(&tx)?;
         let _ = ensure_v10_sync_projection_cache_in_tx(&tx)?;
         ensure_v12_world_ir_schema_in_tx(&tx)?;
+        ensure_v13_world_ir_schema_in_tx(&tx)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -1009,7 +1023,7 @@ pub(super) fn apply_migrations(
                     error,
                 )
             })?;
-    } else if (6..12).contains(&current_version) {
+    } else if (6..13).contains(&current_version) {
         ensure_v7_output_side_effects_schema_in_tx(&tx)?;
     }
 
@@ -1026,7 +1040,11 @@ pub(super) fn apply_migrations(
         if (1..11).contains(&current_version) {
             dropped_legacy_tables |= drop_redundant_chat_messages_chat_idx_in_tx(&tx)?;
         }
+    }
+
+    if (1..13).contains(&current_version) {
         ensure_v12_world_ir_schema_in_tx(&tx)?;
+        ensure_v13_world_ir_schema_in_tx(&tx)?;
     }
 
     tx.execute(
@@ -1176,6 +1194,12 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, D
             "SELECT 1 FROM pragma_table_info('pending_character_avatar_ops') WHERE name = ?1 LIMIT 1"
         }
         "characters" => "SELECT 1 FROM pragma_table_info('characters') WHERE name = ?1 LIMIT 1",
+        "world_ir_entries" => {
+            "SELECT 1 FROM pragma_table_info('world_ir_entries') WHERE name = ?1 LIMIT 1"
+        }
+        "world_ir_units" => {
+            "SELECT 1 FROM pragma_table_info('world_ir_units') WHERE name = ?1 LIMIT 1"
+        }
         _ => {
             return Err(DomainError::InternalError(format!(
                 "Unsupported table column inspection target: {table}"
@@ -1509,10 +1533,8 @@ fn ensure_v12_world_ir_schema_in_tx(conn: &Connection) -> Result<(), DomainError
         })?;
 
     if fts_was_missing {
-        conn.execute_batch(
-            "INSERT INTO world_ir_units_fts(world_ir_units_fts) VALUES('rebuild');",
-        )
-        .map_err(|error| map_sqlite_error("Rebuild world_ir_units_fts", error))?;
+        conn.execute_batch("INSERT INTO world_ir_units_fts(world_ir_units_fts) VALUES('rebuild');")
+            .map_err(|error| map_sqlite_error("Rebuild world_ir_units_fts", error))?;
     }
 
     Ok(())
@@ -1528,6 +1550,76 @@ fn ensure_v12_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> 
     ensure_v12_world_ir_schema_in_tx(&tx)?;
     tx.commit()
         .map_err(|e| map_sqlite_error("Commit v12 world_ir schema self-heal tx", e))?;
+    Ok(())
+}
+
+fn v13_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    if !sqlite_object_exists(conn, "table", "world_ir_entries")?
+        || !sqlite_object_exists(conn, "table", "world_ir_units")?
+        || !sqlite_object_exists(conn, "table", "world_ir_triples")?
+    {
+        return Ok(false);
+    }
+    if !table_has_column(conn, "world_ir_entries", "input_fingerprint")?
+        || !table_has_column(conn, "world_ir_entries", "requires_runtime_eval")?
+        || !table_has_column(conn, "world_ir_units", "requires_runtime_eval")?
+    {
+        return Ok(false);
+    }
+    for index in [
+        "idx_world_ir_entries_book_ver",
+        "idx_world_ir_triples_book_subject_lower",
+        "idx_world_ir_triples_book_object_lower",
+    ] {
+        if !sqlite_object_exists(conn, "index", index)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Idempotently applies v13 World Compiler IR columns (`input_fingerprint`,
+/// `requires_runtime_eval`) and indexed on-demand retrieval indexes.
+fn ensure_v13_world_ir_schema_in_tx(conn: &Connection) -> Result<(), DomainError> {
+    for (table, col, alter_sql) in [
+        (
+            "world_ir_entries",
+            "input_fingerprint",
+            "ALTER TABLE world_ir_entries ADD COLUMN input_fingerprint TEXT NOT NULL DEFAULT '';",
+        ),
+        (
+            "world_ir_entries",
+            "requires_runtime_eval",
+            "ALTER TABLE world_ir_entries ADD COLUMN requires_runtime_eval INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "world_ir_units",
+            "requires_runtime_eval",
+            "ALTER TABLE world_ir_units ADD COLUMN requires_runtime_eval INTEGER NOT NULL DEFAULT 0;",
+        ),
+    ] {
+        if sqlite_object_exists(conn, "table", table)? && !table_has_column(conn, table, col)? {
+            conn.execute_batch(alter_sql)
+                .map_err(|e| map_sqlite_error(&format!("Add {col} column to {table}"), e))?;
+        }
+    }
+
+    conn.execute_batch(WORLD_IR_V13_INDEXES_DDL)
+        .map_err(|error| map_sqlite_error("Failed to create v13 world_ir indexes", error))?;
+    Ok(())
+}
+
+/// Self-heals v13 World Compiler IR columns and indexes with zero write locks when healthy.
+fn ensure_v13_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> {
+    if v13_world_ir_schema_healthy(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v13 world_ir schema self-heal tx", e))?;
+    ensure_v13_world_ir_schema_in_tx(&tx)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v13 world_ir schema self-heal tx", e))?;
     Ok(())
 }
 
@@ -2242,7 +2334,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 12);
+                assert_eq!(SCHEMA_VERSION, 13);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -2258,10 +2350,13 @@ mod tests {
                     ("table", "world_ir_units_fts"),
                     ("table", "world_ir_triples"),
                     ("table", "world_ir_book_manifests"),
+                    ("index", "idx_world_ir_entries_book_ver"),
                     ("index", "idx_world_ir_units_book_uid"),
                     ("index", "idx_world_ir_units_book_domain_slot"),
                     ("index", "idx_world_ir_triples_book_uid"),
                     ("index", "idx_world_ir_triples_book_subject"),
+                    ("index", "idx_world_ir_triples_book_subject_lower"),
+                    ("index", "idx_world_ir_triples_book_object_lower"),
                     ("trigger", "trg_world_ir_units_ai"),
                     ("trigger", "trg_world_ir_units_ad"),
                     ("trigger", "trg_world_ir_units_au"),
@@ -3257,10 +3352,10 @@ mod tests {
             .expect("seed v11 world_books and world_entries");
         }
 
-        let library = SqliteLibrary::open(temp.path()).expect("upgrade v11 to v12");
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v11 to current schema");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("12".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -3268,8 +3363,9 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
-                assert_eq!(version, 12);
+                assert_eq!(version, SCHEMA_VERSION);
                 assert!(v12_world_ir_schema_healthy(tx)?);
+                assert!(v13_world_ir_schema_healthy(tx)?);
 
                 // Pre-existing `world_books` and `world_entries` survived untouched.
                 let (book_rev, entry_comment, entry_content): (i64, String, String) = tx
@@ -3434,5 +3530,226 @@ mod tests {
                 Ok(())
             })
             .expect("verify healed FTS index");
+    }
+
+    #[test]
+    fn upgrades_v12_database_to_v13_preserving_world_ir_and_adding_columns_and_indexes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v12 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+                .expect("apply world FTS triggers");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            ensure_v10_sync_projection_cache_in_tx(&conn).expect("apply v10");
+            // Genuine pre-v13 World IR tables lacking `input_fingerprint`, `requires_runtime_eval`,
+            // and the three v13 retrieval indexes.
+            conn.execute_batch(
+                "CREATE TABLE world_ir_entries (
+                     book_name                   TEXT NOT NULL,
+                     uid                         INTEGER NOT NULL,
+                     content_sha256              TEXT NOT NULL,
+                     ir_version                  INTEGER NOT NULL,
+                     role_kind                   TEXT NOT NULL,
+                     audience                    TEXT NOT NULL,
+                     compiler_mode               TEXT NOT NULL,
+                     core_card                   TEXT NOT NULL DEFAULT '',
+                     disambiguation_hints_json   TEXT NOT NULL DEFAULT '[]',
+                     guarded_external_predicate  TEXT,
+                     compiled_at_ms              INTEGER NOT NULL,
+                     PRIMARY KEY (book_name, uid)
+                 );
+                 CREATE TABLE world_ir_units (
+                     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+                     unit_id                 TEXT NOT NULL UNIQUE,
+                     book_name               TEXT NOT NULL,
+                     uid                     INTEGER NOT NULL,
+                     content_sha256          TEXT NOT NULL,
+                     unit_kind               TEXT NOT NULL,
+                     facet                   TEXT NOT NULL DEFAULT '',
+                     domain_slot             TEXT NOT NULL DEFAULT '',
+                     exclusive_group         TEXT NOT NULL DEFAULT '',
+                     title                   TEXT NOT NULL DEFAULT '',
+                     compact_text            TEXT NOT NULL DEFAULT '',
+                     activation_condition    TEXT NOT NULL DEFAULT '',
+                     termination_condition   TEXT NOT NULL DEFAULT '',
+                     trigger_intents_json    TEXT NOT NULL DEFAULT '[]',
+                     trigger_intents_text    TEXT NOT NULL DEFAULT '',
+                     byte_start              INTEGER NOT NULL DEFAULT 0,
+                     byte_end                INTEGER NOT NULL DEFAULT 0,
+                     token_count             INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX idx_world_ir_units_book_uid ON world_ir_units(book_name, uid);
+                 CREATE INDEX idx_world_ir_units_book_domain_slot ON world_ir_units(book_name, domain_slot);
+                 CREATE VIRTUAL TABLE world_ir_units_fts USING fts5(
+                     title, compact_text, activation_condition, trigger_intents_text,
+                     content='world_ir_units', content_rowid='id', tokenize='trigram'
+                 );
+                 CREATE TABLE world_ir_triples (
+                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                     book_name   TEXT NOT NULL,
+                     uid         INTEGER NOT NULL,
+                     subject     TEXT NOT NULL,
+                     predicate   TEXT NOT NULL,
+                     object      TEXT NOT NULL,
+                     view_kind   TEXT NOT NULL DEFAULT 'world',
+                     unit_id     TEXT NOT NULL DEFAULT '',
+                     weight      REAL NOT NULL DEFAULT 1.0
+                 );
+                 CREATE INDEX idx_world_ir_triples_book_uid ON world_ir_triples(book_name, uid);
+                 CREATE INDEX idx_world_ir_triples_book_subject ON world_ir_triples(book_name, subject);
+                 CREATE TABLE world_ir_book_manifests (
+                     book_name            TEXT PRIMARY KEY,
+                     book_revision        INTEGER NOT NULL DEFAULT 1,
+                     book_role            TEXT NOT NULL DEFAULT '',
+                     domain_summary       TEXT NOT NULL DEFAULT '',
+                     skill_slots_json     TEXT NOT NULL DEFAULT '[]',
+                     entity_count         INTEGER NOT NULL DEFAULT 0,
+                     compiled_entry_count INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms        INTEGER NOT NULL
+                 );",
+            )
+            .expect("create genuine v12 world_ir tables");
+            conn.execute_batch(WORLD_IR_UNITS_FTS_TRIGGERS_SQL)
+                .expect("create v12 FTS triggers");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '12');
+                 INSERT INTO world_ir_entries (
+                    book_name, uid, content_sha256, ir_version, role_kind, audience,
+                    compiler_mode, core_card, disambiguation_hints_json,
+                    guarded_external_predicate, compiled_at_ms
+                 ) VALUES (
+                    'LegacyIR', 42, 'sha-v12', 4, 'declarative_entity', 'foreground',
+                    'local_heuristic', 'Legacy Card', '[\"hint\"]', NULL, 123456
+                 );
+                 INSERT INTO world_ir_units (
+                    unit_id, book_name, uid, content_sha256, unit_kind, domain_slot,
+                    title, compact_text, activation_condition, trigger_intents_text
+                 ) VALUES (
+                    'LegacyIR#42#u00', 'LegacyIR', 42, 'sha-v12', 'entity_facet', 'entity:core',
+                    'Legacy Title', 'Legacy Compact Text', 'When needed', 'legacy'
+                 );
+                 INSERT INTO world_ir_triples (
+                    book_name, uid, subject, predicate, object, view_kind, unit_id, weight
+                 ) VALUES (
+                    'LegacyIR', 42, 'Laffey', 'faction', 'EagleUnion', 'world', 'LegacyIR#42#u00', 0.9
+                 );
+                 PRAGMA user_version = 12;",
+            )
+            .expect("seed v12 IR rows");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v12 to v13");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("13".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, 13);
+                assert!(v12_world_ir_schema_healthy(tx)?);
+                assert!(v13_world_ir_schema_healthy(tx)?);
+
+                // Pre-existing v12 rows survive intact with default v13 columns.
+                let (fp, entry_eval, core_card): (String, i64, String) = tx
+                    .query_row(
+                        "SELECT input_fingerprint, requires_runtime_eval, core_card
+                         FROM world_ir_entries
+                         WHERE book_name = 'LegacyIR' AND uid = 42",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated world_ir_entries row", e))?;
+                assert_eq!(fp, "");
+                assert_eq!(entry_eval, 0);
+                assert_eq!(core_card, "Legacy Card");
+
+                let (unit_eval, title): (i64, String) = tx
+                    .query_row(
+                        "SELECT requires_runtime_eval, title
+                         FROM world_ir_units
+                         WHERE unit_id = 'LegacyIR#42#u00'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated world_ir_units row", e))?;
+                assert_eq!(unit_eval, 0);
+                assert_eq!(title, "Legacy Title");
+
+                // All 3 v13 indexes exist and are chosen by SQLite query plans.
+                for (query, expected_index) in [
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT book_name, COUNT(*), COALESCE(MIN(ir_version), 0), COALESCE(MAX(ir_version), 0)
+                         FROM world_ir_entries WHERE book_name = 'LegacyIR' GROUP BY book_name",
+                        "idx_world_ir_entries_book_ver",
+                    ),
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT id FROM world_ir_triples
+                         WHERE book_name = 'LegacyIR' AND LOWER(subject) = 'laffey'",
+                        "idx_world_ir_triples_book_subject_lower",
+                    ),
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT id FROM world_ir_triples
+                         WHERE book_name = 'LegacyIR' AND LOWER(object) = 'eagleunion'",
+                        "idx_world_ir_triples_book_object_lower",
+                    ),
+                ] {
+                    let mut stmt = tx
+                        .prepare(query)
+                        .map_err(|e| map_sqlite_error("prepare v13 explain", e))?;
+                    let plans: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .map_err(|e| map_sqlite_error("query v13 explain", e))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error("read v13 explain", e))?;
+                    assert!(
+                        plans.iter().any(|detail| detail.contains(expected_index)),
+                        "expected `{expected_index}` in query plan, got {plans:?}"
+                    );
+                }
+
+                // Re-running migration helper on an already upgraded v13 DB is idempotent.
+                ensure_v13_world_ir_schema_in_tx(tx)?;
+
+                let integrity: String = tx
+                    .pragma_query_value(None, "integrity_check", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("integrity_check", e))?;
+                assert_eq!(integrity, "ok");
+                Ok(())
+            })
+            .expect("verify v12 -> v13 migration");
+
+        // Re-opening after dropping one v13 index must self-heal cleanly.
+        drop(library);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v13 db");
+            conn.execute_batch("DROP INDEX idx_world_ir_triples_book_object_lower;")
+                .expect("drop one v13 index");
+        }
+        let healed = SqliteLibrary::open(temp.path()).expect("reopen and self-heal v13");
+        healed
+            .with_read(|conn| {
+                assert!(v13_world_ir_schema_healthy(conn)?);
+                Ok(())
+            })
+            .expect("verify v13 self-heal");
     }
 }

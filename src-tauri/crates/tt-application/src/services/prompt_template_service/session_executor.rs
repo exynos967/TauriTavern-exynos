@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,14 +124,34 @@ pub struct TemplateSession {
     pub(super) evaluate_ejs: bool,
     pub(super) evaluator: Arc<dyn PromptTemplateEvaluator>,
     pub(super) state: Arc<TemplateTransactionState>,
-    pub(super) compile_deadline: Instant,
+    pub(super) elapsed_eval_us: AtomicU64,
     pub(super) segment_timeout: Duration,
     pub(super) compile_timeout_budget: Duration,
+}
+
+struct EvalElapsedGuard<'a> {
+    started_at: Instant,
+    elapsed_eval_us: &'a AtomicU64,
+}
+
+impl Drop for EvalElapsedGuard<'_> {
+    fn drop(&mut self) {
+        let elapsed_us = u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let _ =
+            self.elapsed_eval_us
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_add(elapsed_us))
+                });
+    }
 }
 
 impl TemplateSession {
     pub fn mode(&self) -> TemplateEvalMode {
         self.state.mode
+    }
+
+    pub fn evaluate_ejs_enabled(&self) -> bool {
+        self.evaluate_ejs
     }
 
     pub fn set_outlet(&self, name: String, value: String) {
@@ -229,9 +250,8 @@ impl TemplateSession {
         );
 
         let after_ejs = if self.evaluate_ejs && self.evaluator.has_template_syntax(text) {
-            let remaining = self
-                .compile_deadline
-                .saturating_duration_since(Instant::now());
+            let elapsed = Duration::from_micros(self.elapsed_eval_us.load(Ordering::Relaxed));
+            let remaining = self.compile_timeout_budget.saturating_sub(elapsed);
             if remaining.is_zero() {
                 let err_msg = format!(
                     "Prompt template `{source_label}` exceeded {} ms total compile budget",
@@ -244,20 +264,25 @@ impl TemplateSession {
             let (_tx, default_rx) = watch::channel(false);
             let cancel_rx = cancel.unwrap_or(default_rx);
             let host: Arc<dyn PromptTemplateHost> = Arc::clone(&self.state) as _;
-            let eval_result = self
-                .evaluator
-                .evaluate(
-                    PromptTemplateEvalRequest {
-                        template: text.to_string(),
-                        source_label: source_label.to_string(),
-                        mode: self.state.mode,
-                        timeout,
-                        current_world_book: current_world_book.map(ToOwned::to_owned),
-                    },
-                    host,
-                    cancel_rx,
-                )
-                .await;
+            let eval_result = {
+                let _elapsed_guard = EvalElapsedGuard {
+                    started_at: Instant::now(),
+                    elapsed_eval_us: &self.elapsed_eval_us,
+                };
+                self.evaluator
+                    .evaluate(
+                        PromptTemplateEvalRequest {
+                            template: text.to_string(),
+                            source_label: source_label.to_string(),
+                            mode: self.state.mode,
+                            timeout,
+                            current_world_book: current_world_book.map(ToOwned::to_owned),
+                        },
+                        host,
+                        cancel_rx,
+                    )
+                    .await
+            };
             match eval_result {
                 Ok(output) => {
                     let mut guard = self
@@ -321,6 +346,22 @@ impl TemplateSession {
     /// Returns a cloned snapshot of all preloaded WorldInfo entries (including disabled entries)
     /// ordered by `active_world_books` for 3-mode `@INJECT` and `[GENERATE:BEFORE/AFTER]` scanning.
     pub fn active_world_entries_snapshot(&self) -> Vec<(String, Vec<WorldEntry>)> {
+        if self.state.lazy_world_books {
+            return self
+                .state
+                .active_world_books
+                .iter()
+                .map(|book| {
+                    let entries = self
+                        .state
+                        .preloaded_inject_entries_by_book
+                        .get(book)
+                        .cloned()
+                        .unwrap_or_default();
+                    (book.clone(), entries)
+                })
+                .collect();
+        }
         let guard = self
             .state
             .world_entries_by_book
@@ -463,6 +504,8 @@ pub(super) struct TemplateTransactionState {
     pub(super) quick_replies_json: Value,
     pub(super) chat_messages: Vec<Value>,
     pub(super) active_world_books: Vec<String>,
+    pub(super) lazy_world_books: bool,
+    pub(super) preloaded_inject_entries_by_book: HashMap<String, Vec<WorldEntry>>,
     pub(super) world_entries_by_book: Mutex<HashMap<String, Vec<WorldEntry>>>,
     pub(super) world_info_repository: Arc<dyn WorldInfoRepository>,
     pub(super) tokio_handle: tokio::runtime::Handle,
@@ -938,6 +981,11 @@ pub fn merge_persistent_injects(
     }
 }
 
+pub(super) fn is_initvar_comment(comment: &str) -> bool {
+    let comment_lower = comment.to_ascii_lowercase();
+    comment_lower.contains("[initvar]") || comment_lower == "initvar"
+}
+
 /// Extracts `[initvar]` / `extensions.initial_variables` read-only baseline from character & worldbooks.
 pub(super) fn extract_initial_variables(
     character: Option<&Character>,
@@ -956,8 +1004,7 @@ pub(super) fn extract_initial_variables(
                 if entry.disabled {
                     continue;
                 }
-                let comment_lower = entry.comment.to_ascii_lowercase();
-                if (comment_lower.contains("[initvar]") || comment_lower == "initvar")
+                if is_initvar_comment(&entry.comment)
                     && let Ok(Value::Object(map)) =
                         serde_json::from_str::<Value>(entry.content.trim())
                 {
@@ -1264,6 +1311,14 @@ mod tests {
                         accessed_volatile_js: true,
                     });
                 }
+                "<%slow_35ms%>" => {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    "slow_ok".to_string()
+                }
+                "<%slow_35ms_fail%>" => {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    return Err(DomainError::InvalidData("slow template failed".into()));
+                }
                 other => other.to_string(),
             };
             Ok(PromptTemplateEvalOutput {
@@ -1275,7 +1330,11 @@ mod tests {
         }
     }
 
-    fn build_test_session() -> TemplateSession {
+    fn build_test_session_with_options(
+        evaluate_ejs: bool,
+        segment_timeout: Duration,
+        compile_timeout_budget: Duration,
+    ) -> TemplateSession {
         let mut local = Map::new();
         local.insert("hp".to_string(), json!(100));
         let mut global = Map::new();
@@ -1319,19 +1378,25 @@ mod tests {
             quick_replies_json: json!({ "set": [{ "label": "hi", "message": "hello" }] }),
             chat_messages: vec![json!({ "mes": "latest turn" })],
             active_world_books: Vec::new(),
+            lazy_world_books: false,
+            preloaded_inject_entries_by_book: HashMap::new(),
             world_entries_by_book: Mutex::new(HashMap::new()),
             world_info_repository: Arc::new(StubWorldInfoRepo),
             tokio_handle: tokio::runtime::Handle::current(),
         });
 
         TemplateSession {
-            evaluate_ejs: true,
+            evaluate_ejs,
             evaluator: Arc::new(ScriptedEvaluator),
             state,
-            compile_deadline: Instant::now() + Duration::from_secs(5),
-            segment_timeout: Duration::from_secs(1),
-            compile_timeout_budget: Duration::from_secs(5),
+            elapsed_eval_us: AtomicU64::new(0),
+            segment_timeout,
+            compile_timeout_budget,
         }
+    }
+
+    fn build_test_session() -> TemplateSession {
+        build_test_session_with_options(true, Duration::from_secs(1), Duration::from_secs(5))
     }
 
     #[tokio::test]
@@ -1652,6 +1717,114 @@ mod tests {
                 .get("stats")
                 .and_then(|v| v.get("hp")),
             Some(&json!("50"))
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_ejs_enabled_reflects_session_configuration() {
+        let enabled = build_test_session_with_options(
+            true,
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+        );
+        assert!(enabled.evaluate_ejs_enabled());
+
+        let disabled = build_test_session_with_options(
+            false,
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+        );
+        assert!(!disabled.evaluate_ejs_enabled());
+    }
+
+    #[tokio::test]
+    async fn compile_budget_excludes_external_wait_before_fast_ejs_eval() {
+        let session = build_test_session_with_options(
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(60),
+        );
+
+        // Simulate a slow external LLM Reconstructor wait exceeding the 60ms compile budget
+        // in wall-clock time; template execution budget must remain completely untouched.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let rendered = session
+            .evaluate_segment_in_book("<%static_reads%>", "wi:post_llm", Some("Lore"), None)
+            .await
+            .expect("fast EJS after slow external await must succeed");
+        assert_eq!(rendered, "Seraphina:v0:1");
+    }
+
+    #[tokio::test]
+    async fn compile_budget_enforces_cumulative_eval_time_across_success_failure_and_rollback() {
+        // Case 1: consecutive successful slow evaluations exhaust the cumulative 60ms budget.
+        let session_ok = build_test_session_with_options(
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(60),
+        );
+        assert_eq!(
+            session_ok
+                .evaluate_segment_in_book("<%slow_35ms%>", "wi:slow:1", None, None)
+                .await
+                .expect("first slow eval fits budget"),
+            "slow_ok"
+        );
+        assert_eq!(
+            session_ok
+                .evaluate_segment_in_book("<%slow_35ms%>", "wi:slow:2", None, None)
+                .await
+                .expect("second slow eval begins before budget reaches zero"),
+            "slow_ok"
+        );
+        let err = session_ok
+            .evaluate_segment_in_book("<%static_reads%>", "wi:slow:3", None, None)
+            .await
+            .expect_err("cumulative eval time exceeding 60ms must fail subsequent eval");
+        assert!(
+            matches!(err, ApplicationError::ValidationError(_)),
+            "expected ValidationError, got: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("exceeded 60 ms total compile budget"),
+            "unexpected budget error message: {err}"
+        );
+
+        // Case 2: rolled-back and failed evaluations still charge cumulative execution time so
+        // hostile templates cannot bypass the total compile budget.
+        let session_fail = build_test_session_with_options(
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(60),
+        );
+        let cp = session_fail.checkpoint();
+        let _ = session_fail
+            .evaluate_segment_in_book("<%slow_35ms%>", "wi:rollback:1", None, None)
+            .await
+            .expect("speculative slow eval succeeds before rollback");
+        session_fail.rollback(cp);
+
+        let eval_err = session_fail
+            .evaluate_segment_in_book("<%slow_35ms_fail%>", "wi:fail:2", None, None)
+            .await
+            .expect_err("failing slow eval propagates error");
+        assert!(eval_err.to_string().contains("slow template failed"));
+
+        let budget_err = session_fail
+            .evaluate_segment_in_book("<%static_reads%>", "wi:after_fail:3", None, None)
+            .await
+            .expect_err("rolled-back + failed eval time must still exhaust total compile budget");
+        assert!(
+            matches!(budget_err, ApplicationError::ValidationError(_)),
+            "expected ValidationError, got: {budget_err:?}"
+        );
+        assert!(
+            budget_err
+                .to_string()
+                .contains("exceeded 60 ms total compile budget"),
+            "unexpected budget error message: {budget_err}"
         );
     }
 }
