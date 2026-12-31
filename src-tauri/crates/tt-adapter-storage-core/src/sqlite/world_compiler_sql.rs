@@ -1,7 +1,7 @@
 //! Single-truth SQL helpers for derived World Compiler IR tables:
 //! `world_ir_entries`, `world_ir_units`, `world_ir_units_fts`, `world_ir_triples`,
-//! `world_ir_book_manifests`, `world_ir_entity_aliases`, `world_ir_dependencies`, and
-//! `world_ir_book_graph_state`.
+//! `world_ir_book_manifests`, `world_ir_entity_aliases`, `world_ir_dependencies`,
+//! `world_ir_book_graph_state`, and `world_ir_book_scope_views`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -12,20 +12,22 @@ use rusqlite::{
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::compiler::{
-    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
-    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
-    DependencyRelation, EdgeResolutionSource, EntryAudience, EntrySemanticRole, TripleViewKind,
-    UnitKind,
+    CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge,
+    CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
+    CompilerSourceMode, DependencyPolarity, DependencyRelation, EdgeResolutionSource,
+    EntryAudience, EntrySemanticRole, MAX_CACHED_SCOPE_VIEWS_PER_BOOK, TripleViewKind, UnitKind,
+    compute_scope_hash,
 };
 use tt_domain::text_search::normalize_search_query;
 use tt_ports::repositories::world_compiler_repository::{
-    BookIrFreshnessSummary, BookManifestUpdate, CompiledUnitFtsHit,
+    BookIrFreshnessSummary, BookManifestUpdate, CompiledUnitFtsHit, ScopedSemanticGraphCas,
 };
 
-use super::{map_sqlite_error, query_optional, query_vec};
+use super::{map_sqlite_error, now_epoch_ms, query_optional, query_vec};
 
 const MAX_FTS_QUERY_FRAGMENTS: usize = 32;
 const SQLITE_IN_BATCH_SIZE: usize = 500;
+const SQLITE_UNIT_IN_BATCH_SIZE: usize = 200;
 
 pub const WORLD_IR_ENTRY_SELECT_COLUMNS: &str = "
     book_name, uid, content_sha256, input_fingerprint, ir_version, role_kind, audience,
@@ -50,17 +52,23 @@ pub const WORLD_IR_MANIFEST_SELECT_COLUMNS: &str = "
 ";
 
 pub const WORLD_IR_ENTITY_ALIAS_SELECT_COLUMNS: &str = "
-    book_name, uid, canonical_name, alias_raw, alias_norm, alias_source
+    book_name, uid, unit_id, canonical_name, alias_raw, alias_norm, alias_source
 ";
 
 pub const WORLD_IR_DEPENDENCY_SELECT_COLUMNS: &str = "
-    source_book, source_uid, source_unit_id, target_book, target_uid,
-    relation, confidence, resolution_source, matched_mention
+    source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+    relation, polarity, confidence, activation_confidence, activation_condition,
+    resolution_source, matched_mention
 ";
 
 pub const WORLD_IR_BOOK_GRAPH_STATE_SELECT_COLUMNS: &str = "
     book_name, book_revision, graph_generation, graph_fingerprint,
     scope_books_json, vector_linked_model_profile, completed_at_ms
+";
+
+pub const WORLD_IR_BOOK_SCOPE_VIEW_SELECT_COLUMNS: &str = "
+    book_name, scope_hash, book_revision, graph_generation, graph_fingerprint,
+    scope_books_json, vector_linked_model_profile, completed_at_ms, last_used_at_ms
 ";
 
 pub fn decode_compiled_entry_row(row: &Row<'_>) -> rusqlite::Result<CompiledEntryRecord> {
@@ -152,19 +160,22 @@ pub fn decode_compiled_entity_alias_row(row: &Row<'_>) -> rusqlite::Result<Compi
     Ok(CompiledEntityAlias {
         book_name: row.get(0)?,
         uid: row.get(1)?,
-        canonical_name: row.get(2)?,
-        alias_raw: row.get(3)?,
-        alias_norm: row.get(4)?,
-        alias_source: row.get(5)?,
+        unit_id: row.get(2)?,
+        canonical_name: row.get(3)?,
+        alias_raw: row.get(4)?,
+        alias_norm: row.get(5)?,
+        alias_source: row.get(6)?,
     })
 }
 
 pub fn decode_compiled_dependency_edge_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<CompiledDependencyEdge> {
-    let relation_raw: String = row.get(5)?;
-    let confidence_raw: f64 = row.get(6)?;
-    let resolution_source_raw: String = row.get(7)?;
+    let relation_raw: String = row.get(6)?;
+    let polarity_raw: String = row.get(7)?;
+    let confidence_raw: f64 = row.get(8)?;
+    let activation_confidence_raw: f64 = row.get(9)?;
+    let resolution_source_raw: String = row.get(11)?;
 
     Ok(CompiledDependencyEdge {
         source_book: row.get(0)?,
@@ -172,10 +183,14 @@ pub fn decode_compiled_dependency_edge_row(
         source_unit_id: row.get(2)?,
         target_book: row.get(3)?,
         target_uid: row.get(4)?,
+        target_unit_id: row.get(5)?,
         relation: DependencyRelation::parse_str(&relation_raw),
+        polarity: DependencyPolarity::parse_str(&polarity_raw),
         confidence: confidence_raw as f32,
+        activation_confidence: activation_confidence_raw as f32,
+        activation_condition: row.get(10)?,
         resolution_source: EdgeResolutionSource::parse_str(&resolution_source_raw),
-        matched_mention: row.get(8)?,
+        matched_mention: row.get(12)?,
     })
 }
 
@@ -194,6 +209,23 @@ pub fn decode_compiled_book_graph_state_row(
     })
 }
 
+pub fn decode_compiled_book_scope_view_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<CompiledBookScopeView> {
+    let scope_books_json: String = row.get(5)?;
+    Ok(CompiledBookScopeView {
+        book_name: row.get(0)?,
+        scope_hash: row.get(1)?,
+        book_revision: row.get(2)?,
+        graph_generation: row.get(3)?,
+        graph_fingerprint: row.get(4)?,
+        scope_books: serde_json::from_str(&scope_books_json).unwrap_or_default(),
+        vector_linked_model_profile: row.get(6)?,
+        completed_at_ms: row.get(7)?,
+        last_used_at_ms: row.get(8)?,
+    })
+}
+
 fn unique_sorted_book_names(book_names: &[String]) -> BTreeSet<&str> {
     book_names
         .iter()
@@ -202,14 +234,63 @@ fn unique_sorted_book_names(book_names: &[String]) -> BTreeSet<&str> {
         .collect()
 }
 
-fn canonical_scope_books(scope_books: &[String]) -> Vec<String> {
-    scope_books
-        .iter()
-        .filter(|name| !name.is_empty())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+fn canonical_scope_books_with_owner(book_name: &str, scope_books: &[String]) -> Vec<String> {
+    let mut canonical = BTreeSet::<String>::new();
+    let trimmed_owner = book_name.trim();
+    if !trimmed_owner.is_empty() {
+        canonical.insert(trimmed_owner.to_owned());
+    }
+    for name in scope_books {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            canonical.insert(trimmed.to_owned());
+        }
+    }
+    canonical.into_iter().collect()
+}
+
+fn active_scope_hash_for_book_conn(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Option<String>, DomainError> {
+    let scope_books_json: Option<String> = conn
+        .query_row(
+            "SELECT scope_books_json FROM world_ir_book_graph_state WHERE book_name = ?1 LIMIT 1",
+            [book_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error(
+                "Read active scope_books_json from world_ir_book_graph_state",
+                error,
+            )
+        })?;
+    let Some(json) = scope_books_json else {
+        return Ok(None);
+    };
+    let scope_books: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+    if !scope_books.iter().any(|name| !name.trim().is_empty()) {
+        return Ok(None);
+    }
+    let canonical = canonical_scope_books_with_owner(book_name, &scope_books);
+    Ok(Some(compute_scope_hash(&canonical)))
+}
+
+fn sort_dependency_edges_by_priority(edges: &mut [CompiledDependencyEdge]) {
+    edges.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
+            .then_with(|| a.target_book.cmp(&b.target_book))
+            .then_with(|| a.target_uid.cmp(&b.target_uid))
+            .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+            .then_with(|| a.source_book.cmp(&b.source_book))
+            .then_with(|| a.source_uid.cmp(&b.source_uid))
+            .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
+            .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+            .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
+    });
 }
 
 fn build_trigger_intents_text(trigger_intents: &[String]) -> String {
@@ -774,7 +855,7 @@ pub fn list_compiled_entity_aliases_for_books_conn(
         "SELECT {WORLD_IR_ENTITY_ALIAS_SELECT_COLUMNS}
          FROM world_ir_entity_aliases
          WHERE book_name = ?1
-         ORDER BY uid ASC, alias_norm ASC"
+         ORDER BY uid ASC, unit_id ASC, alias_norm ASC"
     );
     let mut results = Vec::new();
     for book_name in unique_books {
@@ -793,7 +874,10 @@ pub fn list_compiled_entity_aliases_for_books_conn(
     Ok(results)
 }
 
-/// Lists all persisted outbound dependency edges whose `source_book` is in `book_names`.
+/// Lists persisted outbound dependency edges whose `source_book` is in `book_names` matching each
+/// book's active scope (`scope_hash = ''` UNION `scope_hash = active_scope_hash_from_book_graph_state`,
+/// or all rows if no `world_ir_book_graph_state` row exists for that book) so non-active cached
+/// character scopes never pollute active-scope queries.
 pub fn list_compiled_dependencies_for_books_conn(
     conn: &Connection,
     book_names: &[String],
@@ -802,25 +886,101 @@ pub fn list_compiled_dependencies_for_books_conn(
     if unique_books.is_empty() {
         return Ok(Vec::new());
     }
-    let sql = format!(
+    let scoped_sql = format!(
+        "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+         FROM world_ir_dependencies
+         WHERE source_book = ?1 AND scope_hash IN ('', ?2)
+         ORDER BY source_uid ASC, confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC"
+    );
+    let all_sql = format!(
         "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
          FROM world_ir_dependencies
          WHERE source_book = ?1
-         ORDER BY source_uid ASC, confidence DESC, target_book ASC, target_uid ASC"
+         ORDER BY source_uid ASC, confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC"
     );
     let mut results = Vec::new();
     for book_name in unique_books {
-        results.extend(query_vec(
-            conn,
-            &sql,
-            [book_name],
-            decode_compiled_dependency_edge_row,
-            [
-                "Prepare list world_ir_dependencies",
-                "Query list world_ir_dependencies",
-                "Read world_ir_dependencies row",
-            ],
-        )?);
+        if let Some(active_scope_hash) = active_scope_hash_for_book_conn(conn, book_name)? {
+            results.extend(query_vec(
+                conn,
+                &scoped_sql,
+                params![book_name, active_scope_hash],
+                decode_compiled_dependency_edge_row,
+                [
+                    "Prepare list active-scope world_ir_dependencies",
+                    "Query list active-scope world_ir_dependencies",
+                    "Read active-scope world_ir_dependencies row",
+                ],
+            )?);
+        } else {
+            results.extend(query_vec(
+                conn,
+                &all_sql,
+                [book_name],
+                decode_compiled_dependency_edge_row,
+                [
+                    "Prepare list world_ir_dependencies",
+                    "Query list world_ir_dependencies",
+                    "Read world_ir_dependencies row",
+                ],
+            )?);
+        }
+    }
+    Ok(results)
+}
+
+/// Lists persisted outbound dependency edges for `book_names` visible in `scope_hash`:
+/// intra-book edges (`scope_hash = ''`) UNION cross-book edges matching `scope_hash`.
+pub fn list_compiled_dependencies_in_scope_conn(
+    conn: &Connection,
+    book_names: &[String],
+    scope_hash: &str,
+) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+    let unique_books = unique_sorted_book_names(book_names);
+    if unique_books.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::new();
+    if scope_hash.is_empty() {
+        let sql = format!(
+            "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+             FROM world_ir_dependencies
+             WHERE source_book = ?1 AND scope_hash = ''
+             ORDER BY source_uid ASC, confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC"
+        );
+        for book_name in unique_books {
+            results.extend(query_vec(
+                conn,
+                &sql,
+                [book_name],
+                decode_compiled_dependency_edge_row,
+                [
+                    "Prepare list intra-book world_ir_dependencies",
+                    "Query list intra-book world_ir_dependencies",
+                    "Read intra-book world_ir_dependencies row",
+                ],
+            )?);
+        }
+    } else {
+        let sql = format!(
+            "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+             FROM world_ir_dependencies
+             WHERE source_book = ?1 AND scope_hash IN ('', ?2)
+             ORDER BY source_uid ASC, confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC"
+        );
+        for book_name in unique_books {
+            results.extend(query_vec(
+                conn,
+                &sql,
+                params![book_name, scope_hash],
+                decode_compiled_dependency_edge_row,
+                [
+                    "Prepare list scoped world_ir_dependencies",
+                    "Query list scoped world_ir_dependencies",
+                    "Read scoped world_ir_dependencies row",
+                ],
+            )?);
+        }
     }
     Ok(results)
 }
@@ -830,19 +990,83 @@ fn build_dependencies_for_sources_sql(uid_placeholders: &str, limit_placeholder:
         "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
          FROM world_ir_dependencies
          WHERE source_book = ?1 AND source_uid IN ({uid_placeholders})
-         ORDER BY confidence DESC, target_book ASC, target_uid ASC
+         ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
          LIMIT ?{limit_placeholder}"
     )
 }
 
+fn build_dependencies_for_sources_in_scope_sql(
+    uid_placeholders: &str,
+    scope_placeholder: usize,
+    limit_placeholder: usize,
+) -> String {
+    format!(
+        "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+         FROM world_ir_dependencies
+         WHERE source_book = ?1
+           AND source_uid IN ({uid_placeholders})
+           AND scope_hash IN ('', ?{scope_placeholder})
+         ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
+         LIMIT ?{limit_placeholder}"
+    )
+}
+
+fn build_dependencies_for_source_units_sql(
+    unit_placeholders: &str,
+    scope_placeholder: Option<usize>,
+    limit_placeholder: usize,
+) -> String {
+    if let Some(scope_idx) = scope_placeholder {
+        format!(
+            "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+             FROM world_ir_dependencies
+             WHERE source_book = ?1
+               AND source_uid = ?2
+               AND source_unit_id IN ({unit_placeholders})
+               AND scope_hash IN ('', ?{scope_idx})
+             ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
+             LIMIT ?{limit_placeholder}"
+        )
+    } else {
+        format!(
+            "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+             FROM world_ir_dependencies
+             WHERE source_book = ?1
+               AND source_uid = ?2
+               AND source_unit_id IN ({unit_placeholders})
+             ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
+             LIMIT ?{limit_placeholder}"
+        )
+    }
+}
+
 /// Loads up to `limit` compiled outbound dependency edges for `(source_book, source_uid)` keys
-/// via `idx_world_ir_dependencies_source`, ordered by `confidence DESC, target_book ASC, target_uid ASC`.
+/// matching each book's active scope (or all scopes when no `world_ir_book_graph_state` exists),
+/// ordered by `confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC`.
 pub fn list_compiled_dependencies_for_sources_conn(
     conn: &Connection,
     source_keys: &[(String, i64)],
     limit: usize,
 ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+    list_compiled_dependencies_for_sources_in_scope_conn(conn, source_keys, None, "", limit)
+}
+
+/// Loads up to `limit` compiled outbound dependency edges for `source_keys`, filtering
+/// `(scope_hash = '' OR scope_hash = ?scope_hash)` (or each book's active scope when `scope_hash`
+/// is empty) AND optionally restricting `source_unit_id` to `''` or a member of `source_unit_ids`
+/// **BEFORE SQL `LIMIT`** using `idx_world_ir_dependencies_source_unit_scope` /
+/// `idx_world_ir_dependencies_source_scope`.
+pub fn list_compiled_dependencies_for_sources_in_scope_conn(
+    conn: &Connection,
+    source_keys: &[(String, i64)],
+    source_unit_ids: Option<&[(String, i64, String)]>,
+    scope_hash: &str,
+    limit: usize,
+) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
     if source_keys.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    if matches!(source_unit_ids, Some([])) {
         return Ok(Vec::new());
     }
     let grouped = group_keys_by_book(source_keys);
@@ -853,37 +1077,135 @@ pub fn list_compiled_dependencies_for_sources_conn(
     let limit_i64 = usize_to_sqlite_i64(limit);
     let mut hits = Vec::new();
     let mut batch_count = 0usize;
-    for (source_book, uids) in grouped {
-        for chunk in uids.chunks(SQLITE_IN_BATCH_SIZE) {
-            batch_count += 1;
-            let placeholders = sql_numbered_placeholders(2, chunk.len());
-            let limit_placeholder = 2 + chunk.len();
-            let sql = build_dependencies_for_sources_sql(&placeholders, limit_placeholder);
-            let bound = build_book_uids_params(source_book, chunk, Some(limit_i64));
-            hits.extend(query_vec(
-                conn,
-                &sql,
-                params_from_iter(bound),
-                decode_compiled_dependency_edge_row,
-                [
-                    "Prepare list world_ir_dependencies for sources",
-                    "Query list world_ir_dependencies for sources",
-                    "Read world_ir_dependencies for sources row",
-                ],
-            )?);
+
+    match source_unit_ids {
+        None => {
+            for (source_book, uids) in grouped {
+                let effective_scope = if !scope_hash.is_empty() {
+                    Some(scope_hash.to_owned())
+                } else {
+                    active_scope_hash_for_book_conn(conn, source_book)?
+                };
+                for chunk in uids.chunks(SQLITE_IN_BATCH_SIZE) {
+                    batch_count += 1;
+                    let uid_placeholders = sql_numbered_placeholders(2, chunk.len());
+                    if let Some(ref sh) = effective_scope {
+                        let scope_placeholder = 2 + chunk.len();
+                        let limit_placeholder = scope_placeholder + 1;
+                        let sql = build_dependencies_for_sources_in_scope_sql(
+                            &uid_placeholders,
+                            scope_placeholder,
+                            limit_placeholder,
+                        );
+                        let mut bound = Vec::<ValueRef<'_>>::with_capacity(3 + chunk.len());
+                        bound.push(ValueRef::Text(source_book.as_bytes()));
+                        for &uid in chunk {
+                            bound.push(ValueRef::Integer(uid));
+                        }
+                        bound.push(ValueRef::Text(sh.as_bytes()));
+                        bound.push(ValueRef::Integer(limit_i64));
+                        hits.extend(query_vec(
+                            conn,
+                            &sql,
+                            params_from_iter(bound),
+                            decode_compiled_dependency_edge_row,
+                            [
+                                "Prepare list world_ir_dependencies for sources in scope",
+                                "Query list world_ir_dependencies for sources in scope",
+                                "Read world_ir_dependencies for sources in scope row",
+                            ],
+                        )?);
+                    } else {
+                        let limit_placeholder = 2 + chunk.len();
+                        let sql = build_dependencies_for_sources_sql(
+                            &uid_placeholders,
+                            limit_placeholder,
+                        );
+                        let bound = build_book_uids_params(source_book, chunk, Some(limit_i64));
+                        hits.extend(query_vec(
+                            conn,
+                            &sql,
+                            params_from_iter(bound),
+                            decode_compiled_dependency_edge_row,
+                            [
+                                "Prepare list world_ir_dependencies for sources",
+                                "Query list world_ir_dependencies for sources",
+                                "Read world_ir_dependencies for sources row",
+                            ],
+                        )?);
+                    }
+                }
+            }
+        }
+        Some(allowed) => {
+            let mut allowed_by_source = HashMap::<(&str, i64), BTreeSet<&str>>::new();
+            for (book, uid, unit_id) in allowed {
+                if !book.is_empty() && !unit_id.is_empty() {
+                    allowed_by_source
+                        .entry((book.as_str(), *uid))
+                        .or_default()
+                        .insert(unit_id.as_str());
+                }
+            }
+
+            for (source_book, uids) in grouped {
+                let effective_scope = if !scope_hash.is_empty() {
+                    Some(scope_hash.to_owned())
+                } else {
+                    active_scope_hash_for_book_conn(conn, source_book)?
+                };
+                for &source_uid in &uids {
+                    let mut units_for_source = Vec::<&str>::new();
+                    units_for_source.push("");
+                    if let Some(extra_units) = allowed_by_source.get(&(source_book, source_uid)) {
+                        units_for_source.extend(extra_units.iter().copied());
+                    }
+
+                    for unit_chunk in units_for_source.chunks(SQLITE_UNIT_IN_BATCH_SIZE) {
+                        batch_count += 1;
+                        let unit_placeholders = sql_numbered_placeholders(3, unit_chunk.len());
+                        let (scope_placeholder, limit_placeholder) = if effective_scope.is_some() {
+                            let s = 3 + unit_chunk.len();
+                            (Some(s), s + 1)
+                        } else {
+                            (None, 3 + unit_chunk.len())
+                        };
+                        let sql = build_dependencies_for_source_units_sql(
+                            &unit_placeholders,
+                            scope_placeholder,
+                            limit_placeholder,
+                        );
+                        let mut bound = Vec::<ValueRef<'_>>::with_capacity(
+                            3 + unit_chunk.len() + usize::from(effective_scope.is_some()),
+                        );
+                        bound.push(ValueRef::Text(source_book.as_bytes()));
+                        bound.push(ValueRef::Integer(source_uid));
+                        for &unit_id in unit_chunk {
+                            bound.push(ValueRef::Text(unit_id.as_bytes()));
+                        }
+                        if let Some(ref sh) = effective_scope {
+                            bound.push(ValueRef::Text(sh.as_bytes()));
+                        }
+                        bound.push(ValueRef::Integer(limit_i64));
+                        hits.extend(query_vec(
+                            conn,
+                            &sql,
+                            params_from_iter(bound),
+                            decode_compiled_dependency_edge_row,
+                            [
+                                "Prepare list unit-filtered world_ir_dependencies for sources",
+                                "Query list unit-filtered world_ir_dependencies for sources",
+                                "Read unit-filtered world_ir_dependencies for sources row",
+                            ],
+                        )?);
+                    }
+                }
+            }
         }
     }
 
     if batch_count > 1 {
-        hits.sort_by(|a, b| {
-            b.confidence
-                .total_cmp(&a.confidence)
-                .then_with(|| a.target_book.cmp(&b.target_book))
-                .then_with(|| a.target_uid.cmp(&b.target_uid))
-                .then_with(|| a.source_book.cmp(&b.source_book))
-                .then_with(|| a.source_uid.cmp(&b.source_uid))
-                .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
-        });
+        sort_dependency_edges_by_priority(&mut hits);
         hits.truncate(limit);
     }
 
@@ -920,10 +1242,270 @@ pub fn list_book_graph_states_conn(
     Ok(results)
 }
 
+/// Lists cached scope views matching `scope_hash` for the unique requested `book_names`.
+pub fn list_book_scope_views_conn(
+    conn: &Connection,
+    book_names: &[String],
+    scope_hash: &str,
+) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+    if scope_hash.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique_books = unique_sorted_book_names(book_names);
+    if unique_books.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {WORLD_IR_BOOK_SCOPE_VIEW_SELECT_COLUMNS}
+         FROM world_ir_book_scope_views
+         WHERE book_name = ?1 AND scope_hash = ?2
+         LIMIT 1"
+    );
+    let mut results = Vec::new();
+    for book_name in unique_books {
+        if let Some(view) = query_optional(
+            conn,
+            &sql,
+            params![book_name, scope_hash],
+            decode_compiled_book_scope_view_row,
+            "Read world_ir_book_scope_views row",
+        )? {
+            results.push(view);
+        }
+    }
+    Ok(results)
+}
+
+/// Lists all cached `(book_name, scope_hash)` views whose `scope_books` includes any book in
+/// `referenced_books`, excluding books in `referenced_books` themselves.
+pub fn list_all_book_scope_views_referencing_conn(
+    conn: &Connection,
+    referenced_books: &[String],
+) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+    let referenced_set: HashSet<&str> = referenced_books
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if referenced_set.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let sql = format!(
+        "SELECT {WORLD_IR_BOOK_SCOPE_VIEW_SELECT_COLUMNS}
+         FROM world_ir_book_scope_views
+         ORDER BY book_name ASC, scope_hash ASC"
+    );
+    let rows = query_vec(
+        conn,
+        &sql,
+        [],
+        decode_compiled_book_scope_view_row,
+        [
+            "Prepare list world_ir_book_scope_views referencing",
+            "Query list world_ir_book_scope_views referencing",
+            "Read world_ir_book_scope_views referencing row",
+        ],
+    )?;
+
+    Ok(rows
+        .into_iter()
+        .filter(|view| {
+            !view.book_name.is_empty()
+                && !referenced_set.contains(view.book_name.as_str())
+                && view
+                    .scope_books
+                    .iter()
+                    .any(|scoped| referenced_set.contains(scoped.as_str()))
+        })
+        .collect())
+}
+
+/// Allocates the next strictly monotonic book-level scope view generation for `book_name`
+/// inside `tx`, persisting the high-water mark into `world_ir_book_graph_state.scope_generation_seq`
+/// without altering `graph_generation`, `graph_fingerprint`, `scope_books_json`,
+/// `vector_linked_model_profile`, or `completed_at_ms`.
+///
+/// Even if a scope view is LRU-evicted and later recreated, its new generation is guaranteed
+/// strictly greater than every previously issued generation for `book_name` (zero ABA).
+fn allocate_next_scope_generation_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    current_scope_gen: i64,
+) -> Result<i64, DomainError> {
+    let existing_seq: Option<i64> = tx
+        .query_row(
+            "SELECT scope_generation_seq FROM world_ir_book_graph_state WHERE book_name = ?1",
+            [book_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error("Read world_ir_book_graph_state.scope_generation_seq", error)
+        })?;
+    let current_seq = existing_seq.unwrap_or(0);
+    let max_existing_view_gen: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(graph_generation), 0)
+             FROM world_ir_book_scope_views
+             WHERE book_name = ?1",
+            [book_name],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Read max graph_generation from world_ir_book_scope_views",
+                error,
+            )
+        })?;
+    let next_gen = current_seq
+        .max(max_existing_view_gen)
+        .max(current_scope_gen)
+        .saturating_add(1);
+
+    if existing_seq.is_some() {
+        tx.execute(
+            "UPDATE world_ir_book_graph_state
+             SET scope_generation_seq = MAX(scope_generation_seq, ?2)
+             WHERE book_name = ?1",
+            params![book_name, next_gen],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Advance world_ir_book_graph_state.scope_generation_seq",
+                error,
+            )
+        })?;
+    } else {
+        tx.execute(
+            "INSERT INTO world_ir_book_graph_state (
+                book_name, book_revision, graph_generation, graph_fingerprint,
+                scope_books_json, vector_linked_model_profile, completed_at_ms,
+                scope_generation_seq
+             ) VALUES (?1, 0, 0, '', '[]', '', 0, ?2)",
+            params![book_name, next_gen],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Insert world_ir_book_graph_state scope_generation_seq row",
+                error,
+            )
+        })?;
+    }
+    Ok(next_gen)
+}
+
+/// Monotonically invalidates all cached `(book_name, scope_hash)` rows in
+/// `world_ir_book_scope_views` whose `scope_books` includes any book in `referenced_books`
+/// (excluding books in `referenced_books` themselves) by allocating a strictly monotonic
+/// book-level `graph_generation` and clearing completion fields while preserving
+/// `scope_books_json` and `last_used_at_ms`.
+pub fn invalidate_book_scope_views_referencing_in_tx(
+    tx: &Transaction<'_>,
+    referenced_books: &[String],
+) -> Result<usize, DomainError> {
+    let matching = list_all_book_scope_views_referencing_conn(tx, referenced_books)?;
+    if matching.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = tx
+        .prepare_cached(
+            "UPDATE world_ir_book_scope_views
+             SET graph_generation = ?3,
+                 graph_fingerprint = '',
+                 vector_linked_model_profile = '',
+                 completed_at_ms = 0
+             WHERE book_name = ?1 AND scope_hash = ?2",
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Prepare invalidate referencing world_ir_book_scope_views",
+                error,
+            )
+        })?;
+    let mut updated = 0usize;
+    for view in &matching {
+        let next_scope_gen =
+            allocate_next_scope_generation_in_tx(tx, &view.book_name, view.graph_generation)?;
+        updated += stmt
+            .execute(params![view.book_name, view.scope_hash, next_scope_gen])
+            .map_err(|error| {
+                map_sqlite_error(
+                    "Invalidate referencing world_ir_book_scope_views row",
+                    error,
+                )
+            })?;
+    }
+    Ok(updated)
+}
+
+/// Opens a single `IMMEDIATE` write transaction and runs
+/// [`invalidate_book_scope_views_referencing_in_tx`].
+pub fn invalidate_book_scope_views_referencing(
+    conn: &mut Connection,
+    referenced_books: &[String],
+) -> Result<usize, DomainError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| {
+            map_sqlite_error("Begin invalidate_book_scope_views_referencing tx", error)
+        })?;
+    let count = invalidate_book_scope_views_referencing_in_tx(&tx, referenced_books)?;
+    tx.commit().map_err(|error| {
+        map_sqlite_error("Commit invalidate_book_scope_views_referencing tx", error)
+    })?;
+    Ok(count)
+}
+
+/// Monotonically updates `last_used_at_ms` on cached scope views matching `(book_name, scope_hash)`.
+pub fn touch_book_scope_views_in_tx(
+    tx: &Transaction<'_>,
+    book_names: &[String],
+    scope_hash: &str,
+    now_ms: i64,
+) -> Result<(), DomainError> {
+    if scope_hash.is_empty() {
+        return Ok(());
+    }
+    let unique_books = unique_sorted_book_names(book_names);
+    if unique_books.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare_cached(
+            "UPDATE world_ir_book_scope_views
+             SET last_used_at_ms = MAX(last_used_at_ms, ?3)
+             WHERE book_name = ?1 AND scope_hash = ?2",
+        )
+        .map_err(|error| map_sqlite_error("Prepare touch world_ir_book_scope_views", error))?;
+    for book_name in unique_books {
+        stmt.execute(params![book_name, scope_hash, now_ms])
+            .map_err(|error| map_sqlite_error("Touch world_ir_book_scope_views row", error))?;
+    }
+    Ok(())
+}
+
+/// Opens a single `IMMEDIATE` write transaction and runs [`touch_book_scope_views_in_tx`].
+pub fn touch_book_scope_views(
+    conn: &mut Connection,
+    book_names: &[String],
+    scope_hash: &str,
+    now_ms: i64,
+) -> Result<(), DomainError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| map_sqlite_error("Begin touch_book_scope_views tx", error))?;
+    touch_book_scope_views_in_tx(&tx, book_names, scope_hash, now_ms)?;
+    tx.commit()
+        .map_err(|error| map_sqlite_error("Commit touch_book_scope_views tx", error))?;
+    Ok(())
+}
+
 /// Lists deterministic sorted unique `book_name`s whose persisted
-/// `world_ir_book_graph_state.scope_books_json` includes any book in `referenced_books`
-/// (excluding books in `referenced_books` themselves). Works even while a book's graph state is
-/// invalidated because invalidation preserves `scope_books_json`.
+/// `world_ir_book_graph_state.scope_books_json` OR `world_ir_book_scope_views.scope_books_json`
+/// includes any book in `referenced_books` (excluding books in `referenced_books` themselves).
+/// Works even while a book's graph state/scope views are invalidated because invalidation
+/// preserves `scope_books_json`.
 pub fn list_books_with_graph_scope_referencing_conn(
     conn: &Connection,
     referenced_books: &[String],
@@ -937,7 +1519,7 @@ pub fn list_books_with_graph_scope_referencing_conn(
         return Ok(Vec::new());
     }
 
-    let rows: Vec<(String, String)> = query_vec(
+    let state_rows: Vec<(String, String)> = query_vec(
         conn,
         "SELECT book_name, scope_books_json
          FROM world_ir_book_graph_state
@@ -951,8 +1533,22 @@ pub fn list_books_with_graph_scope_referencing_conn(
         ],
     )?;
 
+    let view_rows: Vec<(String, String)> = query_vec(
+        conn,
+        "SELECT book_name, scope_books_json
+         FROM world_ir_book_scope_views
+         ORDER BY book_name ASC, scope_hash ASC",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+        [
+            "Prepare list world_ir_book_scope_views scope_books",
+            "Query list world_ir_book_scope_views scope_books",
+            "Read world_ir_book_scope_views scope_books row",
+        ],
+    )?;
+
     let mut matched = BTreeSet::<String>::new();
-    for (book_name, scope_books_json) in rows {
+    for (book_name, scope_books_json) in state_rows.into_iter().chain(view_rows) {
         if book_name.is_empty() || referenced_set.contains(book_name.as_str()) {
             continue;
         }
@@ -976,13 +1572,13 @@ fn build_dependencies_for_targets_sql(target_placeholders: &str) -> String {
         "SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
          FROM world_ir_dependencies
          WHERE target_book IN ({target_placeholders})
-         ORDER BY +source_book ASC, source_uid ASC, confidence DESC, target_book ASC, target_uid ASC, id ASC"
+         ORDER BY +source_book ASC, source_uid ASC, confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC, id ASC"
     )
 }
 
 /// Lists inbound compiled dependency edges targeting any book in `target_books` via
 /// `idx_world_ir_dependencies_target`, ordered deterministically by
-/// `source_book ASC, source_uid ASC, confidence DESC, target_book ASC, target_uid ASC`.
+/// `source_book ASC, source_uid ASC, confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC`.
 pub fn list_compiled_dependencies_for_targets_conn(
     conn: &Connection,
     target_books: &[String],
@@ -1020,10 +1616,13 @@ pub fn list_compiled_dependencies_for_targets_conn(
                 .cmp(&b.source_book)
                 .then_with(|| a.source_uid.cmp(&b.source_uid))
                 .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
                 .then_with(|| a.target_book.cmp(&b.target_book))
                 .then_with(|| a.target_uid.cmp(&b.target_uid))
+                .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
                 .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
                 .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+                .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
         });
     }
 
@@ -1039,14 +1638,15 @@ fn delete_book_graph_state_in_tx(tx: &Transaction<'_>, book_name: &str) -> Resul
         [book_name],
     )
     .map_err(|error| map_sqlite_error("Delete world_ir_book_graph_state for book", error))?;
+    tx.execute(
+        "DELETE FROM world_ir_book_scope_views WHERE book_name = ?1",
+        [book_name],
+    )
+    .map_err(|error| map_sqlite_error("Delete world_ir_book_scope_views for book", error))?;
     Ok(())
 }
 
-/// Monotonically advances `graph_generation` and clears completion fields (`graph_fingerprint`,
-/// `vector_linked_model_profile`, `completed_at_ms`) for an existing `world_ir_book_graph_state`
-/// row while preserving `scope_books_json` so co-scoped sibling discovery still works while
-/// invalidated and concurrent stale writers cannot experience ABA collisions.
-fn invalidate_book_graph_state_in_tx(
+fn invalidate_book_graph_state_only_in_tx(
     tx: &Transaction<'_>,
     book_name: &str,
 ) -> Result<(), DomainError> {
@@ -1066,6 +1666,138 @@ fn invalidate_book_graph_state_in_tx(
     Ok(())
 }
 
+/// Invalidates `source_book`'s active `world_ir_book_graph_state` ONLY when its active
+/// `scope_books` actually references `target_book` (or is empty for legacy rows), so editing or
+/// deleting an unrelated character book never wipes an active shared-global graph state or its
+/// shared intra-book model profile.
+fn invalidate_book_graph_state_if_referencing_in_tx(
+    tx: &Transaction<'_>,
+    source_book: &str,
+    target_book: &str,
+) -> Result<(), DomainError> {
+    if source_book.is_empty() || target_book.is_empty() {
+        return Ok(());
+    }
+    let scope_json: Option<String> = tx
+        .query_row(
+            "SELECT scope_books_json FROM world_ir_book_graph_state WHERE book_name = ?1",
+            [source_book],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error(
+                "Read world_ir_book_graph_state scope_books_json for inbound invalidation",
+                error,
+            )
+        })?;
+    let Some(scope_json) = scope_json else {
+        return Ok(());
+    };
+    let scope_books: Vec<String> = serde_json::from_str(&scope_json).unwrap_or_default();
+    if scope_books.is_empty() || scope_books.iter().any(|b| b == target_book) {
+        invalidate_book_graph_state_only_in_tx(tx, source_book)?;
+    }
+    Ok(())
+}
+
+fn invalidate_specific_book_scope_view_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    scope_hash: &str,
+) -> Result<(), DomainError> {
+    if book_name.is_empty() || scope_hash.is_empty() {
+        return Ok(());
+    }
+    let current_gen: Option<i64> = tx
+        .query_row(
+            "SELECT graph_generation
+             FROM world_ir_book_scope_views
+             WHERE book_name = ?1 AND scope_hash = ?2",
+            params![book_name, scope_hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error(
+                "Read world_ir_book_scope_views generation for invalidation",
+                error,
+            )
+        })?;
+    let Some(current_gen) = current_gen else {
+        return Ok(());
+    };
+    let next_scope_gen = allocate_next_scope_generation_in_tx(tx, book_name, current_gen)?;
+    tx.execute(
+        "UPDATE world_ir_book_scope_views
+         SET graph_generation = ?3,
+             graph_fingerprint = '',
+             vector_linked_model_profile = '',
+             completed_at_ms = 0
+         WHERE book_name = ?1 AND scope_hash = ?2",
+        params![book_name, scope_hash, next_scope_gen],
+    )
+    .map_err(|error| {
+        map_sqlite_error("Invalidate specific world_ir_book_scope_views row", error)
+    })?;
+    Ok(())
+}
+
+/// Monotonically advances `graph_generation` and clears completion fields (`graph_fingerprint`,
+/// `vector_linked_model_profile`, `completed_at_ms`) for BOTH `world_ir_book_graph_state` AND
+/// all `world_ir_book_scope_views` rows belonging to `book_name`, while preserving
+/// `scope_books_json` so co-scoped sibling discovery still works while invalidated and concurrent
+/// stale writers cannot experience ABA collisions.
+fn invalidate_book_graph_state_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+) -> Result<(), DomainError> {
+    if book_name.is_empty() {
+        return Ok(());
+    }
+    invalidate_book_graph_state_only_in_tx(tx, book_name)?;
+    let scope_rows: Vec<(String, i64)> = query_vec(
+        tx,
+        "SELECT scope_hash, graph_generation
+         FROM world_ir_book_scope_views
+         WHERE book_name = ?1
+         ORDER BY scope_hash ASC",
+        [book_name],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+        [
+            "Prepare list world_ir_book_scope_views for book invalidation",
+            "Query list world_ir_book_scope_views for book invalidation",
+            "Read world_ir_book_scope_views row for book invalidation",
+        ],
+    )?;
+    if scope_rows.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare_cached(
+            "UPDATE world_ir_book_scope_views
+             SET graph_generation = ?3,
+                 graph_fingerprint = '',
+                 vector_linked_model_profile = '',
+                 completed_at_ms = 0
+             WHERE book_name = ?1 AND scope_hash = ?2",
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Prepare invalidate world_ir_book_scope_views for book",
+                error,
+            )
+        })?;
+    for (scope_hash, current_gen) in scope_rows {
+        let next_scope_gen = allocate_next_scope_generation_in_tx(tx, book_name, current_gen)?;
+        stmt.execute(params![book_name, scope_hash, next_scope_gen])
+            .map_err(|error| {
+                map_sqlite_error("Invalidate world_ir_book_scope_views for book", error)
+            })?;
+    }
+    Ok(())
+}
+
 fn invalidate_inbound_dependent_book_graph_states_in_tx(
     tx: &Transaction<'_>,
     target_book: &str,
@@ -1073,25 +1805,51 @@ fn invalidate_inbound_dependent_book_graph_states_in_tx(
     if target_book.is_empty() {
         return Ok(());
     }
-    tx.execute(
-        "UPDATE world_ir_book_graph_state
-         SET graph_generation = graph_generation + 1,
-             graph_fingerprint = '',
-             vector_linked_model_profile = '',
-             completed_at_ms = 0
-         WHERE book_name IN (
-             SELECT DISTINCT source_book
-             FROM world_ir_dependencies
-             WHERE target_book = ?1 AND source_book != ?1
-         )",
+    let inbound_source_books: Vec<String> = query_vec(
+        tx,
+        "SELECT DISTINCT source_book
+         FROM world_ir_dependencies
+         WHERE target_book = ?1 AND source_book != ?1",
         [target_book],
-    )
-    .map_err(|error| {
-        map_sqlite_error(
-            "Invalidate inbound dependent world_ir_book_graph_state rows",
-            error,
-        )
-    })?;
+        |row| row.get(0),
+        [
+            "Prepare find inbound dependent source books",
+            "Query find inbound dependent source books",
+            "Read inbound dependent source book row",
+        ],
+    )?;
+    for source_book in &inbound_source_books {
+        invalidate_book_graph_state_if_referencing_in_tx(tx, source_book, target_book)?;
+    }
+
+    // Collect every affected `(book_name, scope_hash)` once (from inbound edges targeting
+    // `target_book` UNION cached scope views whose `scope_books` includes `target_book`) so
+    // unaffected scopes of the same book remain valid and no scope view is double-incremented.
+    let edge_views: Vec<(String, String)> = query_vec(
+        tx,
+        "SELECT DISTINCT source_book, scope_hash
+         FROM world_ir_dependencies
+         WHERE target_book = ?1 AND source_book != ?1 AND scope_hash != ''",
+        [target_book],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+        [
+            "Prepare find inbound dependent scope views",
+            "Query find inbound dependent scope views",
+            "Read inbound dependent scope view row",
+        ],
+    )?;
+    let referencing_views =
+        list_all_book_scope_views_referencing_conn(tx, &[target_book.to_owned()])?;
+    let mut views_to_invalidate = BTreeSet::<(String, String)>::new();
+    for (book, scope_hash) in edge_views {
+        views_to_invalidate.insert((book, scope_hash));
+    }
+    for view in referencing_views {
+        views_to_invalidate.insert((view.book_name, view.scope_hash));
+    }
+    for (book, scope_hash) in views_to_invalidate {
+        invalidate_specific_book_scope_view_in_tx(tx, &book, &scope_hash)?;
+    }
     Ok(())
 }
 
@@ -1379,6 +2137,7 @@ fn prune_stale_book_ir_core_in_tx(
         .collect();
 
     let mut inbound_sources_to_invalidate = BTreeSet::<String>::new();
+    let mut inbound_scope_views_to_invalidate = BTreeSet::<(String, String)>::new();
     let mut mutated_self = !stale_uids.is_empty();
 
     if !stale_uids.is_empty() {
@@ -1394,7 +2153,7 @@ fn prune_stale_book_ir_core_in_tx(
             })?;
         let mut find_in_dep_sources = tx
             .prepare_cached(
-                "SELECT DISTINCT source_book
+                "SELECT DISTINCT source_book, scope_hash
                  FROM world_ir_dependencies
                  WHERE target_book = ?1 AND target_uid = ?2 AND source_book != ?1",
             )
@@ -1432,10 +2191,12 @@ fn prune_stale_book_ir_core_in_tx(
                 })?;
             // Only remove inbound cross-book edges targeting `uid` when the UID itself was removed
             // from the book (not merely modified in place with a new content_sha256). Record
-            // affected source books BEFORE removing those inbound edges.
+            // affected source books & scope views BEFORE removing those inbound edges.
             if !live_uid_set.contains(uid) {
                 let rows = find_in_dep_sources
-                    .query_map(params![book_name, uid], |row| row.get::<_, String>(0))
+                    .query_map(params![book_name, uid], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
                     .map_err(|error| {
                         map_sqlite_error(
                             "Query inbound dependent world_ir_book_graph_state sources",
@@ -1443,12 +2204,15 @@ fn prune_stale_book_ir_core_in_tx(
                         )
                     })?;
                 for row in rows {
-                    let source_book = row.map_err(|error| {
+                    let (source_book, scope_hash) = row.map_err(|error| {
                         map_sqlite_error(
                             "Read inbound dependent world_ir_book_graph_state source",
                             error,
                         )
                     })?;
+                    if !scope_hash.is_empty() {
+                        inbound_scope_views_to_invalidate.insert((source_book.clone(), scope_hash));
+                    }
                     inbound_sources_to_invalidate.insert(source_book);
                 }
                 del_in_deps
@@ -1524,20 +2288,25 @@ fn prune_stale_book_ir_core_in_tx(
         .map_err(|error| map_sqlite_error("Prune orphan outbound world_ir_dependencies", error))?;
 
     if live_uid_set.is_empty() {
-        let orphan_in_sources: Vec<String> = query_vec(
+        let orphan_in_sources: Vec<(String, String)> = query_vec(
             tx,
-            "SELECT DISTINCT source_book
+            "SELECT DISTINCT source_book, scope_hash
              FROM world_ir_dependencies
              WHERE target_book = ?1 AND source_book != ?1",
             [book_name],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
             [
                 "Prepare read orphan inbound dependent sources",
                 "Query orphan inbound dependent sources",
                 "Read orphan inbound dependent source row",
             ],
         )?;
-        inbound_sources_to_invalidate.extend(orphan_in_sources);
+        for (source_book, scope_hash) in orphan_in_sources {
+            if !scope_hash.is_empty() {
+                inbound_scope_views_to_invalidate.insert((source_book.clone(), scope_hash));
+            }
+            inbound_sources_to_invalidate.insert(source_book);
+        }
         tx.execute(
             "DELETE FROM world_ir_dependencies WHERE target_book = ?1",
             [book_name],
@@ -1569,7 +2338,7 @@ fn prune_stale_book_ir_core_in_tx(
         if !removable_targets.is_empty() {
             let mut find_orphan_in_sources = tx
                 .prepare_cached(
-                    "SELECT DISTINCT source_book
+                    "SELECT DISTINCT source_book, scope_hash
                      FROM world_ir_dependencies
                      WHERE target_book = ?1 AND target_uid = ?2",
                 )
@@ -1588,7 +2357,9 @@ fn prune_stale_book_ir_core_in_tx(
                 })?;
             for uid in removable_targets {
                 let rows = find_orphan_in_sources
-                    .query_map(params![book_name, uid], |row| row.get::<_, String>(0))
+                    .query_map(params![book_name, uid], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
                     .map_err(|error| {
                         map_sqlite_error(
                             "Query orphan inbound dependent world_ir_book_graph_state sources",
@@ -1596,7 +2367,7 @@ fn prune_stale_book_ir_core_in_tx(
                         )
                     })?;
                 for row in rows {
-                    let source_book = row.map_err(|error| {
+                    let (source_book, scope_hash) = row.map_err(|error| {
                         map_sqlite_error(
                             "Read orphan inbound dependent world_ir_book_graph_state source",
                             error,
@@ -1605,6 +2376,10 @@ fn prune_stale_book_ir_core_in_tx(
                     if source_book == book_name {
                         mutated_self = true;
                     } else {
+                        if !scope_hash.is_empty() {
+                            inbound_scope_views_to_invalidate
+                                .insert((source_book.clone(), scope_hash));
+                        }
                         inbound_sources_to_invalidate.insert(source_book);
                     }
                 }
@@ -1618,7 +2393,10 @@ fn prune_stale_book_ir_core_in_tx(
     }
 
     for source_book in &inbound_sources_to_invalidate {
-        invalidate_book_graph_state_in_tx(tx, source_book)?;
+        invalidate_book_graph_state_if_referencing_in_tx(tx, source_book, book_name)?;
+    }
+    for (source_book, scope_hash) in &inbound_scope_views_to_invalidate {
+        invalidate_specific_book_scope_view_in_tx(tx, source_book, scope_hash)?;
     }
 
     if orphan_deleted_self > 0 {
@@ -1677,6 +2455,296 @@ fn verify_world_book_revision_in_tx(
     }
 }
 
+#[derive(Clone, Copy)]
+enum DependencyScopeConstraint {
+    Any,
+    IntraOnly,
+    CrossOnly,
+}
+
+fn validate_entity_aliases(
+    book_name: &str,
+    aliases: &[CompiledEntityAlias],
+) -> Result<(), DomainError> {
+    for alias in aliases {
+        if alias.book_name != book_name {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledEntityAlias owner (`{}`#{}) does not match target book `{book_name}`",
+                alias.book_name, alias.uid
+            )));
+        }
+        if alias.alias_norm.trim().is_empty() {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledEntityAlias.alias_norm must not be empty for {}#{}",
+                alias.book_name, alias.uid
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_dependency_edges(
+    book_name: &str,
+    dependencies: &[CompiledDependencyEdge],
+    constraint: DependencyScopeConstraint,
+) -> Result<(), DomainError> {
+    for edge in dependencies {
+        if edge.source_book != book_name {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledDependencyEdge source_book (`{}`#{}) does not match target book `{book_name}`",
+                edge.source_book, edge.source_uid
+            )));
+        }
+        if edge.target_book.trim().is_empty() {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledDependencyEdge.target_book must not be empty for {}#{}",
+                edge.source_book, edge.source_uid
+            )));
+        }
+        match constraint {
+            DependencyScopeConstraint::Any => {}
+            DependencyScopeConstraint::IntraOnly => {
+                if edge.target_book != book_name {
+                    return Err(DomainError::InvalidData(format!(
+                        "Intra-book CompiledDependencyEdge target_book (`{}`) must match `{book_name}`",
+                        edge.target_book
+                    )));
+                }
+            }
+            DependencyScopeConstraint::CrossOnly => {
+                if edge.target_book == book_name {
+                    return Err(DomainError::InvalidData(format!(
+                        "Cross-book CompiledDependencyEdge target_book (`{}`) must differ from `{book_name}`",
+                        edge.target_book
+                    )));
+                }
+            }
+        }
+        if !edge.confidence.is_finite() {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledDependencyEdge.confidence must be finite for {}#{}, got {}",
+                edge.source_book, edge.source_uid, edge.confidence
+            )));
+        }
+        if !edge.activation_confidence.is_finite() {
+            return Err(DomainError::InvalidData(format!(
+                "CompiledDependencyEdge.activation_confidence must be finite for {}#{}, got {}",
+                edge.source_book, edge.source_uid, edge.activation_confidence
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn replace_book_aliases_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    aliases: &[CompiledEntityAlias],
+) -> Result<(), DomainError> {
+    tx.execute(
+        "DELETE FROM world_ir_entity_aliases WHERE book_name = ?1",
+        [book_name],
+    )
+    .map_err(|error| map_sqlite_error("Delete prior world_ir_entity_aliases for book", error))?;
+
+    if aliases.is_empty() {
+        return Ok(());
+    }
+
+    let mut insert_alias = tx
+        .prepare_cached(
+            "INSERT INTO world_ir_entity_aliases (
+                book_name, uid, unit_id, canonical_name, alias_raw, alias_norm, alias_source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(book_name, uid, unit_id, alias_norm) DO UPDATE SET
+                canonical_name = excluded.canonical_name,
+                alias_raw = excluded.alias_raw,
+                alias_source = excluded.alias_source",
+        )
+        .map_err(|error| map_sqlite_error("Prepare insert world_ir_entity_aliases", error))?;
+
+    for alias in aliases {
+        insert_alias
+            .execute(params![
+                alias.book_name,
+                alias.uid,
+                alias.unit_id,
+                alias.canonical_name,
+                alias.alias_raw,
+                alias.alias_norm,
+                alias.alias_source,
+            ])
+            .map_err(|error| map_sqlite_error("Insert world_ir_entity_aliases row", error))?;
+    }
+    Ok(())
+}
+
+fn insert_dependencies_for_scope_in_tx(
+    tx: &Transaction<'_>,
+    dependencies: &[&CompiledDependencyEdge],
+    scope_hash: &str,
+) -> Result<(), DomainError> {
+    if dependencies.is_empty() {
+        return Ok(());
+    }
+
+    // Deduplicate by logical unit-to-unit edge key keeping highest (confidence, activation_confidence).
+    let mut deduped = HashMap::<
+        (
+            i64,
+            &str,
+            &str,
+            i64,
+            &str,
+            DependencyRelation,
+            DependencyPolarity,
+        ),
+        &CompiledDependencyEdge,
+    >::new();
+    for &edge in dependencies {
+        let key = (
+            edge.source_uid,
+            edge.source_unit_id.as_str(),
+            edge.target_book.as_str(),
+            edge.target_uid,
+            edge.target_unit_id.as_str(),
+            edge.relation,
+            edge.polarity,
+        );
+        deduped
+            .entry(key)
+            .and_modify(|existing| {
+                let better = edge
+                    .confidence
+                    .total_cmp(&existing.confidence)
+                    .then_with(|| {
+                        edge.activation_confidence
+                            .total_cmp(&existing.activation_confidence)
+                    })
+                    .is_gt();
+                if better {
+                    *existing = edge;
+                }
+            })
+            .or_insert(edge);
+    }
+
+    let mut ordered_edges: Vec<&CompiledDependencyEdge> = deduped.into_values().collect();
+    ordered_edges.sort_by(|a, b| {
+        a.source_uid
+            .cmp(&b.source_uid)
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
+            .then_with(|| a.target_book.cmp(&b.target_book))
+            .then_with(|| a.target_uid.cmp(&b.target_uid))
+            .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+            .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
+            .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+            .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
+    });
+
+    let mut insert_dep = tx
+        .prepare_cached(
+            "INSERT INTO world_ir_dependencies (
+                source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                scope_hash, relation, polarity, confidence, activation_confidence,
+                activation_condition, resolution_source, matched_mention
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )
+        .map_err(|error| map_sqlite_error("Prepare insert world_ir_dependencies", error))?;
+
+    for edge in ordered_edges {
+        insert_dep
+            .execute(params![
+                edge.source_book,
+                edge.source_uid,
+                edge.source_unit_id,
+                edge.target_book,
+                edge.target_uid,
+                edge.target_unit_id,
+                scope_hash,
+                edge.relation.as_str(),
+                edge.polarity.as_str(),
+                f64::from(edge.confidence),
+                f64::from(edge.activation_confidence),
+                edge.activation_condition,
+                edge.resolution_source.as_str(),
+                edge.matched_mention,
+            ])
+            .map_err(|error| map_sqlite_error("Insert world_ir_dependencies row", error))?;
+    }
+    Ok(())
+}
+
+/// Enforces `MAX_CACHED_SCOPE_VIEWS_PER_BOOK` LRU cap for `book_name`, evicting oldest
+/// `(book_name, scope_hash)` rows (excluding `protected_scope_hash`) from BOTH
+/// `world_ir_book_scope_views` and `world_ir_dependencies` inside the same transaction while
+/// never touching intra-book `scope_hash = ''` edges.
+fn enforce_scope_view_lru_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    protected_scope_hash: &str,
+) -> Result<usize, DomainError> {
+    let total_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM world_ir_book_scope_views WHERE book_name = ?1",
+            [book_name],
+            |row| row.get(0),
+        )
+        .map_err(|error| map_sqlite_error("Count world_ir_book_scope_views for LRU", error))?;
+    let max_allowed = usize_to_sqlite_i64(MAX_CACHED_SCOPE_VIEWS_PER_BOOK);
+    if total_count <= max_allowed {
+        return Ok(0);
+    }
+
+    let excess = total_count - max_allowed;
+    let to_evict: Vec<String> = query_vec(
+        tx,
+        "SELECT scope_hash
+         FROM world_ir_book_scope_views
+         WHERE book_name = ?1 AND scope_hash != ?2
+         ORDER BY last_used_at_ms ASC, scope_hash ASC
+         LIMIT ?3",
+        params![book_name, protected_scope_hash, excess],
+        |row| row.get(0),
+        [
+            "Prepare select LRU evicted world_ir_book_scope_views",
+            "Query select LRU evicted world_ir_book_scope_views",
+            "Read LRU evicted world_ir_book_scope_views row",
+        ],
+    )?;
+    if to_evict.is_empty() {
+        return Ok(0);
+    }
+
+    let mut del_view = tx
+        .prepare_cached(
+            "DELETE FROM world_ir_book_scope_views WHERE book_name = ?1 AND scope_hash = ?2",
+        )
+        .map_err(|error| map_sqlite_error("Prepare evict world_ir_book_scope_views", error))?;
+    let mut del_deps = tx
+        .prepare_cached(
+            "DELETE FROM world_ir_dependencies WHERE source_book = ?1 AND scope_hash = ?2",
+        )
+        .map_err(|error| {
+            map_sqlite_error("Prepare evict world_ir_dependencies for scope", error)
+        })?;
+
+    for evicted_hash in &to_evict {
+        del_view
+            .execute(params![book_name, evicted_hash])
+            .map_err(|error| map_sqlite_error("Evict world_ir_book_scope_views row", error))?;
+        if !evicted_hash.is_empty() {
+            del_deps
+                .execute(params![book_name, evicted_hash])
+                .map_err(|error| {
+                    map_sqlite_error("Evict world_ir_dependencies rows for scope", error)
+                })?;
+        }
+    }
+    Ok(to_evict.len())
+}
+
 fn replace_book_semantic_graph_core_in_tx(
     tx: &Transaction<'_>,
     book_name: &str,
@@ -1701,41 +2769,8 @@ fn replace_book_semantic_graph_core_in_tx(
         )));
     }
 
-    for alias in aliases {
-        if alias.book_name != book_name {
-            return Err(DomainError::InvalidData(format!(
-                "CompiledEntityAlias owner (`{}`#{}) does not match target book `{book_name}`",
-                alias.book_name, alias.uid
-            )));
-        }
-        if alias.alias_norm.trim().is_empty() {
-            return Err(DomainError::InvalidData(format!(
-                "CompiledEntityAlias.alias_norm must not be empty for {}#{}",
-                alias.book_name, alias.uid
-            )));
-        }
-    }
-
-    for edge in dependencies {
-        if edge.source_book != book_name {
-            return Err(DomainError::InvalidData(format!(
-                "CompiledDependencyEdge source_book (`{}`#{}) does not match target book `{book_name}`",
-                edge.source_book, edge.source_uid
-            )));
-        }
-        if edge.target_book.trim().is_empty() {
-            return Err(DomainError::InvalidData(format!(
-                "CompiledDependencyEdge.target_book must not be empty for {}#{}",
-                edge.source_book, edge.source_uid
-            )));
-        }
-        if !edge.confidence.is_finite() {
-            return Err(DomainError::InvalidData(format!(
-                "CompiledDependencyEdge.confidence must be finite for {}#{}, got {}",
-                edge.source_book, edge.source_uid, edge.confidence
-            )));
-        }
-    }
+    validate_entity_aliases(book_name, aliases)?;
+    validate_dependency_edges(book_name, dependencies, DependencyScopeConstraint::Any)?;
 
     let _actual_rev = verify_world_book_revision_in_tx(
         tx,
@@ -1744,17 +2779,17 @@ fn replace_book_semantic_graph_core_in_tx(
         "semantic graph publish",
     )?;
 
-    let current_gen: i64 = tx
+    let existing_state: Option<(i64, String)> = tx
         .query_row(
-            "SELECT graph_generation FROM world_ir_book_graph_state WHERE book_name = ?1",
+            "SELECT graph_generation, scope_books_json FROM world_ir_book_graph_state WHERE book_name = ?1",
             [book_name],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|error| {
             map_sqlite_error("Read world_ir_book_graph_state generation for CAS", error)
-        })?
-        .unwrap_or(0);
+        })?;
+    let current_gen = existing_state.as_ref().map(|(g, _)| *g).unwrap_or(0);
 
     if let Some(expected_gen) = expected_graph_generation
         && current_gen != expected_gen
@@ -1766,116 +2801,72 @@ fn replace_book_semantic_graph_core_in_tx(
 
     let next_gen = current_gen.saturating_add(1);
 
-    tx.execute(
-        "DELETE FROM world_ir_entity_aliases WHERE book_name = ?1",
-        [book_name],
-    )
-    .map_err(|error| map_sqlite_error("Delete prior world_ir_entity_aliases for book", error))?;
-
-    tx.execute(
-        "DELETE FROM world_ir_dependencies WHERE source_book = ?1",
-        [book_name],
-    )
-    .map_err(|error| map_sqlite_error("Delete prior world_ir_dependencies for book", error))?;
-
-    if !aliases.is_empty() {
-        let mut insert_alias = tx
-            .prepare_cached(
-                "INSERT INTO world_ir_entity_aliases (
-                    book_name, uid, canonical_name, alias_raw, alias_norm, alias_source
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(book_name, uid, alias_norm) DO UPDATE SET
-                    canonical_name = excluded.canonical_name,
-                    alias_raw = excluded.alias_raw,
-                    alias_source = excluded.alias_source",
-            )
-            .map_err(|error| map_sqlite_error("Prepare insert world_ir_entity_aliases", error))?;
-
-        for alias in aliases {
-            insert_alias
-                .execute(params![
-                    alias.book_name,
-                    alias.uid,
-                    alias.canonical_name,
-                    alias.alias_raw,
-                    alias.alias_norm,
-                    alias.alias_source,
-                ])
-                .map_err(|error| map_sqlite_error("Insert world_ir_entity_aliases row", error))?;
+    let mut intra_deps = Vec::<&CompiledDependencyEdge>::new();
+    let mut cross_deps = Vec::<&CompiledDependencyEdge>::new();
+    for edge in dependencies {
+        if edge.target_book == book_name {
+            intra_deps.push(edge);
+        } else {
+            cross_deps.push(edge);
         }
     }
 
-    if !dependencies.is_empty() {
-        // Deduplicate by logical edge key keeping highest confidence before persisting.
-        let mut deduped =
-            HashMap::<(i64, &str, &str, i64, DependencyRelation), &CompiledDependencyEdge>::new();
-        for edge in dependencies {
-            let key = (
-                edge.source_uid,
-                edge.source_unit_id.as_str(),
-                edge.target_book.as_str(),
-                edge.target_uid,
-                edge.relation,
-            );
-            deduped
-                .entry(key)
-                .and_modify(|existing| {
-                    if edge.confidence > existing.confidence {
-                        *existing = edge;
-                    }
-                })
-                .or_insert(edge);
-        }
-
-        let mut ordered_edges: Vec<&CompiledDependencyEdge> = deduped.into_values().collect();
-        ordered_edges.sort_by(|a, b| {
-            a.source_uid
-                .cmp(&b.source_uid)
-                .then_with(|| b.confidence.total_cmp(&a.confidence))
-                .then_with(|| a.target_book.cmp(&b.target_book))
-                .then_with(|| a.target_uid.cmp(&b.target_uid))
-                .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
-                .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
-        });
-
-        let mut insert_dep = tx
-            .prepare_cached(
-                "INSERT INTO world_ir_dependencies (
-                    source_book, source_uid, source_unit_id, target_book, target_uid,
-                    relation, confidence, resolution_source, matched_mention
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .map_err(|error| map_sqlite_error("Prepare insert world_ir_dependencies", error))?;
-
-        for edge in ordered_edges {
-            insert_dep
-                .execute(params![
-                    edge.source_book,
-                    edge.source_uid,
-                    edge.source_unit_id,
-                    edge.target_book,
-                    edge.target_uid,
-                    edge.relation.as_str(),
-                    f64::from(edge.confidence),
-                    edge.resolution_source.as_str(),
-                    edge.matched_mention,
-                ])
-                .map_err(|error| map_sqlite_error("Insert world_ir_dependencies row", error))?;
-        }
-    }
+    replace_book_aliases_in_tx(tx, book_name, aliases)?;
 
     if let Some(state) = graph_state {
-        let canonical_scope = canonical_scope_books(&state.scope_books);
+        let canonical_scope = canonical_scope_books_with_owner(book_name, &state.scope_books);
+        let scope_hash = compute_scope_hash(&canonical_scope);
         let scope_books_json = serde_json::to_string(&canonical_scope).map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to serialize scope_books for book `{book_name}`: {error}"
             ))
         })?;
+
         tx.execute(
-            "INSERT OR REPLACE INTO world_ir_book_graph_state (
+            "DELETE FROM world_ir_dependencies WHERE source_book = ?1 AND scope_hash IN ('', ?2)",
+            params![book_name, scope_hash],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Delete prior intra/scoped world_ir_dependencies for book",
+                error,
+            )
+        })?;
+
+        insert_dependencies_for_scope_in_tx(tx, &intra_deps, "")?;
+        insert_dependencies_for_scope_in_tx(tx, &cross_deps, &scope_hash)?;
+
+        let current_scope_gen: i64 = tx
+            .query_row(
+                "SELECT graph_generation FROM world_ir_book_scope_views WHERE book_name = ?1 AND scope_hash = ?2",
+                params![book_name, scope_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| {
+                map_sqlite_error("Read world_ir_book_scope_views generation for sync", error)
+            })?
+            .unwrap_or(0);
+        let next_scope_gen =
+            allocate_next_scope_generation_in_tx(tx, book_name, current_scope_gen)?;
+
+        tx.execute(
+            "INSERT INTO world_ir_book_graph_state (
                 book_name, book_revision, graph_generation, graph_fingerprint,
-                scope_books_json, vector_linked_model_profile, completed_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                scope_books_json, vector_linked_model_profile, completed_at_ms,
+                scope_generation_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(book_name) DO UPDATE SET
+                book_revision = excluded.book_revision,
+                graph_generation = excluded.graph_generation,
+                graph_fingerprint = excluded.graph_fingerprint,
+                scope_books_json = excluded.scope_books_json,
+                vector_linked_model_profile = excluded.vector_linked_model_profile,
+                completed_at_ms = excluded.completed_at_ms,
+                scope_generation_seq = MAX(
+                    world_ir_book_graph_state.scope_generation_seq,
+                    excluded.scope_generation_seq
+                )",
             params![
                 state.book_name,
                 state.book_revision,
@@ -1884,13 +2875,387 @@ fn replace_book_semantic_graph_core_in_tx(
                 scope_books_json,
                 state.vector_linked_model_profile,
                 state.completed_at_ms,
+                next_scope_gen,
             ],
         )
         .map_err(|error| map_sqlite_error("Upsert world_ir_book_graph_state row", error))?;
+
+        let last_used_at_ms = state.completed_at_ms.max(now_epoch_ms());
+
+        tx.execute(
+            "INSERT OR REPLACE INTO world_ir_book_scope_views (
+                book_name, scope_hash, book_revision, graph_generation, graph_fingerprint,
+                scope_books_json, vector_linked_model_profile, completed_at_ms, last_used_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                book_name,
+                scope_hash,
+                state.book_revision,
+                next_scope_gen,
+                state.graph_fingerprint,
+                scope_books_json,
+                state.vector_linked_model_profile,
+                state.completed_at_ms,
+                last_used_at_ms,
+            ],
+        )
+        .map_err(|error| map_sqlite_error("Sync world_ir_book_scope_views row", error))?;
+
+        enforce_scope_view_lru_in_tx(tx, book_name, &scope_hash)?;
     } else {
+        tx.execute(
+            "DELETE FROM world_ir_dependencies WHERE source_book = ?1",
+            [book_name],
+        )
+        .map_err(|error| map_sqlite_error("Delete prior world_ir_dependencies for book", error))?;
+
+        insert_dependencies_for_scope_in_tx(tx, &intra_deps, "")?;
+        if !cross_deps.is_empty() {
+            let cross_scope_hash = if let Some((_, ref existing_scope_json)) = existing_state {
+                let existing_scope: Vec<String> =
+                    serde_json::from_str(existing_scope_json).unwrap_or_default();
+                let canonical = canonical_scope_books_with_owner(book_name, &existing_scope);
+                compute_scope_hash(&canonical)
+            } else {
+                let mut inferred_scope = vec![book_name.to_owned()];
+                inferred_scope.extend(cross_deps.iter().map(|e| e.target_book.clone()));
+                compute_scope_hash(&inferred_scope)
+            };
+            insert_dependencies_for_scope_in_tx(tx, &cross_deps, &cross_scope_hash)?;
+        }
+
         invalidate_book_graph_state_in_tx(tx, book_name)?;
     }
 
+    Ok(next_gen)
+}
+
+/// Atomically verifies `cas` preconditions (source book revision, sibling book revisions,
+/// scope-view generation, and shared book graph generation/active scope whenever shared book
+/// state is modified) inside the SAME SQLite write transaction before mutating any row.
+///
+/// Optionally replaces `world_ir_entity_aliases` and intra-book (`scope_hash = ''`) edges,
+/// replaces cross-book edges for `scope_view.scope_hash`, upserts `world_ir_book_scope_views`
+/// with a strictly monotonic book-level `graph_generation` (zero ABA across LRU eviction),
+/// advances `world_ir_book_graph_state.graph_generation` whenever shared book state is modified,
+/// and enforces bounded LRU eviction (`MAX_CACHED_SCOPE_VIEWS_PER_BOOK = 8`) in one transaction.
+/// Returns the newly published monotonic `scope_view.graph_generation`.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_book_scoped_semantic_graph_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    cas: &ScopedSemanticGraphCas,
+    aliases: Option<&[CompiledEntityAlias]>,
+    intra_dependencies: Option<&[CompiledDependencyEdge]>,
+    cross_dependencies: &[CompiledDependencyEdge],
+    scope_view: &CompiledBookScopeView,
+    book_graph_state: Option<&CompiledBookGraphState>,
+) -> Result<i64, DomainError> {
+    if book_name.trim().is_empty() {
+        return Err(DomainError::InvalidData(
+            "replace_book_scoped_semantic_graph book_name must not be empty".to_string(),
+        ));
+    }
+    if scope_view.book_name != book_name {
+        return Err(DomainError::InvalidData(format!(
+            "CompiledBookScopeView.book_name (`{}`) does not match target book `{book_name}`",
+            scope_view.book_name
+        )));
+    }
+    if scope_view.scope_hash.trim().is_empty() {
+        return Err(DomainError::InvalidData(format!(
+            "CompiledBookScopeView.scope_hash must not be empty for book `{book_name}`"
+        )));
+    }
+    let canonical_scope = canonical_scope_books_with_owner(book_name, &scope_view.scope_books);
+    let expected_hash = compute_scope_hash(&canonical_scope);
+    if expected_hash != scope_view.scope_hash {
+        return Err(DomainError::InvalidData(format!(
+            "CompiledBookScopeView.scope_hash (`{}`) does not match canonical scope_books hash (`{expected_hash}`) for book `{book_name}`",
+            scope_view.scope_hash
+        )));
+    }
+
+    if let Some(gs) = book_graph_state
+        && gs.book_name != book_name
+    {
+        return Err(DomainError::InvalidData(format!(
+            "CompiledBookGraphState.book_name (`{}`) does not match target book `{book_name}`",
+            gs.book_name
+        )));
+    }
+
+    let mutates_shared_graph =
+        aliases.is_some() || intra_dependencies.is_some() || book_graph_state.is_some();
+    if mutates_shared_graph && cas.expected_book_graph_generation.is_none() {
+        return Err(DomainError::InvalidData(
+            "expected_book_graph_generation is required when mutating shared aliases, intra-book edges, or book_graph_state".to_string(),
+        ));
+    }
+
+    if let Some(alias_rows) = aliases {
+        validate_entity_aliases(book_name, alias_rows)?;
+    }
+    if let Some(intra_rows) = intra_dependencies {
+        validate_dependency_edges(book_name, intra_rows, DependencyScopeConstraint::IntraOnly)?;
+    }
+    validate_dependency_edges(
+        book_name,
+        cross_dependencies,
+        DependencyScopeConstraint::CrossOnly,
+    )?;
+
+    // 1. Source book revision CAS.
+    let _actual_rev = verify_world_book_revision_in_tx(
+        tx,
+        book_name,
+        cas.expected_book_revision,
+        "scoped semantic graph publish",
+    )?;
+
+    // 2. Sibling books revision CAS inside the SAME write transaction (eliminates P1-01 TOCTOU).
+    for (sib_book, exp_rev) in &cas.expected_sibling_revisions {
+        if sib_book.trim().is_empty() {
+            return Err(DomainError::InvalidData(
+                "expected_sibling_revisions contains empty sibling book name".to_string(),
+            ));
+        }
+        let actual_rev: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM world_books WHERE name = ?1",
+                [sib_book.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| {
+                map_sqlite_error(
+                    "Read sibling world_books revision for scoped semantic graph CAS",
+                    error,
+                )
+            })?;
+        if actual_rev != *exp_rev {
+            return Err(DomainError::Conflict(format!(
+                "Sibling book `{sib_book}` revision conflict while publishing `{book_name}` scope `{}`: expected {exp_rev:?}, actual {actual_rev:?}",
+                scope_view.scope_hash
+            )));
+        }
+    }
+
+    // 3. Scope generation CAS.
+    let current_scope_gen: i64 = tx
+        .query_row(
+            "SELECT graph_generation FROM world_ir_book_scope_views WHERE book_name = ?1 AND scope_hash = ?2",
+            params![book_name, scope_view.scope_hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error("Read world_ir_book_scope_views generation for CAS", error)
+        })?
+        .unwrap_or(0);
+
+    if let Some(expected_gen) = cas.expected_scope_generation
+        && current_scope_gen != expected_gen
+    {
+        return Err(DomainError::Conflict(format!(
+            "world_ir_book_scope_views generation conflict for ('{book_name}', '{}'): expected {expected_gen}, current {current_scope_gen}",
+            scope_view.scope_hash
+        )));
+    }
+
+    // 4. Shared book graph state CAS (generation + optional active scope_books pointer).
+    let existing_book_state: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT graph_generation, scope_books_json
+             FROM world_ir_book_graph_state
+             WHERE book_name = ?1",
+            [book_name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error(
+                "Read world_ir_book_graph_state generation and active scope for CAS",
+                error,
+            )
+        })?;
+    let (current_book_gen, current_active_scope_json) = existing_book_state
+        .as_ref()
+        .map(|(g, s)| (*g, s.as_str()))
+        .unwrap_or((0, "[]"));
+
+    if let Some(exp_book_gen) = cas.expected_book_graph_generation
+        && current_book_gen != exp_book_gen
+    {
+        return Err(DomainError::Conflict(format!(
+            "world_ir_book_graph_state generation conflict for '{book_name}': expected {exp_book_gen}, current {current_book_gen}"
+        )));
+    }
+
+    if book_graph_state.is_some()
+        && let Some(ref exp_active_scope) = cas.expected_active_scope_books
+    {
+        let expected_canonical = if exp_active_scope.iter().any(|name| !name.trim().is_empty()) {
+            canonical_scope_books_with_owner(book_name, exp_active_scope)
+        } else {
+            Vec::new()
+        };
+        let current_parsed: Vec<String> =
+            serde_json::from_str(current_active_scope_json).unwrap_or_default();
+        let current_canonical = if current_parsed.iter().any(|name| !name.trim().is_empty()) {
+            canonical_scope_books_with_owner(book_name, &current_parsed)
+        } else {
+            Vec::new()
+        };
+        if current_canonical != expected_canonical {
+            return Err(DomainError::Conflict(format!(
+                "world_ir_book_graph_state active scope_books conflict for '{book_name}': expected {expected_canonical:?}, current {current_canonical:?}"
+            )));
+        }
+    }
+
+    // All CAS preconditions succeeded — allocate book-level monotonic scope generation (zero ABA).
+    let next_scope_gen = allocate_next_scope_generation_in_tx(tx, book_name, current_scope_gen)?;
+
+    if let Some(alias_rows) = aliases {
+        replace_book_aliases_in_tx(tx, book_name, alias_rows)?;
+    }
+
+    if let Some(intra_rows) = intra_dependencies {
+        tx.execute(
+            "DELETE FROM world_ir_dependencies WHERE source_book = ?1 AND scope_hash = ''",
+            [book_name],
+        )
+        .map_err(|error| {
+            map_sqlite_error("Delete prior intra-book world_ir_dependencies", error)
+        })?;
+        let intra_refs: Vec<&CompiledDependencyEdge> = intra_rows.iter().collect();
+        insert_dependencies_for_scope_in_tx(tx, &intra_refs, "")?;
+    }
+
+    tx.execute(
+        "DELETE FROM world_ir_dependencies WHERE source_book = ?1 AND scope_hash = ?2",
+        params![book_name, scope_view.scope_hash],
+    )
+    .map_err(|error| map_sqlite_error("Delete prior scoped world_ir_dependencies", error))?;
+    let cross_refs: Vec<&CompiledDependencyEdge> = cross_dependencies.iter().collect();
+    insert_dependencies_for_scope_in_tx(tx, &cross_refs, &scope_view.scope_hash)?;
+
+    let scope_books_json = serde_json::to_string(&canonical_scope).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to serialize scope_books for book `{book_name}`: {error}"
+        ))
+    })?;
+    let last_used_at_ms = scope_view.last_used_at_ms.max(now_epoch_ms());
+
+    tx.execute(
+        "INSERT OR REPLACE INTO world_ir_book_scope_views (
+            book_name, scope_hash, book_revision, graph_generation, graph_fingerprint,
+            scope_books_json, vector_linked_model_profile, completed_at_ms, last_used_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            book_name,
+            scope_view.scope_hash,
+            scope_view.book_revision,
+            next_scope_gen,
+            scope_view.graph_fingerprint,
+            scope_books_json,
+            scope_view.vector_linked_model_profile,
+            scope_view.completed_at_ms,
+            last_used_at_ms,
+        ],
+    )
+    .map_err(|error| map_sqlite_error("Upsert world_ir_book_scope_views row", error))?;
+
+    if mutates_shared_graph {
+        let next_book_gen = current_book_gen.saturating_add(1);
+        if let Some(gs) = book_graph_state {
+            let gs_canonical_scope = canonical_scope_books_with_owner(book_name, &gs.scope_books);
+            let gs_scope_json = serde_json::to_string(&gs_canonical_scope).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to serialize book_graph_state scope_books for `{book_name}`: {error}"
+                ))
+            })?;
+            tx.execute(
+                "INSERT INTO world_ir_book_graph_state (
+                    book_name, book_revision, graph_generation, graph_fingerprint,
+                    scope_books_json, vector_linked_model_profile, completed_at_ms,
+                    scope_generation_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(book_name) DO UPDATE SET
+                    book_revision = excluded.book_revision,
+                    graph_generation = excluded.graph_generation,
+                    graph_fingerprint = excluded.graph_fingerprint,
+                    scope_books_json = excluded.scope_books_json,
+                    vector_linked_model_profile = excluded.vector_linked_model_profile,
+                    completed_at_ms = excluded.completed_at_ms,
+                    scope_generation_seq = MAX(
+                        world_ir_book_graph_state.scope_generation_seq,
+                        excluded.scope_generation_seq
+                    )",
+                params![
+                    gs.book_name,
+                    gs.book_revision,
+                    next_book_gen,
+                    gs.graph_fingerprint,
+                    gs_scope_json,
+                    gs.vector_linked_model_profile,
+                    gs.completed_at_ms,
+                    next_scope_gen,
+                ],
+            )
+            .map_err(|error| map_sqlite_error("Upsert world_ir_book_graph_state row", error))?;
+        } else {
+            tx.execute(
+                "UPDATE world_ir_book_graph_state
+                 SET graph_generation = ?2,
+                     scope_generation_seq = MAX(scope_generation_seq, ?3)
+                 WHERE book_name = ?1",
+                params![book_name, next_book_gen, next_scope_gen],
+            )
+            .map_err(|error| {
+                map_sqlite_error(
+                    "Advance world_ir_book_graph_state.graph_generation for shared graph mutation",
+                    error,
+                )
+            })?;
+        }
+    }
+
+    enforce_scope_view_lru_in_tx(tx, book_name, &scope_view.scope_hash)?;
+
+    Ok(next_scope_gen)
+}
+
+/// Opens a single `IMMEDIATE` write transaction and runs
+/// [`replace_book_scoped_semantic_graph_in_tx`]. Returns the newly published monotonic
+/// `scope_view.graph_generation`.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_book_scoped_semantic_graph(
+    conn: &mut Connection,
+    book_name: &str,
+    cas: &ScopedSemanticGraphCas,
+    aliases: Option<&[CompiledEntityAlias]>,
+    intra_dependencies: Option<&[CompiledDependencyEdge]>,
+    cross_dependencies: &[CompiledDependencyEdge],
+    scope_view: &CompiledBookScopeView,
+    book_graph_state: Option<&CompiledBookGraphState>,
+) -> Result<i64, DomainError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| map_sqlite_error("Begin replace_book_scoped_semantic_graph tx", error))?;
+    let next_gen = replace_book_scoped_semantic_graph_in_tx(
+        &tx,
+        book_name,
+        cas,
+        aliases,
+        intra_dependencies,
+        cross_dependencies,
+        scope_view,
+        book_graph_state,
+    )?;
+    tx.commit()
+        .map_err(|error| map_sqlite_error("Commit replace_book_scoped_semantic_graph tx", error))?;
     Ok(next_gen)
 }
 
@@ -2447,32 +3812,40 @@ mod tests {
     use rusqlite::{Connection, params};
     use tt_domain::errors::DomainError;
     use tt_domain::models::world_info::compiler::{
-        CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
-        CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
-        DependencyRelation, EdgeResolutionSource, EntryAudience, EntrySemanticRole, TripleViewKind,
-        UnitKind, WORLD_IR_VERSION,
+        CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView,
+        CompiledDependencyEdge, CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord,
+        CompiledTriple, CompiledUnit, CompilerSourceMode, DependencyPolarity, DependencyRelation,
+        EdgeResolutionSource, EntryAudience, EntrySemanticRole, MAX_CACHED_SCOPE_VIEWS_PER_BOOK,
+        TripleViewKind, UnitKind, WORLD_IR_VERSION, compute_scope_hash,
     };
-    use tt_ports::repositories::world_compiler_repository::BookManifestUpdate;
+    use tt_ports::repositories::world_compiler_repository::{
+        BookManifestUpdate, ScopedSemanticGraphCas,
+    };
 
     use super::{
-        SQLITE_IN_BATCH_SIZE, bm25_to_relevance_score, build_dependencies_for_sources_sql,
+        SQLITE_IN_BATCH_SIZE, bm25_to_relevance_score, build_dependencies_for_source_units_sql,
+        build_dependencies_for_sources_in_scope_sql, build_dependencies_for_sources_sql,
         build_dependencies_for_targets_sql, build_entity_triples_union_sql,
         build_scoped_fts_trigram_sql, build_scoped_short_instr_sql, build_scoped_unit_count_sql,
         build_units_by_slot_sql, check_books_ir_summary_conn, compute_scoped_idf,
-        count_compiled_units_for_books_conn, delete_book_ir_in_tx, list_book_graph_states_conn,
-        list_book_manifests_for_books_conn, list_books_with_graph_scope_referencing_conn,
+        count_compiled_units_for_books_conn, delete_book_ir_in_tx,
+        invalidate_book_scope_views_referencing, list_all_book_scope_views_referencing_conn,
+        list_book_graph_states_conn, list_book_manifests_for_books_conn,
+        list_book_scope_views_conn, list_books_with_graph_scope_referencing_conn,
         list_compiled_dependencies_for_books_conn, list_compiled_dependencies_for_sources_conn,
-        list_compiled_dependencies_for_targets_conn, list_compiled_entity_aliases_for_books_conn,
-        list_compiled_entries_for_books_conn, list_compiled_entries_for_keys_conn,
-        list_compiled_triples_for_books_conn, list_compiled_triples_for_entities_conn,
-        list_compiled_triples_for_entries_conn, list_compiled_units_by_slots_conn,
-        list_compiled_units_for_books_conn, list_compiled_units_for_entries_conn,
-        prune_stale_book_ir_in_tx, publish_compiled_book_snapshot, replace_book_semantic_graph,
-        replace_book_semantic_graph_with_state, search_compiled_units_fts_conn,
-        sql_numbered_placeholders, upsert_compiled_book_bundles_in_tx,
-        upsert_compiled_entry_bundle_in_tx,
+        list_compiled_dependencies_for_sources_in_scope_conn,
+        list_compiled_dependencies_for_targets_conn, list_compiled_dependencies_in_scope_conn,
+        list_compiled_entity_aliases_for_books_conn, list_compiled_entries_for_books_conn,
+        list_compiled_entries_for_keys_conn, list_compiled_triples_for_books_conn,
+        list_compiled_triples_for_entities_conn, list_compiled_triples_for_entries_conn,
+        list_compiled_units_by_slots_conn, list_compiled_units_for_books_conn,
+        list_compiled_units_for_entries_conn, prune_stale_book_ir_in_tx,
+        publish_compiled_book_snapshot, replace_book_scoped_semantic_graph,
+        replace_book_semantic_graph, replace_book_semantic_graph_with_state,
+        search_compiled_units_fts_conn, sql_numbered_placeholders, touch_book_scope_views,
+        upsert_compiled_book_bundles_in_tx, upsert_compiled_entry_bundle_in_tx,
     };
-    use crate::sqlite::{SqliteLibrary, library_db_path};
+    use crate::sqlite::{SqliteLibrary, library_db_path, now_epoch_ms};
     use tt_ports::repositories::world_compiler_repository::BookIrFreshnessSummary;
 
     fn make_entry(book: &str, uid: i64, sha: &str) -> CompiledEntryRecord {
@@ -3895,6 +5268,7 @@ mod tests {
             CompiledEntityAlias {
                 book_name: "BookA".to_string(),
                 uid: 1,
+                unit_id: String::new(),
                 canonical_name: "月蚀仪式".to_string(),
                 alias_raw: "月蚀仪式".to_string(),
                 alias_norm: "月蚀仪式".to_string(),
@@ -3903,6 +5277,7 @@ mod tests {
             CompiledEntityAlias {
                 book_name: "BookA".to_string(),
                 uid: 2,
+                unit_id: String::new(),
                 canonical_name: "血石祭坛".to_string(),
                 alias_raw: "血石祭坛".to_string(),
                 alias_norm: "血石祭坛".to_string(),
@@ -3916,8 +5291,12 @@ mod tests {
                 source_unit_id: "BookA#2#u00:core".to_string(),
                 target_book: "BookA".to_string(),
                 target_uid: 1,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::Triggers,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.96,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::ExactAlias,
                 matched_mention: "月蚀仪式".to_string(),
             },
@@ -3927,8 +5306,12 @@ mod tests {
                 source_unit_id: "BookA#2#u00:core".to_string(),
                 target_book: "BookB".to_string(),
                 target_uid: 10,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.78,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::FuzzyAlias,
                 matched_mention: "星港之约".to_string(),
             },
@@ -3939,8 +5322,12 @@ mod tests {
             source_unit_id: "BookB#10#u00:core".to_string(),
             target_book: "BookA".to_string(),
             target_uid: 2,
+            target_unit_id: String::new(),
             relation: DependencyRelation::Requires,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.85,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::NormalizedAlias,
             matched_mention: "血石 祭坛".to_string(),
         }];
@@ -4044,8 +5431,12 @@ mod tests {
             source_unit_id: "BookB#10#u00:core".to_string(),
             target_book: "BookA".to_string(),
             target_uid: 1,
+            target_unit_id: String::new(),
             relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.90,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::ExactAlias,
             matched_mention: "月蚀仪式".to_string(),
         }];
@@ -4137,8 +5528,12 @@ mod tests {
             source_unit_id: "BookB#10#u00:core".to_string(),
             target_book: "BookA".to_string(),
             target_uid: 1,
+            target_unit_id: String::new(),
             relation: DependencyRelation::Requires,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.94,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::ExactAlias,
             matched_mention: "月蚀仪式".to_string(),
         };
@@ -4148,8 +5543,12 @@ mod tests {
             source_unit_id: "BookB#10#u01:detail".to_string(),
             target_book: "BookA".to_string(),
             target_uid: 1,
+            target_unit_id: String::new(),
             relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.68,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::FuzzyAlias,
             matched_mention: "月蚀".to_string(),
         };
@@ -4159,8 +5558,12 @@ mod tests {
             source_unit_id: "BookA#1#u00:core".to_string(),
             target_book: "BookC".to_string(),
             target_uid: 20,
+            target_unit_id: String::new(),
             relation: DependencyRelation::Triggers,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.88,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::NormalizedAlias,
             matched_mention: "星门".to_string(),
         };
@@ -4578,6 +5981,7 @@ mod tests {
         let alias_v1 = CompiledEntityAlias {
             book_name: "BookA".to_string(),
             uid: 1,
+            unit_id: String::new(),
             canonical_name: "星轨法典".to_string(),
             alias_raw: "星轨法典".to_string(),
             alias_norm: "星轨法典".to_string(),
@@ -4589,8 +5993,12 @@ mod tests {
             source_unit_id: "BookA#1#u00:core".to_string(),
             target_book: "BookA".to_string(),
             target_uid: 2,
+            target_unit_id: String::new(),
             relation: DependencyRelation::Requires,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.91,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::ExactAlias,
             matched_mention: "星轨核心".to_string(),
         };
@@ -4671,6 +6079,7 @@ mod tests {
         let alias_v2 = CompiledEntityAlias {
             book_name: "BookA".to_string(),
             uid: 1,
+            unit_id: String::new(),
             canonical_name: "星轨法典·修订".to_string(),
             alias_raw: "星轨法典·修订".to_string(),
             alias_norm: "星轨法典修订".to_string(),
@@ -4682,8 +6091,12 @@ mod tests {
             source_unit_id: "BookA#1#u00:core".to_string(),
             target_book: "BookA".to_string(),
             target_uid: 3,
+            target_unit_id: String::new(),
             relation: DependencyRelation::Triggers,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.97,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::ExactAlias,
             matched_mention: "星穹律令".to_string(),
         };
@@ -4824,5 +6237,1452 @@ mod tests {
         assert_eq!(final_a[0].graph_generation, 4);
         assert_eq!(final_a[0].graph_fingerprint, "fp-gen-4");
         assert!(final_a[0].is_complete());
+    }
+
+    #[test]
+    fn unit_scoped_aliases_unit_to_unit_edges_multi_scope_caching_lru_and_sql_unit_filter() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v15 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "SharedCore", 5);
+        seed_world_book(&conn, "Arknights", 2);
+        seed_world_book(&conn, "Genshin", 3);
+
+        // 1. Unit-scoped aliases (same `(book, uid, alias_norm)` with distinct `unit_id`s) +
+        // Unit-to-Unit edges carrying polarity, activation_confidence, activation_condition.
+        let aliases = vec![
+            CompiledEntityAlias {
+                book_name: "SharedCore".to_string(),
+                uid: 1,
+                unit_id: String::new(),
+                canonical_name: "源石技艺".to_string(),
+                alias_raw: "源石技艺".to_string(),
+                alias_norm: "源石技艺".to_string(),
+                alias_source: "comment".to_string(),
+            },
+            CompiledEntityAlias {
+                book_name: "SharedCore".to_string(),
+                uid: 1,
+                unit_id: "SharedCore#1#u00:combat".to_string(),
+                canonical_name: "源石技艺".to_string(),
+                alias_raw: "源石技艺".to_string(),
+                alias_norm: "源石技艺".to_string(),
+                alias_source: "unit_title".to_string(),
+            },
+            CompiledEntityAlias {
+                book_name: "SharedCore".to_string(),
+                uid: 1,
+                unit_id: "SharedCore#1#u01:lore".to_string(),
+                canonical_name: "源石技艺".to_string(),
+                alias_raw: "源石技艺".to_string(),
+                alias_norm: "源石技艺".to_string(),
+                alias_source: "unit_title".to_string(),
+            },
+        ];
+
+        let intra_edges = vec![
+            CompiledDependencyEdge {
+                source_book: "SharedCore".to_string(),
+                source_uid: 1,
+                source_unit_id: "SharedCore#1#u00:combat".to_string(),
+                target_book: "SharedCore".to_string(),
+                target_uid: 2,
+                target_unit_id: "SharedCore#2#u03:mana_cost".to_string(),
+                relation: DependencyRelation::Requires,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.94,
+                activation_confidence: 0.92,
+                activation_condition: "战斗施法时".to_string(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "法力消耗".to_string(),
+            },
+            CompiledDependencyEdge {
+                source_book: "SharedCore".to_string(),
+                source_uid: 1,
+                source_unit_id: "SharedCore#1#u00:combat".to_string(),
+                target_book: "SharedCore".to_string(),
+                target_uid: 2,
+                target_unit_id: "SharedCore#2#u04:legacy".to_string(),
+                relation: DependencyRelation::Supersedes,
+                polarity: DependencyPolarity::DeprecatedOrSuperseded,
+                confidence: 0.88,
+                activation_confidence: 0.25,
+                activation_condition: "已废弃旧规".to_string(),
+                resolution_source: EdgeResolutionSource::NormalizedAlias,
+                matched_mention: "旧法力表".to_string(),
+            },
+        ];
+
+        let scope_arknights = vec!["Arknights".to_string(), "SharedCore".to_string()];
+        let h_arknights = compute_scope_hash(&scope_arknights);
+        let scope_genshin = vec!["Genshin".to_string(), "SharedCore".to_string()];
+        let h_genshin = compute_scope_hash(&scope_genshin);
+
+        let cross_arknights = vec![CompiledDependencyEdge {
+            source_book: "SharedCore".to_string(),
+            source_uid: 1,
+            source_unit_id: "SharedCore#1#u00:combat".to_string(),
+            target_book: "Arknights".to_string(),
+            target_uid: 10,
+            target_unit_id: "Arknights#10#u02:rhodes".to_string(),
+            relation: DependencyRelation::Triggers,
+            polarity: DependencyPolarity::Negated,
+            confidence: 0.91,
+            activation_confidence: 0.12,
+            activation_condition: "不适用罗德岛医疗部".to_string(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "罗德岛".to_string(),
+        }];
+        let cross_genshin = vec![CompiledDependencyEdge {
+            source_book: "SharedCore".to_string(),
+            source_uid: 1,
+            source_unit_id: "SharedCore#1#u00:combat".to_string(),
+            target_book: "Genshin".to_string(),
+            target_uid: 20,
+            target_unit_id: "Genshin#20#u01:vision".to_string(),
+            relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Uncertain,
+            confidence: 0.82,
+            activation_confidence: 0.55,
+            activation_condition: "可能关联神之眼".to_string(),
+            resolution_source: EdgeResolutionSource::SemanticVector,
+            matched_mention: "神之眼".to_string(),
+        }];
+
+        let base_ms = now_epoch_ms() + 100_000;
+        let view_arknights = CompiledBookScopeView {
+            book_name: "SharedCore".to_string(),
+            scope_hash: h_arknights.clone(),
+            book_revision: 5,
+            graph_generation: 0,
+            graph_fingerprint: "fp-arknights".to_string(),
+            scope_books: vec![
+                "SharedCore".to_string(),
+                "Arknights".to_string(),
+                "Arknights".to_string(),
+            ],
+            vector_linked_model_profile: "bge-m3".to_string(),
+            completed_at_ms: base_ms,
+            last_used_at_ms: base_ms + 1_000,
+        };
+        let gs_arknights = CompiledBookGraphState {
+            book_name: "SharedCore".to_string(),
+            book_revision: 5,
+            graph_generation: 0,
+            graph_fingerprint: "fp-arknights".to_string(),
+            scope_books: scope_arknights.clone(),
+            vector_linked_model_profile: "bge-m3".to_string(),
+            completed_at_ms: base_ms,
+        };
+
+        // Hash/scope drift must be rejected with InvalidData before mutation.
+        let bad_hash_view = CompiledBookScopeView {
+            scope_hash: h_genshin.clone(),
+            ..view_arknights.clone()
+        };
+        let drift_err = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "SharedCore",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(5),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                ..Default::default()
+            },
+            Some(&aliases),
+            Some(&intra_edges),
+            &cross_arknights,
+            &bad_hash_view,
+            None,
+        )
+        .expect_err("scope_hash mismatch must return InvalidData");
+        assert!(matches!(drift_err, DomainError::InvalidData(_)));
+
+        // Intra-book edge passed in cross_dependencies must be rejected.
+        let wrong_cross_err = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "SharedCore",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(5),
+                expected_scope_generation: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+            &intra_edges,
+            &view_arknights,
+            None,
+        )
+        .expect_err("intra-book edge in cross_dependencies must fail");
+        assert!(matches!(wrong_cross_err, DomainError::InvalidData(_)));
+
+        // 2. Publish Arknights scope (with aliases + intra + cross + active book_graph_state).
+        let gen_ark_1 = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "SharedCore",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(5),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                expected_sibling_revisions: vec![("Arknights".to_string(), Some(2))],
+                ..Default::default()
+            },
+            Some(&aliases),
+            Some(&intra_edges),
+            &cross_arknights,
+            &view_arknights,
+            Some(&gs_arknights),
+        )
+        .expect("publish Arknights scope view");
+        assert_eq!(gen_ark_1, 1);
+
+        // Publish Genshin scope side-by-side WITHOUT overwriting aliases, intra edges, or Arknights cross edges.
+        let view_genshin = CompiledBookScopeView {
+            book_name: "SharedCore".to_string(),
+            scope_hash: h_genshin.clone(),
+            book_revision: 5,
+            graph_generation: 0,
+            graph_fingerprint: "fp-genshin".to_string(),
+            scope_books: scope_genshin.clone(),
+            vector_linked_model_profile: "bge-m3".to_string(),
+            completed_at_ms: base_ms + 500,
+            last_used_at_ms: base_ms + 2_000,
+        };
+        let gen_gen_1 = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "SharedCore",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(5),
+                expected_scope_generation: Some(0),
+                expected_sibling_revisions: vec![("Genshin".to_string(), Some(3))],
+                ..Default::default()
+            },
+            None,
+            None,
+            &cross_genshin,
+            &view_genshin,
+            None,
+        )
+        .expect("publish Genshin scope view side-by-side");
+        assert_eq!(gen_gen_1, 2);
+
+        // Verify all 3 unit-scoped aliases round-tripped identically.
+        assert_eq!(
+            list_compiled_entity_aliases_for_books_conn(&conn, &["SharedCore".to_string()])
+                .unwrap(),
+            aliases
+        );
+
+        // Verify scoped queries return intra + ONLY that scope's cross-book edges.
+        let arknights_deps = list_compiled_dependencies_in_scope_conn(
+            &conn,
+            &["SharedCore".to_string()],
+            &h_arknights,
+        )
+        .unwrap();
+        assert_eq!(
+            arknights_deps,
+            vec![
+                intra_edges[0].clone(),
+                cross_arknights[0].clone(),
+                intra_edges[1].clone(),
+            ]
+        );
+        let genshin_deps = list_compiled_dependencies_in_scope_conn(
+            &conn,
+            &["SharedCore".to_string()],
+            &h_genshin,
+        )
+        .unwrap();
+        assert_eq!(
+            genshin_deps,
+            vec![
+                intra_edges[0].clone(),
+                intra_edges[1].clone(),
+                cross_genshin[0].clone(),
+            ]
+        );
+
+        // Active-scope `list_compiled_dependencies_for_books_conn` returns Arknights (active) and NOT Genshin!
+        assert_eq!(
+            list_compiled_dependencies_for_books_conn(&conn, &["SharedCore".to_string()]).unwrap(),
+            arknights_deps
+        );
+
+        // 3. Scope-level CAS rejects stale `expected_scope_generation` without mutating rows.
+        let stale_cas = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "SharedCore",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(5),
+                expected_scope_generation: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &CompiledBookScopeView {
+                graph_fingerprint: "fp-stale".to_string(),
+                ..view_genshin.clone()
+            },
+            None,
+        )
+        .expect_err("stale expected_scope_generation must conflict");
+        assert!(matches!(stale_cas, DomainError::Conflict(_)));
+        assert_eq!(
+            list_compiled_dependencies_in_scope_conn(
+                &conn,
+                &["SharedCore".to_string()],
+                &h_genshin
+            )
+            .unwrap(),
+            genshin_deps
+        );
+
+        // 4. `list_all_book_scope_views_referencing_conn` & `invalidate_book_scope_views_referencing`
+        // invalidate ONLY the Genshin scope when Genshin changes, leaving Arknights 100% valid!
+        let refs_genshin =
+            list_all_book_scope_views_referencing_conn(&conn, &["Genshin".to_string()]).unwrap();
+        assert_eq!(refs_genshin.len(), 1);
+        assert_eq!(refs_genshin[0].scope_hash, h_genshin);
+
+        // `list_books_with_graph_scope_referencing_conn` discovers `SharedCore` via `world_ir_book_scope_views`
+        // even though `world_ir_book_graph_state` currently points to Arknights!
+        assert_eq!(
+            list_books_with_graph_scope_referencing_conn(&conn, &["Genshin".to_string()]).unwrap(),
+            vec!["SharedCore".to_string()]
+        );
+
+        let invalidated_count =
+            invalidate_book_scope_views_referencing(&mut conn, &["Genshin".to_string()])
+                .expect("invalidate views referencing Genshin");
+        assert_eq!(invalidated_count, 1);
+
+        let genshin_after =
+            list_book_scope_views_conn(&conn, &["SharedCore".to_string()], &h_genshin).unwrap();
+        assert_eq!(genshin_after.len(), 1);
+        assert_eq!(genshin_after[0].graph_generation, 3);
+        assert!(!genshin_after[0].is_complete());
+        assert_eq!(genshin_after[0].scope_books, scope_genshin);
+
+        let arknights_after =
+            list_book_scope_views_conn(&conn, &["SharedCore".to_string()], &h_arknights).unwrap();
+        assert_eq!(arknights_after.len(), 1);
+        assert_eq!(arknights_after[0].graph_generation, 1);
+        assert!(arknights_after[0].is_complete());
+
+        // 5. `touch_book_scope_views` + bounded LRU eviction at 9th scope (`MAX_CACHED_SCOPE_VIEWS_PER_BOOK = 8`):
+        // Touch Arknights (currently oldest at base_ms+1000) to base_ms+50_000 so Genshin (base_ms+2000)
+        // becomes the oldest and gets evicted when scopes 3..=9 are added!
+        touch_book_scope_views(
+            &mut conn,
+            &["SharedCore".to_string()],
+            &h_arknights,
+            base_ms + 50_000,
+        )
+        .expect("touch Arknights scope view");
+
+        let mut extra_hashes = Vec::new();
+        for idx in 3..=(MAX_CACHED_SCOPE_VIEWS_PER_BOOK + 1) {
+            let sibling = format!("CharBook{idx}");
+            let s_books = vec!["SharedCore".to_string(), sibling.clone()];
+            let s_hash = compute_scope_hash(&s_books);
+            let s_view = CompiledBookScopeView {
+                book_name: "SharedCore".to_string(),
+                scope_hash: s_hash.clone(),
+                book_revision: 5,
+                graph_generation: 0,
+                graph_fingerprint: format!("fp-char-{idx}"),
+                scope_books: s_books,
+                vector_linked_model_profile: String::new(),
+                completed_at_ms: base_ms + (idx as i64) * 1_000,
+                last_used_at_ms: base_ms + (idx as i64) * 1_000,
+            };
+            let s_edge = CompiledDependencyEdge {
+                source_book: "SharedCore".to_string(),
+                source_uid: 1,
+                source_unit_id: "SharedCore#1#u00:combat".to_string(),
+                target_book: sibling,
+                target_uid: idx as i64,
+                target_unit_id: String::new(),
+                relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.80,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: format!("m-{idx}"),
+            };
+            replace_book_scoped_semantic_graph(
+                &mut conn,
+                "SharedCore",
+                &ScopedSemanticGraphCas {
+                    expected_book_revision: Some(5),
+                    expected_scope_generation: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                &[s_edge],
+                &s_view,
+                None,
+            )
+            .expect("publish extra scope view");
+            extra_hashes.push(s_hash);
+        }
+
+        // Total cached scope views for SharedCore is capped strictly at 8.
+        let total_views: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM world_ir_book_scope_views WHERE book_name = 'SharedCore'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count cached scope views");
+        assert_eq!(total_views as usize, MAX_CACHED_SCOPE_VIEWS_PER_BOOK);
+
+        // Touched Arknights survived; untouched oldest Genshin was evicted along with its cross-book edges!
+        assert_eq!(
+            list_book_scope_views_conn(&conn, &["SharedCore".to_string()], &h_arknights)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            list_book_scope_views_conn(&conn, &["SharedCore".to_string()], &h_genshin)
+                .unwrap()
+                .is_empty(),
+            "oldest untouched Genshin scope view must be evicted on 9th scope insert"
+        );
+        let evicted_genshin_edges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM world_ir_dependencies WHERE source_book = 'SharedCore' AND scope_hash = ?1",
+                [&h_genshin],
+                |r| r.get(0),
+            )
+            .expect("count evicted Genshin edges");
+        assert_eq!(
+            evicted_genshin_edges, 0,
+            "LRU eviction must delete cross-book edges of evicted scope"
+        );
+        // Intra-book edges (`scope_hash = ''`) MUST survive LRU eviction untouched!
+        let intra_surviving =
+            list_compiled_dependencies_in_scope_conn(&conn, &["SharedCore".to_string()], "")
+                .unwrap();
+        assert_eq!(intra_surviving, intra_edges);
+
+        // 6. SQL-side `source_unit_ids` filtering BEFORE SQL `LIMIT`:
+        // Seed 20 high-confidence edges on unadmitted `u14` @ 0.99 + 1 edge on admitted `u00` @ 0.85
+        // + 1 entry-level edge (`source_unit_id = ""`) @ 0.80, then query with `limit = 5`.
+        let mut flood_intra = Vec::new();
+        for i in 0..20_i64 {
+            flood_intra.push(CompiledDependencyEdge {
+                source_book: "SharedCore".to_string(),
+                source_uid: 1,
+                source_unit_id: "SharedCore#1#u14:noise".to_string(),
+                target_book: "SharedCore".to_string(),
+                target_uid: 100 + i,
+                target_unit_id: format!("SharedCore#{}#u00", 100 + i),
+                relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.99,
+                activation_confidence: 0.99,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: format!("noise-{i}"),
+            });
+        }
+        let admitted_edge = CompiledDependencyEdge {
+            source_book: "SharedCore".to_string(),
+            source_uid: 1,
+            source_unit_id: "SharedCore#1#u00:admitted".to_string(),
+            target_book: "SharedCore".to_string(),
+            target_uid: 200,
+            target_unit_id: "SharedCore#200#u00:target".to_string(),
+            relation: DependencyRelation::Requires,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.85,
+            activation_confidence: 0.92,
+            activation_condition: "已准入".to_string(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "核心法则".to_string(),
+        };
+        let entry_level_edge = CompiledDependencyEdge {
+            source_book: "SharedCore".to_string(),
+            source_uid: 1,
+            source_unit_id: String::new(),
+            target_book: "SharedCore".to_string(),
+            target_uid: 201,
+            target_unit_id: String::new(),
+            relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.80,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "条目级边".to_string(),
+        };
+        flood_intra.push(admitted_edge.clone());
+        flood_intra.push(entry_level_edge.clone());
+
+        replace_book_scoped_semantic_graph(
+            &mut conn,
+            "SharedCore",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(5),
+                expected_scope_generation: Some(1),
+                expected_book_graph_generation: Some(1),
+                ..Default::default()
+            },
+            None,
+            Some(&flood_intra),
+            &cross_arknights,
+            &view_arknights,
+            None,
+        )
+        .expect("replace SharedCore intra with 20 unadmitted + 1 admitted + 1 entry-level edge");
+
+        // Empty `Some(&[])` returns empty immediately.
+        assert!(
+            list_compiled_dependencies_for_sources_in_scope_conn(
+                &conn,
+                &[("SharedCore".to_string(), 1)],
+                Some(&[]),
+                &h_arknights,
+                5,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Admitting ONLY `SharedCore#1#u00:admitted` returns `admitted_edge` + `entry_level_edge`
+        // and ZERO edges from `u14` (nor from `u00:combat` in cross_arknights!), despite 20 edges @ 0.99!
+        let filtered = list_compiled_dependencies_for_sources_in_scope_conn(
+            &conn,
+            &[("SharedCore".to_string(), 1)],
+            Some(&[(
+                "SharedCore".to_string(),
+                1,
+                "SharedCore#1#u00:admitted".to_string(),
+            )]),
+            &h_arknights,
+            5,
+        )
+        .unwrap();
+        assert_eq!(filtered, vec![admitted_edge, entry_level_edge]);
+        assert!(
+            filtered
+                .iter()
+                .all(|e| e.source_unit_id != "SharedCore#1#u14:noise")
+        );
+
+        // EXPLAIN QUERY PLAN proves both scoped source queries use v15 indexes without table scans.
+        let unit_placeholders = sql_numbered_placeholders(3, 2);
+        let explain_unit_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            build_dependencies_for_source_units_sql(&unit_placeholders, Some(5), 6)
+        );
+        let unit_plans: Vec<String> = {
+            let mut stmt = conn
+                .prepare(&explain_unit_sql)
+                .expect("prepare unit scope explain");
+            stmt.query_map(
+                params![
+                    "SharedCore",
+                    1_i64,
+                    "",
+                    "SharedCore#1#u00:admitted",
+                    &h_arknights,
+                    5_i64
+                ],
+                |r| r.get::<_, String>(3),
+            )
+            .expect("query unit scope explain")
+            .map(|r| r.expect("read unit scope explain"))
+            .collect()
+        };
+        assert!(
+            unit_plans
+                .iter()
+                .any(|d| d.contains("idx_world_ir_dependencies_source_unit_scope")),
+            "expected idx_world_ir_dependencies_source_unit_scope, got {unit_plans:?}"
+        );
+        assert!(
+            !unit_plans
+                .iter()
+                .any(|d| d.starts_with("SCAN world_ir_dependencies")),
+            "must not full-scan world_ir_dependencies, got {unit_plans:?}"
+        );
+
+        let uid_placeholders = sql_numbered_placeholders(2, 1);
+        let explain_scope_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            build_dependencies_for_sources_in_scope_sql(&uid_placeholders, 3, 4)
+        );
+        let scope_plans: Vec<String> = {
+            let mut stmt = conn
+                .prepare(&explain_scope_sql)
+                .expect("prepare scope explain");
+            stmt.query_map(params!["SharedCore", 1_i64, &h_arknights, 5_i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .expect("query scope explain")
+            .map(|r| r.expect("read scope explain"))
+            .collect()
+        };
+        assert!(
+            scope_plans
+                .iter()
+                .any(|d| d.contains("idx_world_ir_dependencies_source_scope")),
+            "expected idx_world_ir_dependencies_source_scope, got {scope_plans:?}"
+        );
+        assert!(
+            !scope_plans
+                .iter()
+                .any(|d| d.starts_with("SCAN world_ir_dependencies")),
+            "must not full-scan world_ir_dependencies, got {scope_plans:?}"
+        );
+    }
+
+    #[test]
+    fn codex_r1_p1_01_gen0_scoped_publish_rejects_stale_sibling_revision_in_tx() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v15 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "BookA", 3);
+        seed_world_book(&conn, "BookB", 10);
+
+        // Concurrent update bumps BookB from rev 10 -> 11 BEFORE BookA publishes brand-new gen=0 scope [A, B].
+        conn.execute(
+            "UPDATE world_books SET revision = 11 WHERE name = 'BookB'",
+            [],
+        )
+        .expect("bump BookB revision from 10 to 11");
+
+        let scope_ab = vec!["BookA".to_string(), "BookB".to_string()];
+        let h_ab = compute_scope_hash(&scope_ab);
+        let now_ms = now_epoch_ms() + 10_000;
+        let view_ab = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_ab.clone(),
+            book_revision: 3,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ab-stale-b10".to_string(),
+            scope_books: scope_ab.clone(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: now_ms,
+            last_used_at_ms: now_ms,
+        };
+        let gs_ab = CompiledBookGraphState {
+            book_name: "BookA".to_string(),
+            book_revision: 3,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ab-stale-b10".to_string(),
+            scope_books: scope_ab,
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: now_ms,
+        };
+        let cross_edge = CompiledDependencyEdge {
+            source_book: "BookA".to_string(),
+            source_uid: 1,
+            source_unit_id: "BookA#1#u00".to_string(),
+            target_book: "BookB".to_string(),
+            target_uid: 2,
+            target_unit_id: "BookB#2#u00".to_string(),
+            relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.90,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "BookB".to_string(),
+        };
+
+        let conflict = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(3),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                expected_sibling_revisions: vec![("BookB".to_string(), Some(10))],
+                ..Default::default()
+            },
+            None,
+            None,
+            std::slice::from_ref(&cross_edge),
+            &view_ab,
+            Some(&gs_ab),
+        )
+        .expect_err("stale sibling BookB rev 10 vs live 11 must conflict inside write tx");
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+
+        // Zero rows written to scope views, dependencies, or book graph state.
+        let view_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM world_ir_book_scope_views", [], |r| {
+                r.get(0)
+            })
+            .expect("count scope views");
+        let dep_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM world_ir_dependencies", [], |r| {
+                r.get(0)
+            })
+            .expect("count dependencies");
+        let gs_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM world_ir_book_graph_state", [], |r| {
+                r.get(0)
+            })
+            .expect("count graph state");
+        assert_eq!(view_count, 0);
+        assert_eq!(dep_count, 0);
+        assert_eq!(gs_count, 0);
+
+        // Absent sibling expected vs present sibling also conflicts cleanly.
+        let created_conflict = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(3),
+                expected_scope_generation: Some(0),
+                expected_sibling_revisions: vec![("BookB".to_string(), None)],
+                ..Default::default()
+            },
+            None,
+            None,
+            std::slice::from_ref(&cross_edge),
+            &view_ab,
+            None,
+        )
+        .expect_err("sibling absent expectation vs live rev 11 must conflict");
+        assert!(matches!(created_conflict, DomainError::Conflict(_)));
+
+        // Matching live sibling revision succeeds atomically.
+        let gen1 = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(3),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                expected_sibling_revisions: vec![("BookB".to_string(), Some(11))],
+                ..Default::default()
+            },
+            None,
+            None,
+            &[cross_edge],
+            &view_ab,
+            Some(&gs_ab),
+        )
+        .expect("matching live sibling revision must succeed");
+        assert_eq!(gen1, 1);
+    }
+
+    #[test]
+    fn codex_r1_p1_02_stale_background_active_scope_pointer_rejected_after_contraction() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v15 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "BookA", 1);
+        seed_world_book(&conn, "BookB", 1);
+        seed_world_book(&conn, "BookC", 1);
+
+        let scope_abc = vec![
+            "BookA".to_string(),
+            "BookB".to_string(),
+            "BookC".to_string(),
+        ];
+        let scope_ab = vec!["BookA".to_string(), "BookB".to_string()];
+        let h_abc = compute_scope_hash(&scope_abc);
+        let h_ab = compute_scope_hash(&scope_ab);
+        let base_ms = now_epoch_ms() + 10_000;
+
+        let view_abc = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_abc.clone(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-abc-1".to_string(),
+            scope_books: scope_abc.clone(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms,
+            last_used_at_ms: base_ms,
+        };
+        let gs_abc = CompiledBookGraphState {
+            book_name: "BookA".to_string(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-abc-1".to_string(),
+            scope_books: scope_abc.clone(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms,
+        };
+
+        // 1. Seed initial active scope [A, B, C] (book_graph_generation 0 -> 1).
+        let gen_abc_1 = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                expected_active_scope_books: Some(Vec::new()),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &view_abc,
+            Some(&gs_abc),
+        )
+        .expect("seed active scope [A, B, C]");
+        assert_eq!(gen_abc_1, 1);
+
+        // 2. Foreground contracts active scope [A, B, C] -> [A, B] (book_graph_generation 1 -> 2).
+        let view_ab = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_ab.clone(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ab-contracted".to_string(),
+            scope_books: scope_ab.clone(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms + 1_000,
+            last_used_at_ms: base_ms + 1_000,
+        };
+        let gs_ab = CompiledBookGraphState {
+            book_name: "BookA".to_string(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ab-contracted".to_string(),
+            scope_books: scope_ab.clone(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms + 1_000,
+        };
+        replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(1),
+                expected_active_scope_books: Some(scope_abc.clone()),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &view_ab,
+            Some(&gs_ab),
+        )
+        .expect("foreground contraction [A, B, C] -> [A, B]");
+
+        // 3a. Stale background [A, B, C] writer with old book_graph_generation=1 is rejected.
+        let err_stale_gen = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(gen_abc_1),
+                expected_book_graph_generation: Some(1),
+                expected_active_scope_books: Some(scope_abc.clone()),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &CompiledBookScopeView {
+                graph_fingerprint: "fp-abc-stale-bg".to_string(),
+                ..view_abc.clone()
+            },
+            Some(&CompiledBookGraphState {
+                graph_fingerprint: "fp-abc-stale-bg".to_string(),
+                ..gs_abc.clone()
+            }),
+        )
+        .expect_err("stale background writer with old book_graph_generation must conflict");
+        assert!(matches!(err_stale_gen, DomainError::Conflict(_)));
+
+        // 3b. Even with current book_graph_generation=2, stale expected_active_scope_books=[A, B, C]
+        // is rejected inside the same transaction so active pointer cannot revert!
+        let err_stale_scope = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(gen_abc_1),
+                expected_book_graph_generation: Some(2),
+                expected_active_scope_books: Some(scope_abc.clone()),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &CompiledBookScopeView {
+                graph_fingerprint: "fp-abc-stale-ptr".to_string(),
+                ..view_abc.clone()
+            },
+            Some(&CompiledBookGraphState {
+                graph_fingerprint: "fp-abc-stale-ptr".to_string(),
+                ..gs_abc
+            }),
+        )
+        .expect_err("stale expected_active_scope_books must conflict");
+        assert!(matches!(err_stale_scope, DomainError::Conflict(_)));
+
+        // Active pointer remains strictly [A, B] at graph_generation == 2!
+        let active_state = list_book_graph_states_conn(&conn, &["BookA".to_string()]).unwrap();
+        assert_eq!(active_state.len(), 1);
+        assert_eq!(active_state[0].scope_books, scope_ab);
+        assert_eq!(active_state[0].graph_generation, 2);
+        assert_eq!(active_state[0].graph_fingerprint, "fp-ab-contracted");
+
+        // 4. Pure cross-book scope view update (aliases=None, intra=None, book_graph_state=None)
+        // succeeds for [A, B, C] WITHOUT touching the active pointer [A, B] or book_graph_generation.
+        let gen_abc_2 = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(gen_abc_1),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &CompiledBookScopeView {
+                graph_fingerprint: "fp-abc-pure-view".to_string(),
+                ..view_abc
+            },
+            None,
+        )
+        .expect("pure cross-book view update must not touch shared book_graph_state");
+        assert!(gen_abc_2 > gen_abc_1);
+        let active_after_pure = list_book_graph_states_conn(&conn, &["BookA".to_string()]).unwrap();
+        assert_eq!(active_after_pure[0].scope_books, scope_ab);
+        assert_eq!(active_after_pure[0].graph_generation, 2);
+    }
+
+    #[test]
+    fn codex_r1_p1_02_concurrent_different_scopes_mutating_shared_intra_graph_rejected_by_book_cas()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v15 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "BookA", 2);
+        seed_world_book(&conn, "BookX", 1);
+        seed_world_book(&conn, "BookY", 1);
+
+        let scope_base = vec!["BookA".to_string()];
+        let scope_x = vec!["BookA".to_string(), "BookX".to_string()];
+        let scope_y = vec!["BookA".to_string(), "BookY".to_string()];
+        let h_base = compute_scope_hash(&scope_base);
+        let h_x = compute_scope_hash(&scope_x);
+        let h_y = compute_scope_hash(&scope_y);
+        let base_ms = now_epoch_ms() + 10_000;
+
+        // Seed initial book graph state at graph_generation == 1.
+        replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(2),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            &CompiledBookScopeView {
+                book_name: "BookA".to_string(),
+                scope_hash: h_base,
+                book_revision: 2,
+                graph_generation: 0,
+                graph_fingerprint: "fp-base".to_string(),
+                scope_books: scope_base.clone(),
+                vector_linked_model_profile: String::new(),
+                completed_at_ms: base_ms,
+                last_used_at_ms: base_ms,
+            },
+            Some(&CompiledBookGraphState {
+                book_name: "BookA".to_string(),
+                book_revision: 2,
+                graph_generation: 0,
+                graph_fingerprint: "fp-base".to_string(),
+                scope_books: scope_base.clone(),
+                vector_linked_model_profile: String::new(),
+                completed_at_ms: base_ms,
+            }),
+        )
+        .expect("seed book_graph_generation = 1");
+
+        let intra_from_x = vec![CompiledDependencyEdge {
+            source_book: "BookA".to_string(),
+            source_uid: 1,
+            source_unit_id: "BookA#1#u00".to_string(),
+            target_book: "BookA".to_string(),
+            target_uid: 2,
+            target_unit_id: "BookA#2#u00".to_string(),
+            relation: DependencyRelation::Requires,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.95,
+            activation_confidence: 0.95,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "from-scope-x".to_string(),
+        }];
+        let intra_from_y = vec![CompiledDependencyEdge {
+            source_book: "BookA".to_string(),
+            source_uid: 1,
+            source_unit_id: "BookA#1#u00".to_string(),
+            target_book: "BookA".to_string(),
+            target_uid: 99,
+            target_unit_id: "BookA#99#u00".to_string(),
+            relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.70,
+            activation_confidence: 0.70,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: "from-scope-y-stale".to_string(),
+        }];
+
+        let view_x = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_x.clone(),
+            book_revision: 2,
+            graph_generation: 0,
+            graph_fingerprint: "fp-scope-x".to_string(),
+            scope_books: scope_x,
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms + 1_000,
+            last_used_at_ms: base_ms + 1_000,
+        };
+        let view_y = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_y.clone(),
+            book_revision: 2,
+            graph_generation: 0,
+            graph_fingerprint: "fp-scope-y".to_string(),
+            scope_books: scope_y,
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms + 2_000,
+            last_used_at_ms: base_ms + 2_000,
+        };
+
+        // Fail-safe: mutating shared intra_dependencies without expected_book_graph_generation returns InvalidData.
+        let missing_cas_err = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(2),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: None,
+                ..Default::default()
+            },
+            None,
+            Some(&intra_from_x),
+            &[],
+            &view_x,
+            None,
+        )
+        .expect_err("omitting expected_book_graph_generation on shared mutation must fail");
+        assert!(matches!(missing_cas_err, DomainError::InvalidData(_)));
+
+        // Scope X publishes shared intra_dependencies (with book_graph_state = None) using book_graph_generation = 1.
+        replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(2),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(1),
+                ..Default::default()
+            },
+            None,
+            Some(&intra_from_x),
+            &[],
+            &view_x,
+            None,
+        )
+        .expect("Scope X shared intra publish must succeed and bump book_graph_generation to 2");
+
+        let state_after_x = list_book_graph_states_conn(&conn, &["BookA".to_string()]).unwrap();
+        assert_eq!(state_after_x[0].graph_generation, 2);
+        assert_eq!(state_after_x[0].scope_books, scope_base);
+        assert_eq!(state_after_x[0].graph_fingerprint, "fp-base");
+
+        // Concurrent Scope Y holding stale expected_book_graph_generation = 1 attempts to write intra_dependencies
+        // (even on a completely different scope_hash and with book_graph_state = None) -> Conflict!
+        let conflict_y = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(2),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(1),
+                ..Default::default()
+            },
+            None,
+            Some(&intra_from_y),
+            &[],
+            &view_y,
+            None,
+        )
+        .expect_err("Scope Y with stale book_graph_generation=1 must conflict");
+        assert!(matches!(conflict_y, DomainError::Conflict(_)));
+
+        // Scope X's shared intra-book edges remain intact and Scope Y wrote zero scope view rows.
+        assert_eq!(
+            list_compiled_dependencies_in_scope_conn(&conn, &["BookA".to_string()], "").unwrap(),
+            intra_from_x
+        );
+        assert!(
+            list_book_scope_views_conn(&conn, &["BookA".to_string()], &h_y)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn codex_r1_p1_03_lru_evicted_and_recreated_scope_gets_higher_monotonic_generation_no_aba() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v15 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "BookA", 4);
+        seed_world_book(&conn, "BookX", 1);
+
+        let scope_x = vec!["BookA".to_string(), "BookX".to_string()];
+        let h_x = compute_scope_hash(&scope_x);
+        let base_ms = now_epoch_ms() + 100_000;
+
+        let make_cross = |target: &str, uid: i64, mention: &str| CompiledDependencyEdge {
+            source_book: "BookA".to_string(),
+            source_uid: 1,
+            source_unit_id: "BookA#1#u00".to_string(),
+            target_book: target.to_string(),
+            target_uid: uid,
+            target_unit_id: format!("{target}#{uid}#u00"),
+            relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.88,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: mention.to_string(),
+        };
+
+        // 1. Publish Scope X -> gen_1 == 1.
+        let view_x_v1 = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_x.clone(),
+            book_revision: 4,
+            graph_generation: 0,
+            graph_fingerprint: "fp-x-v1".to_string(),
+            scope_books: scope_x.clone(),
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms,
+            last_used_at_ms: base_ms + 1_000,
+        };
+        let gen_1 = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(4),
+                expected_scope_generation: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[make_cross("BookX", 10, "x-v1")],
+            &view_x_v1,
+            None,
+        )
+        .expect("publish Scope X v1");
+        assert_eq!(gen_1, 1);
+
+        // 2. Publish 8 other scopes (S1..S8) with newer timestamps -> Scope X is LRU-evicted.
+        for idx in 1..=MAX_CACHED_SCOPE_VIEWS_PER_BOOK {
+            let sib = format!("ScopeBook{idx}");
+            let s_books = vec!["BookA".to_string(), sib.clone()];
+            let s_hash = compute_scope_hash(&s_books);
+            let s_view = CompiledBookScopeView {
+                book_name: "BookA".to_string(),
+                scope_hash: s_hash,
+                book_revision: 4,
+                graph_generation: 0,
+                graph_fingerprint: format!("fp-s-{idx}"),
+                scope_books: s_books,
+                vector_linked_model_profile: String::new(),
+                completed_at_ms: base_ms + (idx as i64 + 1) * 1_000,
+                last_used_at_ms: base_ms + (idx as i64 + 1) * 1_000,
+            };
+            replace_book_scoped_semantic_graph(
+                &mut conn,
+                "BookA",
+                &ScopedSemanticGraphCas {
+                    expected_book_revision: Some(4),
+                    expected_scope_generation: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                &[make_cross(&sib, idx as i64, &format!("s-{idx}"))],
+                &s_view,
+                None,
+            )
+            .expect("publish S1..S8 scope");
+        }
+
+        assert!(
+            list_book_scope_views_conn(&conn, &["BookA".to_string()], &h_x)
+                .unwrap()
+                .is_empty(),
+            "Scope X must be LRU-evicted after publishing S1..S8"
+        );
+
+        // 3. Recreate Scope X -> MUST receive monotonic gen_recreated >= 10 (NEVER 1 again!).
+        let recreated_edge = make_cross("BookX", 20, "x-recreated");
+        let view_x_recreated = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_x.clone(),
+            book_revision: 4,
+            graph_generation: 0,
+            graph_fingerprint: "fp-x-recreated".to_string(),
+            scope_books: scope_x,
+            vector_linked_model_profile: String::new(),
+            completed_at_ms: base_ms + 50_000,
+            last_used_at_ms: base_ms + 50_000,
+        };
+        let gen_recreated = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(4),
+                expected_scope_generation: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+            std::slice::from_ref(&recreated_edge),
+            &view_x_recreated,
+            None,
+        )
+        .expect("recreate evicted Scope X");
+        assert!(
+            gen_recreated >= 10 && gen_recreated > gen_1,
+            "recreated Scope X generation must be >= 10 and > gen_1 ({gen_1}), got {gen_recreated}"
+        );
+
+        // 4. Stale writer from before eviction holding expected_scope_generation = Some(gen_1)
+        // MUST fail with Conflict and NEVER overwrite recreated Scope X (zero ABA!).
+        let stale_aba = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(4),
+                expected_scope_generation: Some(gen_1),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[make_cross("BookX", 999, "stale-aba-overwrite")],
+            &CompiledBookScopeView {
+                graph_fingerprint: "fp-stale-aba".to_string(),
+                ..view_x_recreated
+            },
+            None,
+        )
+        .expect_err("stale writer with pre-eviction gen_1 must conflict on recreated Scope X");
+        assert!(matches!(stale_aba, DomainError::Conflict(_)));
+
+        let surviving_views =
+            list_book_scope_views_conn(&conn, &["BookA".to_string()], &h_x).unwrap();
+        assert_eq!(surviving_views.len(), 1);
+        assert_eq!(surviving_views[0].graph_generation, gen_recreated);
+        assert_eq!(surviving_views[0].graph_fingerprint, "fp-x-recreated");
+        assert_eq!(
+            list_compiled_dependencies_in_scope_conn(&conn, &["BookA".to_string()], &h_x).unwrap(),
+            vec![recreated_edge]
+        );
+    }
+
+    #[test]
+    fn prune_and_delete_unrelated_character_book_preserves_active_global_book_graph_state_and_read_only_book_gen_cas()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init v15 db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        let now = 1_700_000_900_000_i64;
+        for (book, rev) in [("BookA", 1_i64), ("BookB", 1_i64), ("BookC", 1_i64)] {
+            seed_world_book(&conn, book, rev);
+        }
+
+        let scope_ab = vec!["BookA".to_string(), "BookB".to_string()];
+        let h_ab = compute_scope_hash(&scope_ab);
+        let scope_ac = vec!["BookA".to_string(), "BookC".to_string()];
+        let h_ac = compute_scope_hash(&scope_ac);
+
+        let make_cross = |target_book: &str, target_uid: i64| CompiledDependencyEdge {
+            source_book: "BookA".to_string(),
+            source_uid: 1,
+            source_unit_id: "BookA#1#u00:core".to_string(),
+            target_book: target_book.to_string(),
+            target_uid,
+            target_unit_id: String::new(),
+            relation: DependencyRelation::Triggers,
+            polarity: DependencyPolarity::Positive,
+            confidence: 0.96,
+            activation_confidence: 0.96,
+            activation_condition: String::new(),
+            resolution_source: EdgeResolutionSource::ExactAlias,
+            matched_mention: target_book.to_string(),
+        };
+
+        // 1. Publish Scope [A, C] first, then switch active scope to [A, B] under M1.
+        let view_ac = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_ac.clone(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ac".to_string(),
+            scope_books: scope_ac.clone(),
+            vector_linked_model_profile: "M1".to_string(),
+            completed_at_ms: now,
+            last_used_at_ms: now,
+        };
+        let state_ac = CompiledBookGraphState {
+            book_name: "BookA".to_string(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ac".to_string(),
+            scope_books: scope_ac.clone(),
+            vector_linked_model_profile: "M1".to_string(),
+            completed_at_ms: now,
+        };
+        replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(0),
+                ..Default::default()
+            },
+            None,
+            Some(&[]),
+            &[make_cross("BookC", 201)],
+            &view_ac,
+            Some(&state_ac),
+        )
+        .expect("publish [A, C]");
+
+        let view_ab = CompiledBookScopeView {
+            book_name: "BookA".to_string(),
+            scope_hash: h_ab.clone(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ab".to_string(),
+            scope_books: scope_ab.clone(),
+            vector_linked_model_profile: "M1".to_string(),
+            completed_at_ms: now + 1000,
+            last_used_at_ms: now + 1000,
+        };
+        let state_ab = CompiledBookGraphState {
+            book_name: "BookA".to_string(),
+            book_revision: 1,
+            graph_generation: 0,
+            graph_fingerprint: "fp-ab".to_string(),
+            scope_books: scope_ab.clone(),
+            vector_linked_model_profile: "M1".to_string(),
+            completed_at_ms: now + 1000,
+        };
+        replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(0),
+                expected_book_graph_generation: Some(1),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[make_cross("BookB", 101)],
+            &view_ab,
+            Some(&state_ab),
+        )
+        .expect("switch active to [A, B]");
+
+        // 2. Scope-only publish with stale `expected_book_graph_generation = Some(1)` (actual = 2)
+        //    MUST fail atomically with Conflict even when `aliases/intra/book_graph_state` are None!
+        let stale_ro_cas = replace_book_scoped_semantic_graph(
+            &mut conn,
+            "BookA",
+            &ScopedSemanticGraphCas {
+                expected_book_revision: Some(1),
+                expected_scope_generation: Some(1),
+                expected_book_graph_generation: Some(1),
+                ..Default::default()
+            },
+            None,
+            None,
+            &[make_cross("BookC", 201)],
+            &view_ac,
+            None,
+        )
+        .expect_err("scope-only write with stale expected_book_graph_generation must conflict");
+        assert!(matches!(stale_ro_cas, DomainError::Conflict(_)));
+
+        // 3. Prune BookC's old uid=201 -> MUST invalidate (BookA, H_ac) WITHOUT wiping BookA's
+        //    active [A, B] `world_ir_book_graph_state` or its M1 profile!
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin prune tx");
+        prune_stale_book_ir_in_tx(&tx, "BookC", &[(202, "sha-new".to_string())])
+            .expect("prune BookC#201");
+        tx.commit().expect("commit prune tx");
+
+        let active_state = list_book_graph_states_conn(&conn, &["BookA".to_string()])
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("BookA active state survives");
+        assert!(active_state.is_complete());
+        assert_eq!(active_state.scope_books, scope_ab);
+        assert_eq!(active_state.vector_linked_model_profile, "M1");
+
+        let ac_view_after_prune = list_book_scope_views_conn(&conn, &["BookA".to_string()], &h_ac)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("[A, C] view exists");
+        assert!(
+            !ac_view_after_prune.is_complete(),
+            "[A, C] view must be invalidated when BookC#201 is pruned"
+        );
+
+        // 4. Delete BookC entirely -> BookA's active [A, B] `world_ir_book_graph_state` STILL stays
+        //    100% intact under M1!
+        let tx2 = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin delete tx");
+        delete_book_ir_in_tx(&tx2, "BookC").expect("delete BookC IR");
+        tx2.commit().expect("commit delete tx");
+
+        let active_state_after_delete = list_book_graph_states_conn(&conn, &["BookA".to_string()])
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("BookA active state survives BookC deletion");
+        assert!(active_state_after_delete.is_complete());
+        assert_eq!(active_state_after_delete.scope_books, scope_ab);
+        assert_eq!(active_state_after_delete.vector_linked_model_profile, "M1");
     }
 }

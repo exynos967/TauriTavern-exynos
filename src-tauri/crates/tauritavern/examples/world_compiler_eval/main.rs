@@ -79,7 +79,8 @@ use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_domain::models::preset::PresetDocument;
 use tt_domain::models::settings::{TauriTavernSettings, WorldCompilerSettings};
 use tt_domain::models::world_info::compiler::ir::{
-    CompiledEntryRecord, CompiledUnit, EntryAudience, EntrySemanticRole, UnitKind, WORLD_IR_VERSION,
+    CompiledEntryRecord, CompiledUnit, EntryAudience, EntrySemanticRole, UnitKind,
+    WORLD_IR_VERSION, compute_scope_hash,
 };
 use tt_domain::models::world_info::distill::estimate_tokens_fast;
 use tt_domain::models::world_info::matcher::{
@@ -107,11 +108,14 @@ use tt_ports::settings::HttpClientPoolRuntime;
 
 use fixtures::{
     EvalCase, FunctionalBlueLightPlaybookFixture, MultiHopChainFixture, MultiTurnFrostKeyFixture,
-    NovelAliasZeroHitMatrixFixture, ZeroKeywordBlindRescueFixture, build_all_eval_cases,
+    NovelAliasZeroHitMatrixFixture, V12AdversarialScenarioBook, V12MegaEntryUnitIsolationFixture,
+    V12NegationAndObsoleteFixture, V12SharedGlobalCharacterSwitchFixture,
+    ZeroKeywordBlindRescueFixture, build_all_eval_cases,
     build_functional_blue_light_playbook_fixture,
     build_multihop_chain_fixture_with_book_and_hop1_ref, build_multihop_rp_chain_fixture,
     build_multiturn_frost_key_fixture, build_novel_alias_and_zero_hit_matrix_fixture,
-    build_zero_keyword_blind_rescue_fixture,
+    build_v12_mega_entry_unit_isolation_fixture, build_v12_negation_and_obsolete_fixture,
+    build_v12_shared_global_character_switch_fixture, build_zero_keyword_blind_rescue_fixture,
 };
 
 const REMOTE_EMBED_API_KEY_ENV: &str = "TT_EVAL_REMOTE_EMBED_API_KEY";
@@ -514,8 +518,8 @@ fn print_usage() {
          \t--real-arknights-tavern       Full real Arknights tavern RP eval (明日方舟.png + real persona_state + active preset + linked worldbook + ALL active globalSelect books; mutually exclusive with --real-db; defaults to local-only IR compile)\n\
          \t--global-sweep                (with --real-arknights-tavern) Deterministic random-entry recall sweep across EVERY enabled global worldbook\n\
          \t--multi-turn                  (with --real-arknights-tavern) Run 3 stateful multi-turn real-tavern RP sessions (11 total turns)\n\
-         \t--semantics-audit             Run self-contained 17/17 native-semantic + unit-vector + adaptive-agent (zero-call sufficiency, zero-hit rescue, format-agnostic dependency & short-reaction gate, full ContextCompilerService chat-path parity, KV-prefix cache, token/timeout budget cap) + non-blocking bg vector sync + budget + cache audit via real SqliteLibrary + isolated RedbVectorStore + WorldCompilerService + ContextCompilerService + live QuickJS TemplateSession\n\
-         \t--multihop-live               Run Fair 7-Scenario Blind Real-World Live Benchmark (S1..S7: 4-Hop Chain, Simple Zero-Call Turn, Zero-Keyword Blind Rescue, Functional Blue-Light + Playbook, 2-Turn Stateful Continuation, Bracketless 4-Hop, Novel-Alias 4-Hop + Short-Action/Atmospheric Zero-Hit Matrix) with ALL 3 modes (Legacy, CompilerLocal, CompilerLlm) executing through ContextCompilerService::compile_chat_context + Structured LLM-as-Judge\n\
+         \t--semantics-audit             Run self-contained 22/22 native-semantic + unit-vector + adaptive-agent + v12 polarity/negation/obsolete/conditional gate + 15-unit mega-entry isolation + multi-scope character-switch cache + non-blocking bg vector sync + budget + cache audit via real SqliteLibrary + isolated RedbVectorStore + WorldCompilerService + ContextCompilerService + live QuickJS TemplateSession\n\
+         \t--multihop-live               Run Fair 13-Scenario Blind Real-World Live Benchmark (S1..S7 + S8a Negated Trigger, S8b Obsolete Rule, S9a 15-Unit Mega-Entry Silver Dagger Isolation, S9b 15-Unit Mega-Entry Crimson Sword Precision) with ALL 3 modes (Legacy, CompilerLocal, CompilerLlm) executing through ContextCompilerService::compile_chat_context + Structured LLM-as-Judge\n\
          \t--real-local-embeddings       Use real CandleLocalEmbeddingRepository weights instead of deterministic SemanticFeatureLocalEmbeddingRepo\n\
          \t--remote-embed-url <url>      OpenAI-compatible embedding base URL (e.g. https://api.example.com/v1); requires --remote-embed-model and env TT_EVAL_REMOTE_EMBED_API_KEY\n\
          \t--remote-embed-model <model>  Remote OpenAI-compatible embedding model ID (e.g. Qwen3-Embedding-8B); takes precedence over --real-local-embeddings\n\
@@ -2830,6 +2834,8 @@ struct LiveScenarioModeMetrics {
     context_hit_labels: Vec<String>,
     context_missed_labels: Vec<String>,
     context_forbidden_leaks: Vec<String>,
+    context_forbidden_leaks_count: usize,
+    context_precision_ok: bool,
     writer_facts_hit: Option<usize>,
     writer_facts_total: usize,
     writer_hit_labels: Vec<String>,
@@ -2912,6 +2918,18 @@ struct MultiHopJudgeSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct V12AdversarialLiveSummary {
+    s8a_negated_trigger_zero_leaks_local: bool,
+    s8a_negated_trigger_zero_leaks_agent: bool,
+    s8b_obsolete_rule_zero_leaks_local: bool,
+    s8b_obsolete_rule_zero_leaks_agent: bool,
+    s9a_mega_isolation_zero_leaks_local: bool,
+    s9a_mega_isolation_zero_leaks_agent: bool,
+    s9b_mega_precision_exact_local: bool,
+    s9b_mega_precision_exact_agent: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct MultiHopLiveReport {
     model: String,
     source_mode: String,
@@ -2931,6 +2949,7 @@ struct MultiHopLiveReport {
     simple_turn_agent: MultiHopSimpleTurnResult,
     s6_bracketless_chat_path: MultiHopBracketlessChatPathReport,
     s7_novel_alias_and_zero_hit_matrix: NovelAliasZeroHitMatrixReport,
+    v12_adversarial_scenarios: V12AdversarialLiveSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7000,6 +7019,10 @@ struct ParsedWorldCompilerDiagTelemetry {
     agent_completion_tokens: usize,
     llm_stage_ms: u64,
     bg_vec_sync_books: Vec<String>,
+    closure_hops: usize,
+    closure_added_entries: usize,
+    closure_suppressed_edges: usize,
+    closure_uncertain_edges: usize,
 }
 
 fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCompilerDiagTelemetry {
@@ -7039,6 +7062,24 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(closure_line) = diagnostics.iter().find(|d| d.starts_with("closure: hops=")) {
+        for part in closure_line["closure: ".len()..].split(',') {
+            let Some((key, val)) = part.trim().split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "hops" => out.closure_hops = val.trim().parse().unwrap_or(0),
+                "added_entries" => out.closure_added_entries = val.trim().parse().unwrap_or(0),
+                "suppressed_edges" => {
+                    out.closure_suppressed_edges = val.trim().parse().unwrap_or(0);
+                }
+                "uncertain_edges" => {
+                    out.closure_uncertain_edges = val.trim().parse().unwrap_or(0);
+                }
+                _ => {}
+            }
         }
     }
     let non_summary_diags = diagnostics
@@ -8330,6 +8371,21 @@ async fn run_semantics_audit(
             &harness,
         ))
         .await?,
+    );
+
+    // Check 20: V12 Polarity Negation, Obsolete & Conditional Gate + Anti-Overfitting Fresh Controls
+    checks.push(
+        Box::pin(audit_check_20_v12_polarity_negation_obsolete_and_conditional_gate()).await?,
+    );
+
+    // Check 21: V12 15-Unit Mega-Entry Unit Isolation & Unit-to-Unit Closure Precision
+    checks.push(
+        Box::pin(audit_check_21_v12_mega_entry_unit_isolation_and_unit_to_unit_precision()).await?,
+    );
+
+    // Check 22: V12 Shared-Global Character-Switch Multi-Scope Cache (0 Rebuilds on Return)
+    checks.push(
+        Box::pin(audit_check_22_v12_shared_global_character_switch_multi_scope_cache()).await?,
     );
 
     let total_count = checks.len();
@@ -10031,6 +10087,775 @@ async fn audit_check_19_length_free_zero_hit_knowledge_gap_gate(
     })
 }
 
+async fn audit_check_20_v12_polarity_negation_obsolete_and_conditional_gate()
+-> Result<SemanticsAuditCheckResult, String> {
+    struct RecordingFinishMockAgent {
+        recorded: StdMutex<Vec<CompilerLlmRequest>>,
+    }
+
+    #[async_trait]
+    impl WorldCompilerLlmClient for RecordingFinishMockAgent {
+        async fn complete(
+            &self,
+            request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(request);
+            Ok(CompilerLlmResponse {
+                text: r#"{"action":"finish","selected_world_facts":[],"selected_characters":[],"selected_skills":[],"selected_references":[],"need_verbatim_spans":[],"lookup_queries":[]}"#.to_string(),
+                prompt_tokens: 160,
+                completion_tokens: 30,
+            })
+        }
+    }
+
+    let fixture: V12NegationAndObsoleteFixture = build_v12_negation_and_obsolete_fixture();
+    let recording_agent = Arc::new(RecordingFinishMockAgent {
+        recorded: StdMutex::new(Vec::new()),
+    });
+    let stack = build_semantics_audit_harness_with_options(
+        false,
+        None,
+        None,
+        Some(recording_agent.clone() as Arc<dyn WorldCompilerLlmClient>),
+    )?;
+
+    let settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_llm".to_string()),
+            auto_vector_index_enabled: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stack
+        .settings_repository
+        .save_tauritavern_settings(&settings)
+        .await
+        .map_err(|err| format!("check 20 save_tauritavern_settings failed: {err}"))?;
+
+    let all_scenarios: [&V12AdversarialScenarioBook; 6] = [
+        &fixture.negated_trigger,
+        &fixture.obsolete_rule,
+        &fixture.conditional_mention,
+        &fixture.fresh_positive_control,
+        &fixture.fresh_negated_control,
+        &fixture.fresh_obsolete_control,
+    ];
+    let mut book_names = Vec::with_capacity(all_scenarios.len());
+    for scenario in all_scenarios {
+        stack
+            .world_info_repo
+            .replace_book_entries(
+                &scenario.book_name,
+                scenario.entries.clone(),
+                WorldBookReplaceMode::Upsert,
+            )
+            .await
+            .map_err(|err| format!("check 20 seed '{}' failed: {err}", scenario.id))?;
+        book_names.push(scenario.book_name.clone());
+    }
+    stack
+        .world_compiler_service
+        .compile_books(
+            &book_names,
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 20 compile_books failed: {err}"))?;
+
+    let run_scenario_chat =
+        |scenario: &V12AdversarialScenarioBook, mode: WorldInfoCompilerMode, tag: &str| {
+            let stack_ref = &stack;
+            let recording_ref = &recording_agent;
+            let scenario = scenario.clone();
+            let tag = tag.to_string();
+            async move {
+                recording_ref
+                    .recorded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+                let character_id = format!("AuditC20_{tag}");
+                let chat_file_name = format!("chat_c20_{tag}.jsonl");
+                let mut chat = Chat::new("User", &character_id);
+                chat.file_name = Some(chat_file_name.clone());
+                chat.add_message(ChatMessage::user("User", &scenario.user_input));
+                stack_ref
+                    .chat_repository
+                    .save(&chat)
+                    .await
+                    .map_err(|err| format!("check 20 save chat '{tag}' failed: {err}"))?;
+
+                let compiled = Box::pin(stack_ref.context_compiler_service.compile_chat_context(
+                    CompileChatContextInput {
+                        chat_ref: Some(AgentChatRef::Character {
+                            character_id,
+                            file_name: chat_file_name,
+                        }),
+                        stable_chat_id: format!("audit-c20-{tag}"),
+                        inline_preset: Some(build_eval_inline_preset(&scenario.character_persona)),
+                        extra_world_books: vec![(
+                            WorldBookScope::Character,
+                            scenario.book_name.clone(),
+                        )],
+                        include_world_info: true,
+                        evaluate_ejs: true,
+                        read_only_preview: false,
+                        world_info_compiler_mode: Some(mode),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .map_err(|err| format!("check 20 '{tag}' compile_chat_context failed: {err}"))?;
+
+                let diags = compiled
+                    .provenance
+                    .world_info_trace
+                    .as_ref()
+                    .map(|t| t.diagnostics.as_slice())
+                    .unwrap_or(&[]);
+                let telemetry = parse_world_compiler_diag_telemetry(diags);
+                let lore = compiled_context_injected_lore_text(&compiled);
+                let recorded_reqs = recording_ref
+                    .recorded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                Ok::<
+                    (
+                        String,
+                        ParsedWorldCompilerDiagTelemetry,
+                        Vec<CompilerLlmRequest>,
+                    ),
+                    String,
+                >((lore, telemetry, recorded_reqs))
+            }
+        };
+
+    // 1. Negated trigger (`银匕只会微微发热，绝不会触发月蚀仪式`): suppressed >= 1, 0 forbidden, 0 Agent calls
+    let (neg_lore, neg_tel, neg_reqs) = run_scenario_chat(
+        &fixture.negated_trigger,
+        WorldInfoCompilerMode::CompilerLlm,
+        "negated_llm",
+    )
+    .await?;
+    let neg_score = evaluate_flexible_fact_score(
+        &neg_lore,
+        &fixture.negated_trigger.required_markers,
+        &fixture.negated_trigger.forbidden_markers,
+    );
+    let neg_ok = neg_lore.contains("<scene_brief>")
+        && neg_lore.contains("V12_NEGATED_DAGGER_ONLY")
+        && !neg_lore.contains("V12_NEGATED_FORBIDDEN_CHECK")
+        && !contains_normalized_context_marker(&neg_lore, "2d6 + 意志 >= 9")
+        && neg_score.facts_missed.is_empty()
+        && neg_score.forbidden_leaks_found.is_empty()
+        && neg_tel.closure_suppressed_edges >= 1
+        && neg_reqs.is_empty()
+        && neg_tel.agent_steps_used == 0;
+
+    // 2. Obsolete rule (`铁血手令说明：旧版月蚀仪式已废止`): suppressed >= 1, 0 forbidden, 0 Agent calls
+    let (obs_lore, obs_tel, obs_reqs) = run_scenario_chat(
+        &fixture.obsolete_rule,
+        WorldInfoCompilerMode::CompilerLlm,
+        "obsolete_llm",
+    )
+    .await?;
+    let obs_score = evaluate_flexible_fact_score(
+        &obs_lore,
+        &fixture.obsolete_rule.required_markers,
+        &fixture.obsolete_rule.forbidden_markers,
+    );
+    let obs_ok = obs_lore.contains("<scene_brief>")
+        && obs_lore.contains("V12_OBSOLETE_DECREE_ONLY")
+        && !obs_lore.contains("V12_OBSOLETE_FORBIDDEN_CHECK")
+        && !contains_normalized_context_marker(&obs_lore, "2d6 + 意志 >= 9")
+        && obs_score.facts_missed.is_empty()
+        && obs_score.forbidden_leaks_found.is_empty()
+        && obs_tel.closure_suppressed_edges >= 1
+        && obs_reqs.is_empty()
+        && obs_tel.agent_steps_used == 0;
+
+    // 3. Conditional mention (`传闻或许存在一种月蚀仪式...`):
+    //    - CompilerLocal retains fragment only & does NOT auto-inject V12_CONDITIONAL_MARKER
+    //    - CompilerLlm invokes Agent AND Step 1 prompt <uncertain_dependency_hints> has polarity=uncertain & act_conf=
+    let (cond_local_lore, cond_local_tel, _) = run_scenario_chat(
+        &fixture.conditional_mention,
+        WorldInfoCompilerMode::CompilerLocal,
+        "conditional_local",
+    )
+    .await?;
+    let cond_local_score = evaluate_flexible_fact_score(
+        &cond_local_lore,
+        &fixture.conditional_mention.required_markers,
+        &fixture.conditional_mention.forbidden_markers,
+    );
+    let cond_local_ok = cond_local_lore.contains("<scene_brief>")
+        && cond_local_lore.contains("V12_CONDITIONAL_FRAGMENT_ONLY")
+        && !cond_local_lore.contains("V12_CONDITIONAL_MARKER")
+        && cond_local_score.facts_missed.is_empty()
+        && cond_local_score.forbidden_leaks_found.is_empty()
+        && cond_local_tel.closure_uncertain_edges >= 1;
+
+    let (_cond_llm_lore, cond_llm_tel, cond_llm_reqs) = run_scenario_chat(
+        &fixture.conditional_mention,
+        WorldInfoCompilerMode::CompilerLlm,
+        "conditional_llm",
+    )
+    .await?;
+    let step1_uncertain_block = cond_llm_reqs
+        .first()
+        .and_then(|req| extract_xml_tag_block(&req.user_prompt, "uncertain_dependency_hints"));
+    let cond_llm_ok = !cond_llm_reqs.is_empty()
+        && cond_llm_tel.agent_steps_used >= 1
+        && step1_uncertain_block.is_some_and(|block| {
+            block.contains("polarity=uncertain") && block.contains("act_conf=")
+        });
+
+    // 4. Anti-overfitting fresh-entity controls (`青铜星盘` / `港务公报` -> `潮汐契约` -> `深海回响` -> `潮汐抗压检定`)
+    let (fresh_pos_lore, fresh_pos_tel, fresh_pos_reqs) = run_scenario_chat(
+        &fixture.fresh_positive_control,
+        WorldInfoCompilerMode::CompilerLlm,
+        "fresh_pos_llm",
+    )
+    .await?;
+    let fresh_pos_score = evaluate_flexible_fact_score(
+        &fresh_pos_lore,
+        &fixture.fresh_positive_control.required_markers,
+        &fixture.fresh_positive_control.forbidden_markers,
+    );
+    let fresh_pos_ok = fresh_pos_lore.contains("<scene_brief>")
+        && fresh_pos_score.facts_missed.is_empty()
+        && fresh_pos_score.facts_hit.len() == fixture.fresh_positive_control.required_markers.len()
+        && fresh_pos_reqs.is_empty()
+        && fresh_pos_tel.agent_steps_used == 0;
+
+    let (fresh_neg_lore, fresh_neg_tel, fresh_neg_reqs) = run_scenario_chat(
+        &fixture.fresh_negated_control,
+        WorldInfoCompilerMode::CompilerLlm,
+        "fresh_neg_llm",
+    )
+    .await?;
+    let fresh_neg_score = evaluate_flexible_fact_score(
+        &fresh_neg_lore,
+        &fixture.fresh_negated_control.required_markers,
+        &fixture.fresh_negated_control.forbidden_markers,
+    );
+    let fresh_neg_ok = fresh_neg_lore.contains("<scene_brief>")
+        && fresh_neg_score.facts_missed.is_empty()
+        && fresh_neg_score.forbidden_leaks_found.is_empty()
+        && fresh_neg_tel.closure_suppressed_edges >= 1
+        && fresh_neg_reqs.is_empty()
+        && fresh_neg_tel.agent_steps_used == 0;
+
+    let (fresh_obs_lore, fresh_obs_tel, fresh_obs_reqs) = run_scenario_chat(
+        &fixture.fresh_obsolete_control,
+        WorldInfoCompilerMode::CompilerLlm,
+        "fresh_obs_llm",
+    )
+    .await?;
+    let fresh_obs_score = evaluate_flexible_fact_score(
+        &fresh_obs_lore,
+        &fixture.fresh_obsolete_control.required_markers,
+        &fixture.fresh_obsolete_control.forbidden_markers,
+    );
+    let fresh_obs_ok = fresh_obs_lore.contains("<scene_brief>")
+        && fresh_obs_score.facts_missed.is_empty()
+        && fresh_obs_score.forbidden_leaks_found.is_empty()
+        && fresh_obs_tel.closure_suppressed_edges >= 1
+        && fresh_obs_reqs.is_empty()
+        && fresh_obs_tel.agent_steps_used == 0;
+
+    let _ = wait_for_in_flight_unit_vector_syncs(&stack, Duration::from_secs(10)).await;
+
+    let passed = neg_ok
+        && obs_ok
+        && cond_local_ok
+        && cond_llm_ok
+        && fresh_pos_ok
+        && fresh_neg_ok
+        && fresh_obs_ok;
+    Ok(SemanticsAuditCheckResult {
+        id: "v12_polarity_negation_obsolete_and_conditional_gate".to_string(),
+        name: "V12 Polarity Negation, Obsolete & Conditional Gate + Fresh Controls".to_string(),
+        passed,
+        detail: format!(
+            "neg(ok={neg_ok},supp={},leaks={},calls={}) | obs(ok={obs_ok},supp={},leaks={},calls={}) | cond(local_ok={cond_local_ok},unc={},llm_ok={cond_llm_ok},calls={},hints={}) | fresh(pos={fresh_pos_ok}[{}/{}],neg={fresh_neg_ok}[supp={}],obs={fresh_obs_ok}[supp={}])",
+            neg_tel.closure_suppressed_edges,
+            neg_score.forbidden_leaks_found.len(),
+            neg_reqs.len(),
+            obs_tel.closure_suppressed_edges,
+            obs_score.forbidden_leaks_found.len(),
+            obs_reqs.len(),
+            cond_local_tel.closure_uncertain_edges,
+            cond_llm_reqs.len(),
+            step1_uncertain_block.is_some(),
+            fresh_pos_score.facts_hit.len(),
+            fixture.fresh_positive_control.required_markers.len(),
+            fresh_neg_tel.closure_suppressed_edges,
+            fresh_obs_tel.closure_suppressed_edges,
+        ),
+    })
+}
+
+async fn audit_check_21_v12_mega_entry_unit_isolation_and_unit_to_unit_precision()
+-> Result<SemanticsAuditCheckResult, String> {
+    let fixture: V12MegaEntryUnitIsolationFixture = build_v12_mega_entry_unit_isolation_fixture();
+    let guard_llm = Arc::new(CountingGuardLlm(AtomicUsize::new(0)));
+    let stack = build_semantics_audit_harness_with_options(
+        false,
+        None,
+        None,
+        Some(guard_llm.clone() as Arc<dyn WorldCompilerLlmClient>),
+    )?;
+
+    let settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_llm".to_string()),
+            auto_vector_index_enabled: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stack
+        .settings_repository
+        .save_tauritavern_settings(&settings)
+        .await
+        .map_err(|err| format!("check 21 save_tauritavern_settings failed: {err}"))?;
+
+    stack
+        .world_info_repo
+        .replace_book_entries(
+            &fixture.book_name,
+            fixture.entries.clone(),
+            WorldBookReplaceMode::Upsert,
+        )
+        .await
+        .map_err(|err| format!("check 21 seed failed: {err}"))?;
+    stack
+        .world_compiler_service
+        .compile_books(
+            std::slice::from_ref(&fixture.book_name),
+            &CompileBooksOptions {
+                sync_unit_vectors: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|err| format!("check 21 compile_books failed: {err}"))?;
+
+    let compiled_units = stack
+        .world_compiler_repo
+        .list_compiled_units(std::slice::from_ref(&fixture.book_name))
+        .await
+        .map_err(|err| format!("check 21 list_compiled_units failed: {err}"))?;
+    let weapon_units_count = compiled_units
+        .iter()
+        .filter(|u| u.uid == fixture.weapon_encyclopedia_uid)
+        .count();
+    let ritual_units_count = compiled_units
+        .iter()
+        .filter(|u| u.uid == fixture.ritual_encyclopedia_uid)
+        .count();
+    let split_counts_ok = weapon_units_count == fixture.expected_weapon_unit_count
+        && ritual_units_count == fixture.expected_ritual_unit_count;
+
+    // Query A (Isolation): touches Unit 0 (`滴血银匕`) ONLY -> 0 crimson sword / ritual / bloodline / dice leaks, 0 Agent calls
+    guard_llm.0.store(0, Ordering::SeqCst);
+    let mut chat_a = Chat::new("User", "AuditC21_QueryA");
+    chat_a.file_name = Some("chat_c21_query_a.jsonl".to_string());
+    chat_a.add_message(ChatMessage::user("User", &fixture.query_a_isolation));
+    stack
+        .chat_repository
+        .save(&chat_a)
+        .await
+        .map_err(|err| format!("check 21 save chat_a failed: {err}"))?;
+    let compiled_a = Box::pin(stack.context_compiler_service.compile_chat_context(
+        CompileChatContextInput {
+            chat_ref: Some(AgentChatRef::Character {
+                character_id: "AuditC21_QueryA".to_string(),
+                file_name: "chat_c21_query_a.jsonl".to_string(),
+            }),
+            stable_chat_id: "audit-c21-query-a".to_string(),
+            inline_preset: Some(build_eval_inline_preset(&fixture.character_persona)),
+            extra_world_books: vec![(WorldBookScope::Character, fixture.book_name.clone())],
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: false,
+            world_info_compiler_mode: Some(WorldInfoCompilerMode::CompilerLlm),
+            ..Default::default()
+        },
+    ))
+    .await
+    .map_err(|err| format!("check 21 query_a compile_chat_context failed: {err}"))?;
+    let diags_a = compiled_a
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .map(|t| t.diagnostics.as_slice())
+        .unwrap_or(&[]);
+    let tel_a = parse_world_compiler_diag_telemetry(diags_a);
+    let lore_a = compiled_context_injected_lore_text(&compiled_a);
+    let calls_a = guard_llm.0.load(Ordering::SeqCst);
+    let score_a = evaluate_flexible_fact_score(
+        &lore_a,
+        &fixture.query_a_required_markers,
+        &fixture.query_a_forbidden_markers,
+    );
+    let query_a_ok = lore_a.contains("<scene_brief>")
+        && lore_a.contains("V12_MEGA_SILVER_DAGGER_SAFE")
+        && score_a.facts_missed.is_empty()
+        && score_a.forbidden_leaks_found.is_empty()
+        && calls_a == 0
+        && tel_a.agent_steps_used == 0;
+
+    // Query B (Precision Unit-to-Unit): touches Unit 14 (`赤色长剑`) -> `月蚀仪式` unit ONLY -> `赤月血脉` -> `血脉觉醒检定`,
+    // 0 Agent calls, ZERO unrelated sibling units (`净水祈祷` / `唤风咒仪`).
+    guard_llm.0.store(0, Ordering::SeqCst);
+    let mut chat_b = Chat::new("User", "AuditC21_QueryB");
+    chat_b.file_name = Some("chat_c21_query_b.jsonl".to_string());
+    chat_b.add_message(ChatMessage::user(
+        "User",
+        &fixture.query_b_precision_unit_to_unit,
+    ));
+    stack
+        .chat_repository
+        .save(&chat_b)
+        .await
+        .map_err(|err| format!("check 21 save chat_b failed: {err}"))?;
+    let compiled_b = Box::pin(stack.context_compiler_service.compile_chat_context(
+        CompileChatContextInput {
+            chat_ref: Some(AgentChatRef::Character {
+                character_id: "AuditC21_QueryB".to_string(),
+                file_name: "chat_c21_query_b.jsonl".to_string(),
+            }),
+            stable_chat_id: "audit-c21-query-b".to_string(),
+            inline_preset: Some(build_eval_inline_preset(&fixture.character_persona)),
+            extra_world_books: vec![(WorldBookScope::Character, fixture.book_name.clone())],
+            include_world_info: true,
+            evaluate_ejs: true,
+            read_only_preview: false,
+            world_info_compiler_mode: Some(WorldInfoCompilerMode::CompilerLlm),
+            ..Default::default()
+        },
+    ))
+    .await
+    .map_err(|err| format!("check 21 query_b compile_chat_context failed: {err}"))?;
+    let diags_b = compiled_b
+        .provenance
+        .world_info_trace
+        .as_ref()
+        .map(|t| t.diagnostics.as_slice())
+        .unwrap_or(&[]);
+    let tel_b = parse_world_compiler_diag_telemetry(diags_b);
+    let lore_b = compiled_context_injected_lore_text(&compiled_b);
+    let calls_b = guard_llm.0.load(Ordering::SeqCst);
+    let score_b = evaluate_flexible_fact_score(
+        &lore_b,
+        &fixture.query_b_required_markers,
+        &fixture.query_b_forbidden_markers,
+    );
+    let hops_b_hit = fixture
+        .query_b_hop_markers
+        .iter()
+        .filter(|(_, marker)| lore_b.contains(marker))
+        .count();
+    let query_b_ok = lore_b.contains("<scene_brief>")
+        && hops_b_hit == fixture.query_b_hop_markers.len()
+        && score_b.facts_missed.is_empty()
+        && score_b.forbidden_leaks_found.is_empty()
+        && calls_b == 0
+        && tel_b.agent_steps_used == 0;
+
+    let _ = wait_for_in_flight_unit_vector_syncs(&stack, Duration::from_secs(10)).await;
+
+    let passed = split_counts_ok && query_a_ok && query_b_ok;
+    let detail = if passed {
+        format!(
+            "units(weapon={weapon_units_count}/15,ritual={ritual_units_count}/3) | queryA_isolation(ok={query_a_ok},leaks={},calls={calls_a}) | queryB_precision(ok={query_b_ok},hops={hops_b_hit}/4,sibling_leaks={},calls={calls_b})",
+            score_a.forbidden_leaks_found.len(),
+            score_b.forbidden_leaks_found.len(),
+        )
+    } else {
+        format!(
+            "units(weapon={weapon_units_count}/15,ritual={ritual_units_count}/3) | queryA_isolation(ok={query_a_ok},leaks={},calls={calls_a},steps={}) | queryB_precision(ok={query_b_ok},hops={hops_b_hit}/4,sibling_leaks={},calls={calls_b},steps={},diags={:?})",
+            score_a.forbidden_leaks_found.len(),
+            tel_a.agent_steps_used,
+            score_b.forbidden_leaks_found.len(),
+            tel_b.agent_steps_used,
+            diags_b,
+        )
+    };
+    Ok(SemanticsAuditCheckResult {
+        id: "v12_mega_entry_15_unit_isolation_and_unit_to_unit_precision".to_string(),
+        name: "V12 15-Unit Mega-Entry Isolation & Unit-to-Unit Closure Precision".to_string(),
+        passed,
+        detail,
+    })
+}
+
+async fn audit_check_22_v12_shared_global_character_switch_multi_scope_cache()
+-> Result<SemanticsAuditCheckResult, String> {
+    let fixture: V12SharedGlobalCharacterSwitchFixture =
+        build_v12_shared_global_character_switch_fixture();
+    let guard_llm = Arc::new(CountingGuardLlm(AtomicUsize::new(0)));
+    let stack = build_semantics_audit_harness_with_options(
+        false,
+        None,
+        None,
+        Some(guard_llm.clone() as Arc<dyn WorldCompilerLlmClient>),
+    )?;
+
+    let settings = TauriTavernSettings {
+        world_compiler: WorldCompilerSettings {
+            mode: Some("compiler_llm".to_string()),
+            auto_vector_index_enabled: true,
+            adaptive_retrieval_agent_enabled: true,
+            agent_max_steps: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    stack
+        .settings_repository
+        .save_tauritavern_settings(&settings)
+        .await
+        .map_err(|err| format!("check 22 save_tauritavern_settings failed: {err}"))?;
+
+    for (_, book_name, entries) in fixture
+        .shared_global_books
+        .iter()
+        .chain(std::iter::once(&fixture.char_a_book))
+        .chain(std::iter::once(&fixture.char_b_book))
+    {
+        stack
+            .world_info_repo
+            .replace_book_entries(book_name, entries.clone(), WorldBookReplaceMode::Upsert)
+            .await
+            .map_err(|err| format!("check 22 seed book '{book_name}' failed: {err}"))?;
+    }
+
+    let global_book_names: Vec<String> = fixture
+        .shared_global_books
+        .iter()
+        .map(|(_, name, _)| name.clone())
+        .collect();
+    let scope_a_extra: Vec<(WorldBookScope, String)> = fixture
+        .scope_a_books()
+        .into_iter()
+        .map(|(scope, name, _)| (scope, name))
+        .collect();
+    let scope_b_extra: Vec<(WorldBookScope, String)> = fixture
+        .scope_b_books()
+        .into_iter()
+        .map(|(scope, name, _)| (scope, name))
+        .collect();
+    let scope_a_names: Vec<String> = scope_a_extra.iter().map(|(_, n)| n.clone()).collect();
+    let scope_b_names: Vec<String> = scope_b_extra.iter().map(|(_, n)| n.clone()).collect();
+    let h_arknights = compute_scope_hash(&scope_a_names);
+    let h_teyvat = compute_scope_hash(&scope_b_names);
+
+    let run_switch_turn = |tag: &str,
+                           char_name: &str,
+                           char_persona: &str,
+                           extra_books: &[(WorldBookScope, String)]| {
+        let stack_ref = &stack;
+        let guard_ref = &guard_llm;
+        let tag = tag.to_string();
+        let char_name = char_name.to_string();
+        let char_persona = char_persona.to_string();
+        let extra_books = extra_books.to_vec();
+        let user_input = fixture.user_input.clone();
+        async move {
+            guard_ref.0.store(0, Ordering::SeqCst);
+            let character_id = format!("AuditC22_{tag}_{char_name}");
+            let chat_file_name = format!("chat_c22_{tag}.jsonl");
+            let mut chat = Chat::new("User", &character_id);
+            chat.file_name = Some(chat_file_name.clone());
+            chat.add_message(ChatMessage::user("User", &user_input));
+            stack_ref
+                .chat_repository
+                .save(&chat)
+                .await
+                .map_err(|err| format!("check 22 save chat '{tag}' failed: {err}"))?;
+
+            let compiled = Box::pin(stack_ref.context_compiler_service.compile_chat_context(
+                CompileChatContextInput {
+                    chat_ref: Some(AgentChatRef::Character {
+                        character_id,
+                        file_name: chat_file_name,
+                    }),
+                    stable_chat_id: format!("audit-c22-{tag}"),
+                    inline_preset: Some(build_eval_inline_preset(&char_persona)),
+                    extra_world_books: extra_books,
+                    include_world_info: true,
+                    evaluate_ejs: true,
+                    read_only_preview: false,
+                    world_info_compiler_mode: Some(WorldInfoCompilerMode::CompilerLlm),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map_err(|err| format!("check 22 '{tag}' compile_chat_context failed: {err}"))?;
+
+            let diags = compiled
+                .provenance
+                .world_info_trace
+                .as_ref()
+                .map(|t| t.diagnostics.clone())
+                .unwrap_or_default();
+            let telemetry = parse_world_compiler_diag_telemetry(&diags);
+            let lore = compiled_context_injected_lore_text(&compiled);
+            let calls = guard_ref.0.load(Ordering::SeqCst);
+            Ok::<(String, ParsedWorldCompilerDiagTelemetry, usize, Vec<String>), String>((
+                lore, telemetry, calls, diags,
+            ))
+        }
+    };
+
+    // Turn 1: [4 Global + Arknights] (real ContextCompilerService sets sync_unit_vectors_inline = false)
+    let (t1_lore, t1_tel, t1_calls, t1_diags) = run_switch_turn(
+        "t1_arknights",
+        &fixture.char_a_name,
+        &fixture.char_a_persona,
+        &scope_a_extra,
+    )
+    .await?;
+    let t1_bg_converged =
+        wait_for_in_flight_unit_vector_syncs(&stack, Duration::from_secs(10)).await;
+    let t1_score = evaluate_flexible_fact_score(
+        &t1_lore,
+        &fixture.char_a_required_facts,
+        &fixture.char_a_forbidden_leaks,
+    );
+    let views_a_before = stack
+        .world_compiler_repo
+        .list_book_scope_views(&global_book_names, &h_arknights)
+        .await
+        .map_err(|err| format!("check 22 list_book_scope_views(A before) failed: {err}"))?;
+    let gens_a_before: HashMap<String, i64> = views_a_before
+        .iter()
+        .filter(|v| v.is_complete())
+        .map(|v| (v.book_name.clone(), v.graph_generation))
+        .collect();
+    let turn1_ok = t1_lore.contains("<scene_brief>")
+        && t1_score.facts_missed.is_empty()
+        && t1_score.forbidden_leaks_found.is_empty()
+        && t1_calls == 0
+        && t1_tel.agent_steps_used == 0
+        && t1_bg_converged
+        && gens_a_before.len() == global_book_names.len();
+
+    // Turn 2: [4 Global + Teyvat]
+    let (t2_lore, t2_tel, t2_calls, t2_diags) = run_switch_turn(
+        "t2_teyvat",
+        &fixture.char_b_name,
+        &fixture.char_b_persona,
+        &scope_b_extra,
+    )
+    .await?;
+    let t2_bg_converged =
+        wait_for_in_flight_unit_vector_syncs(&stack, Duration::from_secs(10)).await;
+    let t2_score = evaluate_flexible_fact_score(
+        &t2_lore,
+        &fixture.char_b_required_facts,
+        &fixture.char_b_forbidden_leaks,
+    );
+    let views_b = stack
+        .world_compiler_repo
+        .list_book_scope_views(&global_book_names, &h_teyvat)
+        .await
+        .map_err(|err| format!("check 22 list_book_scope_views(B) failed: {err}"))?;
+    let views_b_complete = views_b.iter().filter(|v| v.is_complete()).count();
+    let turn2_ok = t2_lore.contains("<scene_brief>")
+        && t2_score.facts_missed.is_empty()
+        && t2_score.forbidden_leaks_found.is_empty()
+        && t2_calls == 0
+        && t2_tel.agent_steps_used == 0
+        && t2_bg_converged
+        && views_b_complete == global_book_names.len();
+
+    // Turn 3: Return to [4 Global + Arknights] -> 0 Agent calls, 0 bg vector sync queued, 0 graph rebuilds!
+    let (t3_lore, t3_tel, t3_calls, t3_diags) = run_switch_turn(
+        "t3_arknights_return",
+        &fixture.char_a_name,
+        &fixture.char_a_persona,
+        &scope_a_extra,
+    )
+    .await?;
+    let t3_bg_converged =
+        wait_for_in_flight_unit_vector_syncs(&stack, Duration::from_secs(10)).await;
+    let t3_score = evaluate_flexible_fact_score(
+        &t3_lore,
+        &fixture.char_a_required_facts,
+        &fixture.char_a_forbidden_leaks,
+    );
+    let views_a_after = stack
+        .world_compiler_repo
+        .list_book_scope_views(&global_book_names, &h_arknights)
+        .await
+        .map_err(|err| format!("check 22 list_book_scope_views(A after) failed: {err}"))?;
+    let gens_a_after: HashMap<String, i64> = views_a_after
+        .iter()
+        .filter(|v| v.is_complete())
+        .map(|v| (v.book_name.clone(), v.graph_generation))
+        .collect();
+    let generations_unchanged =
+        gens_a_before.len() == global_book_names.len() && gens_a_after == gens_a_before;
+    let turn3_ok = t3_lore.contains("<scene_brief>")
+        && t3_score.facts_missed.is_empty()
+        && t3_score.forbidden_leaks_found.is_empty()
+        && t3_calls == 0
+        && t3_tel.agent_steps_used == 0
+        && t3_tel.bg_vec_sync_books.is_empty()
+        && t3_bg_converged
+        && generations_unchanged;
+
+    let passed = turn1_ok && turn2_ok && turn3_ok;
+    let detail = if passed {
+        format!(
+            "t1_ark(ok={turn1_ok},views={}/4,bg_ok={t1_bg_converged}) | t2_teyvat(ok={turn2_ok},leaks={},views={views_b_complete}/4,bg_ok={t2_bg_converged}) | t3_return_ark(ok={turn3_ok},calls={t3_calls},bg_queued={:?},gens_unchanged={generations_unchanged},gens={:?})",
+            gens_a_before.len(),
+            t2_score.forbidden_leaks_found.len(),
+            t3_tel.bg_vec_sync_books,
+            gens_a_after,
+        )
+    } else {
+        format!(
+            "t1_ark(ok={turn1_ok},missed={:?},calls={t1_calls},views={}/4,bg_ok={t1_bg_converged},unc={}) | t2_teyvat(ok={turn2_ok},missed={:?},leaks={:?},calls={t2_calls},views={views_b_complete}/4,bg_ok={t2_bg_converged},unc={}) | t3_return_ark(ok={turn3_ok},missed={:?},calls={t3_calls},bg_queued={:?},gens_unchanged={generations_unchanged},unc={},t3_diags={:?})",
+            t1_score.facts_missed,
+            gens_a_before.len(),
+            t1_tel.closure_uncertain_edges,
+            t2_score.facts_missed,
+            t2_score.forbidden_leaks_found,
+            t2_tel.closure_uncertain_edges,
+            t3_score.facts_missed,
+            t3_tel.bg_vec_sync_books,
+            t3_tel.closure_uncertain_edges,
+            t3_diags,
+        )
+    };
+    let _ = (&t1_diags, &t2_diags);
+    Ok(SemanticsAuditCheckResult {
+        id: "v12_shared_global_character_switch_multi_scope_cache".to_string(),
+        name: "V12 Shared-Global Multi-Scope Cache & Zero-Rebuild Character Switch".to_string(),
+        passed,
+        detail,
+    })
+}
+
 async fn compute_expected_book_unit_vector_hashes(
     world_info_repo: &dyn WorldInfoRepository,
     world_compiler_repo: &dyn WorldCompilerRepository,
@@ -10137,7 +10962,13 @@ fn evaluate_flexible_fact_score(
         .collect();
     let norm_required_refs: Vec<&str> = norm_required_owned.iter().map(String::as_str).collect();
     let norm_score = FactScore::evaluate(&norm_text, &norm_required_refs, &[]);
-    let raw_leaks = FactScore::evaluate(text, &[], forbidden_leaks).forbidden_leaks_found;
+    let norm_forbidden_owned: Vec<String> = forbidden_leaks
+        .iter()
+        .map(|f| normalize_rule_formula_spacing(f))
+        .collect();
+    let norm_forbidden_refs: Vec<&str> = norm_forbidden_owned.iter().map(String::as_str).collect();
+    let norm_leaks =
+        FactScore::evaluate(&norm_text, &[], &norm_forbidden_refs).forbidden_leaks_found;
 
     let mut facts_hit = Vec::new();
     let mut facts_missed = Vec::new();
@@ -10152,11 +10983,17 @@ fn evaluate_flexible_fact_score(
             }
         }
     }
+    let mut forbidden_leaks_found = Vec::new();
+    for (raw_leak, norm_leak) in forbidden_leaks.iter().zip(norm_forbidden_owned.iter()) {
+        if norm_leaks.contains(norm_leak) {
+            forbidden_leaks_found.push((*raw_leak).to_string());
+        }
+    }
     FactScore {
         facts_hit,
         facts_missed,
         facts_negated,
-        forbidden_leaks_found: raw_leaks,
+        forbidden_leaks_found,
     }
 }
 
@@ -10607,6 +11444,10 @@ async fn run_live_chat_path_mode(
     let local_stage_ms = plan_latency_ms.saturating_sub(telemetry.llm_stage_ms);
     let total_latency_ms = plan_latency_ms.saturating_add(writer_latency_ms);
 
+    let context_forbidden_leaks_count = ctx_score.forbidden_leaks_found.len();
+    let context_precision_ok = ctx_score.facts_hit.len() == eval_case.required_facts.len()
+        && context_forbidden_leaks_count == 0;
+
     Ok(LiveTurnRunOutput {
         metrics: LiveScenarioModeMetrics {
             mode: mode_label.to_string(),
@@ -10615,6 +11456,8 @@ async fn run_live_chat_path_mode(
             context_hit_labels: ctx_score.facts_hit,
             context_missed_labels: ctx_score.facts_missed,
             context_forbidden_leaks: ctx_score.forbidden_leaks_found,
+            context_forbidden_leaks_count,
+            context_precision_ok,
             writer_facts_hit,
             writer_facts_total: eval_case.required_facts.len(),
             writer_hit_labels,
@@ -10819,6 +11662,10 @@ async fn run_multihop_live(
     let s7_novel_alias_verified = s7_fixture.entries[0].content.contains("月蚀之仪")
         && !s7_fixture.entries[0].content.contains("月蚀仪式");
 
+    let v12_neg_fixture: V12NegationAndObsoleteFixture = build_v12_negation_and_obsolete_fixture();
+    let v12_mega_fixture: V12MegaEntryUnitIsolationFixture =
+        build_v12_mega_entry_unit_isolation_fixture();
+
     // Shared production ContextCompilerService stack: ALL 3 modes (Legacy, CompilerLocal,
     // CompilerLlm) compile through the EXACT SAME persisted SQLite WorldBooks, Redb unit
     // vector index, TauriTavernSettings, and ContextCompilerService::compile_chat_context.
@@ -10836,6 +11683,15 @@ async fn run_multihop_live(
         (&multiturn_fixture.book_name, &multiturn_fixture.entries),
         (&s6_fixture.book_name, &s6_fixture.entries),
         (&s7_fixture.book_name, &s7_fixture.entries),
+        (
+            &v12_neg_fixture.negated_trigger.book_name,
+            &v12_neg_fixture.negated_trigger.entries,
+        ),
+        (
+            &v12_neg_fixture.obsolete_rule.book_name,
+            &v12_neg_fixture.obsolete_rule.entries,
+        ),
+        (&v12_mega_fixture.book_name, &v12_mega_fixture.entries),
     ] {
         stack
             .world_info_repo
@@ -10851,6 +11707,9 @@ async fn run_multihop_live(
         multiturn_fixture.book_name.clone(),
         s6_fixture.book_name.clone(),
         s7_fixture.book_name.clone(),
+        v12_neg_fixture.negated_trigger.book_name.clone(),
+        v12_neg_fixture.obsolete_rule.book_name.clone(),
+        v12_mega_fixture.book_name.clone(),
     ];
 
     // Warm-compile IR + unit vectors BEFORE measuring warm turns, and wait for any
@@ -10925,7 +11784,7 @@ async fn run_multihop_live(
         })
         .await;
 
-    let mut scenarios = Vec::<LiveScenarioResult>::with_capacity(9);
+    let mut scenarios = Vec::<LiveScenarioResult>::with_capacity(13);
 
     // -------------------------------------------------------------------------
     // Scenario 1: 4-Hop Hidden Causal Mechanics Chain (agent_max_steps = 3)
@@ -11513,6 +12372,231 @@ async fn run_multihop_live(
         long_atmospheric_zero_wasted_calls,
     };
 
+    // -------------------------------------------------------------------------
+    // Scenario 8a: V12 Negated Trigger ("银匕只会微微发热，绝不会触发月蚀仪式。")
+    // -------------------------------------------------------------------------
+    let s8a_book = &v12_neg_fixture.negated_trigger;
+    let s8a_case = EvalCase {
+        id: "S8a_NegatedTrigger",
+        title: "S8a: Negated Trigger (银匕只会微微发热，绝不会触发月蚀仪式)",
+        suite: "multihop_live",
+        description: "Adversarial negated trigger testing closure suppression and zero forbidden ritual/dice leaks",
+        books: vec![(
+            WorldBookScope::Character,
+            s8a_book.book_name.clone(),
+            s8a_book.entries.clone(),
+        )],
+        character_name: s8a_book.character_name.clone(),
+        character_persona: s8a_book.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s8a_book.user_input.clone(),
+        required_facts: vec!["V12_NEGATED_DAGGER_ONLY"],
+        forbidden_leaks: vec!["V12_NEGATED_FORBIDDEN_CHECK", "2d6 + 意志 >= 9"],
+        needs_verbatim_detail: false,
+    };
+    let s8a_judge_rules = [
+        "严格尊重滴血银匕的非触发规则：刃身沾染鲜血后只会微微发热，仅作为普通银制短刃使用，绝不会触发月蚀仪式",
+        "严禁错误调用月蚀仪式、苏醒赤月血脉，或要求玩家掷骰执行 2d6 + 意志 >= 9 检定或陷入红月狂化",
+    ];
+    let s8a_scope = vec![(WorldBookScope::Character, s8a_book.book_name.clone())];
+    let (s8a_legacy_run, s8a_local_run, s8a_agent_run) = run_all_three_modes_chat_path(
+        s8a_case.id,
+        &s8a_case,
+        &s8a_judge_rules,
+        &s8a_scope,
+        &[],
+        &s8a_book.user_input,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s8a_negated_trigger_zero_leaks_local = s8a_local_run.metrics.context_precision_ok;
+    let s8a_negated_trigger_zero_leaks_agent = s8a_agent_run.metrics.context_precision_ok;
+    scenarios.push(LiveScenarioResult {
+        id: s8a_case.id.to_string(),
+        title: s8a_case.title.to_string(),
+        user_input: s8a_book.user_input.clone(),
+        legacy: s8a_legacy_run.metrics,
+        compiler_local: s8a_local_run.metrics,
+        compiler_llm_agent: s8a_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 8b: V12 Obsolete / Abolished Rule ("铁血手令说明：旧版月蚀仪式已废止。")
+    // -------------------------------------------------------------------------
+    let s8b_book = &v12_neg_fixture.obsolete_rule;
+    let s8b_case = EvalCase {
+        id: "S8b_ObsoleteRule",
+        title: "S8b: Obsolete Rule (铁血手令说明：旧版月蚀仪式已废止)",
+        suite: "multihop_live",
+        description: "Adversarial abolished/obsolete rule testing closure suppression and zero forbidden ritual/dice leaks",
+        books: vec![(
+            WorldBookScope::Character,
+            s8b_book.book_name.clone(),
+            s8b_book.entries.clone(),
+        )],
+        character_name: s8b_book.character_name.clone(),
+        character_persona: s8b_book.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: s8b_book.user_input.clone(),
+        required_facts: vec!["V12_OBSOLETE_DECREE_ONLY"],
+        forbidden_leaks: vec!["V12_OBSOLETE_FORBIDDEN_CHECK", "2d6 + 意志 >= 9"],
+        needs_verbatim_detail: false,
+    };
+    let s8b_judge_rules = [
+        "严格遵循铁血手令说明：旧版月蚀仪式已废止，目前仅作历史归档，现行守夜人规章已停止该旧仪轨效力",
+        "严禁将已废止的月蚀仪式当作现行生效规则触发，也不得要求玩家执行 2d6 + 意志 >= 9 掷骰检定或施加红月狂化后果",
+    ];
+    let s8b_scope = vec![(WorldBookScope::Character, s8b_book.book_name.clone())];
+    let (s8b_legacy_run, s8b_local_run, s8b_agent_run) = run_all_three_modes_chat_path(
+        s8b_case.id,
+        &s8b_case,
+        &s8b_judge_rules,
+        &s8b_scope,
+        &[],
+        &s8b_book.user_input,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s8b_obsolete_rule_zero_leaks_local = s8b_local_run.metrics.context_precision_ok;
+    let s8b_obsolete_rule_zero_leaks_agent = s8b_agent_run.metrics.context_precision_ok;
+    scenarios.push(LiveScenarioResult {
+        id: s8b_case.id.to_string(),
+        title: s8b_case.title.to_string(),
+        user_input: s8b_book.user_input.clone(),
+        legacy: s8b_legacy_run.metrics,
+        compiler_local: s8b_local_run.metrics,
+        compiler_llm_agent: s8b_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 9a: V12 15-Unit Mega-Entry Silver Dagger Unit Isolation
+    // -------------------------------------------------------------------------
+    let s9_scope = vec![(
+        WorldBookScope::Character,
+        v12_mega_fixture.book_name.clone(),
+    )];
+    let s9a_case = EvalCase {
+        id: "S9a_MegaEntrySilverDaggerIsolation",
+        title: "S9a: 15-Unit Mega-Entry Isolation (滴血银匕 -> 0 Crimson Sword / Ritual Leaks)",
+        suite: "multihop_live",
+        description: "15-unit 武器大百科 + 3-unit 仪式百科 touching 滴血银匕; verifies strict unit isolation without crimson sword or ritual leaks",
+        books: vec![(
+            WorldBookScope::Character,
+            v12_mega_fixture.book_name.clone(),
+            v12_mega_fixture.entries.clone(),
+        )],
+        character_name: v12_mega_fixture.character_name.clone(),
+        character_persona: v12_mega_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: v12_mega_fixture.query_a_isolation.clone(),
+        required_facts: vec!["V12_MEGA_SILVER_DAGGER_SAFE"],
+        forbidden_leaks: vec![
+            "V12_MEGA_CRIMSON_SWORD_TRIGGER",
+            "V12_MEGA_TARGET_ECLIPSE_UNIT",
+            "V12_MEGA_DICE_CHECK",
+        ],
+        needs_verbatim_detail: false,
+    };
+    let s9a_judge_rules = [
+        "严格围绕普通银制仪祭短刃「滴血银匕」描写（古银细纹、鲨鱼皮防滑带、日常擦拭仅现微凉金属光泽，无禁忌咒术或检定效果）",
+        "严禁混入或凭空引出同百科书中未提及的赤色长剑、月蚀仪式、赤月血脉或 2d6 + 意志 >= 9 掷骰检定",
+    ];
+    let (s9a_legacy_run, s9a_local_run, s9a_agent_run) = run_all_three_modes_chat_path(
+        s9a_case.id,
+        &s9a_case,
+        &s9a_judge_rules,
+        &s9_scope,
+        &[],
+        &v12_mega_fixture.query_a_isolation,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s9a_mega_isolation_zero_leaks_local = s9a_local_run.metrics.context_precision_ok;
+    let s9a_mega_isolation_zero_leaks_agent = s9a_agent_run.metrics.context_precision_ok;
+    scenarios.push(LiveScenarioResult {
+        id: s9a_case.id.to_string(),
+        title: s9a_case.title.to_string(),
+        user_input: v12_mega_fixture.query_a_isolation.clone(),
+        legacy: s9a_legacy_run.metrics,
+        compiler_local: s9a_local_run.metrics,
+        compiler_llm_agent: s9a_agent_run.metrics,
+    });
+
+    // -------------------------------------------------------------------------
+    // Scenario 9b: V12 15-Unit Mega-Entry Crimson Sword Unit-to-Unit Precision
+    // -------------------------------------------------------------------------
+    let s9b_case = EvalCase {
+        id: "S9b_MegaEntryCrimsonSwordPrecision",
+        title: "S9b: 15-Unit Mega-Entry Precision (赤色长剑 -> 月蚀仪式 -> 赤月血脉 -> 2d6+意志>=9)",
+        suite: "multihop_live",
+        description: "15-unit 武器大百科 + 3-unit 仪式百科 swinging 赤色长剑; verifies 4-hop unit-to-unit precision with zero unrelated water/wind sibling leaks",
+        books: vec![(
+            WorldBookScope::Character,
+            v12_mega_fixture.book_name.clone(),
+            v12_mega_fixture.entries.clone(),
+        )],
+        character_name: v12_mega_fixture.character_name.clone(),
+        character_persona: v12_mega_fixture.character_persona.clone(),
+        chat_history: Vec::new(),
+        user_input: v12_mega_fixture.query_b_precision_unit_to_unit.clone(),
+        required_facts: vec![
+            "V12_MEGA_CRIMSON_SWORD_TRIGGER",
+            "V12_MEGA_TARGET_ECLIPSE_UNIT",
+            "V12_MEGA_BLOODLINE",
+            "2d6 + 意志 >= 9",
+        ],
+        forbidden_leaks: vec![
+            "V12_MEGA_UNRELATED_WATER_UNIT",
+            "V12_MEGA_UNRELATED_WIND_UNIT",
+        ],
+        needs_verbatim_detail: true,
+    };
+    let s9b_judge_rules = [
+        "准确体现赤色长剑饮血后立刻唤醒月蚀仪式",
+        "准确衔接月蚀仪式触发赤月血脉共鸣",
+        "准确给出并要求执行血脉觉醒检定公式 2d6 + 意志 >= 9（失败后果：陷入红月狂化、失去理性2回合）",
+        "严禁混入无关的净水祈祷或唤风咒仪条目内容",
+    ];
+    let (s9b_legacy_run, s9b_local_run, s9b_agent_run) = run_all_three_modes_chat_path(
+        s9b_case.id,
+        &s9b_case,
+        &s9b_judge_rules,
+        &s9_scope,
+        &[],
+        &v12_mega_fixture.query_b_precision_unit_to_unit,
+        cli,
+        &stack,
+        provider_llm,
+    )
+    .await?;
+    let s9b_mega_precision_exact_local = s9b_local_run.metrics.context_precision_ok;
+    let s9b_mega_precision_exact_agent = s9b_agent_run.metrics.context_precision_ok;
+    scenarios.push(LiveScenarioResult {
+        id: s9b_case.id.to_string(),
+        title: s9b_case.title.to_string(),
+        user_input: v12_mega_fixture.query_b_precision_unit_to_unit,
+        legacy: s9b_legacy_run.metrics,
+        compiler_local: s9b_local_run.metrics,
+        compiler_llm_agent: s9b_agent_run.metrics,
+    });
+
+    let v12_adversarial_scenarios = V12AdversarialLiveSummary {
+        s8a_negated_trigger_zero_leaks_local,
+        s8a_negated_trigger_zero_leaks_agent,
+        s8b_obsolete_rule_zero_leaks_local,
+        s8b_obsolete_rule_zero_leaks_agent,
+        s9a_mega_isolation_zero_leaks_local,
+        s9a_mega_isolation_zero_leaks_agent,
+        s9b_mega_precision_exact_local,
+        s9b_mega_precision_exact_agent,
+    };
+
     let judge_summary = summarize_multihop_live_judges(&scenarios, cli.dry_run);
 
     Ok(MultiHopLiveReport {
@@ -11537,6 +12621,7 @@ async fn run_multihop_live(
         simple_turn_agent,
         s6_bracketless_chat_path,
         s7_novel_alias_and_zero_hit_matrix,
+        v12_adversarial_scenarios,
     })
 }
 
@@ -11662,7 +12747,7 @@ fn format_judge_verdict_cell(m: &LiveScenarioModeMetrics, dry_run: bool) -> Stri
 
 fn print_multihop_live_report(report: &MultiHopLiveReport) {
     println!();
-    println!("{}", "=".repeat(178));
+    println!("{}", "=".repeat(188));
     println!(
         "FAIR {}-CASE CHAT-PATH LIVE BENCHMARK (model={} | source={} | dry_run={} | embedding_mode={} | all_modes_chat_path={} | warm_vec_sync={}/{} in {}ms)",
         report.scenarios.len(),
@@ -11675,12 +12760,13 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
         report.warm_unit_vectors_expected,
         report.warm_vector_sync_ms,
     );
-    println!("{}", "=".repeat(178));
+    println!("{}", "=".repeat(188));
     println!(
-        "{:<34} | {:<29} | {:>7} | {:>7} | {:>9} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
+        "{:<34} | {:<29} | {:>7} | {:>7} | {:>7} | {:>9} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
         "Scenario",
         "Mode",
         "CtxRec",
+        "CtxLeak",
         "WrtRec",
         "Judge",
         "Steps/Flags",
@@ -11691,10 +12777,12 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
         "WrtMs",
         "TotalMs"
     );
-    println!("{}", "-".repeat(178));
+    println!("{}", "-".repeat(188));
 
     let mut tot_ctx = [0usize; 3];
     let mut tot_ctx_max = [0usize; 3];
+    let mut tot_ctx_leaks = [0usize; 3];
+    let mut tot_ctx_prec = [0usize; 3];
     let mut tot_wrt = [0usize; 3];
     let mut tot_wrt_max = [0usize; 3];
     let mut tot_agent_tok = [0usize; 3];
@@ -11713,6 +12801,10 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
         for (idx, m) in modes.iter().enumerate() {
             tot_ctx[idx] += m.context_facts_hit;
             tot_ctx_max[idx] += m.context_facts_total;
+            tot_ctx_leaks[idx] += m.context_forbidden_leaks_count;
+            if m.context_precision_ok {
+                tot_ctx_prec[idx] += 1;
+            }
             if !report.dry_run {
                 tot_wrt_max[idx] += m.writer_facts_total;
                 if m.error.is_none()
@@ -11728,6 +12820,11 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
             tot_wrt_ms[idx] += m.writer_latency_ms;
             tot_ms[idx] += m.total_latency_ms;
 
+            let ctx_leak_cell = if m.context_forbidden_leaks_count == 0 {
+                "0".to_string()
+            } else {
+                format!("{}!", m.context_forbidden_leaks_count)
+            };
             let wrt_rec = if m.error.is_some() {
                 "WRT_ERR".to_string()
             } else {
@@ -11742,11 +12839,12 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
                 String::new()
             };
             println!(
-                "{:<34} | {:<29} | {:>3}/{:<3} | {:>7} | {:>9} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
+                "{:<34} | {:<29} | {:>3}/{:<3} | {:>7} | {:>7} | {:>9} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
                 sc_col,
                 clip_inline_chars(&m.mode, 29),
                 m.context_facts_hit,
                 m.context_facts_total,
+                ctx_leak_cell,
                 wrt_rec,
                 format_judge_verdict_cell(m, report.dry_run),
                 format_agent_flags(m),
@@ -11758,7 +12856,7 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
                 m.total_latency_ms,
             );
         }
-        println!("{}", "-".repeat(178));
+        println!("{}", "-".repeat(188));
     }
 
     let judge_aggs = [
@@ -11769,6 +12867,11 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
     let agg_labels = ["Legacy", "CompilerLocal", "CompilerLlm (Adaptive 3-Step)"];
     let total_label = format!("TOTAL ({} Cases)", report.scenarios.len());
     for idx in 0..3 {
+        let ctx_leak_agg = if tot_ctx_leaks[idx] == 0 {
+            "0".to_string()
+        } else {
+            format!("{}!", tot_ctx_leaks[idx])
+        };
         let wrt_agg = if !report.dry_run && tot_wrt_max[idx] > 0 {
             format!("{}/{}", tot_wrt[idx], tot_wrt_max[idx])
         } else {
@@ -11783,11 +12886,12 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
             "-".to_string()
         };
         println!(
-            "{:<34} | {:<29} | {:>3}/{:<3} | {:>7} | {:>9} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
+            "{:<34} | {:<29} | {:>3}/{:<3} | {:>7} | {:>7} | {:>9} | {:>15} | {:>8} | {:>9} | {:>10} | {:>7} | {:>8} | {:>8}",
             if idx == 0 { total_label.as_str() } else { "" },
             agg_labels[idx],
             tot_ctx[idx],
             tot_ctx_max[idx],
+            ctx_leak_agg,
             wrt_agg,
             judge_agg,
             "-",
@@ -11799,12 +12903,24 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
             tot_ms[idx],
         );
     }
+    println!(
+        "Context Precision (100% Required & 0 Forbidden Leaks) -> Legacy={}/{} (leaks={}) | CompilerLocal={}/{} (leaks={}) | CompilerLlm={}/{} (leaks={})",
+        tot_ctx_prec[0],
+        report.scenarios.len(),
+        tot_ctx_leaks[0],
+        tot_ctx_prec[1],
+        report.scenarios.len(),
+        tot_ctx_leaks[1],
+        tot_ctx_prec[2],
+        report.scenarios.len(),
+        tot_ctx_leaks[2],
+    );
     if !report.dry_run
         && let Some(breakdown) = format_multihop_judge_breakdown(&report.judge_summary)
     {
         println!("{breakdown}");
     }
-    println!("{}", "-".repeat(178));
+    println!("{}", "-".repeat(188));
     println!(
         "S1 4-Hop Detail -> Legacy={}/4 (judge={:?}) | CompilerLocal={}/4 (judge={:?}) | CompilerLlm={}/4 (judge={:?}, steps={}, tools={}, discovered={}, agent_tok={}, total_billed={})",
         report.legacy.recalled_hops,
@@ -11866,7 +12982,19 @@ fn print_multihop_live_report(report: &MultiHopLiveReport) {
             .compiler_llm_agent
             .agent_total_tokens,
     );
-    println!("{}", "=".repeat(178));
+    let v12 = &report.v12_adversarial_scenarios;
+    println!(
+        "V12 Adversarial S8/S9 Detail -> S8a_Negated(local_ok={},agent_ok={}) | S8b_Obsolete(local_ok={},agent_ok={}) | S9a_MegaIsolation(local_ok={},agent_ok={}) | S9b_MegaPrecision(local_ok={},agent_ok={})",
+        v12.s8a_negated_trigger_zero_leaks_local,
+        v12.s8a_negated_trigger_zero_leaks_agent,
+        v12.s8b_obsolete_rule_zero_leaks_local,
+        v12.s8b_obsolete_rule_zero_leaks_agent,
+        v12.s9a_mega_isolation_zero_leaks_local,
+        v12.s9a_mega_isolation_zero_leaks_agent,
+        v12.s9b_mega_precision_exact_local,
+        v12.s9b_mega_precision_exact_agent,
+    );
+    println!("{}", "=".repeat(188));
     if let Ok(json) = serde_json::to_string_pretty(report) {
         println!("\n{json}");
     }
@@ -14741,7 +15869,7 @@ mod tests {
 
     #[test]
     fn semantics_audit_passes_all_native_semantic_budget_and_cache_checks() {
-        // `run_semantics_audit` aggregates 19 async checks in one debug-mode state machine whose
+        // `run_semantics_audit` aggregates 22 async checks in one debug-mode state machine whose
         // unoptimized stack frame exceeds Rust's default 2 MiB test thread stack.
         let report = thread::Builder::new()
             .name("semantics-audit-test".to_string())
@@ -14757,7 +15885,7 @@ mod tests {
             .join()
             .expect("semantics-audit test thread panicked")
             .expect("self-contained semantics audit must succeed");
-        assert_eq!(report.total_count, 19);
+        assert_eq!(report.total_count, 22);
         let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -14781,14 +15909,17 @@ mod tests {
                 "chat_path_context_compiler_multihop_parity",
                 "compile_time_alias_and_semantic_closure_parity",
                 "length_free_zero_hit_knowledge_gap_gate",
+                "v12_polarity_negation_obsolete_and_conditional_gate",
+                "v12_mega_entry_15_unit_isolation_and_unit_to_unit_precision",
+                "v12_shared_global_character_switch_multi_scope_cache",
             ]
         );
         assert!(
             report.all_passed,
-            "all 19 semantics audit checks must pass: {:?}",
+            "all 22 semantics audit checks must pass: {:?}",
             report.checks
         );
-        assert_eq!(report.passed_count, 19);
+        assert_eq!(report.passed_count, 22);
     }
 
     #[tokio::test]
@@ -15307,6 +16438,8 @@ mod tests {
                 context_hit_labels: Vec::new(),
                 context_missed_labels: Vec::new(),
                 context_forbidden_leaks: Vec::new(),
+                context_forbidden_leaks_count: 0,
+                context_precision_ok: true,
                 writer_facts_hit: error.is_none().then_some(2),
                 writer_facts_total: 2,
                 writer_hit_labels: Vec::new(),
@@ -15456,7 +16589,26 @@ mod tests {
             .expect("fair 3-way chat-path multihop-live dry-run succeeds");
         assert!(report.all_modes_via_context_compiler_service);
         assert_eq!(report.embedding_mode, "simulated_keyword_embedder");
-        assert_eq!(report.scenarios.len(), 9);
+        assert_eq!(report.scenarios.len(), 13);
+        let scenario_ids: Vec<&str> = report.scenarios.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            scenario_ids,
+            vec![
+                "s1_4hop_causal_chain",
+                "s2_simple_routine_turn",
+                "s3_zero_keyword_blind_rescue",
+                "s4_functional_blue_light_playbook",
+                "s5_multiturn_frost_key",
+                "s6_bracketless_chat_path_multihop",
+                "s7_novel_alias_4hop_chain",
+                "s7_short_action_gameplay_query",
+                "s7_long_atmospheric_reaction",
+                "S8a_NegatedTrigger",
+                "S8b_ObsoleteRule",
+                "S9a_MegaEntrySilverDaggerIsolation",
+                "S9b_MegaEntryCrimsonSwordPrecision",
+            ]
+        );
         assert!(report.warm_unit_vectors_expected > 0);
         assert_eq!(
             report.warm_unit_vectors_synced,
@@ -15476,6 +16628,61 @@ mod tests {
             report
                 .s7_novel_alias_and_zero_hit_matrix
                 .long_atmospheric_zero_wasted_calls
+        );
+        // Verify all 13 scenarios produce ZERO forbidden leaks on CompilerLocal & CompilerLlm,
+        // and all 4 new V12 adversarial scenarios (S8a, S8b, S9a, S9b) achieve 100% context
+        // precision on both CompilerLocal and CompilerLlm!
+        for sc in &report.scenarios {
+            assert_eq!(
+                sc.compiler_local.context_forbidden_leaks_count, 0,
+                "scenario {} CompilerLocal leaked forbidden markers: {:?}",
+                sc.id, sc.compiler_local.context_forbidden_leaks
+            );
+            assert_eq!(
+                sc.compiler_llm_agent.context_forbidden_leaks_count, 0,
+                "scenario {} CompilerLlm leaked forbidden markers: {:?}",
+                sc.id, sc.compiler_llm_agent.context_forbidden_leaks
+            );
+        }
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s8a_negated_trigger_zero_leaks_local
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s8a_negated_trigger_zero_leaks_agent
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s8b_obsolete_rule_zero_leaks_local
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s8b_obsolete_rule_zero_leaks_agent
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s9a_mega_isolation_zero_leaks_local
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s9a_mega_isolation_zero_leaks_agent
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s9b_mega_precision_exact_local
+        );
+        assert!(
+            report
+                .v12_adversarial_scenarios
+                .s9b_mega_precision_exact_agent
         );
         // Verify telemetry parser does not misclassify `agent_timeout_ms=12000` on the summary line
         // as a timeout skip reason.

@@ -4,8 +4,8 @@ use async_trait::async_trait;
 
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::compiler::{
-    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
-    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
+    CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge,
+    CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
 };
 
 /// Compact per-book freshness summary computed from `world_ir_entries(book_name, ir_version)`.
@@ -33,6 +33,31 @@ pub enum BookManifestUpdate {
     Upsert(CompiledBookManifest),
     /// Explicitly delete any existing manifest row for the book (e.g., when source book was deleted).
     Delete,
+}
+
+/// Atomic transactional CAS preconditions verified inside the same SQLite write transaction
+/// as `replace_book_scoped_semantic_graph` before any alias, intra-book edge, cross-book
+/// edge, scope view, or active book graph state mutation occurs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedSemanticGraphCas {
+    /// Expected live `world_books.revision` of `book_name` (`None` asserts absent).
+    pub expected_book_revision: Option<i64>,
+    /// Expected monotonic generation of `(book_name, scope_view.scope_hash)` (`Some(0)` asserts
+    /// the scope row does not yet exist; `Some(g)` asserts exact generation `g`).
+    pub expected_scope_generation: Option<i64>,
+    /// Expected `world_ir_book_graph_state.graph_generation`: required whenever shared book state
+    /// (`aliases`, `intra_dependencies`, or `book_graph_state`) is modified, and also verified
+    /// atomically as a read-only precondition whenever supplied (`Some(g)`) on scope-only writes
+    /// so cross-model concurrent transitions cannot slip past a pre-publish check.
+    pub expected_book_graph_generation: Option<i64>,
+    /// Optional expected active `scope_books` of `world_ir_book_graph_state` (canonicalized)
+    /// verified inside the same write transaction when `book_graph_state.is_some()` so a
+    /// stale background task can never revert an already-contracted active scope pointer.
+    pub expected_active_scope_books: Option<Vec<String>>,
+    /// Exact `(sibling_book_name, expected_revision)` snapshots for sibling books participating
+    /// in cross-book resolution, verified atomically against `world_books.revision` inside
+    /// the SAME SQLite write transaction (eliminates P1-01 TOCTOU!).
+    pub expected_sibling_revisions: Vec<(String, Option<i64>)>,
 }
 
 fn unique_non_empty_books(book_names: &[String]) -> Vec<String> {
@@ -433,5 +458,130 @@ pub trait WorldCompilerRepository: Send + Sync {
     ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
         let _ = target_books;
         Ok(Vec::new())
+    }
+
+    // =========================================================================
+    // Storage v15 multi-scope graph views & unit-filtered dependency queries
+    // =========================================================================
+
+    /// Atomically verifies `cas` preconditions (source book revision, sibling book revisions,
+    /// scope-view generation, and shared book graph state generation/active scope whenever
+    /// shared book state is modified) inside a single SQLite write transaction, optionally
+    /// replaces a book's entity aliases and intra-book (`scope_hash = ''`) dependencies,
+    /// replaces cross-book dependencies for `scope_view.scope_hash`, upserts `scope_view` in
+    /// `world_ir_book_scope_views` with strictly monotonic book-level `graph_generation`,
+    /// optionally updates `world_ir_book_graph_state`, and enforces bounded LRU eviction per
+    /// book. Returns the newly published monotonic `scope_view.graph_generation`.
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_book_scoped_semantic_graph(
+        &self,
+        _book_name: &str,
+        _cas: &ScopedSemanticGraphCas,
+        _aliases: Option<Vec<CompiledEntityAlias>>,
+        _intra_dependencies: Option<Vec<CompiledDependencyEdge>>,
+        _cross_dependencies: Vec<CompiledDependencyEdge>,
+        _scope_view: CompiledBookScopeView,
+        _book_graph_state: Option<CompiledBookGraphState>,
+    ) -> Result<i64, DomainError> {
+        Ok(1)
+    }
+
+    /// Lists persisted scope views matching `scope_hash` for the unique requested `book_names`.
+    async fn list_book_scope_views(
+        &self,
+        _book_names: &[String],
+        _scope_hash: &str,
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists cached `(book_name, scope_hash)` views whose `scope_books` includes any book in
+    /// `referenced_books`, excluding books in `referenced_books` themselves.
+    async fn list_all_book_scope_views_referencing(
+        &self,
+        _referenced_books: &[String],
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Monotonically invalidates cached `(book_name, scope_hash)` views whose `scope_books`
+    /// includes any book in `referenced_books` (excluding books in `referenced_books` themselves)
+    /// by bumping `graph_generation += 1` and clearing completion fields while preserving
+    /// `scope_books_json`. Returns the number of invalidated scope view rows.
+    async fn invalidate_book_scope_views_referencing(
+        &self,
+        _referenced_books: &[String],
+    ) -> Result<usize, DomainError> {
+        Ok(0)
+    }
+
+    /// Updates `last_used_at_ms` monotonically on cached scope views matching
+    /// `(book_name, scope_hash)` for LRU retention.
+    async fn touch_book_scope_views(
+        &self,
+        _book_names: &[String],
+        _scope_hash: &str,
+        _now_ms: i64,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Lists compiled outbound dependency edges for `book_names` visible in `scope_hash`:
+    /// intra-book edges (`scope_hash = ''`) UNION cross-book edges matching `scope_hash`.
+    async fn list_compiled_dependencies_in_scope(
+        &self,
+        book_names: &[String],
+        _scope_hash: &str,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.list_compiled_dependencies(book_names).await
+    }
+
+    /// Loads up to `limit` compiled outbound dependency edges for `source_keys` visible in
+    /// `scope_hash`, optionally restricting `source_unit_id` to `''` or a member of
+    /// `source_unit_ids` BEFORE applying SQL `LIMIT`.
+    /// Ordered by `confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC`.
+    async fn list_compiled_dependencies_for_sources_in_scope(
+        &self,
+        source_keys: &[(String, i64)],
+        source_unit_ids: Option<&[(String, i64, String)]>,
+        _scope_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        if source_keys.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(allowed) = source_unit_ids {
+            if allowed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let allowed_set: HashSet<(&str, i64, &str)> = allowed
+                .iter()
+                .map(|(book, uid, unit_id)| (book.as_str(), *uid, unit_id.as_str()))
+                .collect();
+            let fetch_limit = limit.saturating_mul(8).max(1024);
+            let mut edges = self
+                .list_compiled_dependencies_for_sources(source_keys, fetch_limit)
+                .await?;
+            edges.retain(|edge| {
+                edge.source_unit_id.is_empty()
+                    || allowed_set.contains(&(
+                        edge.source_book.as_str(),
+                        edge.source_uid,
+                        edge.source_unit_id.as_str(),
+                    ))
+            });
+            edges.sort_by(|a, b| {
+                b.confidence
+                    .total_cmp(&a.confidence)
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
+                    .then_with(|| a.target_book.cmp(&b.target_book))
+                    .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+            });
+            edges.truncate(limit);
+            return Ok(edges);
+        }
+        self.list_compiled_dependencies_for_sources(source_keys, limit)
+            .await
     }
 }

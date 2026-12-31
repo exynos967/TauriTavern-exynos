@@ -589,6 +589,7 @@ const REFERENCE_CUES: &[&str] = &[
     "术语",
     "索引",
     "地理志",
+    "世界志",
     "风俗",
     "法典",
     "glossary",
@@ -884,6 +885,7 @@ const HISTORICAL_LORE_NARRATION_CUES: &[&str] = &[
     "编年史",
     "年表",
     "地理志",
+    "世界志",
     "风俗",
     "history",
     "legend",
@@ -2302,12 +2304,15 @@ fn is_procedural_skill_entry(
     let is_global_directive_meta = entry.constant || (!entry.selective && entry.keys.is_empty());
     let has_selective_condition = entry.selective && !entry.secondary_keys.is_empty();
 
-    if has_explicit_declarative_lore_prefix(cleaned_comment_lower) {
-        // Explicit declarative lore entries (e.g. `[设定]:泰拉个体武器`) must not be promoted
-        // to ProceduralSkill merely because body prose happens to mention weak content cues like
-        // `"描写"` / `"文风"` or occasional in-universe constraints; only structured mechanics
-        // tables, qualified system/mechanics titles with rule signals, or high-density imperative
-        // directive blocks qualify.
+    if has_explicit_declarative_lore_prefix(cleaned_comment_lower)
+        || contains_any_cue(cleaned_comment_lower, REFERENCE_CUES)
+    {
+        // Explicit declarative lore entries (e.g. `[设定]:泰拉个体武器`) and reference
+        // encyclopedias (e.g. `武器大百科`, `仪式百科`, `怪物图鉴`, `历史辞典`, `世界志`) must
+        // not be promoted to ProceduralSkill merely because body prose happens to mention weak
+        // content cues like `"描写"` / `"文风"` or occasional in-universe constraints; only
+        // structured mechanics tables, qualified system/mechanics titles with rule signals, or
+        // high-density imperative directive blocks qualify.
         if contains_any_cue(cleaned_comment_lower, QUALIFIED_SKILL_COMMENT_CUES)
             && (mech_signals >= 1 || imp_lines >= 2 || imp_cues >= 2)
         {
@@ -3751,6 +3756,72 @@ mod tests {
             detect_entry_role_and_audience(&inline_arknights),
             (
                 EntrySemanticRole::DeclarativeEntity,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn reference_encyclopedia_with_occasional_imperatives_stays_reference_knowledge() {
+        let mut weapon_sections = Vec::with_capacity(15);
+        weapon_sections.push(
+            "### 滴血银匕\n寻常的银制仪祭短刃，日常保管时仅呈现微凉金属光泽，不附带额外效果。"
+                .to_string(),
+        );
+        for idx in 1..=13 {
+            let note = match idx {
+                3 => "工坊规定：验收重甲前必须完成内衬徽记冲压，禁止未检验成品流入市集。",
+                7 => "军械库条例指出，前线换柄修复时必须核对梣木握杆规格，严禁混用劣质软木。",
+                11 => "学院图谱提醒学徒退火时务必留意稻草黄至深蓝紫的色温变化，切勿过度加热。",
+                _ => "旧港工坊按年代记录各地锻造炉温、钢坯折叠工艺与兵刃形制演变。",
+            };
+            weapon_sections.push(format!("### 锻造纪年 {idx:02}\n{note}"));
+        }
+        weapon_sections.push(
+            "### 赤色长剑\n以陨铁与绯红秘银合铸的双手仪祭长剑，剑鞘以黑檀木与黄铜包边制成。"
+                .to_string(),
+        );
+
+        let mut weapon_encyclopedia = sample_entry("武器大百科", &weapon_sections.join("\n\n"));
+        weapon_encyclopedia.book_name = "秘仪档案".to_string();
+        assert_eq!(
+            detect_entry_role_and_audience(&weapon_encyclopedia),
+            (
+                EntrySemanticRole::ReferenceKnowledge,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+
+        let ritual_encyclopedia_body = [
+            "### 月蚀仪式\n古老银月教团失传的共鸣术式。档案官警示：在无防护圣坛之外引动该术式时必须在三息内稳住心神，切不可轻率对待。",
+            "### 净水祈祷\n港务修道院日常使用的洁净祷文，用于沉淀饮水中的泥沙并祛除咸涩气味。",
+            "### 唤风咒仪\n沿海气象行会的顺风导航祝法。行会章程规定只得在开阔海面施放，严禁在狭窄城区屋檐间滥用。",
+            "### 星象历注\n历法司每年秋季修订一次潮汐与月相对照表，供远洋商船与灯塔守望员查验。",
+        ]
+        .join("\n\n");
+        let mut ritual_encyclopedia = sample_entry("仪式百科", &ritual_encyclopedia_body);
+        ritual_encyclopedia.book_name = "秘仪档案".to_string();
+        assert_eq!(
+            detect_entry_role_and_audience(&ritual_encyclopedia),
+            (
+                EntrySemanticRole::ReferenceKnowledge,
+                EntryAudience::Foreground,
+                None
+            )
+        );
+
+        // True skill titles combining a skill cue + reference cue (e.g. `文风规范百科`) MUST stay ProceduralSkill.
+        let mut style_encyclopedia = sample_entry(
+            "文风规范百科",
+            "所有对话与旁白均采用冷峻克制的古典叙事笔法。",
+        );
+        style_encyclopedia.book_name = "秘仪档案".to_string();
+        assert_eq!(
+            detect_entry_role_and_audience(&style_encyclopedia),
+            (
+                EntrySemanticRole::ProceduralSkill,
                 EntryAudience::Foreground,
                 None
             )

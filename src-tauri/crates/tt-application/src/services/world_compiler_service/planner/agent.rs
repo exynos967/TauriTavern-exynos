@@ -265,8 +265,19 @@ pub(super) fn evaluate_local_sufficiency_gate(
         }
     }
 
-    // 5. Zero Compressed Units hiding potential multi-hop clues.
+    // 5. Zero Compressed Units hiding potential multi-hop clues (excluding units already
+    //    admitted via compile-time full-text DependencyClosure when total slate tokens fit
+    //    comfortably in budget so verbatim hydration already recovers 100% of their raw body).
+    let total_slate_tokens_for_gate: usize = state
+        .candidate_slate
+        .iter()
+        .fold(0usize, |acc, c| acc.saturating_add(c.unit.token_count));
     if non_pinned.iter().any(|cand| {
+        let covered_by_closure_verbatim = cand.has_reason(CandidateReason::DependencyClosure)
+            && total_slate_tokens_for_gate <= budget;
+        if covered_by_closure_verbatim {
+            return false;
+        }
         is_compressed_unit(&cand.unit)
             || ((is_gameplay_mechanics_unit(&cand.unit) || is_turn_contract_unit(&cand.unit))
                 && is_compressed_mechanics_unit(&cand.unit))
@@ -285,9 +296,38 @@ pub(super) fn evaluate_local_sufficiency_gate(
         .iter()
         .filter(|cand| is_style_rule_unit(&cand.unit))
         .count();
+    let has_compressed_or_partial_entry = if is_verbatim_detail_question(&query_signals.user_lower)
+    {
+        let mut selected_count_by_entry = HashMap::<EntryKey, usize>::new();
+        for cand in &non_pinned {
+            *selected_count_by_entry
+                .entry((cand.unit.book_name.clone(), cand.unit.uid))
+                .or_insert(0) += 1;
+        }
+        non_pinned.iter().any(|cand| is_compressed_unit(&cand.unit))
+            || selected_count_by_entry
+                .iter()
+                .any(|(entry_key, &selected_count)| {
+                    let total_entry_units = state
+                        .raw_units_by_entry
+                        .get(entry_key)
+                        .map(Vec::len)
+                        .unwrap_or(0)
+                        .max(
+                            state
+                                .unit_ids_by_entry
+                                .get(entry_key)
+                                .map(Vec::len)
+                                .unwrap_or(0),
+                        );
+                    total_entry_units > selected_count
+                })
+    } else {
+        false
+    };
     if non_pinned.iter().any(|cand| cand.is_sensory_skill())
         || prose_style_count >= 2
-        || is_verbatim_detail_question(&query_signals.user_lower)
+        || has_compressed_or_partial_entry
     {
         return LocalSufficiencyDecision::InvokeAgent;
     }
@@ -819,10 +859,18 @@ fn has_unresolved_cross_reference_clues(state: &IndexedRetrievalState) -> bool {
         .iter()
         .map(|c| (c.unit.book_name.as_str(), c.unit.uid))
         .collect();
+    let loaded_unit_ids: HashSet<&str> = state
+        .candidate_slate
+        .iter()
+        .map(|c| c.unit.unit_id.as_str())
+        .collect();
     let loaded_alias_norms: HashSet<&str> = state
         .compiled_aliases
         .iter()
-        .filter(|alias| loaded_entry_keys.contains(&(alias.book_name.as_str(), alias.uid)))
+        .filter(|alias| {
+            loaded_entry_keys.contains(&(alias.book_name.as_str(), alias.uid))
+                && (alias.unit_id.is_empty() || loaded_unit_ids.contains(alias.unit_id.as_str()))
+        })
         .map(|alias| alias.alias_norm.as_str())
         .filter(|norm| !norm.is_empty())
         .collect();
@@ -1045,6 +1093,22 @@ fn is_cross_ref_term_covered(
         .get(&(source_key, term_norm.to_string()))
         && loaded_entry_keys.contains(&(target_key.0.as_str(), target_key.1))
     {
+        return true;
+    }
+
+    // 1b. Mention explicitly suppressed by a compiled Negated / DeprecatedOrSuperseded /
+    //     Supersedes edge on this source unit (or entry-level).
+    if state.suppressed_closure_mentions.contains(&(
+        source_cand.unit.book_name.clone(),
+        source_cand.unit.uid,
+        source_cand.unit.unit_id.clone(),
+        term_norm.to_string(),
+    )) || state.suppressed_closure_mentions.contains(&(
+        source_cand.unit.book_name.clone(),
+        source_cand.unit.uid,
+        String::new(),
+        term_norm.to_string(),
+    )) {
         return true;
     }
 
@@ -1284,7 +1348,10 @@ fn is_uncertain_hint_eligible(
     state: &IndexedRetrievalState,
     sensory_manifest_books: &HashSet<String>,
 ) -> bool {
-    if !hint.edge.confidence.is_finite() {
+    if !hint.edge.confidence.is_finite()
+        || !hint.edge.activation_confidence.is_finite()
+        || hint.edge.is_suppressed_in_closure()
+    {
         return false;
     }
     let target_key = (hint.edge.target_book.clone(), hint.edge.target_uid);
@@ -1337,8 +1404,14 @@ pub(super) fn format_uncertain_dependency_hints(state: &IndexedRetrievalState) -
         b.edge
             .confidence
             .total_cmp(&a.edge.confidence)
+            .then_with(|| {
+                b.edge
+                    .activation_confidence
+                    .total_cmp(&a.edge.activation_confidence)
+            })
             .then_with(|| a.edge.target_book.cmp(&b.edge.target_book))
             .then_with(|| a.edge.target_uid.cmp(&b.edge.target_uid))
+            .then_with(|| a.edge.target_unit_id.cmp(&b.edge.target_unit_id))
             .then_with(|| a.edge.matched_mention.cmp(&b.edge.matched_mention))
             .then_with(|| a.reason.cmp(b.reason))
     });
@@ -1347,7 +1420,7 @@ pub(super) fn format_uncertain_dependency_hints(state: &IndexedRetrievalState) -
         + UNCERTAIN_HINTS_NOTE.chars().count()
         + UNCERTAIN_HINTS_CLOSE_TAG.chars().count();
     let mut current_chars = base_overhead;
-    let mut seen_dedup = HashSet::<(&str, i64, String)>::new();
+    let mut seen_dedup = HashSet::<(&str, i64, &str, String)>::new();
     let mut lines = String::new();
     let mut included = 0usize;
 
@@ -1359,6 +1432,7 @@ pub(super) fn format_uncertain_dependency_hints(state: &IndexedRetrievalState) -
         if !seen_dedup.insert((
             hint.edge.target_book.as_str(),
             hint.edge.target_uid,
+            hint.edge.target_unit_id.as_str(),
             mention_key,
         )) {
             continue;
@@ -1377,11 +1451,25 @@ pub(super) fn format_uncertain_dependency_hints(state: &IndexedRetrievalState) -
                 cleaned
             }
         };
+        let target_unit = sanitize_hint_field(&hint.edge.target_unit_id, 48);
+        let target_unit_part = if target_unit.is_empty() {
+            String::new()
+        } else {
+            format!(" | target_unit_id={target_unit}")
+        };
+        let condition = sanitize_hint_field(&hint.edge.activation_condition, 36);
+        let condition_part = if condition.is_empty() {
+            String::new()
+        } else {
+            format!(" | condition=\"{condition}\"")
+        };
         let line = format!(
-            "- mention=\"{mention}\" -> {book}#{} ({title}) | rel={} | conf={:.2} | reason={}\n",
+            "- mention=\"{mention}\" -> {book}#{} ({title}) | rel={} | polarity={} | entity_conf={:.2} | act_conf={:.2}{target_unit_part}{condition_part} | reason={}\n",
             hint.edge.target_uid,
             hint.edge.relation.as_str(),
+            hint.edge.polarity.as_str(),
             hint.edge.confidence.clamp(0.0, 1.0),
+            hint.edge.activation_confidence.clamp(0.0, 1.0),
             hint.reason,
         );
         let line_chars = line.chars().count();

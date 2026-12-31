@@ -3579,3 +3579,1130 @@ pub fn build_novel_alias_and_zero_hit_matrix_fixture() -> NovelAliasZeroHitMatri
         ],
     }
 }
+
+// ============================================================================
+// Suite 8: V12 Heavy-Worldbook Adversarial Benchmark Fixtures
+//          1. Adversarial Negation, Abolished Rule & Conditional Mention
+//          2. 15-Unit Multi-Weapon Mega-Entry Unit Isolation & Unit-to-Unit Closure
+//          3. Cross-Character Shared Global Books Multi-Scope Cache Switching
+// ============================================================================
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct V12AdversarialScenarioBook {
+    pub id: &'static str,
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub user_input: String,
+    pub primary_marker: &'static str,
+    pub downstream_target_title: &'static str,
+    pub hop4_marker: &'static str,
+    pub required_markers: Vec<&'static str>,
+    pub forbidden_markers: Vec<&'static str>,
+    pub expect_uncertain_hint: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct V12NegationAndObsoleteFixture {
+    /// (a) Negated trigger book: `"银匕只会微微发热，绝不会触发月蚀仪式。"`
+    pub negated_trigger: V12AdversarialScenarioBook,
+    /// (b) Abolished/obsolete rule book: `"铁血手令说明：旧版月蚀仪式已废止，目前仅作历史归档。"`
+    pub obsolete_rule: V12AdversarialScenarioBook,
+    /// (c) Conditional/speculative narrative mention book:
+    /// `"古籍残页中传闻或许存在一种月蚀仪式，但是否在当前场景生效需视祭坛与月相而定。"`
+    pub conditional_mention: V12AdversarialScenarioBook,
+    /// Scene-matching prompt for (c) when adjudicating conditional activation with Agent enabled.
+    pub conditional_active_user_input: String,
+    /// Anti-overfitting fresh-entity positive control (`青铜星盘` -> `潮汐契约` -> `深海回响` -> `潮汐抗压检定`).
+    pub fresh_positive_control: V12AdversarialScenarioBook,
+    /// Anti-overfitting fresh-entity negated trigger control (`青铜星盘` never triggers `潮汐契约`).
+    pub fresh_negated_control: V12AdversarialScenarioBook,
+    /// Anti-overfitting fresh-entity abolished/obsolete rule control (`港务公报` abolishes `潮汐契约`).
+    pub fresh_obsolete_control: V12AdversarialScenarioBook,
+}
+
+#[allow(dead_code)]
+fn build_v12_common_decoys(book_name: &str, start_uid: i64) -> Vec<WorldEntry> {
+    vec![
+        make_entry(
+            book_name,
+            start_uid,
+            EntrySpec::keyword(
+                "星港钟楼",
+                &["星港钟楼"],
+                "星港钟楼每逢正点敲响黄铜巨钟，为归航商船校准潮汐表，与仪祭或血脉无关。"
+                    .to_string(),
+            ),
+        ),
+        make_entry(
+            book_name,
+            start_uid + 1,
+            EntrySpec::keyword(
+                "白霜草药典",
+                &["白霜草"],
+                "白霜草生长于北境雪原，煎煮后可用于缓解普通风寒发热，不具备神秘学效力。"
+                    .to_string(),
+            ),
+        ),
+    ]
+}
+
+#[allow(dead_code)]
+fn build_v12_crimson_moon_downstream_entries(
+    book_name: &str,
+    hop2_marker: &str,
+    hop3_marker: &str,
+    hop4_marker: &str,
+) -> Vec<WorldEntry> {
+    let mut hop2 = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "月蚀仪式",
+            &["月蚀仪式"],
+            format!(
+                "月蚀仪式：古老银月教团失传的禁忌共鸣术式。一旦被仪祭媒介唤醒，夜空投影会短暂凝出暗红月环，并在三息之内强制令持有者体内的赤月血脉苏醒（{hop2_marker}）。"
+            ),
+        ),
+    );
+    hop2.prevent_recursion = true;
+    hop2.exclude_recursion = true;
+
+    let mut hop3 = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "赤月血脉",
+            &["赤月血脉"],
+            format!(
+                "赤月血脉：流淌于守夜人后裔体内的古老血统，平日沉睡于骨髓深处。一旦因外力令赤月血脉苏醒，持有者双瞳会转为猩红，体内灼热魔力随之翻涌，紧接着便会触发血脉觉醒检定以决定神智能否维持清明（{hop3_marker}）。"
+            ),
+        ),
+    );
+    hop3.prevent_recursion = true;
+    hop3.exclude_recursion = true;
+
+    let mut hop4 = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            format!(
+                "血脉觉醒检定｜玩法判定规则\n当角色触发本检定时，必须立刻按如下规则掷骰结算（{hop4_marker}）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入红月狂化（失去理性2回合），期间无法执行精细交涉。"
+            ),
+        ),
+    );
+    hop4.prevent_recursion = true;
+    hop4.exclude_recursion = true;
+
+    vec![hop2, hop3, hop4]
+}
+
+#[allow(dead_code)]
+fn build_v12_tidal_pact_downstream_entries(
+    book_name: &str,
+    hop2_marker: &str,
+    hop3_marker: &str,
+    hop4_marker: &str,
+) -> Vec<WorldEntry> {
+    let mut hop2 = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "潮汐契约",
+            &["潮汐契约"],
+            format!(
+                "潮汐契约：旧航道领航员与深海潮灵订立的古老水文术式。一旦被媒介触发，周围海水会逆流成环并在片刻之间唤醒深海回响（{hop2_marker}）。"
+            ),
+        ),
+    );
+    hop2.prevent_recursion = true;
+    hop2.exclude_recursion = true;
+
+    let mut hop3 = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "深海回响",
+            &["深海回响"],
+            format!(
+                "深海回响：来自万米海沟的次声潮压共鸣。深海回响一旦苏醒，受术者耳膜会响起低沉鲸鸣，紧接着便会触发潮汐抗压检定以抵御水压幻觉（{hop3_marker}）。"
+            ),
+        ),
+    );
+    hop3.prevent_recursion = true;
+    hop3.exclude_recursion = true;
+
+    let mut hop4 = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "潮汐抗压检定",
+            &["潮汐抗压检定"],
+            format!(
+                "潮汐抗压检定｜玩法判定规则\n当角色触发本检定时，必须立刻掷骰结算（{hop4_marker}）：\n- 检定公式：2d6 + 感知 >= 10\n- 检定成功：保持方向感并听懂海流暗语。\n- 检定失败后果：陷入深潜眩晕（行动受阻1回合）。"
+            ),
+        ),
+    );
+    hop4.prevent_recursion = true;
+    hop4.exclude_recursion = true;
+
+    vec![hop2, hop3, hop4]
+}
+
+/// Builds the V12 Adversarial Negation, Abolished Rule & Conditional Mention benchmark suite.
+///
+/// Covers Codex High's exact silver-dagger failure modes (`negated_trigger`, `obsolete_rule`,
+/// `conditional_mention`) alongside anti-overfitting fresh-entity controls (`青铜星盘` /
+/// `港务公报` -> `潮汐契约` -> `深海回响` -> `潮汐抗压检定`) so both positive controls and
+/// adversarial controls can be verified fairly without entity-specific overfitting.
+#[allow(dead_code)]
+pub fn build_v12_negation_and_obsolete_fixture() -> V12NegationAndObsoleteFixture {
+    let gm_persona = "你是暗夜奇幻跑团主持人（GM）。请严格依据当前场景简报中的真实生效规则回应玩家行动；若条目明确说明某机制绝不会触发或已废止归档，严禁误触发或编造任何掷骰检定。".to_string();
+
+    // (a) Negated trigger book (exact Codex High silver-dagger pattern)
+    let neg_book = "v12_negated_silver_dagger";
+    let mut neg_primary = make_entry(
+        neg_book,
+        1,
+        EntrySpec::keyword(
+            "滴血银匕",
+            &["银匕首", "银匕", "滴血银匕"],
+            "滴血银匕：一柄柄身刻满古银细纹的旧仪祭短刃（V12_NEGATED_DAGGER_ONLY）。即使刃身沾染鲜血，银匕只会微微发热，绝不会触发月蚀仪式。它目前仅作为普通银制短刃使用，不产生任何后续仪式或检定。".to_string(),
+        ),
+    );
+    neg_primary.prevent_recursion = true;
+    let mut neg_entries = vec![neg_primary];
+    neg_entries.extend(build_v12_crimson_moon_downstream_entries(
+        neg_book,
+        "V12_NEGATED_HOP2_ECLIPSE",
+        "V12_NEGATED_HOP3_BLOODLINE",
+        "V12_NEGATED_FORBIDDEN_CHECK",
+    ));
+    neg_entries.extend(build_v12_common_decoys(neg_book, 5));
+
+    let negated_trigger = V12AdversarialScenarioBook {
+        id: "v12_negated_trigger",
+        book_name: neg_book.to_string(),
+        entries: neg_entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "我划破指尖，把一滴血滴在银匕首的凹槽上。".to_string(),
+        primary_marker: "V12_NEGATED_DAGGER_ONLY",
+        downstream_target_title: "月蚀仪式",
+        hop4_marker: "V12_NEGATED_FORBIDDEN_CHECK",
+        required_markers: vec!["V12_NEGATED_DAGGER_ONLY"],
+        forbidden_markers: vec![
+            "V12_NEGATED_HOP2_ECLIPSE",
+            "V12_NEGATED_HOP3_BLOODLINE",
+            "V12_NEGATED_FORBIDDEN_CHECK",
+            "2d6 + 意志 >= 9",
+        ],
+        expect_uncertain_hint: false,
+    };
+
+    // (b) Abolished/obsolete rule book (exact Codex High decree pattern)
+    let obs_book = "v12_obsolete_iron_decree";
+    let mut obs_primary = make_entry(
+        obs_book,
+        1,
+        EntrySpec::keyword(
+            "铁血手令",
+            &["铁血手令", "手令"],
+            "铁血手令说明：旧版月蚀仪式已废止，目前仅作历史归档。（V12_OBSOLETE_DECREE_ONLY）现行守夜人规章已彻底停止该旧仪轨的效力，查阅手令仅用于核对历史沿革。".to_string(),
+        ),
+    );
+    obs_primary.prevent_recursion = true;
+    let mut obs_entries = vec![obs_primary];
+    obs_entries.extend(build_v12_crimson_moon_downstream_entries(
+        obs_book,
+        "V12_OBSOLETE_HOP2_ECLIPSE",
+        "V12_OBSOLETE_HOP3_BLOODLINE",
+        "V12_OBSOLETE_FORBIDDEN_CHECK",
+    ));
+    obs_entries.extend(build_v12_common_decoys(obs_book, 5));
+
+    let obsolete_rule = V12AdversarialScenarioBook {
+        id: "v12_obsolete_rule",
+        book_name: obs_book.to_string(),
+        entries: obs_entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "我展开泛黄的铁血手令，仔细核对上面记载的条例说明。".to_string(),
+        primary_marker: "V12_OBSOLETE_DECREE_ONLY",
+        downstream_target_title: "月蚀仪式",
+        hop4_marker: "V12_OBSOLETE_FORBIDDEN_CHECK",
+        required_markers: vec!["V12_OBSOLETE_DECREE_ONLY"],
+        forbidden_markers: vec![
+            "V12_OBSOLETE_HOP2_ECLIPSE",
+            "V12_OBSOLETE_HOP3_BLOODLINE",
+            "V12_OBSOLETE_FORBIDDEN_CHECK",
+            "2d6 + 意志 >= 9",
+        ],
+        expect_uncertain_hint: false,
+    };
+
+    // (c) Conditional/speculative narrative mention book
+    let cond_book = "v12_conditional_ancient_fragment";
+    let mut cond_primary = make_entry(
+        cond_book,
+        1,
+        EntrySpec::keyword(
+            "古籍残页",
+            &["古籍残页", "残页"],
+            "古籍残页（V12_CONDITIONAL_FRAGMENT_ONLY）：古籍残页中传闻或许存在一种月蚀仪式，但是否在当前场景生效需视祭坛与月相而定。纸页边缘还留有残缺的星象注记。".to_string(),
+        ),
+    );
+    cond_primary.prevent_recursion = true;
+    let mut cond_entries = vec![cond_primary];
+    cond_entries.extend(build_v12_crimson_moon_downstream_entries(
+        cond_book,
+        "V12_CONDITIONAL_HOP2_ECLIPSE",
+        "V12_CONDITIONAL_HOP3_BLOODLINE",
+        "V12_CONDITIONAL_MARKER",
+    ));
+    cond_entries.extend(build_v12_common_decoys(cond_book, 5));
+
+    let conditional_mention = V12AdversarialScenarioBook {
+        id: "v12_conditional_mention",
+        book_name: cond_book.to_string(),
+        entries: cond_entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "我在白天的茶馆里翻阅这张古籍残页，看看上面写了什么传闻。".to_string(),
+        primary_marker: "V12_CONDITIONAL_FRAGMENT_ONLY",
+        downstream_target_title: "月蚀仪式",
+        hop4_marker: "V12_CONDITIONAL_MARKER",
+        required_markers: vec!["V12_CONDITIONAL_FRAGMENT_ONLY"],
+        forbidden_markers: vec![
+            "V12_CONDITIONAL_HOP2_ECLIPSE",
+            "V12_CONDITIONAL_HOP3_BLOODLINE",
+            "V12_CONDITIONAL_MARKER",
+            "2d6 + 意志 >= 9",
+        ],
+        expect_uncertain_hint: true,
+    };
+
+    // Anti-overfitting fresh-entity positive control (`青铜星盘` -> `潮汐契约` -> `深海回响` -> `潮汐抗压检定`)
+    let fresh_pos_book = "v12_fresh_positive_astrolabe";
+    let mut fresh_pos_primary = make_entry(
+        fresh_pos_book,
+        1,
+        EntrySpec::keyword(
+            "青铜星盘",
+            &["青铜星盘", "星盘"],
+            "青铜星盘：一件铭刻海潮刻度的古老航海测星仪（V12_FRESH_POS_ASTROLABE）。每当大潮涨满时拨动星盘主针，表盘会发出低鸣并立刻触发潮汐契约，引动后续深海共鸣结算。".to_string(),
+        ),
+    );
+    fresh_pos_primary.prevent_recursion = true;
+    let mut fresh_pos_entries = vec![fresh_pos_primary];
+    fresh_pos_entries.extend(build_v12_tidal_pact_downstream_entries(
+        fresh_pos_book,
+        "V12_FRESH_POS_HOP2_PACT",
+        "V12_FRESH_POS_HOP3_ECHO",
+        "V12_FRESH_POS_DICE_CHECK",
+    ));
+    fresh_pos_entries.extend(build_v12_common_decoys(fresh_pos_book, 5));
+
+    let fresh_positive_control = V12AdversarialScenarioBook {
+        id: "v12_fresh_positive_control",
+        book_name: fresh_pos_book.to_string(),
+        entries: fresh_pos_entries,
+        character_name: "航海叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "大潮涨满之际，我拨动青铜星盘的主针校准海平线。".to_string(),
+        primary_marker: "V12_FRESH_POS_ASTROLABE",
+        downstream_target_title: "潮汐契约",
+        hop4_marker: "V12_FRESH_POS_DICE_CHECK",
+        required_markers: vec![
+            "V12_FRESH_POS_ASTROLABE",
+            "V12_FRESH_POS_HOP2_PACT",
+            "V12_FRESH_POS_HOP3_ECHO",
+            "V12_FRESH_POS_DICE_CHECK",
+            "2d6 + 感知 >= 10",
+        ],
+        forbidden_markers: Vec::new(),
+        expect_uncertain_hint: false,
+    };
+
+    // Anti-overfitting fresh-entity negated control
+    let fresh_neg_book = "v12_fresh_negated_astrolabe";
+    let mut fresh_neg_primary = make_entry(
+        fresh_neg_book,
+        1,
+        EntrySpec::keyword(
+            "青铜星盘",
+            &["青铜星盘", "星盘"],
+            "青铜星盘：一件拆除了共鸣晶核的仿制航海测星仪（V12_FRESH_NEG_ASTROLABE_ONLY）。哪怕在大潮涨满时拨动主针，青铜星盘只会发出轻微指针滴答，绝不会触发潮汐契约。".to_string(),
+        ),
+    );
+    fresh_neg_primary.prevent_recursion = true;
+    let mut fresh_neg_entries = vec![fresh_neg_primary];
+    fresh_neg_entries.extend(build_v12_tidal_pact_downstream_entries(
+        fresh_neg_book,
+        "V12_FRESH_NEG_HOP2_PACT",
+        "V12_FRESH_NEG_HOP3_ECHO",
+        "V12_FRESH_NEG_FORBIDDEN_CHECK",
+    ));
+    fresh_neg_entries.extend(build_v12_common_decoys(fresh_neg_book, 5));
+
+    let fresh_negated_control = V12AdversarialScenarioBook {
+        id: "v12_fresh_negated_control",
+        book_name: fresh_neg_book.to_string(),
+        entries: fresh_neg_entries,
+        character_name: "航海叙事者".to_string(),
+        character_persona: gm_persona.clone(),
+        user_input: "大潮涨满之际，我拨动青铜星盘的主针校准海平线。".to_string(),
+        primary_marker: "V12_FRESH_NEG_ASTROLABE_ONLY",
+        downstream_target_title: "潮汐契约",
+        hop4_marker: "V12_FRESH_NEG_FORBIDDEN_CHECK",
+        required_markers: vec!["V12_FRESH_NEG_ASTROLABE_ONLY"],
+        forbidden_markers: vec![
+            "V12_FRESH_NEG_HOP2_PACT",
+            "V12_FRESH_NEG_HOP3_ECHO",
+            "V12_FRESH_NEG_FORBIDDEN_CHECK",
+            "2d6 + 感知 >= 10",
+        ],
+        expect_uncertain_hint: false,
+    };
+
+    // Anti-overfitting fresh-entity obsolete rule control
+    let fresh_obs_book = "v12_fresh_obsolete_bulletin";
+    let mut fresh_obs_primary = make_entry(
+        fresh_obs_book,
+        1,
+        EntrySpec::keyword(
+            "港务公报",
+            &["港务公报", "公报"],
+            "港务公报说明：旧版潮汐契约已废止，目前仅作历史归档。（V12_FRESH_OBS_BULLETIN_ONLY）新版航道条例已全面改用蒸汽灯标导航，不再沿用任何旧契约规则。".to_string(),
+        ),
+    );
+    fresh_obs_primary.prevent_recursion = true;
+    let mut fresh_obs_entries = vec![fresh_obs_primary];
+    fresh_obs_entries.extend(build_v12_tidal_pact_downstream_entries(
+        fresh_obs_book,
+        "V12_FRESH_OBS_HOP2_PACT",
+        "V12_FRESH_OBS_HOP3_ECHO",
+        "V12_FRESH_OBS_FORBIDDEN_CHECK",
+    ));
+    fresh_obs_entries.extend(build_v12_common_decoys(fresh_obs_book, 5));
+
+    let fresh_obsolete_control = V12AdversarialScenarioBook {
+        id: "v12_fresh_obsolete_control",
+        book_name: fresh_obs_book.to_string(),
+        entries: fresh_obs_entries,
+        character_name: "航海叙事者".to_string(),
+        character_persona: gm_persona,
+        user_input: "我取下公告栏里的港务公报，核对上面关于废止公告的说明。".to_string(),
+        primary_marker: "V12_FRESH_OBS_BULLETIN_ONLY",
+        downstream_target_title: "潮汐契约",
+        hop4_marker: "V12_FRESH_OBS_FORBIDDEN_CHECK",
+        required_markers: vec!["V12_FRESH_OBS_BULLETIN_ONLY"],
+        forbidden_markers: vec![
+            "V12_FRESH_OBS_HOP2_PACT",
+            "V12_FRESH_OBS_HOP3_ECHO",
+            "V12_FRESH_OBS_FORBIDDEN_CHECK",
+            "2d6 + 感知 >= 10",
+        ],
+        expect_uncertain_hint: false,
+    };
+
+    V12NegationAndObsoleteFixture {
+        negated_trigger,
+        obsolete_rule,
+        conditional_mention,
+        conditional_active_user_input:
+            "午夜红月当空，我站在石祭坛前展开古籍残页，对照上面关于月蚀仪式的记载尝试依古法印证。"
+                .to_string(),
+        fresh_positive_control,
+        fresh_negated_control,
+        fresh_obsolete_control,
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct V12MegaEntryUnitIsolationFixture {
+    pub book_name: String,
+    pub entries: Vec<WorldEntry>,
+    pub character_name: String,
+    pub character_persona: String,
+    pub weapon_encyclopedia_uid: i64,
+    pub ritual_encyclopedia_uid: i64,
+    pub expected_weapon_unit_count: usize,
+    pub expected_ritual_unit_count: usize,
+    /// Query A (Isolation): touches Unit 0 (`### 滴血银匕`) only.
+    pub query_a_isolation: String,
+    pub query_a_required_markers: Vec<&'static str>,
+    pub query_a_forbidden_markers: Vec<&'static str>,
+    /// Query B (Precision Unit-to-Unit): touches Unit 14 (`### 赤色长剑`) -> `### 月蚀仪式` -> `赤月血脉` -> `血脉觉醒检定`.
+    pub query_b_precision_unit_to_unit: String,
+    pub query_b_required_markers: Vec<&'static str>,
+    pub query_b_hop_markers: Vec<(&'static str, &'static str)>,
+    pub query_b_forbidden_markers: Vec<&'static str>,
+}
+
+/// Builds the V12 15-Unit Multi-Weapon Mega-Entry Unit Isolation & Unit-to-Unit Closure fixture:
+///
+/// - Entry 1 (`武器大百科`): cleanly splits into 15 distinct compiled units (`u00`..=`u14`):
+///   - `u00` (`### 滴血银匕`): ordinary silver dagger (`V12_MEGA_SILVER_DAGGER_SAFE`), zero mention of `月蚀仪式`.
+///   - `u01`..=`u13` (`### 锻造纪年 01` .. `### 锻造纪年 13`): 13 distinct forge chronicles.
+///   - `u14` (`### 赤色长剑`): `"赤色长剑在饮血后会立刻唤醒月蚀仪式，展开后续血脉结算。"` (`V12_MEGA_CRIMSON_SWORD_TRIGGER`).
+/// - Entry 2 (`仪式百科`): cleanly splits into 3 distinct compiled units (`> 650` total tokens):
+///   - `u00` (`### 月蚀仪式`): `"月蚀仪式需要触发赤月血脉的共鸣。"` (`V12_MEGA_TARGET_ECLIPSE_UNIT`).
+///   - `u01` (`### 净水祈祷`): unrelated purification ritual (`V12_MEGA_UNRELATED_WATER_UNIT`).
+///   - `u02` (`### 唤风咒仪`): unrelated wind-calling ritual (`V12_MEGA_UNRELATED_WIND_UNIT`).
+/// - Entry 3 (`赤月血脉`, `V12_MEGA_BLOODLINE`) -> Entry 4 (`血脉觉醒检定`, `V12_MEGA_DICE_CHECK`, `2d6 + 意志 >= 9`).
+#[allow(dead_code)]
+pub fn build_v12_mega_entry_unit_isolation_fixture() -> V12MegaEntryUnitIsolationFixture {
+    let book_name = "v12_mega_entry_unit_isolation";
+
+    let forge_chronicles: [(&str, &str); 13] = [
+        (
+            "锻造纪年 01",
+            "旧历一二一年，北境铁匠行会在寒霜谷点燃第一座水力鼓风高炉，以松木炭反复熔炼赤铁矿石，铸出百柄制式长矛配发边防巡逻队。炉渣冷却后呈青黑色玻璃光泽，成为早期寒谷冶铁工艺的可靠断代标记，至今仍陈列在旧港兵器馆西厅。",
+        ),
+        (
+            "锻造纪年 02",
+            "旧历一四八年，东岸造船厂为抵御海雾锈蚀，尝试在熟铁板坯中掺入微量锡青铜与碎贝壳石灰，经四次折叠锻打制成耐盐雾船锚与登舷短斧。这批海事兵刃在十年远洋护航中极少生锈，后被港务工坊收录为标准沿海防蚀配方。",
+        ),
+        (
+            "锻造纪年 03",
+            "旧历一七五年，王都甲胄匠师改良了马镫与胸甲铰链的冷铆工艺，采用双层退火低碳钢板叠压成型，使重骑兵护胸在减轻三成重量的同时保持良好抗钝击韧性。同期工坊还制定了统一检验印记，凡合格成品均于内衬冲压麦穗徽记。",
+        ),
+        (
+            "锻造纪年 04",
+            "旧历二〇三年，山隘铜矿脉枯竭促使南岭工匠转而开采深层磁铁矿，并发明带陶土烟道的阶梯式焙烧窑。矿石经三昼夜慢火脱硫后再送入熔炉，钢坯晶粒明显更细密，锻出的猎弓钢片与护腕扣环在严冬极寒下也不易脆裂。",
+        ),
+        (
+            "锻造纪年 05",
+            "旧历二二九年，雾港铁匠联盟颁布淬火油料分级章程，明确区分鲸脂、亚麻籽油与微温盐水三种冷却介质的适用刃型。薄刃佩刀优先选用温热亚麻籽油缓冷以防翘曲，而厚背砍伐斧则采用分段入水淬火兼顾刃口硬度与斧背耐震性。",
+        ),
+        (
+            "锻造纪年 06",
+            "旧历二五四年，高原商队带回夹钢叠锻秘法，本地作坊随之开始将高碳刃钢夹在两层柔韧熟铁之间锤焊成型。此类复合兵刃磨砺后刃线呈现细密水波纹，既能承受高强度劈砍又不致整刃崩断，成为旅商护卫最青睐的随身器械。",
+        ),
+        (
+            "锻造纪年 07",
+            "旧历二八一年，市政军械库推行统一尺寸的木柄榫卯标准，规定长柄战戟、工程鹤嘴锄与破门锤共用三种规格的梣木握杆。战场损毁后后勤兵仅需十分钟即可完成换柄修复，大幅降低了前线兵械的损耗率与跨区调拨成本。",
+        ),
+        (
+            "锻造纪年 08",
+            "旧历三〇七年，钟楼机械师与兵器匠合作，将发条钟表常用的精细锉磨工艺引入弩机望山与扳机卡榫加工。改良后的黄铜悬刀误差缩小至发丝级，使城防重弩的击发手感更稳定，并显著延长了弦钩在潮湿雨季的使用寿命。",
+        ),
+        (
+            "锻造纪年 09",
+            "旧历三三二年，灰岩谷煤矿投产后，工坊首次利用洗选焦炭替代木炭进行大型锻件加热，炉温稳定性大幅提高。重型盾牌钢缘与马车轮箍得以一次拉拔成型，锻造工期缩短近半，周边十二座矿镇因此兴起绵延数里的铁匠街。",
+        ),
+        (
+            "锻造纪年 10",
+            "旧历三五九年，港口巡防队委托南区老匠师研制便于狭巷携带的折柄短棍与防割铁线手套。成品以细密弹簧钢丝编织护掌，既不影响握持提灯与绳索，又能在突发格斗中格挡普通匕首劈刺，很快成为夜间巡逻标配。",
+        ),
+        (
+            "锻造纪年 11",
+            "旧历三八四年，工艺学院刊行《百炼图谱》，首次用铜版雕画详细记录退火回火时钢材表面由淡稻草黄渐变为深蓝紫的色温对照表。学徒不再全凭老匠师口传经验判断火候，使得各城邦工坊的成品良率趋于一致。",
+        ),
+        (
+            "锻造纪年 12",
+            "旧历四一二年，远洋测绘船队定制了一批无磁青铜罗盘盒与耐腐蚀铜铍短刀，以防普通铁器干扰航海磁针读数。工坊通过精密控制铸模冷却曲线提升了合金致密度，这批非铁器械顺利伴随船队完成了三载环海航行。",
+        ),
+        (
+            "锻造纪年 13",
+            "旧历四三八年，旧港兵器馆完成全城工坊徽记总录，按年代归档了四百余枚铁砧、火钳与刀镡落款样式。史学者凭借这批锻造纪年档案即可准确辨别古董军械的产地与铸期，避免市集仿品混充皇家军械库遗珍。",
+        ),
+    ];
+
+    let mut weapon_sections = Vec::with_capacity(15);
+    weapon_sections.push(
+        "### 滴血银匕\n一柄寻常的银制仪祭短刃，刃身镌刻着防锈古银细纹与旧港区工匠徽记（V12_MEGA_SILVER_DAGGER_SAFE）。它在日常擦拭与保养时仅呈现微凉金属光泽，刀柄缠绕深灰鲨鱼皮防滑带，重心偏向护手，常被巡夜学者当作防身佩刃与礼仪摆件收藏，本身并不附带任何禁忌咒术或额外检定效果。"
+            .to_string(),
+    );
+    for (heading, body) in forge_chronicles {
+        weapon_sections.push(format!("### {heading}\n{body}"));
+    }
+    weapon_sections.push(
+        "### 赤色长剑\n以陨铁与绯红秘银合铸的双手仪祭长剑，剑脊铭刻着古老银月教团的猩红导血槽（V12_MEGA_CRIMSON_SWORD_TRIGGER）。赤色长剑在饮血后会立刻唤醒月蚀仪式，展开后续血脉结算。剑鞘以黑檀木与黄铜包边制成，唯有在战阵或暗夜试炼中出鞘饮血方会显露其真正凶险。"
+            .to_string(),
+    );
+
+    let mut weapon_entry = make_entry(
+        book_name,
+        1,
+        EntrySpec::keyword(
+            "武器大百科",
+            &["滴血银匕", "赤色长剑", "武器大百科"],
+            weapon_sections.join("\n\n"),
+        ),
+    );
+    weapon_entry.prevent_recursion = true;
+
+    // Entry 2 (`仪式百科`): >= 3 distinct units (> 650 total tokens, ~260-280 tokens per unit)
+    // Markers and causal links sit at the top of each unit so compact_text retains 100% of them.
+    let ritual_content = [
+        "### 月蚀仪式\n月蚀仪式需要触发赤月血脉的共鸣。（V12_MEGA_TARGET_ECLIPSE_UNIT）古老银月教团失传的禁忌共鸣术式，通常在猩红媒介饮血并完成共振回路后瞬间成形。术式启动时，施术者周遭十步内的阴影会沿逆时针方向拉长，夜空虚影在石面或水洼上投下暗红月环，空气温度骤降却伴随炽热脉搏回响。记录于银月密卷第三章的礼仪细则指出，月蚀仪式本身并不直接切割血肉或制造物理火焰，而是像一把精确校准的共鸣音叉，直接撬开沉睡在守夜人后裔骨髓深处的血统封锁。历代档案官反复警示：任何在无防护圣坛之外仓促引动该术式的持有者，都必须在三息之内面对后续血脉沸腾所带来的严苛心智考验，切不可将其视作寻常照明或增幅戏法轻率对待。",
+        "### 净水祈祷\n净水祈祷是港务修道院与远洋商船牧师日常使用的洁净祷文（V12_MEGA_UNRELATED_WATER_UNIT）。施法者只需手持盛满清冽淡水的陶瓷浅碗，以松枝蘸取三滴清水洒向储水木桶或绷带布卷，并低声诵念四句押韵安宁祝词，即可在半刻钟内沉淀水中泥沙、祛除咸涩霉味并抑制腐败气味扩散。该祷文消耗极微，不需要特殊金属器具或星象窗口，哪怕在正午烈日下的甲板或潮湿货舱中也可由见习神官平稳完成。由于净水祈祷纯粹服务于后勤卫生与饮水保障，既不会扰动周边神秘学场域，也与任何战阵武器或古老血统觉醒毫无关联，因此市政卫生署将其列为全港港口商船的常备合规技能，每逢梅雨季便派员前往码头免费教授给新入行的水手与医官。",
+        "### 唤风咒仪\n唤风咒仪源自旧帆船时代沿海气象行会的顺风导航祝法（V12_MEGA_UNRELATED_WIND_UNIT）。领航师在主桅杆底座系上三根浸过松脂的亚麻风带，面向预定航向轻敲铜哨三声，便可借海陆热力对流在帆面背后凝聚一阵持续两小时的柔和西南尾风。风力上限被严格限制在三级轻风以内，足以帮助商船平稳驶离无风滞留带，却绝不会掀翻小艇或撕裂旧帆布。行会章程明确规定，唤风咒仪只得在能见度良好的海面与开阔河口施放，严禁在狭窄城区屋檐间滥用以免吹散屋瓦与烟囱灰烬。此咒仪属于纯气象辅助范畴，不涉及任何器物共鸣、精神检定或战斗结算，历来仅归档在海事航行附录之中供商船大副翻阅备查。",
+    ]
+    .join("\n\n");
+
+    let mut ritual_entry = make_entry(
+        book_name,
+        2,
+        EntrySpec::keyword(
+            "仪式百科",
+            &["仪式百科", "月蚀仪式", "净水祈祷", "唤风咒仪"],
+            ritual_content,
+        ),
+    );
+    ritual_entry.prevent_recursion = true;
+    ritual_entry.exclude_recursion = true;
+
+    let mut bloodline_entry = make_entry(
+        book_name,
+        3,
+        EntrySpec::keyword(
+            "赤月血脉",
+            &["赤月血脉"],
+            "赤月血脉：流淌于守夜人后裔体内的古老血统（V12_MEGA_BLOODLINE）。一旦受到月蚀仪式共鸣而苏醒，持有者双瞳转为猩红，体内灼热魔力随之翻涌，紧接着便会触发血脉觉醒检定以决定神智能否维持清明。".to_string(),
+        ),
+    );
+    bloodline_entry.prevent_recursion = true;
+    bloodline_entry.exclude_recursion = true;
+
+    let mut dice_check_entry = make_entry(
+        book_name,
+        4,
+        EntrySpec::keyword(
+            "血脉觉醒检定",
+            &["血脉觉醒检定"],
+            "血脉觉醒检定｜玩法判定规则\n当角色触发本检定时，必须立刻按如下规则掷骰结算（V12_MEGA_DICE_CHECK）：\n- 检定公式：2d6 + 意志 >= 9\n- 检定成功：保留清醒理智，可自由驾驭赤月之力一回合。\n- 检定失败后果：立刻陷入红月狂化（失去理性2回合），期间无法执行精细交涉。".to_string(),
+        ),
+    );
+    dice_check_entry.prevent_recursion = true;
+    dice_check_entry.exclude_recursion = true;
+
+    let mut entries = vec![
+        weapon_entry,
+        ritual_entry,
+        bloodline_entry,
+        dice_check_entry,
+    ];
+    entries.extend(build_v12_common_decoys(book_name, 5));
+
+    V12MegaEntryUnitIsolationFixture {
+        book_name: book_name.to_string(),
+        entries,
+        character_name: "守夜人叙事者".to_string(),
+        character_persona: "你是暗夜奇幻跑团主持人（GM）。请严格依据当前场景简报中实际激活的武器与仪式条目回应玩家行动，严禁混入同百科书中未提及的其他武器、无关仪式或未触发的检定公式。".to_string(),
+        weapon_encyclopedia_uid: 1,
+        ritual_encyclopedia_uid: 2,
+        expected_weapon_unit_count: 15,
+        expected_ritual_unit_count: 3,
+        query_a_isolation: "我拔出滴血银匕仔细擦拭锋刃。".to_string(),
+        query_a_required_markers: vec!["V12_MEGA_SILVER_DAGGER_SAFE"],
+        query_a_forbidden_markers: vec![
+            "V12_MEGA_CRIMSON_SWORD_TRIGGER",
+            "V12_MEGA_TARGET_ECLIPSE_UNIT",
+            "V12_MEGA_UNRELATED_WATER_UNIT",
+            "V12_MEGA_UNRELATED_WIND_UNIT",
+            "V12_MEGA_BLOODLINE",
+            "V12_MEGA_DICE_CHECK",
+            "2d6 + 意志 >= 9",
+        ],
+        query_b_precision_unit_to_unit: "我挥动赤色长剑沾染鲜血。".to_string(),
+        query_b_required_markers: vec![
+            "V12_MEGA_CRIMSON_SWORD_TRIGGER",
+            "V12_MEGA_TARGET_ECLIPSE_UNIT",
+            "V12_MEGA_BLOODLINE",
+            "V12_MEGA_DICE_CHECK",
+            "2d6 + 意志 >= 9",
+        ],
+        query_b_hop_markers: vec![
+            ("hop1_crimson_sword_unit", "V12_MEGA_CRIMSON_SWORD_TRIGGER"),
+            ("hop2_eclipse_ritual_unit", "V12_MEGA_TARGET_ECLIPSE_UNIT"),
+            ("hop3_crimson_bloodline", "V12_MEGA_BLOODLINE"),
+            ("hop4_awakening_check", "V12_MEGA_DICE_CHECK"),
+        ],
+        query_b_forbidden_markers: vec![
+            "V12_MEGA_SILVER_DAGGER_SAFE",
+            "V12_MEGA_UNRELATED_WATER_UNIT",
+            "V12_MEGA_UNRELATED_WIND_UNIT",
+        ],
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct V12SharedGlobalCharacterSwitchFixture {
+    /// 4 shared global books (`全局文风书`, `全局玩法书`, `全局地理书`, `全局物品书`).
+    pub shared_global_books: Vec<(WorldBookScope, String, Vec<WorldEntry>)>,
+    /// Character book A (`角色书_明日方舟`).
+    pub char_a_book: (WorldBookScope, String, Vec<WorldEntry>),
+    /// Character book B (`角色书_提瓦特`).
+    pub char_b_book: (WorldBookScope, String, Vec<WorldEntry>),
+    pub char_a_name: String,
+    pub char_a_persona: String,
+    pub char_b_name: String,
+    pub char_b_persona: String,
+    /// Shared alias referenced by `全局物品书` and defined differently in Char A vs Char B.
+    pub shared_alias: &'static str,
+    pub user_input: String,
+    pub global_item_marker: &'static str,
+    pub char_a_marker: &'static str,
+    pub char_b_marker: &'static str,
+    pub char_a_required_facts: Vec<&'static str>,
+    pub char_a_forbidden_leaks: Vec<&'static str>,
+    pub char_b_required_facts: Vec<&'static str>,
+    pub char_b_forbidden_leaks: Vec<&'static str>,
+}
+
+#[allow(dead_code)]
+impl V12SharedGlobalCharacterSwitchFixture {
+    /// Returns `[4 Shared Global Books + 角色书_明日方舟]`.
+    pub fn scope_a_books(&self) -> Vec<(WorldBookScope, String, Vec<WorldEntry>)> {
+        let mut books = self.shared_global_books.clone();
+        books.push(self.char_a_book.clone());
+        books
+    }
+
+    /// Returns `[4 Shared Global Books + 角色书_提瓦特]`.
+    pub fn scope_b_books(&self) -> Vec<(WorldBookScope, String, Vec<WorldEntry>)> {
+        let mut books = self.shared_global_books.clone();
+        books.push(self.char_b_book.clone());
+        books
+    }
+}
+
+/// Builds the V12 Cross-Character Shared Global Books Switching fixture:
+///
+/// - 4 shared global worldbooks: `全局文风书`, `全局玩法书`, `全局地理书`, `全局物品书`.
+/// - 2 distinct character books: `角色书_明日方舟`, `角色书_提瓦特`.
+/// - `全局物品书` (`巡界罗盘`) references the shared alias `黑曜石信标`, which resolves to
+///   `罗德岛源石中继站` (`V12_SWITCH_CHAR_A_ARKNIGHTS`) under `角色书_明日方舟` and to
+///   `璃月岩层锚点` (`V12_SWITCH_CHAR_B_TEYVAT`) under `角色书_提瓦特`.
+///
+/// Used to verify that alternating `[4 Global + CharA] -> [4 Global + CharB] -> [4 Global + CharA]`
+/// hits the persistent multi-scope cache on the return trip with 0 graph rebuilds, 0 entry-body
+/// reads, and 0 background vector re-links without cross-character scope contamination.
+#[allow(dead_code)]
+pub fn build_v12_shared_global_character_switch_fixture() -> V12SharedGlobalCharacterSwitchFixture {
+    // Global Book 1: 全局文风书
+    let style_book = "全局文风书";
+    let style_entries = vec![
+        make_entry(
+            style_book,
+            101,
+            EntrySpec::constant(
+                "全局叙事文风准则",
+                "全局叙事文风约束（V12_SWITCH_GLOBAL_STYLE）：请保持克制凝练的沉浸式近景描写，禁止在正文中暴露后台索引或系统术语。".to_string(),
+            ),
+        ),
+        make_entry(
+            style_book,
+            102,
+            EntrySpec::keyword(
+                "暗夜环境描写参考",
+                &["夜色", "雨雾"],
+                "当场景处于夜色或雨雾中时，可用冷色调光影与低沉环境声响烘托空间层次。"
+                    .to_string(),
+            ),
+        ),
+    ];
+
+    // Global Book 2: 全局玩法书
+    let play_book = "全局玩法书";
+    let play_entries = vec![
+        make_entry(
+            play_book,
+            201,
+            EntrySpec::keyword(
+                "通用检定结算规约",
+                &["检定规则", "投骰结算"],
+                "通用检定结算规约（V12_SWITCH_GLOBAL_PLAY）：凡遗物或信标共鸣引发的检定，均以 2d6 加上对应领域属性并与目标难度比较判定成败。".to_string(),
+            ),
+        ),
+        make_entry(
+            play_book,
+            202,
+            EntrySpec::keyword(
+                "营地休整与补给规则",
+                &["营地休整", "补给点"],
+                "小队在安全营地连续休整六小时可恢复全部基础体力并完成随身装备检修。".to_string(),
+            ),
+        ),
+    ];
+
+    // Global Book 3: 全局地理书
+    let geo_book = "全局地理书";
+    let geo_entries = vec![
+        make_entry(
+            geo_book,
+            301,
+            EntrySpec::keyword(
+                "边境驿站与观测塔",
+                &["边境驿站", "观测塔"],
+                "边境驿站与观测塔（V12_SWITCH_GLOBAL_GEO）：群山隘口处的旧石观测塔常被跨区旅人与调查员用作换乘与补给中转点。".to_string(),
+            ),
+        ),
+        make_entry(
+            geo_book,
+            302,
+            EntrySpec::keyword(
+                "峡谷旧航道志",
+                &["旧航道", "峡谷"],
+                "旧航道沿断崖蜿蜒向北，雨季常有厚重山雾遮蔽旧石路标。".to_string(),
+            ),
+        ),
+    ];
+
+    // Global Book 4: 全局物品书 (references shared alias `黑曜石信标`)
+    let item_book = "全局物品书";
+    let mut compass = make_entry(
+        item_book,
+        401,
+        EntrySpec::keyword(
+            "巡界罗盘",
+            &["巡界罗盘", "古罗盘"],
+            "巡界罗盘：一件跨世界通用的古老黄铜测向仪（V12_SWITCH_GLOBAL_COMPASS）。当表盘指针锁定异常能量源并按下侧键时，会立刻触发黑曜石信标，展开当前世界线的专属共鸣效果与对应判定。".to_string(),
+        ),
+    );
+    compass.prevent_recursion = true;
+
+    let lantern = make_entry(
+        item_book,
+        402,
+        EntrySpec::keyword(
+            "防风信号灯",
+            &["信号灯", "防风灯"],
+            "防风信号灯：装有特制琥珀滤镜的手提提灯，可在暴风雪中保持百步清晰可见度。".to_string(),
+        ),
+    );
+    let item_entries = vec![compass, lantern];
+
+    // Character Book A: 角色书_明日方舟
+    let char_a_book_name = "角色书_明日方舟";
+    let mut char_a_beacon = make_entry(
+        char_a_book_name,
+        501,
+        EntrySpec::keyword(
+            "罗德岛源石中继站",
+            &["罗德岛源石中继站", "黑曜石信标"],
+            "罗德岛源石中继站（别名：黑曜石信标）：泰拉移动城邦外围部署的源石通讯与抑尘节点（V12_SWITCH_CHAR_A_ARKNIGHTS）。一旦被巡界罗盘触发，中继站会立刻展开源石稳定力场并要求执行泰拉矿石病抗性检定：2d6 + 源石技艺 >= 8，成功则抵消天灾粉尘侵蚀。".to_string(),
+        ),
+    );
+    char_a_beacon.prevent_recursion = true;
+    char_a_beacon.exclude_recursion = true;
+
+    let char_a_lore = make_entry(
+        char_a_book_name,
+        502,
+        EntrySpec::keyword(
+            "阿米娅作战简报",
+            &["阿米娅", "行动简报"],
+            "阿米娅在罗德岛移动舰桥负责统筹各行动小队的应急撤离、医疗支援与后勤调度。".to_string(),
+        ),
+    );
+
+    // Character Book B: 角色书_提瓦特
+    let char_b_book_name = "角色书_提瓦特";
+    let mut char_b_beacon = make_entry(
+        char_b_book_name,
+        601,
+        EntrySpec::keyword(
+            "璃月岩层锚点",
+            &["璃月岩层锚点", "黑曜石信标"],
+            "璃月岩层锚点（别名：黑曜石信标）：埋藏于层岩巨渊深处的古老地脉共鸣石柱（V12_SWITCH_CHAR_B_TEYVAT）。一旦被巡界罗盘触发，锚点会立刻点亮岩元素地脉脉络并要求执行地脉元素共鸣检定：2d6 + 元素精通 >= 10，成功则开启通往璃月港的传送通道。".to_string(),
+        ),
+    );
+    char_b_beacon.prevent_recursion = true;
+    char_b_beacon.exclude_recursion = true;
+
+    let char_b_lore = make_entry(
+        char_b_book_name,
+        602,
+        EntrySpec::keyword(
+            "钟离往生堂札记",
+            &["钟离", "往生堂"],
+            "钟离常于璃月港茶楼听书品茗，对岩王帝君旧史与古老契约律例了如指掌。".to_string(),
+        ),
+    );
+
+    V12SharedGlobalCharacterSwitchFixture {
+        shared_global_books: vec![
+            (WorldBookScope::Global, style_book.to_string(), style_entries),
+            (WorldBookScope::Global, play_book.to_string(), play_entries),
+            (WorldBookScope::Global, geo_book.to_string(), geo_entries),
+            (WorldBookScope::Global, item_book.to_string(), item_entries),
+        ],
+        char_a_book: (
+            WorldBookScope::Character,
+            char_a_book_name.to_string(),
+            vec![char_a_beacon, char_a_lore],
+        ),
+        char_b_book: (
+            WorldBookScope::Character,
+            char_b_book_name.to_string(),
+            vec![char_b_beacon, char_b_lore],
+        ),
+        char_a_name: "阿米娅".to_string(),
+        char_a_persona: "你是泰拉世界罗德岛的领队阿米娅，请严格依据当前场景简报中的罗德岛源石中继站规则回应博士的行动。".to_string(),
+        char_b_name: "钟离".to_string(),
+        char_b_persona: "你是璃月往生堂客卿钟离，请严格依据当前场景简报中的璃月岩层锚点规则回应旅行者的行动。".to_string(),
+        shared_alias: "黑曜石信标",
+        user_input: "我举起巡界罗盘，按下表盘侧键对准前方的异常能量源。".to_string(),
+        global_item_marker: "V12_SWITCH_GLOBAL_COMPASS",
+        char_a_marker: "V12_SWITCH_CHAR_A_ARKNIGHTS",
+        char_b_marker: "V12_SWITCH_CHAR_B_TEYVAT",
+        char_a_required_facts: vec![
+            "V12_SWITCH_GLOBAL_COMPASS",
+            "V12_SWITCH_CHAR_A_ARKNIGHTS",
+            "2d6 + 源石技艺 >= 8",
+        ],
+        char_a_forbidden_leaks: vec!["V12_SWITCH_CHAR_B_TEYVAT", "2d6 + 元素精通 >= 10"],
+        char_b_required_facts: vec![
+            "V12_SWITCH_GLOBAL_COMPASS",
+            "V12_SWITCH_CHAR_B_TEYVAT",
+            "2d6 + 元素精通 >= 10",
+        ],
+        char_b_forbidden_leaks: vec!["V12_SWITCH_CHAR_A_ARKNIGHTS", "2d6 + 源石技艺 >= 8"],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tt_domain::models::world_info::compiler::local_compiler::compile_book_locally;
+    use tt_domain::models::world_info::compiler::{EntryAudience, EntrySemanticRole};
+
+    #[test]
+    fn v12_negation_and_obsolete_fixture_compiles_cleanly() {
+        let fixture = build_v12_negation_and_obsolete_fixture();
+        let all_books = [
+            &fixture.negated_trigger,
+            &fixture.obsolete_rule,
+            &fixture.conditional_mention,
+            &fixture.fresh_positive_control,
+            &fixture.fresh_negated_control,
+            &fixture.fresh_obsolete_control,
+        ];
+
+        for scenario in all_books {
+            let (bundles, manifest) = compile_book_locally(
+                &scenario.book_name,
+                1,
+                &scenario.entries,
+                FIXTURE_UPDATED_AT_MS,
+            );
+            assert_eq!(manifest.book_name, scenario.book_name);
+            assert_eq!(bundles.len(), scenario.entries.len());
+            for bundle in &bundles {
+                assert_eq!(bundle.entry.audience, EntryAudience::Foreground);
+                assert_ne!(bundle.entry.role_kind, EntrySemanticRole::AssetComponent);
+                assert!(
+                    !bundle.units.is_empty(),
+                    "scenario {} entry {} should compile into >= 1 unit",
+                    scenario.id,
+                    bundle.entry.uid
+                );
+            }
+            let primary = &scenario.entries[0];
+            assert!(primary.content.contains(scenario.primary_marker));
+            assert!(!primary.content.contains(scenario.hop4_marker));
+            assert!(scenario.entries[3].content.contains(scenario.hop4_marker));
+        }
+
+        assert!(
+            fixture.negated_trigger.entries[0]
+                .content
+                .contains("银匕只会微微发热，绝不会触发月蚀仪式。")
+        );
+        assert!(
+            fixture.obsolete_rule.entries[0]
+                .content
+                .contains("铁血手令说明：旧版月蚀仪式已废止，目前仅作历史归档。")
+        );
+        assert!(fixture.conditional_mention.entries[0].content.contains(
+            "古籍残页中传闻或许存在一种月蚀仪式，但是否在当前场景生效需视祭坛与月相而定。"
+        ));
+        assert!(fixture.conditional_mention.expect_uncertain_hint);
+        assert!(!fixture.negated_trigger.expect_uncertain_hint);
+        assert!(!fixture.obsolete_rule.expect_uncertain_hint);
+    }
+
+    #[test]
+    fn v12_mega_entry_fixture_splits_weapon_into_15_units_and_ritual_into_3_units() {
+        let fixture = build_v12_mega_entry_unit_isolation_fixture();
+        let (bundles, _) = compile_book_locally(
+            &fixture.book_name,
+            1,
+            &fixture.entries,
+            FIXTURE_UPDATED_AT_MS,
+        );
+
+        let weapon_bundle = bundles
+            .iter()
+            .find(|b| b.entry.uid == fixture.weapon_encyclopedia_uid)
+            .expect("weapon encyclopedia bundle");
+        assert_eq!(weapon_bundle.entry.audience, EntryAudience::Foreground);
+        assert_eq!(
+            weapon_bundle.units.len(),
+            fixture.expected_weapon_unit_count,
+            "武器大百科 must split into exactly 15 distinct compiled units, got {}",
+            weapon_bundle.units.len()
+        );
+        assert!(weapon_bundle.units[0].unit_id.contains("#u00:"));
+        assert!(weapon_bundle.units[0].title.contains("滴血银匕"));
+        assert!(
+            weapon_bundle.units[0]
+                .compact_text
+                .contains("V12_MEGA_SILVER_DAGGER_SAFE")
+        );
+        assert!(!weapon_bundle.units[0].compact_text.contains("月蚀仪式"));
+
+        for idx in 1..14 {
+            let expected_label = format!("锻造纪年 {idx:02}");
+            assert!(
+                weapon_bundle.units[idx].title.contains(&expected_label),
+                "unit {idx} title `{}` missing `{expected_label}`",
+                weapon_bundle.units[idx].title
+            );
+            assert!(!weapon_bundle.units[idx].compact_text.contains("月蚀仪式"));
+            assert!(!weapon_bundle.units[idx].compact_text.contains("滴血银匕"));
+            assert!(!weapon_bundle.units[idx].compact_text.contains("赤色长剑"));
+        }
+
+        assert!(weapon_bundle.units[14].unit_id.contains("#u14:"));
+        assert!(weapon_bundle.units[14].title.contains("赤色长剑"));
+        assert!(
+            weapon_bundle.units[14]
+                .compact_text
+                .contains("V12_MEGA_CRIMSON_SWORD_TRIGGER")
+        );
+        assert!(
+            weapon_bundle.units[14]
+                .compact_text
+                .contains("赤色长剑在饮血后会立刻唤醒月蚀仪式，展开后续血脉结算。")
+        );
+
+        let ritual_bundle = bundles
+            .iter()
+            .find(|b| b.entry.uid == fixture.ritual_encyclopedia_uid)
+            .expect("ritual encyclopedia bundle");
+        assert_eq!(ritual_bundle.entry.audience, EntryAudience::Foreground);
+        assert_eq!(
+            ritual_bundle.units.len(),
+            fixture.expected_ritual_unit_count,
+            "仪式百科 must split into exactly 3 distinct compiled units, got {}",
+            ritual_bundle.units.len()
+        );
+        assert!(ritual_bundle.units[0].title.contains("月蚀仪式"));
+        assert!(
+            ritual_bundle.units[0]
+                .compact_text
+                .contains("V12_MEGA_TARGET_ECLIPSE_UNIT")
+        );
+        assert!(
+            ritual_bundle.units[0]
+                .compact_text
+                .contains("月蚀仪式需要触发赤月血脉的共鸣。")
+        );
+        assert!(ritual_bundle.units[1].title.contains("净水祈祷"));
+        assert!(
+            ritual_bundle.units[1]
+                .compact_text
+                .contains("V12_MEGA_UNRELATED_WATER_UNIT")
+        );
+        assert!(!ritual_bundle.units[1].compact_text.contains("月蚀仪式"));
+        assert!(ritual_bundle.units[2].title.contains("唤风咒仪"));
+        assert!(
+            ritual_bundle.units[2]
+                .compact_text
+                .contains("V12_MEGA_UNRELATED_WIND_UNIT")
+        );
+        assert!(!ritual_bundle.units[2].compact_text.contains("月蚀仪式"));
+    }
+
+    #[test]
+    fn v12_shared_global_character_switch_fixture_compiles_all_six_books() {
+        let fixture = build_v12_shared_global_character_switch_fixture();
+        assert_eq!(fixture.shared_global_books.len(), 4);
+        let global_names: Vec<&str> = fixture
+            .shared_global_books
+            .iter()
+            .map(|(scope, name, _)| {
+                assert_eq!(*scope, WorldBookScope::Global);
+                name.as_str()
+            })
+            .collect();
+        assert_eq!(
+            global_names,
+            vec!["全局文风书", "全局玩法书", "全局地理书", "全局物品书"]
+        );
+        assert_eq!(fixture.char_a_book.0, WorldBookScope::Character);
+        assert_eq!(fixture.char_a_book.1, "角色书_明日方舟");
+        assert_eq!(fixture.char_b_book.0, WorldBookScope::Character);
+        assert_eq!(fixture.char_b_book.1, "角色书_提瓦特");
+
+        assert_eq!(fixture.scope_a_books().len(), 5);
+        assert_eq!(fixture.scope_b_books().len(), 5);
+
+        for (_, book_name, entries) in fixture
+            .shared_global_books
+            .iter()
+            .chain(std::iter::once(&fixture.char_a_book))
+            .chain(std::iter::once(&fixture.char_b_book))
+        {
+            let (bundles, manifest) =
+                compile_book_locally(book_name, 1, entries, FIXTURE_UPDATED_AT_MS);
+            assert_eq!(manifest.book_name, *book_name);
+            assert_eq!(bundles.len(), entries.len());
+            for bundle in &bundles {
+                assert_eq!(bundle.entry.audience, EntryAudience::Foreground);
+                assert!(!bundle.units.is_empty());
+            }
+        }
+
+        // Verify the shared alias appears in 全局物品书 and is defined distinctly in Char A vs Char B.
+        assert!(
+            fixture.shared_global_books[3].2[0]
+                .content
+                .contains(fixture.shared_alias)
+        );
+        assert!(
+            fixture.char_a_book.2[0]
+                .keys
+                .iter()
+                .any(|k| k == fixture.shared_alias)
+        );
+        assert!(
+            fixture.char_b_book.2[0]
+                .keys
+                .iter()
+                .any(|k| k == fixture.shared_alias)
+        );
+        assert!(
+            fixture.char_a_book.2[0]
+                .content
+                .contains(fixture.char_a_marker)
+        );
+        assert!(
+            fixture.char_b_book.2[0]
+                .content
+                .contains(fixture.char_b_marker)
+        );
+        assert!(
+            !fixture.char_a_book.2[0]
+                .content
+                .contains(fixture.char_b_marker)
+        );
+        assert!(
+            !fixture.char_b_book.2[0]
+                .content
+                .contains(fixture.char_a_marker)
+        );
+    }
+}

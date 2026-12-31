@@ -1,6 +1,10 @@
 //! Typed Intermediate Representation (IR) models for compiled WorldInfo entries.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
+
+use crate::models::world_info::distill::sha256_hex;
 
 /// Schema version of the compiled WorldInfo IR persisted and consumed by the planner.
 ///
@@ -30,13 +34,39 @@ use serde::{Deserialize, Serialize};
 /// Version 10 introduces unified entity identity, normalized alias indexing (`world_ir_entity_aliases`),
 /// and resolved semantic dependency edges (`world_ir_dependencies`) persisted in SQLite schema v14,
 /// automatically invalidating and recompiling stale v9 persisted IR without requiring source edits.
-pub const WORLD_IR_VERSION: u32 = 10;
+/// Version 11 upgrades entity aliases and semantic dependency edges to unit-to-unit precision
+/// (`unit_id` / `target_unit_id`), adds dependency polarity and activation-condition semantics
+/// (`polarity`, `activation_confidence`, `activation_condition`), and introduces multi-scope graph
+/// views (`CompiledBookScopeView`) persisted in SQLite schema v15.
+pub const WORLD_IR_VERSION: u32 = 11;
 
 /// Minimum edge confidence considered high-confidence for automatic dependency closure.
 pub const DEPENDENCY_CLOSURE_HIGH_CONFIDENCE: f32 = 0.72;
 
 /// Minimum edge confidence retained as an uncertain/ambiguous candidate edge.
 pub const DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE: f32 = 0.54;
+
+/// Maximum number of mounted multi-book scope views retained per book in SQLite before LRU eviction.
+pub const MAX_CACHED_SCOPE_VIEWS_PER_BOOK: usize = 8;
+
+/// Computes the canonical lowercase SHA-256 scope hash for a mounted set of book names.
+///
+/// Canonicalizes `scope_books` (trimmed, non-empty, sorted, deduplicated via [`BTreeSet`]),
+/// joins with `"\n"`, and hashes with SHA-256. Returns `""` ONLY when the canonical scope list
+/// is empty (representing the book-internal stable layer in SQLite); any non-empty canonical
+/// scope list returns a deterministic 64-character lowercase hex digest.
+pub fn compute_scope_hash(scope_books: &[String]) -> String {
+    let canonical: BTreeSet<&str> = scope_books
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if canonical.is_empty() {
+        return String::new();
+    }
+    let joined = canonical.into_iter().collect::<Vec<_>>().join("\n");
+    sha256_hex(&joined)
+}
 
 /// Persisted `CompiledUnit::domain_slot` marker for `DeclarativeEntity` entries compiled under an
 /// explicit [`EntryExecutionPolicy::DirectLore`] override (preserving SQLite schema v13).
@@ -304,6 +334,43 @@ impl DependencyRelation {
     }
 }
 
+/// Semantic polarity of a directed dependency edge between compiled units/entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyPolarity {
+    #[default]
+    Positive,
+    Negated,
+    DeprecatedOrSuperseded,
+    Uncertain,
+}
+
+impl DependencyPolarity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Negated => "negated",
+            Self::DeprecatedOrSuperseded => "deprecated_or_superseded",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn try_parse_str(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "positive" => Some(Self::Positive),
+            "negated" => Some(Self::Negated),
+            "deprecated_or_superseded" => Some(Self::DeprecatedOrSuperseded),
+            "uncertain" => Some(Self::Uncertain),
+            _ => None,
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Self {
+        Self::try_parse_str(value).unwrap_or_default()
+    }
+}
+
 /// Provenance indicating how a compiled dependency edge target was resolved.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,19 +410,25 @@ impl EdgeResolutionSource {
     }
 }
 
-/// Normalized entity alias belonging to a compiled WorldInfo entry (`world_ir_entity_aliases`).
+fn default_activation_confidence() -> f32 {
+    0.90
+}
+
+/// Normalized entity alias belonging to a compiled WorldInfo entry or unit (`world_ir_entity_aliases`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledEntityAlias {
     pub book_name: String,
     pub uid: i64,
+    #[serde(default)]
+    pub unit_id: String,
     pub canonical_name: String,
     pub alias_raw: String,
     pub alias_norm: String,
     pub alias_source: String,
 }
 
-/// Resolved directed semantic dependency edge between compiled entries (`world_ir_dependencies`).
+/// Resolved directed semantic dependency edge between compiled units/entries (`world_ir_dependencies`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledDependencyEdge {
@@ -364,10 +437,75 @@ pub struct CompiledDependencyEdge {
     pub source_unit_id: String,
     pub target_book: String,
     pub target_uid: i64,
+    #[serde(default)]
+    pub target_unit_id: String,
     pub relation: DependencyRelation,
+    #[serde(default)]
+    pub polarity: DependencyPolarity,
     pub confidence: f32,
+    #[serde(default = "default_activation_confidence")]
+    pub activation_confidence: f32,
+    #[serde(default)]
+    pub activation_condition: String,
     pub resolution_source: EdgeResolutionSource,
     pub matched_mention: String,
+}
+
+impl CompiledDependencyEdge {
+    /// Combined entity-resolution and activation-semantics confidence for closure gating.
+    pub fn effective_closure_confidence(&self) -> f32 {
+        self.confidence.min(self.activation_confidence)
+    }
+
+    /// Returns `true` when this edge is explicitly negated, deprecated/obsolete, or supersedes
+    /// the target and must never be auto-expanded in dependency closure.
+    pub fn is_suppressed_in_closure(&self) -> bool {
+        matches!(
+            self.polarity,
+            DependencyPolarity::Negated | DependencyPolarity::DeprecatedOrSuperseded
+        ) || matches!(self.relation, DependencyRelation::Supersedes)
+    }
+
+    /// Returns `true` when this edge qualifies for deterministic automatic closure expansion.
+    pub fn is_auto_expandable_in_closure(&self) -> bool {
+        !self.is_suppressed_in_closure()
+            && self.polarity == DependencyPolarity::Positive
+            && self.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+            && self.activation_confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+    }
+
+    /// Returns `true` when this edge is neither suppressed nor auto-expanded, yet has sufficient
+    /// entity-resolution confidence to surface as an uncertain candidate hint for the Agent.
+    pub fn is_uncertain_for_agent(&self) -> bool {
+        !self.is_suppressed_in_closure()
+            && !self.is_auto_expandable_in_closure()
+            && self.confidence >= DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE
+    }
+}
+
+/// Cached multi-book mounted scope graph view (`world_ir_book_scope_views`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledBookScopeView {
+    pub book_name: String,
+    pub scope_hash: String,
+    pub book_revision: i64,
+    #[serde(default)]
+    pub graph_generation: i64,
+    pub graph_fingerprint: String,
+    #[serde(default)]
+    pub scope_books: Vec<String>,
+    pub vector_linked_model_profile: String,
+    pub completed_at_ms: i64,
+    #[serde(default)]
+    pub last_used_at_ms: i64,
+}
+
+impl CompiledBookScopeView {
+    /// Returns `true` when this cached scope view represents a completed semantic graph.
+    pub fn is_complete(&self) -> bool {
+        !self.graph_fingerprint.is_empty() && self.completed_at_ms > 0
+    }
 }
 
 /// Explicit completion state for a book's compiled semantic graph (`world_ir_book_graph_state`).
@@ -683,7 +821,7 @@ mod tests {
 
     #[test]
     fn ir_v5_fields_default_cleanly_from_legacy_json() {
-        assert_eq!(WORLD_IR_VERSION, 10);
+        assert_eq!(WORLD_IR_VERSION, 11);
 
         let legacy_entry_json = serde_json::json!({
             "bookName": "测试书",
@@ -987,5 +1125,221 @@ mod tests {
         assert_eq!(legacy.graph_generation, 0);
         assert!(legacy.scope_books.is_empty());
         assert!(legacy.is_complete());
+    }
+
+    #[test]
+    fn dependency_polarity_roundtrips_and_defaults_cleanly() {
+        assert_eq!(DependencyPolarity::default(), DependencyPolarity::Positive);
+        for polarity in [
+            DependencyPolarity::Positive,
+            DependencyPolarity::Negated,
+            DependencyPolarity::DeprecatedOrSuperseded,
+            DependencyPolarity::Uncertain,
+        ] {
+            assert_eq!(
+                DependencyPolarity::try_parse_str(polarity.as_str()),
+                Some(polarity)
+            );
+            assert_eq!(DependencyPolarity::parse_str(polarity.as_str()), polarity);
+            let serialized = serde_json::to_string(&polarity).expect("serialize polarity");
+            let deserialized: DependencyPolarity =
+                serde_json::from_str(&serialized).expect("deserialize polarity");
+            assert_eq!(deserialized, polarity);
+        }
+        assert_eq!(
+            DependencyPolarity::try_parse_str("DEPRECATED-OR-SUPERSEDED"),
+            Some(DependencyPolarity::DeprecatedOrSuperseded)
+        );
+        assert_eq!(DependencyPolarity::try_parse_str("invalid"), None);
+        assert_eq!(
+            DependencyPolarity::parse_str("invalid"),
+            DependencyPolarity::Positive
+        );
+    }
+
+    #[test]
+    fn compute_scope_hash_is_deterministic_order_invariant_and_empty_for_empty_scope() {
+        assert_eq!(MAX_CACHED_SCOPE_VIEWS_PER_BOOK, 8);
+        assert_eq!(compute_scope_hash(&[]), "");
+        assert_eq!(compute_scope_hash(&["".to_string(), "   ".to_string()]), "");
+
+        let single = compute_scope_hash(&["秘仪录".to_string()]);
+        assert_eq!(single.len(), 64);
+        assert!(
+            single
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(single, sha256_hex("秘仪录"));
+
+        let h1 = compute_scope_hash(&[
+            "BookB".to_string(),
+            " BookA ".to_string(),
+            "BookB".to_string(),
+            "  ".to_string(),
+        ]);
+        let h2 = compute_scope_hash(&["BookA".to_string(), "BookB".to_string()]);
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, sha256_hex("BookA\nBookB"));
+        assert_ne!(h1, single);
+    }
+
+    #[test]
+    fn compiled_book_scope_view_camel_case_json_roundtrips() {
+        let view = CompiledBookScopeView {
+            book_name: "GraphBook".to_string(),
+            scope_hash: compute_scope_hash(&["GraphBook".to_string(), "SiblingBook".to_string()]),
+            book_revision: 12,
+            graph_generation: 5,
+            graph_fingerprint: "fp-sha256-scope".to_string(),
+            scope_books: vec!["GraphBook".to_string(), "SiblingBook".to_string()],
+            vector_linked_model_profile: "bge-m3:1024".to_string(),
+            completed_at_ms: 1_700_000_555_000,
+            last_used_at_ms: 1_700_000_999_000,
+        };
+        assert!(view.is_complete());
+
+        let value = serde_json::to_value(&view).expect("serialize CompiledBookScopeView");
+        assert_eq!(value["bookName"], "GraphBook");
+        assert_eq!(value["scopeHash"], view.scope_hash);
+        assert_eq!(value["bookRevision"], 12);
+        assert_eq!(value["graphGeneration"], 5);
+        assert_eq!(value["graphFingerprint"], "fp-sha256-scope");
+        assert_eq!(
+            value["scopeBooks"],
+            serde_json::json!(["GraphBook", "SiblingBook"])
+        );
+        assert_eq!(value["vectorLinkedModelProfile"], "bge-m3:1024");
+        assert_eq!(value["completedAtMs"], 1_700_000_555_000_i64);
+        assert_eq!(value["lastUsedAtMs"], 1_700_000_999_000_i64);
+
+        let decoded: CompiledBookScopeView =
+            serde_json::from_value(value).expect("deserialize CompiledBookScopeView");
+        assert_eq!(decoded, view);
+
+        let incomplete = CompiledBookScopeView {
+            graph_fingerprint: String::new(),
+            ..view.clone()
+        };
+        assert!(!incomplete.is_complete());
+        assert!(
+            !(CompiledBookScopeView {
+                completed_at_ms: 0,
+                ..view.clone()
+            })
+            .is_complete()
+        );
+
+        let minimal_json = serde_json::json!({
+            "bookName": "GraphBook",
+            "scopeHash": "abc",
+            "bookRevision": 1,
+            "graphFingerprint": "fp",
+            "vectorLinkedModelProfile": "",
+            "completedAtMs": 100
+        });
+        let minimal: CompiledBookScopeView =
+            serde_json::from_value(minimal_json).expect("deserialize minimal scope view");
+        assert_eq!(minimal.graph_generation, 0);
+        assert!(minimal.scope_books.is_empty());
+        assert_eq!(minimal.last_used_at_ms, 0);
+        assert!(minimal.is_complete());
+    }
+
+    #[test]
+    fn legacy_alias_and_dependency_edge_json_default_and_closure_helpers_behave_correctly() {
+        let legacy_alias_json = serde_json::json!({
+            "bookName": "秘仪录",
+            "uid": 1,
+            "canonicalName": "月蚀仪式",
+            "aliasRaw": "月蚀仪式",
+            "aliasNorm": "月蚀仪式",
+            "aliasSource": "comment"
+        });
+        let alias: CompiledEntityAlias =
+            serde_json::from_value(legacy_alias_json).expect("legacy alias deserializes");
+        assert!(alias.unit_id.is_empty());
+
+        let legacy_edge_json = serde_json::json!({
+            "sourceBook": "秘仪录",
+            "sourceUid": 10,
+            "sourceUnitId": "秘仪录#10#u00:core",
+            "targetBook": "秘仪录",
+            "targetUid": 20,
+            "relation": "triggers",
+            "confidence": 0.96,
+            "resolutionSource": "exact_alias",
+            "matchedMention": "月蚀仪式"
+        });
+        let edge: CompiledDependencyEdge =
+            serde_json::from_value(legacy_edge_json).expect("legacy edge deserializes");
+        assert!(edge.target_unit_id.is_empty());
+        assert_eq!(edge.polarity, DependencyPolarity::Positive);
+        assert!((edge.activation_confidence - 0.90).abs() < 1e-6);
+        assert!(edge.activation_condition.is_empty());
+        assert!((edge.effective_closure_confidence() - 0.90).abs() < 1e-6);
+        assert!(!edge.is_suppressed_in_closure());
+        assert!(edge.is_auto_expandable_in_closure());
+        assert!(!edge.is_uncertain_for_agent());
+
+        let negated = CompiledDependencyEdge {
+            polarity: DependencyPolarity::Negated,
+            activation_confidence: 0.05,
+            ..edge.clone()
+        };
+        assert!(negated.is_suppressed_in_closure());
+        assert!(!negated.is_auto_expandable_in_closure());
+        assert!(!negated.is_uncertain_for_agent());
+
+        let deprecated = CompiledDependencyEdge {
+            relation: DependencyRelation::Supersedes,
+            polarity: DependencyPolarity::DeprecatedOrSuperseded,
+            activation_confidence: 0.05,
+            ..edge.clone()
+        };
+        assert!(deprecated.is_suppressed_in_closure());
+        assert!(!deprecated.is_auto_expandable_in_closure());
+        assert!(!deprecated.is_uncertain_for_agent());
+
+        // Supersedes relation suppresses closure even if polarity was left positive.
+        let supersedes_positive = CompiledDependencyEdge {
+            relation: DependencyRelation::Supersedes,
+            polarity: DependencyPolarity::Positive,
+            activation_confidence: 0.95,
+            ..edge.clone()
+        };
+        assert!(supersedes_positive.is_suppressed_in_closure());
+        assert!(!supersedes_positive.is_auto_expandable_in_closure());
+        assert!(!supersedes_positive.is_uncertain_for_agent());
+
+        let uncertain = CompiledDependencyEdge {
+            polarity: DependencyPolarity::Uncertain,
+            activation_confidence: 0.58,
+            activation_condition: "传闻百年前或许有人提及过".to_string(),
+            ..edge.clone()
+        };
+        assert!(!uncertain.is_suppressed_in_closure());
+        assert!(!uncertain.is_auto_expandable_in_closure());
+        assert!(uncertain.is_uncertain_for_agent());
+        assert!((uncertain.effective_closure_confidence() - 0.58).abs() < 1e-6);
+
+        let bare_prose = CompiledDependencyEdge {
+            polarity: DependencyPolarity::Positive,
+            activation_confidence: 0.60,
+            ..edge.clone()
+        };
+        assert!(!bare_prose.is_suppressed_in_closure());
+        assert!(!bare_prose.is_auto_expandable_in_closure());
+        assert!(bare_prose.is_uncertain_for_agent());
+
+        let below_min = CompiledDependencyEdge {
+            confidence: 0.40,
+            activation_confidence: 0.60,
+            ..edge
+        };
+        assert!(!below_min.is_suppressed_in_closure());
+        assert!(!below_min.is_auto_expandable_in_closure());
+        assert!(!below_min.is_uncertain_for_agent());
     }
 }

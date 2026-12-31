@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -329,6 +329,7 @@ CREATE INDEX IF NOT EXISTS idx_world_ir_triples_book_object_lower
     ON world_ir_triples(book_name, LOWER(object));
 "#;
 
+#[cfg(test)]
 const WORLD_IR_V14_SEMANTIC_GRAPH_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS world_ir_entity_aliases (
     book_name      TEXT NOT NULL,
@@ -370,6 +371,76 @@ CREATE TABLE IF NOT EXISTS world_ir_book_graph_state (
     vector_linked_model_profile TEXT NOT NULL DEFAULT '',
     completed_at_ms             INTEGER NOT NULL DEFAULT 0
 );
+"#;
+
+const WORLD_IR_V15_TABLES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS world_ir_entity_aliases (
+    book_name      TEXT NOT NULL,
+    uid            INTEGER NOT NULL,
+    unit_id        TEXT NOT NULL DEFAULT '',
+    canonical_name TEXT NOT NULL DEFAULT '',
+    alias_raw      TEXT NOT NULL,
+    alias_norm     TEXT NOT NULL,
+    alias_source   TEXT NOT NULL DEFAULT 'key',
+    PRIMARY KEY (book_name, uid, unit_id, alias_norm)
+);
+
+CREATE TABLE IF NOT EXISTS world_ir_dependencies (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_book           TEXT NOT NULL,
+    source_uid            INTEGER NOT NULL,
+    source_unit_id        TEXT NOT NULL DEFAULT '',
+    target_book           TEXT NOT NULL,
+    target_uid            INTEGER NOT NULL,
+    target_unit_id        TEXT NOT NULL DEFAULT '',
+    scope_hash            TEXT NOT NULL DEFAULT '',
+    relation              TEXT NOT NULL DEFAULT 'references',
+    polarity              TEXT NOT NULL DEFAULT 'positive',
+    confidence            REAL NOT NULL DEFAULT 0.0,
+    activation_confidence REAL NOT NULL DEFAULT 0.90,
+    activation_condition  TEXT NOT NULL DEFAULT '',
+    resolution_source     TEXT NOT NULL DEFAULT 'exact_alias',
+    matched_mention       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS world_ir_book_graph_state (
+    book_name                   TEXT PRIMARY KEY,
+    book_revision               INTEGER NOT NULL DEFAULT 0,
+    graph_generation            INTEGER NOT NULL DEFAULT 0,
+    graph_fingerprint           TEXT NOT NULL DEFAULT '',
+    scope_books_json            TEXT NOT NULL DEFAULT '[]',
+    vector_linked_model_profile TEXT NOT NULL DEFAULT '',
+    completed_at_ms             INTEGER NOT NULL DEFAULT 0,
+    scope_generation_seq        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS world_ir_book_scope_views (
+    book_name                   TEXT NOT NULL,
+    scope_hash                  TEXT NOT NULL,
+    book_revision               INTEGER NOT NULL DEFAULT 0,
+    graph_generation            INTEGER NOT NULL DEFAULT 0,
+    graph_fingerprint           TEXT NOT NULL DEFAULT '',
+    scope_books_json            TEXT NOT NULL DEFAULT '[]',
+    vector_linked_model_profile TEXT NOT NULL DEFAULT '',
+    completed_at_ms             INTEGER NOT NULL DEFAULT 0,
+    last_used_at_ms             INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (book_name, scope_hash)
+);
+"#;
+
+const WORLD_IR_V15_INDEXES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_world_ir_entity_aliases_norm
+    ON world_ir_entity_aliases(alias_norm, book_name, uid, unit_id);
+CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source
+    ON world_ir_dependencies(source_book, source_uid, confidence DESC, target_book ASC, target_uid ASC);
+CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source_scope
+    ON world_ir_dependencies(source_book, source_uid, scope_hash, confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC);
+CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_source_unit_scope
+    ON world_ir_dependencies(source_book, source_uid, source_unit_id, scope_hash, confidence DESC, target_book ASC, target_uid ASC);
+CREATE INDEX IF NOT EXISTS idx_world_ir_dependencies_target
+    ON world_ir_dependencies(target_book, target_uid);
+CREATE INDEX IF NOT EXISTS idx_world_ir_book_scope_views_lru
+    ON world_ir_book_scope_views(book_name, last_used_at_ms ASC, scope_hash ASC);
 "#;
 
 /// Covering / partial indexes that let warm `SqliteSyncProjection::scan_selected_metadata`
@@ -956,7 +1027,7 @@ pub(super) fn apply_migrations(
         let dropped_retired = ensure_v10_sync_projection_cache(conn)?;
         ensure_v12_world_ir_schema(conn)?;
         ensure_v13_world_ir_schema(conn)?;
-        ensure_v14_world_ir_schema(conn)?;
+        ensure_v15_world_ir_schema(conn)?;
         return Ok(dropped_retired);
     }
 
@@ -996,7 +1067,7 @@ pub(super) fn apply_migrations(
         let _ = ensure_v10_sync_projection_cache_in_tx(&tx)?;
         ensure_v12_world_ir_schema_in_tx(&tx)?;
         ensure_v13_world_ir_schema_in_tx(&tx)?;
-        ensure_v14_world_ir_schema_in_tx(&tx)?;
+        ensure_v15_world_ir_schema_in_tx(&tx)?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -1092,8 +1163,8 @@ pub(super) fn apply_migrations(
         ensure_v13_world_ir_schema_in_tx(&tx)?;
     }
 
-    if (1..14).contains(&current_version) {
-        ensure_v14_world_ir_schema_in_tx(&tx)?;
+    if (1..15).contains(&current_version) {
+        ensure_v15_world_ir_schema_in_tx(&tx)?;
     }
 
     tx.execute(
@@ -1251,6 +1322,15 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, D
         }
         "world_ir_book_graph_state" => {
             "SELECT 1 FROM pragma_table_info('world_ir_book_graph_state') WHERE name = ?1 LIMIT 1"
+        }
+        "world_ir_entity_aliases" => {
+            "SELECT 1 FROM pragma_table_info('world_ir_entity_aliases') WHERE name = ?1 LIMIT 1"
+        }
+        "world_ir_dependencies" => {
+            "SELECT 1 FROM pragma_table_info('world_ir_dependencies') WHERE name = ?1 LIMIT 1"
+        }
+        "world_ir_book_scope_views" => {
+            "SELECT 1 FROM pragma_table_info('world_ir_book_scope_views') WHERE name = ?1 LIMIT 1"
         }
         _ => {
             return Err(DomainError::InternalError(format!(
@@ -1675,6 +1755,7 @@ fn ensure_v13_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> 
     Ok(())
 }
 
+#[cfg(test)]
 fn v14_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
     for table in [
         "world_ir_entity_aliases",
@@ -1702,13 +1783,7 @@ fn v14_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
     Ok(true)
 }
 
-/// Idempotently applies v14 World Compiler entity alias index, semantic dependency, and
-/// graph completion state tables (including upgrading early local v14 dev databases missing
-/// `graph_generation` or `scope_books_json`). If either `world_ir_entity_aliases` or
-/// `world_ir_dependencies` was missing prior to DDL application (e.g., partial self-heal drop),
-/// monotonically advances `graph_generation` and marks all rows incomplete inside the same
-/// transaction (while preserving `scope_books_json`) so warm compile rebuilds the graph with zero
-/// ABA collision.
+#[cfg(test)]
 fn ensure_v14_world_ir_schema_in_tx(conn: &Connection) -> Result<(), DomainError> {
     let missing_graph_data_table = !sqlite_object_exists(conn, "table", "world_ir_entity_aliases")?
         || !sqlite_object_exists(conn, "table", "world_ir_dependencies")?;
@@ -1760,17 +1835,472 @@ fn ensure_v14_world_ir_schema_in_tx(conn: &Connection) -> Result<(), DomainError
     Ok(())
 }
 
-/// Self-heals v14 World Compiler semantic graph tables and indexes with zero write locks when healthy.
-fn ensure_v14_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> {
-    if v14_world_ir_schema_healthy(conn)? {
+fn entity_aliases_has_v15_primary_key(conn: &Connection) -> Result<bool, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name
+             FROM pragma_table_info('world_ir_entity_aliases')
+             WHERE pk > 0
+             ORDER BY pk ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare inspect world_ir_entity_aliases PK", e))?;
+    let pk_cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| map_sqlite_error("Query inspect world_ir_entity_aliases PK", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_sqlite_error("Read inspect world_ir_entity_aliases PK", e))?;
+    Ok(pk_cols == ["book_name", "uid", "unit_id", "alias_norm"])
+}
+
+fn entity_aliases_norm_index_has_v15_columns(conn: &Connection) -> Result<bool, DomainError> {
+    if !sqlite_object_exists(conn, "index", "idx_world_ir_entity_aliases_norm")? {
+        return Ok(false);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT name
+             FROM pragma_index_xinfo('idx_world_ir_entity_aliases_norm')
+             WHERE \"key\" = 1
+             ORDER BY seqno ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare inspect idx_world_ir_entity_aliases_norm", e))?;
+    let cols: Vec<Option<String>> = stmt
+        .query_map([], |r| r.get::<_, Option<String>>(0))
+        .map_err(|e| map_sqlite_error("Query inspect idx_world_ir_entity_aliases_norm", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_sqlite_error("Read inspect idx_world_ir_entity_aliases_norm", e))?;
+    let expected = [
+        Some("alias_norm"),
+        Some("book_name"),
+        Some("uid"),
+        Some("unit_id"),
+    ];
+    Ok(cols.len() == expected.len()
+        && cols
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, exp)| actual.as_deref() == *exp))
+}
+
+fn book_scope_views_has_v15_primary_key(conn: &Connection) -> Result<bool, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name
+             FROM pragma_table_info('world_ir_book_scope_views')
+             WHERE pk > 0
+             ORDER BY pk ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare inspect world_ir_book_scope_views PK", e))?;
+    let pk_cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| map_sqlite_error("Query inspect world_ir_book_scope_views PK", e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_sqlite_error("Read inspect world_ir_book_scope_views PK", e))?;
+    Ok(pk_cols == ["book_name", "scope_hash"])
+}
+
+fn v15_world_ir_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    for table in [
+        "world_ir_entity_aliases",
+        "world_ir_dependencies",
+        "world_ir_book_graph_state",
+        "world_ir_book_scope_views",
+    ] {
+        if !sqlite_object_exists(conn, "table", table)? {
+            return Ok(false);
+        }
+    }
+    for col in [
+        "book_name",
+        "book_revision",
+        "graph_generation",
+        "graph_fingerprint",
+        "scope_books_json",
+        "vector_linked_model_profile",
+        "completed_at_ms",
+        "scope_generation_seq",
+    ] {
+        if !table_has_column(conn, "world_ir_book_graph_state", col)? {
+            return Ok(false);
+        }
+    }
+    if !table_has_column(conn, "world_ir_entity_aliases", "unit_id")?
+        || !entity_aliases_has_v15_primary_key(conn)?
+    {
+        return Ok(false);
+    }
+    for col in [
+        "target_unit_id",
+        "scope_hash",
+        "polarity",
+        "activation_confidence",
+        "activation_condition",
+    ] {
+        if !table_has_column(conn, "world_ir_dependencies", col)? {
+            return Ok(false);
+        }
+    }
+    for col in [
+        "book_name",
+        "scope_hash",
+        "book_revision",
+        "graph_generation",
+        "graph_fingerprint",
+        "scope_books_json",
+        "vector_linked_model_profile",
+        "completed_at_ms",
+        "last_used_at_ms",
+    ] {
+        if !table_has_column(conn, "world_ir_book_scope_views", col)? {
+            return Ok(false);
+        }
+    }
+    if !book_scope_views_has_v15_primary_key(conn)? {
+        return Ok(false);
+    }
+    if !entity_aliases_norm_index_has_v15_columns(conn)? {
+        return Ok(false);
+    }
+    for index in [
+        "idx_world_ir_dependencies_source",
+        "idx_world_ir_dependencies_source_scope",
+        "idx_world_ir_dependencies_source_unit_scope",
+        "idx_world_ir_dependencies_target",
+        "idx_world_ir_book_scope_views_lru",
+    ] {
+        if !sqlite_object_exists(conn, "index", index)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Idempotently applies v15 World Compiler unit-to-unit entity aliases, polarity-aware scoped
+/// dependencies, `world_ir_book_graph_state`, and multi-scope `world_ir_book_scope_views`.
+///
+/// Whenever any semantic-graph data table (`world_ir_entity_aliases`, `world_ir_dependencies`,
+/// or `world_ir_book_scope_views`) was missing, or v14 -> v15 column/PK migration/self-heal had
+/// to run on those tables, monotonically invalidates BOTH `world_ir_book_graph_state` and
+/// `world_ir_book_scope_views` inside the same transaction (`graph_generation = graph_generation + 1`,
+/// clearing completion fields while preserving `scope_books_json`) and syncs
+/// `world_ir_book_graph_state.scope_generation_seq` so v11 IR rebuilds cleanly with zero ABA.
+fn ensure_v15_world_ir_schema_in_tx(conn: &Connection) -> Result<(), DomainError> {
+    let missing_aliases = !sqlite_object_exists(conn, "table", "world_ir_entity_aliases")?;
+    let missing_deps = !sqlite_object_exists(conn, "table", "world_ir_dependencies")?;
+    let missing_scope_views = !sqlite_object_exists(conn, "table", "world_ir_book_scope_views")?;
+
+    conn.execute_batch(WORLD_IR_V15_TABLES_DDL)
+        .map_err(|error| {
+            map_sqlite_error(
+                "Failed to apply v15 world_ir semantic graph tables schema",
+                error,
+            )
+        })?;
+
+    let mut added_graph_state_scope_seq = false;
+    for (col, alter_sql) in [
+        (
+            "book_revision",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN book_revision INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "graph_generation",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN graph_generation INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "graph_fingerprint",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN graph_fingerprint TEXT NOT NULL DEFAULT '';",
+        ),
+        (
+            "scope_books_json",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN scope_books_json TEXT NOT NULL DEFAULT '[]';",
+        ),
+        (
+            "vector_linked_model_profile",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN vector_linked_model_profile TEXT NOT NULL DEFAULT '';",
+        ),
+        (
+            "completed_at_ms",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN completed_at_ms INTEGER NOT NULL DEFAULT 0;",
+        ),
+        (
+            "scope_generation_seq",
+            "ALTER TABLE world_ir_book_graph_state ADD COLUMN scope_generation_seq INTEGER NOT NULL DEFAULT 0;",
+        ),
+    ] {
+        if !table_has_column(conn, "world_ir_book_graph_state", col)? {
+            conn.execute_batch(alter_sql).map_err(|error| {
+                map_sqlite_error(
+                    &format!("Add {col} column to world_ir_book_graph_state"),
+                    error,
+                )
+            })?;
+            if col == "scope_generation_seq" {
+                added_graph_state_scope_seq = true;
+            }
+        }
+    }
+
+    let mut rebuilt_scope_views = false;
+    let mut added_scope_view_column = false;
+    let scope_views_pk_ok = table_has_column(conn, "world_ir_book_scope_views", "book_name")?
+        && table_has_column(conn, "world_ir_book_scope_views", "scope_hash")?
+        && book_scope_views_has_v15_primary_key(conn)?;
+    if !scope_views_pk_ok {
+        conn.execute_batch(
+            "DROP TABLE world_ir_book_scope_views;
+             CREATE TABLE world_ir_book_scope_views (
+                 book_name                   TEXT NOT NULL,
+                 scope_hash                  TEXT NOT NULL,
+                 book_revision               INTEGER NOT NULL DEFAULT 0,
+                 graph_generation            INTEGER NOT NULL DEFAULT 0,
+                 graph_fingerprint           TEXT NOT NULL DEFAULT '',
+                 scope_books_json            TEXT NOT NULL DEFAULT '[]',
+                 vector_linked_model_profile TEXT NOT NULL DEFAULT '',
+                 completed_at_ms             INTEGER NOT NULL DEFAULT 0,
+                 last_used_at_ms             INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (book_name, scope_hash)
+             );",
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Recreate world_ir_book_scope_views with v15 (book_name, scope_hash) PK",
+                error,
+            )
+        })?;
+        rebuilt_scope_views = true;
+    } else {
+        for (col, alter_sql) in [
+            (
+                "book_revision",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN book_revision INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "graph_generation",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN graph_generation INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "graph_fingerprint",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN graph_fingerprint TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "scope_books_json",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN scope_books_json TEXT NOT NULL DEFAULT '[]';",
+            ),
+            (
+                "vector_linked_model_profile",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN vector_linked_model_profile TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "completed_at_ms",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN completed_at_ms INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "last_used_at_ms",
+                "ALTER TABLE world_ir_book_scope_views ADD COLUMN last_used_at_ms INTEGER NOT NULL DEFAULT 0;",
+            ),
+        ] {
+            if !table_has_column(conn, "world_ir_book_scope_views", col)? {
+                conn.execute_batch(alter_sql).map_err(|error| {
+                    map_sqlite_error(
+                        &format!("Add {col} column to world_ir_book_scope_views"),
+                        error,
+                    )
+                })?;
+                added_scope_view_column = true;
+            }
+        }
+    }
+
+    let mut rebuilt_aliases = false;
+    let aliases_has_unit_id = table_has_column(conn, "world_ir_entity_aliases", "unit_id")?;
+    if !aliases_has_unit_id || !entity_aliases_has_v15_primary_key(conn)? {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS world_ir_entity_aliases_v15;
+             CREATE TABLE world_ir_entity_aliases_v15 (
+                 book_name      TEXT NOT NULL,
+                 uid            INTEGER NOT NULL,
+                 unit_id        TEXT NOT NULL DEFAULT '',
+                 canonical_name TEXT NOT NULL DEFAULT '',
+                 alias_raw      TEXT NOT NULL,
+                 alias_norm     TEXT NOT NULL,
+                 alias_source   TEXT NOT NULL DEFAULT 'key',
+                 PRIMARY KEY (book_name, uid, unit_id, alias_norm)
+             );",
+        )
+        .map_err(|error| {
+            map_sqlite_error("Create staging world_ir_entity_aliases_v15 table", error)
+        })?;
+
+        let copy_sql = if aliases_has_unit_id {
+            "INSERT OR REPLACE INTO world_ir_entity_aliases_v15 (
+                 book_name, uid, unit_id, canonical_name, alias_raw, alias_norm, alias_source
+             )
+             SELECT book_name, uid, COALESCE(unit_id, ''), canonical_name, alias_raw, alias_norm, alias_source
+             FROM world_ir_entity_aliases"
+        } else {
+            "INSERT OR REPLACE INTO world_ir_entity_aliases_v15 (
+                 book_name, uid, unit_id, canonical_name, alias_raw, alias_norm, alias_source
+             )
+             SELECT book_name, uid, '', canonical_name, alias_raw, alias_norm, alias_source
+             FROM world_ir_entity_aliases"
+        };
+        conn.execute(copy_sql, []).map_err(|error| {
+            map_sqlite_error("Migrate rows into world_ir_entity_aliases_v15", error)
+        })?;
+
+        conn.execute_batch(
+            "DROP TABLE world_ir_entity_aliases;
+             ALTER TABLE world_ir_entity_aliases_v15 RENAME TO world_ir_entity_aliases;",
+        )
+        .map_err(|error| {
+            map_sqlite_error("Swap world_ir_entity_aliases to v15 4-column PK", error)
+        })?;
+        rebuilt_aliases = true;
+    }
+
+    let mut added_dep_column = false;
+    for (col, alter_sql) in [
+        (
+            "target_unit_id",
+            "ALTER TABLE world_ir_dependencies ADD COLUMN target_unit_id TEXT NOT NULL DEFAULT '';",
+        ),
+        (
+            "scope_hash",
+            "ALTER TABLE world_ir_dependencies ADD COLUMN scope_hash TEXT NOT NULL DEFAULT '';",
+        ),
+        (
+            "polarity",
+            "ALTER TABLE world_ir_dependencies ADD COLUMN polarity TEXT NOT NULL DEFAULT 'positive';",
+        ),
+        (
+            "activation_confidence",
+            "ALTER TABLE world_ir_dependencies ADD COLUMN activation_confidence REAL NOT NULL DEFAULT 0.90;",
+        ),
+        (
+            "activation_condition",
+            "ALTER TABLE world_ir_dependencies ADD COLUMN activation_condition TEXT NOT NULL DEFAULT '';",
+        ),
+    ] {
+        if !table_has_column(conn, "world_ir_dependencies", col)? {
+            conn.execute_batch(alter_sql).map_err(|error| {
+                map_sqlite_error(&format!("Add {col} column to world_ir_dependencies"), error)
+            })?;
+            added_dep_column = true;
+        }
+    }
+
+    if sqlite_object_exists(conn, "index", "idx_world_ir_entity_aliases_norm")?
+        && !entity_aliases_norm_index_has_v15_columns(conn)?
+    {
+        conn.execute_batch("DROP INDEX idx_world_ir_entity_aliases_norm;")
+            .map_err(|error| {
+                map_sqlite_error("Drop legacy v14 idx_world_ir_entity_aliases_norm", error)
+            })?;
+    }
+
+    conn.execute_batch(WORLD_IR_V15_INDEXES_DDL)
+        .map_err(|error| {
+            map_sqlite_error(
+                "Failed to create v15 world_ir semantic graph indexes",
+                error,
+            )
+        })?;
+
+    if (missing_scope_views || rebuilt_scope_views) && !missing_deps {
+        conn.execute(
+            "DELETE FROM world_ir_dependencies WHERE scope_hash != ''",
+            [],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Purge orphaned scoped world_ir_dependencies after recreating world_ir_book_scope_views",
+                error,
+            )
+        })?;
+    }
+
+    let should_invalidate = missing_aliases
+        || rebuilt_aliases
+        || missing_deps
+        || added_dep_column
+        || missing_scope_views
+        || rebuilt_scope_views
+        || added_scope_view_column;
+    if should_invalidate {
+        conn.execute(
+            "UPDATE world_ir_book_graph_state
+             SET graph_generation = graph_generation + 1,
+                 graph_fingerprint = '',
+                 vector_linked_model_profile = '',
+                 completed_at_ms = 0",
+            [],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Failed to invalidate world_ir_book_graph_state during v15 migration/self-heal",
+                error,
+            )
+        })?;
+        conn.execute(
+            "UPDATE world_ir_book_scope_views
+             SET graph_generation = graph_generation + 1,
+                 graph_fingerprint = '',
+                 vector_linked_model_profile = '',
+                 completed_at_ms = 0",
+            [],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Failed to invalidate world_ir_book_scope_views during v15 migration/self-heal",
+                error,
+            )
+        })?;
+    }
+
+    if added_graph_state_scope_seq || should_invalidate {
+        conn.execute(
+            "UPDATE world_ir_book_graph_state
+             SET scope_generation_seq = MAX(
+                 scope_generation_seq,
+                 graph_generation,
+                 COALESCE(
+                     (SELECT MAX(v.graph_generation)
+                      FROM world_ir_book_scope_views v
+                      WHERE v.book_name = world_ir_book_graph_state.book_name),
+                     0
+                 )
+             )",
+            [],
+        )
+        .map_err(|error| {
+            map_sqlite_error(
+                "Failed to backfill world_ir_book_graph_state.scope_generation_seq",
+                error,
+            )
+        })?;
+    }
+
+    if !v15_world_ir_schema_healthy(conn)? {
+        return Err(DomainError::InternalError(
+            "v15 world_ir schema remains unhealthy after migration/self-heal".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Self-heals v15 World Compiler semantic graph tables, columns, and indexes with zero write
+/// locks when healthy.
+fn ensure_v15_world_ir_schema(conn: &mut Connection) -> Result<(), DomainError> {
+    if v15_world_ir_schema_healthy(conn)? {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| map_sqlite_error("Begin v14 world_ir schema self-heal tx", e))?;
-    ensure_v14_world_ir_schema_in_tx(&tx)?;
+        .map_err(|e| map_sqlite_error("Begin v15 world_ir schema self-heal tx", e))?;
+    ensure_v15_world_ir_schema_in_tx(&tx)?;
     tx.commit()
-        .map_err(|e| map_sqlite_error("Commit v14 world_ir schema self-heal tx", e))?;
+        .map_err(|e| map_sqlite_error("Commit v15 world_ir schema self-heal tx", e))?;
     Ok(())
 }
 
@@ -2485,7 +3015,7 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
                 assert_eq!(version, SCHEMA_VERSION);
-                assert_eq!(SCHEMA_VERSION, 14);
+                assert_eq!(SCHEMA_VERSION, 15);
 
                 for (kind, name) in [
                     ("table", "presets"),
@@ -2504,6 +3034,7 @@ mod tests {
                     ("table", "world_ir_entity_aliases"),
                     ("table", "world_ir_dependencies"),
                     ("table", "world_ir_book_graph_state"),
+                    ("table", "world_ir_book_scope_views"),
                     ("index", "idx_world_ir_entries_book_ver"),
                     ("index", "idx_world_ir_units_book_uid"),
                     ("index", "idx_world_ir_units_book_domain_slot"),
@@ -2513,7 +3044,10 @@ mod tests {
                     ("index", "idx_world_ir_triples_book_object_lower"),
                     ("index", "idx_world_ir_entity_aliases_norm"),
                     ("index", "idx_world_ir_dependencies_source"),
+                    ("index", "idx_world_ir_dependencies_source_scope"),
+                    ("index", "idx_world_ir_dependencies_source_unit_scope"),
                     ("index", "idx_world_ir_dependencies_target"),
+                    ("index", "idx_world_ir_book_scope_views_lru"),
                     ("trigger", "trg_world_ir_units_ai"),
                     ("trigger", "trg_world_ir_units_ad"),
                     ("trigger", "trg_world_ir_units_au"),
@@ -3524,6 +4058,7 @@ mod tests {
                 assert!(v12_world_ir_schema_healthy(tx)?);
                 assert!(v13_world_ir_schema_healthy(tx)?);
                 assert!(v14_world_ir_schema_healthy(tx)?);
+                assert!(v15_world_ir_schema_healthy(tx)?);
 
                 // Pre-existing `world_books` and `world_entries` survived untouched.
                 let (book_rev, entry_comment, entry_content): (i64, String, String) = tx
@@ -3823,6 +4358,7 @@ mod tests {
                 assert!(v12_world_ir_schema_healthy(tx)?);
                 assert!(v13_world_ir_schema_healthy(tx)?);
                 assert!(v14_world_ir_schema_healthy(tx)?);
+                assert!(v15_world_ir_schema_healthy(tx)?);
 
                 // Pre-existing v12 rows survive intact with default v13 columns.
                 let (fp, entry_eval, core_card): (String, i64, String) = tx
@@ -3950,10 +4486,10 @@ mod tests {
             .expect("seed v13 state");
         }
 
-        let library = SqliteLibrary::open(temp.path()).expect("upgrade v13 to v14");
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v13 to current schema");
         assert_eq!(
             library.get_meta("schema_version").expect("schema_version"),
-            Some("14".to_string())
+            Some(SCHEMA_VERSION.to_string())
         );
 
         library
@@ -3961,8 +4497,9 @@ mod tests {
                 let version: i64 = tx
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("read user_version", e))?;
-                assert_eq!(version, 14);
+                assert_eq!(version, SCHEMA_VERSION);
                 assert!(v14_world_ir_schema_healthy(tx)?);
+                assert!(v15_world_ir_schema_healthy(tx)?);
 
                 // Pre-existing v13 IR row survives untouched.
                 let card: String = tx
@@ -4042,15 +4579,15 @@ mod tests {
                 )
                 .map_err(|e| map_sqlite_error("insert v14 book graph state", e))?;
 
-                // Idempotent re-run on v14.
-                ensure_v14_world_ir_schema_in_tx(tx)?;
+                // Idempotent re-run on current schema.
+                ensure_v15_world_ir_schema_in_tx(tx)?;
                 let integrity: String = tx
                     .pragma_query_value(None, "integrity_check", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("integrity_check", e))?;
                 assert_eq!(integrity, "ok");
                 Ok(())
             })
-            .expect("verify v13 -> v14 migration");
+            .expect("verify v13 -> current migration");
 
         // Dropping only a v14 index must self-heal cleanly on reopen while keeping graph state intact.
         drop(library);
@@ -4249,5 +4786,750 @@ mod tests {
                 Ok(())
             })
             .expect("verify early local v14 dev DB ALTER TABLE upgrade");
+    }
+
+    #[test]
+    fn upgrades_v14_database_to_v15_and_self_heals_scope_views_dependencies_and_aliases_zero_aba() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        // 1. Seed a genuine v14 database with 3-col PK aliases, v14 dependencies, and completed graph state.
+        {
+            let conn = Connection::open(&db_path).expect("open v14 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+                .expect("apply world FTS triggers");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+                .expect("apply v8");
+            ensure_v9_schema_in_tx(&conn).expect("apply v9");
+            ensure_v10_sync_projection_cache_in_tx(&conn).expect("apply v10");
+            ensure_v12_world_ir_schema_in_tx(&conn).expect("apply v12");
+            ensure_v13_world_ir_schema_in_tx(&conn).expect("apply v13");
+            ensure_v14_world_ir_schema_in_tx(&conn).expect("apply v14");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '14');
+                 INSERT INTO world_ir_entries (
+                    book_name, uid, content_sha256, input_fingerprint, ir_version, role_kind, audience,
+                    compiler_mode, core_card, disambiguation_hints_json,
+                    guarded_external_predicate, requires_runtime_eval, compiled_at_ms
+                 ) VALUES (
+                    'V14Book', 11, 'sha-v14', 'fp-v14', 10, 'declarative_entity', 'foreground',
+                    'local_heuristic', 'V14 Card', '[]', NULL, 0, 1700000100
+                 );
+                 INSERT INTO world_ir_entity_aliases (
+                    book_name, uid, canonical_name, alias_raw, alias_norm, alias_source
+                 ) VALUES (
+                    'V14Book', 11, '月蚀仪式', '月蚀仪式', '月蚀仪式', 'comment'
+                 );
+                 INSERT INTO world_ir_dependencies (
+                    source_book, source_uid, source_unit_id, target_book, target_uid,
+                    relation, confidence, resolution_source, matched_mention
+                 ) VALUES (
+                    'V14Book', 11, 'V14Book#11#u00:core', 'V14Book', 12,
+                    'triggers', 0.93, 'exact_alias', '月蚀仪式'
+                 );
+                 INSERT INTO world_ir_book_graph_state (
+                    book_name, book_revision, graph_generation, graph_fingerprint,
+                    scope_books_json, vector_linked_model_profile, completed_at_ms
+                 ) VALUES (
+                    'V14Book', 4, 1, 'fp-v14-graph',
+                    '[\"SiblingBook\",\"V14Book\"]', 'bge-m3', 1700000200
+                 );
+                 PRAGMA user_version = 14;",
+            )
+            .expect("seed v14 state");
+        }
+
+        // 2. Opening migrates v14 -> v15 cleanly.
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v14 to v15");
+        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("15".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, 15);
+                assert!(v15_world_ir_schema_healthy(tx)?);
+                assert!(entity_aliases_has_v15_primary_key(tx)?);
+                assert!(entity_aliases_norm_index_has_v15_columns(tx)?);
+
+                // Pre-existing IR entry survived untouched.
+                let card: String = tx
+                    .query_row(
+                        "SELECT core_card FROM world_ir_entries WHERE book_name = 'V14Book' AND uid = 11",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read preserved v14 entry", e))?;
+                assert_eq!(card, "V14 Card");
+
+                // Migrated alias row has unit_id = '' and 4-column PK allows distinct unit_id on same (book, uid, alias_norm).
+                let migrated_unit_id: String = tx
+                    .query_row(
+                        "SELECT unit_id FROM world_ir_entity_aliases
+                         WHERE book_name = 'V14Book' AND uid = 11 AND alias_norm = '月蚀仪式'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated alias unit_id", e))?;
+                assert_eq!(migrated_unit_id, "");
+
+                tx.execute(
+                    "INSERT INTO world_ir_entity_aliases (
+                        book_name, uid, unit_id, canonical_name, alias_raw, alias_norm, alias_source
+                     ) VALUES (
+                        'V14Book', 11, 'V14Book#11#u01:ritual', '月蚀仪式', '月蚀仪式', '月蚀仪式', 'unit_title'
+                     )",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert second unit_id alias on same uid", e))?;
+
+                // Migrated dependency row received all 5 v15 default columns.
+                let (target_unit_id, scope_hash, polarity, act_conf, act_cond): (
+                    String,
+                    String,
+                    String,
+                    f64,
+                    String,
+                ) = tx
+                    .query_row(
+                        "SELECT target_unit_id, scope_hash, polarity, activation_confidence, activation_condition
+                         FROM world_ir_dependencies
+                         WHERE source_book = 'V14Book' AND source_uid = 11",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated v15 dependency columns", e))?;
+                assert_eq!(target_unit_id, "");
+                assert_eq!(scope_hash, "");
+                assert_eq!(polarity, "positive");
+                assert!((act_conf - 0.90).abs() < 1e-6);
+                assert_eq!(act_cond, "");
+
+                // v14 -> v15 migration monotonically invalidated book graph state (gen 1 -> 2, preserving scope).
+                let (generation, fp, scope, profile, completed): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    i64,
+                ) = tx
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, scope_books_json,
+                                vector_linked_model_profile, completed_at_ms
+                         FROM world_ir_book_graph_state WHERE book_name = 'V14Book'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read invalidated graph state after v14->v15", e))?;
+                assert_eq!(generation, 2);
+                assert!(fp.is_empty());
+                assert!(profile.is_empty());
+                assert_eq!(completed, 0);
+                assert_eq!(scope, r#"["SiblingBook","V14Book"]"#);
+
+                // Re-running ensure_v15_world_ir_schema_in_tx is strictly idempotent (gen stays 2).
+                ensure_v15_world_ir_schema_in_tx(tx)?;
+                let gen_after_idem: i64 = tx
+                    .query_row(
+                        "SELECT graph_generation FROM world_ir_book_graph_state WHERE book_name = 'V14Book'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph_generation after idempotent run", e))?;
+                assert_eq!(gen_after_idem, 2);
+
+                // Seed completed v15 graph state, scope view, and scoped cross-book edge, then verify EXPLAIN plans.
+                tx.execute(
+                    "UPDATE world_ir_book_graph_state
+                     SET graph_generation = 3,
+                         graph_fingerprint = 'fp-v15-ready',
+                         vector_linked_model_profile = 'bge-m3',
+                         completed_at_ms = 1700000300
+                     WHERE book_name = 'V14Book'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed completed v15 graph state", e))?;
+                tx.execute(
+                    "INSERT INTO world_ir_book_scope_views (
+                        book_name, scope_hash, book_revision, graph_generation, graph_fingerprint,
+                        scope_books_json, vector_linked_model_profile, completed_at_ms, last_used_at_ms
+                     ) VALUES (
+                        'V14Book', 'scope-h1', 4, 1, 'fp-scope-h1',
+                        '[\"SiblingBook\",\"V14Book\"]', 'bge-m3', 1700000300, 1700000300
+                     )",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed v15 scope view", e))?;
+                tx.execute(
+                    "INSERT INTO world_ir_dependencies (
+                        source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                        scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                        resolution_source, matched_mention
+                     ) VALUES (
+                        'V14Book', 11, 'V14Book#11#u00:core', 'SiblingBook', 20, 'SiblingBook#20#u00:core',
+                        'scope-h1', 'requires', 'positive', 0.95, 0.91, '满月时',
+                        'exact_alias', '月光圣契'
+                     )",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed v15 scoped cross-book edge", e))?;
+
+                for (query, expected_index) in [
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT book_name, uid, unit_id FROM world_ir_entity_aliases
+                         WHERE alias_norm = '月蚀仪式'",
+                        "idx_world_ir_entity_aliases_norm",
+                    ),
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT target_book, target_uid, target_unit_id FROM world_ir_dependencies
+                         WHERE source_book = 'V14Book' AND source_uid = 11 AND scope_hash IN ('', 'scope-h1')
+                         ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
+                         LIMIT 5",
+                        "idx_world_ir_dependencies_source_scope",
+                    ),
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT target_book, target_uid FROM world_ir_dependencies
+                         WHERE source_book = 'V14Book' AND source_uid = 11
+                           AND source_unit_id IN ('', 'V14Book#11#u00:core')
+                           AND scope_hash IN ('', 'scope-h1')
+                         ORDER BY confidence DESC, activation_confidence DESC, target_book ASC, target_uid ASC, target_unit_id ASC
+                         LIMIT 5",
+                        "idx_world_ir_dependencies_source_unit_scope",
+                    ),
+                    (
+                        "EXPLAIN QUERY PLAN
+                         SELECT scope_hash FROM world_ir_book_scope_views
+                         WHERE book_name = 'V14Book'
+                         ORDER BY last_used_at_ms ASC, scope_hash ASC
+                         LIMIT 1",
+                        "idx_world_ir_book_scope_views_lru",
+                    ),
+                ] {
+                    let mut stmt = tx
+                        .prepare(query)
+                        .map_err(|e| map_sqlite_error("prepare v15 explain", e))?;
+                    let plans: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .map_err(|e| map_sqlite_error("query v15 explain", e))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| map_sqlite_error("read v15 explain", e))?;
+                    assert!(
+                        plans.iter().any(|detail| detail.contains(expected_index)),
+                        "expected `{expected_index}` in v15 query plan, got {plans:?}"
+                    );
+                }
+
+                let integrity: String = tx
+                    .pragma_query_value(None, "integrity_check", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("integrity_check", e))?;
+                assert_eq!(integrity, "ok");
+                Ok(())
+            })
+            .expect("verify v14 -> v15 upgrade");
+
+        // 3. Index-only drop on v15 self-heals cleanly without invalidating graph state or scope views.
+        drop(library);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v15 db to drop indexes");
+            conn.execute_batch(
+                "DROP INDEX idx_world_ir_dependencies_source_scope;
+                 DROP INDEX idx_world_ir_book_scope_views_lru;",
+            )
+            .expect("drop two v15 indexes");
+        }
+        let healed_idx = SqliteLibrary::open(temp.path()).expect("self-heal dropped v15 indexes");
+        healed_idx
+            .with_read(|conn| {
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                let (gs_gen, gs_fp): (i64, String) = conn
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint FROM world_ir_book_graph_state WHERE book_name = 'V14Book'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph state after v15 index heal", e))?;
+                assert_eq!(gs_gen, 3);
+                assert_eq!(gs_fp, "fp-v15-ready");
+                let (sv_gen, sv_fp): (i64, String) = conn
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint FROM world_ir_book_scope_views
+                         WHERE book_name = 'V14Book' AND scope_hash = 'scope-h1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read scope view after v15 index heal", e))?;
+                assert_eq!(sv_gen, 1);
+                assert_eq!(sv_fp, "fp-scope-h1");
+                Ok(())
+            })
+            .expect("verify v15 index-only self-heal preserves state");
+
+        // 4. Dropping `world_ir_book_scope_views` recreates it, purges orphaned scoped cross-book edges
+        // (preserving intra-book scope_hash = ''), and monotonically invalidates `world_ir_book_graph_state` (3 -> 4).
+        drop(healed_idx);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v15 db to drop scope views");
+            conn.execute_batch("DROP TABLE world_ir_book_scope_views;")
+                .expect("drop world_ir_book_scope_views");
+        }
+        let healed_sv =
+            SqliteLibrary::open(temp.path()).expect("self-heal dropped world_ir_book_scope_views");
+        healed_sv
+            .with_tx(|tx| {
+                assert!(v15_world_ir_schema_healthy(tx)?);
+                let (gs_gen, gs_fp, gs_scope, gs_completed): (i64, String, String, i64) = tx
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, scope_books_json, completed_at_ms
+                         FROM world_ir_book_graph_state WHERE book_name = 'V14Book'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph state after scope views drop", e))?;
+                assert_eq!(gs_gen, 4);
+                assert!(gs_fp.is_empty());
+                assert_eq!(gs_completed, 0);
+                assert_eq!(gs_scope, r#"["SiblingBook","V14Book"]"#);
+
+                let scoped_remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_dependencies WHERE scope_hash != ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count orphaned scoped edges", e))?;
+                assert_eq!(
+                    scoped_remaining, 0,
+                    "orphaned scoped cross-book edges must be purged when scope_views table is recreated"
+                );
+                let intra_remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_dependencies WHERE scope_hash = ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count intra edges", e))?;
+                assert_eq!(intra_remaining, 1);
+
+                // Re-seed completed graph state (gen 5) and scope view (gen 1) before testing deps drop.
+                tx.execute(
+                    "UPDATE world_ir_book_graph_state
+                     SET graph_generation = 5, graph_fingerprint = 'fp-v15-5', completed_at_ms = 1700000500
+                     WHERE book_name = 'V14Book'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("reseed graph state gen 5", e))?;
+                tx.execute(
+                    "INSERT INTO world_ir_book_scope_views (
+                        book_name, scope_hash, book_revision, graph_generation, graph_fingerprint,
+                        scope_books_json, vector_linked_model_profile, completed_at_ms, last_used_at_ms
+                     ) VALUES (
+                        'V14Book', 'scope-h1', 4, 1, 'fp-sv-1',
+                        '[\"SiblingBook\",\"V14Book\"]', 'bge-m3', 1700000500, 1700000500
+                     )",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("reseed scope view gen 1", e))?;
+                Ok(())
+            })
+            .expect("verify dropped world_ir_book_scope_views self-heal");
+
+        // 5. Dropping `world_ir_dependencies` monotonically invalidates BOTH `world_ir_book_graph_state`
+        // (5 -> 6) AND `world_ir_book_scope_views` (1 -> 2), preserving `scope_books_json`.
+        drop(healed_sv);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v15 db to drop deps");
+            conn.execute_batch("DROP TABLE world_ir_dependencies;")
+                .expect("drop world_ir_dependencies");
+        }
+        let healed_deps =
+            SqliteLibrary::open(temp.path()).expect("self-heal dropped world_ir_dependencies");
+        healed_deps
+            .with_tx(|tx| {
+                assert!(v15_world_ir_schema_healthy(tx)?);
+                let (gs_gen, gs_fp, gs_completed): (i64, String, i64) = tx
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, completed_at_ms
+                         FROM world_ir_book_graph_state WHERE book_name = 'V14Book'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph state after v15 deps drop", e))?;
+                assert_eq!(gs_gen, 6);
+                assert!(gs_fp.is_empty());
+                assert_eq!(gs_completed, 0);
+
+                let (sv_gen, sv_fp, sv_scope, sv_profile, sv_completed): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    i64,
+                ) = tx
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, scope_books_json,
+                                vector_linked_model_profile, completed_at_ms
+                         FROM world_ir_book_scope_views
+                         WHERE book_name = 'V14Book' AND scope_hash = 'scope-h1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read scope view after v15 deps drop", e))?;
+                assert_eq!(sv_gen, 2);
+                assert!(sv_fp.is_empty());
+                assert!(sv_profile.is_empty());
+                assert_eq!(sv_completed, 0);
+                assert_eq!(sv_scope, r#"["SiblingBook","V14Book"]"#);
+
+                // Re-seed completed states (graph_state 7, scope_view 3) before testing aliases drop.
+                tx.execute(
+                    "UPDATE world_ir_book_graph_state
+                     SET graph_generation = 7, graph_fingerprint = 'fp-v15-7', completed_at_ms = 1700000700
+                     WHERE book_name = 'V14Book'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("reseed graph state gen 7", e))?;
+                tx.execute(
+                    "UPDATE world_ir_book_scope_views
+                     SET graph_generation = 3, graph_fingerprint = 'fp-sv-3', completed_at_ms = 1700000700
+                     WHERE book_name = 'V14Book' AND scope_hash = 'scope-h1'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("reseed scope view gen 3", e))?;
+                Ok(())
+            })
+            .expect("verify dropped world_ir_dependencies self-heal");
+
+        // 6. Dropping `world_ir_entity_aliases` recreates 4-col PK + 4-col index and monotonically
+        // invalidates BOTH `world_ir_book_graph_state` (7 -> 8) AND `world_ir_book_scope_views` (3 -> 4).
+        drop(healed_deps);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v15 db to drop aliases");
+            conn.execute_batch("DROP TABLE world_ir_entity_aliases;")
+                .expect("drop world_ir_entity_aliases");
+        }
+        let healed_aliases =
+            SqliteLibrary::open(temp.path()).expect("self-heal dropped world_ir_entity_aliases");
+        healed_aliases
+            .with_read(|conn| {
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                assert!(entity_aliases_has_v15_primary_key(conn)?);
+                assert!(entity_aliases_norm_index_has_v15_columns(conn)?);
+                let (gs_gen, gs_fp, gs_completed): (i64, String, i64) = conn
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, completed_at_ms
+                         FROM world_ir_book_graph_state WHERE book_name = 'V14Book'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph state after v15 aliases drop", e))?;
+                assert_eq!(gs_gen, 8);
+                assert!(gs_fp.is_empty());
+                assert_eq!(gs_completed, 0);
+
+                let (sv_gen, sv_fp, sv_scope, sv_completed): (i64, String, String, i64) = conn
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, scope_books_json, completed_at_ms
+                         FROM world_ir_book_scope_views
+                         WHERE book_name = 'V14Book' AND scope_hash = 'scope-h1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read scope view after v15 aliases drop", e))?;
+                assert_eq!(sv_gen, 4);
+                assert!(sv_fp.is_empty());
+                assert_eq!(sv_completed, 0);
+                assert_eq!(sv_scope, r#"["SiblingBook","V14Book"]"#);
+                Ok(())
+            })
+            .expect("verify dropped world_ir_entity_aliases self-heal");
+    }
+
+    #[test]
+    fn codex_r1_p2_01_v15_scope_views_missing_columns_self_heal_and_reopen_idempotent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+
+        // 1. Initialize a genuine v15 database, then simulate a corrupted/partial v15 DB whose
+        // `world_ir_book_scope_views` is missing `last_used_at_ms` & `vector_linked_model_profile`
+        // and whose `world_ir_book_graph_state` is missing `scope_generation_seq`.
+        drop(SqliteLibrary::open(temp.path()).expect("init fresh v15 db"));
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v15 db");
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_world_ir_book_scope_views_lru;
+                 DROP TABLE world_ir_book_scope_views;
+                 CREATE TABLE world_ir_book_scope_views (
+                     book_name         TEXT NOT NULL,
+                     scope_hash        TEXT NOT NULL,
+                     book_revision     INTEGER NOT NULL DEFAULT 0,
+                     graph_generation  INTEGER NOT NULL DEFAULT 0,
+                     graph_fingerprint TEXT NOT NULL DEFAULT '',
+                     scope_books_json  TEXT NOT NULL DEFAULT '[]',
+                     completed_at_ms   INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (book_name, scope_hash)
+                 );
+                 INSERT INTO world_ir_book_scope_views (
+                     book_name, scope_hash, book_revision, graph_generation,
+                     graph_fingerprint, scope_books_json, completed_at_ms
+                 ) VALUES (
+                     'HealBook', 'scope-h1', 4, 5,
+                     'fp-stale-view', '[\"HealBook\",\"SiblingA\"]', 1700000500
+                 );
+                 DROP TABLE world_ir_book_graph_state;
+                 CREATE TABLE world_ir_book_graph_state (
+                     book_name                   TEXT PRIMARY KEY,
+                     book_revision               INTEGER NOT NULL DEFAULT 0,
+                     graph_generation            INTEGER NOT NULL DEFAULT 0,
+                     graph_fingerprint           TEXT NOT NULL DEFAULT '',
+                     scope_books_json            TEXT NOT NULL DEFAULT '[]',
+                     vector_linked_model_profile TEXT NOT NULL DEFAULT '',
+                     completed_at_ms             INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO world_ir_book_graph_state (
+                     book_name, book_revision, graph_generation, graph_fingerprint,
+                     scope_books_json, vector_linked_model_profile, completed_at_ms
+                 ) VALUES (
+                     'HealBook', 4, 3, 'fp-stale-book',
+                     '[\"HealBook\",\"SiblingA\"]', 'bge-m3', 1700000500
+                 );",
+            )
+            .expect("simulate v15 DB missing scope_views & scope_generation_seq columns");
+            assert!(
+                !v15_world_ir_schema_healthy(&conn).expect("check unhealthy"),
+                "partial v15 DB missing columns must report unhealthy"
+            );
+        }
+
+        // 2. First reopen self-heals missing columns, creates LRU index, monotonically invalidates
+        // stale rows, and backfills `scope_generation_seq`.
+        let healed = SqliteLibrary::open(temp.path()).expect("self-heal partial v15 DB");
+        healed
+            .with_read(|conn| {
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                assert!(book_scope_views_has_v15_primary_key(conn)?);
+                assert!(sqlite_object_exists(
+                    conn,
+                    "index",
+                    "idx_world_ir_book_scope_views_lru"
+                )?);
+
+                let (gs_gen, gs_fp, gs_scope, gs_profile, gs_completed, gs_seq): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    i64,
+                    i64,
+                ) = conn
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, scope_books_json,
+                                vector_linked_model_profile, completed_at_ms, scope_generation_seq
+                         FROM world_ir_book_graph_state WHERE book_name = 'HealBook'",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
+                        },
+                    )
+                    .map_err(|e| map_sqlite_error("read healed graph state", e))?;
+                assert_eq!(gs_gen, 4, "book graph state must be invalidated (3 -> 4)");
+                assert!(gs_fp.is_empty());
+                assert!(gs_profile.is_empty());
+                assert_eq!(gs_completed, 0);
+                assert_eq!(gs_scope, r#"["HealBook","SiblingA"]"#);
+                assert_eq!(
+                    gs_seq, 6,
+                    "scope_generation_seq must backfill to max(0, 4, 6) == 6"
+                );
+
+                let (sv_gen, sv_fp, sv_scope, sv_profile, sv_completed, sv_last_used): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    i64,
+                    i64,
+                ) = conn
+                    .query_row(
+                        "SELECT graph_generation, graph_fingerprint, scope_books_json,
+                                vector_linked_model_profile, completed_at_ms, last_used_at_ms
+                         FROM world_ir_book_scope_views
+                         WHERE book_name = 'HealBook' AND scope_hash = 'scope-h1'",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
+                        },
+                    )
+                    .map_err(|e| map_sqlite_error("read healed scope view", e))?;
+                assert_eq!(sv_gen, 6, "scope view must be invalidated (5 -> 6)");
+                assert!(sv_fp.is_empty());
+                assert!(sv_profile.is_empty());
+                assert_eq!(sv_completed, 0);
+                assert_eq!(sv_last_used, 0);
+                assert_eq!(sv_scope, r#"["HealBook","SiblingA"]"#);
+                Ok(())
+            })
+            .expect("verify first self-heal pass");
+
+        // 3. Second reopen is a strictly idempotent no-op (generations do not advance again).
+        drop(healed);
+        let reopened = SqliteLibrary::open(temp.path()).expect("idempotent second reopen");
+        reopened
+            .with_read(|conn| {
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                let (gs_gen, gs_seq): (i64, i64) = conn
+                    .query_row(
+                        "SELECT graph_generation, scope_generation_seq
+                         FROM world_ir_book_graph_state WHERE book_name = 'HealBook'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph state on second reopen", e))?;
+                assert_eq!(gs_gen, 4);
+                assert_eq!(gs_seq, 6);
+
+                let sv_gen: i64 = conn
+                    .query_row(
+                        "SELECT graph_generation FROM world_ir_book_scope_views
+                         WHERE book_name = 'HealBook' AND scope_hash = 'scope-h1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read scope view on second reopen", e))?;
+                assert_eq!(sv_gen, 6);
+                Ok(())
+            })
+            .expect("verify second reopen is an idempotent no-op");
+
+        // 4. Corrupt PK on `world_ir_book_scope_views` (missing `scope_hash` from PK) must drop &
+        // recreate the table, purge orphaned `scope_hash != ''` dependencies while preserving
+        // intra-book `scope_hash = ''`, and monotonically invalidate `world_ir_book_graph_state`.
+        drop(reopened);
+        {
+            let conn = Connection::open(&db_path).expect("reopen raw v15 db for corrupt PK");
+            conn.execute_batch(
+                "DROP TABLE world_ir_book_scope_views;
+                 CREATE TABLE world_ir_book_scope_views (
+                     book_name                   TEXT PRIMARY KEY,
+                     scope_hash                  TEXT NOT NULL DEFAULT '',
+                     book_revision               INTEGER NOT NULL DEFAULT 0,
+                     graph_generation            INTEGER NOT NULL DEFAULT 0,
+                     graph_fingerprint           TEXT NOT NULL DEFAULT '',
+                     scope_books_json            TEXT NOT NULL DEFAULT '[]',
+                     vector_linked_model_profile TEXT NOT NULL DEFAULT '',
+                     completed_at_ms             INTEGER NOT NULL DEFAULT 0,
+                     last_used_at_ms             INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO world_ir_dependencies (
+                     source_book, source_uid, source_unit_id, target_book, target_uid, target_unit_id,
+                     scope_hash, relation, polarity, confidence, activation_confidence, activation_condition,
+                     resolution_source, matched_mention
+                 ) VALUES
+                     ('HealBook', 1, '', 'HealBook', 2, '', '', 'requires', 'positive', 0.9, 0.9, '', 'exact_alias', 'intra'),
+                     ('HealBook', 1, '', 'SiblingA', 3, '', 'orphan-scope', 'references', 'positive', 0.8, 0.9, '', 'exact_alias', 'cross');",
+            )
+            .expect("corrupt world_ir_book_scope_views PK");
+            assert!(
+                !v15_world_ir_schema_healthy(&conn).expect("check corrupt PK unhealthy"),
+                "corrupt world_ir_book_scope_views PK must report unhealthy"
+            );
+        }
+
+        let healed_pk = SqliteLibrary::open(temp.path()).expect("self-heal corrupt scope_views PK");
+        healed_pk
+            .with_read(|conn| {
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                assert!(book_scope_views_has_v15_primary_key(conn)?);
+
+                let (gs_gen, gs_seq): (i64, i64) = conn
+                    .query_row(
+                        "SELECT graph_generation, scope_generation_seq
+                         FROM world_ir_book_graph_state WHERE book_name = 'HealBook'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read graph state after PK heal", e))?;
+                assert_eq!(
+                    gs_gen, 5,
+                    "corrupt PK rebuild must invalidate book graph state (4 -> 5)"
+                );
+                assert!(
+                    gs_seq >= 6,
+                    "scope_generation_seq must remain monotonic >= 6"
+                );
+
+                let intra_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_dependencies WHERE scope_hash = ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count preserved intra edges", e))?;
+                assert_eq!(
+                    intra_count, 1,
+                    "intra-book scope_hash='' edge must be preserved"
+                );
+
+                let orphan_cross_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_ir_dependencies WHERE scope_hash != ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count purged orphan cross edges", e))?;
+                assert_eq!(
+                    orphan_cross_count, 0,
+                    "orphaned scoped cross-book edges must be purged"
+                );
+                Ok(())
+            })
+            .expect("verify corrupt PK self-heal");
+
+        // Reopen again -> strictly idempotent.
+        drop(healed_pk);
+        let final_open = SqliteLibrary::open(temp.path()).expect("final idempotent reopen");
+        final_open
+            .with_read(|conn| {
+                assert!(v15_world_ir_schema_healthy(conn)?);
+                let gs_gen: i64 = conn
+                    .query_row(
+                        "SELECT graph_generation FROM world_ir_book_graph_state WHERE book_name = 'HealBook'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read final graph_generation", e))?;
+                assert_eq!(gs_gen, 5);
+                Ok(())
+            })
+            .expect("verify final reopen idempotent");
     }
 }

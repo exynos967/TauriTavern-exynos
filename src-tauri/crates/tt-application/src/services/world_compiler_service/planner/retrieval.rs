@@ -11,11 +11,11 @@ use crate::services::world_info_engine_service::entry_vector_hash;
 use tt_domain::errors::DomainError;
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
 use tt_domain::models::world_info::compiler::{
-    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
-    CompiledEntryRecord, CompiledTriple, CompiledUnit, EntryAudience, EntrySemanticRole,
-    KeyQuality, PprConfig, PprEdge, UnitKind, WORLD_IR_VERSION, classify_key,
-    deduplicate_skill_units, is_generic_everyday_term, run_personalized_pagerank,
-    split_compound_world_key, strip_acu_meta_comment,
+    CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge,
+    CompiledEntityAlias, CompiledEntryRecord, CompiledTriple, CompiledUnit, EntryAudience,
+    EntrySemanticRole, KeyQuality, PprConfig, PprEdge, UnitKind, WORLD_IR_VERSION, classify_key,
+    compute_scope_hash, deduplicate_skill_units, is_generic_everyday_term,
+    run_personalized_pagerank, split_compound_world_key, strip_acu_meta_comment,
 };
 use tt_domain::models::world_info::matcher::{
     GreenLightConfig, GreenLightScanContext, build_native_entry_scan_haystack,
@@ -32,11 +32,11 @@ use tt_ports::repositories::world_compiler_repository::{
 };
 use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
-use super::super::WorldCompilerService;
 use super::super::llm_client::sanitize_error_for_log;
 use super::super::offline_compiler::{
     CompileBooksOptions, compute_unit_vector_hash, unit_vector_collection_id,
 };
+use super::super::{WorldCompilerService, now_epoch_ms};
 use super::admission::{
     DYNAMIC_EJS_RUNTIME_MARKER, ReconstructionPlan, is_candidate_admissible, is_character_unit,
     is_compressed_unit,
@@ -557,6 +557,7 @@ pub(super) struct IndexedRetrievalState {
     pub(super) closure_truncated: bool,
     pub(super) uncertain_dependency_hints: Vec<UncertainDependencyHint>,
     pub(super) resolved_closure_mentions: HashMap<(EntryKey, String), EntryKey>,
+    pub(super) suppressed_closure_mentions: HashSet<(String, i64, String, String)>,
 }
 
 pub(super) fn is_large_constant_non_contract(cand: &CandidateEval) -> bool {
@@ -2621,9 +2622,28 @@ async fn ensure_books_fresh_indexed(
         Vec<WorldEntryHeader>,
         Vec<CompiledBookManifest>,
         HashSet<String>,
+        HashMap<String, u64>,
     ),
     ApplicationError,
 > {
+    // Claim foreground embedding-model ownership BEFORE reading persisted `graph_states` /
+    // `scope_views` so any concurrent background publish under an older model is strictly
+    // linearized either before our SQLite read (we observe it cleanly) or after our claim (it
+    // observes our newer epoch inside its per-book publish lock and aborts with 0 writes).
+    let claimed_model_epochs = if auto_vector_index_enabled
+        && service.vector_repository().is_some()
+        && service.embedding_service().is_some()
+    {
+        service
+            .claim_foreground_embedding_model_for_books(
+                book_names,
+                compile_options.local_embedding_model,
+            )
+            .await
+    } else {
+        HashMap::new()
+    };
+
     let mut live_headers = match preloaded_headers {
         Some(headers) => {
             let allowed_books: HashSet<&str> = book_names.iter().map(String::as_str).collect();
@@ -2682,6 +2702,15 @@ async fn ensure_books_fresh_indexed(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let active_scope_hash = compute_scope_hash(&live_non_empty_scope);
+    let mut scope_views = if !active_scope_hash.is_empty() {
+        service
+            .world_compiler_repository()
+            .list_book_scope_views(book_names, &active_scope_hash)
+            .await?
+    } else {
+        Vec::new()
+    };
     let manifests_by_book: HashMap<&str, &CompiledBookManifest> = manifests
         .iter()
         .map(|m| (m.book_name.as_str(), m))
@@ -2693,6 +2722,10 @@ async fn ensure_books_fresh_indexed(
     let graph_states_by_book: HashMap<&str, &CompiledBookGraphState> = graph_states
         .iter()
         .map(|g| (g.book_name.as_str(), g))
+        .collect();
+    let scope_views_by_book: HashMap<&str, &CompiledBookScopeView> = scope_views
+        .iter()
+        .map(|v| (v.book_name.as_str(), v))
         .collect();
 
     let mut stale_books = Vec::<String>::new();
@@ -2709,6 +2742,7 @@ async fn ensure_books_fresh_indexed(
         let summary = summaries_by_book.get(book_name.as_str()).copied();
         let manifest = manifests_by_book.get(book_name.as_str()).copied();
         let graph_state = graph_states_by_book.get(book_name.as_str()).copied();
+        let scope_view = scope_views_by_book.get(book_name.as_str()).copied();
 
         let is_deleted_book_with_orphans = meta.is_none()
             && headers.is_empty()
@@ -2722,11 +2756,37 @@ async fn ensure_books_fresh_indexed(
                         || meta.is_some_and(|bm| bm.revision != m.book_revision)
                 }));
 
-        let is_graph_state_stale = graph_state.is_none_or(|state| {
-            !state.is_complete()
-                || meta.is_some_and(|m| m.revision != state.book_revision)
-                || state.scope_books != live_non_empty_scope
+        let requested_vector_profile = (auto_vector_index_enabled
+            && service.vector_repository().is_some()
+            && service.embedding_service().is_some())
+        .then(|| {
+            EmbeddingSourceContext::local_default(compile_options.local_embedding_model)
+                .scope(&unit_vector_collection_id(book_name))
+                .profile
         });
+
+        let is_graph_state_stale = if let Some(view) = scope_view {
+            let shared_intra_model_drift = graph_state.is_some_and(|state| {
+                !state.is_complete()
+                    || meta.is_some_and(|m| m.revision != state.book_revision)
+                    || (!view.vector_linked_model_profile.is_empty()
+                        && state.vector_linked_model_profile != view.vector_linked_model_profile)
+                    || requested_vector_profile.as_deref().is_some_and(|req_prof| {
+                        state.scope_books != live_non_empty_scope
+                            && state.vector_linked_model_profile != req_prof
+                    })
+            });
+            !view.is_complete()
+                || meta.is_some_and(|m| m.revision != view.book_revision)
+                || view.scope_books != live_non_empty_scope
+                || shared_intra_model_drift
+        } else {
+            graph_state.is_none_or(|state| {
+                !state.is_complete()
+                    || meta.is_some_and(|m| m.revision != state.book_revision)
+                    || state.scope_books != live_non_empty_scope
+            })
+        };
 
         let is_live_book_stale = !headers.is_empty()
             && (manifest.is_none()
@@ -2748,12 +2808,28 @@ async fn ensure_books_fresh_indexed(
     }
 
     let mut refreshed_books = HashSet::<String>::new();
-    if !stale_books.is_empty() {
+    if stale_books.is_empty() {
+        if !live_non_empty_scope.is_empty() && !scope_views.is_empty() {
+            let _ = service
+                .world_compiler_repository()
+                .touch_book_scope_views(&live_non_empty_scope, &active_scope_hash, now_epoch_ms())
+                .await;
+        }
+    } else {
         // Compile against the full mounted `book_names` scope so stale books resolve cross-book
         // edges against already-warm siblings (which take 0 entry-body reads) and previously
         // isolated warm books expand their persisted `scope_books` cleanly on first joint plan.
+        // Pass inherited `claimed_model_epochs` so a stale foreground request can NEVER re-claim
+        // a newer model epoch or overwrite a newer foreground request's shared graph.
+        let inherited_epochs = (!claimed_model_epochs.is_empty()).then_some(&claimed_model_epochs);
         let compile_report = service
-            .compile_books(book_names, compile_options, None)
+            .compile_books_with_forced_uids_and_epochs(
+                book_names,
+                compile_options,
+                &HashMap::new(),
+                inherited_epochs,
+                None,
+            )
             .await?;
         trace.diagnostics.extend(compile_report.diagnostics);
         refreshed_books.extend(stale_books);
@@ -2770,6 +2846,26 @@ async fn ensure_books_fresh_indexed(
             .world_compiler_repository()
             .list_book_graph_states(book_names)
             .await?;
+        let post_live_books: HashSet<&str> = live_headers
+            .iter()
+            .map(|header| header.book_name.as_str())
+            .collect();
+        let live_non_empty_scope_refreshed: Vec<String> = book_names
+            .iter()
+            .filter(|name| post_live_books.contains(name.as_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let active_scope_hash_post = compute_scope_hash(&live_non_empty_scope_refreshed);
+        scope_views = if !active_scope_hash_post.is_empty() {
+            service
+                .world_compiler_repository()
+                .list_book_scope_views(book_names, &active_scope_hash_post)
+                .await?
+        } else {
+            Vec::new()
+        };
         for header in &live_headers {
             live_book_names.insert(header.book_name.clone());
         }
@@ -2799,9 +2895,22 @@ async fn ensure_books_fresh_indexed(
             .collect();
 
         if sync_unit_vectors_inline {
+            let inline_req_profile =
+                EmbeddingSourceContext::local_default(compile_options.local_embedding_model)
+                    .scope("")
+                    .profile;
             let mut warm_books = Vec::<(String, i64, usize)>::new();
             for book_name in book_names {
                 if !live_book_names.contains(book_name) || refreshed_books.contains(book_name) {
+                    continue;
+                }
+                if let Some(&expected_epoch) = claimed_model_epochs.get(book_name)
+                    && service.is_background_model_superseded_for_epoch(
+                        book_name,
+                        &inline_req_profile,
+                        Some(expected_epoch),
+                    )
+                {
                     continue;
                 }
                 let header_count = live_header_counts
@@ -2838,6 +2947,10 @@ async fn ensure_books_fresh_indexed(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let scope_views_by_book_post: HashMap<&str, &CompiledBookScopeView> = scope_views
+                .iter()
+                .map(|v| (v.book_name.as_str(), v))
+                .collect();
             let graph_states_by_book_post: HashMap<&str, &CompiledBookGraphState> = graph_states
                 .iter()
                 .map(|g| (g.book_name.as_str(), g))
@@ -2866,13 +2979,27 @@ async fn ensure_books_fresh_indexed(
                     .unwrap_or(0);
                 let scope = ctx.scope(&unit_vector_collection_id(book_name));
                 let graph_vector_link_missing = header_count > 0
-                    && graph_states_by_book_post
-                        .get(book_name.as_str())
-                        .is_none_or(|state| {
-                            !state.is_complete()
-                                || state.scope_books != live_non_empty_scope_post
-                                || state.vector_linked_model_profile != scope.profile
-                        });
+                    && if let Some(view) = scope_views_by_book_post.get(book_name.as_str()).copied()
+                    {
+                        let shared_intra_profile_missing = graph_states_by_book_post
+                            .get(book_name.as_str())
+                            .is_some_and(|state| {
+                                !state.is_complete()
+                                    || state.vector_linked_model_profile != scope.profile
+                            });
+                        !view.is_complete()
+                            || view.scope_books != live_non_empty_scope_post
+                            || view.vector_linked_model_profile != scope.profile
+                            || shared_intra_profile_missing
+                    } else {
+                        graph_states_by_book_post
+                            .get(book_name.as_str())
+                            .is_none_or(|state| {
+                                !state.is_complete()
+                                    || state.scope_books != live_non_empty_scope_post
+                                    || state.vector_linked_model_profile != scope.profile
+                            })
+                    };
                 if graph_vector_link_missing
                     || !service
                         .is_unit_vector_sync_cache_valid_on_store(
@@ -2888,11 +3015,12 @@ async fn ensure_books_fresh_indexed(
                 }
             }
             if !books_needing_sync.is_empty() {
-                let queued = service.schedule_background_unit_vector_sync(
+                let queued = service.schedule_background_unit_vector_sync_with_epochs(
                     &books_needing_sync,
                     book_names,
                     compile_options.local_embedding_model,
                     None,
+                    Some(&claimed_model_epochs),
                     &mut trace.diagnostics,
                 );
                 extend_unique_books(&mut trace.background_vector_sync_queued, &queued);
@@ -2905,7 +3033,12 @@ async fn ensure_books_fresh_indexed(
         .filter(|m| live_book_names.contains(&m.book_name))
         .collect();
 
-    Ok((live_headers, filtered_manifests, refreshed_books))
+    Ok((
+        live_headers,
+        filtered_manifests,
+        refreshed_books,
+        claimed_model_epochs,
+    ))
 }
 
 fn detect_hydrated_entry_drift(
@@ -3002,16 +3135,17 @@ pub(super) async fn retrieve_and_score_candidates(
     let vector_top_k = clamp_vector_top_k(req.vector_top_k);
     let vector_min_score = clamp_vector_min_score(req.vector_min_score);
 
-    let (mut live_headers, mut manifests, mut refreshed_books) = ensure_books_fresh_indexed(
-        service,
-        book_names,
-        req.preloaded_headers.as_deref().map(Vec::as_slice),
-        &compile_options,
-        req.auto_vector_index_enabled,
-        req.sync_unit_vectors_inline,
-        trace,
-    )
-    .await?;
+    let (mut live_headers, mut manifests, mut refreshed_books, claimed_model_epochs) =
+        ensure_books_fresh_indexed(
+            service,
+            book_names,
+            req.preloaded_headers.as_deref().map(Vec::as_slice),
+            &compile_options,
+            req.auto_vector_index_enabled,
+            req.sync_unit_vectors_inline,
+            trace,
+        )
+        .await?;
     trace.total_source_entries = live_headers.len();
 
     if live_headers.is_empty() {
@@ -3065,6 +3199,7 @@ pub(super) async fn retrieve_and_score_candidates(
         vector_min_score,
         req.auto_vector_index_enabled,
         req.sync_unit_vectors_inline,
+        Some(&claimed_model_epochs),
         &header_by_key,
         &gate_result.ineligible_entries,
         &mut trace.diagnostics,
@@ -3136,22 +3271,26 @@ pub(super) async fn retrieve_and_score_candidates(
                         )
                     })
                     .collect();
+            let inherited_epochs =
+                (!claimed_model_epochs.is_empty()).then_some(&claimed_model_epochs);
             let report = service
-                .compile_books_with_forced_uids(
+                .compile_books_with_forced_uids_and_epochs(
                     &drifted_books,
                     &compile_options,
                     &forced_uids,
+                    inherited_epochs,
                     None,
                 )
                 .await?;
             let vectors_synced_on_drift = report.unit_vectors_synced;
             trace.diagnostics.extend(report.diagnostics);
             if req.auto_vector_index_enabled && !req.sync_unit_vectors_inline {
-                let queued = service.schedule_background_unit_vector_sync(
+                let queued = service.schedule_background_unit_vector_sync_with_epochs(
                     &drifted_books,
                     book_names,
                     req.local_embedding_model,
                     None,
+                    Some(&claimed_model_epochs),
                     &mut trace.diagnostics,
                 );
                 extend_unique_books(&mut trace.background_vector_sync_queued, &queued);
@@ -3202,6 +3341,7 @@ pub(super) async fn retrieve_and_score_candidates(
                     vector_min_score,
                     req.auto_vector_index_enabled,
                     req.sync_unit_vectors_inline,
+                    Some(&claimed_model_epochs),
                     &header_by_key,
                     &gate_result.ineligible_entries,
                     &mut trace.diagnostics,
@@ -3546,22 +3686,26 @@ pub(super) async fn retrieve_and_score_candidates(
                         )
                     })
                     .collect();
+            let inherited_epochs =
+                (!claimed_model_epochs.is_empty()).then_some(&claimed_model_epochs);
             let report = service
-                .compile_books_with_forced_uids(
+                .compile_books_with_forced_uids_and_epochs(
                     &drifted_books,
                     &compile_options,
                     &forced_uids,
+                    inherited_epochs,
                     None,
                 )
                 .await?;
             let vectors_synced_on_drift = report.unit_vectors_synced;
             trace.diagnostics.extend(report.diagnostics);
             if req.auto_vector_index_enabled && !req.sync_unit_vectors_inline {
-                let queued = service.schedule_background_unit_vector_sync(
+                let queued = service.schedule_background_unit_vector_sync_with_epochs(
                     &drifted_books,
                     book_names,
                     req.local_embedding_model,
                     None,
+                    Some(&claimed_model_epochs),
                     &mut trace.diagnostics,
                 );
                 extend_unique_books(&mut trace.background_vector_sync_queued, &queued);
@@ -3612,6 +3756,7 @@ pub(super) async fn retrieve_and_score_candidates(
                     vector_min_score,
                     req.auto_vector_index_enabled,
                     req.sync_unit_vectors_inline,
+                    Some(&claimed_model_epochs),
                     &header_by_key,
                     &gate_result.ineligible_entries,
                     &mut trace.diagnostics,
@@ -4186,6 +4331,16 @@ pub(super) async fn retrieve_and_score_candidates(
     let mut masked_signals_cache = HashMap::<EntryKey, QuerySignals>::new();
     let exact_key_ranks = build_exact_key_ranks(&entry_specific_keys, query_signals);
     let fts_unit_ranks = build_fts_unit_ranks(&fts_ordered_ids);
+    let focused_exact_key_units = build_focused_exact_key_units(
+        &active_units,
+        &raw_units_by_entry,
+        &entry_specific_keys,
+        &gate_result.mandatory_active_entries,
+        &fts_scores,
+        &hybrid_vector_out.hits.unit_hits,
+        vector_min_score,
+        query_signals,
+    );
 
     for unit in &active_units {
         let entry_key = (unit.book_name.clone(), unit.uid);
@@ -4245,6 +4400,7 @@ pub(super) async fn retrieve_and_score_candidates(
                 masked,
                 &active_term_idf,
                 &focused_sensory_books,
+                true,
             );
             if masked_overlap > 0.0 {
                 (&fts_scores, &fts_unit_ranks, masked as &QuerySignals)
@@ -4261,7 +4417,10 @@ pub(super) async fn retrieve_and_score_candidates(
             Some(&hybrid_vector_out.unit_hit_entries),
             None,
         );
-        let eval = evaluate_unit_candidate(
+        let suppress_entry_exact_key = focused_exact_key_units
+            .get(&entry_key)
+            .is_some_and(|focused| !focused.contains(&unit.unit_id));
+        let eval = evaluate_unit_candidate_internal(
             unit,
             &fg_entries[&entry_key],
             header.is_some_and(|h| h.constant),
@@ -4282,6 +4441,7 @@ pub(super) async fn retrieve_and_score_candidates(
             &active_term_idf,
             &focused_sensory_books,
             &broadly_focused_sensory_books,
+            suppress_entry_exact_key,
         );
         candidates_by_id.insert(unit.unit_id.clone(), eval);
     }
@@ -4338,6 +4498,15 @@ pub(super) async fn retrieve_and_score_candidates(
                 continue;
             };
             if rank < 0.015 {
+                continue;
+            }
+            // Do not smear PPR mass from a focused section of a multi-unit compendium
+            // onto unfocused sibling units via the shared entry-title hub node.
+            let entry_key = (eval.unit.book_name.clone(), eval.unit.uid);
+            if focused_exact_key_units
+                .get(&entry_key)
+                .is_some_and(|focused| !focused.contains(&eval.unit.unit_id))
+            {
                 continue;
             }
             eval.ppr_score = rank;
@@ -4427,6 +4596,7 @@ pub(super) async fn retrieve_and_score_candidates(
         closure_truncated: false,
         uncertain_dependency_hints: Vec::new(),
         resolved_closure_mentions: HashMap::new(),
+        suppressed_closure_mentions: HashSet::new(),
     };
 
     // Bounded local semantic dependency closure over compiled `world_ir_dependencies` so BOTH
@@ -4473,6 +4643,7 @@ pub(super) async fn retrieve_and_score_candidates(
                 vector_min_score,
                 false,
                 false,
+                None,
                 &state.header_by_key,
                 &state.ineligible_entries,
                 &mut trace.diagnostics,
@@ -4772,6 +4943,7 @@ async fn query_vector_recall_hybrid_internal(
     min_score: f32,
     auto_vector_index_enabled: bool,
     sync_unit_vectors_inline: bool,
+    claimed_model_epochs: Option<&HashMap<String, u64>>,
     header_by_key: &HashMap<EntryKey, WorldEntryHeader>,
     ineligible_entries: &HashSet<EntryKey>,
     diagnostics: &mut Vec<String>,
@@ -4781,7 +4953,7 @@ async fn query_vector_recall_hybrid_internal(
     else {
         return HybridVectorRecallOutput::default();
     };
-    query_vector_recall_with_deps(
+    query_vector_recall_with_deps_and_epochs(
         vector_repo.as_ref(),
         embedding_service.as_ref(),
         service.world_compiler_repository().as_ref(),
@@ -4793,6 +4965,7 @@ async fn query_vector_recall_hybrid_internal(
         min_score,
         auto_vector_index_enabled,
         sync_unit_vectors_inline,
+        claimed_model_epochs,
         header_by_key,
         ineligible_entries,
         diagnostics,
@@ -4816,6 +4989,7 @@ fn is_unit_vector_match_fresh(
         })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn query_vector_recall_with_deps(
     vector_repo: &dyn VectorRepository,
@@ -4829,6 +5003,44 @@ async fn query_vector_recall_with_deps(
     min_score: f32,
     auto_vector_index_enabled: bool,
     sync_unit_vectors_inline: bool,
+    header_by_key: &HashMap<EntryKey, WorldEntryHeader>,
+    ineligible_entries: &HashSet<EntryKey>,
+    diagnostics: &mut Vec<String>,
+) -> HybridVectorRecallOutput {
+    query_vector_recall_with_deps_and_epochs(
+        vector_repo,
+        embedding_service,
+        compiler_repo,
+        service,
+        book_names,
+        query_text,
+        local_embedding_model,
+        top_k,
+        min_score,
+        auto_vector_index_enabled,
+        sync_unit_vectors_inline,
+        None,
+        header_by_key,
+        ineligible_entries,
+        diagnostics,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_vector_recall_with_deps_and_epochs(
+    vector_repo: &dyn VectorRepository,
+    embedding_service: &EmbeddingService,
+    compiler_repo: &dyn WorldCompilerRepository,
+    service: Option<&WorldCompilerService>,
+    book_names: &[String],
+    query_text: &str,
+    local_embedding_model: LocalEmbeddingModel,
+    top_k: usize,
+    min_score: f32,
+    auto_vector_index_enabled: bool,
+    sync_unit_vectors_inline: bool,
+    claimed_model_epochs: Option<&HashMap<String, u64>>,
     header_by_key: &HashMap<EntryKey, WorldEntryHeader>,
     ineligible_entries: &HashSet<EntryKey>,
     diagnostics: &mut Vec<String>,
@@ -5033,11 +5245,12 @@ async fn query_vector_recall_with_deps(
                             && !sync_unit_vectors_inline
                             && let Some(svc) = service
                         {
-                            let queued = svc.schedule_background_unit_vector_sync(
+                            let queued = svc.schedule_background_unit_vector_sync_with_epochs(
                                 std::slice::from_ref(&book),
                                 book_names,
                                 local_embedding_model,
                                 Some(query_dim),
+                                claimed_model_epochs,
                                 diagnostics,
                             );
                             extend_unique_books(&mut background_vector_sync_queued, &queued);
@@ -5746,6 +5959,7 @@ pub(super) async fn search_hybrid_units_for_agent(
             clamped_min_score,
             false,
             false,
+            None,
             &state.header_by_key,
             &state.ineligible_entries,
             diagnostics,
@@ -7215,6 +7429,55 @@ pub(super) fn evaluate_unit_candidate(
     focused_sensory_books: &HashSet<String>,
     broadly_focused_sensory_books: &HashSet<String>,
 ) -> CandidateEval {
+    evaluate_unit_candidate_internal(
+        unit,
+        entry_rec,
+        source_constant,
+        source_mandatory_active,
+        source_contract_referenced,
+        source_positive_selective_passed,
+        source_is_global_scope,
+        entry_total_tokens,
+        has_anchor_overlap,
+        entry_specific_keys,
+        entry_ambiguous_keys,
+        fts_scores,
+        exact_rank,
+        fts_rank,
+        vector_hit,
+        vector_min_score,
+        query_signals,
+        term_idf,
+        focused_sensory_books,
+        broadly_focused_sensory_books,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_unit_candidate_internal(
+    unit: &CompiledUnit,
+    entry_rec: &CompiledEntryRecord,
+    source_constant: bool,
+    source_mandatory_active: bool,
+    source_contract_referenced: bool,
+    source_positive_selective_passed: bool,
+    source_is_global_scope: bool,
+    entry_total_tokens: usize,
+    has_anchor_overlap: bool,
+    entry_specific_keys: &SpecificKeyHitMap,
+    entry_ambiguous_keys: &AmbiguousKeyHitMap,
+    fts_scores: &HashMap<String, f32>,
+    exact_rank: Option<usize>,
+    fts_rank: Option<usize>,
+    vector_hit: Option<ResolvedVectorHit>,
+    vector_min_score: f32,
+    query_signals: &QuerySignals,
+    term_idf: &ActiveCorpusTermIdf,
+    focused_sensory_books: &HashSet<String>,
+    broadly_focused_sensory_books: &HashSet<String>,
+    suppress_entry_exact_key: bool,
+) -> CandidateEval {
     let entry_key = (unit.book_name.clone(), unit.uid);
     let mut normalized_unit = unit.clone();
     if entry_rec.requires_runtime_eval
@@ -7253,26 +7516,38 @@ pub(super) fn evaluate_unit_candidate(
         eval.score += 2.4 * facet_mult;
     }
 
-    if let Some(hit) = entry_specific_keys.get(&entry_key) {
-        eval.push_reason(CandidateReason::ExactKey);
-        eval.matched_specific_keys = hit.keys.clone();
-        eval.matched_current_user_keys = hit.current_user_keys.clone();
-        eval.matched_cont_prev_user_keys = hit.cont_prev_user_keys.clone();
-        let facet_mult = if unit.facet == "core" { 1.0 } else { 0.82 };
-        eval.score += hit.weight * 2.2 * facet_mult;
-    }
-    if let Some(amb_keys) = entry_ambiguous_keys.get(&entry_key) {
-        eval.matched_ambiguous_keys = amb_keys.clone();
-        if !eval.has_reason(CandidateReason::ExactKey) {
-            eval.push_reason(CandidateReason::AmbiguousKey);
-            eval.score += 0.15;
+    let effective_exact_rank = if suppress_entry_exact_key {
+        None
+    } else {
+        if let Some(hit) = entry_specific_keys.get(&entry_key) {
+            eval.push_reason(CandidateReason::ExactKey);
+            eval.matched_specific_keys = hit.keys.clone();
+            eval.matched_current_user_keys = hit.current_user_keys.clone();
+            eval.matched_cont_prev_user_keys = hit.cont_prev_user_keys.clone();
+            let facet_mult = if unit.facet == "core" { 1.0 } else { 0.82 };
+            eval.score += hit.weight * 2.2 * facet_mult;
         }
-    }
+        if let Some(amb_keys) = entry_ambiguous_keys.get(&entry_key) {
+            eval.matched_ambiguous_keys = amb_keys.clone();
+            if !eval.has_reason(CandidateReason::ExactKey) {
+                eval.push_reason(CandidateReason::AmbiguousKey);
+                eval.score += 0.15;
+            }
+        }
+        exact_rank
+    };
 
     if let Some(&fts_score) = fts_scores.get(&unit.unit_id) {
-        eval.push_reason(CandidateReason::LexicalFts);
-        eval.lexical_evidence += fts_score;
-        eval.score += fts_score;
+        let fts_grounded_in_unit_body = if suppress_entry_exact_key {
+            unit_fts_grounded_in_own_body(unit, query_signals)
+        } else {
+            true
+        };
+        if fts_grounded_in_unit_body {
+            eval.push_reason(CandidateReason::LexicalFts);
+            eval.lexical_evidence += fts_score;
+            eval.score += fts_score;
+        }
     }
 
     let (overlap_score, hint_hits, has_strong_specific_lexical_evidence) =
@@ -7282,6 +7557,7 @@ pub(super) fn evaluate_unit_candidate(
             query_signals,
             term_idf,
             focused_sensory_books,
+            !suppress_entry_exact_key,
         );
     eval.corroborating_hint_hits = hint_hits;
     eval.has_strong_specific_lexical_evidence = has_strong_specific_lexical_evidence;
@@ -7298,12 +7574,18 @@ pub(super) fn evaluate_unit_candidate(
     // unrelated sibling units; Global non-contract skill and sensory focus anti-pollution
     // guards remain strictly enforced.
     let min_score = clamp_vector_min_score(vector_min_score);
+    let effective_min_vec_score = if suppress_entry_exact_key {
+        min_score.max(UNFOCUSED_SIBLING_MIN_VECTOR_SCORE)
+    } else {
+        min_score
+    };
     let suppress_unfocused_sensory_vector =
         eval.is_sensory_skill() && !focused_sensory_books.contains(&unit.book_name);
     let mut active_vector_rank = None;
     if let Some(hit) = vector_hit
         && hit.score.is_finite()
-        && hit.score >= min_score
+        && hit.score >= effective_min_vec_score
+        && (!suppress_entry_exact_key || hit.is_direct_unit)
     {
         let vec_rank = hit.rank;
         let vec_score = hit.score;
@@ -7353,8 +7635,11 @@ pub(super) fn evaluate_unit_candidate(
     }
 
     if !suppress_unfocused_sensory_vector && !eval.is_quarantined_ambiguous() {
-        let rrf_bonus = compute_rrf_fusion_bonus(exact_rank, fts_rank, active_vector_rank);
-        if rrf_bonus > 0.0 && (!is_global_gated_non_contract_skill(&eval) || exact_rank.is_some()) {
+        let rrf_bonus =
+            compute_rrf_fusion_bonus(effective_exact_rank, fts_rank, active_vector_rank);
+        if rrf_bonus > 0.0
+            && (!is_global_gated_non_contract_skill(&eval) || effective_exact_rank.is_some())
+        {
             eval.score += rrf_bonus;
         }
     }
@@ -7410,6 +7695,109 @@ pub(super) fn evaluate_unit_candidate(
     }
 
     eval
+}
+
+const MULTI_UNIT_EXACT_KEY_FOCUS_THRESHOLD: usize = 4;
+const UNFOCUSED_SIBLING_MIN_VECTOR_SCORE: f32 = 0.72;
+
+fn unit_fts_grounded_in_own_body(unit: &CompiledUnit, query_signals: &QuerySignals) -> bool {
+    let unit_body_lower = format!("{}\n{}", unit.title, unit.compact_text).to_lowercase();
+    query_signals
+        .user_terms
+        .iter()
+        .any(|term| term.chars().count() >= 2 && unit_body_lower.contains(term.as_str()))
+}
+
+fn unit_matches_exact_key_terms(unit: &CompiledUnit, lowered_keys: &[String]) -> bool {
+    if lowered_keys.is_empty() {
+        return false;
+    }
+    let title_lower = unit.title.to_lowercase();
+    let compact_lower = unit.compact_text.to_lowercase();
+    // Intentionally exclude `unit.trigger_intents`, because `local_compiler` inherits parent
+    // `entry.keys` across all split units of a multi-section encyclopedia; checking only the
+    // unit's own `title` and `compact_text` prevents sibling weapons/rules from matching each
+    // other's parent keys.
+    lowered_keys
+        .iter()
+        .any(|key| title_lower.contains(key.as_str()) || compact_lower.contains(key.as_str()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_focused_exact_key_units(
+    active_units: &[CompiledUnit],
+    raw_units_by_entry: &HashMap<EntryKey, Vec<usize>>,
+    entry_specific_keys: &SpecificKeyHitMap,
+    mandatory_active_entries: &HashSet<EntryKey>,
+    fts_scores: &HashMap<String, f32>,
+    unit_vector_hits: &HashMap<String, (usize, f32)>,
+    vector_min_score: f32,
+    query_signals: &QuerySignals,
+) -> HashMap<EntryKey, HashSet<String>> {
+    let min_vec_score =
+        clamp_vector_min_score(vector_min_score).max(UNFOCUSED_SIBLING_MIN_VECTOR_SCORE);
+    let mut active_units_by_entry = HashMap::<EntryKey, Vec<&CompiledUnit>>::new();
+    for unit in active_units {
+        let entry_key = (unit.book_name.clone(), unit.uid);
+        if entry_specific_keys.contains_key(&entry_key)
+            && !mandatory_active_entries.contains(&entry_key)
+        {
+            active_units_by_entry
+                .entry(entry_key)
+                .or_default()
+                .push(unit);
+        }
+    }
+    let mut focused_by_entry = HashMap::<EntryKey, HashSet<String>>::new();
+    for (entry_key, units) in active_units_by_entry {
+        let total_entry_units = raw_units_by_entry
+            .get(&entry_key)
+            .map(Vec::len)
+            .unwrap_or(0)
+            .max(units.len());
+        if total_entry_units < MULTI_UNIT_EXACT_KEY_FOCUS_THRESHOLD {
+            continue;
+        }
+        let Some(hit) = entry_specific_keys.get(&entry_key) else {
+            continue;
+        };
+        let lowered_keys: Vec<String> = hit
+            .keys
+            .iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty() && !is_js_regex_key(k))
+            .collect();
+        let mut key_matched_units = HashSet::<String>::new();
+        let mut strong_fallback_units = HashSet::<String>::new();
+        let mut core_units = HashSet::<String>::new();
+        for unit in units {
+            if unit.facet == "core" {
+                core_units.insert(unit.unit_id.clone());
+            }
+            if unit_matches_exact_key_terms(unit, &lowered_keys) {
+                key_matched_units.insert(unit.unit_id.clone());
+                continue;
+            }
+            let body_grounded_fts_hit = fts_scores.contains_key(&unit.unit_id)
+                && unit_fts_grounded_in_own_body(unit, query_signals);
+            let strong_direct_vec_hit = unit_vector_hits
+                .get(&unit.unit_id)
+                .is_some_and(|(_, score)| score.is_finite() && *score >= min_vec_score);
+            if body_grounded_fts_hit || strong_direct_vec_hit {
+                strong_fallback_units.insert(unit.unit_id.clone());
+            }
+        }
+        let mut matched_units = if !key_matched_units.is_empty() {
+            key_matched_units
+        } else if !strong_fallback_units.is_empty() {
+            strong_fallback_units
+        } else {
+            HashSet::new()
+        };
+        matched_units.extend(core_units);
+        focused_by_entry.insert(entry_key, matched_units);
+    }
+    focused_by_entry
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7741,6 +8129,24 @@ fn select_coarse_prefilter_units(
         for &idx in indices {
             if fts_scores.contains_key(&raw_fg_units[idx].unit_id) {
                 try_add_exact(&mut pool, idx);
+            }
+        }
+
+        let lowered_exact_keys: Vec<String> = entry_specific_keys
+            .get(entry_key)
+            .map(|hit| {
+                hit.keys
+                    .iter()
+                    .map(|k| k.trim().to_lowercase())
+                    .filter(|k| !k.is_empty() && !is_js_regex_key(k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !lowered_exact_keys.is_empty() {
+            for &idx in indices {
+                if unit_matches_exact_key_terms(&raw_fg_units[idx], &lowered_exact_keys) {
+                    try_add_exact(&mut pool, idx);
+                }
             }
         }
 
@@ -8793,6 +9199,7 @@ fn score_unit_semantic_overlap(
     signals: &QuerySignals,
     term_idf: &ActiveCorpusTermIdf,
     focused_sensory_books: &HashSet<String>,
+    allow_entry_disambiguation_hints: bool,
 ) -> (f32, usize, bool) {
     let mut score = 0.0_f32;
     let mut hint_hits = 0usize;
@@ -8828,6 +9235,11 @@ fn score_unit_semantic_overlap(
         }
     };
 
+    let unit_own_lower = if !allow_entry_disambiguation_hints {
+        Some(format!("{}\n{}", unit.title, unit.compact_text).to_lowercase())
+    } else {
+        None
+    };
     let mut intent_score = 0.0_f32;
     for intent in &unit.trigger_intents {
         let trimmed = intent.trim();
@@ -8835,6 +9247,11 @@ fn score_unit_semantic_overlap(
             continue;
         }
         let lower = trimmed.to_lowercase();
+        if let Some(ref own_lower) = unit_own_lower
+            && !own_lower.contains(lower.as_str())
+        {
+            continue;
+        }
 
         let idf_mult = term_idf.weight(&lower);
         if signals.user_lower.contains(&lower) {
@@ -8867,34 +9284,36 @@ fn score_unit_semantic_overlap(
     score += intent_score.min(3.5);
 
     let mut hint_score = 0.0_f32;
-    for hint in &entry.disambiguation_hints {
-        let trimmed = hint.trim();
-        if trimmed.chars().count() < 2 || classify_key(trimmed, 1, 1) != KeyQuality::Specific {
-            continue;
-        }
-        let lower = trimmed.to_lowercase();
-        if !book_lower.is_empty() && (lower == book_lower || book_lower.contains(&lower)) {
-            continue;
-        }
-        let idf_mult = term_idf.weight(&lower);
-        if signals.user_lower.contains(&lower) || signals.anchor_terms.contains(&lower) {
-            if idf_mult >= 0.25 {
-                hint_hits += 1;
+    if allow_entry_disambiguation_hints {
+        for hint in &entry.disambiguation_hints {
+            let trimmed = hint.trim();
+            if trimmed.chars().count() < 2 || classify_key(trimmed, 1, 1) != KeyQuality::Specific {
+                continue;
             }
-            if is_discriminating_non_mundane_term(&lower, &book_lower, term_idf, false) {
-                specific_all_terms.insert(lower);
+            let lower = trimmed.to_lowercase();
+            if !book_lower.is_empty() && (lower == book_lower || book_lower.contains(&lower)) {
+                continue;
             }
-            hint_score += 1.25 * idf_mult;
-        } else if allow_history_bonus && signals.history_lower.contains(&lower) {
-            if idf_mult >= 0.25 {
-                hint_hits += 1;
+            let idf_mult = term_idf.weight(&lower);
+            if signals.user_lower.contains(&lower) || signals.anchor_terms.contains(&lower) {
+                if idf_mult >= 0.25 {
+                    hint_hits += 1;
+                }
+                if is_discriminating_non_mundane_term(&lower, &book_lower, term_idf, false) {
+                    specific_all_terms.insert(lower);
+                }
+                hint_score += 1.25 * idf_mult;
+            } else if allow_history_bonus && signals.history_lower.contains(&lower) {
+                if idf_mult >= 0.25 {
+                    hint_hits += 1;
+                }
+                if allow_history_strong_signal
+                    && is_discriminating_non_mundane_term(&lower, &book_lower, term_idf, false)
+                {
+                    specific_all_terms.insert(lower);
+                }
+                hint_score += 0.65 * idf_mult;
             }
-            if allow_history_strong_signal
-                && is_discriminating_non_mundane_term(&lower, &book_lower, term_idf, false)
-            {
-                specific_all_terms.insert(lower);
-            }
-            hint_score += 0.65 * idf_mult;
         }
     }
     score += hint_score.min(2.5);
@@ -9665,8 +10084,8 @@ fn assemble_candidate_slate(
             .first()
             .is_some_and(CandidateEval::is_quarantined_ambiguous);
         let is_exact_key = units
-            .first()
-            .is_some_and(|u| u.has_reason(CandidateReason::ExactKey));
+            .iter()
+            .any(|u| u.has_reason(CandidateReason::ExactKey));
         let is_mandatory = units.iter().any(|u| u.source_mandatory_active);
         let is_contract_referenced = units.iter().any(|u| u.source_contract_referenced);
 

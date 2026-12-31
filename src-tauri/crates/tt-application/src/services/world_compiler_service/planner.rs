@@ -213,6 +213,7 @@ pub struct WorldCompilerTurnTrace {
     pub unit_vector_hits_count: usize,
     pub dependency_closure_hops: usize,
     pub dependency_closure_entries_added: usize,
+    pub dependency_closure_suppressed_edges: usize,
     pub uncertain_dependency_edges_count: usize,
     pub background_vector_sync_queued: Vec<String>,
     pub local_stage_ms: u64,
@@ -815,15 +816,15 @@ pub(super) mod router_lookup_tests {
     use tt_domain::errors::DomainError;
     use tt_domain::models::world_info::compiler::{
         CompiledBookManifest, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple,
-        CompiledUnit, CompilerSourceMode, EntryAudience, EntrySemanticRole, UnitKind,
-        WORLD_IR_VERSION,
+        CompiledUnit, CompilerSourceMode, EntryAudience, EntrySemanticRole,
+        MAX_CACHED_SCOPE_VIEWS_PER_BOOK, UnitKind, WORLD_IR_VERSION, compute_scope_hash,
     };
     use tt_domain::models::world_info::distill::{
         estimate_tokens_fast, refresh_entry_derived_fields,
     };
     use tt_domain::models::world_info::{SelectiveLogic, WorldBookMeta, WorldEntryL1Source};
     use tt_ports::repositories::world_compiler_repository::{
-        BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
+        BookManifestUpdate, CompiledUnitFtsHit, ScopedSemanticGraphCas, WorldCompilerRepository,
     };
     use tt_ports::repositories::world_info_repository::{
         WorldBookReplaceMode, WorldEntryFtsHit, WorldInfoRepository,
@@ -1010,9 +1011,62 @@ pub(super) mod router_lookup_tests {
         triples: Mutex<Vec<CompiledTriple>>,
         manifests: Mutex<HashMap<String, CompiledBookManifest>>,
         aliases: Mutex<Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>>,
-        dependencies: Mutex<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>>,
+        dependencies: Mutex<
+            Vec<(
+                String,
+                tt_domain::models::world_info::compiler::CompiledDependencyEdge,
+            )>,
+        >,
         book_graph_states:
             Mutex<HashMap<String, tt_domain::models::world_info::compiler::CompiledBookGraphState>>,
+        scope_views: Mutex<
+            HashMap<
+                (String, String),
+                tt_domain::models::world_info::compiler::CompiledBookScopeView,
+            >,
+        >,
+        scope_generation_seqs: Mutex<HashMap<String, i64>>,
+    }
+
+    impl StubWorldCompilerRepo {
+        fn canonical_scope_books(book_name: &str, scope_books: &[String]) -> Vec<String> {
+            let mut set = std::collections::BTreeSet::<String>::new();
+            let trimmed_self = book_name.trim();
+            if !trimmed_self.is_empty() {
+                set.insert(trimmed_self.to_string());
+            }
+            for raw in scope_books {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    set.insert(trimmed.to_string());
+                }
+            }
+            set.into_iter().collect()
+        }
+
+        fn allocate_next_scope_gen_locked(
+            seqs: &mut HashMap<String, i64>,
+            scope_views: &HashMap<
+                (String, String),
+                tt_domain::models::world_info::compiler::CompiledBookScopeView,
+            >,
+            book_name: &str,
+            current_scope_gen: i64,
+        ) -> i64 {
+            let seq = seqs.get(book_name).copied().unwrap_or(0);
+            let max_existing = scope_views
+                .values()
+                .filter(|v| v.book_name == book_name)
+                .map(|v| v.graph_generation)
+                .max()
+                .unwrap_or(0);
+            let next_gen = seq
+                .max(max_existing)
+                .max(current_scope_gen)
+                .saturating_add(1);
+            seqs.insert(book_name.to_string(), next_gen);
+            next_gen
+        }
     }
 
     #[async_trait]
@@ -1156,8 +1210,13 @@ pub(super) mod router_lookup_tests {
             self.dependencies
                 .lock()
                 .await
-                .retain(|d| d.source_book != book_name);
+                .retain(|(_, d)| d.source_book != book_name);
             self.book_graph_states.lock().await.remove(book_name);
+            self.scope_views
+                .lock()
+                .await
+                .retain(|(b, _), _| b != book_name);
+            self.scope_generation_seqs.lock().await.remove(book_name);
             Ok(())
         }
         async fn replace_book_semantic_graph(
@@ -1173,8 +1232,8 @@ pub(super) mod router_lookup_tests {
             drop(stored_aliases);
 
             let mut stored_deps = self.dependencies.lock().await;
-            stored_deps.retain(|d| d.source_book != book_name);
-            stored_deps.extend(dependencies);
+            stored_deps.retain(|(_, d)| d.source_book != book_name);
+            stored_deps.extend(dependencies.into_iter().map(|d| (String::new(), d)));
             Ok(())
         }
         async fn replace_book_semantic_graph_with_state(
@@ -1231,6 +1290,293 @@ pub(super) mod router_lookup_tests {
             out.sort_by(|a, b| a.book_name.cmp(&b.book_name));
             Ok(out)
         }
+        async fn list_books_with_graph_scope_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<Vec<String>, DomainError> {
+            let ref_set: HashSet<&str> = referenced_books.iter().map(String::as_str).collect();
+            let mut out: Vec<String> = self
+                .book_graph_states
+                .lock()
+                .await
+                .values()
+                .filter(|s| {
+                    !ref_set.contains(s.book_name.as_str())
+                        && s.scope_books.iter().any(|b| ref_set.contains(b.as_str()))
+                })
+                .map(|s| s.book_name.clone())
+                .collect();
+            out.sort();
+            out.dedup();
+            Ok(out)
+        }
+        async fn list_compiled_dependencies_for_targets(
+            &self,
+            target_books: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>, DomainError>
+        {
+            let allowed: HashSet<&str> = target_books.iter().map(String::as_str).collect();
+            Ok(self
+                .dependencies
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, d)| allowed.contains(d.target_book.as_str()))
+                .map(|(_, d)| d.clone())
+                .collect())
+        }
+        async fn replace_book_scoped_semantic_graph(
+            &self,
+            book_name: &str,
+            cas: &ScopedSemanticGraphCas,
+            aliases: Option<Vec<tt_domain::models::world_info::compiler::CompiledEntityAlias>>,
+            intra_dependencies: Option<
+                Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>,
+            >,
+            cross_dependencies: Vec<
+                tt_domain::models::world_info::compiler::CompiledDependencyEdge,
+            >,
+            mut scope_view: tt_domain::models::world_info::compiler::CompiledBookScopeView,
+            book_graph_state: Option<
+                tt_domain::models::world_info::compiler::CompiledBookGraphState,
+            >,
+        ) -> Result<i64, DomainError> {
+            if book_name.trim().is_empty() {
+                return Err(DomainError::InvalidData(
+                    "replace_book_scoped_semantic_graph book_name must not be empty".to_string(),
+                ));
+            }
+            if scope_view.book_name != book_name {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledBookScopeView.book_name (`{}`) does not match target book `{book_name}`",
+                    scope_view.book_name
+                )));
+            }
+            let canonical_scope = Self::canonical_scope_books(book_name, &scope_view.scope_books);
+            let expected_hash = compute_scope_hash(&canonical_scope);
+            if scope_view.scope_hash.trim().is_empty() || scope_view.scope_hash != expected_hash {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledBookScopeView.scope_hash (`{}`) does not match canonical hash (`{expected_hash}`)",
+                    scope_view.scope_hash
+                )));
+            }
+            let mutates_shared_graph =
+                aliases.is_some() || intra_dependencies.is_some() || book_graph_state.is_some();
+            if mutates_shared_graph && cas.expected_book_graph_generation.is_none() {
+                return Err(DomainError::InvalidData(
+                    "expected_book_graph_generation is required when mutating shared aliases, intra-book edges, or book_graph_state".to_string(),
+                ));
+            }
+
+            let mut states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
+            let view_key = (book_name.to_string(), scope_view.scope_hash.clone());
+            let current_scope_gen = scope_views
+                .get(&view_key)
+                .map(|v| v.graph_generation)
+                .unwrap_or(0);
+            if let Some(expected_gen) = cas.expected_scope_generation
+                && current_scope_gen != expected_gen
+            {
+                return Err(DomainError::Conflict(format!(
+                    "scope_view generation mismatch for (`{book_name}`, `{}`): expected {expected_gen}, actual {current_scope_gen}",
+                    scope_view.scope_hash
+                )));
+            }
+            let current_book_gen = states.get(book_name).map_or(0, |s| s.graph_generation);
+            if let Some(expected_book_gen) = cas.expected_book_graph_generation
+                && current_book_gen != expected_book_gen
+            {
+                return Err(DomainError::Conflict(format!(
+                    "world_ir_book_graph_state generation conflict for '{book_name}': expected {expected_book_gen}, current {current_book_gen}"
+                )));
+            }
+            if book_graph_state.is_some()
+                && let Some(ref exp_active_scope) = cas.expected_active_scope_books
+            {
+                let expected_canonical = if exp_active_scope.iter().any(|n| !n.trim().is_empty()) {
+                    Self::canonical_scope_books(book_name, exp_active_scope)
+                } else {
+                    Vec::new()
+                };
+                let current_canonical = states
+                    .get(book_name)
+                    .map(|s| {
+                        if s.scope_books.iter().any(|n| !n.trim().is_empty()) {
+                            Self::canonical_scope_books(book_name, &s.scope_books)
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                if current_canonical != expected_canonical {
+                    return Err(DomainError::Conflict(format!(
+                        "world_ir_book_graph_state active scope_books conflict for '{book_name}': expected {expected_canonical:?}, current {current_canonical:?}"
+                    )));
+                }
+            }
+
+            let next_scope_gen = Self::allocate_next_scope_gen_locked(
+                &mut seqs,
+                &scope_views,
+                book_name,
+                current_scope_gen,
+            );
+            if let Some(alias_rows) = aliases {
+                let mut stored_aliases = self.aliases.lock().await;
+                stored_aliases.retain(|a| a.book_name != book_name);
+                stored_aliases.extend(alias_rows);
+            }
+            let protected_hash = scope_view.scope_hash.clone();
+            let mut stored_deps = self.dependencies.lock().await;
+            if let Some(intra_rows) = intra_dependencies {
+                stored_deps.retain(|(sh, d)| !(d.source_book == book_name && sh.is_empty()));
+                stored_deps.extend(intra_rows.into_iter().map(|d| (String::new(), d)));
+            }
+            stored_deps.retain(|(existing_sh, d)| {
+                !(d.source_book == book_name && existing_sh == &protected_hash)
+            });
+            stored_deps.extend(
+                cross_dependencies
+                    .into_iter()
+                    .map(|d| (protected_hash.clone(), d)),
+            );
+
+            scope_view.graph_generation = next_scope_gen;
+            scope_view.scope_books = canonical_scope;
+            scope_views.insert(view_key, scope_view);
+
+            if mutates_shared_graph {
+                let next_book_gen = current_book_gen.saturating_add(1);
+                if let Some(mut gs) = book_graph_state {
+                    gs.graph_generation = next_book_gen;
+                    gs.scope_books = Self::canonical_scope_books(book_name, &gs.scope_books);
+                    states.insert(book_name.to_string(), gs);
+                } else if let Some(existing) = states.get_mut(book_name) {
+                    existing.graph_generation = next_book_gen;
+                }
+            }
+
+            let mut candidates: Vec<(i64, String)> = scope_views
+                .values()
+                .filter(|v| v.book_name == book_name)
+                .map(|v| (v.last_used_at_ms, v.scope_hash.clone()))
+                .collect();
+            if candidates.len() > MAX_CACHED_SCOPE_VIEWS_PER_BOOK {
+                let excess = candidates.len() - MAX_CACHED_SCOPE_VIEWS_PER_BOOK;
+                candidates.retain(|(_, sh)| sh != &protected_hash);
+                candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, evicted_hash) in candidates.into_iter().take(excess) {
+                    scope_views.remove(&(book_name.to_string(), evicted_hash.clone()));
+                    if !evicted_hash.is_empty() {
+                        stored_deps
+                            .retain(|(sh, d)| !(d.source_book == book_name && sh == &evicted_hash));
+                    }
+                }
+            }
+            Ok(next_scope_gen)
+        }
+        async fn list_book_scope_views(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledBookScopeView>, DomainError>
+        {
+            if book_names.is_empty() || scope_hash.is_empty() {
+                return Ok(Vec::new());
+            }
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .scope_views
+                .lock()
+                .await
+                .values()
+                .filter(|v| allowed.contains(v.book_name.as_str()) && v.scope_hash == scope_hash)
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.book_name.cmp(&b.book_name));
+            Ok(out)
+        }
+        async fn list_all_book_scope_views_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledBookScopeView>, DomainError>
+        {
+            let ref_set: HashSet<&str> = referenced_books.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .scope_views
+                .lock()
+                .await
+                .values()
+                .filter(|v| {
+                    !ref_set.contains(v.book_name.as_str())
+                        && v.scope_books.iter().any(|b| ref_set.contains(b.as_str()))
+                })
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| {
+                a.book_name
+                    .cmp(&b.book_name)
+                    .then_with(|| a.scope_hash.cmp(&b.scope_hash))
+            });
+            Ok(out)
+        }
+        async fn invalidate_book_scope_views_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<usize, DomainError> {
+            let ref_set: HashSet<&str> = referenced_books.iter().map(String::as_str).collect();
+            let mut views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
+            let mut matching_keys: Vec<(String, String)> = views
+                .iter()
+                .filter(|(_, view)| {
+                    !ref_set.contains(view.book_name.as_str())
+                        && view
+                            .scope_books
+                            .iter()
+                            .any(|b| ref_set.contains(b.as_str()))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            matching_keys.sort();
+            let count = matching_keys.len();
+            for key in matching_keys {
+                if let Some(current_gen) = views.get(&key).map(|v| v.graph_generation) {
+                    let next_gen = Self::allocate_next_scope_gen_locked(
+                        &mut seqs,
+                        &views,
+                        &key.0,
+                        current_gen,
+                    );
+                    if let Some(view) = views.get_mut(&key) {
+                        view.graph_generation = next_gen;
+                        view.graph_fingerprint.clear();
+                        view.vector_linked_model_profile.clear();
+                        view.completed_at_ms = 0;
+                    }
+                }
+            }
+            Ok(count)
+        }
+        async fn touch_book_scope_views(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+            now_ms: i64,
+        ) -> Result<(), DomainError> {
+            if book_names.is_empty() || scope_hash.is_empty() {
+                return Ok(());
+            }
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            for view in self.scope_views.lock().await.values_mut() {
+                if allowed.contains(view.book_name.as_str()) && view.scope_hash == scope_hash {
+                    view.last_used_at_ms = view.last_used_at_ms.max(now_ms);
+                }
+            }
+            Ok(())
+        }
         async fn list_compiled_entity_aliases(
             &self,
             book_names: &[String],
@@ -1249,6 +1595,7 @@ pub(super) mod router_lookup_tests {
                 a.book_name
                     .cmp(&b.book_name)
                     .then_with(|| a.uid.cmp(&b.uid))
+                    .then_with(|| a.unit_id.cmp(&b.unit_id))
                     .then_with(|| a.alias_norm.cmp(&b.alias_norm))
             });
             Ok(out)
@@ -1264,14 +1611,44 @@ pub(super) mod router_lookup_tests {
                 .lock()
                 .await
                 .iter()
-                .filter(|d| allowed.contains(d.source_book.as_str()))
-                .cloned()
+                .filter(|(_, d)| allowed.contains(d.source_book.as_str()))
+                .map(|(_, d)| d.clone())
                 .collect();
             out.sort_by(|a, b| {
                 b.confidence
                     .total_cmp(&a.confidence)
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
                     .then_with(|| a.target_book.cmp(&b.target_book))
                     .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+            });
+            Ok(out)
+        }
+        async fn list_compiled_dependencies_in_scope(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>, DomainError>
+        {
+            let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
+            let mut out: Vec<_> = self
+                .dependencies
+                .lock()
+                .await
+                .iter()
+                .filter(|(sh, d)| {
+                    allowed.contains(d.source_book.as_str())
+                        && (sh.is_empty() || scope_hash.is_empty() || sh == scope_hash)
+                })
+                .map(|(_, d)| d.clone())
+                .collect();
+            out.sort_by(|a, b| {
+                b.confidence
+                    .total_cmp(&a.confidence)
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
+                    .then_with(|| a.target_book.cmp(&b.target_book))
+                    .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
             });
             Ok(out)
         }
@@ -1281,26 +1658,59 @@ pub(super) mod router_lookup_tests {
             limit: usize,
         ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>, DomainError>
         {
+            self.list_compiled_dependencies_for_sources_in_scope(source_keys, None, "", limit)
+                .await
+        }
+        async fn list_compiled_dependencies_for_sources_in_scope(
+            &self,
+            source_keys: &[(String, i64)],
+            source_unit_ids: Option<&[(String, i64, String)]>,
+            scope_hash: &str,
+            limit: usize,
+        ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledDependencyEdge>, DomainError>
+        {
             if source_keys.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            if matches!(source_unit_ids, Some([])) {
                 return Ok(Vec::new());
             }
             let allowed: HashSet<(&str, i64)> = source_keys
                 .iter()
                 .map(|(b, uid)| (b.as_str(), *uid))
                 .collect();
+            let allowed_units: Option<HashSet<(&str, i64, &str)>> = source_unit_ids.map(|units| {
+                units
+                    .iter()
+                    .map(|(b, uid, unit_id)| (b.as_str(), *uid, unit_id.as_str()))
+                    .collect()
+            });
             let mut out: Vec<_> = self
                 .dependencies
                 .lock()
                 .await
                 .iter()
-                .filter(|d| allowed.contains(&(d.source_book.as_str(), d.source_uid)))
-                .cloned()
+                .filter(|(sh, d)| {
+                    allowed.contains(&(d.source_book.as_str(), d.source_uid))
+                        && (sh.is_empty() || scope_hash.is_empty() || sh == scope_hash)
+                        && allowed_units.as_ref().is_none_or(|unit_set| {
+                            d.source_unit_id.is_empty()
+                                || unit_set.contains(&(
+                                    d.source_book.as_str(),
+                                    d.source_uid,
+                                    d.source_unit_id.as_str(),
+                                ))
+                        })
+                })
+                .map(|(_, d)| d.clone())
                 .collect();
             out.sort_by(|a, b| {
                 b.confidence
                     .total_cmp(&a.confidence)
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
                     .then_with(|| a.target_book.cmp(&b.target_book))
                     .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
             });
             out.truncate(limit);
             Ok(out)
@@ -1990,6 +2400,7 @@ pub(super) mod router_lookup_tests {
             closure_truncated: false,
             uncertain_dependency_hints: Vec::new(),
             resolved_closure_mentions: HashMap::new(),
+            suppressed_closure_mentions: HashSet::new(),
         };
 
         let mut plan = ReconstructionPlan {

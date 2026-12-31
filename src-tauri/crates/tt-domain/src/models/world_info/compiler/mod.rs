@@ -21,16 +21,18 @@ pub use ambiguity::{
 };
 pub use brief::{BriefItem, PlannedBriefSections, RenderedSceneBrief, render_scene_brief};
 pub use dependency_graph::{
-    CandidateDependencyMention, cjk_variant_similarity, extract_candidate_dependency_mentions,
-    extract_entry_entity_aliases, normalize_entity_token, resolve_dependency_edges_locally,
+    CandidateDependencyMention, InferredDependencySemantics, cjk_variant_similarity,
+    extract_candidate_dependency_mentions, extract_entry_entity_aliases,
+    infer_dependency_semantics, normalize_entity_token, resolve_dependency_edges_locally,
     strip_classical_particles,
 };
 pub use ir::{
-    CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
-    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
-    DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyRelation,
-    EdgeResolutionSource, EntryAudience, EntryExecutionPolicy, EntrySemanticRole, SourceSpan,
-    TripleViewKind, UnitKind, WORLD_IR_VERSION,
+    CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge,
+    CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
+    CompilerSourceMode, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE,
+    DependencyPolarity, DependencyRelation, EdgeResolutionSource, EntryAudience,
+    EntryExecutionPolicy, EntrySemanticRole, MAX_CACHED_SCOPE_VIEWS_PER_BOOK, SourceSpan,
+    TripleViewKind, UnitKind, WORLD_IR_VERSION, compute_scope_hash,
 };
 pub use local_compiler::{
     BOOK_SENSORY_PROPAGATION_MIN_ENTRIES, BOOK_SENSORY_PROPAGATION_MIN_RATIO,

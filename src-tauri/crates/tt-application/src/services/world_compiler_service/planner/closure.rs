@@ -1,18 +1,20 @@
 //! Bounded local semantic dependency closure over compiled `world_ir_dependencies` edges.
 //!
 //! Runs at the end of Step 1 (`retrieve_and_score_candidates`) so BOTH `CompilerLocal` and
-//! `CompilerLlm` deterministically resolve high-confidence multi-hop chains (`confidence >= 0.72`)
-//! in O(H) indexed SQLite lookups with zero LLM calls, while strictly preserving native activation
-//! guards, dynamic EJS safety, mutual-exclusivity arbitration, and turn token headroom.
+//! `CompilerLlm` deterministically resolve high-confidence positive multi-hop chains
+//! (`polarity == Positive`, `confidence >= 0.72`, `activation_confidence >= 0.72`) in O(H)
+//! unit-filtered, scope-aware indexed SQLite lookups with zero LLM calls, while strictly
+//! preserving unit-to-unit isolation, polarity suppression, native activation guards, dynamic EJS
+//! safety, mutual-exclusivity arbitration, and turn token headroom.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::errors::ApplicationError;
 use tt_domain::models::world_info::WorldBookScope;
 use tt_domain::models::world_info::compiler::{
     CompiledDependencyEdge, CompiledEntryRecord, CompiledUnit, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE,
-    DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, EntryAudience, EntrySemanticRole, WORLD_IR_VERSION,
-    has_dynamic_ejs_logic, normalize_entity_token,
+    DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyRelation, EntryAudience, EntrySemanticRole,
+    WORLD_IR_VERSION, compute_scope_hash, has_dynamic_ejs_logic, normalize_entity_token,
 };
 use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
@@ -30,24 +32,48 @@ use super::{PlannedWorldContextRequest, WorldCompilerTurnTrace};
 const MAX_CLOSURE_DEPTH: usize = 4;
 const MAX_CLOSURE_ENTRIES: usize = 12;
 const MAX_CLOSURE_UNITS_PER_ENTRY: usize = 4;
+const MAX_SUPPRESSED_EDGE_DIAGNOSTICS: usize = 16;
 pub(super) const CLOSURE_HOP_INITIAL_LIMIT: usize = 64;
 pub(super) const CLOSURE_HOP_MAX_SCAN_LIMIT: usize = 256;
 pub(super) const CLOSURE_PROBE_INITIAL_LIMIT: usize = 16;
 pub(super) const CLOSURE_PROBE_MAX_SCAN_LIMIT: usize = 128;
+
+type UnitKey = (String, i64, String);
+type TargetDedupKey = (String, i64, String);
+type UncertainDedupKey = (String, i64, String, String, i64, String);
+type SuppressedDedupKey = (String, i64, String, String, i64, String, DependencyRelation);
 
 struct DependencyScanBatch {
     edges: Vec<CompiledDependencyEdge>,
     saturated: bool,
 }
 
+fn unique_frontier_entries(frontier_units: &[UnitKey]) -> Vec<EntryKey> {
+    let mut seen = HashSet::<(&str, i64)>::new();
+    let mut entries = Vec::<EntryKey>::new();
+    for (book, uid, _) in frontier_units {
+        if seen.insert((book.as_str(), *uid)) {
+            entries.push((book.clone(), *uid));
+        }
+    }
+    entries
+}
+
 async fn fetch_dependencies_with_saturation(
     service: &WorldCompilerService,
-    frontier: &[EntryKey],
+    frontier_entries: &[EntryKey],
+    frontier_units: &[UnitKey],
+    active_scope_hash: &str,
     limit: usize,
 ) -> Result<DependencyScanBatch, ApplicationError> {
     let mut edges = service
         .world_compiler_repository()
-        .list_compiled_dependencies_for_sources(frontier, limit.saturating_add(1))
+        .list_compiled_dependencies_for_sources_in_scope(
+            frontier_entries,
+            Some(frontier_units),
+            active_scope_hash,
+            limit.saturating_add(1),
+        )
         .await
         .map_err(ApplicationError::from)?;
     let saturated = edges.len() > limit;
@@ -59,20 +85,123 @@ async fn fetch_dependencies_with_saturation(
 
 fn filter_and_sort_dependency_edges(
     raw_edges: Vec<CompiledDependencyEdge>,
+    frontier_units: &[UnitKey],
 ) -> Vec<CompiledDependencyEdge> {
+    let frontier_unit_set: HashSet<(&str, i64, &str)> = frontier_units
+        .iter()
+        .map(|(book, uid, unit_id)| (book.as_str(), *uid, unit_id.as_str()))
+        .collect();
     let mut sorted: Vec<CompiledDependencyEdge> = raw_edges
         .into_iter()
-        .filter(|e| e.confidence.is_finite() && e.confidence >= DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE)
+        .filter(|e| {
+            e.confidence.is_finite()
+                && e.activation_confidence.is_finite()
+                && (e.is_suppressed_in_closure()
+                    || e.confidence >= DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE)
+                && (e.source_unit_id.is_empty()
+                    || frontier_unit_set.contains(&(
+                        e.source_book.as_str(),
+                        e.source_uid,
+                        e.source_unit_id.as_str(),
+                    )))
+        })
         .collect();
     sorted.sort_by(|a, b| {
-        b.confidence
-            .total_cmp(&a.confidence)
+        b.is_auto_expandable_in_closure()
+            .cmp(&a.is_auto_expandable_in_closure())
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
             .then_with(|| a.target_book.cmp(&b.target_book))
             .then_with(|| a.target_uid.cmp(&b.target_uid))
+            .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
             .then_with(|| a.source_book.cmp(&b.source_book))
             .then_with(|| a.source_uid.cmp(&b.source_uid))
+            .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
     });
     sorted
+}
+
+fn is_self_loop(edge: &CompiledDependencyEdge) -> bool {
+    edge.source_book == edge.target_book
+        && edge.source_uid == edge.target_uid
+        && (edge.target_unit_id.is_empty() || edge.target_unit_id == edge.source_unit_id)
+}
+
+fn is_edge_target_visited(
+    edge: &CompiledDependencyEdge,
+    visited_units: &HashSet<UnitKey>,
+    visited_entries: &HashSet<EntryKey>,
+    blocked_entries: &HashSet<EntryKey>,
+) -> bool {
+    let target_key = (edge.target_book.clone(), edge.target_uid);
+    if blocked_entries.contains(&target_key) {
+        return true;
+    }
+    if edge.target_unit_id.is_empty() {
+        visited_entries.contains(&target_key)
+    } else {
+        let target_unit_key = (
+            edge.target_book.clone(),
+            edge.target_uid,
+            edge.target_unit_id.clone(),
+        );
+        visited_units.contains(&target_unit_key)
+    }
+}
+
+fn uncertain_edge_reason(edge: &CompiledDependencyEdge) -> &'static str {
+    if edge.confidence < DEPENDENCY_CLOSURE_HIGH_CONFIDENCE {
+        "low_confidence"
+    } else if !edge.activation_condition.trim().is_empty() {
+        "conditional_activation"
+    } else {
+        "uncertain_activation"
+    }
+}
+
+fn record_suppressed_edge(
+    edge: &CompiledDependencyEdge,
+    seen_suppressed: &mut HashSet<SuppressedDedupKey>,
+    suppressed_diag_count: &mut usize,
+    state: &mut IndexedRetrievalState,
+    trace: &mut WorldCompilerTurnTrace,
+) {
+    let key = (
+        edge.source_book.clone(),
+        edge.source_uid,
+        edge.source_unit_id.clone(),
+        edge.target_book.clone(),
+        edge.target_uid,
+        edge.target_unit_id.clone(),
+        edge.relation,
+    );
+    if seen_suppressed.insert(key) {
+        let mention_norm = normalize_entity_token(&edge.matched_mention);
+        if !mention_norm.is_empty() {
+            state.suppressed_closure_mentions.insert((
+                edge.source_book.clone(),
+                edge.source_uid,
+                edge.source_unit_id.clone(),
+                mention_norm,
+            ));
+        }
+        if *suppressed_diag_count < MAX_SUPPRESSED_EDGE_DIAGNOSTICS {
+            *suppressed_diag_count += 1;
+            let target_desc = if edge.target_unit_id.is_empty() {
+                format!("{}#{}", edge.target_book, edge.target_uid)
+            } else {
+                edge.target_unit_id.clone()
+            };
+            trace.diagnostics.push(format!(
+                "closure: suppressed_edge={}#{}->{} (rel={}, polarity={})",
+                edge.source_book,
+                edge.source_uid,
+                target_desc,
+                edge.relation.as_str(),
+                edge.polarity.as_str(),
+            ));
+        }
+    }
 }
 
 fn is_eligible_unvisited_target(
@@ -98,28 +227,47 @@ fn is_eligible_unvisited_target(
     true
 }
 
-/// Runs bounded `LIMIT + 1` saturation-aware continuation probing on an unprobed frontier after
-/// stopping at `MAX_CLOSURE_DEPTH` or `MAX_CLOSURE_ENTRIES`. Fails closed (`closure_truncated = true`)
-/// if the scan budget is exhausted while edges still saturate the SQL cap so the sufficiency gate
-/// never falsely claims `local_dependency_closure_complete`.
+/// Runs bounded `LIMIT + 1` saturation-aware continuation probing on an unprobed unit frontier
+/// after stopping at `MAX_CLOSURE_DEPTH` or `MAX_CLOSURE_ENTRIES`. Suppressed edges are ignored;
+/// only non-suppressed auto-expandable edges targeting unvisited eligible units (or exhausting
+/// `CLOSURE_PROBE_MAX_SCAN_LIMIT` while saturated) set `closure_truncated = true` so the
+/// sufficiency gate never falsely claims `local_dependency_closure_complete`.
 #[allow(clippy::too_many_arguments)]
 async fn probe_truncated_frontier(
     service: &WorldCompilerService,
-    frontier: &[EntryKey],
-    visited: &HashSet<EntryKey>,
+    frontier_units: &[UnitKey],
+    active_scope_hash: &str,
+    visited_units: &HashSet<UnitKey>,
+    visited_entries: &HashSet<EntryKey>,
+    blocked_entries: &HashSet<EntryKey>,
     state: &mut IndexedRetrievalState,
     book_scope_by_name: &HashMap<String, WorldBookScope>,
     sensory_manifest_books: &HashSet<String>,
     truncation_reason: &'static str,
-    seen_uncertain: &mut HashSet<(String, i64, String, i64)>,
+    seen_uncertain: &mut HashSet<UncertainDedupKey>,
+    seen_suppressed: &mut HashSet<SuppressedDedupKey>,
+    suppressed_diag_count: &mut usize,
     trace: &mut WorldCompilerTurnTrace,
 ) {
+    let frontier_entries = unique_frontier_entries(frontier_units);
+    if frontier_entries.is_empty() {
+        return;
+    }
+
     let mut current_limit = CLOSURE_PROBE_INITIAL_LIMIT;
-    let mut seen_probe_targets = HashSet::<EntryKey>::new();
+    let mut seen_probe_targets = HashSet::<TargetDedupKey>::new();
+    let mut seen_probe_uncertain_targets = HashSet::<TargetDedupKey>::new();
     let mut queried_missing_entries = HashSet::<EntryKey>::new();
 
     loop {
-        let batch = match fetch_dependencies_with_saturation(service, frontier, current_limit).await
+        let batch = match fetch_dependencies_with_saturation(
+            service,
+            &frontier_entries,
+            frontier_units,
+            active_scope_hash,
+            current_limit,
+        )
+        .await
         {
             Ok(batch) => batch,
             Err(err) => {
@@ -132,32 +280,60 @@ async fn probe_truncated_frontier(
             }
         };
 
-        let sorted_probe = filter_and_sort_dependency_edges(batch.edges);
-        let mut candidate_probe_edges = Vec::<CompiledDependencyEdge>::new();
+        let sorted_probe = filter_and_sort_dependency_edges(batch.edges, frontier_units);
+        let mut candidate_probe_auto_edges = Vec::<CompiledDependencyEdge>::new();
+        let mut candidate_probe_uncertain_edges = Vec::<CompiledDependencyEdge>::new();
         let mut missing_probe_entries = Vec::<EntryKey>::new();
 
         for edge in sorted_probe {
+            if !book_scope_by_name.contains_key(&edge.target_book) || is_self_loop(&edge) {
+                continue;
+            }
+            if edge.is_suppressed_in_closure() {
+                record_suppressed_edge(&edge, seen_suppressed, suppressed_diag_count, state, trace);
+                continue;
+            }
+            if is_edge_target_visited(&edge, visited_units, visited_entries, blocked_entries) {
+                continue;
+            }
             let target_key = (edge.target_book.clone(), edge.target_uid);
-            if visited.contains(&target_key)
-                || !is_eligible_unvisited_target(
-                    &target_key,
-                    state,
-                    book_scope_by_name,
-                    sensory_manifest_books,
-                )
-            {
+            if !is_eligible_unvisited_target(
+                &target_key,
+                state,
+                book_scope_by_name,
+                sensory_manifest_books,
+            ) {
                 continue;
             }
-            if !seen_probe_targets.insert(target_key.clone()) {
-                continue;
+
+            let target_dedup_key = (
+                edge.target_book.clone(),
+                edge.target_uid,
+                edge.target_unit_id.clone(),
+            );
+            if edge.is_auto_expandable_in_closure() {
+                if !seen_probe_targets.insert(target_dedup_key) {
+                    continue;
+                }
+                if state.use_coarse_prefilter
+                    && !state.fg_entries.contains_key(&target_key)
+                    && queried_missing_entries.insert(target_key.clone())
+                {
+                    missing_probe_entries.push(target_key);
+                }
+                candidate_probe_auto_edges.push(edge);
+            } else if edge.is_uncertain_for_agent() {
+                if !seen_probe_uncertain_targets.insert(target_dedup_key) {
+                    continue;
+                }
+                if state.use_coarse_prefilter
+                    && !state.fg_entries.contains_key(&target_key)
+                    && queried_missing_entries.insert(target_key.clone())
+                {
+                    missing_probe_entries.push(target_key);
+                }
+                candidate_probe_uncertain_edges.push(edge);
             }
-            if state.use_coarse_prefilter
-                && !state.fg_entries.contains_key(&target_key)
-                && queried_missing_entries.insert(target_key.clone())
-            {
-                missing_probe_entries.push(target_key);
-            }
-            candidate_probe_edges.push(edge);
         }
 
         if !missing_probe_entries.is_empty() {
@@ -192,7 +368,7 @@ async fn probe_truncated_frontier(
         }
 
         let mut found_valid = false;
-        for edge in candidate_probe_edges {
+        for edge in candidate_probe_auto_edges {
             let target_key = (edge.target_book.clone(), edge.target_uid);
             let Some(header) = state.header_by_key.get(&target_key) else {
                 continue;
@@ -208,6 +384,26 @@ async fn probe_truncated_frontier(
             push_uncertain_hint_unique(
                 edge,
                 truncation_reason,
+                seen_uncertain,
+                &mut state.uncertain_dependency_hints,
+            );
+        }
+
+        for edge in candidate_probe_uncertain_edges {
+            let target_key = (edge.target_book.clone(), edge.target_uid);
+            let Some(header) = state.header_by_key.get(&target_key) else {
+                continue;
+            };
+            let Some(rec) = state.fg_entries.get(&target_key) else {
+                continue;
+            };
+            if !is_valid_closure_entry_record(rec, header, &state.mandatory_active_entries) {
+                continue;
+            }
+            let reason = uncertain_edge_reason(&edge);
+            push_uncertain_hint_unique(
+                edge,
+                reason,
                 seen_uncertain,
                 &mut state.uncertain_dependency_hints,
             );
@@ -301,14 +497,16 @@ fn is_valid_closure_entry_record(
 fn push_uncertain_hint_unique(
     edge: CompiledDependencyEdge,
     reason: &'static str,
-    seen_uncertain: &mut HashSet<(String, i64, String, i64)>,
+    seen_uncertain: &mut HashSet<UncertainDedupKey>,
     uncertain_hints: &mut Vec<UncertainDependencyHint>,
 ) {
     let key = (
         edge.source_book.clone(),
         edge.source_uid,
+        edge.source_unit_id.clone(),
         edge.target_book.clone(),
         edge.target_uid,
+        edge.target_unit_id.clone(),
     );
     if seen_uncertain.insert(key) {
         uncertain_hints.push(UncertainDependencyHint { edge, reason });
@@ -402,8 +600,8 @@ fn collect_entry_exclusive_groups(
     groups
 }
 
-/// Expands `state.candidate_slate` via bounded, cycle-safe BFS over persisted
-/// `world_ir_dependencies` edges.
+/// Expands `state.candidate_slate` via bounded, cycle-safe, unit-to-unit & polarity-aware BFS
+/// over persisted `world_ir_dependencies` edges in the active mounted scope.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn expand_local_dependency_closure(
     service: &WorldCompilerService,
@@ -418,6 +616,16 @@ pub(super) async fn expand_local_dependency_closure(
         return Ok(());
     }
 
+    let live_scope_books: Vec<String> = state
+        .header_by_key
+        .keys()
+        .filter(|(book, _)| book_scope_by_name.contains_key(book))
+        .map(|(book, _)| book.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let active_scope_hash = compute_scope_hash(&live_scope_books);
+
     let sensory_manifest_books: HashSet<String> = state
         .manifests
         .iter()
@@ -425,35 +633,43 @@ pub(super) async fn expand_local_dependency_closure(
         .map(|m| m.book_name.clone())
         .collect();
 
-    let mut frontier = Vec::<EntryKey>::new();
-    let mut visited = HashSet::<EntryKey>::new();
+    let mut frontier_units = Vec::<UnitKey>::new();
+    let mut visited_units = HashSet::<UnitKey>::new();
+    let mut visited_entries = HashSet::<EntryKey>::new();
+    let mut blocked_entries = HashSet::<EntryKey>::new();
     let mut claimed_groups = HashMap::<String, EntryKey>::new();
     let mut slate_entry_keys = HashSet::<EntryKey>::new();
 
     for cand in &state.candidate_slate {
-        let key = (cand.unit.book_name.clone(), cand.unit.uid);
-        slate_entry_keys.insert(key.clone());
+        let entry_key = (cand.unit.book_name.clone(), cand.unit.uid);
+        let unit_key = (
+            cand.unit.book_name.clone(),
+            cand.unit.uid,
+            cand.unit.unit_id.clone(),
+        );
+        slate_entry_keys.insert(entry_key.clone());
 
         if is_grounded_closure_seed(cand, state, book_scope_by_name, &sensory_manifest_books) {
-            if visited.insert(key.clone()) {
-                frontier.push(key.clone());
+            visited_entries.insert(entry_key.clone());
+            if visited_units.insert(unit_key.clone()) {
+                frontier_units.push(unit_key);
             }
             if !cand.unit.exclusive_group.is_empty() {
                 claimed_groups
                     .entry(cand.unit.exclusive_group.clone())
-                    .or_insert_with(|| key.clone());
+                    .or_insert_with(|| entry_key.clone());
             }
-            if let Some(auth_groups) = state.exclusivity_index.entry_groups.get(&key) {
+            if let Some(auth_groups) = state.exclusivity_index.entry_groups.get(&entry_key) {
                 for group in auth_groups {
                     claimed_groups
                         .entry(group.clone())
-                        .or_insert_with(|| key.clone());
+                        .or_insert_with(|| entry_key.clone());
                 }
             }
         }
     }
 
-    if frontier.is_empty() {
+    if frontier_units.is_empty() {
         return Ok(());
     }
 
@@ -466,52 +682,80 @@ pub(super) async fn expand_local_dependency_closure(
         .iter()
         .map(|c| c.unit.unit_id.clone())
         .collect();
-    let mut seen_uncertain = HashSet::<(String, i64, String, i64)>::new();
+    let mut seen_uncertain = HashSet::<UncertainDedupKey>::new();
+    let mut seen_suppressed = HashSet::<SuppressedDedupKey>::new();
+    let mut suppressed_diag_count = 0usize;
     let mut max_hop_reached = 0usize;
     let mut frontier_unprobed = false;
 
     for hop in 1..=MAX_CLOSURE_DEPTH {
-        if frontier.is_empty() || state.closure_added_entries.len() >= MAX_CLOSURE_ENTRIES {
+        if frontier_units.is_empty() || state.closure_added_entries.len() >= MAX_CLOSURE_ENTRIES {
             break;
         }
         frontier_unprobed = false;
 
-        let mut next_frontier = Vec::<EntryKey>::new();
+        let frontier_entries = unique_frontier_entries(&frontier_units);
+        let mut next_frontier_units = Vec::<UnitKey>::new();
         let mut hop_added_any = false;
-        let mut seen_hop_targets = HashSet::<EntryKey>::new();
+        let mut seen_hop_targets = HashSet::<TargetDedupKey>::new();
         let mut current_limit = CLOSURE_HOP_INITIAL_LIMIT;
         let mut hop_errored = false;
 
         loop {
-            let batch =
-                match fetch_dependencies_with_saturation(service, &frontier, current_limit).await {
-                    Ok(batch) => batch,
-                    Err(err) => {
-                        let safe_err = sanitize_error_for_log(&err);
-                        state.closure_truncated = true;
-                        trace.diagnostics.push(format!(
-                            "planner closure_list_dependencies_error: {safe_err}"
-                        ));
-                        hop_errored = true;
-                        break;
-                    }
-                };
+            let batch = match fetch_dependencies_with_saturation(
+                service,
+                &frontier_entries,
+                &frontier_units,
+                &active_scope_hash,
+                current_limit,
+            )
+            .await
+            {
+                Ok(batch) => batch,
+                Err(err) => {
+                    let safe_err = sanitize_error_for_log(&err);
+                    state.closure_truncated = true;
+                    trace.diagnostics.push(format!(
+                        "planner closure_list_dependencies_error: {safe_err}"
+                    ));
+                    hop_errored = true;
+                    break;
+                }
+            };
 
             if batch.edges.is_empty() {
                 break;
             }
 
-            let sorted_edges = filter_and_sort_dependency_edges(batch.edges);
+            let sorted_edges = filter_and_sort_dependency_edges(batch.edges, &frontier_units);
             let mut high_conf_edges = Vec::<CompiledDependencyEdge>::new();
             let mut uncertain_edges = Vec::<CompiledDependencyEdge>::new();
 
             for edge in sorted_edges {
-                let target_key = (edge.target_book.clone(), edge.target_uid);
+                if !book_scope_by_name.contains_key(&edge.target_book) || is_self_loop(&edge) {
+                    continue;
+                }
 
-                if visited.contains(&target_key) {
-                    if edge.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
-                        && slate_entry_keys.contains(&target_key)
-                    {
+                if edge.is_suppressed_in_closure() {
+                    record_suppressed_edge(
+                        &edge,
+                        &mut seen_suppressed,
+                        &mut suppressed_diag_count,
+                        state,
+                        trace,
+                    );
+                    continue;
+                }
+
+                let target_key = (edge.target_book.clone(), edge.target_uid);
+                if is_edge_target_visited(&edge, &visited_units, &visited_entries, &blocked_entries)
+                {
+                    let target_already_in_slate = if edge.target_unit_id.is_empty() {
+                        slate_entry_keys.contains(&target_key)
+                    } else {
+                        slate_unit_ids.contains(&edge.target_unit_id)
+                    };
+                    if edge.is_auto_expandable_in_closure() && target_already_in_slate {
                         record_resolved_mention(
                             &edge,
                             &target_key,
@@ -530,13 +774,18 @@ pub(super) async fn expand_local_dependency_closure(
                     continue;
                 }
 
-                if !seen_hop_targets.insert(target_key) {
+                let target_dedup_key = (
+                    edge.target_book.clone(),
+                    edge.target_uid,
+                    edge.target_unit_id.clone(),
+                );
+                if !seen_hop_targets.insert(target_dedup_key) {
                     continue;
                 }
 
-                if edge.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE {
+                if edge.is_auto_expandable_in_closure() {
                     high_conf_edges.push(edge);
-                } else {
+                } else if edge.is_uncertain_for_agent() {
                     uncertain_edges.push(edge);
                 }
             }
@@ -584,9 +833,10 @@ pub(super) async fn expand_local_dependency_closure(
                 if !is_valid_closure_entry_record(rec, header, &state.mandatory_active_entries) {
                     continue;
                 }
+                let reason = uncertain_edge_reason(&edge);
                 push_uncertain_hint_unique(
                     edge,
-                    "low_confidence",
+                    reason,
                     &mut seen_uncertain,
                     &mut state.uncertain_dependency_hints,
                 );
@@ -630,6 +880,9 @@ pub(super) async fn expand_local_dependency_closure(
                 let mut seen_missing_units = HashSet::<EntryKey>::new();
                 for edge in &high_conf_edges {
                     let target_key = (edge.target_book.clone(), edge.target_uid);
+                    if units_by_target.contains_key(&target_key) {
+                        continue;
+                    }
                     let Some(header) = state.header_by_key.get(&target_key) else {
                         continue;
                     };
@@ -689,10 +942,17 @@ pub(super) async fn expand_local_dependency_closure(
 
                 for edge in high_conf_edges {
                     let target_key = (edge.target_book.clone(), edge.target_uid);
-                    if visited.contains(&target_key) {
+                    if is_edge_target_visited(
+                        &edge,
+                        &visited_units,
+                        &visited_entries,
+                        &blocked_entries,
+                    ) {
                         continue;
                     }
-                    if state.closure_added_entries.len() >= MAX_CLOSURE_ENTRIES {
+                    if state.closure_added_entries.len() >= MAX_CLOSURE_ENTRIES
+                        && !state.closure_added_entries.contains(&target_key)
+                    {
                         if let Some(header) = state.header_by_key.get(&target_key)
                             && let Some(rec) = state.fg_entries.get(&target_key)
                             && is_valid_closure_entry_record(
@@ -716,11 +976,11 @@ pub(super) async fn expand_local_dependency_closure(
                     }
 
                     let Some(header) = state.header_by_key.get(&target_key).cloned() else {
-                        visited.insert(target_key);
+                        blocked_entries.insert(target_key);
                         continue;
                     };
                     let Some(rec) = state.fg_entries.get(&target_key).cloned() else {
-                        visited.insert(target_key);
+                        blocked_entries.insert(target_key);
                         continue;
                     };
                     if !is_valid_closure_entry_record(
@@ -728,16 +988,16 @@ pub(super) async fn expand_local_dependency_closure(
                         &header,
                         &state.mandatory_active_entries,
                     ) {
-                        visited.insert(target_key);
+                        blocked_entries.insert(target_key);
                         continue;
                     }
 
-                    let Some(mut entry_units) = units_by_target.remove(&target_key) else {
-                        visited.insert(target_key);
+                    let Some(entry_units) = units_by_target.get(&target_key) else {
+                        blocked_entries.insert(target_key);
                         continue;
                     };
                     if entry_units.is_empty() {
-                        visited.insert(target_key);
+                        blocked_entries.insert(target_key);
                         continue;
                     }
 
@@ -756,13 +1016,13 @@ pub(super) async fn expand_local_dependency_closure(
                             "closure_blocked_dynamic_ejs: {}#{}",
                             target_key.0, target_key.1
                         ));
-                        visited.insert(target_key);
+                        blocked_entries.insert(target_key);
                         continue;
                     }
 
                     // Mutual-exclusivity conflict check against currently loaded slate entries.
                     let target_groups =
-                        collect_entry_exclusive_groups(&target_key, &entry_units, state);
+                        collect_entry_exclusive_groups(&target_key, entry_units, state);
                     if let Some(conflict_group) = target_groups.iter().find(|group| {
                         claimed_groups.get(*group).is_some_and(|winner| {
                             state
@@ -780,18 +1040,62 @@ pub(super) async fn expand_local_dependency_closure(
                             &mut seen_uncertain,
                             &mut state.uncertain_dependency_hints,
                         );
-                        visited.insert(target_key);
+                        blocked_entries.insert(target_key);
                         continue;
                     }
 
-                    // Deterministically pick up to `MAX_CLOSURE_UNITS_PER_ENTRY` units (`core` first).
-                    entry_units.sort_by(|a, b| {
-                        (b.facet == "core")
-                            .cmp(&(a.facet == "core"))
-                            .then_with(|| a.byte_start.cmp(&b.byte_start))
-                            .then_with(|| a.unit_id.cmp(&b.unit_id))
-                    });
-                    entry_units.truncate(MAX_CLOSURE_UNITS_PER_ENTRY);
+                    // Target-unit precision: admit ONLY the exact referenced unit when
+                    // `target_unit_id` is non-empty; fail closed (never admit arbitrary
+                    // fallback sibling units) if a re-split invalidated that unit ID.
+                    // Legacy entry-level (`target_unit_id == ""`) edges retain bounded
+                    // entry-level selection up to `MAX_CLOSURE_UNITS_PER_ENTRY`.
+                    let precise_unit_target = !edge.target_unit_id.is_empty();
+                    let selected_units: Vec<CompiledUnit> = if precise_unit_target {
+                        let target_unit_key = (
+                            target_key.0.clone(),
+                            target_key.1,
+                            edge.target_unit_id.clone(),
+                        );
+                        if visited_units.contains(&target_unit_key) {
+                            if slate_unit_ids.contains(&edge.target_unit_id) {
+                                record_resolved_mention(
+                                    &edge,
+                                    &target_key,
+                                    &mut state.resolved_closure_mentions,
+                                );
+                            }
+                            continue;
+                        }
+                        if let Some(exact_unit) = entry_units
+                            .iter()
+                            .find(|u| u.unit_id == edge.target_unit_id)
+                        {
+                            vec![exact_unit.clone()]
+                        } else {
+                            trace.diagnostics.push(format!(
+                                "closure: stale_target_unit_missing={}#{}#{}",
+                                edge.target_book, edge.target_uid, edge.target_unit_id
+                            ));
+                            push_uncertain_hint_unique(
+                                edge,
+                                "stale_target_unit_missing",
+                                &mut seen_uncertain,
+                                &mut state.uncertain_dependency_hints,
+                            );
+                            visited_units.insert(target_unit_key);
+                            continue;
+                        }
+                    } else {
+                        let mut all = entry_units.clone();
+                        all.sort_by(|a, b| {
+                            (b.facet == "core")
+                                .cmp(&(a.facet == "core"))
+                                .then_with(|| a.byte_start.cmp(&b.byte_start))
+                                .then_with(|| a.unit_id.cmp(&b.unit_id))
+                        });
+                        all.truncate(MAX_CLOSURE_UNITS_PER_ENTRY);
+                        all
+                    };
 
                     let hop_decay = (hop.saturating_sub(1) as f32) * 0.08;
                     let closure_score = (2.15
@@ -802,8 +1106,8 @@ pub(super) async fn expand_local_dependency_closure(
                         .max(1.45);
 
                     let mut admissible_evals =
-                        Vec::<CandidateEval>::with_capacity(entry_units.len());
-                    for unit in entry_units {
+                        Vec::<CandidateEval>::with_capacity(selected_units.len());
+                    for unit in selected_units {
                         let mut eval =
                             if let Some(existing) = state.candidates_by_id.get(&unit.unit_id) {
                                 existing.clone()
@@ -838,7 +1142,15 @@ pub(super) async fn expand_local_dependency_closure(
                     }
 
                     if admissible_evals.is_empty() {
-                        visited.insert(target_key);
+                        if precise_unit_target {
+                            visited_units.insert((
+                                target_key.0.clone(),
+                                target_key.1,
+                                edge.target_unit_id.clone(),
+                            ));
+                        } else {
+                            visited_entries.insert(target_key);
+                        }
                         continue;
                     }
 
@@ -852,17 +1164,27 @@ pub(super) async fn expand_local_dependency_closure(
                             "closure_budget_deferred: {}#{} (+{}t, current={}t, budget={}t)",
                             target_key.0, target_key.1, added_tokens, current_slate_tokens, budget
                         ));
+                        let deferred_target_unit_id = edge.target_unit_id.clone();
                         push_uncertain_hint_unique(
                             edge,
                             "budget_pressure",
                             &mut seen_uncertain,
                             &mut state.uncertain_dependency_hints,
                         );
-                        visited.insert(target_key);
+                        if precise_unit_target {
+                            visited_units.insert((
+                                target_key.0.clone(),
+                                target_key.1,
+                                deferred_target_unit_id,
+                            ));
+                        } else {
+                            visited_entries.insert(target_key);
+                        }
                         continue;
                     }
 
-                    // Commit admitted target units into `state`.
+                    // Commit admitted target units into `state` and push ONLY admitted unit IDs
+                    // onto `next_frontier_units` & `visited_units`.
                     for eval in admissible_evals {
                         let unit_id = eval.unit.unit_id.clone();
                         let entry_total_tokens = eval.entry_total_tokens;
@@ -899,7 +1221,21 @@ pub(super) async fn expand_local_dependency_closure(
                         {
                             *slot = eval;
                         }
+
+                        let admitted_unit_key = (target_key.0.clone(), target_key.1, unit_id);
+                        if visited_units.insert(admitted_unit_key.clone()) {
+                            next_frontier_units.push(admitted_unit_key);
+                        }
                     }
+
+                    if precise_unit_target {
+                        visited_units.insert((
+                            target_key.0.clone(),
+                            target_key.1,
+                            edge.target_unit_id.clone(),
+                        ));
+                    }
+                    visited_entries.insert(target_key.clone());
 
                     for group in target_groups {
                         claimed_groups
@@ -912,9 +1248,7 @@ pub(super) async fn expand_local_dependency_closure(
                         &mut state.resolved_closure_mentions,
                     );
                     slate_entry_keys.insert(target_key.clone());
-                    state.closure_added_entries.insert(target_key.clone());
-                    visited.insert(target_key.clone());
-                    next_frontier.push(target_key);
+                    state.closure_added_entries.insert(target_key);
                     hop_added_any = true;
                 }
             }
@@ -945,15 +1279,15 @@ pub(super) async fn expand_local_dependency_closure(
         if hop_added_any {
             max_hop_reached = hop;
         }
-        frontier = next_frontier;
-        frontier_unprobed = !frontier.is_empty();
+        frontier_units = next_frontier_units;
+        frontier_unprobed = !frontier_units.is_empty();
     }
 
     // Bounded frontier truncation probe: when BFS stops at `MAX_CLOSURE_DEPTH` or
-    // `MAX_CLOSURE_ENTRIES` while `frontier` still has unprobed nodes, run a `LIMIT + 1`
+    // `MAX_CLOSURE_ENTRIES` while `frontier_units` still has unprobed nodes, run a `LIMIT + 1`
     // saturation-aware continuation probe to detect whether valid unvisited successors exist
     // beyond the cap so the sufficiency gate never falsely claims `local_dependency_closure_complete`.
-    if frontier_unprobed && !frontier.is_empty() {
+    if frontier_unprobed && !frontier_units.is_empty() {
         let truncation_reason = if state.closure_added_entries.len() >= MAX_CLOSURE_ENTRIES {
             "capacity_truncated"
         } else {
@@ -961,13 +1295,18 @@ pub(super) async fn expand_local_dependency_closure(
         };
         probe_truncated_frontier(
             service,
-            &frontier,
-            &visited,
+            &frontier_units,
+            &active_scope_hash,
+            &visited_units,
+            &visited_entries,
+            &blocked_entries,
             state,
             book_scope_by_name,
             &sensory_manifest_books,
             truncation_reason,
             &mut seen_uncertain,
+            &mut seen_suppressed,
+            &mut suppressed_diag_count,
             trace,
         )
         .await;
@@ -975,15 +1314,18 @@ pub(super) async fn expand_local_dependency_closure(
 
     trace.dependency_closure_hops = max_hop_reached;
     trace.dependency_closure_entries_added = state.closure_added_entries.len();
+    trace.dependency_closure_suppressed_edges = seen_suppressed.len();
     trace.uncertain_dependency_edges_count = state.uncertain_dependency_hints.len();
     if trace.dependency_closure_entries_added > 0
+        || trace.dependency_closure_suppressed_edges > 0
         || trace.uncertain_dependency_edges_count > 0
         || state.closure_truncated
     {
         trace.diagnostics.push(format!(
-            "closure: hops={}, added_entries={}, uncertain_edges={}, truncated={}",
+            "closure: hops={}, added_entries={}, suppressed_edges={}, uncertain_edges={}, truncated={}",
             trace.dependency_closure_hops,
             trace.dependency_closure_entries_added,
+            trace.dependency_closure_suppressed_edges,
             trace.uncertain_dependency_edges_count,
             state.closure_truncated,
         ));

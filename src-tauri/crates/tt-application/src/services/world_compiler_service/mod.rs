@@ -46,6 +46,8 @@ struct UnitVectorSyncCacheEntry {
 #[derive(Debug, Clone)]
 struct BackgroundVectorSyncSlot {
     generation: u64,
+    /// Monotonic model-ownership epoch allocated for this book when scheduled/coalesced.
+    owner_epoch: u64,
     /// `None` = no follow-up dimension pass requested.
     /// `Some(None)` = follow-up generic sync requested.
     /// `Some(Some(dim))` = follow-up targeted dimension sync requested.
@@ -61,7 +63,15 @@ struct BackgroundVectorSyncSlot {
 #[derive(Debug, Default)]
 struct BackgroundVectorSyncRegistry {
     next_generation: u64,
+    next_model_epoch: u64,
     slots: HashMap<(String, String), BackgroundVectorSyncSlot>,
+    /// Tracks each book's most recently claimed foreground/background embedding model ownership
+    /// `(scope_profile, monotonic_epoch)` so neither a delayed background task nor an older
+    /// foreground request can re-register stale ownership or overwrite a newer model's graph.
+    latest_model_ownership_by_book: HashMap<String, (String, u64)>,
+    /// Per-book async publish/claim locks linearizing foreground model-ownership claims against
+    /// background semantic-graph commits without ever holding a `std::sync::Mutex` across `.await`.
+    book_publish_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl BackgroundVectorSyncRegistry {
@@ -71,6 +81,19 @@ impl BackgroundVectorSyncRegistry {
             self.next_generation = 1;
         }
         self.next_generation
+    }
+
+    fn allocate_model_epoch(&mut self) -> u64 {
+        self.next_model_epoch = self.next_model_epoch.saturating_add(1).max(1);
+        self.next_model_epoch
+    }
+
+    fn book_publish_lock(&mut self, book_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.book_publish_locks
+                .entry(book_name.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 }
 
@@ -271,6 +294,125 @@ impl WorldCompilerService {
         guard.retain(|(book, _), _| book != book_name);
     }
 
+    pub(super) fn book_publish_lock(&self, book_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut registry = self
+            .background_vector_syncs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.book_publish_lock(book_name)
+    }
+
+    /// Linearizes foreground embedding-model ownership for `book_names` against in-flight
+    /// background semantic-graph publishes by acquiring per-book async publish locks in canonical
+    /// sorted order before advancing each book's monotonic `(scope_profile, epoch)` owner.
+    ///
+    /// Returns the per-book ownership epochs allocated to this foreground request so any later
+    /// `schedule_background_unit_vector_sync_with_epochs` call can reject stale re-registration.
+    pub(super) async fn claim_foreground_embedding_model_for_books(
+        &self,
+        book_names: &[String],
+        local_model: LocalEmbeddingModel,
+    ) -> HashMap<String, u64> {
+        let sorted_books: Vec<String> = book_names
+            .iter()
+            .map(|b| b.trim())
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if sorted_books.is_empty() {
+            return HashMap::new();
+        }
+
+        let scope_profile = EmbeddingSourceContext::local_default(local_model)
+            .scope("")
+            .profile;
+        let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
+            let mut registry = self
+                .background_vector_syncs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sorted_books
+                .iter()
+                .map(|book| registry.book_publish_lock(book))
+                .collect()
+        };
+
+        // Acquire per-book async publish locks in strictly sorted order (deadlock-free; never
+        // hold the synchronous registry mutex across `.await`).
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in &locks {
+            guards.push(lock.lock().await);
+        }
+
+        let mut claimed = HashMap::with_capacity(sorted_books.len());
+        {
+            let mut registry = self
+                .background_vector_syncs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for book in sorted_books {
+                let epoch = registry.allocate_model_epoch();
+                registry
+                    .latest_model_ownership_by_book
+                    .insert(book.clone(), (scope_profile.clone(), epoch));
+                claimed.insert(book, epoch);
+            }
+        }
+        drop(guards);
+        claimed
+    }
+
+    pub(super) fn is_background_model_superseded_for_epoch(
+        &self,
+        book_name: &str,
+        scope_profile: &str,
+        expected_model_epoch: Option<u64>,
+    ) -> bool {
+        let registry = self
+            .background_vector_syncs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match registry.latest_model_ownership_by_book.get(book_name) {
+            Some((latest_profile, latest_epoch)) => {
+                latest_profile != scope_profile
+                    || expected_model_epoch.is_some_and(|exp| *latest_epoch > exp)
+            }
+            None => false,
+        }
+    }
+
+    fn current_matching_model_epoch(
+        &self,
+        book_name: &str,
+        scope_profile: &str,
+    ) -> Option<Option<u64>> {
+        let registry = self
+            .background_vector_syncs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match registry.latest_model_ownership_by_book.get(book_name) {
+            Some((latest_profile, latest_epoch)) if latest_profile == scope_profile => {
+                Some(Some(*latest_epoch))
+            }
+            Some(_) => None,
+            None => Some(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest_model_ownership_snapshot(&self, book_name: &str) -> Option<(String, u64)> {
+        let registry = self
+            .background_vector_syncs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .latest_model_ownership_by_book
+            .get(book_name)
+            .cloned()
+    }
+
     /// Enqueues deduplicated non-blocking background unit-level vector sync for the given
     /// `book_names` under `local_model` with active cross-book semantic scope `scope_books`.
     ///
@@ -278,12 +420,36 @@ impl WorldCompilerService {
     /// dimension escalations and scope changes cleanly without spawning duplicate tasks).
     /// Safe even if called outside a Tokio runtime (gracefully returns empty Vec with diagnostic
     /// when no handle exists).
+    #[cfg(test)]
     pub(super) fn schedule_background_unit_vector_sync(
         &self,
         book_names: &[String],
         scope_books: &[String],
         local_model: LocalEmbeddingModel,
         target_dimension: Option<usize>,
+        diagnostics: &mut Vec<String>,
+    ) -> Vec<String> {
+        self.schedule_background_unit_vector_sync_with_epochs(
+            book_names,
+            scope_books,
+            local_model,
+            target_dimension,
+            None,
+            diagnostics,
+        )
+    }
+
+    /// Epoch-aware variant of [`Self::schedule_background_unit_vector_sync`]: when
+    /// `claimed_model_epochs` is supplied by a foreground request, any book whose monotonic
+    /// ownership epoch has already advanced past the caller's epoch is skipped immediately without
+    /// re-registering stale model ownership or enqueuing stale work.
+    pub(super) fn schedule_background_unit_vector_sync_with_epochs(
+        &self,
+        book_names: &[String],
+        scope_books: &[String],
+        local_model: LocalEmbeddingModel,
+        target_dimension: Option<usize>,
+        claimed_model_epochs: Option<&HashMap<String, u64>>,
         diagnostics: &mut Vec<String>,
     ) -> Vec<String> {
         if self.vector_repository.is_none()
@@ -305,7 +471,7 @@ impl WorldCompilerService {
 
         let mut seen_books = HashSet::<&str>::new();
         let mut newly_queued = Vec::<String>::new();
-        let mut to_spawn = Vec::<(String, u64, Option<usize>, Vec<String>)>::new();
+        let mut to_spawn = Vec::<(String, u64, u64, Option<usize>, Vec<String>)>::new();
         let mut guard_entries = Vec::<((String, String), u64)>::new();
         {
             let mut registry = self
@@ -317,11 +483,37 @@ impl WorldCompilerService {
                 if book_name.is_empty() || !seen_books.insert(book_name) {
                     continue;
                 }
+                let book_owner_epoch = match claimed_model_epochs.and_then(|m| m.get(book_name)) {
+                    Some(&req_epoch) => {
+                        if let Some((latest_profile, latest_epoch)) =
+                            registry.latest_model_ownership_by_book.get(book_name)
+                            && (*latest_epoch > req_epoch
+                                || (*latest_epoch == req_epoch && latest_profile != &scope_profile))
+                        {
+                            // Older foreground request resumed after a newer foreground request
+                            // already advanced ownership: refuse to re-register or enqueue!
+                            continue;
+                        }
+                        registry
+                            .latest_model_ownership_by_book
+                            .insert(book_name.to_string(), (scope_profile.clone(), req_epoch));
+                        req_epoch
+                    }
+                    None => {
+                        let epoch = registry.allocate_model_epoch();
+                        registry
+                            .latest_model_ownership_by_book
+                            .insert(book_name.to_string(), (scope_profile.clone(), epoch));
+                        epoch
+                    }
+                };
+
                 let mut book_scope = normalized_scope.clone();
                 book_scope.insert(book_name.to_string());
 
                 let key = (book_name.to_string(), scope_profile.clone());
                 if let Some(slot) = registry.slots.get_mut(&key) {
+                    slot.owner_epoch = slot.owner_epoch.max(book_owner_epoch);
                     match target_dimension {
                         Some(dim) => {
                             slot.pending_target_dimension = Some(Some(dim));
@@ -341,6 +533,7 @@ impl WorldCompilerService {
                         key.clone(),
                         BackgroundVectorSyncSlot {
                             generation,
+                            owner_epoch: book_owner_epoch,
                             pending_target_dimension: None,
                             in_flight_scope_books: book_scope,
                             pending_scope_books: None,
@@ -351,6 +544,7 @@ impl WorldCompilerService {
                     to_spawn.push((
                         book_name.to_string(),
                         generation,
+                        book_owner_epoch,
                         target_dimension,
                         initial_scope_vec,
                     ));
@@ -386,7 +580,7 @@ impl WorldCompilerService {
                 // Phase 1: Sync unit vectors across every book in this wave so multi-book
                 // batches populate all sibling vector indices before semantic vector linking runs.
                 let mut sync_clean_flags = Vec::<bool>::with_capacity(pending_work.len());
-                for (book, _, current_dim, _) in &pending_work {
+                for (book, _, _, current_dim, _) in &pending_work {
                     let mut bg_diags = Vec::new();
                     let sync_clean = match service
                         .sync_unit_vectors_for_books_with_mode(
@@ -429,34 +623,66 @@ impl WorldCompilerService {
                 // Phase 2: Complete full-scope semantic vector linking (and finalize any
                 // co-scoped siblings whose profile was left deferred while waiting on this book's
                 // unit vectors) while still holding the in-flight slots.
-                for ((book, generation, _, run_scope_books), sync_clean) in
+                for ((book, generation, owner_epoch, _, run_scope_books), sync_clean) in
                     pending_work.iter().zip(sync_clean_flags)
                 {
                     let key = (book.clone(), task_scope_profile.clone());
-                    let has_pending_followup = {
+                    let (has_pending_followup, effective_owner_epoch) = {
                         let registry = service
                             .background_vector_syncs
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        registry.slots.get(&key).is_some_and(|slot| {
-                            slot.generation == *generation
-                                && (slot.pending_target_dimension.is_some() || slot.rerun_requested)
-                        })
+                        match registry.slots.get(&key) {
+                            Some(slot) if slot.generation == *generation => (
+                                slot.pending_target_dimension.is_some() || slot.rerun_requested,
+                                slot.owner_epoch.max(*owner_epoch),
+                            ),
+                            _ => (false, *owner_epoch),
+                        }
                     };
-                    if !sync_clean || has_pending_followup {
+                    if !sync_clean
+                        || has_pending_followup
+                        || service.is_background_model_superseded_for_epoch(
+                            book,
+                            &task_scope_profile,
+                            Some(effective_owner_epoch),
+                        )
+                    {
                         continue;
                     }
 
-                    // Follow `book`'s own authoritative persisted `scope_books` (written by
-                    // foreground `compile_books` / Step 0) rather than forcing a potentially
-                    // stale `run_scope_books` snapshot back onto the book.
-                    service
-                        .run_background_semantic_vector_linking_with_cas_retry(
-                            book,
-                            &[],
-                            local_model,
-                        )
-                        .await;
+                    // Bind this background task strictly to its original `run_scope_books` so a
+                    // delayed older-model task can NEVER silently rebind to a newer active scope
+                    // via `&[]`. For standalone single-book syncs (`run_scope_books.len() <= 1`),
+                    // follow the book's persisted multi-book scope ONLY if its model profile is
+                    // still unlinked/deferred (`""`) or already matches `task_scope_profile`.
+                    let primary_scope: Vec<String> = if run_scope_books.len() > 1 {
+                        run_scope_books.clone()
+                    } else if let Ok(states) = service
+                        .world_compiler_repository
+                        .list_book_graph_states(std::slice::from_ref(book))
+                        .await
+                        && let Some(state) = states.into_iter().find(|s| s.book_name == *book)
+                        && state.is_complete()
+                        && !state.scope_books.is_empty()
+                        && (state.vector_linked_model_profile.is_empty()
+                            || state.vector_linked_model_profile == task_scope_profile)
+                    {
+                        state.scope_books
+                    } else {
+                        run_scope_books.clone()
+                    };
+
+                    if !primary_scope.is_empty() {
+                        service
+                            .run_background_semantic_vector_linking_with_cas_retry(
+                                book,
+                                &primary_scope,
+                                local_model,
+                                Some(effective_owner_epoch),
+                            )
+                            .await;
+                    }
 
                     let has_pending_followup_after_link = {
                         let registry = service
@@ -468,10 +694,27 @@ impl WorldCompilerService {
                                 && (slot.pending_target_dimension.is_some() || slot.rerun_requested)
                         })
                     };
-                    if has_pending_followup_after_link {
+                    if has_pending_followup_after_link
+                        || service.is_background_model_superseded_for_epoch(
+                            book,
+                            &task_scope_profile,
+                            Some(effective_owner_epoch),
+                        )
+                    {
                         continue;
                     }
 
+                    // Sibling finalization:
+                    // - Multi-book tasks (`run_scope_books.len() > 1`) only ever touch siblings
+                    //   explicitly present in `run_scope_books` (never stray scopes from other
+                    //   characters/models).
+                    // - Standalone single-book syncs (`run_scope_books.len() <= 1`) may also
+                    //   discover co-scoped siblings whose profile was left deferred (`""`) while
+                    //   waiting on this book's unit vectors.
+                    // In BOTH cases, sibling finalization NEVER touches a sibling whose model
+                    // ownership has moved away from `task_scope_profile`, NEVER overwrites a
+                    // sibling already linked under a different non-empty model profile, and ALWAYS
+                    // passes the sibling's explicit verified `scope_books` (never `&[]`).
                     let mut sibling_set = BTreeSet::<String>::new();
                     for scoped in run_scope_books {
                         let trimmed = scoped.trim();
@@ -479,30 +722,38 @@ impl WorldCompilerService {
                             sibling_set.insert(trimmed.to_string());
                         }
                     }
-                    match service
-                        .world_compiler_repository
-                        .list_books_with_graph_scope_referencing(std::slice::from_ref(book))
-                        .await
-                    {
-                        Ok(referencing_books) => {
-                            for sibling in referencing_books {
-                                let trimmed = sibling.trim();
-                                if !trimmed.is_empty() && trimmed != book.as_str() {
-                                    sibling_set.insert(trimmed.to_string());
+                    if run_scope_books.len() <= 1 {
+                        match service
+                            .world_compiler_repository
+                            .list_books_with_graph_scope_referencing(std::slice::from_ref(book))
+                            .await
+                        {
+                            Ok(referencing_books) => {
+                                for sibling in referencing_books {
+                                    let trimmed = sibling.trim();
+                                    if !trimmed.is_empty() && trimmed != book.as_str() {
+                                        sibling_set.insert(trimmed.to_string());
+                                    }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            warn!(
-                                book = %book,
-                                error = %sanitize_error_for_log(&ApplicationError::from(err)),
-                                "world_compiler: failed to list co-scoped sibling books for background vector linking"
-                            );
+                            Err(err) => {
+                                warn!(
+                                    book = %book,
+                                    error = %sanitize_error_for_log(&ApplicationError::from(err)),
+                                    "world_compiler: failed to list co-scoped sibling books for background vector linking"
+                                );
+                            }
                         }
                     }
 
                     if !sibling_set.is_empty() {
                         let sibling_books: Vec<String> = sibling_set.into_iter().collect();
+                        let run_scope_set: BTreeSet<String> = run_scope_books
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
                         match service
                             .world_compiler_repository
                             .list_book_graph_states(&sibling_books)
@@ -513,21 +764,43 @@ impl WorldCompilerService {
                                     if !state.is_complete() {
                                         continue;
                                     }
-                                    // Sibling finalization only helps books whose OWN authoritative
-                                    // persisted `scope_books` still includes `book` and whose
-                                    // `vector_linked_model_profile` is still incomplete/deferred.
-                                    // Never widen or revert a sibling's contracted scope using this
-                                    // task's potentially stale `run_scope_books`.
+                                    let Some(sibling_expected_epoch) = service
+                                        .current_matching_model_epoch(
+                                            &state.book_name,
+                                            &task_scope_profile,
+                                        )
+                                    else {
+                                        continue;
+                                    };
+                                    // Only finalize co-scoped siblings whose profile was left
+                                    // deferred/unlinked (`""`), never one already linked to a
+                                    // different embedding model.
                                     let sibling_still_references_book =
                                         state.scope_books.iter().any(|s| s == book);
-                                    let profile_mismatch =
-                                        state.vector_linked_model_profile != task_scope_profile;
-                                    if sibling_still_references_book && profile_mismatch {
+                                    let profile_is_deferred =
+                                        state.vector_linked_model_profile.is_empty();
+                                    let scope_matches_task = if run_scope_books.len() > 1 {
+                                        let state_scope_set: BTreeSet<String> = state
+                                            .scope_books
+                                            .iter()
+                                            .map(|s| s.trim())
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                            .collect();
+                                        state_scope_set == run_scope_set
+                                    } else {
+                                        true
+                                    };
+                                    if sibling_still_references_book
+                                        && profile_is_deferred
+                                        && scope_matches_task
+                                    {
                                         service
                                             .run_background_semantic_vector_linking_with_cas_retry(
                                                 &state.book_name,
-                                                &[],
+                                                &state.scope_books,
                                                 local_model,
+                                                sibling_expected_epoch,
                                             )
                                             .await;
                                     }
@@ -546,13 +819,13 @@ impl WorldCompilerService {
 
                 // Phase 3: Drain any queued dimension escalations or scope changes; otherwise
                 // release the book's slot.
-                let mut next_work = Vec::<(String, u64, Option<usize>, Vec<String>)>::new();
+                let mut next_work = Vec::<(String, u64, u64, Option<usize>, Vec<String>)>::new();
                 {
                     let mut registry = service
                         .background_vector_syncs
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (book, generation, _, _) in pending_work {
+                    for (book, generation, _, _, _) in pending_work {
                         let key = (book.clone(), task_scope_profile.clone());
                         match registry.slots.get_mut(&key) {
                             Some(slot) if slot.generation == generation => {
@@ -565,7 +838,13 @@ impl WorldCompilerService {
                                     let next_dim = pending_dim.flatten();
                                     let next_scope: Vec<String> =
                                         slot.in_flight_scope_books.iter().cloned().collect();
-                                    next_work.push((book, generation, next_dim, next_scope));
+                                    next_work.push((
+                                        book,
+                                        generation,
+                                        slot.owner_epoch,
+                                        next_dim,
+                                        next_scope,
+                                    ));
                                 } else {
                                     registry.slots.remove(&key);
                                 }
@@ -590,6 +869,7 @@ impl WorldCompilerService {
         book_name: &str,
         scope_books: &[String],
         local_model: LocalEmbeddingModel,
+        expected_model_epoch: Option<u64>,
     ) {
         let cas_marker = format!("semantic_graph_background_cas_conflict[{book_name}]");
         let scope_profile = EmbeddingSourceContext::local_default(local_model)
@@ -598,10 +878,11 @@ impl WorldCompilerService {
         for attempt in 0..2 {
             let mut link_diags = Vec::new();
             match self
-                .complete_background_semantic_vector_linking_for_book(
+                .complete_background_semantic_vector_linking_for_book_with_epoch(
                     book_name,
                     scope_books,
                     local_model,
+                    expected_model_epoch,
                     &mut link_diags,
                 )
                 .await

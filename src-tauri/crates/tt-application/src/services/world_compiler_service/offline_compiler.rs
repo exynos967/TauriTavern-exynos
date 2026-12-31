@@ -24,15 +24,16 @@ use tt_domain::models::world_info::compiler::ir::DIRECT_LORE_DOMAIN_SLOT;
 use tt_domain::models::world_info::compiler::local_compiler::compile_book_locally;
 use tt_domain::models::world_info::compiler::{
     BOOK_SENSORY_PROPAGATION_MIN_ENTRIES, BOOK_SENSORY_PROPAGATION_MIN_RATIO,
-    CandidateDependencyMention, CompiledBookGraphState, CompiledDependencyEdge,
-    CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
-    CompilerSourceMode, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE,
-    DependencyRelation, EdgeResolutionSource, EntryAudience, EntryExecutionPolicy,
-    EntrySemanticRole, KeyQuality, TripleViewKind, UnitKind, WORLD_IR_VERSION,
-    apply_sensory_pack_propagation_to_bundle, build_book_manifest, cjk_variant_similarity,
-    classify_key, compile_entry_locally, compute_entry_compile_fingerprint,
-    extract_entry_entity_aliases, is_generic_everyday_term, is_sensory_craft_entry_bundle,
-    normalize_entity_token, resolve_dependency_edges_locally,
+    CandidateDependencyMention, CompiledBookGraphState, CompiledBookScopeView,
+    CompiledDependencyEdge, CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord,
+    CompiledTriple, CompiledUnit, CompilerSourceMode, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE,
+    DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyPolarity, DependencyRelation,
+    EdgeResolutionSource, EntryAudience, EntryExecutionPolicy, EntrySemanticRole, KeyQuality,
+    TripleViewKind, UnitKind, WORLD_IR_VERSION, apply_sensory_pack_propagation_to_bundle,
+    build_book_manifest, cjk_variant_similarity, classify_key, compile_entry_locally,
+    compute_entry_compile_fingerprint, compute_scope_hash, extract_entry_entity_aliases,
+    is_generic_everyday_term, is_sensory_craft_entry_bundle, normalize_entity_token,
+    resolve_dependency_edges_locally,
 };
 use tt_domain::models::world_info::distill::{
     estimate_tokens_fast, sha256_hex, truncate_to_token_budget,
@@ -40,7 +41,9 @@ use tt_domain::models::world_info::distill::{
 use tt_ports::repositories::vector_repository::{
     LocalEmbeddingModel, VectorMetadata, VectorRecord, VectorScope,
 };
-use tt_ports::repositories::world_compiler_repository::BookManifestUpdate;
+use tt_ports::repositories::world_compiler_repository::{
+    BookManifestUpdate, ScopedSemanticGraphCas,
+};
 use tt_ports::repositories::world_info_repository::WorldEntryHeader;
 
 use super::llm_client::{
@@ -69,6 +72,7 @@ const DEFAULT_LLM_DEPENDENCY_CONFIDENCE: f32 = 0.85;
 const LLM_FUZZY_MATCH_MIN_SCORE: f32 = 0.74;
 const LLM_FUZZY_MATCH_MIN_MARGIN: f32 = 0.08;
 const LLM_FUZZY_CONFIDENCE_CAP: f32 = 0.86;
+const LLM_ACTIVATION_CONDITION_MAX_CHARS: usize = 80;
 const SEMANTIC_LINK_TARGET_EXCERPT_MAX_CHARS: usize = 320;
 const SEMANTIC_LINK_EMBED_BATCH_SIZE: usize = 32;
 const SEMANTIC_LINK_HIGH_CONF_MIN_MARGIN: f32 = 0.05;
@@ -303,14 +307,33 @@ struct LlmCompiledDependency {
     confidence: Option<f32>,
     #[serde(default)]
     unit_id: String,
+    #[serde(default)]
+    source_unit_id: String,
+    #[serde(default)]
+    target_unit_id: String,
+    #[serde(default)]
+    polarity: Option<String>,
+    #[serde(default)]
+    activation_confidence: Option<f32>,
+    #[serde(default)]
+    activation_condition: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 struct LlmExtractedDependency {
     target_raw: String,
     relation: DependencyRelation,
     confidence: f32,
+    #[serde(default)]
     source_unit_id: String,
+    #[serde(default)]
+    target_unit_id: String,
+    #[serde(default)]
+    polarity: Option<String>,
+    #[serde(default)]
+    activation_confidence: Option<f32>,
+    #[serde(default)]
+    activation_condition: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -364,6 +387,7 @@ enum BookGraphCandidate {
 struct SemanticLinkTarget {
     book_name: String,
     uid: i64,
+    unit_id: String,
     descriptor: String,
 }
 
@@ -377,32 +401,38 @@ struct BookUnitVectorReadinessInput<'a> {
 enum SingleBookGraphScopeMode<'a> {
     /// Use the explicit scoped books list when retrying a CAS conflict from
     /// `rebuild_semantic_graphs_for_books`, preserving body-extracted aliases/LLM deps for entries
-    /// loaded in that compile and preserving out-of-scope persisted LLM edges.
+    /// loaded in that compile.
     ExplicitScope {
         scoped_live_books: &'a [String],
         scoped_book_names: &'a HashSet<String>,
         preserved_local_aliases: &'a HashMap<i64, (String, Vec<CompiledEntityAlias>)>,
         preserved_local_llm_deps: &'a HashMap<i64, Vec<LlmExtractedDependency>>,
     },
-    /// Derive target books dynamically on each attempt from persisted `existing_state.scope_books`
-    /// and `existing_deps` (used by `refresh_external_dependent_books_for_changed_targets`).
+    /// Target a specific cached `(source_book, scope_books)` view discovered from
+    /// `list_all_book_scope_views_referencing` so refreshing a background/non-active cached scope
+    /// never flips `source_book`'s active `world_ir_book_graph_state` pointer.
+    PinnedScopeView { target_scope_books: &'a [String] },
+    /// Fallback: derive target books dynamically on each attempt from persisted
+    /// `existing_state.scope_books` and `existing_deps` (for legacy mocks or active states not yet
+    /// mirrored into `world_ir_book_scope_views`).
     PersistedTargets,
 }
 
-/// Computes a deterministic SHA-256 hex digest over sorted `(book_name, uid, alias_norm,
-/// content_sha256)` tuples across all scoped books so any alias edit, new alias, or same-UID
-/// content mutation invalidates sibling books' semantic-graph fingerprints.
-pub(super) fn compute_corpus_aliases_digest(entries: &[(&str, i64, &str, &str)]) -> String {
-    let mut sorted: Vec<(&str, i64, &str, &str)> = entries.to_vec();
+/// Computes a deterministic SHA-256 hex digest over sorted `(book_name, uid, unit_id, alias_norm,
+/// content_sha256)` tuples across all scoped books so any entry- or unit-level alias edit, new
+/// alias, or same-UID content mutation invalidates sibling books' semantic-graph fingerprints.
+pub(super) fn compute_corpus_aliases_digest(entries: &[(&str, i64, &str, &str, &str)]) -> String {
+    let mut sorted: Vec<(&str, i64, &str, &str, &str)> = entries.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
 
-    let mut canonical = String::with_capacity(64 + sorted.len() * 48);
-    push_len_prefixed(&mut canonical, "corpus_aliases_v1");
+    let mut canonical = String::with_capacity(64 + sorted.len() * 64);
+    push_len_prefixed(&mut canonical, "corpus_aliases_v2");
     let _ = writeln!(canonical, "count:{}", sorted.len());
-    for (book_name, uid, alias_norm, content_sha256) in sorted {
+    for (book_name, uid, unit_id, alias_norm, content_sha256) in sorted {
         push_len_prefixed(&mut canonical, book_name);
         let _ = writeln!(canonical, "uid:{uid}");
+        push_len_prefixed(&mut canonical, unit_id);
         push_len_prefixed(&mut canonical, alias_norm);
         push_len_prefixed(&mut canonical, content_sha256);
     }
@@ -505,6 +535,32 @@ impl WorldCompilerService {
         forced_recompile_uids: &HashMap<String, HashSet<i64>>,
         llm: Option<&dyn WorldCompilerLlmClient>,
     ) -> Result<CompileBooksReport, ApplicationError> {
+        self.compile_books_with_forced_uids_and_epochs(
+            book_names,
+            options,
+            forced_recompile_uids,
+            None,
+            llm,
+        )
+        .await
+    }
+
+    /// Epoch-aware variant of [`Self::compile_books_with_forced_uids`].
+    ///
+    /// - Standalone callers pass `inherited_model_epochs = None` and claim fresh foreground
+    ///   embedding-model ownership when `vector_sync_enabled` is true.
+    /// - Nested foreground callers (such as Step 0 `ensure_books_fresh_indexed` and online drift
+    ///   recovery in `planner/retrieval.rs`) pass `inherited_model_epochs = Some(&claimed)` so an
+    ///   older inline request can NEVER re-claim a larger epoch after a newer foreground request
+    ///   has already taken ownership of a shared global book.
+    pub(super) async fn compile_books_with_forced_uids_and_epochs(
+        &self,
+        book_names: &[String],
+        options: &CompileBooksOptions,
+        forced_recompile_uids: &HashMap<String, HashSet<i64>>,
+        inherited_model_epochs: Option<&HashMap<String, u64>>,
+        llm: Option<&dyn WorldCompilerLlmClient>,
+    ) -> Result<CompileBooksReport, ApplicationError> {
         let mut report = CompileBooksReport::default();
         let mut seen_books = HashSet::<String>::new();
         let mut graph_candidates = Vec::<BookGraphCandidate>::new();
@@ -514,6 +570,38 @@ impl WorldCompilerService {
         let vector_sync_enabled = options.sync_unit_vectors
             && self.vector_repository().is_some()
             && self.embedding_service().is_some();
+        let requested_model_profile = self.embedding_service().map(|_| {
+            EmbeddingSourceContext::local_default(options.local_embedding_model)
+                .scope("")
+                .profile
+        });
+        let effective_model_epochs: Option<HashMap<String, u64>> =
+            if let Some(inherited) = inherited_model_epochs {
+                Some(inherited.clone())
+            } else if vector_sync_enabled {
+                Some(
+                    self.claim_foreground_embedding_model_for_books(
+                        book_names,
+                        options.local_embedding_model,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+        let is_book_epoch_superseded = |book_name: &str| -> bool {
+            match (
+                requested_model_profile.as_deref(),
+                effective_model_epochs
+                    .as_ref()
+                    .and_then(|epochs| epochs.get(book_name).copied()),
+            ) {
+                (Some(profile), Some(epoch)) => {
+                    self.is_background_model_superseded_for_epoch(book_name, profile, Some(epoch))
+                }
+                _ => false,
+            }
+        };
 
         for raw_book in book_names {
             let book_name = raw_book.trim();
@@ -619,7 +707,7 @@ impl WorldCompilerService {
             // vectors (e.g. after switching embedding model, partial failure, or edits while
             // auto-sync was off) with zero body reads when all hashes already match.
             if dirty_headers.is_empty() && deleted_uids.is_empty() && manifest_matches_headers {
-                if vector_sync_enabled {
+                if vector_sync_enabled && !is_book_epoch_superseded(book_name) {
                     let scope =
                         EmbeddingSourceContext::local_default(options.local_embedding_model)
                             .scope(&unit_vector_collection_id(book_name));
@@ -887,7 +975,7 @@ impl WorldCompilerService {
                     self.invalidate_unit_vector_sync_cache_for_book(book_name);
                 }
 
-                if vector_sync_enabled {
+                if vector_sync_enabled && !is_book_epoch_superseded(book_name) {
                     let mut compiled_by_uid =
                         HashMap::<i64, CompiledEntryRecord>::with_capacity(all_live_bundles.len());
                     let mut all_units = Vec::<CompiledUnit>::new();
@@ -935,19 +1023,57 @@ impl WorldCompilerService {
             report.books_processed += 1;
         }
 
+        // Selective cross-scope invalidation BEFORE rebuilding the current scope's semantic
+        // graphs so any cached `(other_book, other_scope_hash)` view referencing a mutated or
+        // deleted book is monotonically invalidated without touching unrelated scopes or
+        // invalidating views we are about to publish for the current scope.
+        if !changed_books.is_empty() {
+            self.world_compiler_repository
+                .invalidate_book_scope_views_referencing(&changed_books)
+                .await?;
+        }
+
+        let mut current_compile_scope_hash = String::new();
         if !graph_candidates.is_empty() {
-            let rebuilt_books = self
+            let live_scope_for_compile: Vec<String> = graph_candidates
+                .iter()
+                .filter_map(|c| match c {
+                    BookGraphCandidate::Warm {
+                        book_name, headers, ..
+                    }
+                    | BookGraphCandidate::Mutated {
+                        book_name, headers, ..
+                    } if !headers.is_empty() => {
+                        let trimmed = book_name.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            current_compile_scope_hash = compute_scope_hash(&live_scope_for_compile);
+
+            let rebuilt_alias_books = self
                 .rebuild_semantic_graphs_for_books(
                     graph_candidates,
                     options.sync_unit_vectors,
                     options.local_embedding_model,
+                    effective_model_epochs.as_ref(),
                     &mut report.diagnostics,
                 )
                 .await?;
-            for book in rebuilt_books {
+            let mut newly_recovered_alias_books = Vec::<String>::new();
+            for book in rebuilt_alias_books {
                 if !changed_books.contains(&book) {
-                    changed_books.push(book);
+                    changed_books.push(book.clone());
+                    newly_recovered_alias_books.push(book);
                 }
+            }
+            if !newly_recovered_alias_books.is_empty() && seen_books.len() == 1 {
+                self.world_compiler_repository
+                    .invalidate_book_scope_views_referencing(&newly_recovered_alias_books)
+                    .await?;
             }
         }
 
@@ -955,6 +1081,7 @@ impl WorldCompilerService {
             self.refresh_external_dependent_books_for_changed_targets(
                 &changed_books,
                 &seen_books,
+                &current_compile_scope_hash,
                 options.sync_unit_vectors,
                 options.local_embedding_model,
                 &mut report.diagnostics,
@@ -2031,17 +2158,20 @@ impl WorldCompilerService {
         })
     }
 
-    /// Rebuilds semantic graphs (entity aliases, resolved dependencies, and atomic completion
-    /// state) for all books in `candidates` that mutated, lack a valid persisted
-    /// `CompiledBookGraphState`, drifted in `corpus_aliases_digest`, or need inline vector
-    /// linking under `local_embedding_model`.
+    /// Rebuilds semantic graphs (entity aliases, intra-book stable edges, multi-scope cross-book
+    /// views, and atomic completion states) for all books in `candidates` that mutated, lack a
+    /// valid persisted `CompiledBookScopeView` for the mounted scope, drifted in
+    /// `corpus_aliases_digest`, or need inline vector linking under `local_embedding_model`.
     ///
-    /// Returns the list of book names whose semantic graphs were rebuilt during this pass.
+    /// Returns the list of book names whose entity aliases were rebuilt or recovered during this
+    /// pass (pure cross-scope warm switches reuse intact aliases/intra-book graphs without
+    /// invalidating sibling scopes).
     async fn rebuild_semantic_graphs_for_books(
         &self,
         candidates: Vec<BookGraphCandidate>,
         allow_inline_vector_linking: bool,
         local_embedding_model: LocalEmbeddingModel,
+        expected_model_epochs: Option<&HashMap<String, u64>>,
         diagnostics: &mut Vec<String>,
     ) -> Result<Vec<String>, ApplicationError> {
         struct PreparedGraphEntry {
@@ -2058,7 +2188,13 @@ impl WorldCompilerService {
             book_name: String,
             book_revision: i64,
             expected_book_revision: Option<i64>,
-            expected_graph_generation: i64,
+            expected_book_graph_generation: i64,
+            expected_scope_generation: i64,
+            expected_scope_books: Vec<String>,
+            expected_scope_hash: String,
+            reuse_aliases: bool,
+            reuse_intra_edges: bool,
+            preserved_intra_vector_profile: String,
             headers: Vec<WorldEntryHeader>,
             sha_by_uid: HashMap<i64, String>,
             entries: Vec<PreparedGraphEntry>,
@@ -2074,7 +2210,8 @@ impl WorldCompilerService {
                 existing_by_uid: HashMap<i64, CompiledEntryRecord>,
                 sha_by_uid: HashMap<i64, String>,
                 existing_aliases: Vec<CompiledEntityAlias>,
-                existing_graph_state: CompiledBookGraphState,
+                existing_graph_state: Option<CompiledBookGraphState>,
+                existing_scope_view: Option<CompiledBookScopeView>,
             },
             UnchangedMutated {
                 book_name: String,
@@ -2086,7 +2223,8 @@ impl WorldCompilerService {
                 llm_extras_by_uid: HashMap<i64, LlmSemanticExtras>,
                 sha_by_uid: HashMap<i64, String>,
                 existing_aliases: Vec<CompiledEntityAlias>,
-                existing_graph_state: CompiledBookGraphState,
+                existing_graph_state: Option<CompiledBookGraphState>,
+                existing_scope_view: Option<CompiledBookScopeView>,
             },
         }
 
@@ -2094,22 +2232,37 @@ impl WorldCompilerService {
             return Ok(Vec::new());
         }
 
-        let current_model_profile =
-            if allow_inline_vector_linking && self.embedding_service().is_some() {
-                Some(
-                    EmbeddingSourceContext::local_default(local_embedding_model)
-                        .scope("")
-                        .profile,
-                )
-            } else {
-                None
-            };
+        let requested_model_profile = self.embedding_service().map(|_| {
+            EmbeddingSourceContext::local_default(local_embedding_model)
+                .scope("")
+                .profile
+        });
+        let current_model_profile = if allow_inline_vector_linking {
+            requested_model_profile.clone()
+        } else {
+            None
+        };
 
         let scoped_book_names: HashSet<String> = candidates
             .iter()
             .map(|c| match c {
                 BookGraphCandidate::Warm { book_name, .. }
                 | BookGraphCandidate::Mutated { book_name, .. } => book_name.clone(),
+            })
+            .collect();
+        let snapshot_revisions_by_book: HashMap<String, Option<i64>> = candidates
+            .iter()
+            .map(|c| match c {
+                BookGraphCandidate::Warm {
+                    book_name,
+                    expected_book_revision,
+                    ..
+                }
+                | BookGraphCandidate::Mutated {
+                    book_name,
+                    expected_book_revision,
+                    ..
+                } => (book_name.clone(), *expected_book_revision),
             })
             .collect();
         let live_scope_books: Vec<String> = candidates
@@ -2129,11 +2282,11 @@ impl WorldCompilerService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let live_scope_hash = compute_scope_hash(&live_scope_books);
 
-        // Batch-load persisted graph completion states for ALL books in `candidates` (including
-        // `Mutated { must_rebuild: true }`, which already ran `publish_compiled_book_snapshot` and
-        // therefore holds its post-invalidation `graph_generation`, or `0` if no row exists yet)
-        // so every publish executes under graph-level `expected_graph_generation` CAS.
+        // Snapshot-before-read CAS: batch-load BOTH `world_ir_book_graph_state` AND
+        // `world_ir_book_scope_views` for ALL candidate books BEFORE reading any aliases, units,
+        // or dependencies so every publish executes under monotonic scope-view generation CAS.
         let all_candidate_books: Vec<String> = candidates
             .iter()
             .map(|c| match c {
@@ -2149,6 +2302,48 @@ impl WorldCompilerService {
                 .await?
             {
                 graph_state_by_book.insert(state.book_name.clone(), state);
+            }
+        }
+
+        let mut non_empty_candidate_books = Vec::<String>::new();
+        let mut empty_candidate_books = Vec::<String>::new();
+        for c in &candidates {
+            match c {
+                BookGraphCandidate::Warm {
+                    book_name, headers, ..
+                }
+                | BookGraphCandidate::Mutated {
+                    book_name, headers, ..
+                } => {
+                    if headers.is_empty() {
+                        empty_candidate_books.push(book_name.clone());
+                    } else {
+                        non_empty_candidate_books.push(book_name.clone());
+                    }
+                }
+            }
+        }
+        let mut scope_view_by_book = HashMap::<String, CompiledBookScopeView>::new();
+        if !non_empty_candidate_books.is_empty() && !live_scope_hash.is_empty() {
+            for view in self
+                .world_compiler_repository
+                .list_book_scope_views(&non_empty_candidate_books, &live_scope_hash)
+                .await?
+            {
+                scope_view_by_book.insert(view.book_name.clone(), view);
+            }
+        }
+        for empty_book in &empty_candidate_books {
+            let empty_scope = canonical_scope_books(empty_book, &[] as &[String]);
+            let empty_hash = compute_scope_hash(&empty_scope);
+            if !empty_hash.is_empty() {
+                for view in self
+                    .world_compiler_repository
+                    .list_book_scope_views(std::slice::from_ref(empty_book), &empty_hash)
+                    .await?
+                {
+                    scope_view_by_book.insert(view.book_name.clone(), view);
+                }
             }
         }
 
@@ -2209,10 +2404,17 @@ impl WorldCompilerService {
                             .unwrap_or_default(),
                     );
                     let existing_graph_state = graph_state_by_book.remove(&book_name);
-                    let expected_graph_generation = existing_graph_state
+                    let existing_scope_view = scope_view_by_book.remove(&book_name);
+                    let expected_scope_generation = existing_scope_view
                         .as_ref()
-                        .map(|s| s.graph_generation)
+                        .map(|v| v.graph_generation)
                         .unwrap_or(0);
+                    let expected_scope_books = if headers.is_empty() {
+                        canonical_scope_books(&book_name, &[] as &[String])
+                    } else {
+                        canonical_scope_books(&book_name, &live_scope_books)
+                    };
+                    let expected_scope_hash = compute_scope_hash(&expected_scope_books);
                     let sha_by_uid: HashMap<i64, String> = existing_by_uid
                         .iter()
                         .map(|(uid, rec)| (*uid, rec.content_sha256.clone()))
@@ -2225,15 +2427,16 @@ impl WorldCompilerService {
                                     .get(&header.uid)
                                     .is_some_and(is_record_eligible_for_semantic_graph_header_only)
                         });
-                    let self_state_intact = existing_graph_state.as_ref().is_some_and(|state| {
+                    let book_state_intact = existing_graph_state.as_ref().is_some_and(|state| {
                         state.is_complete() && state.book_revision == book_revision
                     });
+                    let scope_view_intact = existing_scope_view.as_ref().is_some_and(|view| {
+                        view.is_complete() && view.book_revision == book_revision
+                    });
+                    let self_state_intact = book_state_intact || scope_view_intact;
                     let aliases_intact = !has_potentially_eligible || !existing_aliases.is_empty();
 
-                    if let Some(state) = existing_graph_state
-                        && self_state_intact
-                        && aliases_intact
-                    {
+                    if self_state_intact && aliases_intact {
                         deferred_intact.push(DeferredIntactCandidate::Warm {
                             book_name,
                             book_revision,
@@ -2242,14 +2445,15 @@ impl WorldCompilerService {
                             existing_by_uid,
                             sha_by_uid,
                             existing_aliases,
-                            existing_graph_state: state,
+                            existing_graph_state,
+                            existing_scope_view,
                         });
                         continue;
                     }
 
                     // Full Warm Recovery (`WarmBackfill`): missing/stale completion state or wiped
-                    // aliases (e.g. crash after IR publish or v14 self-heal). Re-extracts all
-                    // eligible entries' aliases from bodies so inline aliases are never lost.
+                    // aliases (e.g. crash after IR publish or v15 self-heal). Re-extracts all
+                    // eligible entries' aliases from bodies so inline & unit aliases are never lost.
                     let book_slice = [book_name.clone()];
                     let units = self
                         .world_compiler_repository
@@ -2259,10 +2463,16 @@ impl WorldCompilerService {
                     for unit in units {
                         units_by_uid.entry(unit.uid).or_default().push(unit);
                     }
-                    let prior_llm_edges: Vec<CompiledDependencyEdge> = self
-                        .world_compiler_repository
-                        .list_compiled_dependencies(&book_slice)
-                        .await?
+                    let prior_deps = if existing_scope_view.is_some() {
+                        self.world_compiler_repository
+                            .list_compiled_dependencies_in_scope(&book_slice, &expected_scope_hash)
+                            .await?
+                    } else {
+                        self.world_compiler_repository
+                            .list_compiled_dependencies(&book_slice)
+                            .await?
+                    };
+                    let prior_llm_edges: Vec<CompiledDependencyEdge> = prior_deps
                         .into_iter()
                         .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
                         .collect();
@@ -2324,7 +2534,8 @@ impl WorldCompilerService {
                             } else {
                                 continue;
                             };
-                        let (canonical_name, mut aliases) = extract_entry_entity_aliases(&entry);
+                        let (canonical_name, mut aliases) =
+                            extract_entry_entity_aliases(&entry, &bundle.units);
                         if let Some(llm_aliases) = prior_llm_aliases_by_uid.remove(&uid) {
                             merge_llm_entity_aliases(
                                 &entry,
@@ -2345,11 +2556,21 @@ impl WorldCompilerService {
                         });
                     }
 
+                    let expected_book_graph_generation = existing_graph_state
+                        .as_ref()
+                        .map(|s| s.graph_generation)
+                        .unwrap_or(0);
                     prepared_books.push(PreparedGraphBook {
                         book_name,
                         book_revision,
                         expected_book_revision,
-                        expected_graph_generation,
+                        expected_book_graph_generation,
+                        expected_scope_generation,
+                        expected_scope_books,
+                        expected_scope_hash,
+                        reuse_aliases: false,
+                        reuse_intra_edges: false,
+                        preserved_intra_vector_profile: String::new(),
                         headers,
                         sha_by_uid,
                         entries: prepared_entries,
@@ -2376,10 +2597,17 @@ impl WorldCompilerService {
                             .unwrap_or_default(),
                     );
                     let existing_graph_state = graph_state_by_book.remove(&book_name);
-                    let expected_graph_generation = existing_graph_state
+                    let existing_scope_view = scope_view_by_book.remove(&book_name);
+                    let expected_scope_generation = existing_scope_view
                         .as_ref()
-                        .map(|s| s.graph_generation)
+                        .map(|v| v.graph_generation)
                         .unwrap_or(0);
+                    let expected_scope_books = if headers.is_empty() {
+                        canonical_scope_books(&book_name, &[] as &[String])
+                    } else {
+                        canonical_scope_books(&book_name, &live_scope_books)
+                    };
+                    let expected_scope_hash = compute_scope_hash(&expected_scope_books);
 
                     if !must_rebuild {
                         let disabled_by_uid: HashMap<i64, bool> =
@@ -2391,16 +2619,17 @@ impl WorldCompilerService {
                                 .unwrap_or(true);
                             is_bundle_eligible_for_semantic_graph(disabled, bundle)
                         });
-                        let self_state_intact =
+                        let book_state_intact =
                             existing_graph_state.as_ref().is_some_and(|state| {
                                 state.is_complete() && state.book_revision == book_revision
                             });
+                        let scope_view_intact = existing_scope_view.as_ref().is_some_and(|view| {
+                            view.is_complete() && view.book_revision == book_revision
+                        });
+                        let self_state_intact = book_state_intact || scope_view_intact;
                         let aliases_intact = !has_eligible || !persisted_book_aliases.is_empty();
 
-                        if let Some(state) = existing_graph_state
-                            && self_state_intact
-                            && aliases_intact
-                        {
+                        if self_state_intact && aliases_intact {
                             deferred_intact.push(DeferredIntactCandidate::UnchangedMutated {
                                 book_name,
                                 book_revision,
@@ -2411,7 +2640,8 @@ impl WorldCompilerService {
                                 llm_extras_by_uid,
                                 sha_by_uid,
                                 existing_aliases: persisted_book_aliases,
-                                existing_graph_state: state,
+                                existing_graph_state,
+                                existing_scope_view,
                             });
                             continue;
                         }
@@ -2445,9 +2675,19 @@ impl WorldCompilerService {
                             .push(alias);
                     }
                     let prior_llm_edges: Vec<CompiledDependencyEdge> = if has_unloaded_unchanged {
-                        self.world_compiler_repository
-                            .list_compiled_dependencies(std::slice::from_ref(&book_name))
-                            .await?
+                        let prior_deps = if existing_scope_view.is_some() {
+                            self.world_compiler_repository
+                                .list_compiled_dependencies_in_scope(
+                                    std::slice::from_ref(&book_name),
+                                    &expected_scope_hash,
+                                )
+                                .await?
+                        } else {
+                            self.world_compiler_repository
+                                .list_compiled_dependencies(std::slice::from_ref(&book_name))
+                                .await?
+                        };
+                        prior_deps
                             .into_iter()
                             .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
                             .collect()
@@ -2463,7 +2703,7 @@ impl WorldCompilerService {
                         let (entry, canonical_name, mut aliases, was_recompiled_or_loaded) =
                             if let Some(full_entry) = loaded_entries.remove(&uid) {
                                 let (canonical, mut extracted) =
-                                    extract_entry_entity_aliases(&full_entry);
+                                    extract_entry_entity_aliases(&full_entry, &bundle.units);
                                 merge_llm_entity_aliases(
                                     &full_entry,
                                     &canonical,
@@ -2483,7 +2723,7 @@ impl WorldCompilerService {
                                     (stub, canonical, persisted, false)
                                 } else {
                                     let (canonical, extracted) =
-                                        extract_entry_entity_aliases(&stub);
+                                        extract_entry_entity_aliases(&stub, &bundle.units);
                                     (stub, canonical, extracted, false)
                                 }
                             };
@@ -2499,11 +2739,21 @@ impl WorldCompilerService {
                         });
                     }
 
+                    let expected_book_graph_generation = existing_graph_state
+                        .as_ref()
+                        .map(|s| s.graph_generation)
+                        .unwrap_or(0);
                     prepared_books.push(PreparedGraphBook {
                         book_name,
                         book_revision,
                         expected_book_revision,
-                        expected_graph_generation,
+                        expected_book_graph_generation,
+                        expected_scope_generation,
+                        expected_scope_books,
+                        expected_scope_hash,
+                        reuse_aliases: false,
+                        reuse_intra_edges: false,
+                        preserved_intra_vector_profile: String::new(),
                         headers,
                         sha_by_uid,
                         entries: prepared_entries,
@@ -2513,11 +2763,11 @@ impl WorldCompilerService {
             }
         }
 
-        // Compute the unified scoped `corpus_aliases_digest` ONCE across ALL final aliases and
-        // live non-disabled entry content hashes (mutated/recovered + intact warm books).
-        // Pass 2 only promotes intact warm books to Unit-Only Re-Resolution (which never changes
-        // aliases), so this digest is invariant through the rest of the pass.
-        let mut digest_tuples = Vec::<(&str, i64, &str, &str)>::new();
+        // Compute the unified scoped `corpus_aliases_digest` ONCE across ALL final aliases
+        // (including `alias.unit_id`) and live non-disabled entry content hashes (mutated /
+        // recovered + intact warm books). Pass 2 only promotes intact warm books to Unit-Only
+        // Cross-Book Re-Resolution (which never changes aliases), so this digest is invariant.
+        let mut digest_tuples = Vec::<(&str, i64, &str, &str, &str)>::new();
         for book in &prepared_books {
             for header in &book.headers {
                 if header.disabled {
@@ -2528,7 +2778,7 @@ impl WorldCompilerService {
                     .get(&header.uid)
                     .map(String::as_str)
                     .unwrap_or(header.content_sha256.as_str());
-                digest_tuples.push((book.book_name.as_str(), header.uid, "", sha));
+                digest_tuples.push((book.book_name.as_str(), header.uid, "", "", sha));
             }
             for item in &book.entries {
                 let sha = book
@@ -2540,6 +2790,7 @@ impl WorldCompilerService {
                     digest_tuples.push((
                         alias.book_name.as_str(),
                         alias.uid,
+                        alias.unit_id.as_str(),
                         alias.alias_norm.as_str(),
                         sha,
                     ));
@@ -2576,13 +2827,14 @@ impl WorldCompilerService {
                     .get(&header.uid)
                     .map(String::as_str)
                     .unwrap_or(header.content_sha256.as_str());
-                digest_tuples.push((book_name, header.uid, "", sha));
+                digest_tuples.push((book_name, header.uid, "", "", sha));
             }
             for alias in aliases {
                 let sha = sha_by_uid.get(&alias.uid).map(String::as_str).unwrap_or("");
                 digest_tuples.push((
                     alias.book_name.as_str(),
                     alias.uid,
+                    alias.unit_id.as_str(),
                     alias.alias_norm.as_str(),
                     sha,
                 ));
@@ -2590,11 +2842,16 @@ impl WorldCompilerService {
         }
         let corpus_aliases_digest = compute_corpus_aliases_digest(&digest_tuples);
 
-        // Pass 2: Evaluate each intact warm candidate against its expected graph fingerprint and
-        // required vector-linking model profile. Matching books skip completely with ZERO unit
-        // reads and ZERO body reads; mismatched books run lightweight Unit-Only Re-Resolution
-        // using persisted units + persisted aliases + header stubs (ZERO body reads!).
+        // Pass 2: Evaluate each intact warm candidate against its persisted `CompiledBookScopeView`
+        // for `(book_name, expected_scope_hash)` FIRST (falling back to `CompiledBookGraphState`
+        // only for legacy mocks whose `list_book_scope_views` returns empty). Matching books skip
+        // completely with ZERO unit reads, ZERO body reads, and ZERO edge writes (batch-touching
+        // LRU timestamps via `touch_book_scope_views`). Mismatched books whose book-level
+        // intra-book state is already complete at `book_revision` reuse persisted aliases and
+        // `scope_hash = ''` intra-book edges, computing ONLY cross-book edges for the new scope!
         let mut warm_sibling_aliases = Vec::<CompiledEntityAlias>::new();
+        let mut warm_hit_books_by_scope_hash = BTreeMap::<String, Vec<String>>::new();
+
         for intact in deferred_intact {
             match intact {
                 DeferredIntactCandidate::Warm {
@@ -2606,6 +2863,7 @@ impl WorldCompilerService {
                     sha_by_uid,
                     existing_aliases,
                     existing_graph_state,
+                    existing_scope_view,
                 } => {
                     let live_hashes = collect_live_non_disabled_hashes(&headers, &sha_by_uid);
                     let expected_fp = compute_book_graph_fingerprint(
@@ -2613,29 +2871,84 @@ impl WorldCompilerService {
                         &live_hashes,
                         &corpus_aliases_digest,
                     );
-                    let profile_matches = match current_model_profile.as_deref() {
-                        Some(profile) => {
-                            existing_graph_state.vector_linked_model_profile == profile
-                        }
-                        None => true,
-                    };
                     let expected_scope = if headers.is_empty() {
                         canonical_scope_books(&book_name, &[] as &[String])
                     } else {
                         canonical_scope_books(&book_name, &live_scope_books)
                     };
-                    if existing_graph_state.is_complete()
-                        && existing_graph_state.book_revision == book_revision
-                        && existing_graph_state.graph_fingerprint == expected_fp
-                        && existing_graph_state.scope_books == expected_scope
-                        && profile_matches
-                    {
+                    let expected_scope_hash = compute_scope_hash(&expected_scope);
+
+                    let scope_view_hit = existing_scope_view.as_ref().is_some_and(|view| {
+                        let profile_matches = match current_model_profile.as_deref() {
+                            Some(profile) => view.vector_linked_model_profile == profile,
+                            None => true,
+                        };
+                        let shared_intra_matches =
+                            existing_graph_state.as_ref().is_none_or(|state| {
+                                state.is_complete()
+                                    && state.book_revision == book_revision
+                                    && (view.vector_linked_model_profile.is_empty()
+                                        || state.vector_linked_model_profile
+                                            == view.vector_linked_model_profile)
+                                    && match current_model_profile.as_deref() {
+                                        Some(profile) => {
+                                            state.vector_linked_model_profile == profile
+                                        }
+                                        None => requested_model_profile.as_deref().is_none_or(
+                                            |req_prof| {
+                                                state.scope_books == expected_scope
+                                                    || state.vector_linked_model_profile.is_empty()
+                                                    || state.vector_linked_model_profile == req_prof
+                                            },
+                                        ),
+                                    }
+                            });
+                        view.is_complete()
+                            && view.book_revision == book_revision
+                            && view.scope_books == expected_scope
+                            && view.graph_fingerprint == expected_fp
+                            && profile_matches
+                            && shared_intra_matches
+                    });
+                    let legacy_graph_state_hit = existing_scope_view.is_none()
+                        && existing_graph_state.as_ref().is_some_and(|state| {
+                            let profile_matches = match current_model_profile.as_deref() {
+                                Some(profile) => state.vector_linked_model_profile == profile,
+                                None => true,
+                            };
+                            state.is_complete()
+                                && state.book_revision == book_revision
+                                && state.scope_books == expected_scope
+                                && state.graph_fingerprint == expected_fp
+                                && profile_matches
+                        });
+                    if scope_view_hit || legacy_graph_state_hit {
+                        if scope_view_hit {
+                            warm_hit_books_by_scope_hash
+                                .entry(expected_scope_hash)
+                                .or_default()
+                                .push(book_name);
+                        }
                         warm_sibling_aliases.extend(existing_aliases);
                         continue;
                     }
 
-                    // Unit-Only Graph Re-Resolution: zero entry-body reads!
-                    let expected_graph_generation = existing_graph_state.graph_generation;
+                    // Unit-Only Cross-Book Re-Resolution: zero entry-body reads!
+                    let expected_scope_generation = existing_scope_view
+                        .as_ref()
+                        .map(|v| v.graph_generation)
+                        .unwrap_or(0);
+                    let intra_book_state_valid =
+                        existing_graph_state.as_ref().is_some_and(|state| {
+                            state.is_complete() && state.book_revision == book_revision
+                        });
+                    let intra_vector_profile_valid = match current_model_profile.as_deref() {
+                        Some(profile) => existing_graph_state
+                            .as_ref()
+                            .is_some_and(|state| state.vector_linked_model_profile == profile),
+                        None => true,
+                    };
+
                     let book_slice = [book_name.clone()];
                     let units = self
                         .world_compiler_repository
@@ -2645,10 +2958,16 @@ impl WorldCompilerService {
                     for unit in units {
                         units_by_uid.entry(unit.uid).or_default().push(unit);
                     }
-                    let prior_llm_edges: Vec<CompiledDependencyEdge> = self
-                        .world_compiler_repository
-                        .list_compiled_dependencies(&book_slice)
-                        .await?
+                    let prior_deps = if existing_scope_view.is_some() {
+                        self.world_compiler_repository
+                            .list_compiled_dependencies_in_scope(&book_slice, &expected_scope_hash)
+                            .await?
+                    } else {
+                        self.world_compiler_repository
+                            .list_compiled_dependencies(&book_slice)
+                            .await?
+                    };
+                    let prior_llm_edges: Vec<CompiledDependencyEdge> = prior_deps
                         .into_iter()
                         .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
                         .collect();
@@ -2658,6 +2977,7 @@ impl WorldCompilerService {
                         aliases_by_uid.entry(alias.uid).or_default().push(alias);
                     }
 
+                    let mut any_alias_synthesized = false;
                     let mut prepared_entries = Vec::<PreparedGraphEntry>::new();
                     for header in &headers {
                         if header.disabled {
@@ -2684,7 +3004,11 @@ impl WorldCompilerService {
                             let canonical = persisted[0].canonical_name.clone();
                             (canonical, deduplicate_and_sort_aliases(persisted))
                         } else {
-                            let (canonical, extracted) = extract_entry_entity_aliases(&stub);
+                            let (canonical, extracted) =
+                                extract_entry_entity_aliases(&stub, &bundle.units);
+                            if !extracted.is_empty() {
+                                any_alias_synthesized = true;
+                            }
                             (canonical, deduplicate_and_sort_aliases(extracted))
                         };
                         prepared_entries.push(PreparedGraphEntry {
@@ -2698,11 +3022,33 @@ impl WorldCompilerService {
                         });
                     }
 
+                    let reuse_aliases = intra_book_state_valid && !any_alias_synthesized;
+                    let reuse_intra_edges = reuse_aliases && intra_vector_profile_valid;
+                    let expected_book_graph_generation = existing_graph_state
+                        .as_ref()
+                        .map(|s| s.graph_generation)
+                        .unwrap_or(0);
+                    let preserved_intra_vector_profile =
+                        if reuse_intra_edges && current_model_profile.is_none() {
+                            existing_graph_state
+                                .as_ref()
+                                .map(|s| s.vector_linked_model_profile.clone())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+
                     prepared_books.push(PreparedGraphBook {
                         book_name,
                         book_revision,
                         expected_book_revision,
-                        expected_graph_generation,
+                        expected_book_graph_generation,
+                        expected_scope_generation,
+                        expected_scope_books: expected_scope,
+                        expected_scope_hash,
+                        reuse_aliases,
+                        reuse_intra_edges,
+                        preserved_intra_vector_profile,
                         headers,
                         sha_by_uid,
                         entries: prepared_entries,
@@ -2720,6 +3066,7 @@ impl WorldCompilerService {
                     sha_by_uid,
                     existing_aliases,
                     existing_graph_state,
+                    existing_scope_view,
                 } => {
                     let live_hashes = collect_live_non_disabled_hashes(&headers, &sha_by_uid);
                     let expected_fp = compute_book_graph_fingerprint(
@@ -2727,32 +3074,96 @@ impl WorldCompilerService {
                         &live_hashes,
                         &corpus_aliases_digest,
                     );
-                    let profile_matches = match current_model_profile.as_deref() {
-                        Some(profile) => {
-                            existing_graph_state.vector_linked_model_profile == profile
-                        }
-                        None => true,
-                    };
                     let expected_scope = if headers.is_empty() {
                         canonical_scope_books(&book_name, &[] as &[String])
                     } else {
                         canonical_scope_books(&book_name, &live_scope_books)
                     };
-                    if existing_graph_state.is_complete()
-                        && existing_graph_state.book_revision == book_revision
-                        && existing_graph_state.graph_fingerprint == expected_fp
-                        && existing_graph_state.scope_books == expected_scope
-                        && profile_matches
-                    {
+                    let expected_scope_hash = compute_scope_hash(&expected_scope);
+
+                    let scope_view_hit = existing_scope_view.as_ref().is_some_and(|view| {
+                        let profile_matches = match current_model_profile.as_deref() {
+                            Some(profile) => view.vector_linked_model_profile == profile,
+                            None => true,
+                        };
+                        let shared_intra_matches =
+                            existing_graph_state.as_ref().is_none_or(|state| {
+                                state.is_complete()
+                                    && state.book_revision == book_revision
+                                    && (view.vector_linked_model_profile.is_empty()
+                                        || state.vector_linked_model_profile
+                                            == view.vector_linked_model_profile)
+                                    && match current_model_profile.as_deref() {
+                                        Some(profile) => {
+                                            state.vector_linked_model_profile == profile
+                                        }
+                                        None => requested_model_profile.as_deref().is_none_or(
+                                            |req_prof| {
+                                                state.scope_books == expected_scope
+                                                    || state.vector_linked_model_profile.is_empty()
+                                                    || state.vector_linked_model_profile == req_prof
+                                            },
+                                        ),
+                                    }
+                            });
+                        view.is_complete()
+                            && view.book_revision == book_revision
+                            && view.scope_books == expected_scope
+                            && view.graph_fingerprint == expected_fp
+                            && profile_matches
+                            && shared_intra_matches
+                    });
+                    let legacy_graph_state_hit = existing_scope_view.is_none()
+                        && existing_graph_state.as_ref().is_some_and(|state| {
+                            let profile_matches = match current_model_profile.as_deref() {
+                                Some(profile) => state.vector_linked_model_profile == profile,
+                                None => true,
+                            };
+                            state.is_complete()
+                                && state.book_revision == book_revision
+                                && state.scope_books == expected_scope
+                                && state.graph_fingerprint == expected_fp
+                                && profile_matches
+                        });
+                    if scope_view_hit || legacy_graph_state_hit {
+                        if scope_view_hit {
+                            warm_hit_books_by_scope_hash
+                                .entry(expected_scope_hash)
+                                .or_default()
+                                .push(book_name);
+                        }
                         warm_sibling_aliases.extend(existing_aliases);
                         continue;
                     }
 
-                    let expected_graph_generation = existing_graph_state.graph_generation;
-                    let prior_llm_edges: Vec<CompiledDependencyEdge> = self
-                        .world_compiler_repository
-                        .list_compiled_dependencies(std::slice::from_ref(&book_name))
-                        .await?
+                    let expected_scope_generation = existing_scope_view
+                        .as_ref()
+                        .map(|v| v.graph_generation)
+                        .unwrap_or(0);
+                    let intra_book_state_valid =
+                        existing_graph_state.as_ref().is_some_and(|state| {
+                            state.is_complete() && state.book_revision == book_revision
+                        });
+                    let intra_vector_profile_valid = match current_model_profile.as_deref() {
+                        Some(profile) => existing_graph_state
+                            .as_ref()
+                            .is_some_and(|state| state.vector_linked_model_profile == profile),
+                        None => true,
+                    };
+
+                    let prior_deps = if existing_scope_view.is_some() {
+                        self.world_compiler_repository
+                            .list_compiled_dependencies_in_scope(
+                                std::slice::from_ref(&book_name),
+                                &expected_scope_hash,
+                            )
+                            .await?
+                    } else {
+                        self.world_compiler_repository
+                            .list_compiled_dependencies(std::slice::from_ref(&book_name))
+                            .await?
+                    };
+                    let prior_llm_edges: Vec<CompiledDependencyEdge> = prior_deps
                         .into_iter()
                         .filter(|e| e.resolution_source == EdgeResolutionSource::LlmCompiled)
                         .collect();
@@ -2763,6 +3174,7 @@ impl WorldCompilerService {
                         aliases_by_uid.entry(alias.uid).or_default().push(alias);
                     }
 
+                    let mut any_alias_synthesized = false;
                     let mut prepared_entries = Vec::<PreparedGraphEntry>::new();
                     for mut bundle in all_live_bundles {
                         let uid = bundle.entry.uid;
@@ -2784,7 +3196,11 @@ impl WorldCompilerService {
                             let canonical = persisted[0].canonical_name.clone();
                             (canonical, deduplicate_and_sort_aliases(persisted))
                         } else {
-                            let (canonical, extracted) = extract_entry_entity_aliases(&entry);
+                            let (canonical, extracted) =
+                                extract_entry_entity_aliases(&entry, &bundle.units);
+                            if !extracted.is_empty() {
+                                any_alias_synthesized = true;
+                            }
                             (canonical, deduplicate_and_sort_aliases(extracted))
                         };
                         prepared_entries.push(PreparedGraphEntry {
@@ -2798,16 +3214,50 @@ impl WorldCompilerService {
                         });
                     }
 
+                    let reuse_aliases = intra_book_state_valid && !any_alias_synthesized;
+                    let reuse_intra_edges = reuse_aliases && intra_vector_profile_valid;
+                    let expected_book_graph_generation = existing_graph_state
+                        .as_ref()
+                        .map(|s| s.graph_generation)
+                        .unwrap_or(0);
+                    let preserved_intra_vector_profile =
+                        if reuse_intra_edges && current_model_profile.is_none() {
+                            existing_graph_state
+                                .as_ref()
+                                .map(|s| s.vector_linked_model_profile.clone())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+
                     prepared_books.push(PreparedGraphBook {
                         book_name,
                         book_revision,
                         expected_book_revision,
-                        expected_graph_generation,
+                        expected_book_graph_generation,
+                        expected_scope_generation,
+                        expected_scope_books: expected_scope,
+                        expected_scope_hash,
+                        reuse_aliases,
+                        reuse_intra_edges,
+                        preserved_intra_vector_profile,
                         headers,
                         sha_by_uid,
                         entries: prepared_entries,
                         prior_llm_edges,
                     });
+                }
+            }
+        }
+
+        // Batch-update LRU timestamps on all warm scope-view hits before returning or rebuilding.
+        if !warm_hit_books_by_scope_hash.is_empty() {
+            let touch_now_ms = now_epoch_ms();
+            for (sh, books) in warm_hit_books_by_scope_hash {
+                if !books.is_empty() && !sh.is_empty() {
+                    self.world_compiler_repository
+                        .touch_book_scope_views(&books, &sh, touch_now_ms)
+                        .await?;
                 }
             }
         }
@@ -2845,8 +3295,8 @@ impl WorldCompilerService {
             resolve_and_filter_local_edges(&resolve_inputs, &all_aliases);
 
         // Step 2: Resolve LLM-compiled dependency targets against `all_aliases`, and re-validate
-        // previously persisted LLM edges for unchanged source entries against the fresh corpus
-        // aliases (so same-UID target edits cleanly drop stale LLM edges too).
+        // previously persisted LLM edges for unchanged source entries within `scoped_book_names`
+        // (never leaking out-of-scope historical targets into this scope view).
         let mut llm_dependency_inputs = Vec::<(&str, i64, &[LlmExtractedDependency])>::new();
         for book in &prepared_books {
             for item in &book.entries {
@@ -2886,14 +3336,7 @@ impl WorldCompilerService {
                     per_source
                         .entry(edge.source_uid)
                         .or_default()
-                        .push(LlmExtractedDependency {
-                            target_raw: edge.matched_mention.clone(),
-                            relation: edge.relation,
-                            confidence: edge.confidence,
-                            source_unit_id: edge.source_unit_id.clone(),
-                        });
-                } else {
-                    resolved_edges.push(edge.clone());
+                        .push(llm_extracted_dependency_from_edge(edge));
                 }
             }
             for (uid, deps) in per_source {
@@ -2912,52 +3355,52 @@ impl WorldCompilerService {
         }
 
         // Step 3: Compile-time dense vector semantic linking for unresolved paraphrases.
-        // Respect `allow_inline_vector_linking` (`options.sync_unit_vectors`) so non-blocking
-        // live chat hot-path compiles never stall on synchronous local Candle inference, and
-        // skip opaque `SCREAMING_SNAKE_CASE` code/flag tokens that are never prose paraphrases.
+        // Skip opaque `SCREAMING_SNAKE_CASE` tokens, explicitly negated/deprecated/supersedes
+        // mentions, and books whose claimed model epoch has already been superseded by a newer
+        // foreground request (avoiding wasted embedding inference before Step 4 aborts publish).
+        let is_book_expected_epoch_superseded = |book_name: &str| -> bool {
+            match (
+                requested_model_profile.as_deref(),
+                expected_model_epochs.and_then(|epochs| epochs.get(book_name).copied()),
+            ) {
+                (Some(profile), Some(epoch)) => {
+                    self.is_background_model_superseded_for_epoch(book_name, profile, Some(epoch))
+                }
+                _ => false,
+            }
+        };
         let vector_link_mentions: Vec<(String, i64, CandidateDependencyMention)> =
             if current_model_profile.is_some() {
                 unresolved_mentions
                     .into_iter()
-                    .filter(|(_, _, m)| !is_opaque_code_identifier(&m.mention_raw))
+                    .filter(|(src_book, _, m)| {
+                        !is_opaque_code_identifier(&m.mention_raw)
+                            && !is_mention_suppressed_for_vector_linking(m)
+                            && !is_book_expected_epoch_superseded(src_book)
+                    })
                     .collect()
             } else {
                 Vec::new()
             };
         let mut vector_linking_complete = current_model_profile.is_some();
         if !vector_link_mentions.is_empty() {
-            let mut targets_by_key = BTreeMap::<(String, i64), SemanticLinkTarget>::new();
+            let mut targets_by_key = BTreeMap::<(String, i64, String), SemanticLinkTarget>::new();
             for book in &prepared_books {
                 for item in &book.entries {
-                    let alias_raws: Vec<String> =
-                        item.aliases.iter().map(|a| a.alias_raw.clone()).collect();
-                    let first_unit_text = item
-                        .bundle
-                        .units
-                        .first()
-                        .map(|u| u.compact_text.as_str())
-                        .unwrap_or("");
-                    let descriptor = build_semantic_link_target_descriptor(
+                    push_semantic_link_targets_for_entry(
+                        &mut targets_by_key,
+                        &book.book_name,
+                        item.entry.uid,
                         &item.canonical_name,
-                        &alias_raws,
+                        &item.aliases,
                         &item.bundle.entry.core_card,
-                        first_unit_text,
+                        &item.bundle.units,
                     );
-                    if !descriptor.is_empty() {
-                        targets_by_key.insert(
-                            (book.book_name.clone(), item.entry.uid),
-                            SemanticLinkTarget {
-                                book_name: book.book_name.clone(),
-                                uid: item.entry.uid,
-                                descriptor,
-                            },
-                        );
-                    }
                 }
             }
 
             let mut sibling_aliases_by_key =
-                BTreeMap::<(String, i64), (String, Vec<String>)>::new();
+                BTreeMap::<(String, i64), (String, Vec<CompiledEntityAlias>)>::new();
             for alias in &warm_sibling_aliases {
                 if rebuilt_book_names.contains(&alias.book_name) {
                     continue;
@@ -2965,9 +3408,7 @@ impl WorldCompilerService {
                 let entry = sibling_aliases_by_key
                     .entry((alias.book_name.clone(), alias.uid))
                     .or_insert_with(|| (alias.canonical_name.clone(), Vec::new()));
-                if !entry.1.contains(&alias.alias_raw) {
-                    entry.1.push(alias.alias_raw.clone());
-                }
+                entry.1.push(alias.clone());
             }
             if !sibling_aliases_by_key.is_empty() {
                 let sibling_keys: Vec<(String, i64)> =
@@ -2980,38 +3421,52 @@ impl WorldCompilerService {
                     .into_iter()
                     .map(|rec| ((rec.book_name, rec.uid), rec.core_card))
                     .collect();
-                for ((book_name, uid), (canonical, alias_raws)) in sibling_aliases_by_key {
+                let sibling_multi_unit_keys: Vec<(String, i64)> = sibling_aliases_by_key
+                    .iter()
+                    .filter(|(_, (_, aliases))| aliases.iter().any(|a| !a.unit_id.is_empty()))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut sibling_units_by_key = HashMap::<(String, i64), Vec<CompiledUnit>>::new();
+                if !sibling_multi_unit_keys.is_empty() {
+                    for unit in self
+                        .world_compiler_repository
+                        .list_compiled_units_for_entries(&sibling_multi_unit_keys)
+                        .await
+                        .unwrap_or_default()
+                    {
+                        sibling_units_by_key
+                            .entry((unit.book_name.clone(), unit.uid))
+                            .or_default()
+                            .push(unit);
+                    }
+                    for units in sibling_units_by_key.values_mut() {
+                        units.sort_by(|a, b| a.unit_id.cmp(&b.unit_id));
+                    }
+                }
+                for ((book_name, uid), (canonical, entry_aliases)) in sibling_aliases_by_key {
+                    let key = (book_name.clone(), uid);
                     let core_card = sibling_core_cards
-                        .get(&(book_name.clone(), uid))
+                        .get(&key)
                         .map(String::as_str)
                         .unwrap_or("");
-                    let descriptor = build_semantic_link_target_descriptor(
+                    let units = sibling_units_by_key
+                        .get(&key)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    push_semantic_link_targets_for_entry(
+                        &mut targets_by_key,
+                        &book_name,
+                        uid,
                         &canonical,
-                        &alias_raws,
+                        &entry_aliases,
                         core_card,
-                        "",
+                        units,
                     );
-                    if !descriptor.is_empty() {
-                        targets_by_key.insert(
-                            (book_name.clone(), uid),
-                            SemanticLinkTarget {
-                                book_name,
-                                uid,
-                                descriptor,
-                            },
-                        );
-                    }
                 }
             }
 
             let unique_targets: Vec<SemanticLinkTarget> = targets_by_key.into_values().collect();
-            let has_cross_entry_pair = vector_link_mentions.iter().any(|(sb, su, _)| {
-                unique_targets
-                    .iter()
-                    .any(|t| &t.book_name != sb || t.uid != *su)
-            });
-
-            if has_cross_entry_pair {
+            if has_linkable_vector_target_pair(&vector_link_mentions, &unique_targets) {
                 let (vector_edges, succeeded) = self
                     .link_unresolved_mentions_via_vectors_with_mode(
                         &unique_targets,
@@ -3030,8 +3485,8 @@ impl WorldCompilerService {
             }
         }
 
-        // Step 4: Group, deduplicate, and atomically persist per rebuilt book together with its
-        // explicit `CompiledBookGraphState` completion marker (CAS-protected).
+        // Step 4: Group, deduplicate, partition intra/cross edges, and atomically persist per
+        // rebuilt book via `replace_book_scoped_semantic_graph` under scope-view generation CAS.
         let mut edges_by_book = HashMap::<String, Vec<CompiledDependencyEdge>>::new();
         for edge in resolved_edges {
             edges_by_book
@@ -3041,12 +3496,45 @@ impl WorldCompilerService {
         }
 
         let persisted_vector_profile = if vector_linking_complete {
-            current_model_profile.unwrap_or_default()
+            current_model_profile.clone().unwrap_or_default()
         } else {
             String::new()
         };
+
+        // Pre-publish concurrency guard for brand-new (`gen = 0`) and existing scopes: snapshot
+        // live active `book_graph_state` generations and sibling book revisions right before Step 4
+        // so a mid-flight sibling mutation (e.g. during Step 3 embedding) can never slip past a
+        // brand-new scope's `expected_scope_generation = Some(0)` CAS check.
+        let prepared_book_names: Vec<String> =
+            prepared_books.iter().map(|b| b.book_name.clone()).collect();
+        let live_book_graph_gen_by_book: HashMap<String, i64> = self
+            .world_compiler_repository
+            .list_book_graph_states(&prepared_book_names)
+            .await?
+            .into_iter()
+            .map(|s| (s.book_name, s.graph_generation))
+            .collect();
+        let mut sibling_books_to_verify = BTreeSet::<String>::new();
+        for book in &prepared_books {
+            for sib in &book.expected_scope_books {
+                if sib != &book.book_name {
+                    sibling_books_to_verify.insert(sib.clone());
+                }
+            }
+        }
+        let mut live_sibling_rev_by_book =
+            HashMap::<String, Option<i64>>::with_capacity(sibling_books_to_verify.len());
+        for sib in sibling_books_to_verify {
+            let live_rev = self
+                .world_info_repository
+                .get_world_book_meta(&sib)
+                .await?
+                .map(|m| m.revision);
+            live_sibling_rev_by_book.insert(sib, live_rev);
+        }
+
         let completed_at_ms = now_epoch_ms();
-        let mut persisted_books = Vec::<String>::with_capacity(prepared_books.len());
+        let mut persisted_alias_changed_books = Vec::<String>::with_capacity(prepared_books.len());
 
         for book in prepared_books {
             let live_hashes = collect_live_non_disabled_hashes(&book.headers, &book.sha_by_uid);
@@ -3055,42 +3543,142 @@ impl WorldCompilerService {
                 &live_hashes,
                 &corpus_aliases_digest,
             );
-            let mut raw_book_aliases = Vec::<CompiledEntityAlias>::new();
-            for item in &book.entries {
-                raw_book_aliases.extend(item.aliases.iter().cloned());
-            }
-            let book_aliases = deduplicate_and_sort_aliases(raw_book_aliases);
-            let book_edges = deduplicate_and_sort_edges(
+            let aliases_arg = if book.reuse_aliases {
+                None
+            } else {
+                let mut raw_book_aliases = Vec::<CompiledEntityAlias>::new();
+                for item in &book.entries {
+                    raw_book_aliases.extend(item.aliases.iter().cloned());
+                }
+                Some(deduplicate_and_sort_aliases(raw_book_aliases))
+            };
+            let (intra_edges, cross_edges) = split_book_edges_intra_cross(
+                &book.book_name,
                 edges_by_book.remove(&book.book_name).unwrap_or_default(),
             );
-            let scope_books = if book.headers.is_empty() {
-                canonical_scope_books(&book.book_name, &[] as &[String])
+            let intra_arg = if book.reuse_intra_edges {
+                None
             } else {
-                canonical_scope_books(&book.book_name, &live_scope_books)
+                Some(intra_edges)
             };
-            let graph_state = CompiledBookGraphState {
+            let active_vector_profile = if book.reuse_intra_edges && current_model_profile.is_none()
+            {
+                book.preserved_intra_vector_profile
+            } else {
+                persisted_vector_profile.clone()
+            };
+            let live_book_graph_gen = live_book_graph_gen_by_book
+                .get(&book.book_name)
+                .copied()
+                .unwrap_or(0);
+            let mut pre_publish_conflict: Option<String> = if live_book_graph_gen
+                != book.expected_book_graph_generation
+            {
+                Some(format!(
+                    "active book_graph_state generation changed concurrently (expected {}, current {live_book_graph_gen})",
+                    book.expected_book_graph_generation
+                ))
+            } else {
+                None
+            };
+            if pre_publish_conflict.is_none() {
+                for sib in &book.expected_scope_books {
+                    if sib == &book.book_name {
+                        continue;
+                    }
+                    let expected_sib_rev = snapshot_revisions_by_book.get(sib).copied().flatten();
+                    let live_sib_rev = live_sibling_rev_by_book.get(sib).copied().flatten();
+                    if live_sib_rev != expected_sib_rev {
+                        pre_publish_conflict = Some(format!(
+                            "sibling `{sib}` revision changed concurrently (expected {expected_sib_rev:?}, current {live_sib_rev:?})"
+                        ));
+                        break;
+                    }
+                }
+            }
+            let expected_sibling_revisions: Vec<(String, Option<i64>)> = book
+                .expected_scope_books
+                .iter()
+                .filter(|sib| sib.as_str() != book.book_name.as_str())
+                .map(|sib| {
+                    (
+                        sib.clone(),
+                        snapshot_revisions_by_book.get(sib).copied().flatten(),
+                    )
+                })
+                .collect();
+            let cas = ScopedSemanticGraphCas {
+                expected_book_revision: book.expected_book_revision,
+                expected_scope_generation: Some(book.expected_scope_generation),
+                expected_book_graph_generation: Some(book.expected_book_graph_generation),
+                expected_active_scope_books: None,
+                expected_sibling_revisions,
+            };
+            let scope_view = CompiledBookScopeView {
+                book_name: book.book_name.clone(),
+                scope_hash: book.expected_scope_hash.clone(),
+                book_revision: book.book_revision,
+                graph_generation: 0,
+                graph_fingerprint: graph_fingerprint.clone(),
+                scope_books: book.expected_scope_books.clone(),
+                vector_linked_model_profile: persisted_vector_profile.clone(),
+                completed_at_ms,
+                last_used_at_ms: completed_at_ms,
+            };
+            let active_graph_state = CompiledBookGraphState {
                 book_name: book.book_name.clone(),
                 book_revision: book.book_revision,
                 graph_generation: 0,
                 graph_fingerprint,
-                scope_books,
-                vector_linked_model_profile: persisted_vector_profile.clone(),
+                scope_books: book.expected_scope_books,
+                vector_linked_model_profile: active_vector_profile,
                 completed_at_ms,
             };
 
-            match self
-                .world_compiler_repository
-                .replace_book_semantic_graph_with_state(
+            let publish_lock = self.book_publish_lock(&book.book_name);
+            let publish_guard = publish_lock.lock().await;
+            let book_expected_epoch =
+                expected_model_epochs.and_then(|epochs| epochs.get(&book.book_name).copied());
+            if let Some(req_profile) = requested_model_profile.as_deref()
+                && let Some(expected_epoch) = book_expected_epoch
+                && self.is_background_model_superseded_for_epoch(
                     &book.book_name,
-                    book.expected_book_revision,
-                    Some(book.expected_graph_generation),
-                    book_aliases,
-                    book_edges,
-                    graph_state,
+                    req_profile,
+                    Some(expected_epoch),
                 )
-                .await
             {
-                Ok(_next_gen) => persisted_books.push(book.book_name),
+                drop(publish_guard);
+                diagnostics.push(format!(
+                    "semantic_graph_compile_superseded_model[{}]: requested_model={req_profile}",
+                    book.book_name
+                ));
+                continue;
+            }
+
+            let publish_result = if let Some(conflict_msg) = pre_publish_conflict {
+                Err(DomainError::Conflict(conflict_msg))
+            } else {
+                self.world_compiler_repository
+                    .replace_book_scoped_semantic_graph(
+                        &book.book_name,
+                        &cas,
+                        aliases_arg,
+                        intra_arg,
+                        cross_edges,
+                        scope_view,
+                        Some(active_graph_state),
+                    )
+                    .await
+            };
+            // Release per-book publish lock BEFORE any CAS retry path to avoid re-entrant locking.
+            drop(publish_guard);
+
+            match publish_result {
+                Ok(_next_gen) => {
+                    if !book.reuse_aliases {
+                        persisted_alias_changed_books.push(book.book_name);
+                    }
+                }
                 Err(DomainError::Conflict(msg)) => {
                     diagnostics.push(format!(
                         "semantic_graph_cas_conflict[{}]: {}",
@@ -3098,8 +3686,8 @@ impl WorldCompilerService {
                         sanitize_text_for_log(&msg)
                     ));
                     // Distinguish a revision/deletion conflict (abort cleanly — never overwrite a
-                    // newer source revision) from a same-revision graph_generation CAS conflict
-                    // (re-read fresh inputs & fresh generation and recompute in bounded retries).
+                    // newer source revision) from a same-revision scope-view generation CAS
+                    // conflict (re-read fresh inputs & fresh generation in bounded retries).
                     let live_rev = self
                         .world_info_repository
                         .get_world_book_meta(&book.book_name)
@@ -3136,11 +3724,13 @@ impl WorldCompilerService {
                                 "semantic_graph_cas_conflict",
                                 allow_inline_vector_linking,
                                 local_embedding_model,
+                                book_expected_epoch,
                                 diagnostics,
                             )
                             .await?
+                            && !book.reuse_aliases
                         {
-                            persisted_books.push(book.book_name);
+                            persisted_alias_changed_books.push(book.book_name);
                         }
                     }
                 }
@@ -3148,14 +3738,15 @@ impl WorldCompilerService {
             }
         }
 
-        Ok(persisted_books)
+        Ok(persisted_alias_changed_books)
     }
 
     /// Re-reads fresh inputs (`world_info_repository`, `world_compiler_repository`, fresh
-    /// `graph_generation`, and fresh live sibling books), recomputes local + LLM + optional
-    /// vector edges from scratch, and publishes under graph-level `expected_graph_generation` CAS
-    /// with bounded same-revision retries. Never re-sends stale computed edges and never
-    /// overwrites a newer source revision or exhausted newer graph generation.
+    /// `scope_view` / `book_graph_state` generations, and fresh live sibling books), recomputes
+    /// local + LLM + optional vector edges from scratch, and publishes under scope-view
+    /// `expected_scope_generation` CAS with bounded same-revision retries. Never re-sends stale
+    /// computed edges, never overwrites a newer source revision, and never flips `source_book`'s
+    /// active `world_ir_book_graph_state` when refreshing a non-active cached scope view.
     #[allow(clippy::too_many_arguments)]
     async fn refresh_single_book_semantic_graph_with_cas_retry(
         &self,
@@ -3166,18 +3757,19 @@ impl WorldCompilerService {
         conflict_diag_prefix: &str,
         allow_inline_vector_linking: bool,
         local_embedding_model: LocalEmbeddingModel,
+        expected_model_epoch: Option<u64>,
         diagnostics: &mut Vec<String>,
     ) -> Result<bool, ApplicationError> {
-        let current_model_profile =
-            if allow_inline_vector_linking && self.embedding_service().is_some() {
-                Some(
-                    EmbeddingSourceContext::local_default(local_embedding_model)
-                        .scope("")
-                        .profile,
-                )
-            } else {
-                None
-            };
+        let requested_model_profile = self.embedding_service().map(|_| {
+            EmbeddingSourceContext::local_default(local_embedding_model)
+                .scope("")
+                .profile
+        });
+        let current_model_profile = if allow_inline_vector_linking {
+            requested_model_profile.clone()
+        } else {
+            None
+        };
         let source_slice = [source_book.to_string()];
         let mut pinned_expected_book_revision = locked_expected_book_revision;
 
@@ -3203,20 +3795,103 @@ impl WorldCompilerService {
             }
             let book_revision = expected_book_revision.unwrap_or(0);
 
-            // Capture persisted `graph_generation` BEFORE reading any graph-protected inputs
-            // (compiled entries/units, aliases, dependencies) so any concurrent foreground
-            // contraction or cross-book graph publication that lands during our reads forces
-            // `replace_book_semantic_graph_with_state(..., Some(expected_graph_generation), ...)`
-            // to reject with `DomainError::Conflict` and retry from a fresh snapshot.
-            let existing_state = self
+            // Snapshot-before-read CAS Step A: capture `existing_book_state` BEFORE reading any
+            // compiled entries, units, aliases, or dependencies.
+            let existing_book_state = self
                 .world_compiler_repository
                 .list_book_graph_states(&source_slice)
                 .await?
                 .into_iter()
                 .find(|s| s.book_name == source_book);
-            let expected_graph_generation = existing_state
+            let snapshot_book_generation = existing_book_state
                 .as_ref()
                 .map(|s| s.graph_generation)
+                .unwrap_or(0);
+
+            // Determine candidate target books (and active-scope books so we can check live
+            // active-scope membership in the same header batch read).
+            let mut candidate_target_set = BTreeSet::<String>::new();
+            let mut active_scope_probe_set = BTreeSet::<String>::new();
+            if let Some(ref state) = existing_book_state {
+                for book in &state.scope_books {
+                    let trimmed = book.trim();
+                    if !trimmed.is_empty() && trimmed != source_book {
+                        active_scope_probe_set.insert(trimmed.to_string());
+                    }
+                }
+            }
+            if !headers.is_empty() {
+                match scope_mode {
+                    SingleBookGraphScopeMode::ExplicitScope {
+                        scoped_live_books, ..
+                    } => {
+                        for book in scoped_live_books {
+                            let trimmed = book.trim();
+                            if !trimmed.is_empty() && trimmed != source_book {
+                                candidate_target_set.insert(trimmed.to_string());
+                            }
+                        }
+                    }
+                    SingleBookGraphScopeMode::PinnedScopeView { target_scope_books } => {
+                        for book in target_scope_books {
+                            let trimmed = book.trim();
+                            if !trimmed.is_empty() && trimmed != source_book {
+                                candidate_target_set.insert(trimmed.to_string());
+                            }
+                        }
+                    }
+                    SingleBookGraphScopeMode::PersistedTargets => {
+                        candidate_target_set.extend(active_scope_probe_set.iter().cloned());
+                    }
+                }
+            }
+
+            let mut all_probe_targets = candidate_target_set.clone();
+            all_probe_targets.extend(active_scope_probe_set.iter().cloned());
+            let all_probe_vec: Vec<String> = all_probe_targets.into_iter().collect();
+            let raw_probe_headers = if all_probe_vec.is_empty() {
+                Vec::new()
+            } else {
+                self.world_info_repository
+                    .list_entry_headers_for_books(&all_probe_vec)
+                    .await?
+            };
+            let live_probe_books: HashSet<&str> = raw_probe_headers
+                .iter()
+                .map(|h| h.book_name.as_str())
+                .collect();
+
+            let mut live_target_books: Vec<String> = candidate_target_set
+                .iter()
+                .filter(|cand| live_probe_books.contains(cand.as_str()))
+                .cloned()
+                .collect();
+            let mut canonical_scope = if headers.is_empty() {
+                canonical_scope_books(source_book, &[] as &[String])
+            } else {
+                canonical_scope_books(source_book, &live_target_books)
+            };
+            let mut target_scope_hash = compute_scope_hash(&canonical_scope);
+
+            let live_active_siblings: Vec<String> = active_scope_probe_set
+                .iter()
+                .filter(|cand| live_probe_books.contains(cand.as_str()))
+                .cloned()
+                .collect();
+            let live_active_scope = canonical_scope_books(source_book, &live_active_siblings);
+
+            // Snapshot-before-read CAS Step B: capture `existing_scope_view` for
+            // `(source_book, target_scope_hash)` BEFORE reading compiled entries, units, aliases,
+            // or dependencies!
+            let mut existing_scope_view = self
+                .world_compiler_repository
+                .list_book_scope_views(&source_slice, &target_scope_hash)
+                .await?
+                .into_iter()
+                .find(|v| v.book_name == source_book && v.scope_hash == target_scope_hash);
+            let mut expected_scope_generation = existing_scope_view
+                .as_ref()
+                .map(|v| v.graph_generation)
                 .unwrap_or(0);
 
             let compiled_entries = self
@@ -3250,68 +3925,101 @@ impl WorldCompilerService {
             );
             let existing_deps = self
                 .world_compiler_repository
-                .list_compiled_dependencies(&source_slice)
+                .list_compiled_dependencies_in_scope(&source_slice, &target_scope_hash)
                 .await?;
 
-            // Collect candidate sibling/target books and filter strictly to currently live
-            // non-empty books (`!headers.is_empty()`) so persisted `scope_books` matches
-            // `live_scope_books` and Step 0's `live_non_empty_scope` bit-for-bit.
-            let mut candidate_target_set = BTreeSet::<String>::new();
-            if !headers.is_empty() {
-                match scope_mode {
-                    SingleBookGraphScopeMode::ExplicitScope {
-                        scoped_live_books, ..
-                    } => {
-                        for book in scoped_live_books {
-                            let trimmed = book.trim();
-                            if !trimmed.is_empty() && trimmed != source_book {
-                                candidate_target_set.insert(trimmed.to_string());
-                            }
+            // Fallback for `PersistedTargets` when `existing_book_state` had empty/missing
+            // `scope_books` yet historical edges targeted other live books.
+            let mut target_headers: Vec<WorldEntryHeader> =
+                if matches!(scope_mode, SingleBookGraphScopeMode::PersistedTargets)
+                    && !headers.is_empty()
+                {
+                    let mut extra_targets = BTreeSet::<String>::new();
+                    for edge in &existing_deps {
+                        let trimmed = edge.target_book.trim();
+                        if !trimmed.is_empty()
+                            && trimmed != source_book
+                            && !candidate_target_set.contains(trimmed)
+                        {
+                            extra_targets.insert(trimmed.to_string());
                         }
                     }
-                    SingleBookGraphScopeMode::PersistedTargets => {
-                        if let Some(ref state) = existing_state {
-                            for book in &state.scope_books {
-                                let trimmed = book.trim();
-                                if !trimmed.is_empty() && trimmed != source_book {
-                                    candidate_target_set.insert(trimmed.to_string());
-                                }
+                    if !extra_targets.is_empty() {
+                        let extra_vec: Vec<String> = extra_targets.into_iter().collect();
+                        let extra_headers = self
+                            .world_info_repository
+                            .list_entry_headers_for_books(&extra_vec)
+                            .await?;
+                        let extra_live: HashSet<&str> =
+                            extra_headers.iter().map(|h| h.book_name.as_str()).collect();
+                        for cand in &extra_vec {
+                            if extra_live.contains(cand.as_str())
+                                && !live_target_books.contains(cand)
+                            {
+                                live_target_books.push(cand.clone());
                             }
                         }
-                        for edge in &existing_deps {
-                            let trimmed = edge.target_book.trim();
-                            if !trimmed.is_empty() && trimmed != source_book {
-                                candidate_target_set.insert(trimmed.to_string());
-                            }
+                        live_target_books.sort();
+                        live_target_books.dedup();
+                        canonical_scope = canonical_scope_books(source_book, &live_target_books);
+                        let updated_hash = compute_scope_hash(&canonical_scope);
+                        if updated_hash != target_scope_hash {
+                            target_scope_hash = updated_hash;
+                            existing_scope_view = self
+                                .world_compiler_repository
+                                .list_book_scope_views(&source_slice, &target_scope_hash)
+                                .await?
+                                .into_iter()
+                                .find(|v| {
+                                    v.book_name == source_book && v.scope_hash == target_scope_hash
+                                });
+                            expected_scope_generation = existing_scope_view
+                                .as_ref()
+                                .map(|v| v.graph_generation)
+                                .unwrap_or(0);
                         }
+                        let live_target_set: HashSet<&str> =
+                            live_target_books.iter().map(String::as_str).collect();
+                        raw_probe_headers
+                            .into_iter()
+                            .chain(extra_headers)
+                            .filter(|h| live_target_set.contains(h.book_name.as_str()))
+                            .collect()
+                    } else {
+                        let live_target_set: HashSet<&str> =
+                            live_target_books.iter().map(String::as_str).collect();
+                        raw_probe_headers
+                            .into_iter()
+                            .filter(|h| live_target_set.contains(h.book_name.as_str()))
+                            .collect()
                     }
-                }
-            }
-            let candidate_targets: Vec<String> = candidate_target_set.into_iter().collect();
+                } else {
+                    let live_target_set: HashSet<&str> =
+                        live_target_books.iter().map(String::as_str).collect();
+                    raw_probe_headers
+                        .into_iter()
+                        .filter(|h| live_target_set.contains(h.book_name.as_str()))
+                        .collect()
+                };
+            target_headers.sort_by(|a, b| {
+                a.book_name
+                    .cmp(&b.book_name)
+                    .then_with(|| a.uid.cmp(&b.uid))
+            });
+            let canonical_scope_set: HashSet<&str> =
+                canonical_scope.iter().map(String::as_str).collect();
 
-            let raw_target_headers = if candidate_targets.is_empty() {
-                Vec::new()
-            } else {
-                self.world_info_repository
-                    .list_entry_headers_for_books(&candidate_targets)
+            // Snapshot sibling revisions BEFORE reading target aliases/IR or embedding so a
+            // mid-flight sibling edit cannot race past a brand-new (`gen = 0`) scope CAS check.
+            let mut snapshot_sibling_revisions = BTreeMap::<String, Option<i64>>::new();
+            for sib in &live_target_books {
+                let sib_rev = self
+                    .world_info_repository
+                    .get_world_book_meta(sib)
                     .await?
-            };
-            let target_books_with_headers: HashSet<&str> = raw_target_headers
-                .iter()
-                .map(|h| h.book_name.as_str())
-                .collect();
-            let live_target_books: Vec<String> = candidate_targets
-                .iter()
-                .filter(|cand| target_books_with_headers.contains(cand.as_str()))
-                .cloned()
-                .collect();
-            let live_target_set: HashSet<&str> =
-                live_target_books.iter().map(String::as_str).collect();
-            let target_headers: Vec<WorldEntryHeader> = raw_target_headers
-                .into_iter()
-                .filter(|h| live_target_set.contains(h.book_name.as_str()))
-                .collect();
-            let canonical_scope = canonical_scope_books(source_book, &live_target_books);
+                    .map(|m| m.revision);
+                snapshot_sibling_revisions.insert(sib.clone(), sib_rev);
+            }
 
             let target_aliases = if live_target_books.is_empty() {
                 Vec::new()
@@ -3339,6 +4047,7 @@ impl WorldCompilerService {
                 aliases_by_uid.entry(alias.uid).or_default().push(alias);
             }
 
+            let mut any_alias_synthesized = false;
             let mut prepared_entries = Vec::<(
                 WorldEntry,
                 CompiledEntryBundle,
@@ -3373,7 +4082,8 @@ impl WorldCompilerService {
                         .get(&header.uid)
                         .filter(|(sha, aliases)| *sha == rec.content_sha256 && !aliases.is_empty())
                         .map(|(_, aliases)| aliases),
-                    SingleBookGraphScopeMode::PersistedTargets => None,
+                    SingleBookGraphScopeMode::PinnedScopeView { .. }
+                    | SingleBookGraphScopeMode::PersistedTargets => None,
                 };
                 let (canonical, entry_aliases) = if let Some(preserved) = preserved_for_uid {
                     let canonical = preserved[0].canonical_name.clone();
@@ -3388,7 +4098,10 @@ impl WorldCompilerService {
                     let canonical = persisted_for_uid[0].canonical_name.clone();
                     (canonical, deduplicate_and_sort_aliases(persisted_for_uid))
                 } else {
-                    let (canonical, extracted) = extract_entry_entity_aliases(&stub);
+                    let (canonical, extracted) = extract_entry_entity_aliases(&stub, &bundle.units);
+                    if !extracted.is_empty() {
+                        any_alias_synthesized = true;
+                    }
                     (canonical, deduplicate_and_sort_aliases(extracted))
                 };
                 source_book_aliases.extend(entry_aliases.iter().cloned());
@@ -3407,8 +4120,9 @@ impl WorldCompilerService {
             let (mut resolved_edges, unresolved_mentions) =
                 resolve_and_filter_local_edges(&resolve_inputs, &all_aliases);
 
-            // Re-validate any prior LLM-compiled edges for live source entries against the
-            // refreshed corpus aliases so stale LLM edges targeting mutated UIDs are removed too.
+            // Re-validate any prior LLM-compiled edges for live source entries targeting books in
+            // `canonical_scope` so stale LLM edges targeting mutated UIDs are removed and
+            // out-of-scope targets never leak into this scope view.
             let live_source_uids: HashSet<i64> = prepared_entries
                 .iter()
                 .map(|(entry, _, _, _)| entry.uid)
@@ -3437,23 +4151,20 @@ impl WorldCompilerService {
                     && live_source_uids.contains(&edge.source_uid)
                     && !overridden_llm_uids.contains(&edge.source_uid)
                 {
-                    let should_recheck = match scope_mode {
+                    let in_scope = match scope_mode {
                         SingleBookGraphScopeMode::ExplicitScope {
                             scoped_book_names, ..
                         } => scoped_book_names.contains(&edge.target_book),
-                        SingleBookGraphScopeMode::PersistedTargets => true,
+                        SingleBookGraphScopeMode::PinnedScopeView { .. }
+                        | SingleBookGraphScopeMode::PersistedTargets => {
+                            canonical_scope_set.contains(edge.target_book.as_str())
+                        }
                     };
-                    if should_recheck {
-                        llm_recheck_by_uid.entry(edge.source_uid).or_default().push(
-                            LlmExtractedDependency {
-                                target_raw: edge.matched_mention.clone(),
-                                relation: edge.relation,
-                                confidence: edge.confidence,
-                                source_unit_id: edge.source_unit_id.clone(),
-                            },
-                        );
-                    } else {
-                        resolved_edges.push(edge.clone());
+                    if in_scope {
+                        llm_recheck_by_uid
+                            .entry(edge.source_uid)
+                            .or_default()
+                            .push(llm_extracted_dependency_from_edge(edge));
                     }
                 }
             }
@@ -3474,103 +4185,78 @@ impl WorldCompilerService {
                 if current_model_profile.is_some() {
                     unresolved_mentions
                         .into_iter()
-                        .filter(|(_, _, m)| !is_opaque_code_identifier(&m.mention_raw))
+                        .filter(|(_, _, m)| {
+                            !is_opaque_code_identifier(&m.mention_raw)
+                                && !is_mention_suppressed_for_vector_linking(m)
+                        })
                         .collect()
                 } else {
                     Vec::new()
                 };
             let mut vector_linking_complete = current_model_profile.is_some();
             if !vector_link_mentions.is_empty() {
-                let mut target_first_unit_text = HashMap::<(String, i64), (String, String)>::new();
+                let mut target_units_by_key = HashMap::<(String, i64), Vec<CompiledUnit>>::new();
                 if !live_target_books.is_empty() {
                     for unit in self
                         .world_compiler_repository
                         .list_compiled_units(&live_target_books)
                         .await?
                     {
-                        let key = (unit.book_name.clone(), unit.uid);
-                        match target_first_unit_text.get(&key) {
-                            Some((best_id, _)) if best_id <= &unit.unit_id => {}
-                            _ => {
-                                target_first_unit_text
-                                    .insert(key, (unit.unit_id, unit.compact_text));
-                            }
-                        }
+                        target_units_by_key
+                            .entry((unit.book_name.clone(), unit.uid))
+                            .or_default()
+                            .push(unit);
+                    }
+                    for units in target_units_by_key.values_mut() {
+                        units.sort_by(|a, b| a.unit_id.cmp(&b.unit_id));
                     }
                 }
 
-                let mut targets_by_key = BTreeMap::<(String, i64), SemanticLinkTarget>::new();
+                let mut targets_by_key =
+                    BTreeMap::<(String, i64, String), SemanticLinkTarget>::new();
                 for (entry, bundle, canonical, entry_aliases) in &prepared_entries {
-                    let alias_raws: Vec<String> =
-                        entry_aliases.iter().map(|a| a.alias_raw.clone()).collect();
-                    let first_unit_text = bundle
-                        .units
-                        .first()
-                        .map(|u| u.compact_text.as_str())
-                        .unwrap_or("");
-                    let descriptor = build_semantic_link_target_descriptor(
+                    push_semantic_link_targets_for_entry(
+                        &mut targets_by_key,
+                        source_book,
+                        entry.uid,
                         canonical,
-                        &alias_raws,
+                        entry_aliases,
                         &bundle.entry.core_card,
-                        first_unit_text,
+                        &bundle.units,
                     );
-                    if !descriptor.is_empty() {
-                        targets_by_key.insert(
-                            (source_book.to_string(), entry.uid),
-                            SemanticLinkTarget {
-                                book_name: source_book.to_string(),
-                                uid: entry.uid,
-                                descriptor,
-                            },
-                        );
-                    }
                 }
                 let mut target_aliases_by_key =
-                    BTreeMap::<(String, i64), (String, Vec<String>)>::new();
+                    BTreeMap::<(String, i64), (String, Vec<CompiledEntityAlias>)>::new();
                 for alias in &target_aliases {
                     let slot = target_aliases_by_key
                         .entry((alias.book_name.clone(), alias.uid))
                         .or_insert_with(|| (alias.canonical_name.clone(), Vec::new()));
-                    if !slot.1.contains(&alias.alias_raw) {
-                        slot.1.push(alias.alias_raw.clone());
-                    }
+                    slot.1.push(alias.clone());
                 }
-                for ((t_book, t_uid), (canonical, alias_raws)) in target_aliases_by_key {
+                for ((t_book, t_uid), (canonical, entry_aliases)) in target_aliases_by_key {
                     let key = (t_book.clone(), t_uid);
                     let core_card = target_compiled_by_key
                         .get(&key)
                         .map(|r| r.core_card.as_str())
                         .unwrap_or("");
-                    let first_unit_text = target_first_unit_text
+                    let units = target_units_by_key
                         .get(&key)
-                        .map(|(_, text)| text.as_str())
-                        .unwrap_or("");
-                    let descriptor = build_semantic_link_target_descriptor(
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    push_semantic_link_targets_for_entry(
+                        &mut targets_by_key,
+                        &t_book,
+                        t_uid,
                         &canonical,
-                        &alias_raws,
+                        &entry_aliases,
                         core_card,
-                        first_unit_text,
+                        units,
                     );
-                    if !descriptor.is_empty() {
-                        targets_by_key.insert(
-                            (t_book.clone(), t_uid),
-                            SemanticLinkTarget {
-                                book_name: t_book,
-                                uid: t_uid,
-                                descriptor,
-                            },
-                        );
-                    }
                 }
 
                 let unique_targets: Vec<SemanticLinkTarget> =
                     targets_by_key.into_values().collect();
-                let has_cross_entry_pair = vector_link_mentions.iter().any(|(sb, su, _)| {
-                    unique_targets
-                        .iter()
-                        .any(|t| &t.book_name != sb || t.uid != *su)
-                });
-                if has_cross_entry_pair {
+                if has_linkable_vector_target_pair(&vector_link_mentions, &unique_targets) {
                     let (vector_edges, succeeded) = self
                         .link_unresolved_mentions_via_vectors_with_mode(
                             &unique_targets,
@@ -3590,8 +4276,8 @@ impl WorldCompilerService {
             }
 
             // Compute corpus digest matching `canonical_scope` (`{source_book} U live_target_books`)
-            // so subsequent scoped compiles over those books recognize the refreshed graph state.
-            let mut digest_tuples = Vec::<(&str, i64, &str, &str)>::new();
+            // including `alias.unit_id` so subsequent scoped compiles recognize this scope view.
+            let mut digest_tuples = Vec::<(&str, i64, &str, &str, &str)>::new();
             for header in &headers {
                 if header.disabled {
                     continue;
@@ -3600,13 +4286,14 @@ impl WorldCompilerService {
                     .get(&header.uid)
                     .map(String::as_str)
                     .unwrap_or(header.content_sha256.as_str());
-                digest_tuples.push((source_book, header.uid, "", sha));
+                digest_tuples.push((source_book, header.uid, "", "", sha));
             }
             for alias in &source_book_aliases {
                 let sha = sha_by_uid.get(&alias.uid).map(String::as_str).unwrap_or("");
                 digest_tuples.push((
                     alias.book_name.as_str(),
                     alias.uid,
+                    alias.unit_id.as_str(),
                     alias.alias_norm.as_str(),
                     sha,
                 ));
@@ -3619,7 +4306,7 @@ impl WorldCompilerService {
                     .get(&(header.book_name.clone(), header.uid))
                     .map(|r| r.content_sha256.as_str())
                     .unwrap_or(header.content_sha256.as_str());
-                digest_tuples.push((header.book_name.as_str(), header.uid, "", sha));
+                digest_tuples.push((header.book_name.as_str(), header.uid, "", "", sha));
             }
             for alias in &target_aliases {
                 let sha = target_compiled_by_key
@@ -3629,6 +4316,7 @@ impl WorldCompilerService {
                 digest_tuples.push((
                     alias.book_name.as_str(),
                     alias.uid,
+                    alias.unit_id.as_str(),
                     alias.alias_norm.as_str(),
                     sha,
                 ));
@@ -3643,34 +4331,204 @@ impl WorldCompilerService {
                 String::new()
             };
 
-            let book_edges = deduplicate_and_sort_edges(
+            let (intra_edges, cross_edges) = split_book_edges_intra_cross(
+                source_book,
                 resolved_edges
                     .into_iter()
                     .filter(|e| e.source_book == source_book)
                     .collect(),
             );
-            let graph_state = CompiledBookGraphState {
-                book_name: source_book.to_string(),
-                book_revision,
-                graph_generation: 0,
-                graph_fingerprint,
-                scope_books: canonical_scope,
-                vector_linked_model_profile: persisted_vector_profile,
-                completed_at_ms: now_epoch_ms(),
+
+            let is_external_refresh = matches!(
+                scope_mode,
+                SingleBookGraphScopeMode::PinnedScopeView { .. }
+                    | SingleBookGraphScopeMode::PersistedTargets
+            );
+            let intra_state_complete = existing_book_state
+                .as_ref()
+                .is_some_and(|s| s.is_complete() && s.book_revision == book_revision)
+                || existing_scope_view
+                    .as_ref()
+                    .is_some_and(|v| v.is_complete() && v.book_revision == book_revision);
+            let intra_vector_profile_valid = match current_model_profile.as_deref() {
+                Some(profile) => existing_book_state
+                    .as_ref()
+                    .is_some_and(|s| s.vector_linked_model_profile == profile),
+                None => true,
+            };
+            let snapshot_matches_active_scope = match scope_mode {
+                SingleBookGraphScopeMode::ExplicitScope { .. }
+                | SingleBookGraphScopeMode::PersistedTargets => true,
+                SingleBookGraphScopeMode::PinnedScopeView { .. } => {
+                    existing_book_state.as_ref().is_some_and(|s| {
+                        !s.scope_books.is_empty() && live_active_scope == canonical_scope
+                    })
+                }
+            };
+            // Never allow an inactive `PinnedScopeView` refresh (`book_graph_state_update = None`)
+            // to overwrite shared `scope_hash = ''` intra-book edges, which must remain locked to
+            // `world_ir_book_graph_state.vector_linked_model_profile`.
+            let allow_shared_intra_mutation =
+                snapshot_matches_active_scope || existing_book_state.is_none();
+
+            let reuse_aliases =
+                is_external_refresh && intra_state_complete && !any_alias_synthesized;
+            let reuse_intra_edges = reuse_aliases && intra_vector_profile_valid;
+
+            let aliases_arg = if reuse_aliases {
+                None
+            } else {
+                Some(source_book_aliases)
+            };
+            let intra_arg = if reuse_intra_edges || !allow_shared_intra_mutation {
+                None
+            } else {
+                Some(intra_edges)
             };
 
-            match self
-                .world_compiler_repository
-                .replace_book_semantic_graph_with_state(
-                    source_book,
-                    expected_book_revision,
-                    Some(expected_graph_generation),
-                    source_book_aliases,
-                    book_edges,
-                    graph_state,
-                )
-                .await
-            {
+            // Guard active-scope updates and sibling book revisions right before publish:
+            // - If a concurrent foreground compile rotated or advanced `source_book`'s active
+            //   `world_ir_book_graph_state` during our read/embed window, retry from a fresh
+            //   snapshot so we never flip active scope or overwrite newer state.
+            // - If any sibling book in `live_target_books` advanced revision mid-flight, retry so
+            //   a brand-new (`gen = 0`) scope view never publishes stale cross-book edges.
+            let mut pre_publish_conflict: Option<String> = None;
+            if snapshot_matches_active_scope {
+                let live_book_state = self
+                    .world_compiler_repository
+                    .list_book_graph_states(&source_slice)
+                    .await?
+                    .into_iter()
+                    .find(|s| s.book_name == source_book);
+                let live_book_gen = live_book_state
+                    .as_ref()
+                    .map(|s| s.graph_generation)
+                    .unwrap_or(0);
+                if live_book_gen != snapshot_book_generation {
+                    pre_publish_conflict = Some(format!(
+                        "active book_graph_state changed concurrently (expected gen {snapshot_book_generation}, current {live_book_gen})"
+                    ));
+                }
+            }
+            if pre_publish_conflict.is_none() {
+                for (sib, snap_rev) in &snapshot_sibling_revisions {
+                    let live_sib_rev = self
+                        .world_info_repository
+                        .get_world_book_meta(sib)
+                        .await?
+                        .map(|m| m.revision);
+                    if live_sib_rev != *snap_rev {
+                        pre_publish_conflict = Some(format!(
+                            "sibling `{sib}` revision changed concurrently (expected {snap_rev:?}, current {live_sib_rev:?})"
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let active_vector_profile = if reuse_intra_edges && current_model_profile.is_none() {
+                existing_book_state
+                    .as_ref()
+                    .map(|s| s.vector_linked_model_profile.clone())
+                    .unwrap_or_default()
+            } else {
+                persisted_vector_profile.clone()
+            };
+            let scope_view_vector_profile =
+                if !allow_shared_intra_mutation && !intra_vector_profile_valid {
+                    String::new()
+                } else {
+                    persisted_vector_profile
+                };
+
+            let completed_at_ms = now_epoch_ms();
+            let scope_view = CompiledBookScopeView {
+                book_name: source_book.to_string(),
+                scope_hash: target_scope_hash,
+                book_revision,
+                graph_generation: 0,
+                graph_fingerprint: graph_fingerprint.clone(),
+                scope_books: canonical_scope.clone(),
+                vector_linked_model_profile: scope_view_vector_profile,
+                completed_at_ms,
+                last_used_at_ms: completed_at_ms,
+            };
+            let book_graph_state_update =
+                snapshot_matches_active_scope.then(|| CompiledBookGraphState {
+                    book_name: source_book.to_string(),
+                    book_revision,
+                    graph_generation: 0,
+                    graph_fingerprint,
+                    scope_books: canonical_scope,
+                    vector_linked_model_profile: active_vector_profile,
+                    completed_at_ms,
+                });
+
+            let mutates_shared_graph =
+                aliases_arg.is_some() || intra_arg.is_some() || book_graph_state_update.is_some();
+            let guard_shared_graph_gen = mutates_shared_graph
+                || (!allow_shared_intra_mutation
+                    && !scope_view.vector_linked_model_profile.is_empty());
+            let expected_active_scope_books = if book_graph_state_update.is_some()
+                && matches!(
+                    scope_mode,
+                    SingleBookGraphScopeMode::PersistedTargets
+                        | SingleBookGraphScopeMode::PinnedScopeView { .. }
+                ) {
+                existing_book_state.as_ref().map(|s| s.scope_books.clone())
+            } else {
+                None
+            };
+            let expected_sibling_revisions: Vec<(String, Option<i64>)> = snapshot_sibling_revisions
+                .iter()
+                .map(|(sib, rev)| (sib.clone(), *rev))
+                .collect();
+            let cas = ScopedSemanticGraphCas {
+                expected_book_revision,
+                expected_scope_generation: Some(expected_scope_generation),
+                expected_book_graph_generation: guard_shared_graph_gen
+                    .then_some(snapshot_book_generation),
+                expected_active_scope_books,
+                expected_sibling_revisions,
+            };
+
+            let publish_result = if let Some(conflict_msg) = pre_publish_conflict {
+                Err(DomainError::Conflict(conflict_msg))
+            } else {
+                let publish_lock = self.book_publish_lock(source_book);
+                let publish_guard = publish_lock.lock().await;
+                if let Some(req_profile) = requested_model_profile.as_deref()
+                    && (expected_model_epoch.is_some()
+                        || (mutates_shared_graph && current_model_profile.is_some()))
+                    && self.is_background_model_superseded_for_epoch(
+                        source_book,
+                        req_profile,
+                        expected_model_epoch,
+                    )
+                {
+                    drop(publish_guard);
+                    diagnostics.push(format!(
+                        "semantic_graph_compile_superseded_model[{source_book}]: requested_model={req_profile}"
+                    ));
+                    return Ok(false);
+                }
+                let res = self
+                    .world_compiler_repository
+                    .replace_book_scoped_semantic_graph(
+                        source_book,
+                        &cas,
+                        aliases_arg,
+                        intra_arg,
+                        cross_edges,
+                        scope_view,
+                        book_graph_state_update,
+                    )
+                    .await;
+                drop(publish_guard);
+                res
+            };
+
+            match publish_result {
                 Ok(_next_gen) => return Ok(true),
                 Err(DomainError::Conflict(msg)) => {
                     diagnostics.push(format!(
@@ -3697,27 +4555,30 @@ impl WorldCompilerService {
         Ok(false)
     }
 
-    /// Re-resolves persisted cross-book dependencies for any external `source_book` NOT passed in
-    /// `scoped_books` when a target book in `changed_books` mutates, using persisted units and
-    /// aliases with zero entry-body reads on `source_book`.
-    ///
-    /// Explicit cross-book lifecycle guarantee:
-    /// - Previously co-scoped sibling books (even with 0 prior dependency edges) are proactively
-    ///   discovered via both `list_compiled_dependencies_for_targets` and
-    ///   `list_books_with_graph_scope_referencing` during single-book compilation, and re-resolved
-    ///   against their persisted live `scope_books` under graph-level `graph_generation` CAS with
-    ///   fresh-input bounded retries.
-    /// - Books that have never shared a scope before are guaranteed to re-resolve on their first
-    ///   joint compile/plan because their `scope_books` and `corpus_aliases_digest` change
-    ///   `graph_fingerprint`.
+    /// Re-resolves persisted cross-book dependencies for any external `(source_book, scope_books)`
+    /// views referencing `changed_books` (excluding books already freshly rebuilt for
+    /// `current_compile_scope_hash`), using persisted units and aliases with zero entry-body reads
+    /// on `source_book` and without touching unrelated cached scopes or flipping non-active
+    /// `world_ir_book_graph_state` pointers.
     async fn refresh_external_dependent_books_for_changed_targets(
         &self,
         changed_books: &[String],
         scoped_books: &HashSet<String>,
+        current_compile_scope_hash: &str,
         allow_inline_vector_linking: bool,
         local_embedding_model: LocalEmbeddingModel,
         diagnostics: &mut Vec<String>,
     ) -> Result<(), ApplicationError> {
+        enum ExternalRefreshTarget {
+            PinnedView {
+                source_book: String,
+                scope_books: Vec<String>,
+            },
+            PersistedTargets {
+                source_book: String,
+            },
+        }
+
         if changed_books.is_empty() {
             return Ok(());
         }
@@ -3727,6 +4588,11 @@ impl WorldCompilerService {
             .map(String::as_str)
             .filter(|b| !b.is_empty())
             .collect();
+
+        let referencing_scope_views = self
+            .world_compiler_repository
+            .list_all_book_scope_views_referencing(changed_books)
+            .await?;
         let inbound_edges = self
             .world_compiler_repository
             .list_compiled_dependencies_for_targets(changed_books)
@@ -3736,13 +4602,40 @@ impl WorldCompilerService {
             .list_books_with_graph_scope_referencing(changed_books)
             .await?;
 
-        let mut external_source_set = BTreeSet::<String>::new();
+        let mut seen_targets = HashSet::<(String, String)>::new();
+        let mut books_with_scope_views = HashSet::<String>::new();
+        let mut refresh_targets = Vec::<ExternalRefreshTarget>::new();
+
+        for view in referencing_scope_views {
+            if view.book_name.is_empty() || changed_set.contains(view.book_name.as_str()) {
+                continue;
+            }
+            let canonical_scope = canonical_scope_books(&view.book_name, &view.scope_books);
+            let view_scope_hash = compute_scope_hash(&canonical_scope);
+            if scoped_books.contains(&view.book_name)
+                && !current_compile_scope_hash.is_empty()
+                && view_scope_hash == current_compile_scope_hash
+            {
+                continue;
+            }
+            if seen_targets.insert((view.book_name.clone(), view_scope_hash)) {
+                books_with_scope_views.insert(view.book_name.clone());
+                refresh_targets.push(ExternalRefreshTarget::PinnedView {
+                    source_book: view.book_name,
+                    scope_books: canonical_scope,
+                });
+            }
+        }
+
+        // Fallback discovery for legacy repos or active `world_ir_book_graph_state` rows not yet
+        // represented in `world_ir_book_scope_views`.
+        let mut fallback_source_set = BTreeSet::<String>::new();
         for edge in inbound_edges {
             if !edge.source_book.is_empty()
                 && !scoped_books.contains(&edge.source_book)
                 && !changed_set.contains(edge.source_book.as_str())
             {
-                external_source_set.insert(edge.source_book);
+                fallback_source_set.insert(edge.source_book);
             }
         }
         for book in scope_referencing_books {
@@ -3750,27 +4643,78 @@ impl WorldCompilerService {
                 && !scoped_books.contains(&book)
                 && !changed_set.contains(book.as_str())
             {
-                external_source_set.insert(book);
+                fallback_source_set.insert(book);
             }
         }
-        let external_source_books: Vec<String> = external_source_set.into_iter().collect();
-
-        if external_source_books.is_empty() {
-            return Ok(());
+        let fallback_books: Vec<String> = fallback_source_set.into_iter().collect();
+        if !fallback_books.is_empty() {
+            let fallback_states: HashMap<String, CompiledBookGraphState> = self
+                .world_compiler_repository
+                .list_book_graph_states(&fallback_books)
+                .await?
+                .into_iter()
+                .map(|s| (s.book_name.clone(), s))
+                .collect();
+            for source_book in fallback_books {
+                if let Some(state) = fallback_states.get(&source_book) {
+                    let state_references_changed = state
+                        .scope_books
+                        .iter()
+                        .any(|b| changed_set.contains(b.as_str()))
+                        || (state.scope_books.is_empty()
+                            && !books_with_scope_views.contains(&source_book));
+                    if !state_references_changed {
+                        continue;
+                    }
+                    let canonical = canonical_scope_books(&source_book, &state.scope_books);
+                    let sh = compute_scope_hash(&canonical);
+                    if seen_targets.contains(&(source_book.clone(), sh.clone())) {
+                        continue;
+                    }
+                    seen_targets.insert((source_book.clone(), sh));
+                    refresh_targets.push(ExternalRefreshTarget::PersistedTargets { source_book });
+                } else if !books_with_scope_views.contains(&source_book) {
+                    refresh_targets.push(ExternalRefreshTarget::PersistedTargets { source_book });
+                }
+            }
         }
 
-        for source_book in external_source_books {
-            self.refresh_single_book_semantic_graph_with_cas_retry(
-                &source_book,
-                None,
-                SingleBookGraphScopeMode::PersistedTargets,
-                MAX_EXTERNAL_REFRESH_CAS_ATTEMPTS,
-                "semantic_graph_external_refresh_cas_conflict",
-                allow_inline_vector_linking,
-                local_embedding_model,
-                diagnostics,
-            )
-            .await?;
+        for target in refresh_targets {
+            match target {
+                ExternalRefreshTarget::PinnedView {
+                    source_book,
+                    scope_books,
+                } => {
+                    self.refresh_single_book_semantic_graph_with_cas_retry(
+                        &source_book,
+                        None,
+                        SingleBookGraphScopeMode::PinnedScopeView {
+                            target_scope_books: &scope_books,
+                        },
+                        MAX_EXTERNAL_REFRESH_CAS_ATTEMPTS,
+                        "semantic_graph_external_refresh_cas_conflict",
+                        allow_inline_vector_linking,
+                        local_embedding_model,
+                        None,
+                        diagnostics,
+                    )
+                    .await?;
+                }
+                ExternalRefreshTarget::PersistedTargets { source_book } => {
+                    self.refresh_single_book_semantic_graph_with_cas_retry(
+                        &source_book,
+                        None,
+                        SingleBookGraphScopeMode::PersistedTargets,
+                        MAX_EXTERNAL_REFRESH_CAS_ATTEMPTS,
+                        "semantic_graph_external_refresh_cas_conflict",
+                        allow_inline_vector_linking,
+                        local_embedding_model,
+                        None,
+                        diagnostics,
+                    )
+                    .await?;
+                }
+            }
         }
 
         Ok(())
@@ -3836,16 +4780,35 @@ impl WorldCompilerService {
     /// Uses zero entry-body reads (persisted compiled units + persisted aliases + header stubs),
     /// embeds in micro-batches (`BACKGROUND_UNIT_VECTOR_EMBED_BATCH_SIZE = 4`) while yielding to
     /// foreground queries, verifies cross-book unit-vector readiness before stamping
-    /// `vector_linked_model_profile`, and publishes under graph-level `graph_generation` CAS
-    /// (`expected_graph_generation = Some(snapshot_generation)`) so stale background tasks can
-    /// never overwrite same-revision newer graph generations. Returns `Ok(true)` if vector linking
-    /// published a fresh `CompiledBookGraphState`, or `Ok(false)` when already up to date /
-    /// skipped / aborted stale / CAS conflicted.
+    /// `vector_linked_model_profile`, and publishes under scope-view generation CAS
+    /// (`expected_scope_generation = Some(snapshot_scope_gen)`) so stale background tasks can
+    /// never overwrite same-revision newer graph generations or flip the active-scope pointer.
+    /// Returns `Ok(true)` if vector linking published a fresh scope view, or `Ok(false)` when
+    /// already up to date / skipped / aborted stale / CAS conflicted.
+    #[cfg(test)]
     pub(super) async fn complete_background_semantic_vector_linking_for_book(
         &self,
         book_name: &str,
         scope_books: &[String],
         local_model: LocalEmbeddingModel,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<bool, ApplicationError> {
+        self.complete_background_semantic_vector_linking_for_book_with_epoch(
+            book_name,
+            scope_books,
+            local_model,
+            None,
+            diagnostics,
+        )
+        .await
+    }
+
+    pub(super) async fn complete_background_semantic_vector_linking_for_book_with_epoch(
+        &self,
+        book_name: &str,
+        scope_books: &[String],
+        local_model: LocalEmbeddingModel,
+        expected_model_epoch: Option<u64>,
         diagnostics: &mut Vec<String>,
     ) -> Result<bool, ApplicationError> {
         let book_name = book_name.trim();
@@ -3856,6 +4819,20 @@ impl WorldCompilerService {
         let scope_profile = EmbeddingSourceContext::local_default(local_model)
             .scope("")
             .profile;
+
+        // Fast-path model-ownership guard before any I/O or embedding: if a newer foreground
+        // request has already claimed this book under another model or later epoch, abort.
+        if self.is_background_model_superseded_for_epoch(
+            book_name,
+            &scope_profile,
+            expected_model_epoch,
+        ) {
+            self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
+            diagnostics.push(format!(
+                "semantic_graph_background_superseded_model[{book_name}]: requested_model={scope_profile}"
+            ));
+            return Ok(false);
+        }
         let book_slice = [book_name.to_string()];
 
         let Some(meta) = self
@@ -3867,10 +4844,9 @@ impl WorldCompilerService {
         };
         let snapshot_revision = meta.revision;
 
-        // Require a complete persisted `CompiledBookGraphState` at `snapshot_revision`, and
-        // capture `snapshot_generation` BEFORE any loading/embedding so graph-level CAS protects
-        // against same-revision foreground refreshes.
-        let Some(existing_state) = self
+        // Snapshot-before-read CAS Step A: capture `existing_book_state` BEFORE any
+        // entry/unit/alias/dep loading or embedding.
+        let Some(existing_book_state) = self
             .world_compiler_repository
             .list_book_graph_states(&book_slice)
             .await?
@@ -3879,10 +4855,12 @@ impl WorldCompilerService {
         else {
             return Ok(false);
         };
-        if !existing_state.is_complete() || existing_state.book_revision != snapshot_revision {
+        if !existing_book_state.is_complete()
+            || existing_book_state.book_revision != snapshot_revision
+        {
             return Ok(false);
         }
-        let snapshot_generation = existing_state.graph_generation;
+        let snapshot_book_generation = existing_book_state.graph_generation;
 
         // Do not link against stale/uncompiled IR if the book advanced without recompiling yet.
         let manifests = self
@@ -3907,14 +4885,19 @@ impl WorldCompilerService {
 
         // Foreground `compile_books` / Step 0 is the sole authoritative owner of `scope_books`.
         // - Empty caller `scope_books` (used by background worker / sibling finalization): follow
-        //   the book's own persisted `existing_state.scope_books` filtered to live non-empty books.
-        // - Non-empty caller `scope_books`: verify the requested live scope still matches the
-        //   book's persisted live `existing_state.scope_books`; if foreground already changed the
-        //   book's authoritative scope (e.g., contraction `[A,B,C] -> [A,B]`), abort cleanly so a
-        //   stale background task can never widen or revert `scope_books`.
+        //   the book's own persisted `existing_book_state.scope_books` filtered to live non-empty
+        //   books.
+        // - Non-empty caller `scope_books`: verify its live non-empty canonical scope matches
+        //   `existing_book_state.scope_books` OR an existing complete `CompiledBookScopeView` at
+        //   `snapshot_revision`; otherwise abort with `semantic_graph_background_scope_stale` so
+        //   a stale background task can never widen or revert `scope_books`.
         let has_explicit_scope = scope_books.iter().any(|raw| !raw.trim().is_empty());
         let mut candidate_sibling_set = BTreeSet::<String>::new();
-        for raw in existing_state.scope_books.iter().chain(scope_books.iter()) {
+        for raw in existing_book_state
+            .scope_books
+            .iter()
+            .chain(scope_books.iter())
+        {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && trimmed != book_name {
                 candidate_sibling_set.insert(trimmed.to_string());
@@ -3933,7 +4916,7 @@ impl WorldCompilerService {
             .map(|h| h.book_name.as_str())
             .collect();
 
-        let live_persisted_siblings: Vec<String> = existing_state
+        let live_persisted_siblings: Vec<String> = existing_book_state
             .scope_books
             .iter()
             .map(|s| s.trim())
@@ -3944,51 +4927,107 @@ impl WorldCompilerService {
             .collect();
         let live_persisted_scope = canonical_scope_books(book_name, &live_persisted_siblings);
 
-        if has_explicit_scope {
-            let live_requested_siblings: Vec<String> = scope_books
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| {
-                    !s.is_empty() && *s != book_name && live_non_empty_candidates.contains(*s)
-                })
-                .map(str::to_string)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let live_requested_scope = canonical_scope_books(book_name, &live_requested_siblings);
-            if !existing_state.scope_books.is_empty()
-                && live_requested_scope != live_persisted_scope
-            {
-                diagnostics.push(format!(
-                    "semantic_graph_background_scope_stale[{book_name}]: requested={live_requested_scope:?} persisted={live_persisted_scope:?}"
-                ));
-                return Ok(false);
-            }
+        // Snapshot-before-read CAS Step B: resolve `effective_scope_books` & capture
+        // `existing_scope_view` (`snapshot_scope_gen`) BEFORE reading entries, units, aliases, or
+        // dependencies!
+        let (live_sibling_books, effective_scope_books, effective_scope_hash, existing_scope_view) =
+            if has_explicit_scope {
+                let live_requested_siblings: Vec<String> = scope_books
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| {
+                        !s.is_empty() && *s != book_name && live_non_empty_candidates.contains(*s)
+                    })
+                    .map(str::to_string)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let live_requested_scope =
+                    canonical_scope_books(book_name, &live_requested_siblings);
+                let requested_scope_hash = compute_scope_hash(&live_requested_scope);
+                let requested_scope_view = self
+                    .world_compiler_repository
+                    .list_book_scope_views(&book_slice, &requested_scope_hash)
+                    .await?
+                    .into_iter()
+                    .find(|v| v.book_name == book_name && v.scope_hash == requested_scope_hash);
+
+                let matches_active_book_state = existing_book_state.scope_books.is_empty()
+                    || live_requested_scope == live_persisted_scope;
+                let matches_cached_scope_view = requested_scope_view.as_ref().is_some_and(|v| {
+                    v.is_complete()
+                        && v.book_revision == snapshot_revision
+                        && v.scope_books == live_requested_scope
+                });
+                if !matches_active_book_state && !matches_cached_scope_view {
+                    diagnostics.push(format!(
+                        "semantic_graph_background_scope_stale[{book_name}]: requested={live_requested_scope:?} persisted={live_persisted_scope:?}"
+                    ));
+                    return Ok(false);
+                }
+                (
+                    live_requested_siblings,
+                    live_requested_scope,
+                    requested_scope_hash,
+                    requested_scope_view,
+                )
+            } else {
+                let eff_siblings = if !existing_book_state.scope_books.is_empty() {
+                    live_persisted_siblings.clone()
+                } else {
+                    Vec::new()
+                };
+                let eff_scope = canonical_scope_books(book_name, &eff_siblings);
+                let eff_hash = compute_scope_hash(&eff_scope);
+                let view = self
+                    .world_compiler_repository
+                    .list_book_scope_views(&book_slice, &eff_hash)
+                    .await?
+                    .into_iter()
+                    .find(|v| v.book_name == book_name && v.scope_hash == eff_hash);
+                (eff_siblings, eff_scope, eff_hash, view)
+            };
+
+        let snapshot_scope_gen = existing_scope_view
+            .as_ref()
+            .map(|v| v.graph_generation)
+            .unwrap_or(0);
+        let is_active_scope = !existing_book_state.scope_books.is_empty()
+            && live_persisted_scope == effective_scope_books;
+
+        // Shared intra-book edges (`scope_hash = ''`) are owned exclusively by the active scope
+        // and locked to `world_ir_book_graph_state.vector_linked_model_profile`. An inactive
+        // cached scope running under a different embedding model MUST NOT replace shared
+        // intra-book edges or stamp a mismatched scope view as complete.
+        if !is_active_scope && existing_book_state.vector_linked_model_profile != scope_profile {
+            self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
+            diagnostics.push(format!(
+                "semantic_graph_background_deferred_shared_intra_model[{book_name}]: active_model={} requested_model={scope_profile}",
+                existing_book_state.vector_linked_model_profile
+            ));
+            return Ok(false);
         }
 
-        let live_sibling_books = if !existing_state.scope_books.is_empty() {
-            live_persisted_siblings
-        } else {
-            scope_books
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| {
-                    !s.is_empty() && *s != book_name && live_non_empty_candidates.contains(*s)
-                })
-                .map(str::to_string)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        };
         let live_sibling_set: HashSet<&str> =
             live_sibling_books.iter().map(String::as_str).collect();
         let sibling_headers: Vec<WorldEntryHeader> = raw_candidate_headers
             .into_iter()
             .filter(|h| live_sibling_set.contains(h.book_name.as_str()))
             .collect();
-        let effective_scope_books = canonical_scope_books(book_name, &live_sibling_books);
         let effective_scope_set: HashSet<&str> =
             effective_scope_books.iter().map(String::as_str).collect();
+
+        // Snapshot sibling revisions BEFORE reading sibling IR/aliases or embedding so a
+        // mid-flight sibling mutation can never slip past a brand-new (`gen = 0`) scope view.
+        let mut snapshot_sibling_revisions = BTreeMap::<String, Option<i64>>::new();
+        for sib in &live_sibling_books {
+            let sib_rev = self
+                .world_info_repository
+                .get_world_book_meta(sib)
+                .await?
+                .map(|m| m.revision);
+            snapshot_sibling_revisions.insert(sib.clone(), sib_rev);
+        }
 
         // Load persisted IR + aliases + units across `effective_scope_books` (0 body reads).
         let compiled_entries = self
@@ -4064,20 +5103,19 @@ impl WorldCompilerService {
             sibling_compiled_by_key.insert((rec.book_name.clone(), rec.uid), rec);
         }
         let mut sibling_units_by_book = HashMap::<String, Vec<CompiledUnit>>::new();
-        let mut sibling_first_unit_text = HashMap::<(String, i64), (String, String)>::new();
+        let mut sibling_units_by_key = HashMap::<(String, i64), Vec<CompiledUnit>>::new();
         for unit in sibling_units {
-            let key = (unit.book_name.clone(), unit.uid);
-            match sibling_first_unit_text.get(&key) {
-                Some((best_id, _)) if best_id <= &unit.unit_id => {}
-                _ => {
-                    sibling_first_unit_text
-                        .insert(key, (unit.unit_id.clone(), unit.compact_text.clone()));
-                }
-            }
+            sibling_units_by_key
+                .entry((unit.book_name.clone(), unit.uid))
+                .or_default()
+                .push(unit.clone());
             sibling_units_by_book
                 .entry(unit.book_name.clone())
                 .or_default()
                 .push(unit);
+        }
+        for units in sibling_units_by_key.values_mut() {
+            units.sort_by(|a, b| a.unit_id.cmp(&b.unit_id));
         }
 
         let mut aliases_by_uid = HashMap::<i64, Vec<CompiledEntityAlias>>::new();
@@ -4117,7 +5155,7 @@ impl WorldCompilerService {
                 let canonical = persisted[0].canonical_name.clone();
                 (canonical, deduplicate_and_sort_aliases(persisted))
             } else {
-                let (canonical, extracted) = extract_entry_entity_aliases(&stub);
+                let (canonical, extracted) = extract_entry_entity_aliases(&stub, &bundle.units);
                 (canonical, deduplicate_and_sort_aliases(extracted))
             };
             book_aliases.extend(entry_aliases.iter().cloned());
@@ -4126,8 +5164,8 @@ impl WorldCompilerService {
         book_aliases = deduplicate_and_sort_aliases(book_aliases);
 
         // Compute `expected_graph_fingerprint` over ALL `effective_scope_books` using the exact
-        // same formula as `rebuild_semantic_graphs_for_books`.
-        let mut digest_tuples = Vec::<(&str, i64, &str, &str)>::new();
+        // same formula (including `alias.unit_id`) as `rebuild_semantic_graphs_for_books`.
+        let mut digest_tuples = Vec::<(&str, i64, &str, &str, &str)>::new();
         for header in &headers {
             if header.disabled {
                 continue;
@@ -4136,13 +5174,14 @@ impl WorldCompilerService {
                 .get(&header.uid)
                 .map(String::as_str)
                 .unwrap_or(header.content_sha256.as_str());
-            digest_tuples.push((book_name, header.uid, "", sha));
+            digest_tuples.push((book_name, header.uid, "", "", sha));
         }
         for alias in &book_aliases {
             let sha = sha_by_uid.get(&alias.uid).map(String::as_str).unwrap_or("");
             digest_tuples.push((
                 alias.book_name.as_str(),
                 alias.uid,
+                alias.unit_id.as_str(),
                 alias.alias_norm.as_str(),
                 sha,
             ));
@@ -4155,7 +5194,7 @@ impl WorldCompilerService {
                 .get(&(header.book_name.clone(), header.uid))
                 .map(|r| r.content_sha256.as_str())
                 .unwrap_or(header.content_sha256.as_str());
-            digest_tuples.push((header.book_name.as_str(), header.uid, "", sha));
+            digest_tuples.push((header.book_name.as_str(), header.uid, "", "", sha));
         }
         for alias in &sibling_aliases {
             let sha = sibling_compiled_by_key
@@ -4165,6 +5204,7 @@ impl WorldCompilerService {
             digest_tuples.push((
                 alias.book_name.as_str(),
                 alias.uid,
+                alias.unit_id.as_str(),
                 alias.alias_norm.as_str(),
                 sha,
             ));
@@ -4174,14 +5214,29 @@ impl WorldCompilerService {
         let expected_graph_fingerprint =
             compute_book_graph_fingerprint(snapshot_revision, &live_hashes, &corpus_aliases_digest);
 
-        // Fast-path skip ONLY when complete state, revision, vector profile, fingerprint, and
-        // canonical scope all match `effective_scope_books`!
-        if existing_state.is_complete()
-            && existing_state.book_revision == snapshot_revision
-            && existing_state.vector_linked_model_profile == scope_profile
-            && existing_state.graph_fingerprint == expected_graph_fingerprint
-            && existing_state.scope_books == effective_scope_books
-        {
+        // Fast-path skip when persisted scope view (or `existing_book_state` fallback for legacy
+        // mocks) is already complete for `(snapshot_revision, scope_profile,
+        // expected_graph_fingerprint, effective_scope_books)`.
+        let already_complete = match existing_scope_view.as_ref() {
+            Some(view) => {
+                view.is_complete()
+                    && view.book_revision == snapshot_revision
+                    && view.vector_linked_model_profile == scope_profile
+                    && view.graph_fingerprint == expected_graph_fingerprint
+                    && view.scope_books == effective_scope_books
+                    && existing_book_state.is_complete()
+                    && existing_book_state.book_revision == snapshot_revision
+                    && existing_book_state.vector_linked_model_profile == scope_profile
+            }
+            None => {
+                existing_book_state.is_complete()
+                    && existing_book_state.book_revision == snapshot_revision
+                    && existing_book_state.vector_linked_model_profile == scope_profile
+                    && existing_book_state.graph_fingerprint == expected_graph_fingerprint
+                    && existing_book_state.scope_books == effective_scope_books
+            }
+        };
+        if already_complete {
             return Ok(false);
         }
 
@@ -4202,7 +5257,7 @@ impl WorldCompilerService {
 
         let existing_edges = self
             .world_compiler_repository
-            .list_compiled_dependencies(&book_slice)
+            .list_compiled_dependencies_in_scope(&book_slice, &effective_scope_hash)
             .await?;
 
         let mut all_aliases = book_aliases.clone();
@@ -4236,83 +5291,57 @@ impl WorldCompilerService {
         let vector_link_mentions: Vec<(String, i64, CandidateDependencyMention)> =
             unresolved_mentions
                 .into_iter()
-                .filter(|(_, _, m)| !is_opaque_code_identifier(&m.mention_raw))
+                .filter(|(_, _, m)| {
+                    !is_opaque_code_identifier(&m.mention_raw)
+                        && !is_mention_suppressed_for_vector_linking(m)
+                })
                 .collect();
 
         if !vector_link_mentions.is_empty() {
-            let mut targets_by_key = BTreeMap::<(String, i64), SemanticLinkTarget>::new();
+            let mut targets_by_key = BTreeMap::<(String, i64, String), SemanticLinkTarget>::new();
             for (entry, bundle, canonical, entry_aliases) in &prepared_entries {
-                let alias_raws: Vec<String> =
-                    entry_aliases.iter().map(|a| a.alias_raw.clone()).collect();
-                let first_unit_text = bundle
-                    .units
-                    .first()
-                    .map(|u| u.compact_text.as_str())
-                    .unwrap_or("");
-                let descriptor = build_semantic_link_target_descriptor(
+                push_semantic_link_targets_for_entry(
+                    &mut targets_by_key,
+                    book_name,
+                    entry.uid,
                     canonical,
-                    &alias_raws,
+                    entry_aliases,
                     &bundle.entry.core_card,
-                    first_unit_text,
+                    &bundle.units,
                 );
-                if !descriptor.is_empty() {
-                    targets_by_key.insert(
-                        (book_name.to_string(), entry.uid),
-                        SemanticLinkTarget {
-                            book_name: book_name.to_string(),
-                            uid: entry.uid,
-                            descriptor,
-                        },
-                    );
-                }
             }
 
             let mut sibling_aliases_by_key =
-                BTreeMap::<(String, i64), (String, Vec<String>)>::new();
+                BTreeMap::<(String, i64), (String, Vec<CompiledEntityAlias>)>::new();
             for alias in &sibling_aliases {
                 let slot = sibling_aliases_by_key
                     .entry((alias.book_name.clone(), alias.uid))
                     .or_insert_with(|| (alias.canonical_name.clone(), Vec::new()));
-                if !slot.1.contains(&alias.alias_raw) {
-                    slot.1.push(alias.alias_raw.clone());
-                }
+                slot.1.push(alias.clone());
             }
-            for ((t_book, t_uid), (canonical, alias_raws)) in sibling_aliases_by_key {
+            for ((t_book, t_uid), (canonical, entry_aliases)) in sibling_aliases_by_key {
                 let key = (t_book.clone(), t_uid);
                 let core_card = sibling_compiled_by_key
                     .get(&key)
                     .map(|r| r.core_card.as_str())
                     .unwrap_or("");
-                let first_unit_text = sibling_first_unit_text
+                let units = sibling_units_by_key
                     .get(&key)
-                    .map(|(_, text)| text.as_str())
-                    .unwrap_or("");
-                let descriptor = build_semantic_link_target_descriptor(
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                push_semantic_link_targets_for_entry(
+                    &mut targets_by_key,
+                    &t_book,
+                    t_uid,
                     &canonical,
-                    &alias_raws,
+                    &entry_aliases,
                     core_card,
-                    first_unit_text,
+                    units,
                 );
-                if !descriptor.is_empty() {
-                    targets_by_key.insert(
-                        (t_book.clone(), t_uid),
-                        SemanticLinkTarget {
-                            book_name: t_book,
-                            uid: t_uid,
-                            descriptor,
-                        },
-                    );
-                }
             }
 
             let unique_targets: Vec<SemanticLinkTarget> = targets_by_key.into_values().collect();
-            let has_cross_entry_pair = vector_link_mentions.iter().any(|(sb, su, _)| {
-                unique_targets
-                    .iter()
-                    .any(|t| &t.book_name != sb || t.uid != *su)
-            });
-
-            if has_cross_entry_pair {
+            if has_linkable_vector_target_pair(&vector_link_mentions, &unique_targets) {
                 let (vector_edges, succeeded) = self
                     .link_unresolved_mentions_via_vectors_with_mode(
                         &unique_targets,
@@ -4333,7 +5362,8 @@ impl WorldCompilerService {
             }
         }
 
-        // Re-verify revision freshness right before publishing to avoid stale overwrites.
+        // Re-verify own book revision AND sibling revisions right before publishing so stale
+        // cross-book edges can never overwrite or race past a brand-new (`gen = 0`) scope view.
         if !self
             .verify_background_book_revision_fresh(
                 book_name,
@@ -4344,6 +5374,20 @@ impl WorldCompilerService {
             .await?
         {
             return Ok(false);
+        }
+        for (sib, snap_rev) in &snapshot_sibling_revisions {
+            let live_sib_rev = self
+                .world_info_repository
+                .get_world_book_meta(sib)
+                .await?
+                .map(|m| m.revision);
+            if live_sib_rev != *snap_rev {
+                self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
+                diagnostics.push(format!(
+                    "semantic_graph_background_cas_conflict[{book_name}]: sibling `{sib}` revision changed concurrently (expected {snap_rev:?}, current {live_sib_rev:?})"
+                ));
+                return Ok(false);
+            }
         }
 
         // Cross-book unit-vector readiness check: only stamp `vector_linked_model_profile` once
@@ -4391,31 +5435,140 @@ impl WorldCompilerService {
             String::new()
         };
 
-        let book_edges = deduplicate_and_sort_edges(
+        let (intra_edges, cross_edges) = split_book_edges_intra_cross(
+            book_name,
             resolved_edges
                 .into_iter()
                 .filter(|e| e.source_book == book_name)
                 .collect(),
         );
-        let graph_state = CompiledBookGraphState {
+
+        // Linearize the final ownership check + live DB re-check + transactional publish under
+        // this book's async publish lock (never a `std::sync::Mutex` across `.await`):
+        // - If a concurrent foreground model reclaim (`claim_foreground_embedding_model_for_books`)
+        //   acquired the lock first, we observe the newer owner/epoch here and abort with 0 writes;
+        // - If we acquired the lock first, foreground waits until our commit finishes before
+        //   reading SQLite, so it never mistakes a newly committed M2 graph for warm M1.
+        let publish_lock = self.book_publish_lock(book_name);
+        let _publish_guard = publish_lock.lock().await;
+
+        if self.is_background_model_superseded_for_epoch(
+            book_name,
+            &scope_profile,
+            expected_model_epoch,
+        ) {
+            self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
+            diagnostics.push(format!(
+                "semantic_graph_background_superseded_model[{book_name}]: requested_model={scope_profile}"
+            ));
+            return Ok(false);
+        }
+        let Some(live_book_state) = self
+            .world_compiler_repository
+            .list_book_graph_states(&book_slice)
+            .await?
+            .into_iter()
+            .find(|s| s.book_name == book_name)
+        else {
+            return Ok(false);
+        };
+        if live_book_state.book_revision != snapshot_revision {
+            return Ok(false);
+        }
+
+        let completed_at_ms = now_epoch_ms();
+        let mut active_book_state_opt: Option<CompiledBookGraphState> = None;
+        if is_active_scope {
+            if live_book_state.graph_generation != snapshot_book_generation {
+                if live_book_state.scope_books == effective_scope_books {
+                    self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
+                    diagnostics.push(format!(
+                        "semantic_graph_background_cas_conflict[{book_name}]: active book_graph_state advanced (expected gen {snapshot_book_generation}, current {})",
+                        live_book_state.graph_generation
+                    ));
+                    return Ok(false);
+                }
+            } else if live_book_state.scope_books == effective_scope_books {
+                let intra_already_linked =
+                    live_book_state.vector_linked_model_profile == scope_profile;
+                let active_vector_profile = if intra_already_linked {
+                    scope_profile.clone()
+                } else {
+                    persisted_vector_profile.clone()
+                };
+                active_book_state_opt = Some(CompiledBookGraphState {
+                    book_name: book_name.to_string(),
+                    book_revision: snapshot_revision,
+                    graph_generation: 0,
+                    graph_fingerprint: expected_graph_fingerprint.clone(),
+                    scope_books: effective_scope_books.clone(),
+                    vector_linked_model_profile: active_vector_profile,
+                    completed_at_ms,
+                });
+            }
+        }
+
+        let (intra_opt, expected_book_graph_generation) = if active_book_state_opt.is_some() {
+            let intra = if live_book_state.vector_linked_model_profile == scope_profile {
+                None
+            } else {
+                Some(intra_edges)
+            };
+            (intra, Some(snapshot_book_generation))
+        } else {
+            // Inactive cached scope (either initially inactive or superseded by a foreground
+            // scope switch during embedding): NEVER overwrite shared intra-book edges, and defer
+            // completely if the shared intra-book graph belongs to another embedding model.
+            if live_book_state.vector_linked_model_profile != scope_profile {
+                self.invalidate_unit_vector_sync_cache(book_name, &scope_profile);
+                diagnostics.push(format!(
+                    "semantic_graph_background_deferred_shared_intra_model[{book_name}]: active_model={} requested_model={scope_profile}",
+                    live_book_state.vector_linked_model_profile
+                ));
+                return Ok(false);
+            }
+            // Guard `live_book_state.graph_generation` inside the SQLite write transaction so a
+            // concurrent active-model switch cannot land between our pre-check and this publish.
+            (None, Some(live_book_state.graph_generation))
+        };
+
+        let expected_active_scope_books = active_book_state_opt
+            .as_ref()
+            .map(|_| effective_scope_books.clone());
+        let expected_sibling_revisions: Vec<(String, Option<i64>)> = snapshot_sibling_revisions
+            .iter()
+            .map(|(sib, rev)| (sib.clone(), *rev))
+            .collect();
+        let cas = ScopedSemanticGraphCas {
+            expected_book_revision: Some(snapshot_revision),
+            expected_scope_generation: Some(snapshot_scope_gen),
+            expected_book_graph_generation,
+            expected_active_scope_books,
+            expected_sibling_revisions,
+        };
+
+        let next_scope_view = CompiledBookScopeView {
             book_name: book_name.to_string(),
+            scope_hash: effective_scope_hash,
             book_revision: snapshot_revision,
             graph_generation: 0,
             graph_fingerprint: expected_graph_fingerprint,
             scope_books: effective_scope_books,
             vector_linked_model_profile: persisted_vector_profile,
-            completed_at_ms: now_epoch_ms(),
+            completed_at_ms,
+            last_used_at_ms: completed_at_ms,
         };
 
         match self
             .world_compiler_repository
-            .replace_book_semantic_graph_with_state(
+            .replace_book_scoped_semantic_graph(
                 book_name,
-                Some(snapshot_revision),
-                Some(snapshot_generation),
-                book_aliases,
-                book_edges,
-                graph_state,
+                &cas,
+                None,
+                intra_opt,
+                cross_edges,
+                next_scope_view,
+                active_book_state_opt,
             )
             .await
         {
@@ -4451,7 +5604,11 @@ impl WorldCompilerService {
         let Some(embedding_service) = self.embedding_service() else {
             return (Vec::new(), false);
         };
-        if targets.is_empty() || unresolved_mentions.is_empty() {
+        let active_mentions: Vec<&(String, i64, CandidateDependencyMention)> = unresolved_mentions
+            .iter()
+            .filter(|(_, _, mention)| !is_mention_suppressed_for_vector_linking(mention))
+            .collect();
+        if targets.is_empty() || active_mentions.is_empty() {
             return (Vec::new(), true);
         }
 
@@ -4515,8 +5672,8 @@ impl WorldCompilerService {
         // Deduplicate mention query strings before embedding to avoid redundant local inference.
         let mut unique_queries = Vec::<String>::new();
         let mut query_idx_by_text = HashMap::<String, usize>::new();
-        let mut mention_query_indices = Vec::<usize>::with_capacity(unresolved_mentions.len());
-        for (_, _, mention) in unresolved_mentions {
+        let mut mention_query_indices = Vec::<usize>::with_capacity(active_mentions.len());
+        for (_, _, mention) in &active_mentions {
             let query = build_unresolved_mention_query(mention);
             let idx = if let Some(&existing) = query_idx_by_text.get(&query) {
                 existing
@@ -4579,9 +5736,17 @@ impl WorldCompilerService {
             }
         }
 
+        #[derive(Default)]
+        struct EntryVectorScore<'a> {
+            best_overall_sim: f32,
+            entry_level_sim: f32,
+            best_unit: Option<(&'a str, f32)>,
+            runner_up_unit_sim: f32,
+        }
+
         let mut edges = Vec::<CompiledDependencyEdge>::new();
         for ((source_book, source_uid, mention), query_idx) in
-            unresolved_mentions.iter().zip(mention_query_indices)
+            active_mentions.iter().zip(mention_query_indices)
         {
             let Some(mention_vec) = query_vectors.get(query_idx) else {
                 continue;
@@ -4589,38 +5754,110 @@ impl WorldCompilerService {
 
             // Same-book lexical scope precedence: prefer a semantic vector match inside
             // `source_book` first so homonyms in unrelated sibling books never collapse the margin.
+            // Aggregates per target entry `(book_name, uid)` so an entry's own entry-level target
+            // (`unit_id == ""`) never collapses the confidence margin of its own winning unit,
+            // while selecting exact `target_unit_id` whenever a specific unit clearly wins!
             let find_best_in_scope =
-                |same_book_only: bool| -> Option<(&SemanticLinkTarget, f32, f32)> {
-                    let mut best_target: Option<&SemanticLinkTarget> = None;
-                    let mut best_sim = 0.0_f32;
-                    let mut runner_up_sim = 0.0_f32;
+                |same_book_only: bool| -> Option<(&str, i64, String, f32, f32)> {
+                    let mut per_entry = HashMap::<(&str, i64), EntryVectorScore<'_>>::new();
 
                     for (target, target_vec) in targets.iter().zip(target_vectors.iter()) {
-                        if target.book_name == *source_book && target.uid == *source_uid {
-                            continue;
-                        }
                         if same_book_only && target.book_name != *source_book {
                             continue;
                         }
                         if !same_book_only && target.book_name == *source_book {
                             continue;
                         }
+                        let is_same_entry =
+                            target.book_name == *source_book && target.uid == *source_uid;
+                        if is_same_entry
+                            && (mention.source_unit_id.is_empty()
+                                || target.unit_id.is_empty()
+                                || target.unit_id == mention.source_unit_id)
+                        {
+                            continue;
+                        }
+
                         let sim = dot_product_cosine(mention_vec, target_vec);
-                        if sim > best_sim {
-                            runner_up_sim = best_sim;
-                            best_sim = sim;
-                            best_target = Some(target);
-                        } else if sim > runner_up_sim {
-                            runner_up_sim = sim;
+                        let score = per_entry
+                            .entry((target.book_name.as_str(), target.uid))
+                            .or_default();
+                        if sim > score.best_overall_sim {
+                            score.best_overall_sim = sim;
+                        }
+                        if target.unit_id.is_empty() {
+                            if sim > score.entry_level_sim {
+                                score.entry_level_sim = sim;
+                            }
+                        } else {
+                            match score.best_unit {
+                                Some((_, best_u_sim)) if sim > best_u_sim => {
+                                    score.runner_up_unit_sim = best_u_sim;
+                                    score.best_unit = Some((target.unit_id.as_str(), sim));
+                                }
+                                Some(_) if sim > score.runner_up_unit_sim => {
+                                    score.runner_up_unit_sim = sim;
+                                }
+                                None => {
+                                    score.best_unit = Some((target.unit_id.as_str(), sim));
+                                }
+                                _ => {}
+                            }
                         }
                     }
 
-                    best_target
-                        .filter(|_| best_sim >= DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE)
-                        .map(|target| (target, best_sim, runner_up_sim))
+                    let mut best_entry: Option<((&str, i64), EntryVectorScore<'_>)> = None;
+                    let mut runner_up_entry_sim = 0.0_f32;
+                    for (entry_key, score) in per_entry {
+                        let beats_best = best_entry.as_ref().is_none_or(|(best_k, best_s)| {
+                            score.best_overall_sim > best_s.best_overall_sim
+                                || ((score.best_overall_sim - best_s.best_overall_sim).abs()
+                                    <= 1e-6
+                                    && entry_key < *best_k)
+                        });
+                        if beats_best {
+                            if let Some((_, prev_best)) = best_entry.replace((entry_key, score))
+                                && prev_best.best_overall_sim > runner_up_entry_sim
+                            {
+                                runner_up_entry_sim = prev_best.best_overall_sim;
+                            }
+                        } else if score.best_overall_sim > runner_up_entry_sim {
+                            runner_up_entry_sim = score.best_overall_sim;
+                        }
+                    }
+
+                    let ((t_book, t_uid), best_score) = best_entry?;
+                    if best_score.best_overall_sim < DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE {
+                        return None;
+                    }
+
+                    let is_same_entry = t_book == *source_book && t_uid == *source_uid;
+                    let (target_unit_id, effective_runner_up) = if is_same_entry {
+                        let (u_id, _) = best_score.best_unit?;
+                        (
+                            u_id.to_string(),
+                            runner_up_entry_sim.max(best_score.runner_up_unit_sim),
+                        )
+                    } else if let Some((u_id, u_sim)) = best_score.best_unit
+                        && u_sim + 1e-6 >= best_score.entry_level_sim
+                        && (u_sim - best_score.runner_up_unit_sim)
+                            >= SEMANTIC_LINK_HIGH_CONF_MIN_MARGIN
+                    {
+                        (u_id.to_string(), runner_up_entry_sim)
+                    } else {
+                        (String::new(), runner_up_entry_sim)
+                    };
+
+                    Some((
+                        t_book,
+                        t_uid,
+                        target_unit_id,
+                        best_score.best_overall_sim,
+                        effective_runner_up,
+                    ))
                 };
 
-            let Some((target, best_sim, runner_up_sim)) =
+            let Some((target_book, target_uid, target_unit_id, best_sim, runner_up_sim)) =
                 find_best_in_scope(true).or_else(|| find_best_in_scope(false))
             else {
                 continue;
@@ -4641,10 +5878,14 @@ impl WorldCompilerService {
                     source_book: source_book.clone(),
                     source_uid: *source_uid,
                     source_unit_id: mention.source_unit_id.clone(),
-                    target_book: target.book_name.clone(),
-                    target_uid: target.uid,
+                    target_book: target_book.to_string(),
+                    target_uid,
+                    target_unit_id,
                     relation: mention.relation,
+                    polarity: mention.polarity,
                     confidence,
+                    activation_confidence: mention.activation_confidence,
+                    activation_condition: mention.activation_condition.clone(),
                     resolution_source: EdgeResolutionSource::SemanticVector,
                     matched_mention: mention.mention_raw.clone(),
                 });
@@ -5443,8 +6684,13 @@ fn merge_llm_enrichment(
                 continue;
             }
             let relation = DependencyRelation::parse_str(&raw_dep.relation);
-            let source_unit_id = if allowed_batch_unit_ids.contains(raw_dep.unit_id.trim()) {
-                raw_dep.unit_id.trim().to_string()
+            let raw_source_unit = if !raw_dep.source_unit_id.trim().is_empty() {
+                raw_dep.source_unit_id.trim()
+            } else {
+                raw_dep.unit_id.trim()
+            };
+            let source_unit_id = if allowed_batch_unit_ids.contains(raw_source_unit) {
+                raw_source_unit.to_string()
             } else {
                 default_unit_id.clone()
             };
@@ -5455,6 +6701,10 @@ fn merge_llm_enrichment(
                     relation,
                     confidence,
                     source_unit_id,
+                    target_unit_id: raw_dep.target_unit_id.trim().to_string(),
+                    polarity: raw_dep.polarity,
+                    activation_confidence: raw_dep.activation_confidence,
+                    activation_condition: raw_dep.activation_condition,
                 });
             added_deps += 1;
         }
@@ -5638,6 +6888,171 @@ fn is_valid_llm_entity_alias(raw: &str, norm: &str, book_name: &str) -> bool {
         && classify_key(norm, 0, 0) == KeyQuality::Specific
 }
 
+fn is_mention_suppressed_for_vector_linking(mention: &CandidateDependencyMention) -> bool {
+    matches!(
+        mention.polarity,
+        DependencyPolarity::Negated | DependencyPolarity::DeprecatedOrSuperseded
+    ) || matches!(mention.relation, DependencyRelation::Supersedes)
+}
+
+fn llm_extracted_dependency_from_edge(edge: &CompiledDependencyEdge) -> LlmExtractedDependency {
+    LlmExtractedDependency {
+        target_raw: edge.matched_mention.clone(),
+        relation: edge.relation,
+        confidence: edge.confidence,
+        source_unit_id: edge.source_unit_id.clone(),
+        target_unit_id: edge.target_unit_id.clone(),
+        polarity: Some(edge.polarity.as_str().to_string()),
+        activation_confidence: Some(edge.activation_confidence),
+        activation_condition: (!edge.activation_condition.is_empty())
+            .then(|| edge.activation_condition.clone()),
+    }
+}
+
+fn resolve_llm_dependency_semantics(
+    dep: &LlmExtractedDependency,
+) -> (DependencyPolarity, f32, String) {
+    let polarity = dep
+        .polarity
+        .as_deref()
+        .and_then(DependencyPolarity::try_parse_str)
+        .unwrap_or(DependencyPolarity::Positive);
+    let default_activation_confidence = match polarity {
+        DependencyPolarity::Positive => 0.92,
+        DependencyPolarity::Negated | DependencyPolarity::DeprecatedOrSuperseded => 0.05,
+        DependencyPolarity::Uncertain => 0.58,
+    };
+    let activation_confidence = match dep.activation_confidence {
+        Some(c) if c.is_finite() => c.clamp(0.0, 1.0),
+        _ => default_activation_confidence,
+    };
+    let activation_condition = dep
+        .activation_condition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars_utf8(s, LLM_ACTIVATION_CONDITION_MAX_CHARS).to_string())
+        .unwrap_or_default();
+    (polarity, activation_confidence, activation_condition)
+}
+
+fn push_semantic_link_targets_for_entry(
+    targets: &mut BTreeMap<(String, i64, String), SemanticLinkTarget>,
+    book_name: &str,
+    uid: i64,
+    canonical_name: &str,
+    aliases: &[CompiledEntityAlias],
+    core_card: &str,
+    units: &[CompiledUnit],
+) {
+    let mut entry_alias_raws = Vec::<String>::new();
+    let mut all_alias_raws = Vec::<String>::new();
+    let mut unit_aliases_by_id = BTreeMap::<String, Vec<String>>::new();
+    for alias in aliases {
+        if !all_alias_raws.contains(&alias.alias_raw) {
+            all_alias_raws.push(alias.alias_raw.clone());
+        }
+        let unit_id = alias.unit_id.trim();
+        if unit_id.is_empty() {
+            if !entry_alias_raws.contains(&alias.alias_raw) {
+                entry_alias_raws.push(alias.alias_raw.clone());
+            }
+        } else {
+            let slot = unit_aliases_by_id.entry(unit_id.to_string()).or_default();
+            if !slot.contains(&alias.alias_raw) {
+                slot.push(alias.alias_raw.clone());
+            }
+        }
+    }
+
+    let first_unit_text = units.first().map(|u| u.compact_text.as_str()).unwrap_or("");
+    let entry_raws = if entry_alias_raws.is_empty() {
+        &all_alias_raws
+    } else {
+        &entry_alias_raws
+    };
+    let entry_descriptor = build_semantic_link_target_descriptor(
+        canonical_name,
+        entry_raws,
+        core_card,
+        first_unit_text,
+    );
+    if !entry_descriptor.is_empty() {
+        targets.insert(
+            (book_name.to_string(), uid, String::new()),
+            SemanticLinkTarget {
+                book_name: book_name.to_string(),
+                uid,
+                unit_id: String::new(),
+                descriptor: entry_descriptor,
+            },
+        );
+    }
+
+    // For multi-unit entries (`units.len() > 1`, or persisted warm siblings carrying unit-scoped
+    // aliases), emit unit-specific targets so vector semantic linking can resolve exact
+    // `target_unit_id` when a specific unit clearly wins!
+    if !unit_aliases_by_id.is_empty() && (units.len() > 1 || units.is_empty()) {
+        let unit_by_id: HashMap<&str, &CompiledUnit> =
+            units.iter().map(|u| (u.unit_id.as_str(), u)).collect();
+        for (unit_id, unit_raws) in unit_aliases_by_id {
+            let unit_opt = unit_by_id.get(unit_id.as_str()).copied();
+            let unit_title = unit_opt
+                .map(|u| u.title.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(canonical_name);
+            let unit_text = unit_opt.map(|u| u.compact_text.as_str()).unwrap_or("");
+            let descriptor =
+                build_semantic_link_target_descriptor(unit_title, &unit_raws, unit_text, core_card);
+            if !descriptor.is_empty() {
+                targets.insert(
+                    (book_name.to_string(), uid, unit_id.clone()),
+                    SemanticLinkTarget {
+                        book_name: book_name.to_string(),
+                        uid,
+                        unit_id,
+                        descriptor,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn has_linkable_vector_target_pair(
+    mentions: &[(String, i64, CandidateDependencyMention)],
+    targets: &[SemanticLinkTarget],
+) -> bool {
+    mentions.iter().any(|(sb, su, m)| {
+        targets.iter().any(|t| {
+            (&t.book_name != sb || t.uid != *su)
+                || (!m.source_unit_id.is_empty()
+                    && !t.unit_id.is_empty()
+                    && t.unit_id != m.source_unit_id)
+        })
+    })
+}
+
+fn split_book_edges_intra_cross(
+    book_name: &str,
+    edges: Vec<CompiledDependencyEdge>,
+) -> (Vec<CompiledDependencyEdge>, Vec<CompiledDependencyEdge>) {
+    let deduped = deduplicate_and_sort_edges(edges);
+    let mut intra = Vec::new();
+    let mut cross = Vec::new();
+    for edge in deduped {
+        if edge.source_book != book_name {
+            continue;
+        }
+        if edge.target_book == book_name {
+            intra.push(edge);
+        } else {
+            cross.push(edge);
+        }
+    }
+    (intra, cross)
+}
+
 fn merge_llm_entity_aliases(
     entry: &WorldEntry,
     canonical_name: &str,
@@ -5658,6 +7073,7 @@ fn merge_llm_entity_aliases(
             aliases.push(CompiledEntityAlias {
                 book_name: entry.book_name.clone(),
                 uid: entry.uid,
+                unit_id: String::new(),
                 canonical_name: canonical_name.to_string(),
                 alias_raw: cleaned.to_string(),
                 alias_norm: norm,
@@ -5671,64 +7087,118 @@ fn resolve_llm_dependencies_against_aliases(
     sources: &[(&str, i64, &[LlmExtractedDependency])],
     all_aliases: &[CompiledEntityAlias],
 ) -> Vec<CompiledDependencyEdge> {
-    let mut exact_index = HashMap::<String, BTreeMap<(String, i64), ()>>::new();
-    let mut fuzzy_targets_map = BTreeMap::<(String, i64), Vec<String>>::new();
-    let mut self_aliases_by_entry = HashMap::<(String, i64), HashSet<String>>::new();
+    let mut exact_index = HashMap::<String, BTreeMap<(String, i64), Vec<String>>>::new();
+    let mut fuzzy_targets_map = BTreeMap::<(String, i64), Vec<(String, String)>>::new();
+    let mut self_entry_aliases = HashMap::<(String, i64), HashSet<String>>::new();
+    let mut self_unit_aliases = HashMap::<(String, i64, String), HashSet<String>>::new();
 
     for alias in all_aliases {
         if alias.book_name.is_empty() || alias.alias_norm.is_empty() {
             continue;
         }
         let target_key = (alias.book_name.clone(), alias.uid);
-        self_aliases_by_entry
-            .entry(target_key.clone())
-            .or_default()
-            .insert(alias.alias_norm.clone());
-        exact_index
+        let unit_id = alias.unit_id.trim();
+        if unit_id.is_empty() {
+            self_entry_aliases
+                .entry(target_key.clone())
+                .or_default()
+                .insert(alias.alias_norm.clone());
+        } else {
+            self_unit_aliases
+                .entry((alias.book_name.clone(), alias.uid, unit_id.to_string()))
+                .or_default()
+                .insert(alias.alias_norm.clone());
+        }
+        let unit_list = exact_index
             .entry(alias.alias_norm.clone())
             .or_default()
-            .insert(target_key.clone(), ());
+            .entry(target_key.clone())
+            .or_default();
+        if !unit_id.is_empty() && !unit_list.iter().any(|u| u == unit_id) {
+            unit_list.push(unit_id.to_string());
+        }
         if alias.alias_norm.chars().filter(|&c| is_cjk_char(c)).count() >= 2 {
             let list = fuzzy_targets_map.entry(target_key).or_default();
-            if !list.contains(&alias.alias_norm) {
-                list.push(alias.alias_norm.clone());
+            let pair = (unit_id.to_string(), alias.alias_norm.clone());
+            if !list.contains(&pair) {
+                list.push(pair);
             }
         }
     }
 
-    let fuzzy_targets: Vec<((String, i64), Vec<String>)> = fuzzy_targets_map.into_iter().collect();
+    type LlmFuzzyTargetEntry = ((String, i64), Vec<(String, String)>);
+    let fuzzy_targets: Vec<LlmFuzzyTargetEntry> = fuzzy_targets_map.into_iter().collect();
     let mut out = Vec::<CompiledDependencyEdge>::new();
 
     for &(source_book, source_uid, deps) in sources {
-        let self_aliases = self_aliases_by_entry.get(&(source_book.to_string(), source_uid));
+        let source_key = (source_book.to_string(), source_uid);
+        let entry_self_norms = self_entry_aliases.get(&source_key);
+
         for dep in deps {
             let target_norm = normalize_entity_token(&dep.target_raw);
-            if target_norm.is_empty() || self_aliases.is_some_and(|set| set.contains(&target_norm))
-            {
+            if target_norm.is_empty() {
                 continue;
             }
+            let (polarity, activation_confidence, activation_condition) =
+                resolve_llm_dependency_semantics(dep);
+            let explicit_target_unit = dep.target_unit_id.trim();
 
             if let Some(target_map) = exact_index.get(&target_norm) {
-                let non_self: Vec<&(String, i64)> = target_map
-                    .keys()
-                    .filter(|(tb, tu)| !(tb == source_book && *tu == source_uid))
-                    .collect();
-                if !non_self.is_empty() {
-                    let conf = if non_self.len() == 1 {
+                let mut resolved_targets = Vec::<(&str, i64, String)>::new();
+                for ((tb, tu), unit_ids) in target_map {
+                    let is_same_entry = tb == source_book && *tu == source_uid;
+                    if is_same_entry {
+                        if dep.source_unit_id.is_empty() {
+                            continue;
+                        }
+                        if !explicit_target_unit.is_empty()
+                            && explicit_target_unit != dep.source_unit_id
+                        {
+                            resolved_targets.push((
+                                tb.as_str(),
+                                *tu,
+                                explicit_target_unit.to_string(),
+                            ));
+                        } else {
+                            let other_units: Vec<&String> = unit_ids
+                                .iter()
+                                .filter(|u| u.as_str() != dep.source_unit_id)
+                                .collect();
+                            for u_id in other_units {
+                                resolved_targets.push((tb.as_str(), *tu, u_id.clone()));
+                            }
+                        }
+                    } else {
+                        let resolved_unit = if !explicit_target_unit.is_empty() {
+                            explicit_target_unit.to_string()
+                        } else if unit_ids.len() == 1 {
+                            unit_ids[0].clone()
+                        } else {
+                            String::new()
+                        };
+                        resolved_targets.push((tb.as_str(), *tu, resolved_unit));
+                    }
+                }
+                if !resolved_targets.is_empty() {
+                    let conf = if resolved_targets.len() == 1 {
                         dep.confidence
                     } else {
                         dep.confidence
                             .min(DEPENDENCY_CLOSURE_HIGH_CONFIDENCE - 0.01)
                     };
-                    for (target_book, target_uid) in non_self {
+                    for (target_book, target_uid, target_unit_id) in resolved_targets {
                         out.push(CompiledDependencyEdge {
                             source_book: source_book.to_string(),
                             source_uid,
                             source_unit_id: dep.source_unit_id.clone(),
-                            target_book: target_book.clone(),
-                            target_uid: *target_uid,
+                            target_book: target_book.to_string(),
+                            target_uid,
+                            target_unit_id,
                             relation: dep.relation,
+                            polarity,
                             confidence: conf,
+                            activation_confidence,
+                            activation_condition: activation_condition.clone(),
                             resolution_source: EdgeResolutionSource::LlmCompiled,
                             matched_mention: dep.target_raw.clone(),
                         });
@@ -5737,27 +7207,73 @@ fn resolve_llm_dependencies_against_aliases(
                 }
             }
 
+            let is_self_alias = entry_self_norms.is_some_and(|set| set.contains(&target_norm))
+                || (!dep.source_unit_id.is_empty()
+                    && self_unit_aliases
+                        .get(&(
+                            source_book.to_string(),
+                            source_uid,
+                            dep.source_unit_id.clone(),
+                        ))
+                        .is_some_and(|set| set.contains(&target_norm)));
+            if is_self_alias {
+                continue;
+            }
+
             if target_norm.chars().filter(|&c| is_cjk_char(c)).count() >= 2 {
                 let mut top1_score = 0.0_f32;
-                let mut top1_target: Option<&(String, i64)> = None;
+                let mut top1_target: Option<(&(String, i64), String)> = None;
                 let mut top2_score = 0.0_f32;
-                for (target_key, alias_norms) in &fuzzy_targets {
-                    if target_key.0 == source_book && target_key.1 == source_uid {
+                for (target_key, unit_alias_pairs) in &fuzzy_targets {
+                    let is_same_entry = target_key.0 == source_book && target_key.1 == source_uid;
+                    if is_same_entry && dep.source_unit_id.is_empty() {
                         continue;
                     }
                     let mut best = 0.0_f32;
-                    for candidate_norm in alias_norms {
-                        best = best.max(cjk_variant_similarity(&target_norm, candidate_norm));
+                    let mut winning_units = Vec::<String>::new();
+                    for (u_id, candidate_norm) in unit_alias_pairs {
+                        if is_same_entry && (u_id.is_empty() || u_id == &dep.source_unit_id) {
+                            continue;
+                        }
+                        let score = cjk_variant_similarity(&target_norm, candidate_norm);
+                        if score > best + 1e-5 {
+                            best = score;
+                            winning_units.clear();
+                            if !u_id.is_empty() {
+                                winning_units.push(u_id.clone());
+                            }
+                        } else if score > 0.0
+                            && (score - best).abs() <= 1e-5
+                            && !u_id.is_empty()
+                            && !winning_units.contains(u_id)
+                        {
+                            winning_units.push(u_id.clone());
+                        }
+                    }
+                    if best <= 0.0 {
+                        continue;
+                    }
+                    let resolved_unit = if !explicit_target_unit.is_empty()
+                        && (!is_same_entry || explicit_target_unit != dep.source_unit_id)
+                    {
+                        explicit_target_unit.to_string()
+                    } else if winning_units.len() == 1 {
+                        winning_units[0].clone()
+                    } else {
+                        String::new()
+                    };
+                    if is_same_entry && resolved_unit.is_empty() {
+                        continue;
                     }
                     if best > top1_score {
                         top2_score = top1_score;
                         top1_score = best;
-                        top1_target = Some(target_key);
+                        top1_target = Some((target_key, resolved_unit));
                     } else if best > top2_score {
                         top2_score = best;
                     }
                 }
-                if let Some((target_book, target_uid)) = top1_target
+                if let Some(((target_book, target_uid), target_unit_id)) = top1_target
                     && top1_score >= LLM_FUZZY_MATCH_MIN_SCORE
                     && (top1_score - top2_score) >= LLM_FUZZY_MATCH_MIN_MARGIN
                 {
@@ -5767,8 +7283,12 @@ fn resolve_llm_dependencies_against_aliases(
                         source_unit_id: dep.source_unit_id.clone(),
                         target_book: target_book.clone(),
                         target_uid: *target_uid,
+                        target_unit_id,
                         relation: dep.relation,
+                        polarity,
                         confidence: dep.confidence.min(LLM_FUZZY_CONFIDENCE_CAP),
+                        activation_confidence,
+                        activation_condition,
                         resolution_source: EdgeResolutionSource::LlmCompiled,
                         matched_mention: dep.target_raw.clone(),
                     });
@@ -5849,13 +7369,68 @@ fn edge_resolution_source_rank(src: EdgeResolutionSource) -> u8 {
     }
 }
 
+fn edge_relation_rank(rel: DependencyRelation) -> u8 {
+    match rel {
+        DependencyRelation::Triggers => 4,
+        DependencyRelation::Requires => 3,
+        DependencyRelation::Supersedes => 2,
+        DependencyRelation::References => 1,
+    }
+}
+
+fn edge_semantic_tier(edge: &CompiledDependencyEdge) -> u8 {
+    if edge.polarity == DependencyPolarity::Positive
+        && !edge.is_suppressed_in_closure()
+        && edge.activation_confidence >= 0.88 - 1e-4
+    {
+        4
+    } else if edge.is_suppressed_in_closure() {
+        3
+    } else if edge.polarity == DependencyPolarity::Positive
+        && edge.activation_confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn should_replace_compiled_edge(
+    existing: &CompiledDependencyEdge,
+    candidate: &CompiledDependencyEdge,
+) -> bool {
+    let existing_tier = edge_semantic_tier(existing);
+    let candidate_tier = edge_semantic_tier(candidate);
+    if candidate_tier != existing_tier {
+        return candidate_tier > existing_tier;
+    }
+    if (candidate.confidence - existing.confidence).abs() > 1e-5 {
+        return candidate.confidence > existing.confidence;
+    }
+    if (candidate.activation_confidence - existing.activation_confidence).abs() > 1e-5 {
+        return candidate.activation_confidence > existing.activation_confidence;
+    }
+    let cand_rel = edge_relation_rank(candidate.relation);
+    let exist_rel = edge_relation_rank(existing.relation);
+    if cand_rel != exist_rel {
+        return cand_rel > exist_rel;
+    }
+    edge_resolution_source_rank(candidate.resolution_source)
+        > edge_resolution_source_rank(existing.resolution_source)
+}
+
 fn deduplicate_and_sort_aliases(aliases: Vec<CompiledEntityAlias>) -> Vec<CompiledEntityAlias> {
-    let mut map = HashMap::<(String, i64, String), CompiledEntityAlias>::new();
+    let mut map = HashMap::<(String, i64, String, String), CompiledEntityAlias>::new();
     for alias in aliases {
         if alias.book_name.is_empty() || alias.alias_norm.is_empty() {
             continue;
         }
-        let key = (alias.book_name.clone(), alias.uid, alias.alias_norm.clone());
+        let key = (
+            alias.book_name.clone(),
+            alias.uid,
+            alias.unit_id.clone(),
+            alias.alias_norm.clone(),
+        );
         map.entry(key).or_insert(alias);
     }
     let mut out: Vec<CompiledEntityAlias> = map.into_values().collect();
@@ -5863,18 +7438,28 @@ fn deduplicate_and_sort_aliases(aliases: Vec<CompiledEntityAlias>) -> Vec<Compil
         a.book_name
             .cmp(&b.book_name)
             .then_with(|| a.uid.cmp(&b.uid))
+            .then_with(|| a.unit_id.cmp(&b.unit_id))
             .then_with(|| a.alias_norm.cmp(&b.alias_norm))
     });
     out
 }
 
 fn deduplicate_and_sort_edges(edges: Vec<CompiledDependencyEdge>) -> Vec<CompiledDependencyEdge> {
-    type EdgeKey = (String, i64, String, String, i64, DependencyRelation);
+    type EdgeKey = (String, i64, String, String, i64, String);
     let mut map = HashMap::<EdgeKey, CompiledDependencyEdge>::new();
     for edge in edges {
         if edge.source_book.is_empty()
             || edge.target_book.is_empty()
             || !edge.confidence.is_finite()
+            || !edge.activation_confidence.is_finite()
+        {
+            continue;
+        }
+        if edge.source_book == edge.target_book
+            && edge.source_uid == edge.target_uid
+            && (edge.source_unit_id.is_empty()
+                || edge.target_unit_id.is_empty()
+                || edge.source_unit_id == edge.target_unit_id)
         {
             continue;
         }
@@ -5884,15 +7469,11 @@ fn deduplicate_and_sort_edges(edges: Vec<CompiledDependencyEdge>) -> Vec<Compile
             edge.source_unit_id.clone(),
             edge.target_book.clone(),
             edge.target_uid,
-            edge.relation,
+            edge.target_unit_id.clone(),
         );
         map.entry(key)
             .and_modify(|existing| {
-                let better = edge.confidence > existing.confidence
-                    || (edge.confidence == existing.confidence
-                        && edge_resolution_source_rank(edge.resolution_source)
-                            > edge_resolution_source_rank(existing.resolution_source));
-                if better {
+                if should_replace_compiled_edge(existing, &edge) {
                     *existing = edge.clone();
                 }
             })
@@ -5900,14 +7481,17 @@ fn deduplicate_and_sort_edges(edges: Vec<CompiledDependencyEdge>) -> Vec<Compile
     }
     let mut out: Vec<CompiledDependencyEdge> = map.into_values().collect();
     out.sort_by(|a, b| {
-        a.source_book
-            .cmp(&b.source_book)
-            .then_with(|| a.source_uid.cmp(&b.source_uid))
-            .then_with(|| b.confidence.total_cmp(&a.confidence))
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
             .then_with(|| a.target_book.cmp(&b.target_book))
             .then_with(|| a.target_uid.cmp(&b.target_uid))
+            .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+            .then_with(|| a.source_book.cmp(&b.source_book))
+            .then_with(|| a.source_uid.cmp(&b.source_uid))
             .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
             .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
+            .then_with(|| a.polarity.as_str().cmp(b.polarity.as_str()))
     });
     out
 }
@@ -6101,15 +7685,17 @@ mod incremental_tests {
     use tt_contracts::world_info::WorldInfoListItem;
     use tt_domain::errors::DomainError;
     use tt_domain::models::world_info::compiler::{
-        CompiledBookGraphState, CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias,
-        CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
-        DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE,
-        DependencyRelation, EdgeResolutionSource, EntrySemanticRole,
+        CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView,
+        CompiledDependencyEdge, CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord,
+        CompiledTriple, CompiledUnit, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE,
+        DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyPolarity, DependencyRelation,
+        EdgeResolutionSource, EntrySemanticRole, MAX_CACHED_SCOPE_VIEWS_PER_BOOK,
+        compute_scope_hash,
     };
     use tt_domain::models::world_info::distill::refresh_entry_derived_fields;
     use tt_domain::models::world_info::{WorldBookMeta, WorldEntry, WorldEntryL1Source};
     use tt_ports::repositories::world_compiler_repository::{
-        BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
+        BookManifestUpdate, CompiledUnitFtsHit, ScopedSemanticGraphCas, WorldCompilerRepository,
     };
     use tt_ports::repositories::world_info_repository::{
         WorldBookReplaceMode, WorldEntryFtsHit, WorldEntryHeader, WorldInfoRepository,
@@ -6344,19 +7930,54 @@ mod incremental_tests {
         triples: Mutex<Vec<CompiledTriple>>,
         manifests: Mutex<HashMap<String, CompiledBookManifest>>,
         entity_aliases: Mutex<Vec<CompiledEntityAlias>>,
-        dependencies: Mutex<Vec<CompiledDependencyEdge>>,
+        /// Stored as `(scope_hash, edge)` where `scope_hash == ""` denotes intra-book edges and
+        /// non-empty `scope_hash` denotes mounted multi-scope cross-book edges.
+        dependencies: Mutex<Vec<(String, CompiledDependencyEdge)>>,
         book_graph_states: Mutex<HashMap<String, CompiledBookGraphState>>,
+        scope_views: Mutex<HashMap<(String, String), CompiledBookScopeView>>,
+        scope_generation_seqs: Mutex<HashMap<String, i64>>,
         list_compiled_units_calls: AtomicUsize,
         publish_calls: AtomicUsize,
+        alias_writes: AtomicUsize,
+        intra_dep_writes: AtomicUsize,
+        replace_scoped_calls: AtomicUsize,
+        touch_scope_views_calls: AtomicUsize,
+        invalidate_scope_views_calls: AtomicUsize,
     }
 
     impl CountingMemoryCompilerRepo {
         fn reset_counts(&self) {
             self.list_compiled_units_calls.store(0, Ordering::SeqCst);
             self.publish_calls.store(0, Ordering::SeqCst);
+            self.alias_writes.store(0, Ordering::SeqCst);
+            self.intra_dep_writes.store(0, Ordering::SeqCst);
+            self.replace_scoped_calls.store(0, Ordering::SeqCst);
+            self.touch_scope_views_calls.store(0, Ordering::SeqCst);
+            self.invalidate_scope_views_calls.store(0, Ordering::SeqCst);
         }
 
-        fn invalidate_graph_state_locked(
+        fn allocate_next_scope_gen_locked(
+            seqs: &mut HashMap<String, i64>,
+            scope_views: &HashMap<(String, String), CompiledBookScopeView>,
+            book_name: &str,
+            current_scope_gen: i64,
+        ) -> i64 {
+            let seq = seqs.get(book_name).copied().unwrap_or(0);
+            let max_existing = scope_views
+                .values()
+                .filter(|v| v.book_name == book_name)
+                .map(|v| v.graph_generation)
+                .max()
+                .unwrap_or(0);
+            let next_gen = seq
+                .max(max_existing)
+                .max(current_scope_gen)
+                .saturating_add(1);
+            seqs.insert(book_name.to_string(), next_gen);
+            next_gen
+        }
+
+        fn invalidate_graph_state_only_locked(
             graph_states: &mut HashMap<String, CompiledBookGraphState>,
             book_name: &str,
         ) {
@@ -6366,6 +7987,91 @@ mod incremental_tests {
                 state.vector_linked_model_profile.clear();
                 state.completed_at_ms = 0;
             }
+        }
+
+        fn invalidate_graph_state_if_referencing_locked(
+            graph_states: &mut HashMap<String, CompiledBookGraphState>,
+            source_book: &str,
+            target_book: &str,
+        ) {
+            let should_invalidate = graph_states.get(source_book).is_some_and(|state| {
+                state.scope_books.is_empty() || state.scope_books.iter().any(|b| b == target_book)
+            });
+            if should_invalidate {
+                Self::invalidate_graph_state_only_locked(graph_states, source_book);
+            }
+        }
+
+        fn invalidate_specific_scope_view_locked(
+            scope_views: &mut HashMap<(String, String), CompiledBookScopeView>,
+            seqs: &mut HashMap<String, i64>,
+            book_name: &str,
+            scope_hash: &str,
+        ) {
+            let key = (book_name.to_string(), scope_hash.to_string());
+            if let Some(current_gen) = scope_views.get(&key).map(|v| v.graph_generation) {
+                let next_gen =
+                    Self::allocate_next_scope_gen_locked(seqs, scope_views, book_name, current_gen);
+                if let Some(view) = scope_views.get_mut(&key) {
+                    view.graph_generation = next_gen;
+                    view.graph_fingerprint.clear();
+                    view.vector_linked_model_profile.clear();
+                    view.completed_at_ms = 0;
+                }
+            }
+        }
+
+        fn invalidate_graph_state_and_views_locked(
+            graph_states: &mut HashMap<String, CompiledBookGraphState>,
+            scope_views: &mut HashMap<(String, String), CompiledBookScopeView>,
+            seqs: &mut HashMap<String, i64>,
+            book_name: &str,
+        ) {
+            Self::invalidate_graph_state_only_locked(graph_states, book_name);
+            let mut keys: Vec<(String, String)> = scope_views
+                .keys()
+                .filter(|(b, _)| b == book_name)
+                .cloned()
+                .collect();
+            keys.sort();
+            for key in keys {
+                Self::invalidate_specific_scope_view_locked(scope_views, seqs, &key.0, &key.1);
+            }
+        }
+
+        fn enforce_scope_view_lru_locked(
+            scope_views: &mut HashMap<(String, String), CompiledBookScopeView>,
+            deps: &mut Vec<(String, CompiledDependencyEdge)>,
+            book_name: &str,
+            protected_scope_hash: &str,
+        ) {
+            let mut candidates: Vec<(i64, String)> = scope_views
+                .values()
+                .filter(|v| v.book_name == book_name)
+                .map(|v| (v.last_used_at_ms, v.scope_hash.clone()))
+                .collect();
+            if candidates.len() <= MAX_CACHED_SCOPE_VIEWS_PER_BOOK {
+                return;
+            }
+            let excess = candidates.len() - MAX_CACHED_SCOPE_VIEWS_PER_BOOK;
+            candidates.retain(|(_, sh)| sh != protected_scope_hash);
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, evicted_hash) in candidates.into_iter().take(excess) {
+                scope_views.remove(&(book_name.to_string(), evicted_hash.clone()));
+                if !evicted_hash.is_empty() {
+                    deps.retain(|(sh, d)| !(d.source_book == book_name && sh == &evicted_hash));
+                }
+            }
+        }
+
+        fn active_scope_hash_for_book_locked(
+            graph_states: &HashMap<String, CompiledBookGraphState>,
+            book_name: &str,
+        ) -> Option<String> {
+            let state = graph_states.get(book_name)?;
+            let canonical = super::canonical_scope_books(book_name, &state.scope_books);
+            let hash = compute_scope_hash(&canonical);
+            (!hash.is_empty()).then_some(hash)
         }
 
         async fn replace_book_semantic_graph_core(
@@ -6387,6 +8093,8 @@ mod incremental_tests {
             }
 
             let mut graph_states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
             let current_gen = graph_states
                 .get(book_name)
                 .map_or(0, |s| s.graph_generation);
@@ -6402,17 +8110,77 @@ mod incremental_tests {
             let mut stored_aliases = self.entity_aliases.lock().await;
             stored_aliases.retain(|a| a.book_name != book_name);
             stored_aliases.extend(super::deduplicate_and_sort_aliases(aliases));
+            self.alias_writes.fetch_add(1, Ordering::SeqCst);
 
+            let (intra, cross) = super::split_book_edges_intra_cross(book_name, dependencies);
             let mut stored_deps = self.dependencies.lock().await;
-            stored_deps.retain(|d| d.source_book != book_name);
-            stored_deps.extend(super::deduplicate_and_sort_edges(dependencies));
+            self.intra_dep_writes.fetch_add(1, Ordering::SeqCst);
 
             if let Some(mut state) = graph_state {
+                let canonical_scope = super::canonical_scope_books(book_name, &state.scope_books);
+                let scope_hash = compute_scope_hash(&canonical_scope);
+                stored_deps.retain(|(sh, d)| {
+                    !(d.source_book == book_name && (sh.is_empty() || sh == &scope_hash))
+                });
+                for edge in intra {
+                    stored_deps.push((String::new(), edge));
+                }
+                for edge in cross {
+                    stored_deps.push((scope_hash.clone(), edge));
+                }
+
                 state.graph_generation = next_gen;
-                state.scope_books = super::canonical_scope_books(book_name, &state.scope_books);
+                state.scope_books = canonical_scope.clone();
+                let view_key = (book_name.to_string(), scope_hash.clone());
+                let current_scope_gen =
+                    scope_views.get(&view_key).map_or(0, |v| v.graph_generation);
+                let next_scope_gen = Self::allocate_next_scope_gen_locked(
+                    &mut seqs,
+                    &scope_views,
+                    book_name,
+                    current_scope_gen,
+                );
+                let last_used_at_ms = state.completed_at_ms.max(super::now_epoch_ms());
+                scope_views.insert(
+                    view_key,
+                    CompiledBookScopeView {
+                        book_name: book_name.to_string(),
+                        scope_hash: scope_hash.clone(),
+                        book_revision: state.book_revision,
+                        graph_generation: next_scope_gen,
+                        graph_fingerprint: state.graph_fingerprint.clone(),
+                        scope_books: canonical_scope,
+                        vector_linked_model_profile: state.vector_linked_model_profile.clone(),
+                        completed_at_ms: state.completed_at_ms,
+                        last_used_at_ms,
+                    },
+                );
                 graph_states.insert(book_name.to_string(), state);
+                Self::enforce_scope_view_lru_locked(
+                    &mut scope_views,
+                    &mut stored_deps,
+                    book_name,
+                    &scope_hash,
+                );
             } else {
-                Self::invalidate_graph_state_locked(&mut graph_states, book_name);
+                stored_deps.retain(|(_, d)| d.source_book != book_name);
+                for edge in intra {
+                    stored_deps.push((String::new(), edge));
+                }
+                if !cross.is_empty() {
+                    let mut inferred = vec![book_name.to_string()];
+                    inferred.extend(cross.iter().map(|e| e.target_book.clone()));
+                    let sh = compute_scope_hash(&inferred);
+                    for edge in cross {
+                        stored_deps.push((sh.clone(), edge));
+                    }
+                }
+                Self::invalidate_graph_state_and_views_locked(
+                    &mut graph_states,
+                    &mut scope_views,
+                    &mut seqs,
+                    book_name,
+                );
             }
             Ok(next_gen)
         }
@@ -6493,6 +8261,8 @@ mod incremental_tests {
             let mut units = self.units.lock().await;
             let mut triples = self.triples.lock().await;
             let mut graph_states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
             let mut invalidated_books = BTreeSet::<String>::new();
             for bundle in bundles {
                 let book = bundle.entry.book_name.clone();
@@ -6507,8 +8277,15 @@ mod incremental_tests {
                 triples.extend(bundle.triples);
             }
             for book in invalidated_books {
-                Self::invalidate_graph_state_locked(&mut graph_states, &book);
+                Self::invalidate_graph_state_and_views_locked(
+                    &mut graph_states,
+                    &mut scope_views,
+                    &mut seqs,
+                    &book,
+                );
             }
+            drop(seqs);
+            drop(scope_views);
             drop(graph_states);
             if let Some(m) = manifest {
                 self.manifests.lock().await.insert(m.book_name.clone(), m);
@@ -6531,6 +8308,8 @@ mod incremental_tests {
             let mut aliases = self.entity_aliases.lock().await;
             let mut deps = self.dependencies.lock().await;
             let mut graph_states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
             let stale_uids: HashSet<i64> = entries
                 .iter()
                 .filter_map(|((b, uid), rec)| {
@@ -6558,18 +8337,34 @@ mod incremental_tests {
                         || !entries.contains_key(&(a.book_name.clone(), a.uid))))
             });
             let mut inbound_sources = BTreeSet::<String>::new();
-            for d in deps.iter() {
+            let mut inbound_views = BTreeSet::<(String, String)>::new();
+            for (sh, d) in deps.iter() {
                 if d.target_book == book_name
                     && !live_uids.contains(&d.target_uid)
                     && d.source_book != book_name
                 {
                     inbound_sources.insert(d.source_book.clone());
+                    if !sh.is_empty() {
+                        inbound_views.insert((d.source_book.clone(), sh.clone()));
+                    }
                 }
             }
             for source_book in inbound_sources {
-                Self::invalidate_graph_state_locked(&mut graph_states, &source_book);
+                Self::invalidate_graph_state_if_referencing_locked(
+                    &mut graph_states,
+                    &source_book,
+                    book_name,
+                );
             }
-            deps.retain(|d| {
+            for (source_book, sh) in inbound_views {
+                Self::invalidate_specific_scope_view_locked(
+                    &mut scope_views,
+                    &mut seqs,
+                    &source_book,
+                    &sh,
+                );
+            }
+            deps.retain(|(_, d)| {
                 let stale_source = d.source_book == book_name
                     && (stale_uids.contains(&d.source_uid)
                         || !entries.contains_key(&(d.source_book.clone(), d.source_uid)));
@@ -6583,7 +8378,12 @@ mod incremental_tests {
                 || aliases.len() != prev_aliases
                 || deps.len() != prev_deps
             {
-                Self::invalidate_graph_state_locked(&mut graph_states, book_name);
+                Self::invalidate_graph_state_and_views_locked(
+                    &mut graph_states,
+                    &mut scope_views,
+                    &mut seqs,
+                    book_name,
+                );
             }
             Ok(stale_uids.len())
         }
@@ -6608,6 +8408,8 @@ mod incremental_tests {
             let mut aliases = self.entity_aliases.lock().await;
             let mut deps = self.dependencies.lock().await;
             let mut graph_states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
 
             let stale_uids: HashSet<i64> = entries
                 .iter()
@@ -6636,18 +8438,34 @@ mod incremental_tests {
                         || !entries.contains_key(&(a.book_name.clone(), a.uid))))
             });
             let mut inbound_sources = BTreeSet::<String>::new();
-            for d in deps.iter() {
+            let mut inbound_views = BTreeSet::<(String, String)>::new();
+            for (sh, d) in deps.iter() {
                 if d.target_book == book_name
                     && !live_uids.contains(&d.target_uid)
                     && d.source_book != book_name
                 {
                     inbound_sources.insert(d.source_book.clone());
+                    if !sh.is_empty() {
+                        inbound_views.insert((d.source_book.clone(), sh.clone()));
+                    }
                 }
             }
             for source_book in inbound_sources {
-                Self::invalidate_graph_state_locked(&mut graph_states, &source_book);
+                Self::invalidate_graph_state_if_referencing_locked(
+                    &mut graph_states,
+                    &source_book,
+                    book_name,
+                );
             }
-            deps.retain(|d| {
+            for (source_book, sh) in inbound_views {
+                Self::invalidate_specific_scope_view_locked(
+                    &mut scope_views,
+                    &mut seqs,
+                    &source_book,
+                    &sh,
+                );
+            }
+            deps.retain(|(_, d)| {
                 let stale_source = d.source_book == book_name
                     && (stale_uids.contains(&d.source_uid)
                         || !entries.contains_key(&(d.source_book.clone(), d.source_uid)));
@@ -6691,7 +8509,12 @@ mod incremental_tests {
 
             if mutated_self || has_bundles || is_delete_manifest || expected_book_revision.is_none()
             {
-                Self::invalidate_graph_state_locked(&mut graph_states, book_name);
+                Self::invalidate_graph_state_and_views_locked(
+                    &mut graph_states,
+                    &mut scope_views,
+                    &mut seqs,
+                    book_name,
+                );
             }
             Ok(stale_uids.len())
         }
@@ -6711,17 +8534,44 @@ mod incremental_tests {
                 .retain(|a| a.book_name != book_name);
             let mut deps = self.dependencies.lock().await;
             let mut graph_states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
             let mut inbound_sources = BTreeSet::<String>::new();
-            for d in deps.iter() {
+            let mut inbound_views = BTreeSet::<(String, String)>::new();
+            for (sh, d) in deps.iter() {
                 if d.target_book == book_name && d.source_book != book_name {
                     inbound_sources.insert(d.source_book.clone());
+                    if !sh.is_empty() {
+                        inbound_views.insert((d.source_book.clone(), sh.clone()));
+                    }
+                }
+            }
+            for ((b, sh), view) in scope_views.iter() {
+                if b != book_name && view.scope_books.iter().any(|s| s == book_name) {
+                    inbound_views.insert((b.clone(), sh.clone()));
                 }
             }
             for source_book in inbound_sources {
-                Self::invalidate_graph_state_locked(&mut graph_states, &source_book);
+                Self::invalidate_graph_state_if_referencing_locked(
+                    &mut graph_states,
+                    &source_book,
+                    book_name,
+                );
             }
-            deps.retain(|d| d.source_book != book_name && d.target_book != book_name);
+            for (source_book, sh) in inbound_views {
+                Self::invalidate_specific_scope_view_locked(
+                    &mut scope_views,
+                    &mut seqs,
+                    &source_book,
+                    &sh,
+                );
+            }
+            deps.retain(|(_, d)| d.source_book != book_name && d.target_book != book_name);
             graph_states.remove(book_name);
+            scope_views.retain(|(b, _), _| b != book_name);
+            seqs.remove(book_name);
+            drop(seqs);
+            drop(scope_views);
             drop(graph_states);
             drop(deps);
             self.manifests.lock().await.remove(book_name);
@@ -6803,6 +8653,7 @@ mod incremental_tests {
                 return Ok(Vec::new());
             }
             let states = self.book_graph_states.lock().await;
+            let views = self.scope_views.lock().await;
             let mut matched = BTreeSet::<String>::new();
             for state in states.values() {
                 if state.book_name.is_empty() || referenced_set.contains(state.book_name.as_str()) {
@@ -6814,6 +8665,18 @@ mod incremental_tests {
                     .any(|b| referenced_set.contains(b.as_str()))
                 {
                     matched.insert(state.book_name.clone());
+                }
+            }
+            for view in views.values() {
+                if view.book_name.is_empty() || referenced_set.contains(view.book_name.as_str()) {
+                    continue;
+                }
+                if view
+                    .scope_books
+                    .iter()
+                    .any(|b| referenced_set.contains(b.as_str()))
+                {
+                    matched.insert(view.book_name.clone());
                 }
             }
             Ok(matched.into_iter().collect())
@@ -6835,16 +8698,18 @@ mod incremental_tests {
                 .lock()
                 .await
                 .iter()
-                .filter(|d| allowed.contains(d.target_book.as_str()))
-                .cloned()
+                .filter(|(_, d)| allowed.contains(d.target_book.as_str()))
+                .map(|(_, d)| d.clone())
                 .collect();
             out.sort_by(|a, b| {
                 a.source_book
                     .cmp(&b.source_book)
                     .then_with(|| a.source_uid.cmp(&b.source_uid))
                     .then_with(|| b.confidence.total_cmp(&a.confidence))
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
                     .then_with(|| a.target_book.cmp(&b.target_book))
                     .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
                     .then_with(|| a.source_unit_id.cmp(&b.source_unit_id))
                     .then_with(|| a.relation.as_str().cmp(b.relation.as_str()))
             });
@@ -6871,6 +8736,7 @@ mod incremental_tests {
                 a.book_name
                     .cmp(&b.book_name)
                     .then_with(|| a.uid.cmp(&b.uid))
+                    .then_with(|| a.unit_id.cmp(&b.unit_id))
                     .then_with(|| a.alias_norm.cmp(&b.alias_norm))
             });
             Ok(out)
@@ -6884,21 +8750,36 @@ mod incremental_tests {
                 .map(String::as_str)
                 .filter(|b| !b.is_empty())
                 .collect();
+            let states = self.book_graph_states.lock().await;
+            let active_hashes: HashMap<&str, Option<String>> = allowed
+                .iter()
+                .map(|&book| (book, Self::active_scope_hash_for_book_locked(&states, book)))
+                .collect();
             let mut out: Vec<CompiledDependencyEdge> = self
                 .dependencies
                 .lock()
                 .await
                 .iter()
-                .filter(|d| allowed.contains(d.source_book.as_str()))
-                .cloned()
+                .filter(|(sh, d)| {
+                    let Some(active) = active_hashes.get(d.source_book.as_str()) else {
+                        return false;
+                    };
+                    match active {
+                        Some(active_hash) => sh.is_empty() || sh == active_hash,
+                        None => true,
+                    }
+                })
+                .map(|(_, d)| d.clone())
                 .collect();
             out.sort_by(|a, b| {
                 a.source_book
                     .cmp(&b.source_book)
                     .then_with(|| a.source_uid.cmp(&b.source_uid))
                     .then_with(|| b.confidence.total_cmp(&a.confidence))
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
                     .then_with(|| a.target_book.cmp(&b.target_book))
                     .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
             });
             Ok(out)
         }
@@ -6907,7 +8788,335 @@ mod incremental_tests {
             source_keys: &[(String, i64)],
             limit: usize,
         ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            self.list_compiled_dependencies_for_sources_in_scope(source_keys, None, "", limit)
+                .await
+        }
+        async fn replace_book_scoped_semantic_graph(
+            &self,
+            book_name: &str,
+            cas: &ScopedSemanticGraphCas,
+            aliases: Option<Vec<CompiledEntityAlias>>,
+            intra_dependencies: Option<Vec<CompiledDependencyEdge>>,
+            cross_dependencies: Vec<CompiledDependencyEdge>,
+            mut scope_view: CompiledBookScopeView,
+            book_graph_state: Option<CompiledBookGraphState>,
+        ) -> Result<i64, DomainError> {
+            self.replace_scoped_calls.fetch_add(1, Ordering::SeqCst);
+            if book_name.trim().is_empty() {
+                return Err(DomainError::InvalidData(
+                    "replace_book_scoped_semantic_graph book_name must not be empty".to_string(),
+                ));
+            }
+            if scope_view.book_name != book_name {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledBookScopeView.book_name (`{}`) does not match target book `{book_name}`",
+                    scope_view.book_name
+                )));
+            }
+            let canonical_scope = super::canonical_scope_books(book_name, &scope_view.scope_books);
+            let expected_hash = compute_scope_hash(&canonical_scope);
+            if scope_view.scope_hash.is_empty() || scope_view.scope_hash != expected_hash {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledBookScopeView.scope_hash (`{}`) does not match canonical hash (`{expected_hash}`)",
+                    scope_view.scope_hash
+                )));
+            }
+            if let Some(ref gs) = book_graph_state
+                && gs.book_name != book_name
+            {
+                return Err(DomainError::InvalidData(format!(
+                    "CompiledBookGraphState.book_name (`{}`) does not match target book `{book_name}`",
+                    gs.book_name
+                )));
+            }
+            let mutates_shared_graph =
+                aliases.is_some() || intra_dependencies.is_some() || book_graph_state.is_some();
+            if mutates_shared_graph && cas.expected_book_graph_generation.is_none() {
+                return Err(DomainError::InvalidData(
+                    "expected_book_graph_generation is required when mutating shared aliases, intra-book edges, or book_graph_state".to_string(),
+                ));
+            }
+            if cas
+                .expected_sibling_revisions
+                .iter()
+                .any(|(sib, _)| sib.trim().is_empty())
+            {
+                return Err(DomainError::InvalidData(
+                    "expected_sibling_revisions contains empty sibling book name".to_string(),
+                ));
+            }
+            if let Some(ref intra) = intra_dependencies
+                && intra
+                    .iter()
+                    .any(|e| e.source_book != book_name || e.target_book != book_name)
+            {
+                return Err(DomainError::InvalidData(
+                    "intra_dependencies must have source_book == target_book == book_name"
+                        .to_string(),
+                ));
+            }
+            if cross_dependencies
+                .iter()
+                .any(|e| e.source_book != book_name || e.target_book == book_name)
+            {
+                return Err(DomainError::InvalidData(
+                    "cross_dependencies must have source_book == book_name && target_book != book_name"
+                        .to_string(),
+                ));
+            }
+
+            let mut graph_states = self.book_graph_states.lock().await;
+            let mut scope_views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
+            let view_key = (book_name.to_string(), scope_view.scope_hash.clone());
+            let current_scope_gen = scope_views.get(&view_key).map_or(0, |v| v.graph_generation);
+            if let Some(expected_gen) = cas.expected_scope_generation
+                && current_scope_gen != expected_gen
+            {
+                return Err(DomainError::Conflict(format!(
+                    "world_ir_book_scope_views generation conflict for ('{book_name}', '{}'): expected {expected_gen}, current {current_scope_gen}",
+                    scope_view.scope_hash
+                )));
+            }
+            let current_book_gen = graph_states
+                .get(book_name)
+                .map_or(0, |s| s.graph_generation);
+            if let Some(expected_book_gen) = cas.expected_book_graph_generation
+                && current_book_gen != expected_book_gen
+            {
+                return Err(DomainError::Conflict(format!(
+                    "world_ir_book_graph_state generation conflict for '{book_name}': expected {expected_book_gen}, current {current_book_gen}"
+                )));
+            }
+            if book_graph_state.is_some()
+                && let Some(ref exp_active_scope) = cas.expected_active_scope_books
+            {
+                let expected_canonical = if exp_active_scope.iter().any(|n| !n.trim().is_empty()) {
+                    super::canonical_scope_books(book_name, exp_active_scope)
+                } else {
+                    Vec::new()
+                };
+                let current_canonical = graph_states
+                    .get(book_name)
+                    .map(|s| {
+                        if s.scope_books.iter().any(|n| !n.trim().is_empty()) {
+                            super::canonical_scope_books(book_name, &s.scope_books)
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                if current_canonical != expected_canonical {
+                    return Err(DomainError::Conflict(format!(
+                        "world_ir_book_graph_state active scope_books conflict for '{book_name}': expected {expected_canonical:?}, current {current_canonical:?}"
+                    )));
+                }
+            }
+
+            let next_scope_gen = Self::allocate_next_scope_gen_locked(
+                &mut seqs,
+                &scope_views,
+                book_name,
+                current_scope_gen,
+            );
+
+            if let Some(alias_rows) = aliases {
+                let mut stored_aliases = self.entity_aliases.lock().await;
+                stored_aliases.retain(|a| a.book_name != book_name);
+                stored_aliases.extend(super::deduplicate_and_sort_aliases(alias_rows));
+                self.alias_writes.fetch_add(1, Ordering::SeqCst);
+            }
+
+            let mut stored_deps = self.dependencies.lock().await;
+            if let Some(intra_rows) = intra_dependencies {
+                stored_deps.retain(|(sh, d)| !(d.source_book == book_name && sh.is_empty()));
+                for edge in super::deduplicate_and_sort_edges(intra_rows) {
+                    stored_deps.push((String::new(), edge));
+                }
+                self.intra_dep_writes.fetch_add(1, Ordering::SeqCst);
+            }
+            stored_deps
+                .retain(|(sh, d)| !(d.source_book == book_name && sh == &scope_view.scope_hash));
+            for edge in super::deduplicate_and_sort_edges(cross_dependencies) {
+                stored_deps.push((scope_view.scope_hash.clone(), edge));
+            }
+
+            let protected_hash = scope_view.scope_hash.clone();
+            scope_view.graph_generation = next_scope_gen;
+            scope_view.scope_books = canonical_scope;
+            scope_view.last_used_at_ms = scope_view.last_used_at_ms.max(super::now_epoch_ms());
+            scope_views.insert(view_key, scope_view);
+
+            if mutates_shared_graph {
+                let next_book_gen = current_book_gen.saturating_add(1);
+                if let Some(mut gs) = book_graph_state {
+                    gs.graph_generation = next_book_gen;
+                    gs.scope_books = super::canonical_scope_books(book_name, &gs.scope_books);
+                    graph_states.insert(book_name.to_string(), gs);
+                } else if let Some(existing) = graph_states.get_mut(book_name) {
+                    existing.graph_generation = next_book_gen;
+                }
+            }
+
+            Self::enforce_scope_view_lru_locked(
+                &mut scope_views,
+                &mut stored_deps,
+                book_name,
+                &protected_hash,
+            );
+
+            Ok(next_scope_gen)
+        }
+        async fn list_book_scope_views(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+        ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+            if scope_hash.is_empty() {
+                return Ok(Vec::new());
+            }
+            let allowed: HashSet<&str> = book_names
+                .iter()
+                .map(String::as_str)
+                .filter(|b| !b.is_empty())
+                .collect();
+            let views = self.scope_views.lock().await;
+            let mut out: Vec<CompiledBookScopeView> = views
+                .values()
+                .filter(|v| allowed.contains(v.book_name.as_str()) && v.scope_hash == scope_hash)
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.book_name.cmp(&b.book_name));
+            Ok(out)
+        }
+        async fn list_all_book_scope_views_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+            let referenced_set: HashSet<&str> = referenced_books
+                .iter()
+                .map(String::as_str)
+                .filter(|b| !b.is_empty())
+                .collect();
+            if referenced_set.is_empty() {
+                return Ok(Vec::new());
+            }
+            let views = self.scope_views.lock().await;
+            let mut out: Vec<CompiledBookScopeView> = views
+                .values()
+                .filter(|v| {
+                    !v.book_name.is_empty()
+                        && !referenced_set.contains(v.book_name.as_str())
+                        && v.scope_books
+                            .iter()
+                            .any(|s| referenced_set.contains(s.as_str()))
+                })
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| {
+                a.book_name
+                    .cmp(&b.book_name)
+                    .then_with(|| a.scope_hash.cmp(&b.scope_hash))
+            });
+            Ok(out)
+        }
+        async fn invalidate_book_scope_views_referencing(
+            &self,
+            referenced_books: &[String],
+        ) -> Result<usize, DomainError> {
+            self.invalidate_scope_views_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let referenced_set: HashSet<&str> = referenced_books
+                .iter()
+                .map(String::as_str)
+                .filter(|b| !b.is_empty())
+                .collect();
+            if referenced_set.is_empty() {
+                return Ok(0);
+            }
+            let mut views = self.scope_views.lock().await;
+            let mut seqs = self.scope_generation_seqs.lock().await;
+            let mut matching_keys: Vec<(String, String)> = views
+                .iter()
+                .filter(|(_, view)| {
+                    !view.book_name.is_empty()
+                        && !referenced_set.contains(view.book_name.as_str())
+                        && view
+                            .scope_books
+                            .iter()
+                            .any(|s| referenced_set.contains(s.as_str()))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            matching_keys.sort();
+            let updated = matching_keys.len();
+            for (book, sh) in matching_keys {
+                Self::invalidate_specific_scope_view_locked(&mut views, &mut seqs, &book, &sh);
+            }
+            Ok(updated)
+        }
+        async fn touch_book_scope_views(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+            now_ms: i64,
+        ) -> Result<(), DomainError> {
+            if scope_hash.is_empty() || book_names.is_empty() {
+                return Ok(());
+            }
+            self.touch_scope_views_calls.fetch_add(1, Ordering::SeqCst);
+            let mut views = self.scope_views.lock().await;
+            for book in book_names {
+                if let Some(view) = views.get_mut(&(book.clone(), scope_hash.to_string())) {
+                    view.last_used_at_ms = view.last_used_at_ms.max(now_ms);
+                }
+            }
+            Ok(())
+        }
+        async fn list_compiled_dependencies_in_scope(
+            &self,
+            book_names: &[String],
+            scope_hash: &str,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+            let allowed: HashSet<&str> = book_names
+                .iter()
+                .map(String::as_str)
+                .filter(|b| !b.is_empty())
+                .collect();
+            let mut out: Vec<CompiledDependencyEdge> = self
+                .dependencies
+                .lock()
+                .await
+                .iter()
+                .filter(|(sh, d)| {
+                    allowed.contains(d.source_book.as_str())
+                        && (sh.is_empty() || (!scope_hash.is_empty() && sh == scope_hash))
+                })
+                .map(|(_, d)| d.clone())
+                .collect();
+            out.sort_by(|a, b| {
+                a.source_book
+                    .cmp(&b.source_book)
+                    .then_with(|| a.source_uid.cmp(&b.source_uid))
+                    .then_with(|| b.confidence.total_cmp(&a.confidence))
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
+                    .then_with(|| a.target_book.cmp(&b.target_book))
+                    .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
+            });
+            Ok(out)
+        }
+        async fn list_compiled_dependencies_for_sources_in_scope(
+            &self,
+            source_keys: &[(String, i64)],
+            source_unit_ids: Option<&[(String, i64, String)]>,
+            scope_hash: &str,
+            limit: usize,
+        ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
             if source_keys.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            if matches!(source_unit_ids, Some([])) {
                 return Ok(Vec::new());
             }
             let key_set: HashSet<(&str, i64)> = source_keys
@@ -6915,19 +9124,60 @@ mod incremental_tests {
                 .filter(|(b, _)| !b.is_empty())
                 .map(|(b, u)| (b.as_str(), *u))
                 .collect();
+            let unit_set: Option<HashSet<(&str, i64, &str)>> = source_unit_ids.map(|units| {
+                units
+                    .iter()
+                    .map(|(b, u, uid)| (b.as_str(), *u, uid.as_str()))
+                    .collect()
+            });
+            let states = self.book_graph_states.lock().await;
+            let active_hashes: HashMap<&str, Option<String>> = if scope_hash.is_empty() {
+                key_set
+                    .iter()
+                    .map(|&(b, _)| (b, Self::active_scope_hash_for_book_locked(&states, b)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let mut out: Vec<CompiledDependencyEdge> = self
                 .dependencies
                 .lock()
                 .await
                 .iter()
-                .filter(|d| key_set.contains(&(d.source_book.as_str(), d.source_uid)))
-                .cloned()
+                .filter(|(sh, d)| {
+                    if !key_set.contains(&(d.source_book.as_str(), d.source_uid)) {
+                        return false;
+                    }
+                    let scope_ok = if !scope_hash.is_empty() {
+                        sh.is_empty() || sh == scope_hash
+                    } else if let Some(Some(active)) = active_hashes.get(d.source_book.as_str()) {
+                        sh.is_empty() || sh == active
+                    } else {
+                        true
+                    };
+                    if !scope_ok {
+                        return false;
+                    }
+                    if let Some(ref allowed_units) = unit_set {
+                        d.source_unit_id.is_empty()
+                            || allowed_units.contains(&(
+                                d.source_book.as_str(),
+                                d.source_uid,
+                                d.source_unit_id.as_str(),
+                            ))
+                    } else {
+                        true
+                    }
+                })
+                .map(|(_, d)| d.clone())
                 .collect();
             out.sort_by(|a, b| {
                 b.confidence
                     .total_cmp(&a.confidence)
+                    .then_with(|| b.activation_confidence.total_cmp(&a.activation_confidence))
                     .then_with(|| a.target_book.cmp(&b.target_book))
                     .then_with(|| a.target_uid.cmp(&b.target_uid))
+                    .then_with(|| a.target_unit_id.cmp(&b.target_unit_id))
             });
             out.truncate(limit);
             Ok(out)
@@ -8793,5 +11043,465 @@ mod incremental_tests {
                 .any(|e| e.matched_mention.contains("完全无关的杂谈")),
             "low-similarity mention should not emit an edge: {deps:?}"
         );
+        assert_eq!(high_edge.polarity, DependencyPolarity::Positive);
+        assert!(high_edge.activation_confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE);
+    }
+
+    #[tokio::test]
+    async fn multi_scope_character_switch_reuses_intra_book_graph_and_hits_cached_scope_views_with_selective_invalidation()
+     {
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+
+        let global = "全局世界观书";
+        let char_a = "角色卡A书";
+        let char_b = "角色卡B书";
+
+        wi_repo
+            .put_book(
+                global,
+                1,
+                vec![
+                    make_test_entry(
+                        global,
+                        1,
+                        "星辉圣殿",
+                        &["星辉圣殿"],
+                        "圣殿内封存着【秘银封印】，同时记录了【霜狼徽记】与【赤焰法阵】的共鸣协议。",
+                        false,
+                    ),
+                    make_test_entry(
+                        global,
+                        2,
+                        "秘银封印",
+                        &["秘银封印"],
+                        "星辉圣殿的核心防护结界，非持钥者不可开启。",
+                        false,
+                    ),
+                ],
+            )
+            .await;
+        wi_repo
+            .put_book(
+                char_a,
+                1,
+                vec![make_test_entry(
+                    char_a,
+                    10,
+                    "霜狼徽记",
+                    &["霜狼徽记"],
+                    "角色A独有的北境血脉徽记，触发【星辉圣殿】的寒霜共鸣。",
+                    false,
+                )],
+            )
+            .await;
+        wi_repo
+            .put_book(
+                char_b,
+                1,
+                vec![make_test_entry(
+                    char_b,
+                    20,
+                    "赤焰法阵",
+                    &["赤焰法阵"],
+                    "角色B独有的火山秘术法阵，触发【星辉圣殿】的炽炎共鸣。",
+                    false,
+                )],
+            )
+            .await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+        let opts = CompileBooksOptions {
+            sync_unit_vectors: false,
+            ..Default::default()
+        };
+
+        // 1. Mount Scope A: [global, char_a]
+        let scope_a = vec![global.to_string(), char_a.to_string()];
+        let hash_a = compute_scope_hash(&scope_a);
+        service
+            .compile_books(&scope_a, &opts, None)
+            .await
+            .expect("compile scope A succeeds");
+
+        let deps_a = compiler_repo
+            .list_compiled_dependencies_in_scope(&[global.to_string()], &hash_a)
+            .await
+            .unwrap();
+        assert!(
+            deps_a
+                .iter()
+                .any(|e| e.target_book == global && e.target_uid == 2)
+        );
+        assert!(
+            deps_a
+                .iter()
+                .any(|e| e.target_book == char_a && e.target_uid == 10)
+        );
+
+        // 2. Switch to Scope B: [global, char_b] -> `global` MUST reuse its intact aliases and
+        //    intra-book (`scope_hash = ''`) edges, writing aliases/intra ONLY for cold `char_b`!
+        wi_repo.reset_counts();
+        compiler_repo.reset_counts();
+        let scope_b = vec![global.to_string(), char_b.to_string()];
+        let hash_b = compute_scope_hash(&scope_b);
+        service
+            .compile_books(&scope_b, &opts, None)
+            .await
+            .expect("switch to scope B succeeds");
+
+        assert_eq!(
+            compiler_repo.alias_writes.load(Ordering::SeqCst),
+            1,
+            "only cold char_b should rewrite aliases; warm global must pass aliases: None"
+        );
+        assert_eq!(
+            compiler_repo.intra_dep_writes.load(Ordering::SeqCst),
+            1,
+            "only cold char_b should rewrite intra-book deps; warm global must pass intra_dependencies: None"
+        );
+        let deps_b = compiler_repo
+            .list_compiled_dependencies_in_scope(&[global.to_string()], &hash_b)
+            .await
+            .unwrap();
+        assert!(
+            deps_b
+                .iter()
+                .any(|e| e.target_book == global && e.target_uid == 2)
+        );
+        assert!(
+            deps_b
+                .iter()
+                .any(|e| e.target_book == char_b && e.target_uid == 20)
+        );
+        assert!(
+            !deps_b.iter().any(|e| e.target_book == char_a),
+            "Scope B must not contain Scope A cross edges: {deps_b:?}"
+        );
+
+        // 3. Switch BACK to Scope A: [global, char_a] -> 100% Warm Scope-View Hit!
+        //    ZERO body reads, ZERO unit reads, ZERO scoped graph writes, and LRU touched!
+        wi_repo.reset_counts();
+        compiler_repo.reset_counts();
+        service
+            .compile_books(&scope_a, &opts, None)
+            .await
+            .expect("switch back to scope A succeeds");
+        assert_eq!(wi_repo.list_entries_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(wi_repo.get_entries_by_keys_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            compiler_repo
+                .list_compiled_units_calls
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(compiler_repo.replace_scoped_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            compiler_repo.touch_scope_views_calls.load(Ordering::SeqCst) >= 1,
+            "warm scope-view hit must touch LRU timestamps"
+        );
+
+        // 4. Mutate `char_a` alone -> selective invalidation invalidates `(global, hash_a)` and
+        //    refreshes it while leaving `(global, hash_b)` completely untouched (same generation)!
+        let view_b_before = compiler_repo
+            .list_book_scope_views(&[global.to_string()], &hash_b)
+            .await
+            .unwrap()
+            .pop()
+            .expect("global Scope B view exists");
+
+        wi_repo
+            .put_book(
+                char_a,
+                2,
+                vec![make_test_entry(
+                    char_a,
+                    11,
+                    "霜狼徽记",
+                    &["霜狼徽记"],
+                    "新版霜狼徽记（迁至 uid=11），触发【星辉圣殿】的寒霜共鸣。",
+                    false,
+                )],
+            )
+            .await;
+
+        compiler_repo.reset_counts();
+        service
+            .compile_books(&[char_a.to_string()], &opts, None)
+            .await
+            .expect("single-book mutate char_a succeeds");
+
+        let view_b_after = compiler_repo
+            .list_book_scope_views(&[global.to_string()], &hash_b)
+            .await
+            .unwrap()
+            .pop()
+            .expect("global Scope B view still exists");
+        assert_eq!(
+            view_b_after.graph_generation, view_b_before.graph_generation,
+            "mutating char_a must NOT invalidate unrelated Scope B view"
+        );
+        assert!(view_b_after.is_complete());
+
+        let deps_a_after = compiler_repo
+            .list_compiled_dependencies_in_scope(&[global.to_string()], &hash_a)
+            .await
+            .unwrap();
+        assert!(
+            deps_a_after
+                .iter()
+                .any(|e| e.target_book == char_a && e.target_uid == 11),
+            "Scope A must be refreshed to point to char_a#11: {deps_a_after:?}"
+        );
+        assert!(
+            !deps_a_after
+                .iter()
+                .any(|e| e.target_book == char_a && e.target_uid == 10),
+            "stale char_a#10 edge must be removed: {deps_a_after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_linking_skips_suppressed_mentions_and_resolves_unit_to_unit_targets() {
+        struct UnitTargetMockEmbedder {
+            seen_queries: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl tt_ports::repositories::vector_repository::LocalEmbeddingRepository
+            for UnitTargetMockEmbedder
+        {
+            async fn embed(
+                &self,
+                request: tt_ports::repositories::vector_repository::LocalEmbeddingRequest,
+            ) -> Result<Vec<Vec<f32>>, DomainError> {
+                if request.is_query {
+                    self.seen_queries
+                        .lock()
+                        .await
+                        .extend(request.texts.iter().cloned());
+                }
+                let mut out = Vec::with_capacity(request.texts.len());
+                for text in &request.texts {
+                    let v = if request.is_query {
+                        if text.contains("暗影毒瘴阶段") {
+                            vec![0.95, 0.10, (1.0_f32 - 0.95 * 0.95 - 0.01).sqrt()]
+                        } else {
+                            vec![0.10, 0.10, (1.0_f32 - 0.02).sqrt()]
+                        }
+                    } else if text.contains("腐蚀毒雾") {
+                        vec![1.0, 0.0, 0.0]
+                    } else if text.contains("雷霆风暴") {
+                        vec![0.0, 1.0, 0.0]
+                    } else {
+                        vec![0.2, 0.2, (1.0_f32 - 0.08).sqrt()]
+                    };
+                    out.push(v);
+                }
+                Ok(out)
+            }
+        }
+
+        let wi_repo = Arc::new(CountingWorldInfoRepo::default());
+        let compiler_repo = Arc::new(CountingMemoryCompilerRepo::default());
+        let vector_repo = Arc::new(CountingVectorRepo::default());
+        let mock_embedder = Arc::new(UnitTargetMockEmbedder {
+            seen_queries: Mutex::new(Vec::new()),
+        });
+        let ios_policy = tt_domain::ios_policy::resolve_ios_policy_activation_report(
+            tt_domain::ios_policy::IosPolicyScope::Ignored,
+            None,
+            None,
+        )
+        .expect("ios policy resolves");
+        let embedding_service =
+            Arc::new(crate::services::embedding_service::EmbeddingService::new(
+                Arc::new(StubRemoteEmbedder),
+                mock_embedder.clone(),
+                Arc::new(crate::test_support::TestSecretRepository::with_entries(&[])),
+                ios_policy,
+            ));
+
+        let book = "单元级向量语义链接书";
+        let poison_body = "腐蚀毒雾会持续侵蚀护甲并削弱治疗效果，所有近战单位必须撤离中心祭坛，并在外环石柱后方交替净化毒素残留。".repeat(10);
+        let storm_body = "雷霆风暴将在场地四周落下连锁闪电，迫使小队分散站位、及时打断咏唱，并利用避雷符文阵分摊高压电弧冲击。".repeat(10);
+        let multi_unit_content = format!("## 毒雾姿态\n{poison_body}\n\n## 雷暴姿态\n{storm_body}");
+        let multi_unit_target = make_test_entry(
+            book,
+            1,
+            "深渊首领机制",
+            &["深渊首领"],
+            &multi_unit_content,
+            false,
+        );
+        let source_entry = make_test_entry(
+            book,
+            2,
+            "秘境战术手册",
+            &["秘境战术"],
+            "当血量跌破半数时，会立刻触发【暗影毒瘴阶段】；但绝不会触发【被废止的旧式狂暴】。",
+            false,
+        );
+        wi_repo
+            .put_book(book, 1, vec![multi_unit_target, source_entry])
+            .await;
+
+        let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+            .with_vector_recall(vector_repo, embedding_service);
+
+        service
+            .compile_books(&[book.to_string()], &CompileBooksOptions::default(), None)
+            .await
+            .expect("unit-to-unit vector linking compile succeeds");
+
+        let target_units: Vec<CompiledUnit> = compiler_repo
+            .list_compiled_units(&[book.to_string()])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|u| u.uid == 1)
+            .collect();
+        assert!(
+            target_units.len() >= 2,
+            "multi-section >650-token target must compile into >= 2 units, got {}",
+            target_units.len()
+        );
+        let poison_unit = target_units
+            .iter()
+            .find(|u| u.title.contains("毒雾姿态"))
+            .expect("poison stance unit must exist");
+
+        // Explicitly negated mention (`绝不会触发【被废止的旧式狂暴】`) must NEVER be embedded!
+        let queries = mock_embedder.seen_queries.lock().await;
+        assert_eq!(
+            queries.len(),
+            1,
+            "only the positive unresolved mention should be embedded: {queries:?}"
+        );
+        let mention_heads: Vec<&str> = queries
+            .iter()
+            .map(|q| q.split(" | ").next().unwrap_or(q.as_str()))
+            .collect();
+        assert!(
+            !mention_heads.iter().any(|h| h.contains("被废止的旧式狂暴")),
+            "suppressed negated mention must skip vector embedding: {queries:?}"
+        );
+        assert!(
+            mention_heads.iter().any(|h| h.contains("暗影毒瘴阶段")),
+            "positive unresolved mention must be embedded: {queries:?}"
+        );
+        drop(queries);
+
+        let deps = compiler_repo
+            .list_compiled_dependencies(&[book.to_string()])
+            .await
+            .unwrap();
+        let unit_edge = deps
+            .iter()
+            .find(|e| {
+                e.source_uid == 2
+                    && e.target_uid == 1
+                    && e.resolution_source == EdgeResolutionSource::SemanticVector
+            })
+            .expect("unit-to-unit SemanticVector edge 2 -> 1 must be persisted");
+        assert_eq!(
+            unit_edge.target_unit_id, poison_unit.unit_id,
+            "winning unit target must populate exact poison target_unit_id: {unit_edge:?}"
+        );
+        assert_eq!(unit_edge.polarity, DependencyPolarity::Positive);
+        assert!(unit_edge.activation_confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE);
+        assert!(
+            unit_edge.activation_condition.contains("血量跌破半数"),
+            "activation_condition must propagate from mention: {unit_edge:?}"
+        );
+    }
+
+    #[test]
+    fn llm_extracted_dependency_resolves_polarity_activation_and_target_unit_id() {
+        let aliases = vec![
+            CompiledEntityAlias {
+                book_name: "BookA".to_string(),
+                uid: 1,
+                unit_id: "BookA#1#u01".to_string(),
+                canonical_name: "深渊仪式".to_string(),
+                alias_raw: "毒雾姿态".to_string(),
+                alias_norm: "毒雾姿态".to_string(),
+                alias_source: "unit_title".to_string(),
+            },
+            CompiledEntityAlias {
+                book_name: "BookA".to_string(),
+                uid: 2,
+                unit_id: String::new(),
+                canonical_name: "旧式契约".to_string(),
+                alias_raw: "旧式契约".to_string(),
+                alias_norm: "旧式契约".to_string(),
+                alias_source: "comment".to_string(),
+            },
+        ];
+
+        let deps = vec![
+            super::LlmExtractedDependency {
+                target_raw: "毒雾姿态".to_string(),
+                relation: DependencyRelation::Triggers,
+                confidence: 0.90,
+                source_unit_id: "BookA#9#u00".to_string(),
+                target_unit_id: String::new(),
+                polarity: None,
+                activation_confidence: None,
+                activation_condition: Some("  满月之夜  ".to_string()),
+            },
+            super::LlmExtractedDependency {
+                target_raw: "旧式契约".to_string(),
+                relation: DependencyRelation::References,
+                confidence: 0.88,
+                source_unit_id: "BookA#9#u00".to_string(),
+                target_unit_id: "BookA#2#u03".to_string(),
+                polarity: Some("negated".to_string()),
+                activation_confidence: None,
+                activation_condition: None,
+            },
+            super::LlmExtractedDependency {
+                target_raw: "旧式契约".to_string(),
+                relation: DependencyRelation::Requires,
+                confidence: 0.80,
+                source_unit_id: "BookA#9#u01".to_string(),
+                target_unit_id: String::new(),
+                polarity: Some("uncertain".to_string()),
+                activation_confidence: Some(1.5),
+                activation_condition: Some("除非持钥者许可".to_string()),
+            },
+        ];
+
+        let edges = super::resolve_llm_dependencies_against_aliases(
+            &[("BookA", 9, deps.as_slice())],
+            &aliases,
+        );
+        assert_eq!(edges.len(), 3);
+
+        let e_pos = edges
+            .iter()
+            .find(|e| e.target_uid == 1)
+            .expect("positive unit edge present");
+        assert_eq!(e_pos.target_unit_id, "BookA#1#u01");
+        assert_eq!(e_pos.polarity, DependencyPolarity::Positive);
+        assert!((e_pos.activation_confidence - 0.92).abs() < 1e-5);
+        assert_eq!(e_pos.activation_condition, "满月之夜");
+
+        let e_neg = edges
+            .iter()
+            .find(|e| e.target_uid == 2 && e.source_unit_id == "BookA#9#u00")
+            .expect("negated edge present");
+        assert_eq!(e_neg.target_unit_id, "BookA#2#u03");
+        assert_eq!(e_neg.polarity, DependencyPolarity::Negated);
+        assert!((e_neg.activation_confidence - 0.05).abs() < 1e-5);
+        assert!(e_neg.activation_condition.is_empty());
+
+        let e_unc = edges
+            .iter()
+            .find(|e| e.target_uid == 2 && e.source_unit_id == "BookA#9#u01")
+            .expect("uncertain edge present");
+        assert_eq!(e_unc.polarity, DependencyPolarity::Uncertain);
+        assert!((e_unc.activation_confidence - 1.0).abs() < 1e-5);
+        assert_eq!(e_unc.activation_condition, "除非持钥者许可");
     }
 }

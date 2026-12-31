@@ -25,14 +25,14 @@ use crate::services::world_compiler_service::planner::{
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::WorldBookScope;
 use tt_domain::models::world_info::compiler::{
-    CompiledBookManifest, CompiledDependencyEdge, CompiledEntityAlias, CompiledEntryBundle,
-    CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode, DependencyRelation,
-    EdgeResolutionSource, EntryAudience, EntrySemanticRole, TripleViewKind, UnitKind,
-    WORLD_IR_VERSION,
+    CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge, CompiledEntityAlias,
+    CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit, CompilerSourceMode,
+    DependencyPolarity, DependencyRelation, EdgeResolutionSource, EntryAudience, EntrySemanticRole,
+    TripleViewKind, UnitKind, WORLD_IR_VERSION,
 };
 use tt_domain::models::world_info::distill::estimate_tokens_fast;
 use tt_ports::repositories::world_compiler_repository::{
-    BookManifestUpdate, CompiledUnitFtsHit, WorldCompilerRepository,
+    BookManifestUpdate, CompiledUnitFtsHit, ScopedSemanticGraphCas, WorldCompilerRepository,
 };
 
 type StepHandler = Box<
@@ -2200,6 +2200,88 @@ impl WorldCompilerRepository for SlowToolWorldCompilerRepo {
     ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
         self.inner
             .list_compiled_dependencies_for_sources(source_keys, limit)
+            .await
+    }
+    async fn replace_book_scoped_semantic_graph(
+        &self,
+        book_name: &str,
+        cas: &ScopedSemanticGraphCas,
+        aliases: Option<Vec<CompiledEntityAlias>>,
+        intra_dependencies: Option<Vec<CompiledDependencyEdge>>,
+        cross_dependencies: Vec<CompiledDependencyEdge>,
+        scope_view: CompiledBookScopeView,
+        book_graph_state: Option<tt_domain::models::world_info::compiler::CompiledBookGraphState>,
+    ) -> Result<i64, DomainError> {
+        self.inner
+            .replace_book_scoped_semantic_graph(
+                book_name,
+                cas,
+                aliases,
+                intra_dependencies,
+                cross_dependencies,
+                scope_view,
+                book_graph_state,
+            )
+            .await
+    }
+    async fn list_book_scope_views(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        self.inner
+            .list_book_scope_views(book_names, scope_hash)
+            .await
+    }
+    async fn list_all_book_scope_views_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        self.inner
+            .list_all_book_scope_views_referencing(referenced_books)
+            .await
+    }
+    async fn invalidate_book_scope_views_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<usize, DomainError> {
+        self.inner
+            .invalidate_book_scope_views_referencing(referenced_books)
+            .await
+    }
+    async fn touch_book_scope_views(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+        now_ms: i64,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .touch_book_scope_views(book_names, scope_hash, now_ms)
+            .await
+    }
+    async fn list_compiled_dependencies_in_scope(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_in_scope(book_names, scope_hash)
+            .await
+    }
+    async fn list_compiled_dependencies_for_sources_in_scope(
+        &self,
+        source_keys: &[(String, i64)],
+        source_unit_ids: Option<&[(String, i64, String)]>,
+        scope_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_for_sources_in_scope(
+                source_keys,
+                source_unit_ids,
+                scope_hash,
+                limit,
+            )
             .await
     }
 }
@@ -4471,11 +4553,9 @@ async fn local_dependency_closure_resolves_4hop_chain_with_zero_agent_calls() {
         assert_eq!(llm_res.trace.dependency_closure_entries_added, 3);
         assert_eq!(llm_res.trace.uncertain_dependency_edges_count, 0);
         assert!(
-            llm_res
-                .trace
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("closure: hops=3, added_entries=3, uncertain_edges=0")),
+            llm_res.trace.diagnostics.iter().any(|d| d.contains(
+                "closure: hops=3, added_entries=3, suppressed_edges=0, uncertain_edges=0"
+            )),
             "variant `{variant_label}` missing closure diagnostic: {:?}",
             llm_res.trace.diagnostics
         );
@@ -4637,8 +4717,12 @@ async fn local_dependency_closure_blocks_disabled_prob0_and_dynamic_ejs_and_hand
         source_unit_id: format!("{book}#{src_uid}#u00:core"),
         target_book: book.to_string(),
         target_uid: dst_uid,
+        target_unit_id: String::new(),
         relation: DependencyRelation::Triggers,
+        polarity: DependencyPolarity::Positive,
         confidence: 0.96,
+        activation_confidence: 0.95,
+        activation_condition: String::new(),
         resolution_source: EdgeResolutionSource::ExactAlias,
         matched_mention: mention.to_string(),
     };
@@ -4833,8 +4917,12 @@ async fn uncertain_compiled_dependency_edge_wakes_agent() {
                 source_unit_id: u1.clone(),
                 target_book: book.to_string(),
                 target_uid: 2,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.60,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::SemanticVector,
                 matched_mention: "灰塔秘境".to_string(),
             }],
@@ -4930,8 +5018,12 @@ async fn uncertain_compiled_dependency_edge_wakes_agent() {
                 source_unit_id: u1.clone(),
                 target_book: book.to_string(),
                 target_uid: 3,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::Triggers,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.95,
+                activation_confidence: 0.95,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::ExactAlias,
                 matched_mention: "互斥姿态条文".to_string(),
             }],
@@ -4985,8 +5077,12 @@ async fn uncertain_compiled_dependency_edge_wakes_agent() {
                 source_unit_id: u1,
                 target_book: book.to_string(),
                 target_uid: 4,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.95,
+                activation_confidence: 0.95,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::ExactAlias,
                 matched_mention: "超预算古籍长卷".to_string(),
             }],
@@ -5086,6 +5182,7 @@ async fn length_free_zero_hit_gate_wakes_short_gameplay_question_and_skips_long_
     aliases.push(CompiledEntityAlias {
         book_name: book.to_string(),
         uid: 3,
+        unit_id: String::new(),
         canonical_name: "秘银圣约".to_string(),
         alias_raw: "星辉圣契".to_string(),
         alias_norm: "星辉圣契".to_string(),
@@ -5314,8 +5411,12 @@ async fn closure_truncation_at_depth_5_and_capacity_12_wakes_agent() {
             source_unit_id: src_unit_id.to_string(),
             target_book: book.to_string(),
             target_uid: dst,
+            target_unit_id: String::new(),
             relation: DependencyRelation::References,
+            polarity: DependencyPolarity::Positive,
             confidence: 0.90,
+            activation_confidence: 0.90,
+            activation_condition: String::new(),
             resolution_source: EdgeResolutionSource::SemanticVector,
             matched_mention: mention.to_string(),
         };
@@ -5681,8 +5782,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                     source_unit_id: u1.clone(),
                     target_book: book.to_string(),
                     target_uid: 2,
+                    target_unit_id: String::new(),
                     relation: DependencyRelation::Requires,
+                    polarity: DependencyPolarity::Positive,
                     confidence: 0.62,
+                    activation_confidence: 0.90,
+                    activation_condition: String::new(),
                     resolution_source: EdgeResolutionSource::SemanticVector,
                     matched_mention: "深海观测点".to_string(),
                 },
@@ -5692,8 +5797,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                     source_unit_id: u1.clone(),
                     target_book: book.to_string(),
                     target_uid: 3,
+                    target_unit_id: String::new(),
                     relation: DependencyRelation::References,
+                    polarity: DependencyPolarity::Positive,
                     confidence: 0.66,
+                    activation_confidence: 0.90,
+                    activation_condition: String::new(),
                     resolution_source: EdgeResolutionSource::SemanticVector,
                     matched_mention: "已禁用目标".to_string(),
                 },
@@ -5703,8 +5812,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                     source_unit_id: u1.clone(),
                     target_book: book.to_string(),
                     target_uid: 4,
+                    target_unit_id: String::new(),
                     relation: DependencyRelation::References,
+                    polarity: DependencyPolarity::Positive,
                     confidence: 0.65,
+                    activation_confidence: 0.90,
+                    activation_condition: String::new(),
                     resolution_source: EdgeResolutionSource::SemanticVector,
                     matched_mention: "未激活目标".to_string(),
                 },
@@ -5714,8 +5827,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                     source_unit_id: u5.clone(),
                     target_book: book.to_string(),
                     target_uid: 2,
+                    target_unit_id: String::new(),
                     relation: DependencyRelation::Triggers,
+                    polarity: DependencyPolarity::Positive,
                     confidence: 0.60,
+                    activation_confidence: 0.90,
+                    activation_condition: String::new(),
                     resolution_source: EdgeResolutionSource::SemanticVector,
                     matched_mention: "契约关联观测点".to_string(),
                 },
@@ -5818,8 +5935,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                 source_unit_id: u1.clone(),
                 target_book: book.to_string(),
                 target_uid: 2,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.55,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::SemanticVector,
                 matched_mention: "深海观测点".to_string(),
             },
@@ -5834,8 +5955,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                 source_unit_id: u1.clone(),
                 target_book: book.to_string(),
                 target_uid: 3,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.69,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::SemanticVector,
                 matched_mention: "直注禁用条目".to_string(),
             },
@@ -5850,8 +5975,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                 source_unit_id: u1,
                 target_book: book.to_string(),
                 target_uid: 4,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.68,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::SemanticVector,
                 matched_mention: "直注失格条目".to_string(),
             },
@@ -5932,8 +6061,12 @@ async fn uncertain_dependency_hints_are_forwarded_to_agent_and_prioritized_over_
                 source_unit_id: u5,
                 target_book: book.to_string(),
                 target_uid: 2,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::Triggers,
+                polarity: DependencyPolarity::Positive,
                 confidence: 0.60,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::SemanticVector,
                 matched_mention: "契约关联观测点".to_string(),
             },
@@ -6525,6 +6658,92 @@ impl WorldCompilerRepository for RecordingDepsWorldCompilerRepo {
             .list_compiled_dependencies_for_sources(source_keys, limit)
             .await
     }
+    async fn replace_book_scoped_semantic_graph(
+        &self,
+        book_name: &str,
+        cas: &ScopedSemanticGraphCas,
+        aliases: Option<Vec<CompiledEntityAlias>>,
+        intra_dependencies: Option<Vec<CompiledDependencyEdge>>,
+        cross_dependencies: Vec<CompiledDependencyEdge>,
+        scope_view: CompiledBookScopeView,
+        book_graph_state: Option<tt_domain::models::world_info::compiler::CompiledBookGraphState>,
+    ) -> Result<i64, DomainError> {
+        self.inner
+            .replace_book_scoped_semantic_graph(
+                book_name,
+                cas,
+                aliases,
+                intra_dependencies,
+                cross_dependencies,
+                scope_view,
+                book_graph_state,
+            )
+            .await
+    }
+    async fn list_book_scope_views(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        self.inner
+            .list_book_scope_views(book_names, scope_hash)
+            .await
+    }
+    async fn list_all_book_scope_views_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        self.inner
+            .list_all_book_scope_views_referencing(referenced_books)
+            .await
+    }
+    async fn invalidate_book_scope_views_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<usize, DomainError> {
+        self.inner
+            .invalidate_book_scope_views_referencing(referenced_books)
+            .await
+    }
+    async fn touch_book_scope_views(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+        now_ms: i64,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .touch_book_scope_views(book_names, scope_hash, now_ms)
+            .await
+    }
+    async fn list_compiled_dependencies_in_scope(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_in_scope(book_names, scope_hash)
+            .await
+    }
+    async fn list_compiled_dependencies_for_sources_in_scope(
+        &self,
+        source_keys: &[(String, i64)],
+        source_unit_ids: Option<&[(String, i64, String)]>,
+        scope_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.recorded_queries
+            .lock()
+            .await
+            .push((source_keys.to_vec(), limit));
+        self.inner
+            .list_compiled_dependencies_for_sources_in_scope(
+                source_keys,
+                source_unit_ids,
+                scope_hash,
+                limit,
+            )
+            .await
+    }
 }
 
 #[tokio::test]
@@ -6662,8 +6881,12 @@ async fn closure_truncation_probe_detects_valid_17th_edge_past_16_invalid_edges_
                 source_unit_id: unit_ids[&src_uid].clone(),
                 target_book: target_book.to_string(),
                 target_uid,
+                target_unit_id: String::new(),
                 relation: DependencyRelation::References,
+                polarity: DependencyPolarity::Positive,
                 confidence,
+                activation_confidence: 0.90,
+                activation_condition: String::new(),
                 resolution_source: EdgeResolutionSource::SemanticVector,
                 matched_mention: mention.to_string(),
             }
@@ -7161,5 +7384,1743 @@ async fn closure_truncation_probe_detects_valid_17th_edge_past_16_invalid_edges_
         ),
         super::LocalSufficiencyDecision::InvokeAgent,
         "fail-closed saturated BFS hop must return InvokeAgent"
+    );
+}
+
+#[tokio::test]
+async fn v12_mega_entry_source_unit_isolation_prevents_unadmitted_weapon_leakage() {
+    let book = "源单元隔离兵器书";
+    let weapon_specs: [(&str, &str); 15] = [
+        (
+            "银匕",
+            "银匕是巡夜学徒常用的轻便短刃，编号 WEAPON_SILVER_U00。",
+        ),
+        ("青铜矛", "青铜矛多配发给港口守卫，编号 WEAPON_SPEAR_U01。"),
+        ("黑铁战斧", "黑铁战斧用于破甲劈砍，编号 WEAPON_AXE_U02。"),
+        ("紫杉长弓", "紫杉长弓射程稳定，编号 WEAPON_BOW_U03。"),
+        ("乌木法杖", "乌木法杖导魔平顺，编号 WEAPON_STAFF_U04。"),
+        ("灰钢短剑", "灰钢短剑适合近身格挡，编号 WEAPON_SHORT_U05。"),
+        (
+            "铜柄匕首",
+            "铜柄匕首常见于商队护卫，编号 WEAPON_KNIFE_U06。",
+        ),
+        ("双刃戟", "双刃戟常驻北城门卫队，编号 WEAPON_HALBERD_U07。"),
+        ("精钢长枪", "精钢长枪用于骑兵冲锋，编号 WEAPON_LANCE_U08。"),
+        ("秘银细剑", "秘银细剑轻盈迅捷，编号 WEAPON_RAPIER_U09。"),
+        ("白蜡木弩", "白蜡木弩装填便捷，编号 WEAPON_XBOW_U10。"),
+        ("链枷", "链枷擅长击碎盾牌，编号 WEAPON_FLAIL_U11。"),
+        ("弯月镰", "弯月镰多用于收割草药，编号 WEAPON_SICKLE_U12。"),
+        (
+            "寒铁重锤",
+            "寒铁重锤由北方铁匠打造，编号 WEAPON_HAMMER_U13。",
+        ),
+        (
+            "赤色长剑",
+            "赤色长剑唯有在【月蚀仪式】启动时才会唤醒禁忌火焰，编号 WEAPON_CRIMSON_U14。",
+        ),
+    ];
+
+    let mut mega_content = String::new();
+    let mut spans = Vec::<(usize, usize, String, String)>::with_capacity(weapon_specs.len());
+    for (title, body) in weapon_specs {
+        if !mega_content.is_empty() {
+            mega_content.push('\n');
+        }
+        let start = mega_content.len();
+        mega_content.push_str(body);
+        let end = mega_content.len();
+        spans.push((start, end, title.to_string(), body.to_string()));
+    }
+
+    let weapons_entry = make_entry(
+        book,
+        1,
+        "帝国兵器图鉴",
+        &["银匕"],
+        &mega_content,
+        false,
+        false,
+    );
+    let eclipse_entry = make_entry(
+        book,
+        2,
+        "月蚀仪式",
+        &["月蚀仪式"],
+        "月蚀仪式是绯红教会最深层的午夜禁仪（ECLIPSE_LEAK_FORBIDDEN_02）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(book, 1, vec![weapons_entry, eclipse_entry])
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Replace Entry 1's compiled bundle with exact 15 byte-accurate weapon units (`u00:银匕` .. `u14:赤色长剑`).
+    let entry1_rec = compiler_repo
+        .list_compiled_entries_for_keys(&[(book.to_string(), 1)])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("compiled entry 1");
+    let weapon_units: Vec<CompiledUnit> = spans
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (byte_start, byte_end, title, body))| CompiledUnit {
+            unit_id: format!("{book}#1#u{idx:02}:{title}"),
+            book_name: book.to_string(),
+            uid: 1,
+            content_sha256: entry1_rec.content_sha256.clone(),
+            unit_kind: UnitKind::EntityFacet,
+            facet: format!("item_{idx:02}"),
+            domain_slot: "entity:lore".to_string(),
+            exclusive_group: String::new(),
+            title: title.clone(),
+            compact_text: body.clone(),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            trigger_intents: vec![title],
+            byte_start,
+            byte_end,
+            token_count: estimate_tokens_fast(&body).max(1),
+            requires_runtime_eval: false,
+        })
+        .collect();
+    let u00_id = weapon_units[0].unit_id.clone();
+    let u14_id = weapon_units[14].unit_id.clone();
+    compiler_repo
+        .upsert_compiled_entry_bundle(CompiledEntryBundle {
+            entry: entry1_rec,
+            units: weapon_units,
+            triples: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let eclipse_unit_id = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Only unadmitted `u14:赤色长剑` links to `月蚀仪式`; `u00:银匕` has ZERO outbound edges.
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![CompiledDependencyEdge {
+                source_book: book.to_string(),
+                source_uid: 1,
+                source_unit_id: u14_id.clone(),
+                target_book: book.to_string(),
+                target_uid: 2,
+                target_unit_id: eclipse_unit_id,
+                relation: DependencyRelation::Triggers,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.96,
+                activation_confidence: 0.95,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "月蚀仪式".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我抽出腰间的银匕擦拭刀锋。".to_string(),
+        token_budget: 3000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+    let book_names = ordered_unique_book_names(&req.scoped_books);
+    let book_scope = build_book_scope_by_name(&req.scoped_books);
+    let signals = build_query_signals(&req);
+    let mut inspect_trace = WorldCompilerTurnTrace::default();
+    let inspect_state = retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope,
+        &signals,
+        3000,
+        &mut inspect_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieved state");
+
+    assert!(
+        inspect_state
+            .candidate_slate
+            .iter()
+            .any(|c| c.unit.unit_id == u00_id),
+        "u00:银匕 must be seeded in candidate_slate"
+    );
+    assert!(
+        !inspect_state
+            .candidate_slate
+            .iter()
+            .any(|c| c.unit.unit_id == u14_id),
+        "u14:赤色长剑 must NOT be seeded in candidate_slate"
+    );
+    assert!(
+        !inspect_state
+            .candidate_slate
+            .iter()
+            .any(|c| c.unit.uid == 2),
+        "月蚀仪式 must NEVER leak from unadmitted sibling unit u14"
+    );
+    assert_eq!(inspect_trace.dependency_closure_entries_added, 0);
+    assert_eq!(inspect_trace.dependency_closure_hops, 0);
+    assert!(!inspect_state.closure_truncated);
+
+    let never_llm = ScriptedAgentLlmClient::new(|step, _| {
+        panic!("source-unit isolation turn must require 0 Agent calls (got step {step})")
+    });
+    let result = service
+        .plan_world_context(&req, Some(&never_llm))
+        .await
+        .expect("isolated mega-entry turn succeeds with 0 Agent calls");
+
+    assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
+    assert!(result.trace.agent_skipped_sufficient);
+    assert_eq!(result.trace.dependency_closure_entries_added, 0);
+    assert_eq!(result.trace.dependency_closure_hops, 0);
+    assert!(result.brief.text.contains("WEAPON_SILVER_U00"));
+    assert!(
+        !result.brief.text.contains("ECLIPSE_LEAK_FORBIDDEN_02"),
+        "月蚀仪式 must never appear in brief:\n{}",
+        result.brief.text
+    );
+    assert!(!result.admitted_entry_keys.contains(&(book.to_string(), 2)));
+}
+
+#[tokio::test]
+async fn v12_unit_to_unit_target_precision_admits_only_referenced_unit_in_multi_unit_encyclopedia()
+{
+    let book = "单元精准跳转百科书";
+    let sword_body = "赤色长剑剑格刻有古纹 SWORD_SEED_U14，唯有在【月蚀仪式】启动时才会点燃绯炎。";
+    let sword_entry = make_entry(book, 1, "武器档案", &["赤色长剑"], sword_body, false, false);
+
+    let ritual_u00_body =
+        "月蚀仪式于满月掩影时咏唱，会唤醒受术者体内的【赤月血脉】（ECLIPSE_UNIT_U00）。";
+    let ritual_u01_body = "净水祈祷用于澄澈井水并驱散旅途疲惫（WATER_PRAYER_FORBIDDEN_U01）。";
+    let ritual_u02_body = "唤风咒仪可借来轻柔海风推动帆船前行（WIND_CHANT_FORBIDDEN_U02）。";
+    let encyclopedia_content = format!("{ritual_u00_body}\n{ritual_u01_body}\n{ritual_u02_body}");
+    let u00_start = 0usize;
+    let u00_end = ritual_u00_body.len();
+    let u01_start = u00_end + 1;
+    let u01_end = u01_start + ritual_u01_body.len();
+    let u02_start = u01_end + 1;
+    let u02_end = u02_start + ritual_u02_body.len();
+
+    let encyclopedia_entry = make_entry(
+        book,
+        2,
+        "仪式百科",
+        &["仪式百科"],
+        &encyclopedia_content,
+        false,
+        false,
+    );
+    let bloodline_entry = make_entry(
+        book,
+        3,
+        "赤月血脉",
+        &["赤月血脉"],
+        "赤月血脉苏醒时必须执行【血脉觉醒检定】（CRIMSON_BLOODLINE_03）。",
+        false,
+        false,
+    );
+    let check_entry = make_entry(
+        book,
+        4,
+        "血脉觉醒检定",
+        &["血脉觉醒检定"],
+        "血脉觉醒检定：2d6 + 意志 >= 12，失败则陷入猩红狂躁（AWAKENING_CHECK_04）。",
+        false,
+        false,
+    );
+    let unrelated_shrine_entry = make_entry(
+        book,
+        5,
+        "海神圣所",
+        &["海神圣所"],
+        "海神圣所是与净水祈祷相连的无关地点（UNRELATED_SHRINE_FORBIDDEN_05）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(
+            book,
+            1,
+            vec![
+                sword_entry,
+                encyclopedia_entry,
+                bloodline_entry,
+                check_entry,
+                unrelated_shrine_entry,
+            ],
+        )
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Give Entry 1 unit `u14:赤色长剑` and Entry 2 three distinct encyclopedia units (`u00`, `u01`, `u02`).
+    let entry1_rec = compiler_repo
+        .list_compiled_entries_for_keys(&[(book.to_string(), 1)])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("entry 1");
+    let sword_unit_id = format!("{book}#1#u14:赤色长剑");
+    compiler_repo
+        .upsert_compiled_entry_bundle(CompiledEntryBundle {
+            entry: entry1_rec.clone(),
+            units: vec![CompiledUnit {
+                unit_id: sword_unit_id.clone(),
+                book_name: book.to_string(),
+                uid: 1,
+                content_sha256: entry1_rec.content_sha256,
+                unit_kind: UnitKind::EntityFacet,
+                facet: "item_14".to_string(),
+                domain_slot: "entity:lore".to_string(),
+                exclusive_group: String::new(),
+                title: "赤色长剑".to_string(),
+                compact_text: sword_body.to_string(),
+                activation_condition: String::new(),
+                termination_condition: String::new(),
+                trigger_intents: vec!["赤色长剑".to_string()],
+                byte_start: 0,
+                byte_end: sword_body.len(),
+                token_count: estimate_tokens_fast(sword_body).max(1),
+                requires_runtime_eval: false,
+            }],
+            triples: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let entry2_rec = compiler_repo
+        .list_compiled_entries_for_keys(&[(book.to_string(), 2)])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("entry 2");
+    let ritual_u00_id = format!("{book}#2#u00:月蚀仪式");
+    let ritual_u01_id = format!("{book}#2#u01:净水祈祷");
+    let ritual_u02_id = format!("{book}#2#u02:唤风咒仪");
+    compiler_repo
+        .upsert_compiled_entry_bundle(CompiledEntryBundle {
+            entry: entry2_rec.clone(),
+            units: vec![
+                CompiledUnit {
+                    unit_id: ritual_u00_id.clone(),
+                    book_name: book.to_string(),
+                    uid: 2,
+                    content_sha256: entry2_rec.content_sha256.clone(),
+                    unit_kind: UnitKind::EntityFacet,
+                    facet: "ritual_00".to_string(),
+                    domain_slot: "entity:lore".to_string(),
+                    exclusive_group: String::new(),
+                    title: "月蚀仪式".to_string(),
+                    compact_text: ritual_u00_body.to_string(),
+                    activation_condition: String::new(),
+                    termination_condition: String::new(),
+                    trigger_intents: vec!["月蚀仪式".to_string()],
+                    byte_start: u00_start,
+                    byte_end: u00_end,
+                    token_count: estimate_tokens_fast(ritual_u00_body).max(1),
+                    requires_runtime_eval: false,
+                },
+                CompiledUnit {
+                    unit_id: ritual_u01_id.clone(),
+                    book_name: book.to_string(),
+                    uid: 2,
+                    content_sha256: entry2_rec.content_sha256.clone(),
+                    unit_kind: UnitKind::EntityFacet,
+                    facet: "ritual_01".to_string(),
+                    domain_slot: "entity:lore".to_string(),
+                    exclusive_group: String::new(),
+                    title: "净水祈祷".to_string(),
+                    compact_text: ritual_u01_body.to_string(),
+                    activation_condition: String::new(),
+                    termination_condition: String::new(),
+                    trigger_intents: vec!["净水祈祷".to_string()],
+                    byte_start: u01_start,
+                    byte_end: u01_end,
+                    token_count: estimate_tokens_fast(ritual_u01_body).max(1),
+                    requires_runtime_eval: false,
+                },
+                CompiledUnit {
+                    unit_id: ritual_u02_id.clone(),
+                    book_name: book.to_string(),
+                    uid: 2,
+                    content_sha256: entry2_rec.content_sha256,
+                    unit_kind: UnitKind::EntityFacet,
+                    facet: "ritual_02".to_string(),
+                    domain_slot: "entity:lore".to_string(),
+                    exclusive_group: String::new(),
+                    title: "唤风咒仪".to_string(),
+                    compact_text: ritual_u02_body.to_string(),
+                    activation_condition: String::new(),
+                    termination_condition: String::new(),
+                    trigger_intents: vec!["唤风咒仪".to_string()],
+                    byte_start: u02_start,
+                    byte_end: u02_end,
+                    token_count: estimate_tokens_fast(ritual_u02_body).max(1),
+                    requires_runtime_eval: false,
+                },
+            ],
+            triples: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let bloodline_unit_id = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 3)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let check_unit_id = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 4)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let shrine_unit_id = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 5)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![
+                CompiledDependencyEdge {
+                    source_book: book.to_string(),
+                    source_uid: 1,
+                    source_unit_id: sword_unit_id,
+                    target_book: book.to_string(),
+                    target_uid: 2,
+                    target_unit_id: ritual_u00_id.clone(),
+                    relation: DependencyRelation::Triggers,
+                    polarity: DependencyPolarity::Positive,
+                    confidence: 0.96,
+                    activation_confidence: 0.95,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::ExactAlias,
+                    matched_mention: "月蚀仪式".to_string(),
+                },
+                CompiledDependencyEdge {
+                    source_book: book.to_string(),
+                    source_uid: 2,
+                    source_unit_id: ritual_u00_id.clone(),
+                    target_book: book.to_string(),
+                    target_uid: 3,
+                    target_unit_id: bloodline_unit_id.clone(),
+                    relation: DependencyRelation::Triggers,
+                    polarity: DependencyPolarity::Positive,
+                    confidence: 0.95,
+                    activation_confidence: 0.94,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::ExactAlias,
+                    matched_mention: "赤月血脉".to_string(),
+                },
+                // Unadmitted sibling `u01:净水祈祷` has an outbound edge that MUST NOT fire!
+                CompiledDependencyEdge {
+                    source_book: book.to_string(),
+                    source_uid: 2,
+                    source_unit_id: ritual_u01_id.clone(),
+                    target_book: book.to_string(),
+                    target_uid: 5,
+                    target_unit_id: shrine_unit_id,
+                    relation: DependencyRelation::References,
+                    polarity: DependencyPolarity::Positive,
+                    confidence: 0.98,
+                    activation_confidence: 0.98,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::ExactAlias,
+                    matched_mention: "海神圣所".to_string(),
+                },
+                CompiledDependencyEdge {
+                    source_book: book.to_string(),
+                    source_uid: 3,
+                    source_unit_id: bloodline_unit_id.clone(),
+                    target_book: book.to_string(),
+                    target_uid: 4,
+                    target_unit_id: check_unit_id.clone(),
+                    relation: DependencyRelation::Requires,
+                    polarity: DependencyPolarity::Positive,
+                    confidence: 0.94,
+                    activation_confidence: 0.93,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::ExactAlias,
+                    matched_mention: "血脉觉醒检定".to_string(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let never_llm = ScriptedAgentLlmClient::new(|step, _| {
+        panic!("precise unit-to-unit closure chain must require 0 Agent calls (got step {step})")
+    });
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我举起赤色长剑迎向月光。".to_string(),
+        token_budget: 4000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+
+    let result = service
+        .plan_world_context(&req, Some(&never_llm))
+        .await
+        .expect("unit-to-unit precision closure succeeds with 0 Agent calls");
+
+    assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
+    assert!(result.trace.agent_skipped_sufficient);
+    assert_eq!(
+        result.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete")
+    );
+    assert_eq!(result.trace.dependency_closure_hops, 3);
+    assert_eq!(result.trace.dependency_closure_entries_added, 3);
+
+    // ONLY `u00:月蚀仪式` from Entry 2 is admitted; `u01:净水祈祷` and `u02:唤风咒仪` are excluded!
+    assert!(result.brief.included_unit_ids.contains(&ritual_u00_id));
+    assert!(result.brief.included_unit_ids.contains(&bloodline_unit_id));
+    assert!(result.brief.included_unit_ids.contains(&check_unit_id));
+    assert!(!result.brief.included_unit_ids.contains(&ritual_u01_id));
+    assert!(!result.brief.included_unit_ids.contains(&ritual_u02_id));
+
+    for expected in [
+        "SWORD_SEED_U14",
+        "ECLIPSE_UNIT_U00",
+        "CRIMSON_BLOODLINE_03",
+        "AWAKENING_CHECK_04",
+    ] {
+        assert!(
+            result.brief.text.contains(expected),
+            "expected `{expected}` in brief:\n{}",
+            result.brief.text
+        );
+    }
+    for forbidden in [
+        "WATER_PRAYER_FORBIDDEN_U01",
+        "WIND_CHANT_FORBIDDEN_U02",
+        "UNRELATED_SHRINE_FORBIDDEN_05",
+    ] {
+        assert!(
+            !result.brief.text.contains(forbidden),
+            "forbidden sibling/unadmitted target `{forbidden}` leaked into brief:\n{}",
+            result.brief.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn v12_negated_and_deprecated_edges_suppressed_with_zero_hops_and_zero_agent_calls() {
+    let book = "否定废弃边抑制书";
+    let seed = make_entry(
+        book,
+        1,
+        "苍银怀表",
+        &["苍银怀表"],
+        "苍银怀表只是常规钟表（WATCH_SEED_01），与【深渊祭仪】毫无关系，现行规范已废弃【旧式血契】。",
+        false,
+        false,
+    );
+    let negated_target = make_entry(
+        book,
+        2,
+        "深渊祭仪",
+        &["深渊祭仪"],
+        "深渊祭仪是绝不可被否定提及误触发的禁术（NEGATED_FORBIDDEN_02）。",
+        false,
+        false,
+    );
+    let deprecated_target = make_entry(
+        book,
+        3,
+        "旧式血契",
+        &["旧式血契"],
+        "旧式血契已被新版律令废除（DEPRECATED_FORBIDDEN_03）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(book, 1, vec![seed, negated_target, deprecated_target])
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u3 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 3)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![
+                CompiledDependencyEdge {
+                    source_book: book.to_string(),
+                    source_uid: 1,
+                    source_unit_id: u1.clone(),
+                    target_book: book.to_string(),
+                    target_uid: 2,
+                    target_unit_id: u2,
+                    relation: DependencyRelation::References,
+                    polarity: DependencyPolarity::Negated,
+                    confidence: 0.96,
+                    activation_confidence: 0.05,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::ExactAlias,
+                    matched_mention: "深渊祭仪".to_string(),
+                },
+                CompiledDependencyEdge {
+                    source_book: book.to_string(),
+                    source_uid: 1,
+                    source_unit_id: u1,
+                    target_book: book.to_string(),
+                    target_uid: 3,
+                    target_unit_id: u3,
+                    relation: DependencyRelation::Supersedes,
+                    polarity: DependencyPolarity::DeprecatedOrSuperseded,
+                    confidence: 0.95,
+                    activation_confidence: 0.05,
+                    activation_condition: String::new(),
+                    resolution_source: EdgeResolutionSource::ExactAlias,
+                    matched_mention: "旧式血契".to_string(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我打开苍银怀表的表盖核对时间。".to_string(),
+        token_budget: 3000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+    let book_names = ordered_unique_book_names(&req.scoped_books);
+    let book_scope = build_book_scope_by_name(&req.scoped_books);
+    let signals = build_query_signals(&req);
+    let mut inspect_trace = WorldCompilerTurnTrace::default();
+    let inspect_state = retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope,
+        &signals,
+        3000,
+        &mut inspect_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieved state");
+
+    assert!(
+        inspect_trace.dependency_closure_suppressed_edges >= 2,
+        "expected >= 2 suppressed edges, got {}",
+        inspect_trace.dependency_closure_suppressed_edges
+    );
+    assert_eq!(inspect_trace.dependency_closure_hops, 0);
+    assert_eq!(inspect_trace.dependency_closure_entries_added, 0);
+    assert_eq!(inspect_trace.uncertain_dependency_edges_count, 0);
+    assert!(inspect_state.uncertain_dependency_hints.is_empty());
+    assert!(!inspect_state.closure_truncated);
+    assert!(
+        inspect_trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: suppressed_edge=")),
+        "expected suppressed_edge diagnostic: {:?}",
+        inspect_trace.diagnostics
+    );
+
+    let never_llm = ScriptedAgentLlmClient::new(|step, _| {
+        panic!("suppressed negated/deprecated edges must require 0 Agent calls (got step {step})")
+    });
+    let result = service
+        .plan_world_context(&req, Some(&never_llm))
+        .await
+        .expect("suppressed edge turn completes with 0 Agent calls");
+
+    assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
+    assert!(result.trace.agent_skipped_sufficient);
+    assert_eq!(result.trace.dependency_closure_suppressed_edges, 2);
+    assert_eq!(result.trace.dependency_closure_hops, 0);
+    assert_eq!(result.trace.uncertain_dependency_edges_count, 0);
+    assert!(result.brief.text.contains("WATCH_SEED_01"));
+    assert!(!result.brief.text.contains("NEGATED_FORBIDDEN_02"));
+    assert!(!result.brief.text.contains("DEPRECATED_FORBIDDEN_03"));
+}
+
+#[tokio::test]
+async fn v12_conditional_uncertain_edge_deferred_to_agent_with_polarity_and_condition_hint() {
+    let book = "条件触发不确定边书";
+    let seed = make_entry(
+        book,
+        1,
+        "月光石匣",
+        &["月光石匣"],
+        "月光石匣表面镶嵌着银月浮雕（COND_SEED_01）。",
+        false,
+        false,
+    );
+    let target = make_entry(
+        book,
+        2,
+        "满月祭仪",
+        &["满月祭仪"],
+        "满月祭仪仅在满月之夜且处于祭坛时方可生效（COND_TARGET_02）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![seed, target]).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![CompiledDependencyEdge {
+                source_book: book.to_string(),
+                source_uid: 1,
+                source_unit_id: u1.clone(),
+                target_book: book.to_string(),
+                target_uid: 2,
+                target_unit_id: u2.clone(),
+                relation: DependencyRelation::Triggers,
+                polarity: DependencyPolarity::Uncertain,
+                confidence: 0.96,
+                activation_confidence: 0.58,
+                activation_condition: "仅在满月之夜且处于祭坛".to_string(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "满月祭仪".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我轻抚月光石匣上的银月浮雕。".to_string(),
+        token_budget: 3000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+    let book_names = ordered_unique_book_names(&req.scoped_books);
+    let book_scope = build_book_scope_by_name(&req.scoped_books);
+    let signals = build_query_signals(&req);
+    let mut inspect_trace = WorldCompilerTurnTrace::default();
+    let inspect_state = retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope,
+        &signals,
+        3000,
+        &mut inspect_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieved state");
+
+    assert_eq!(inspect_trace.dependency_closure_entries_added, 0);
+    assert_eq!(inspect_trace.dependency_closure_hops, 0);
+    assert_eq!(inspect_trace.dependency_closure_suppressed_edges, 0);
+    assert_eq!(inspect_trace.uncertain_dependency_edges_count, 1);
+    assert_eq!(inspect_state.uncertain_dependency_hints.len(), 1);
+    let hint = &inspect_state.uncertain_dependency_hints[0];
+    assert_eq!(hint.edge.polarity, DependencyPolarity::Uncertain);
+    assert!((hint.edge.activation_confidence - 0.58).abs() < 1e-5);
+    assert_eq!(hint.edge.activation_condition, "仅在满月之夜且处于祭坛");
+    assert_eq!(hint.edge.target_unit_id, u2);
+    assert_eq!(
+        super::evaluate_local_sufficiency_gate(
+            &req,
+            &inspect_state,
+            &book_scope,
+            &signals,
+            3000,
+            &inspect_trace,
+        ),
+        super::LocalSufficiencyDecision::InvokeAgent
+    );
+
+    let u1_c = u1.clone();
+    let mock_llm = ScriptedAgentLlmClient::new(move |step, _| {
+        assert_eq!(step, 1);
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_c],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_c],
+                "lookup_queries": [],
+                "synthesized_craft_and_rules": null
+            }),
+            160,
+            40,
+        )
+    });
+
+    let result = service
+        .plan_world_context(&req, Some(&mock_llm))
+        .await
+        .expect("conditional uncertain edge wakes Agent with enriched hint");
+
+    assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 1);
+    assert!(!result.trace.agent_skipped_sufficient);
+    assert_eq!(result.trace.uncertain_dependency_edges_count, 1);
+
+    let captured = mock_llm.captured_requests.lock().await;
+    assert_eq!(captured.len(), 1);
+    let step1_prompt = &captured[0].user_prompt;
+    assert!(
+        step1_prompt.contains("<uncertain_dependency_hints>")
+            && step1_prompt.contains("polarity=uncertain")
+            && step1_prompt.contains("entity_conf=0.96")
+            && step1_prompt.contains("act_conf=0.58")
+            && step1_prompt.contains("condition=\"仅在满月之夜且处于祭坛\"")
+            && step1_prompt.contains(&format!("target_unit_id={u2}")),
+        "Step 1 prompt must render enriched polarity/confidence/condition/target_unit_id hints:\n{step1_prompt}"
+    );
+}
+
+#[tokio::test]
+async fn codex_r1_p1_04_stale_target_unit_id_fails_closed_without_admitting_unrelated_sibling() {
+    let book = "失活目标单元封闭拒绝书";
+    let seed_body = "月陨契约需要携带赤色长剑履行仪轨（SEED_CONTRACT_01）。";
+    let seed_entry = make_entry(book, 1, "月陨契约", &["月陨契约"], seed_body, false, false);
+
+    // Multi-unit target entry `#2 武器大百科` with 15 units (`u00:滴血银匕`, `u01..u13`, `u14:赤色长剑`).
+    let mut weapon_sections: Vec<(String, String, String)> = Vec::with_capacity(15);
+    weapon_sections.push((
+        "u00:滴血银匕".to_string(),
+        "滴血银匕".to_string(),
+        "滴血银匕是刺客暗器，严禁被失效单元边误拉入（FORBIDDEN_DAGGER_U00）。".to_string(),
+    ));
+    for idx in 1..=13usize {
+        weapon_sections.push((
+            format!("u{idx:02}:兵械{idx:02}"),
+            format!("兵械{idx:02}"),
+            format!("常规制式兵械编号{idx:02}，属于无关兄弟条目（FORBIDDEN_SIBLING_U{idx:02}）。"),
+        ));
+    }
+    weapon_sections.push((
+        "u14:赤色长剑".to_string(),
+        "赤色长剑".to_string(),
+        "赤色长剑为古老祭坛专属仪轨佩剑（CRIMSON_SWORD_U14）。".to_string(),
+    ));
+
+    let encyclopedia_body = weapon_sections
+        .iter()
+        .map(|(_, title, body)| format!("## {title}\n{body}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let encyclopedia_entry = make_entry(
+        book,
+        2,
+        "武器大百科",
+        &["武器大百科"],
+        &encyclopedia_body,
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo
+        .put_book(book, 1, vec![seed_entry, encyclopedia_entry])
+        .await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1_id = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let entry2_rec = compiler_repo
+        .list_compiled_entries_for_keys(&[(book.to_string(), 2)])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("entry 2");
+
+    let mut cursor = 0usize;
+    let mut entry2_units = Vec::with_capacity(weapon_sections.len());
+    for (idx, (suffix, title, body)) in weapon_sections.iter().enumerate() {
+        let block = format!("## {title}\n{body}");
+        let rel = encyclopedia_body[cursor..].find(block.as_str()).unwrap();
+        let byte_start = cursor + rel;
+        let byte_end = byte_start + block.len();
+        cursor = byte_end;
+        entry2_units.push(CompiledUnit {
+            unit_id: format!("{book}#2#{suffix}"),
+            book_name: book.to_string(),
+            uid: 2,
+            content_sha256: entry2_rec.content_sha256.clone(),
+            unit_kind: UnitKind::EntityFacet,
+            facet: format!("item_{idx:02}"),
+            domain_slot: "entity:lore".to_string(),
+            exclusive_group: String::new(),
+            title: title.clone(),
+            compact_text: body.clone(),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            trigger_intents: vec![title.clone()],
+            byte_start,
+            byte_end,
+            token_count: estimate_tokens_fast(body).max(1),
+            requires_runtime_eval: false,
+        });
+    }
+    let live_sword_unit_id = entry2_units[14].unit_id.clone();
+
+    compiler_repo
+        .upsert_compiled_entry_bundle(CompiledEntryBundle {
+            entry: entry2_rec,
+            units: entry2_units,
+            triples: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Part 1: High-confidence edge pointing to a stale/re-split non-existent target_unit_id.
+    let stale_target_unit_id = format!("{book}#2#u14:stale_deleted_id");
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![CompiledDependencyEdge {
+                source_book: book.to_string(),
+                source_uid: 1,
+                source_unit_id: u1_id.clone(),
+                target_book: book.to_string(),
+                target_uid: 2,
+                target_unit_id: stale_target_unit_id.clone(),
+                relation: DependencyRelation::Requires,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.96,
+                activation_confidence: 0.95,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "赤色长剑".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我开启月陨契约的封印。".to_string(),
+        token_budget: 4000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        ..Default::default()
+    };
+    let book_names = ordered_unique_book_names(&req.scoped_books);
+    let book_scope = build_book_scope_by_name(&req.scoped_books);
+    let signals = build_query_signals(&req);
+
+    let mut inspect_trace = WorldCompilerTurnTrace::default();
+    let inspect_state = retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope,
+        &signals,
+        4000,
+        &mut inspect_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieved state");
+
+    assert_eq!(
+        inspect_state
+            .candidate_slate
+            .iter()
+            .filter(|c| c.unit.uid == 2)
+            .count(),
+        0,
+        "stale target_unit_id must fail closed and admit ZERO units from #2: {:?}",
+        inspect_state
+            .candidate_slate
+            .iter()
+            .map(|c| c.unit.unit_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(inspect_trace.dependency_closure_entries_added, 0);
+    assert_eq!(inspect_trace.uncertain_dependency_edges_count, 1);
+    assert!(
+        inspect_trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains(&format!(
+                "closure: stale_target_unit_missing={book}#2#{stale_target_unit_id}"
+            ))),
+        "expected stale_target_unit_missing diagnostic, got: {:?}",
+        inspect_trace.diagnostics
+    );
+    assert_eq!(inspect_state.uncertain_dependency_hints.len(), 1);
+    assert_eq!(
+        inspect_state.uncertain_dependency_hints[0].reason,
+        "stale_target_unit_missing"
+    );
+    assert_eq!(
+        inspect_state.uncertain_dependency_hints[0]
+            .edge
+            .target_unit_id,
+        stale_target_unit_id
+    );
+    assert_eq!(
+        super::evaluate_local_sufficiency_gate(
+            &req,
+            &inspect_state,
+            &book_scope,
+            &signals,
+            4000,
+            &inspect_trace,
+        ),
+        super::LocalSufficiencyDecision::InvokeAgent,
+        "stale target_unit_id must wake Agent and never claim local_dependency_closure_complete"
+    );
+
+    let u1_for_agent = u1_id.clone();
+    let mock_llm = ScriptedAgentLlmClient::new(move |step, _| {
+        assert_eq!(step, 1);
+        ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "rejected_false_positives": [],
+                "selected_world_facts": [u1_for_agent],
+                "selected_characters": [],
+                "selected_skills": [],
+                "selected_references": [],
+                "need_verbatim_spans": [u1_for_agent],
+                "lookup_queries": [],
+                "synthesized_craft_and_rules": null
+            }),
+            150,
+            40,
+        )
+    });
+    let stale_plan = service
+        .plan_world_context(&req, Some(&mock_llm))
+        .await
+        .expect("plan_world_context succeeds while failing closed on stale target_unit_id");
+
+    assert_eq!(mock_llm.call_count.load(Ordering::SeqCst), 1);
+    assert!(!stale_plan.trace.agent_skipped_sufficient);
+    assert_ne!(
+        stale_plan.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete")
+    );
+    assert_eq!(stale_plan.trace.dependency_closure_entries_added, 0);
+    assert_eq!(stale_plan.trace.uncertain_dependency_edges_count, 1);
+    assert!(
+        stale_plan
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("closure: stale_target_unit_missing=")),
+        "expected stale_target_unit_missing in plan diagnostics: {:?}",
+        stale_plan.trace.diagnostics
+    );
+    assert!(
+        stale_plan
+            .brief
+            .included_unit_ids
+            .iter()
+            .all(|id| !id.starts_with(&format!("{book}#2#"))),
+        "no sibling unit from #2 may appear in brief: {:?}",
+        stale_plan.brief.included_unit_ids
+    );
+    assert!(stale_plan.brief.text.contains("SEED_CONTRACT_01"));
+    assert!(!stale_plan.brief.text.contains("FORBIDDEN_DAGGER_U00"));
+    assert!(!stale_plan.brief.text.contains("CRIMSON_SWORD_U14"));
+
+    // Part 2: Positive control — live exact `target_unit_id` already loaded in slate marks
+    // resolved without triggering `stale_target_unit_missing`.
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![CompiledDependencyEdge {
+                source_book: book.to_string(),
+                source_uid: 1,
+                source_unit_id: u1_id.clone(),
+                target_book: book.to_string(),
+                target_uid: 2,
+                target_unit_id: live_sword_unit_id.clone(),
+                relation: DependencyRelation::Requires,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.96,
+                activation_confidence: 0.95,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "赤色长剑".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let both_req = PlannedWorldContextRequest {
+        user_input: "请核对月陨契约以及武器大百科中的赤色长剑。".to_string(),
+        ..req.clone()
+    };
+    let both_signals = build_query_signals(&both_req);
+    let mut both_trace = WorldCompilerTurnTrace::default();
+    let both_state = retrieve_and_score_candidates(
+        &service,
+        &both_req,
+        &book_names,
+        &book_scope,
+        &both_signals,
+        4000,
+        &mut both_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected state when live target_unit_id is already in slate");
+    assert!(
+        both_state
+            .candidate_slate
+            .iter()
+            .any(|c| c.unit.unit_id == live_sword_unit_id),
+        "live exact target unit must be present in slate"
+    );
+    assert_eq!(both_trace.uncertain_dependency_edges_count, 0);
+    assert!(
+        both_trace
+            .diagnostics
+            .iter()
+            .all(|d| !d.contains("stale_target_unit_missing")),
+        "loaded target unit must never be flagged as stale_target_unit_missing: {:?}",
+        both_trace.diagnostics
+    );
+
+    // Part 3: Positive control — legacy entry-level edge (`target_unit_id == ""`) STILL expands #2.
+    compiler_repo
+        .replace_book_semantic_graph(
+            book,
+            None,
+            Vec::new(),
+            vec![CompiledDependencyEdge {
+                source_book: book.to_string(),
+                source_uid: 1,
+                source_unit_id: u1_id,
+                target_book: book.to_string(),
+                target_uid: 2,
+                target_unit_id: String::new(),
+                relation: DependencyRelation::Requires,
+                polarity: DependencyPolarity::Positive,
+                confidence: 0.96,
+                activation_confidence: 0.95,
+                activation_condition: String::new(),
+                resolution_source: EdgeResolutionSource::ExactAlias,
+                matched_mention: "武器大百科".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let mut legacy_trace = WorldCompilerTurnTrace::default();
+    let legacy_state = retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope,
+        &signals,
+        4000,
+        &mut legacy_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieved state for legacy entry-level edge");
+
+    let admitted_entry2_count = legacy_state
+        .candidate_slate
+        .iter()
+        .filter(|c| c.unit.uid == 2)
+        .count();
+    assert!(
+        (1..=4).contains(&admitted_entry2_count),
+        "legacy empty target_unit_id edge must expand entry #2 bounded to 1..=4 units, got {admitted_entry2_count}"
+    );
+    assert_eq!(legacy_trace.dependency_closure_entries_added, 1);
+    assert_eq!(legacy_trace.uncertain_dependency_edges_count, 0);
+
+    let never_llm = ScriptedAgentLlmClient::new(|step, _| {
+        panic!(
+            "legacy entry-level closure must complete locally with 0 LLM calls (got step {step})"
+        )
+    });
+    let legacy_plan = service
+        .plan_world_context(&req, Some(&never_llm))
+        .await
+        .expect("legacy entry-level edge expands entry #2 normally");
+    assert_eq!(never_llm.call_count.load(Ordering::SeqCst), 0);
+    assert!(legacy_plan.trace.agent_skipped_sufficient);
+    assert_eq!(
+        legacy_plan.trace.agent_skip_reason.as_deref(),
+        Some("local_dependency_closure_complete")
+    );
+    assert_eq!(legacy_plan.trace.dependency_closure_entries_added, 1);
+    assert!(
+        legacy_plan
+            .brief
+            .included_unit_ids
+            .iter()
+            .any(|id| id.starts_with(&format!("{book}#2#"))),
+        "legacy entry-level edge must admit units from #2 into brief: {:?}",
+        legacy_plan.brief.included_unit_ids
+    );
+}
+
+#[tokio::test]
+async fn codex_r1_p2_02_multi_unit_abstract_parent_alias_blocks_weak_vector_and_inherited_fts_exact_key()
+ {
+    use crate::services::embedding_service::EmbeddingService;
+    use crate::services::world_compiler_service::offline_compiler::{
+        compute_unit_vector_hash, unit_vector_collection_id,
+    };
+    use crate::services::world_compiler_service::planner::retrieval::CandidateReason;
+    use serde_json::Value;
+    use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+    use tt_domain::models::secret::Secrets;
+    use tt_ports::repositories::secret_repository::SecretRepository;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorMatch,
+        VectorMetadata, VectorRecord, VectorRepository, VectorScope,
+    };
+    use tt_ports::repositories::world_info_repository::WorldInfoRepository;
+
+    struct DummyRemoteEmbed;
+    #[async_trait]
+    impl RemoteEmbeddingRepository for DummyRemoteEmbed {
+        async fn embed(
+            &self,
+            _req: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            Err(DomainError::InternalError("unused".into()))
+        }
+        async fn list_models(
+            &self,
+            _catalog: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<Value>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct DummySecrets;
+    #[async_trait]
+    impl SecretRepository for DummySecrets {
+        async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load(&self) -> Result<Secrets, DomainError> {
+            Ok(Secrets::default())
+        }
+        async fn write_secret(
+            &self,
+            _key: &str,
+            _value: &str,
+            _label: &str,
+        ) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn read_secret(
+            &self,
+            _key: &str,
+            _id: Option<&str>,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+        async fn delete_secret(&self, _key: &str, _id: Option<&str>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rename_secret(
+            &self,
+            _key: &str,
+            _id: &str,
+            _label: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct FixedLocalEmbed;
+    #[async_trait]
+    impl LocalEmbeddingRepository for FixedLocalEmbed {
+        async fn embed(&self, req: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            Ok(req.texts.iter().map(|_| vec![1.0_f32, 0.0_f32]).collect())
+        }
+    }
+
+    struct ConfigurableUnitVectorRepo {
+        collection_id: String,
+        matches: Mutex<Vec<VectorMatch>>,
+    }
+    #[async_trait]
+    impl VectorRepository for ConfigurableUnitVectorRepo {
+        async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            if scope.collection_id == self.collection_id {
+                Ok(self
+                    .matches
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|m| m.metadata.hash)
+                    .collect())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn upsert(
+            &self,
+            _scope: &VectorScope,
+            _records: Vec<VectorRecord>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_hashes(
+            &self,
+            _scope: &VectorScope,
+            _hashes: &[i64],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn query(
+            &self,
+            scope: &VectorScope,
+            _embedding: Vec<f32>,
+            _limit: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            if scope.collection_id != self.collection_id {
+                return Ok(Vec::new());
+            }
+            Ok(self.matches.lock().await.clone())
+        }
+        async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    let book = "抽象父别名多单元聚焦书";
+    // 5 non-core encyclopedia units (`u00..u04`) whose parent key `"铁器总目"` is copied into
+    // `trigger_intents`, while `"铁器总目"` is absent from EVERY unit's `title` and `compact_text`.
+    let item_specs = [
+        (
+            "u00:寒钢短刀",
+            "寒钢短刀",
+            "寒钢短刀轻巧锋利，适用于近身格挡（ITEM_U00）。",
+        ),
+        (
+            "u01:青铜长戟",
+            "青铜长戟",
+            "青铜长戟柄长八尺，专破重甲骑兵（ITEM_U01）。",
+        ),
+        (
+            "u02:玄铁重锤",
+            "玄铁重锤",
+            "玄铁重锤重逾百斤，挥击可震碎城门石锁（ITEM_U02）。",
+        ),
+        (
+            "u03:乌金钩镰",
+            "乌金钩镰",
+            "乌金钩镰刃口倒弯，擅长勾夺长兵器械（ITEM_U03）。",
+        ),
+        (
+            "u04:白银刺剑",
+            "白银刺剑",
+            "白银刺剑狭长笔直，偏重贵族决斗突刺（ITEM_U04）。",
+        ),
+    ];
+    let raw_body = item_specs
+        .iter()
+        .map(|(_, title, text)| format!("## {title}\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let entry = make_entry(book, 1, "百兵谱", &["铁器总目"], &raw_body, false, false);
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![entry]).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let base_service = WorldCompilerService::new(info_repo.clone(), compiler_repo.clone());
+    base_service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let header = info_repo
+        .list_entry_headers_for_books(&[book.to_string()])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.uid == 1)
+        .expect("live entry 1 header");
+    let entry_rec = compiler_repo
+        .list_compiled_entries_for_keys(&[(book.to_string(), 1)])
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("compiled entry 1");
+
+    let mut cursor = 0usize;
+    let mut units = Vec::with_capacity(item_specs.len());
+    for (idx, (suffix, title, text)) in item_specs.iter().enumerate() {
+        let block = format!("## {title}\n{text}");
+        let rel = raw_body[cursor..].find(block.as_str()).unwrap();
+        let byte_start = cursor + rel;
+        let byte_end = byte_start + block.len();
+        cursor = byte_end;
+        units.push(CompiledUnit {
+            unit_id: format!("{book}#1#{suffix}"),
+            book_name: book.to_string(),
+            uid: 1,
+            content_sha256: entry_rec.content_sha256.clone(),
+            unit_kind: UnitKind::EntityFacet,
+            facet: format!("item_{idx:02}"),
+            domain_slot: "entity:lore".to_string(),
+            exclusive_group: String::new(),
+            title: (*title).to_string(),
+            compact_text: (*text).to_string(),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            // Inherited parent alias `"铁器总目"` triggers FTS5 hits without appearing in body!
+            trigger_intents: vec!["铁器总目".to_string(), (*title).to_string()],
+            byte_start,
+            byte_end,
+            token_count: estimate_tokens_fast(text).max(1),
+            requires_runtime_eval: false,
+        });
+    }
+    let u2 = units[2].clone();
+    let u3 = units[3].clone();
+    let u2_hash = compute_unit_vector_hash(&u2, &header);
+    let u3_hash = compute_unit_vector_hash(&u3, &header);
+    let all_unit_ids: Vec<String> = units.iter().map(|u| u.unit_id.clone()).collect();
+
+    compiler_repo
+        .upsert_compiled_entry_bundle(CompiledEntryBundle {
+            entry: entry_rec,
+            units,
+            triples: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let ios_policy =
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+    let embed_service = Arc::new(EmbeddingService::new(
+        Arc::new(DummyRemoteEmbed),
+        Arc::new(FixedLocalEmbed),
+        Arc::new(DummySecrets),
+        ios_policy,
+    ));
+    let vector_repo = Arc::new(ConfigurableUnitVectorRepo {
+        collection_id: unit_vector_collection_id(book),
+        matches: Mutex::new(vec![VectorMatch {
+            metadata: VectorMetadata {
+                hash: u3_hash,
+                text: u3.unit_id.clone(),
+                index: 1,
+            },
+            score: 0.45_f32,
+        }]),
+    });
+    let service = WorldCompilerService::new(info_repo, compiler_repo)
+        .with_vector_recall(vector_repo.clone(), embed_service);
+
+    // Case 1 (Negative control): Abstract parent alias `"铁器总目"` + inherited-trigger_intents FTS
+    // hit + weak direct unit vector hit (`0.45 < 0.72`) on `u03`.
+    // ZERO units (`u00..u04`, especially `u03`) may receive `CandidateReason::ExactKey`!
+    let abstract_req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "请翻阅铁器总目记录。".to_string(),
+        token_budget: 4000,
+        auto_vector_index_enabled: false,
+        sync_unit_vectors_inline: false,
+        vector_min_score: 0.35,
+        ..Default::default()
+    };
+    let book_names = ordered_unique_book_names(&abstract_req.scoped_books);
+    let book_scope = build_book_scope_by_name(&abstract_req.scoped_books);
+    let abstract_signals = build_query_signals(&abstract_req);
+    let mut abstract_trace = WorldCompilerTurnTrace::default();
+    let abstract_state = retrieve_and_score_candidates(
+        &service,
+        &abstract_req,
+        &book_names,
+        &book_scope,
+        &abstract_signals,
+        4000,
+        &mut abstract_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieval state for abstract alias query");
+
+    assert!(
+        abstract_state
+            .entry_specific_keys
+            .contains_key(&(book.to_string(), 1)),
+        "test precondition: parent abstract key `铁器总目` must match entry_specific_keys"
+    );
+    assert!(
+        abstract_state.fts_scores.contains_key(&u3.unit_id),
+        "test precondition: u03 must receive an inherited trigger_intents FTS hit"
+    );
+    assert!(
+        abstract_state
+            .unit_vector_hits
+            .get(&u3.unit_id)
+            .is_some_and(|(_, score)| (*score - 0.45).abs() < 1e-4),
+        "test precondition: u03 must receive a weak 0.45 direct unit vector hit"
+    );
+    for unit_id in &all_unit_ids {
+        let eval = abstract_state
+            .candidates_by_id
+            .get(unit_id)
+            .unwrap_or_else(|| panic!("expected candidate eval for {unit_id}"));
+        assert!(
+            !eval.has_reason(CandidateReason::ExactKey),
+            "abstract parent alias must NOT grant ExactKey to unfocused sibling {unit_id}: reasons={:?}",
+            eval.reasons
+        );
+    }
+    let u3_eval = &abstract_state.candidates_by_id[&u3.unit_id];
+    assert!(
+        !u3_eval.has_reason(CandidateReason::LexicalFts)
+            && !u3_eval.has_reason(CandidateReason::VectorSemantic),
+        "u03 inherited FTS and weak 0.45 vector hit must also remain suppressed: reasons={:?}",
+        u3_eval.reasons
+    );
+
+    // Case 2 (Positive control A — body-grounded FTS on `u02`):
+    // Query mentions `"铁器总目"` AND `u02`'s own body term `"玄铁重锤"`.
+    // `u02` MUST be focused and receive `CandidateReason::ExactKey`, while `u03` (weak 0.45 vector
+    // + inherited FTS) STILL must NOT receive `CandidateReason::ExactKey`.
+    let fts_focus_req = PlannedWorldContextRequest {
+        user_input: "请翻阅铁器总目里的玄铁重锤参数。".to_string(),
+        ..abstract_req.clone()
+    };
+    let fts_focus_signals = build_query_signals(&fts_focus_req);
+    let mut fts_focus_trace = WorldCompilerTurnTrace::default();
+    let fts_focus_state = retrieve_and_score_candidates(
+        &service,
+        &fts_focus_req,
+        &book_names,
+        &book_scope,
+        &fts_focus_signals,
+        4000,
+        &mut fts_focus_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected state for body-grounded FTS positive control");
+
+    assert!(
+        fts_focus_state.candidates_by_id[&u2.unit_id].has_reason(CandidateReason::ExactKey),
+        "body-grounded FTS hit on u02 must focus u02 with ExactKey: reasons={:?}",
+        fts_focus_state.candidates_by_id[&u2.unit_id].reasons
+    );
+    assert!(
+        !fts_focus_state.candidates_by_id[&u3.unit_id].has_reason(CandidateReason::ExactKey),
+        "u03 with weak 0.45 vector + inherited FTS must NOT receive ExactKey: reasons={:?}",
+        fts_focus_state.candidates_by_id[&u3.unit_id].reasons
+    );
+
+    // Case 3 (Positive control B — strong direct vector hit `0.82 >= 0.72` on `u02`):
+    // Query only mentions abstract parent alias `"铁器总目"`, while `u02` receives a strong 0.82
+    // direct unit vector hit and `u03` still receives a weak 0.45 direct unit vector hit.
+    // `u02` MUST be focused and receive `CandidateReason::ExactKey`, while `u03` MUST NOT!
+    *vector_repo.matches.lock().await = vec![
+        VectorMatch {
+            metadata: VectorMetadata {
+                hash: u2_hash,
+                text: u2.unit_id.clone(),
+                index: 1,
+            },
+            score: 0.82_f32,
+        },
+        VectorMatch {
+            metadata: VectorMetadata {
+                hash: u3_hash,
+                text: u3.unit_id.clone(),
+                index: 1,
+            },
+            score: 0.45_f32,
+        },
+    ];
+    let mut vec_focus_trace = WorldCompilerTurnTrace::default();
+    let vec_focus_state = retrieve_and_score_candidates(
+        &service,
+        &abstract_req,
+        &book_names,
+        &book_scope,
+        &abstract_signals,
+        4000,
+        &mut vec_focus_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected state for strong direct vector positive control");
+
+    assert!(
+        vec_focus_state.candidates_by_id[&u2.unit_id].has_reason(CandidateReason::ExactKey),
+        "strong 0.82 >= 0.72 direct vector hit on u02 must focus u02 with ExactKey: reasons={:?}",
+        vec_focus_state.candidates_by_id[&u2.unit_id].reasons
+    );
+    assert!(
+        !vec_focus_state.candidates_by_id[&u3.unit_id].has_reason(CandidateReason::ExactKey),
+        "u03 with weak 0.45 vector + inherited FTS must STILL NOT receive ExactKey: reasons={:?}",
+        vec_focus_state.candidates_by_id[&u3.unit_id].reasons
     );
 }
