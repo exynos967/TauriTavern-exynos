@@ -1300,7 +1300,71 @@ type TauriTavernWorldInfoApi = {
         listCatalog: (options?: Record<string, unknown>) => Promise<TauriTavernWorldInfoCatalogPage>;
         search: (options: { query: string; books?: string[]; modes?: string[]; topK?: number; model?: string }) => Promise<TauriTavernWorldInfoSearchResult>;
         readEntries: (entries: Array<{ ref: string; startLine?: number; lineCount?: number }>) => Promise<TauriTavernWorldInfoEntryReadResult[]>;
+        getCompilerStatus?: (books?: string[]) => Promise<TauriTavernWorldCompilerStatus>;
+        compileBook?: (options: {
+            bookName: string;
+            useLlm?: boolean;
+            forceRecompile?: boolean;
+            syncVectors?: boolean;
+        }) => Promise<TauriTavernWorldCompilerCompileResult>;
     };
+};
+
+type TauriTavernWorldCompilerBookStatus = {
+    bookName: string;
+    totalEntries: number;
+    enabledEntries: number;
+    llmCompiledEntries: number;
+    localCompiledEntries: number;
+    uncompiledEntries: number;
+    compiledUnits: number;
+    vectorEligibleUnits?: number;
+    vectorizedUnits: number;
+    bookRole: string;
+    lastCompiledAtMs: number;
+};
+
+type TauriTavernWorldCompilerLlmRouteSource =
+    | 'secondary_api'
+    | 'chat_fallback'
+    | 'invalid_secondary_api'
+    | 'unavailable';
+
+type TauriTavernWorldCompilerGovernanceStatus = {
+    totalLlmCalls: number;
+    totalSucceededEntries: number;
+    totalFailedEntries: number;
+    totalDeferredBudgetEntries: number;
+    windowCallsUsed: number;
+    windowCallsLimit: number;
+    windowTokensUsed: number;
+    windowTokensLimit: number;
+    activeQuarantinedEntries: number;
+};
+
+type TauriTavernWorldCompilerStatus = {
+    mode: 'legacy' | 'compiler_local' | 'compiler_llm';
+    embeddingSource: 'remote' | 'local';
+    embeddingModel: string | null;
+    remoteApiConfigured: boolean;
+    llmRouteSource?: TauriTavernWorldCompilerLlmRouteSource;
+    llmRouteLabel?: string | null;
+    offlineLlmCompileEnabled: boolean;
+    autoVectorIndexEnabled: boolean;
+    backgroundGovernance: TauriTavernWorldCompilerGovernanceStatus;
+    books: TauriTavernWorldCompilerBookStatus[];
+};
+
+type TauriTavernWorldCompilerCompileResult = {
+    bookName: string;
+    entriesCompiledLlm: number;
+    entriesCompiledLocal: number;
+    entriesSkippedCached: number;
+    unitsProduced: number;
+    unitVectorsSynced: number;
+    llmPromptTokens: number;
+    llmCompletionTokens: number;
+    diagnostics: string[];
 };
 
 type TauriTavernWorldInfoBook = {

@@ -5,6 +5,8 @@ import { mapWithConcurrency } from './format';
 import { WorldInfoEngineApp } from './WorldInfoEngineApp';
 import type {
     ChatStateVersion,
+    WorldCompilerCompileResult,
+    WorldCompilerStatus,
     WorldInfoBook,
     WorldInfoEngineOptions,
     WorldInfoEntry,
@@ -307,4 +309,168 @@ test('branch state handles null snapshot cleanly and ignores stale initial getSt
     fireEvent.click(screen.getByRole('button', { name: /state-gone/ }));
     await screen.findByText('This state snapshot is no longer available.');
     expect(screen.getByText('selected-mood')).toBeTruthy();
+});
+
+test('compiler tab ignores stale scope status responses arriving out of order', async () => {
+    let resolveActive!: (value: WorldCompilerStatus) => void;
+    const baseGov = {
+        totalLlmCalls: 0, totalSucceededEntries: 0, totalFailedEntries: 0,
+        totalDeferredBudgetEntries: 0, windowCallsUsed: 0, windowCallsLimit: 10,
+        windowTokensUsed: 0, windowTokensLimit: 10000, activeQuarantinedEntries: 0,
+    };
+    const allStatus: WorldCompilerStatus = {
+        mode: 'compiler_local', embeddingSource: 'local', embeddingModel: 'bge-small',
+        remoteApiConfigured: false, offlineLlmCompileEnabled: false, autoVectorIndexEnabled: true,
+        backgroundGovernance: baseGov,
+        books: [{
+            bookName: 'AllBook', totalEntries: 5, enabledEntries: 5,
+            llmCompiledEntries: 0, localCompiledEntries: 5, uncompiledEntries: 0,
+            compiledUnits: 5, vectorizedUnits: 5, bookRole: '', lastCompiledAtMs: 0,
+        }],
+    };
+    const staleActiveStatus: WorldCompilerStatus = {
+        ...allStatus,
+        books: [{
+            bookName: 'StaleActiveBook', totalEntries: 1, enabledEntries: 1,
+            llmCompiledEntries: 0, localCompiledEntries: 0, uncompiledEntries: 1,
+            compiledUnits: 0, vectorizedUnits: 0, bookRole: '', lastCompiledAtMs: 0,
+        }],
+    };
+
+    const options = makeOptions({ activeBooks: ['Lore'] });
+    options.engine.getCompilerStatus = (requestedBooks) => (
+        requestedBooks
+            ? new Promise<WorldCompilerStatus>((resolve) => { resolveActive = resolve; })
+            : Promise.resolve(allStatus)
+    );
+
+    render(<WorldInfoEngineApp options={options} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+
+    // Switch to All books before Active books status resolves
+    fireEvent.click(screen.getByRole('button', { name: 'All books' }));
+    await screen.findByText('AllBook');
+
+    // Resolving the stale Active books promise must not overwrite AllBook
+    resolveActive(staleActiveStatus);
+    await waitFor(() => expect(screen.getByText('AllBook')).toBeTruthy());
+    expect(screen.queryByText('StaleActiveBook')).toBeNull();
+});
+
+test('compiler tab preserves in-flight LLM Upgrade across tab switches and avoids duplicate IPC calls', async () => {
+    let resolveCompile!: (value: WorldCompilerCompileResult) => void;
+    let compileCalls = 0;
+    const status: WorldCompilerStatus = {
+        mode: 'compiler_llm', embeddingSource: 'remote', embeddingModel: 'text-embedding-3-small',
+        remoteApiConfigured: true, llmRouteSource: 'secondary_api', llmRouteLabel: 'OpenAI / gpt-4o-mini',
+        offlineLlmCompileEnabled: true, autoVectorIndexEnabled: true,
+        backgroundGovernance: {
+            totalLlmCalls: 1, totalSucceededEntries: 1, totalFailedEntries: 0,
+            totalDeferredBudgetEntries: 0, windowCallsUsed: 1, windowCallsLimit: 10,
+            windowTokensUsed: 500, windowTokensLimit: 10000, activeQuarantinedEntries: 0,
+        },
+        books: [{
+            bookName: 'Lore', totalEntries: 4, enabledEntries: 4,
+            llmCompiledEntries: 1, localCompiledEntries: 2, uncompiledEntries: 1,
+            compiledUnits: 8, vectorEligibleUnits: 6, vectorizedUnits: 5,
+            bookRole: 'world_setting', lastCompiledAtMs: 0,
+        }],
+    };
+    const options = makeOptions({ activeBooks: ['Lore'] });
+    options.engine.getCompilerStatus = () => Promise.resolve(status);
+    options.engine.compileBook = () => {
+        compileCalls += 1;
+        return new Promise<WorldCompilerCompileResult>((resolve) => { resolveCompile = resolve; });
+    };
+
+    render(<WorldInfoEngineApp options={options} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+    await screen.findByText('LLM route: OpenAI / gpt-4o-mini');
+    expect(screen.getByText('Vectors: 5 / 6')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'LLM Upgrade' }));
+    expect(compileCalls).toBe(1);
+    expect(screen.getByText('Upgrading "Lore" with LLM…')).toBeTruthy();
+
+    // Switch away to Entries and back to Compiler while compile IPC is still pending
+    fireEvent.click(screen.getByRole('tab', { name: 'Entries' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+
+    await screen.findByText('Upgrading "Lore" with LLM…');
+    await screen.findByRole('button', { name: 'Upgrading…' });
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Compile & Sync' }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Upgrading…' }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Force Local Rebuild' }).disabled).toBe(true);
+    expect(compileCalls).toBe(1);
+
+    resolveCompile({
+        bookName: 'Lore', entriesCompiledLlm: 2, entriesCompiledLocal: 1, entriesSkippedCached: 1,
+        unitsProduced: 6, unitVectorsSynced: 6, llmPromptTokens: 400, llmCompletionTokens: 100, diagnostics: [],
+    });
+
+    await screen.findByText(/Compile finished for "Lore": 2 LLM, 1 local, 1 cached, 6 units, 6 vectors synced \(500 LLM tokens\)\./);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'LLM Upgrade' }).disabled).toBe(false);
+});
+
+test('compiler tab gates LLM Upgrade by llmRouteSource, warns on chat_fallback, isolates scope errors, and explains Force Local Rebuild', async () => {
+    const baseGov = {
+        totalLlmCalls: 0, totalSucceededEntries: 0, totalFailedEntries: 0,
+        totalDeferredBudgetEntries: 0, windowCallsUsed: 0, windowCallsLimit: 10,
+        windowTokensUsed: 0, windowTokensLimit: 10000, activeQuarantinedEntries: 0,
+    };
+    const fallbackStatus: WorldCompilerStatus = {
+        mode: 'legacy', embeddingSource: 'local', embeddingModel: 'bge-small',
+        remoteApiConfigured: false, llmRouteSource: 'chat_fallback', llmRouteLabel: 'Main Chat (gpt-4o)',
+        offlineLlmCompileEnabled: false, autoVectorIndexEnabled: false,
+        backgroundGovernance: baseGov,
+        books: [{
+            bookName: 'Lore', totalEntries: 3, enabledEntries: 3,
+            llmCompiledEntries: 2, localCompiledEntries: 1, uncompiledEntries: 0,
+            compiledUnits: 10, vectorEligibleUnits: 4, vectorizedUnits: 3, bookRole: '', lastCompiledAtMs: 0,
+        }],
+    };
+    const stubCompileBook = () => Promise.resolve({
+        bookName: 'Lore', entriesCompiledLlm: 0, entriesCompiledLocal: 1, entriesSkippedCached: 0,
+        unitsProduced: 1, unitVectorsSynced: 1, llmPromptTokens: 0, llmCompletionTokens: 0, diagnostics: [],
+    });
+    let failAllScope = false;
+    const options = makeOptions({ activeBooks: ['Lore'] });
+    options.engine.compileBook = stubCompileBook;
+    options.engine.getCompilerStatus = (requestedBooks) => (
+        !requestedBooks && failAllScope
+            ? Promise.reject(new Error('DB locked'))
+            : Promise.resolve(fallbackStatus)
+    );
+
+    render(<WorldInfoEngineApp options={options} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+
+    await screen.findByText('LLM route: Main Chat (gpt-4o)');
+    expect(screen.getByText(/Manual LLM Upgrade will use the main chat connection/)).toBeTruthy();
+    expect(screen.getByText('Vectors: 3 / 4')).toBeTruthy();
+    expect(screen.getByText(/Force Local Rebuild rebuilds local IR and clears existing LLM semantic summaries/)).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'LLM Upgrade' }).disabled).toBe(false);
+
+    // Failed load on scope switch must not leave stale books clickable
+    failAllScope = true;
+    fireEvent.click(screen.getByRole('button', { name: 'All books' }));
+    await screen.findByText('DB locked');
+    expect(screen.queryByRole('button', { name: 'Compile & Sync' })).toBeNull();
+
+    // invalid_secondary_api disables LLM Upgrade while keeping local Compile & Sync enabled
+    cleanup();
+    const invalidOptions = makeOptions({ activeBooks: ['Lore'] });
+    invalidOptions.engine.compileBook = stubCompileBook;
+    invalidOptions.engine.getCompilerStatus = () => Promise.resolve({
+        ...fallbackStatus,
+        mode: 'compiler_llm',
+        remoteApiConfigured: true,
+        llmRouteSource: 'invalid_secondary_api',
+        llmRouteLabel: null,
+    });
+    render(<WorldInfoEngineApp options={invalidOptions} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiler' }));
+    await screen.findByText('Invalid secondary API');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Compile & Sync' }).disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'LLM Upgrade' }).disabled).toBe(true);
 });

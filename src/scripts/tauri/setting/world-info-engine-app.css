@@ -1021,6 +1021,24 @@ body .popup.tt-world-info-engine-popup .popup-body {
     background: var(--tt-wie-surface-strong);
 }
 
+/* Compiler status & book cards */
+
+.tt-wie-compiler-book-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.tt-wie-compiler-book-card {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 132px;
+}
+
+.tt-wie-compiler-book-actions {
+    padding-top: 6px;
+    border-top: 1px solid var(--tt-wie-line);
+}
+
 /* Responsive collapse & touch targets */
 
 @media (max-width: 1000px) {

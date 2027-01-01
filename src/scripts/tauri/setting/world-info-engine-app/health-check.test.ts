@@ -259,3 +259,50 @@ test('health score sorts findings by severity and caps score within 0..100', () 
     expect(report.findings[0]?.severity).toBe('error');
     expect(report.findings[report.findings.length - 1]?.severity).toBe('info');
 });
+
+test('compiler_large_blue_catalog emits info for enabled constant entries over 450 tokens', () => {
+    const report = runWorldInfoHealthCheck([
+        {
+            book: 'Catalog',
+            entries: [
+                makeEntry({ uid: 1, constant: true, tokenCount: 450, contentSha256: 'c1', l1ContentSha256: 'c1' }),
+                makeEntry({ uid: 2, constant: true, tokenCount: 451, contentSha256: 'c2', l1ContentSha256: 'c2' }),
+                makeEntry({ uid: 3, constant: false, tokenCount: 700, keys: ['citadel'], contentSha256: 'c3', l1ContentSha256: 'c3' }),
+                makeEntry({ uid: 4, disabled: true, constant: true, tokenCount: 900, contentSha256: 'c4', l1ContentSha256: 'c4' }),
+            ],
+        },
+    ]);
+
+    const catalogFindings = report.findings.filter(item => item.rule === 'compiler_large_blue_catalog');
+    expect(catalogFindings).toHaveLength(1);
+    expect(catalogFindings[0]?.uid).toBe(2);
+    expect(catalogFindings[0]?.severity).toBe('info');
+    expect(catalogFindings[0]?.tokens).toBe(451);
+    expect(catalogFindings[0]?.titleKey).toBe('Large constant entry is a compiler catalog candidate');
+});
+
+test('compiler_ambiguous_short_key flags single-CJK keys unless guarded by positive selective secondary logic', () => {
+    const report = runWorldInfoHealthCheck([
+        {
+            book: 'CjkKeys',
+            entries: [
+                makeEntry({ uid: 1, keys: ['龙'], contentSha256: 'k1', l1ContentSha256: 'k1' }),
+                makeEntry({ uid: 2, keys: ['的'], contentSha256: 'k2', l1ContentSha256: 'k2' }),
+                makeEntry({ uid: 3, keys: ['巨龙'], contentSha256: 'k3', l1ContentSha256: 'k3' }),
+                makeEntry({ uid: 4, keys: ['剑'], matchWholeWords: true, contentSha256: 'k4', l1ContentSha256: 'k4' }),
+                makeEntry({ uid: 5, keys: ['剑'], selective: true, selectiveLogic: 'AndAny', secondaryKeys: ['勇者'], contentSha256: 'k5', l1ContentSha256: 'k5' }),
+                makeEntry({ uid: 6, constant: true, keys: ['王'], contentSha256: 'k6', l1ContentSha256: 'k6' }),
+                makeEntry({ uid: 7, keys: ['火'], selective: true, selectiveLogic: 'AndAll', secondaryKeys: ['法师'], contentSha256: 'k7', l1ContentSha256: 'k7' }),
+                makeEntry({ uid: 8, keys: ['冰'], selective: true, selectiveLogic: 'NotAny', secondaryKeys: ['雪'], contentSha256: 'k8', l1ContentSha256: 'k8' }),
+                makeEntry({ uid: 9, keys: ['风'], selective: true, selectiveLogic: 'NotAll', secondaryKeys: ['云'], contentSha256: 'k9', l1ContentSha256: 'k9' }),
+            ],
+        },
+    ]);
+
+    const cjkFindings = report.findings.filter(item => item.rule === 'compiler_ambiguous_short_key');
+    expect(cjkFindings.map(item => item.uid)).toEqual([1, 4, 8, 9]);
+    expect(cjkFindings.every(item => item.severity === 'info')).toBe(true);
+    expect(cjkFindings.find(item => item.uid === 1)?.detailParams).toEqual({ keys: '"龙"' });
+    expect(cjkFindings.find(item => item.uid === 4)?.detailParams).toEqual({ keys: '"剑"' });
+    expect(report.findings.filter(item => item.rule === 'noisy_short_key').map(item => item.uid)).toEqual([2]);
+});

@@ -3,19 +3,46 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { assertMountElement, mountStrictRoot } from '../../ui/mount';
 
 import { ChatStateTab } from './ChatStateTab';
+import { CompilerTab, type ActiveCompileJob, type CompileActionKind } from './CompilerTab';
+import { fill, formatTokenCount } from './format';
 import { HealthCheckTab, type HealthCheckPersistedState } from './HealthCheckTab';
 import { LoadoutsTab } from './LoadoutsTab';
 import {
     validateWorldInfoEngineBoundary,
+    type Translate,
+    type WorldCompilerCompileResult,
     type WorldInfoBook,
     type WorldInfoEngineHandle,
     type WorldInfoEngineOptions,
 } from './WorldInfoEngineContract';
 import { WorldInfoTab, type EntriesTarget } from './WorldInfoTab';
 
-type TabId = 'loadouts' | 'health' | 'entries' | 'state';
+type TabId = 'loadouts' | 'health' | 'entries' | 'compiler' | 'state';
 
-const TAB_ORDER: readonly TabId[] = ['loadouts', 'health', 'entries', 'state'];
+const TAB_ORDER: readonly TabId[] = ['loadouts', 'health', 'entries', 'compiler', 'state'];
+
+function formatCompileSummary(result: WorldCompilerCompileResult, tr: Translate): string {
+    const totalTokens = result.llmPromptTokens + result.llmCompletionTokens;
+    const params = {
+        book: result.bookName,
+        llm: result.entriesCompiledLlm,
+        local: result.entriesCompiledLocal,
+        cached: result.entriesSkippedCached,
+        units: result.unitsProduced,
+        vectors: result.unitVectorsSynced,
+        tokens: formatTokenCount(totalTokens),
+    };
+    if (totalTokens > 0) {
+        return fill(
+            tr('Compile finished for "{book}": {llm} LLM, {local} local, {cached} cached, {units} units, {vectors} vectors synced ({tokens} LLM tokens).'),
+            params,
+        );
+    }
+    return fill(
+        tr('Compile finished for "{book}": {llm} LLM, {local} local, {cached} cached, {units} units, {vectors} vectors synced.'),
+        params,
+    );
+}
 
 export function WorldInfoEngineApp({ options }: { options: WorldInfoEngineOptions }) {
     const { engine, state, loadouts, actions, tr, initialBook } = options;
@@ -40,8 +67,20 @@ export function WorldInfoEngineApp({ options }: { options: WorldInfoEngineOption
         failedBooks: [],
         severityFilter: 'all',
     }));
+    const [activeCompileJob, setActiveCompileJob] = useState<ActiveCompileJob | null>(null);
+    const [compileFeedback, setCompileFeedback] = useState('');
+    const [compileError, setCompileError] = useState('');
+    const [compileDiagnostics, setCompileDiagnostics] = useState<string[]>([]);
+    const [compilerRefreshTick, setCompilerRefreshTick] = useState(0);
 
     const booksEpochRef = useRef(0);
+    const compileEpochRef = useRef(0);
+    const compileInFlightRef = useRef(false);
+
+    useEffect(() => () => {
+        compileEpochRef.current += 1;
+        compileInFlightRef.current = false;
+    }, []);
 
     useEffect(() => {
         const epoch = ++booksEpochRef.current;
@@ -72,10 +111,56 @@ export function WorldInfoEngineApp({ options }: { options: WorldInfoEngineOption
         setActiveTab('entries');
     };
 
+    const runCompileBook = (bookName: string, kind: CompileActionKind) => {
+        if (compileInFlightRef.current) {
+            return;
+        }
+        const compileBook = engine.compileBook;
+        if (!compileBook) {
+            setCompileError(tr('World Compiler API is unavailable in this host build.'));
+            return;
+        }
+        const compileEpoch = ++compileEpochRef.current;
+        compileInFlightRef.current = true;
+        setActiveCompileJob({ bookName, kind });
+        setCompileFeedback('');
+        setCompileDiagnostics([]);
+        setCompileError('');
+
+        void compileBook({
+            bookName,
+            useLlm: kind === 'llm',
+            forceRecompile: kind === 'force',
+            syncVectors: true,
+        }).then(
+            (result) => {
+                if (compileEpoch !== compileEpochRef.current) {
+                    return;
+                }
+                compileInFlightRef.current = false;
+                setActiveCompileJob(null);
+                setCompileFeedback(formatCompileSummary(result, tr));
+                setCompileDiagnostics(result.diagnostics.filter(line => line.trim().length > 0));
+                setCompilerRefreshTick(tick => tick + 1);
+            },
+            (reason: unknown) => {
+                if (compileEpoch !== compileEpochRef.current) {
+                    return;
+                }
+                compileInFlightRef.current = false;
+                setActiveCompileJob(null);
+                setCompileError(
+                    actions.errorText(reason) || fill(tr('Failed to compile "{book}".'), { book: bookName }),
+                );
+            },
+        );
+    };
+
     const tabs: readonly { id: TabId; icon: string; label: string }[] = [
         { id: 'loadouts', icon: 'fa-layer-group', label: tr('Loadouts') },
         { id: 'health', icon: 'fa-heart-pulse', label: tr('Health Check') },
         { id: 'entries', icon: 'fa-book-open', label: tr('Entries') },
+        { id: 'compiler', icon: 'fa-microchip', label: tr('Compiler') },
         { id: 'state', icon: 'fa-code-branch', label: tr('Branch State') },
     ];
 
@@ -183,6 +268,21 @@ export function WorldInfoEngineApp({ options }: { options: WorldInfoEngineOption
                         engine={engine}
                         actions={actions}
                         tr={tr}
+                    />
+                )}
+                {activeTab === 'compiler' && (
+                    <CompilerTab
+                        activeBooks={activeBooks}
+                        engine={engine}
+                        actions={actions}
+                        tr={tr}
+                        activeCompileJob={activeCompileJob}
+                        compileFeedback={compileFeedback}
+                        compileError={compileError}
+                        compileDiagnostics={compileDiagnostics}
+                        compilerRefreshTick={compilerRefreshTick}
+                        onCompileBook={runCompileBook}
+                        onRequestRefresh={() => setCompilerRefreshTick(tick => tick + 1)}
                     />
                 )}
                 {activeTab === 'state' && (
