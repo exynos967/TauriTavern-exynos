@@ -12,7 +12,7 @@ use crate::services::regex_service::RegexService;
 use crate::services::world_compiler_service::{
     BriefTokenCount, ChatCompletionCompilerLlmClient, PendingTurnMemoryCommit,
     PlannedWorldContextRequest, TurnSessionContext, WorldCompilerLlmClient, WorldCompilerService,
-    WorldEntryRuntimeEvaluator, sanitize_text_for_log,
+    WorldEntryRuntimeEvaluator, parse_world_compiler_local_embedding_model, sanitize_text_for_log,
 };
 use crate::services::world_info_engine_service::{
     WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoActivationSession,
@@ -27,6 +27,7 @@ use tt_domain::models::agent::{
     AgentChatRef, AgentModelContentPart, AgentModelMessage, AgentModelRole,
 };
 use tt_domain::models::character::Character;
+use tt_domain::models::chat_completion_source::ChatCompletionSource;
 use tt_domain::models::chat_state::ChatStateVersion;
 use tt_domain::models::regex_script::{RegexExecutionOptions, RegexPlacement, RegexScript};
 use tt_domain::models::settings::{
@@ -582,8 +583,7 @@ impl ContextCompilerService {
                 wi_settings.effective_hard_token_cap(request.world_info_hard_token_cap);
 
             let local_embedding_model =
-                LocalEmbeddingModel::from_id(wc_settings.local_embedding_model.trim())
-                    .unwrap_or_default();
+                parse_world_compiler_local_embedding_model(&wc_settings.local_embedding_model);
 
             // Standard single-turn chat uses strict deterministic activation (no unsolicited
             // FTS5/Vector/Graph Tier C padding); Agent mode keeps 4-path hybrid recall when
@@ -1690,25 +1690,11 @@ fn extract_compiler_chat_turns(raw_messages: &[Value]) -> (Vec<(String, String)>
     }
 }
 
-const OAI_SETTINGS_MODEL_KEYS: &[&str] = &[
-    "model",
-    "custom_model_id",
-    "deepseek_model",
-    "openai_model",
-    "claude_model",
-    "google_model",
-    "openrouter_model",
-    "xai_model",
-    "groq_model",
-    "mistralai_model",
-    "moonshot_model",
-    "siliconflow_model",
-    "zai_model",
-    "minimax_model",
-    "vertexai_model",
-];
-
-fn resolve_oai_settings_model_id(doc: &JsonDocument) -> Option<String> {
+/// Resolves the active chat provider's configured model ID strictly from the domain
+/// `ChatCompletionSource::prompt_model_setting_key()` mapping, never borrowing stale model
+/// values left over from other providers. Keeps `custom_model_id` as a legacy fallback when
+/// `chat_completion_source == "custom"` and `custom_model` is unset.
+pub fn resolve_oai_settings_model_id(doc: &JsonDocument) -> Option<String> {
     let read_field = |field: &str| {
         doc.get::<String>(&["oai_settings", field])
             .ok()
@@ -1716,34 +1702,13 @@ fn resolve_oai_settings_model_id(doc: &JsonDocument) -> Option<String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    if let Some(source) = read_field("chat_completion_source") {
-        let preferred_key = match source.to_ascii_lowercase().as_str() {
-            "custom" => Some("custom_model_id"),
-            "deepseek" => Some("deepseek_model"),
-            "openai" => Some("openai_model"),
-            "claude" => Some("claude_model"),
-            "makersuite" | "google" => Some("google_model"),
-            "openrouter" => Some("openrouter_model"),
-            "xai" => Some("xai_model"),
-            "groq" => Some("groq_model"),
-            "mistralai" => Some("mistralai_model"),
-            "moonshot" => Some("moonshot_model"),
-            "siliconflow" => Some("siliconflow_model"),
-            "zai" => Some("zai_model"),
-            "minimax" => Some("minimax_model"),
-            "vertexai" => Some("vertexai_model"),
-            _ => None,
-        };
-        if let Some(key) = preferred_key
-            && let Some(model) = read_field(key)
-        {
-            return Some(model);
-        }
+    let raw_source = read_field("chat_completion_source").unwrap_or_default();
+    let source = ChatCompletionSource::parse(&raw_source)?;
+    if let Some(model) = read_field(source.prompt_model_setting_key()) {
+        return Some(model);
     }
-    for key in OAI_SETTINGS_MODEL_KEYS {
-        if let Some(model) = read_field(key) {
-            return Some(model);
-        }
+    if source == ChatCompletionSource::Custom {
+        return read_field("custom_model_id");
     }
     None
 }
@@ -1959,5 +1924,62 @@ mod tests {
         assert_eq!(input2, "开场白：星辰照亮城墙。");
         assert_eq!(hist2.len(), 1);
         assert_eq!(hist2[0].0, "assistant");
+    }
+
+    #[test]
+    fn resolves_oai_settings_model_id_via_domain_source_mapping_without_cross_provider_leakage() {
+        // 1. Real frontend custom key (`custom_model`) takes precedence over stale sibling provider keys.
+        let custom_doc = JsonDocument::from_serialize(&json!({
+            "oai_settings": {
+                "chat_completion_source": "custom",
+                "custom_model": "my-custom-model",
+                "deepseek_model": "deepseek-flash"
+            }
+        }))
+        .expect("custom_doc");
+        assert_eq!(
+            resolve_oai_settings_model_id(&custom_doc).as_deref(),
+            Some("my-custom-model")
+        );
+
+        // 2. Legacy `custom_model_id` remains supported when `custom_model` is absent.
+        let legacy_custom_doc = JsonDocument::from_serialize(&json!({
+            "oai_settings": {
+                "chat_completion_source": "custom",
+                "custom_model_id": "legacy-custom-model",
+                "deepseek_model": "deepseek-flash"
+            }
+        }))
+        .expect("legacy_custom_doc");
+        assert_eq!(
+            resolve_oai_settings_model_id(&legacy_custom_doc).as_deref(),
+            Some("legacy-custom-model")
+        );
+
+        // 3. Domain-mapped providers such as NanoGPT resolve directly.
+        let nanogpt_doc = JsonDocument::from_serialize(&json!({
+            "oai_settings": {
+                "chat_completion_source": "nanogpt",
+                "nanogpt_model": "nano-chat-v2",
+                "openai_model": "gpt-4o-stale"
+            }
+        }))
+        .expect("nanogpt_doc");
+        assert_eq!(
+            resolve_oai_settings_model_id(&nanogpt_doc).as_deref(),
+            Some("nano-chat-v2")
+        );
+
+        // 4. Active provider with empty model MUST return None rather than borrowing another provider's stale model.
+        let stale_sibling_doc = JsonDocument::from_serialize(&json!({
+            "oai_settings": {
+                "chat_completion_source": "custom",
+                "custom_model": "   ",
+                "deepseek_model": "deepseek-flash",
+                "openai_model": "gpt-4o"
+            }
+        }))
+        .expect("stale_sibling_doc");
+        assert_eq!(resolve_oai_settings_model_id(&stale_sibling_doc), None);
     }
 }

@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use tracing::warn;
 
 use crate::errors::ApplicationError;
@@ -27,13 +28,18 @@ use background_llm_governance::{
     header_governance_fingerprint,
 };
 use tokio_util::sync::CancellationToken;
-use tt_domain::models::settings::{WorldCompilerApi, WorldCompilerEmbeddingSource};
-use tt_domain::models::world_info::compiler::{
-    CompilerSourceMode, EntryAudience, EntrySemanticRole,
+use tt_domain::errors::DomainError;
+use tt_domain::models::settings::{
+    WorldCompilerApi, WorldCompilerEmbeddingSource, WorldCompilerSettings,
 };
+use tt_domain::models::world_info::compiler::{
+    CompiledBookManifest, CompiledEntryRecord, CompiledUnit, CompilerSourceMode, EntryAudience,
+    EntrySemanticRole,
+};
+use tt_ports::repositories::settings_repository::SettingsRepository;
 use tt_ports::repositories::vector_repository::{LocalEmbeddingModel, VectorRepository};
 use tt_ports::repositories::world_compiler_repository::WorldCompilerRepository;
-use tt_ports::repositories::world_info_repository::WorldInfoRepository;
+use tt_ports::repositories::world_info_repository::{WorldEntryHeader, WorldInfoRepository};
 
 const BACKGROUND_LLM_UPGRADE_TOKEN_THRESHOLD: usize = 220;
 
@@ -42,7 +48,8 @@ pub use background_llm_governance::{
 };
 pub use llm_client::{
     ChatCompletionCompilerLlmClient, CompilerLlmCacheUsageSnapshot, CompilerLlmRequest,
-    CompilerLlmResponse, WorldCompilerLlmClient, sanitize_error_for_log, sanitize_text_for_log,
+    CompilerLlmResponse, ResolvedManualLlmRoute, WorldCompilerLlmClient,
+    resolve_manual_compiler_llm_route, sanitize_error_for_log, sanitize_text_for_log,
 };
 pub use offline_compiler::{CompileBooksOptions, CompileBooksReport};
 pub use planner::{
@@ -50,6 +57,68 @@ pub use planner::{
     PlannedWorldContextResult, TurnMemoryDiagnosticsSnapshot, TurnSessionContext,
     WorldCompilerTurnTrace, WorldEntryRuntimeEvaluator,
 };
+
+/// Per-book read-only World Compiler IR & unit-vector status DTO for UI inspection.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldCompilerBookStatus {
+    pub book_name: String,
+    pub total_entries: usize,
+    pub enabled_entries: usize,
+    pub llm_compiled_entries: usize,
+    pub local_compiled_entries: usize,
+    pub uncompiled_entries: usize,
+    pub compiled_units: usize,
+    pub vector_eligible_units: usize,
+    pub vectorized_units: usize,
+    pub book_role: String,
+    pub last_compiled_at_ms: i64,
+}
+
+/// Safe numeric-only summary of automatic background offline LLM governance state.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldCompilerGovernanceStatus {
+    pub total_llm_calls: usize,
+    pub total_succeeded_entries: usize,
+    pub total_failed_entries: usize,
+    pub total_deferred_budget_entries: usize,
+    pub window_calls_used: usize,
+    pub window_calls_limit: usize,
+    pub window_tokens_used: usize,
+    pub window_tokens_limit: usize,
+    pub active_quarantined_entries: usize,
+}
+
+/// Read-safe World Compiler status snapshot (never exposes secrets or raw API endpoints).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldCompilerStatusSnapshot {
+    pub mode: String,
+    pub embedding_source: String,
+    pub embedding_model: Option<String>,
+    pub remote_api_configured: bool,
+    pub llm_route_source: String,
+    pub llm_route_label: Option<String>,
+    pub offline_llm_compile_enabled: bool,
+    pub auto_vector_index_enabled: bool,
+    pub background_governance: WorldCompilerGovernanceStatus,
+    pub books: Vec<WorldCompilerBookStatus>,
+}
+
+/// Parses a configured local embedding model ID, falling back to `LocalEmbeddingModel::default()`.
+pub fn parse_world_compiler_local_embedding_model(raw: &str) -> LocalEmbeddingModel {
+    LocalEmbeddingModel::from_id(raw.trim()).unwrap_or_default()
+}
+
+/// Returns `true` when `api` contains non-empty `base_url`, `model`, and `secret_id`.
+pub fn is_remote_compiler_api_configured(api: Option<&WorldCompilerApi>) -> bool {
+    api.is_some_and(|a| {
+        !a.base_url.trim().is_empty()
+            && !a.model.trim().is_empty()
+            && !a.secret_id.trim().is_empty()
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UnitVectorSyncCacheEntry {
@@ -137,15 +206,18 @@ impl Drop for BackgroundVectorSyncGuard {
     }
 }
 
-struct BackgroundLlmCompileGuard {
+struct BookCompileLeaseGuard {
     in_flight: Arc<Mutex<HashSet<String>>>,
     idle_notify: Arc<tokio::sync::Notify>,
     books: Vec<String>,
 }
 
-impl Drop for BackgroundLlmCompileGuard {
+impl Drop for BookCompileLeaseGuard {
     fn drop(&mut self) {
-        let now_empty = {
+        if self.books.is_empty() {
+            return;
+        }
+        {
             let mut in_flight = self
                 .in_flight
                 .lock()
@@ -153,11 +225,8 @@ impl Drop for BackgroundLlmCompileGuard {
             for book in &self.books {
                 in_flight.remove(book);
             }
-            in_flight.is_empty()
-        };
-        if now_empty {
-            self.idle_notify.notify_waiters();
         }
+        self.idle_notify.notify_waiters();
     }
 }
 
@@ -198,12 +267,13 @@ pub struct WorldCompilerService {
     /// keyed by `(book_name, vector_scope_profile)`, generation ownership, and any follow-up
     /// `target_dimension` escalation queued while a task is in flight.
     background_vector_syncs: Arc<Mutex<BackgroundVectorSyncRegistry>>,
-    /// Deduplicated set of book names currently queued or running in non-blocking background
-    /// offline LLM semantic compilation. Completely decoupled from `background_vector_syncs` and
-    /// `latest_model_ownership_by_book`.
-    background_llm_compiles: Arc<Mutex<HashSet<String>>>,
-    /// Notified whenever `background_llm_compiles` drains to empty so callers/tests can await
-    /// completion deterministically without polling sleeps.
+    /// Shared per-book active-compile lease registry preventing concurrent manual and background
+    /// offline compiles on the same book while keeping distinct books parallel and never holding
+    /// SQLite transactions across network calls. Completely decoupled from `background_vector_syncs`
+    /// and `latest_model_ownership_by_book`.
+    active_book_compiles: Arc<Mutex<HashSet<String>>>,
+    /// Notified whenever a `BookCompileLeaseGuard` releases book lease(s) so callers/tests can
+    /// await completion deterministically without polling sleeps.
     background_llm_idle_notify: Arc<tokio::sync::Notify>,
     /// Service-scoped failure isolation, bounded batch reuse, and independent call/token budget
     /// governance strictly for automatic background offline LLM compilation.
@@ -237,7 +307,7 @@ impl WorldCompilerService {
             route_cancel: CancellationToken::new(),
             unit_vector_sync_cache: Arc::new(Mutex::new(HashMap::new())),
             background_vector_syncs: Arc::new(Mutex::new(BackgroundVectorSyncRegistry::default())),
-            background_llm_compiles: Arc::new(Mutex::new(HashSet::new())),
+            active_book_compiles: Arc::new(Mutex::new(HashSet::new())),
             background_llm_idle_notify: Arc::new(tokio::sync::Notify::new()),
             background_llm_governance: Arc::new(BackgroundLlmGovernanceState::default()),
             turn_memory: Arc::new(Mutex::new(
@@ -1147,10 +1217,60 @@ impl WorldCompilerService {
             .contains_key(&(book_name.to_string(), scope_profile.to_string()))
     }
 
+    fn try_acquire_book_compile_lease(&self, book_name: &str) -> Option<BookCompileLeaseGuard> {
+        let trimmed = book_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let acquired = {
+            let mut in_flight = self
+                .active_book_compiles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight.insert(trimmed.to_string())
+        };
+        acquired.then(|| BookCompileLeaseGuard {
+            in_flight: Arc::clone(&self.active_book_compiles),
+            idle_notify: Arc::clone(&self.background_llm_idle_notify),
+            books: vec![trimmed.to_string()],
+        })
+    }
+
+    fn acquire_available_book_compile_leases(
+        &self,
+        book_names: &[String],
+    ) -> Option<(Vec<String>, BookCompileLeaseGuard)> {
+        let mut newly_leased = Vec::<String>::new();
+        {
+            let mut in_flight = self
+                .active_book_compiles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for raw_book in book_names {
+                let book_name = raw_book.trim();
+                if book_name.is_empty() {
+                    continue;
+                }
+                if in_flight.insert(book_name.to_string()) {
+                    newly_leased.push(book_name.to_string());
+                }
+            }
+        }
+        if newly_leased.is_empty() {
+            return None;
+        }
+        let guard = BookCompileLeaseGuard {
+            in_flight: Arc::clone(&self.active_book_compiles),
+            idle_notify: Arc::clone(&self.background_llm_idle_notify),
+            books: newly_leased.clone(),
+        };
+        Some((newly_leased, guard))
+    }
+
     /// Inspects live headers and compiled IR records for `book_names` (zero entry body reads)
     /// and schedules deduplicated non-blocking background offline LLM semantic compilation ONLY
     /// for books that still contain at least one eligible foreground `LocalHeuristic` entry with
-    /// `token_count > 220`.
+    /// `token_count > 220` and are not already leased by an active background or manual compile.
     pub async fn maybe_schedule_background_llm_compile(
         &self,
         book_names: &[String],
@@ -1160,10 +1280,19 @@ impl WorldCompilerService {
     ) -> Vec<String> {
         let mut seen_books = HashSet::<String>::new();
         let mut unique_books = Vec::<String>::new();
-        for raw in book_names {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen_books.insert(trimmed.to_string()) {
-                unique_books.push(trimmed.to_string());
+        {
+            let in_flight = self
+                .active_book_compiles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for raw in book_names {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !in_flight.contains(trimmed)
+                    && seen_books.insert(trimmed.to_string())
+                {
+                    unique_books.push(trimmed.to_string());
+                }
             }
         }
         if unique_books.is_empty() {
@@ -1367,31 +1496,9 @@ impl WorldCompilerService {
             return Vec::new();
         }
 
-        let mut newly_queued = Vec::<String>::new();
-        {
-            let mut in_flight = self
-                .background_llm_compiles
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for raw_book in book_names {
-                let book_name = raw_book.trim();
-                if book_name.is_empty() {
-                    continue;
-                }
-                if in_flight.insert(book_name.to_string()) {
-                    newly_queued.push(book_name.to_string());
-                }
-            }
-        }
-
-        if newly_queued.is_empty() {
+        let Some((newly_queued, guard)) = self.acquire_available_book_compile_leases(book_names)
+        else {
             return Vec::new();
-        }
-
-        let guard = BackgroundLlmCompileGuard {
-            in_flight: Arc::clone(&self.background_llm_compiles),
-            idle_notify: Arc::clone(&self.background_llm_idle_notify),
-            books: newly_queued.clone(),
         };
 
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -1473,11 +1580,377 @@ impl WorldCompilerService {
         newly_queued
     }
 
-    /// Returns `true` while any background offline LLM semantic compile task is still in flight.
+    /// Inspects World Compiler IR & unit-vector status per book using header-only metadata reads.
+    ///
+    /// Never loads full entry bodies, never invokes any embedding model or network endpoint, and
+    /// never exposes secrets or raw credentialed URLs.
+    pub async fn inspect_compiler_status(
+        &self,
+        settings: &WorldCompilerSettings,
+        settings_repository: Option<&dyn SettingsRepository>,
+        books: Option<&[String]>,
+    ) -> Result<WorldCompilerStatusSnapshot, ApplicationError> {
+        let mode = settings
+            .mode
+            .as_deref()
+            .and_then(WorldCompilerSettings::normalize_mode)
+            .unwrap_or("legacy")
+            .to_string();
+        let embedding_source = match settings.embedding_source {
+            WorldCompilerEmbeddingSource::Remote => "remote".to_string(),
+            WorldCompilerEmbeddingSource::Local => "local".to_string(),
+        };
+        let local_model =
+            parse_world_compiler_local_embedding_model(&settings.local_embedding_model);
+        let embedding_model = match settings.embedding_source {
+            WorldCompilerEmbeddingSource::Remote => settings
+                .api
+                .as_ref()
+                .and_then(|a| a.embedding_model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            WorldCompilerEmbeddingSource::Local => {
+                let configured = settings.local_embedding_model.trim();
+                Some(if configured.is_empty() {
+                    local_model.id().to_string()
+                } else {
+                    configured.to_string()
+                })
+            }
+        };
+        let remote_api_configured = is_remote_compiler_api_configured(settings.api.as_ref());
+        let resolved_llm_route =
+            resolve_manual_compiler_llm_route(settings, settings_repository).await?;
+        let llm_route_source = resolved_llm_route.route_source().to_string();
+        let llm_route_label = resolved_llm_route.route_label();
+
+        let gov = self.background_llm_governance_snapshot();
+        let background_governance = WorldCompilerGovernanceStatus {
+            total_llm_calls: gov.total_llm_calls,
+            total_succeeded_entries: gov.total_succeeded_entries,
+            total_failed_entries: gov.total_failed_entries,
+            total_deferred_budget_entries: gov.total_deferred_budget_entries,
+            window_calls_used: gov.window_calls_used,
+            window_calls_limit: gov.window_calls_limit,
+            window_tokens_used: gov.window_tokens_used,
+            window_tokens_limit: gov.window_tokens_limit,
+            active_quarantined_entries: gov.active_quarantined_entries,
+        };
+
+        let target_books: Vec<String> = {
+            let mut requested = Vec::<String>::new();
+            if let Some(list) = books {
+                let mut seen = HashSet::<String>::new();
+                for raw in list {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                        requested.push(trimmed.to_string());
+                    }
+                }
+            }
+            if !requested.is_empty() {
+                requested
+            } else {
+                let mut metas = self.world_info_repository.list_world_books_meta().await?;
+                metas.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut seen = HashSet::<String>::new();
+                metas
+                    .into_iter()
+                    .filter_map(|meta| {
+                        let trimmed = meta.name.trim();
+                        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                            Some(trimmed.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+        };
+
+        if target_books.is_empty() {
+            return Ok(WorldCompilerStatusSnapshot {
+                mode,
+                embedding_source,
+                embedding_model,
+                remote_api_configured,
+                llm_route_source,
+                llm_route_label,
+                offline_llm_compile_enabled: settings.offline_llm_compile_enabled,
+                auto_vector_index_enabled: settings.auto_vector_index_enabled,
+                background_governance,
+                books: Vec::new(),
+            });
+        }
+
+        let headers = self
+            .world_info_repository
+            .list_entry_headers_for_books(&target_books)
+            .await?;
+        let compiled_entries = self
+            .world_compiler_repository
+            .list_compiled_entries(&target_books)
+            .await?;
+        let compiled_units = self
+            .world_compiler_repository
+            .list_compiled_units(&target_books)
+            .await?;
+        let manifests = self
+            .world_compiler_repository
+            .list_book_manifests(&target_books)
+            .await?;
+
+        let mut headers_by_book: HashMap<&str, Vec<&WorldEntryHeader>> =
+            HashMap::with_capacity(target_books.len());
+        for header in &headers {
+            headers_by_book
+                .entry(header.book_name.as_str())
+                .or_default()
+                .push(header);
+        }
+
+        let compiled_by_key: HashMap<(&str, i64), &CompiledEntryRecord> = compiled_entries
+            .iter()
+            .map(|rec| ((rec.book_name.as_str(), rec.uid), rec))
+            .collect();
+
+        let mut units_by_book: HashMap<&str, Vec<&CompiledUnit>> =
+            HashMap::with_capacity(target_books.len());
+        for unit in &compiled_units {
+            units_by_book
+                .entry(unit.book_name.as_str())
+                .or_default()
+                .push(unit);
+        }
+
+        let manifests_by_book: HashMap<&str, &CompiledBookManifest> = manifests
+            .iter()
+            .map(|manifest| (manifest.book_name.as_str(), manifest))
+            .collect();
+
+        let effective_remote_api = settings.api.as_ref().and_then(|a| {
+            let valid = llm_client::validate_secondary_compiler_api(a).ok()?;
+            valid
+                .embedding_model
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty())
+                .then_some(valid)
+        });
+        let scoped = self.for_embedding_source(
+            settings.embedding_source,
+            effective_remote_api.as_ref(),
+            false,
+        );
+        let embed_ctx = scoped.embedding_context(local_model);
+        let vector_repo = scoped.vector_repository();
+
+        let mut book_statuses = Vec::with_capacity(target_books.len());
+        for book_name in &target_books {
+            let book_headers = headers_by_book
+                .get(book_name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let total_entries = book_headers.len();
+            let mut enabled_entries = 0usize;
+            let mut llm_compiled_entries = 0usize;
+            let mut local_compiled_entries = 0usize;
+            let mut uncompiled_entries = 0usize;
+            let mut last_compiled_at_ms = manifests_by_book
+                .get(book_name.as_str())
+                .map_or(0, |m| m.updated_at_ms);
+
+            let mut fresh_entries_by_uid: HashMap<i64, (&WorldEntryHeader, &CompiledEntryRecord)> =
+                HashMap::with_capacity(book_headers.len());
+            for header in book_headers {
+                if !header.disabled {
+                    enabled_entries += 1;
+                }
+                match compiled_by_key.get(&(book_name.as_str(), header.uid)) {
+                    Some(rec) if offline_compiler::is_header_record_fresh(header, rec) => {
+                        fresh_entries_by_uid.insert(header.uid, (header, *rec));
+                        last_compiled_at_ms = last_compiled_at_ms.max(rec.compiled_at_ms);
+                        match rec.compiler_mode {
+                            CompilerSourceMode::LlmCompiled => llm_compiled_entries += 1,
+                            CompilerSourceMode::LocalHeuristic
+                            | CompilerSourceMode::AcuImported => local_compiled_entries += 1,
+                        }
+                    }
+                    _ => uncompiled_entries += 1,
+                }
+            }
+
+            let fresh_live_units: Vec<(&CompiledUnit, &WorldEntryHeader, &CompiledEntryRecord)> =
+                units_by_book
+                    .get(book_name.as_str())
+                    .map(|units| {
+                        units
+                            .iter()
+                            .copied()
+                            .filter_map(|unit| {
+                                let &(header, rec) = fresh_entries_by_uid.get(&unit.uid)?;
+                                (unit.content_sha256 == header.content_sha256)
+                                    .then_some((unit, header, rec))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let compiled_units_count = fresh_live_units.len();
+
+            let mut eligible_hashes = HashSet::<i64>::with_capacity(compiled_units_count);
+            for (unit, header, rec) in &fresh_live_units {
+                if offline_compiler::is_unit_eligible_for_unit_vector(unit, header, rec) {
+                    eligible_hashes
+                        .insert(offline_compiler::compute_unit_vector_hash(unit, header));
+                }
+            }
+            let vector_eligible_units = eligible_hashes.len();
+
+            let vectorized_units = if vector_eligible_units == 0 {
+                0
+            } else if let Some(repo) = vector_repo {
+                let scope =
+                    embed_ctx.scope(&offline_compiler::unit_vector_collection_id(book_name));
+                let stored_hashes: HashSet<i64> = match repo.list_hashes(&scope).await {
+                    Ok(hashes) => hashes.into_iter().collect(),
+                    Err(DomainError::NotFound(_)) => HashSet::new(),
+                    Err(err) => {
+                        warn!(
+                            book = %book_name,
+                            error = %sanitize_error_for_log(&ApplicationError::from(err)),
+                            "world_compiler: inspect_compiler_status failed to list unit vector hashes"
+                        );
+                        HashSet::new()
+                    }
+                };
+                if stored_hashes.is_empty() {
+                    0
+                } else {
+                    eligible_hashes
+                        .iter()
+                        .filter(|hash| stored_hashes.contains(hash))
+                        .count()
+                }
+            } else {
+                0
+            };
+
+            let book_role = manifests_by_book
+                .get(book_name.as_str())
+                .map(|m| m.book_role.clone())
+                .unwrap_or_default();
+
+            book_statuses.push(WorldCompilerBookStatus {
+                book_name: book_name.clone(),
+                total_entries,
+                enabled_entries,
+                llm_compiled_entries,
+                local_compiled_entries,
+                uncompiled_entries,
+                compiled_units: compiled_units_count,
+                vector_eligible_units,
+                vectorized_units,
+                book_role,
+                last_compiled_at_ms,
+            });
+        }
+
+        Ok(WorldCompilerStatusSnapshot {
+            mode,
+            embedding_source,
+            embedding_model,
+            remote_api_configured,
+            llm_route_source,
+            llm_route_label,
+            offline_llm_compile_enabled: settings.offline_llm_compile_enabled,
+            auto_vector_index_enabled: settings.auto_vector_index_enabled,
+            background_governance,
+            books: book_statuses,
+        })
+    }
+
+    /// Manually compiles a single WorldInfo book using the configured embedding route without
+    /// automatic background governance call/token caps.
+    ///
+    /// Acquires an exclusive per-book compile lease shared with automatic background compiles so
+    /// manual and background jobs can never race or double-bill on the same book.
+    pub async fn compile_book_manual(
+        &self,
+        book_name: &str,
+        settings: &WorldCompilerSettings,
+        use_llm: bool,
+        force_recompile: bool,
+        sync_vectors: bool,
+        llm: Option<&dyn WorldCompilerLlmClient>,
+    ) -> Result<CompileBooksReport, ApplicationError> {
+        let trimmed_book = book_name.trim();
+        if trimmed_book.is_empty() {
+            return Err(ApplicationError::ValidationError(
+                "Book name is required".to_string(),
+            ));
+        }
+
+        if use_llm {
+            if let Some(raw_api) = settings.api.as_ref()
+                && let Err(reason) = llm_client::validate_secondary_compiler_api(raw_api)
+            {
+                return Err(ApplicationError::ValidationError(format!(
+                    "World Compiler secondary API configuration is invalid: {reason}"
+                )));
+            }
+            if llm.is_none() {
+                return Err(ApplicationError::ValidationError(
+                    "No valid LLM model is configured for manual semantic compilation.".to_string(),
+                ));
+            }
+        }
+
+        let Some(_lease_guard) = self.try_acquire_book_compile_lease(trimmed_book) else {
+            return Err(ApplicationError::ValidationError(format!(
+                "Book '{trimmed_book}' is already being compiled; please wait for the active compile job to finish."
+            )));
+        };
+
+        let local_embedding_model =
+            parse_world_compiler_local_embedding_model(&settings.local_embedding_model);
+        let normalized_remote_api = if settings.embedding_source
+            == WorldCompilerEmbeddingSource::Remote
+            && is_remote_compiler_api_configured(settings.api.as_ref())
+            && settings
+                .api
+                .as_ref()
+                .and_then(|a| a.embedding_model.as_deref())
+                .is_some_and(|m| !m.trim().is_empty())
+        {
+            let mut cloned = settings.api.clone().expect("checked configured remote api");
+            cloned.normalize()?;
+            Some(cloned)
+        } else {
+            None
+        };
+
+        let scoped = self.for_embedding_source(
+            settings.embedding_source,
+            normalized_remote_api.as_ref(),
+            false,
+        );
+        let options = CompileBooksOptions {
+            use_llm,
+            force_recompile,
+            max_concurrency: 3,
+            sync_unit_vectors: sync_vectors,
+            local_embedding_model,
+        };
+        scoped
+            .compile_books(&[trimmed_book.to_string()], &options, llm)
+            .await
+    }
+
+    /// Returns `true` while any background or manual offline compile lease is currently held.
     #[cfg(test)]
     pub(super) fn has_in_flight_background_llm_compile(&self) -> bool {
         let in_flight = self
-            .background_llm_compiles
+            .active_book_compiles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !in_flight.is_empty()

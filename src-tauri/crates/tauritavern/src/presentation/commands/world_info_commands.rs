@@ -16,10 +16,16 @@ use tt_application::dto::world_info_dto::{
     DeleteWorldInfoDto, GetWorldInfoDto, ImportWorldInfoDto, ImportWorldInfoResponseDto,
     NormalizeWorldInfoNameDto, NormalizeWorldInfoNameResponseDto,
 };
+use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::compiled_turn_coordinator::CompiledTurnCoordinator;
 use tt_application::services::context_compiler_service::{
     ContextCompilerService, LoadedWorldInfoSettings, StandaloneTimedWorldInfoContext,
     load_world_info_settings_from_doc,
+};
+use tt_application::services::settings_service::SettingsService;
+use tt_application::services::world_compiler_service::{
+    WorldCompilerLlmClient, WorldCompilerService, resolve_manual_compiler_llm_route,
+    sanitize_text_for_log,
 };
 use tt_application::services::world_info_engine_service::{
     RawWorldEntryInput, WorldCatalogQuery, WorldEntryReadSpec, WorldInfoActivationRequest,
@@ -256,6 +262,20 @@ pub enum WorldInfoEngineRequest {
         entries: Vec<WorldEntryReadSpec>,
     },
     Activate(Box<ActivateWorldInfoRequest>),
+    CompilerStatus {
+        #[serde(default)]
+        books: Option<Vec<String>>,
+    },
+    CompileBook {
+        #[serde(rename = "bookName")]
+        book_name: String,
+        #[serde(default, rename = "useLlm")]
+        use_llm: bool,
+        #[serde(default, rename = "forceRecompile")]
+        force_recompile: bool,
+        #[serde(default = "default_true", rename = "syncVectors")]
+        sync_vectors: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -299,6 +319,26 @@ fn default_search_top_k() -> usize {
     10
 }
 
+fn default_true() -> bool {
+    true
+}
+
+const MAX_COMPILE_BOOK_DIAGNOSTICS: usize = 32;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompileBookResponse {
+    book_name: String,
+    entries_compiled_llm: usize,
+    entries_compiled_local: usize,
+    entries_skipped_cached: usize,
+    units_produced: usize,
+    unit_vectors_synced: usize,
+    llm_prompt_tokens: usize,
+    llm_completion_tokens: usize,
+    diagnostics: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpsertWorldEntryResponse {
@@ -321,12 +361,27 @@ struct DeleteWorldEntriesResponse {
     revision: i64,
 }
 
+#[derive(Default)]
+pub(crate) struct WorldInfoEngineCommandContext<'a> {
+    pub(crate) settings_doc: Option<&'a JsonDocument>,
+    pub(crate) compiler: Option<&'a ContextCompilerService>,
+    pub(crate) compiled_turn_coordinator: Option<&'a CompiledTurnCoordinator>,
+    pub(crate) world_compiler: Option<&'a WorldCompilerService>,
+    pub(crate) settings_service: Option<&'a SettingsService>,
+    pub(crate) chat_completion_service: Option<Arc<ChatCompletionService>>,
+}
+
 #[tauri::command]
 pub async fn world_info_engine_handle(
     request: WorldInfoEngineRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
     let is_activate = matches!(request, WorldInfoEngineRequest::Activate { .. });
+    let is_compiler_action = matches!(
+        request,
+        WorldInfoEngineRequest::CompilerStatus { .. } | WorldInfoEngineRequest::CompileBook { .. }
+    );
+    let is_compile_book = matches!(request, WorldInfoEngineRequest::CompileBook { .. });
     let compiler = is_activate.then_some(&*app_state.services.runtime.context_compiler_service);
     let compiled_turn_coordinator =
         is_activate.then_some(&*app_state.services.runtime.compiled_turn_coordinator);
@@ -335,12 +390,21 @@ pub async fn world_info_engine_handle(
     } else {
         None
     };
-    execute_world_info_engine_request_with_context(
-        request,
-        &app_state.services.runtime.world_info_engine_service,
-        settings_doc.as_ref(),
+    let ctx = WorldInfoEngineCommandContext {
+        settings_doc: settings_doc.as_ref(),
         compiler,
         compiled_turn_coordinator,
+        world_compiler: is_compiler_action
+            .then_some(&*app_state.services.library.world_compiler_service),
+        settings_service: is_compiler_action
+            .then_some(&*app_state.services.library.settings_service),
+        chat_completion_service: is_compile_book
+            .then(|| Arc::clone(&app_state.services.providers.chat_completion_service)),
+    };
+    execute_world_info_engine_request_inner(
+        request,
+        &app_state.services.runtime.world_info_engine_service,
+        ctx,
     )
     .await
 }
@@ -362,12 +426,31 @@ pub(crate) async fn execute_world_info_engine_request_with_settings(
     execute_world_info_engine_request_with_context(request, engine, settings_doc, None, None).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn execute_world_info_engine_request_with_context(
     request: WorldInfoEngineRequest,
     engine: &WorldInfoEngineService,
     settings_doc: Option<&JsonDocument>,
     compiler: Option<&ContextCompilerService>,
     compiled_turn_coordinator: Option<&CompiledTurnCoordinator>,
+) -> Result<Value, CommandError> {
+    execute_world_info_engine_request_inner(
+        request,
+        engine,
+        WorldInfoEngineCommandContext {
+            settings_doc,
+            compiler,
+            compiled_turn_coordinator,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn execute_world_info_engine_request_inner(
+    request: WorldInfoEngineRequest,
+    engine: &WorldInfoEngineService,
+    ctx: WorldInfoEngineCommandContext<'_>,
 ) -> Result<Value, CommandError> {
     match request {
         WorldInfoEngineRequest::ListBooks => {
@@ -571,12 +654,115 @@ pub(crate) async fn execute_world_info_engine_request_with_context(
             log_command("world_info_engine_handle:activate");
             execute_world_info_activate(
                 engine,
-                settings_doc,
-                compiler,
-                compiled_turn_coordinator,
+                ctx.settings_doc,
+                ctx.compiler,
+                ctx.compiled_turn_coordinator,
                 *args,
             )
             .await
+        }
+        WorldInfoEngineRequest::CompilerStatus { books } => {
+            log_command("world_info_engine_handle:compiler_status");
+            let world_compiler = ctx.world_compiler.ok_or_else(|| {
+                CommandError::InternalServerError("World compiler service is unavailable".into())
+            })?;
+            let settings_service = ctx.settings_service.ok_or_else(|| {
+                CommandError::InternalServerError("Settings service is unavailable".into())
+            })?;
+            let wc_settings = settings_service
+                .load_effective_world_compiler_settings()
+                .await
+                .map_err(map_command_error("Failed to load World Compiler settings"))?;
+            let snapshot = world_compiler
+                .inspect_compiler_status(
+                    &wc_settings,
+                    Some(settings_service.settings_repository().as_ref()),
+                    books.as_deref(),
+                )
+                .await
+                .map_err(map_command_error("Failed to inspect World Compiler status"))?;
+            to_json_value(snapshot)
+        }
+        WorldInfoEngineRequest::CompileBook {
+            book_name,
+            use_llm,
+            force_recompile,
+            sync_vectors,
+        } => {
+            log_command(format!(
+                "world_info_engine_handle:compile_book {book_name} (use_llm={use_llm}, force={force_recompile}, sync_vectors={sync_vectors})"
+            ));
+            let world_compiler = ctx.world_compiler.ok_or_else(|| {
+                CommandError::InternalServerError("World compiler service is unavailable".into())
+            })?;
+            let settings_service = ctx.settings_service.ok_or_else(|| {
+                CommandError::InternalServerError("Settings service is unavailable".into())
+            })?;
+            let wc_settings = settings_service
+                .load_effective_world_compiler_settings()
+                .await
+                .map_err(map_command_error("Failed to load World Compiler settings"))?;
+
+            let llm_client: Option<Box<dyn WorldCompilerLlmClient>> = if use_llm {
+                let chat_completion = ctx.chat_completion_service.ok_or_else(|| {
+                    CommandError::InternalServerError(
+                        "Chat completion service is unavailable for LLM compilation".into(),
+                    )
+                })?;
+                let settings_repo = Arc::clone(settings_service.settings_repository());
+                let resolved_route =
+                    resolve_manual_compiler_llm_route(&wc_settings, Some(settings_repo.as_ref()))
+                        .await
+                        .map_err(map_command_error(
+                            "Failed to resolve World Compiler LLM route",
+                        ))?;
+                let client = resolved_route
+                    .into_llm_client(chat_completion, settings_repo)
+                    .map_err(map_command_error(
+                        "Invalid World Compiler LLM route configuration",
+                    ))?;
+                Some(Box::new(client))
+            } else {
+                None
+            };
+
+            let trimmed_book = book_name.trim().to_string();
+            let report = world_compiler
+                .compile_book_manual(
+                    &trimmed_book,
+                    &wc_settings,
+                    use_llm,
+                    force_recompile,
+                    sync_vectors,
+                    llm_client.as_deref(),
+                )
+                .await
+                .map_err(map_command_error("Failed to compile world book"))?;
+
+            let mut diagnostics: Vec<String> = report
+                .diagnostics
+                .iter()
+                .take(MAX_COMPILE_BOOK_DIAGNOSTICS)
+                .map(|line| sanitize_text_for_log(line))
+                .collect();
+            if report.diagnostics.len() > MAX_COMPILE_BOOK_DIAGNOSTICS {
+                diagnostics.push(format!(
+                    "... ({} additional diagnostics truncated)",
+                    report.diagnostics.len() - MAX_COMPILE_BOOK_DIAGNOSTICS
+                ));
+            }
+
+            to_json_value(CompileBookResponse {
+                book_name: trimmed_book,
+                entries_compiled_llm: report.entries_compiled_llm,
+                entries_compiled_local: report.entries_compiled_local,
+                entries_skipped_cached: report.entries_skipped_cached,
+                units_produced: report.units_produced,
+                unit_vectors_synced: report.unit_vectors_synced,
+                llm_prompt_tokens: report.llm_prompt_tokens,
+                llm_completion_tokens: report.llm_completion_tokens,
+                diagnostics,
+            })
         }
     }
 }
@@ -881,11 +1067,13 @@ fn parse_local_embedding_model(
 mod tests {
     use super::*;
 
+    use std::borrow::Cow;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use tt_adapter_http::HttpClientPool;
-    use tt_adapter_media::MediaAvatarImageProcessor;
+    use tt_adapter_media::{FileAvatarRepository, MediaAvatarImageProcessor};
     use tt_adapter_prompt_template::{QuickJsPromptTemplateEvaluator, QuickJsRegexFallback};
     use tt_adapter_storage_core::sqlite::SqliteLibrary;
     use tt_adapter_storage_core::{
@@ -893,12 +1081,14 @@ mod tests {
         SqliteSecretRepository, SqliteSettingsRepository,
     };
     use tt_adapter_storage_userdata::{
-        SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldInfoRepository,
+        SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldCompilerRepository,
+        SqliteWorldInfoRepository,
     };
     use tt_adapter_tokenization::MiktikTokenizerRepository;
     use tt_adapter_vector::RedbVectorStore;
     use tt_application::services::chat_state_service::ChatStateService;
     use tt_application::services::embedding_service::EmbeddingService;
+    use tt_application::services::generation_runtime::GenerationRuntime;
     use tt_application::services::llm_connection_service::LlmConnectionService;
     use tt_application::services::prompt_template_service::{
         HostVariableScopeCoordinator, PromptTemplateService,
@@ -952,6 +1142,8 @@ mod tests {
         compiler: Arc<ContextCompilerService>,
         compiled_turn_coordinator: Arc<CompiledTurnCoordinator>,
         chat_repository: Arc<SqliteChatRepository>,
+        world_compiler_service: Arc<WorldCompilerService>,
+        settings_service: Arc<SettingsService>,
     }
 
     fn build_standalone_fixture(root: &Path) -> StandaloneTestFixture {
@@ -1029,9 +1221,22 @@ mod tests {
         ));
         let engine = Arc::new(WorldInfoEngineService::new(
             world_info_repository.clone(),
-            wi_vector_repo,
-            embedding_service,
+            wi_vector_repo.clone(),
+            embedding_service.clone(),
             tokenization_service.clone(),
+        ));
+        let world_compiler_repository =
+            Arc::new(SqliteWorldCompilerRepository::new(Arc::clone(&library)));
+        let world_compiler_service = Arc::new(
+            WorldCompilerService::new(world_info_repository.clone(), world_compiler_repository)
+                .with_vector_recall(wi_vector_repo, embedding_service),
+        );
+        let settings_service = Arc::new(SettingsService::new(
+            Arc::new(FileAvatarRepository::new(default_user.join("User Avatars"))),
+            settings_repository.clone(),
+            Arc::new(HttpClientPool::new("world_info_commands settings test")),
+            chat_repository.clone(),
+            Arc::new(GenerationRuntime::new(None, true)),
         ));
         let regex_service = Arc::new(
             RegexService::new(
@@ -1077,6 +1282,8 @@ mod tests {
             compiler,
             compiled_turn_coordinator,
             chat_repository,
+            world_compiler_service,
+            settings_service,
         }
     }
 
@@ -1295,5 +1502,332 @@ mod tests {
             live_res_2["nextTimedState"]["cooldown"]["TimedLore#2"],
             json!(1)
         );
+    }
+
+    #[tokio::test]
+    async fn compiler_status_and_compile_book_requests_roundtrip_via_engine_handler() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fixture = build_standalone_fixture(temp.path());
+
+        let mut entry = WorldEntry::new_default("EngineLore", 1, 0);
+        entry.comment = "银月之门".to_string();
+        entry.keys = vec!["银月之门".to_string()];
+        entry.content = "银月之门立于北塔之巅，只有在满月之夜才会回应钥匙共鸣。".to_string();
+        fixture
+            .engine
+            .upsert_entries_batch("EngineLore", vec![entry])
+            .await
+            .expect("seed EngineLore");
+
+        // 1. Inspect status before compilation.
+        let status_req: WorldInfoEngineRequest = serde_json::from_value(json!({
+            "action": "compiler_status"
+        }))
+        .expect("deserialize compiler_status");
+        let status_before = execute_world_info_engine_request_inner(
+            status_req,
+            &fixture.engine,
+            WorldInfoEngineCommandContext {
+                world_compiler: Some(&fixture.world_compiler_service),
+                settings_service: Some(&fixture.settings_service),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("compiler_status before compile succeeds");
+        assert_eq!(status_before["books"].as_array().unwrap().len(), 1);
+        assert_eq!(status_before["llmRouteSource"], json!("unavailable"));
+        assert!(status_before["llmRouteLabel"].is_null());
+        assert_eq!(status_before["books"][0]["bookName"], json!("EngineLore"));
+        assert_eq!(status_before["books"][0]["totalEntries"], json!(1));
+        assert_eq!(status_before["books"][0]["uncompiledEntries"], json!(1));
+        assert_eq!(status_before["books"][0]["localCompiledEntries"], json!(0));
+        assert_eq!(status_before["books"][0]["vectorEligibleUnits"], json!(0));
+
+        // 2. Compile book manually with default flags (useLlm=false, forceRecompile=false, syncVectors=true).
+        let compile_req: WorldInfoEngineRequest = serde_json::from_value(json!({
+            "action": "compile_book",
+            "bookName": "EngineLore"
+        }))
+        .expect("deserialize compile_book");
+        let compile_res = execute_world_info_engine_request_inner(
+            compile_req,
+            &fixture.engine,
+            WorldInfoEngineCommandContext {
+                world_compiler: Some(&fixture.world_compiler_service),
+                settings_service: Some(&fixture.settings_service),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("compile_book succeeds");
+        assert_eq!(compile_res["bookName"], json!("EngineLore"));
+        assert_eq!(compile_res["entriesCompiledLocal"], json!(1));
+        assert_eq!(compile_res["entriesCompiledLlm"], json!(0));
+        assert!(compile_res["unitsProduced"].as_u64().unwrap() >= 1);
+
+        // 3. Re-inspect status for EngineLore specifically.
+        let status_after_req: WorldInfoEngineRequest = serde_json::from_value(json!({
+            "action": "compiler_status",
+            "books": ["EngineLore"]
+        }))
+        .expect("deserialize filtered compiler_status");
+        let status_after = execute_world_info_engine_request_inner(
+            status_after_req,
+            &fixture.engine,
+            WorldInfoEngineCommandContext {
+                world_compiler: Some(&fixture.world_compiler_service),
+                settings_service: Some(&fixture.settings_service),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("compiler_status after compile succeeds");
+        assert_eq!(status_after["books"][0]["localCompiledEntries"], json!(1));
+        assert_eq!(status_after["books"][0]["uncompiledEntries"], json!(0));
+        assert!(status_after["books"][0]["compiledUnits"].as_u64().unwrap() >= 1);
+        assert!(
+            status_after["books"][0]["vectorEligibleUnits"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        assert!(
+            status_after["books"][0]["vectorizedUnits"]
+                .as_u64()
+                .unwrap()
+                <= status_after["books"][0]["vectorEligibleUnits"]
+                    .as_u64()
+                    .unwrap()
+        );
+        assert!(
+            status_after["books"][0]["lastCompiledAtMs"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[tokio::test]
+    async fn compile_book_command_fails_closed_on_missing_model_and_invalid_secondary_api() {
+        use tt_contracts::observability::{RequestDescriptionDto, RequestTransportDto};
+        use tt_domain::models::settings::WorldCompilerApi;
+        use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+        use tt_ports::repositories::chat_completion_repository::{
+            ChatCompletionApiConfig, ChatCompletionRepository,
+            ChatCompletionRepositoryGenerateResponse, ChatCompletionSource,
+            ChatCompletionStreamDelta, ChatCompletionWireCodec, ChatCompletionWirePayloadRequest,
+            EncodedWirePayload, GenerationCall, WireRequest,
+        };
+        use tt_ports::repositories::prompt_cache_repository::{
+            PromptCacheKey, PromptCacheRepository, PromptDigestSnapshot,
+        };
+
+        struct StubPromptCacheRepo;
+        #[async_trait]
+        impl PromptCacheRepository for StubPromptCacheRepo {
+            async fn load_prompt_digests(
+                &self,
+                _: PromptCacheKey,
+            ) -> Result<Option<PromptDigestSnapshot>, DomainError> {
+                Ok(None)
+            }
+            async fn save_prompt_digests(
+                &self,
+                _: PromptCacheKey,
+                _: PromptDigestSnapshot,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct StubWireCodec;
+        impl ChatCompletionWireCodec for StubWireCodec {
+            fn encode_request(
+                &self,
+                request: ChatCompletionWirePayloadRequest,
+            ) -> Result<EncodedWirePayload, DomainError> {
+                Ok(EncodedWirePayload {
+                    endpoint_path: "/chat/completions".to_string(),
+                    body: Value::Object(request.payload),
+                })
+            }
+        }
+
+        struct CountingChatRepo {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl ChatCompletionRepository for CountingChatRepo {
+            async fn list_models(
+                &self,
+                _: ChatCompletionSource,
+                _: &ChatCompletionApiConfig,
+            ) -> Result<Value, DomainError> {
+                Ok(json!({ "data": [] }))
+            }
+            async fn generate(
+                &self,
+                _: ChatCompletionSource,
+                _: &ChatCompletionApiConfig,
+                _: &str,
+                _: &Value,
+            ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("fail-closed compile_book must never call LLM")
+            }
+            async fn generate_stream(
+                &self,
+                _: ChatCompletionSource,
+                _: &ChatCompletionApiConfig,
+                _: &str,
+                _: &Value,
+                _: GenerationStreamSender,
+                _: GenerationCancelReceiver,
+            ) -> Result<(), DomainError> {
+                unreachable!()
+            }
+            async fn generate_with_deltas(
+                &self,
+                _: ChatCompletionSource,
+                _: &ChatCompletionApiConfig,
+                _: &str,
+                _: &Value,
+                _: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+            ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+                unreachable!()
+            }
+            async fn close_provider_session(&self, _: &str) {}
+            fn describe_request<'a>(
+                &self,
+                _: ChatCompletionSource,
+                config: &ChatCompletionApiConfig,
+                endpoint_path: &str,
+                payload: &'a Value,
+                _: GenerationCall,
+            ) -> Result<WireRequest<'a>, DomainError> {
+                Ok(WireRequest {
+                    http: RequestDescriptionDto {
+                        transport: RequestTransportDto::Http,
+                        method: "POST".to_string(),
+                        url: format!("{}{endpoint_path}", config.base_url),
+                        headers: Vec::new(),
+                    },
+                    body: Cow::Borrowed(payload),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fixture = build_standalone_fixture(temp.path());
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let chat_repo = Arc::new(CountingChatRepo {
+            calls: AtomicUsize::new(0),
+        });
+        let chat_service = Arc::new(ChatCompletionService::new(
+            chat_repo.clone(),
+            Arc::new(StubWireCodec),
+            Arc::new(SqliteSecretRepository::new(library)),
+            Arc::clone(fixture.settings_service.settings_repository()),
+            Arc::new(StubPromptCacheRepo),
+            Arc::new(GenerationRuntime::new(None, true)),
+            tt_domain::ios_policy::resolve_ios_policy_activation_report(
+                tt_domain::ios_policy::IosPolicyScope::Ignored,
+                None,
+                None,
+            )
+            .expect("ignored ios policy"),
+        ));
+
+        let mut entry = WorldEntry::new_default("FailClosedLore", 1, 0);
+        entry.comment = "北境要塞".to_string();
+        entry.keys = vec!["北境要塞".to_string()];
+        entry.content = "北境要塞驻守冰原边界。".repeat(40);
+        fixture
+            .engine
+            .upsert_entries_batch("FailClosedLore", vec![entry])
+            .await
+            .expect("seed FailClosedLore");
+
+        // 1. Missing chat model -> unavailable status and BadRequest with 0 LLM calls.
+        let compile_missing: WorldInfoEngineRequest = serde_json::from_value(json!({
+            "action": "compile_book",
+            "bookName": "FailClosedLore",
+            "useLlm": true
+        }))
+        .expect("deserialize compile_book");
+        let err_missing = execute_world_info_engine_request_inner(
+            compile_missing,
+            &fixture.engine,
+            WorldInfoEngineCommandContext {
+                world_compiler: Some(&fixture.world_compiler_service),
+                settings_service: Some(&fixture.settings_service),
+                chat_completion_service: Some(chat_service.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("missing model must fail closed");
+        assert!(matches!(err_missing, CommandError::BadRequest(_)));
+        assert_eq!(chat_repo.calls.load(Ordering::SeqCst), 0);
+
+        // 2. Partial/invalid secondary API (missing secret_id) -> invalid_secondary_api status
+        //    and BadRequest with 0 LLM calls (even if agent_model_override is set!).
+        let settings_repo = fixture.settings_service.settings_repository();
+        let mut tt_settings = settings_repo
+            .load_tauritavern_settings()
+            .await
+            .expect("load settings");
+        tt_settings.world_compiler.agent_model_override = Some("fallback-model".to_string());
+        tt_settings.world_compiler.api = Some(WorldCompilerApi {
+            base_url: "https://side.example/v1".to_string(),
+            model: "side-model".to_string(),
+            secret_id: "".to_string(),
+            embedding_model: None,
+        });
+        settings_repo
+            .save_tauritavern_settings(&tt_settings)
+            .await
+            .expect("save partial secondary api");
+
+        let status_invalid: WorldInfoEngineRequest = serde_json::from_value(json!({
+            "action": "compiler_status",
+            "books": ["FailClosedLore"]
+        }))
+        .expect("deserialize compiler_status");
+        let status_val = execute_world_info_engine_request_inner(
+            status_invalid,
+            &fixture.engine,
+            WorldInfoEngineCommandContext {
+                world_compiler: Some(&fixture.world_compiler_service),
+                settings_service: Some(&fixture.settings_service),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("compiler_status succeeds");
+        assert_eq!(status_val["llmRouteSource"], json!("invalid_secondary_api"));
+        assert!(status_val["llmRouteLabel"].is_null());
+
+        let compile_invalid: WorldInfoEngineRequest = serde_json::from_value(json!({
+            "action": "compile_book",
+            "bookName": "FailClosedLore",
+            "useLlm": true
+        }))
+        .expect("deserialize compile_book");
+        let err_invalid = execute_world_info_engine_request_inner(
+            compile_invalid,
+            &fixture.engine,
+            WorldInfoEngineCommandContext {
+                world_compiler: Some(&fixture.world_compiler_service),
+                settings_service: Some(&fixture.settings_service),
+                chat_completion_service: Some(chat_service),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("invalid partial secondary API must fail closed");
+        assert!(matches!(err_invalid, CommandError::BadRequest(_)));
+        assert_eq!(chat_repo.calls.load(Ordering::SeqCst), 0);
     }
 }

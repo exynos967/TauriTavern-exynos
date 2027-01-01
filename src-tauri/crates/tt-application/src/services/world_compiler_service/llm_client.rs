@@ -11,10 +11,12 @@ use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
 use crate::errors::ApplicationError;
 use crate::services::chat_completion_service::ChatCompletionService;
 use crate::services::chat_completion_service::exchange::NormalizedChatCompletionResponse;
+use crate::services::context_compiler_service::resolve_oai_settings_model_id;
 use crate::services::llm_connection_service::extract_connection_routing_fields;
 use tt_contracts::llm_ir::extract_usage_view;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
+use tt_domain::models::settings::{WorldCompilerApi, WorldCompilerSettings};
 use tt_domain::models::world_info::distill::sha256_hex;
 use tt_ports::repositories::settings_repository::SettingsRepository;
 
@@ -435,6 +437,181 @@ pub trait WorldCompilerLlmClient: Send + Sync {
     fn usage_diagnostics_snapshot(&self) -> Option<CompilerLlmCacheUsageSnapshot> {
         None
     }
+}
+
+/// Safe, deterministic resolution result for the manual World Compiler LLM route.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedManualLlmRoute {
+    /// Dedicated secondary compiler API (`settings.api`) is fully configured and valid.
+    SecondaryApi { api: WorldCompilerApi },
+    /// Secondary API is unset (`settings.api == None`), falling back to a frozen snapshot
+    /// of the active chat completion connection and resolved model ID.
+    ChatFallback {
+        model_id: String,
+        routing_override: Map<String, Value>,
+    },
+    /// `settings.api` is `Some(...)` but invalid or incomplete; manual LLM compilation
+    /// MUST fail closed and never silently fall back to the main chat API.
+    InvalidSecondaryApi { reason: String },
+    /// `settings.api` is `None` and no valid model ID is configured in either
+    /// `agent_model_override` or `oai_settings`.
+    Unavailable,
+}
+
+impl ResolvedManualLlmRoute {
+    pub fn route_source(&self) -> &'static str {
+        match self {
+            Self::SecondaryApi { .. } => "secondary_api",
+            Self::ChatFallback { .. } => "chat_fallback",
+            Self::InvalidSecondaryApi { .. } => "invalid_secondary_api",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn route_label(&self) -> Option<String> {
+        match self {
+            Self::SecondaryApi { api } => Some(format!("Secondary API · {}", api.model.trim())),
+            Self::ChatFallback { model_id, .. } => Some(format!("Chat API · {}", model_id.trim())),
+            Self::InvalidSecondaryApi { .. } | Self::Unavailable => None,
+        }
+    }
+
+    pub fn into_llm_client(
+        self,
+        chat_completion: Arc<ChatCompletionService>,
+        settings_repository: Arc<dyn SettingsRepository>,
+    ) -> Result<ChatCompletionCompilerLlmClient, ApplicationError> {
+        match self {
+            Self::SecondaryApi { api } => Ok(ChatCompletionCompilerLlmClient::from_compiler_api(
+                chat_completion,
+                settings_repository,
+                &api,
+            )),
+            Self::ChatFallback {
+                model_id,
+                routing_override,
+            } => Ok(ChatCompletionCompilerLlmClient::new_with_routing_override(
+                chat_completion,
+                settings_repository,
+                model_id,
+                routing_override,
+            )),
+            Self::InvalidSecondaryApi { reason } => Err(ApplicationError::ValidationError(
+                format!("World Compiler secondary API configuration is invalid: {reason}"),
+            )),
+            Self::Unavailable => Err(ApplicationError::ValidationError(
+                "No valid LLM model is configured for manual semantic compilation.".to_string(),
+            )),
+        }
+    }
+}
+
+/// Validates and normalizes a configured secondary `WorldCompilerApi`, failing closed when
+/// `base_url`, `model`, or `secret_id` is missing or invalid.
+pub(super) fn validate_secondary_compiler_api(
+    raw_api: &WorldCompilerApi,
+) -> Result<WorldCompilerApi, String> {
+    let mut api = raw_api.clone();
+    if let Err(err) = api.normalize() {
+        return Err(sanitize_text_for_log(&err.to_string()));
+    }
+    if api.model.trim().is_empty() {
+        return Err("Model ID is missing.".to_string());
+    }
+    if api.secret_id.trim().is_empty() {
+        return Err("API secret is missing.".to_string());
+    }
+    Ok(api)
+}
+
+fn extract_frozen_chat_routing_override(settings_doc: Option<&JsonDocument>) -> Map<String, Value> {
+    let mut routing = settings_doc
+        .and_then(|doc| {
+            doc.get::<Map<String, Value>>(&["oai_settings"])
+                .ok()
+                .flatten()
+        })
+        .map(|oai| extract_connection_routing_fields(&oai))
+        .unwrap_or_default();
+
+    routing.retain(|_, value| !matches!(value, Value::String(s) if s.trim().is_empty()));
+
+    let source = routing
+        .get("chat_completion_source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let has_custom_url = routing
+                .get("custom_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_custom_url {
+                "custom".to_string()
+            } else {
+                "deepseek".to_string()
+            }
+        });
+
+    routing.insert(
+        "chat_completion_source".to_string(),
+        Value::String(source.clone()),
+    );
+    if !source.eq_ignore_ascii_case("custom") {
+        routing.remove("custom_url");
+        routing.remove("custom_api_format");
+    }
+    routing
+}
+
+/// Shared, deterministic LLM route resolver used by both `inspect_compiler_status` and manual
+/// `CompileBook` execution.
+///
+/// - When `settings.api` is `Some(_)`, validates it strictly and fails closed on any invalid or
+///   incomplete configuration (never silently falling back to the main chat API).
+/// - When `settings.api` is `None`, loads shared user settings at most once, resolves the active
+///   model ID (`agent_model_override` -> `oai_settings`), and freezes the active chat provider
+///   routing fields into `routing_override` so mid-compile provider switches never cause drift.
+pub async fn resolve_manual_compiler_llm_route(
+    settings: &WorldCompilerSettings,
+    settings_repository: Option<&dyn SettingsRepository>,
+) -> Result<ResolvedManualLlmRoute, ApplicationError> {
+    if let Some(raw_api) = settings.api.as_ref() {
+        return Ok(match validate_secondary_compiler_api(raw_api) {
+            Ok(api) => ResolvedManualLlmRoute::SecondaryApi { api },
+            Err(reason) => ResolvedManualLlmRoute::InvalidSecondaryApi { reason },
+        });
+    }
+
+    let stored_settings = match settings_repository {
+        Some(repo) => match repo.load_shared_user_settings().await {
+            Ok(stored) => Some(stored),
+            Err(DomainError::NotFound(_)) => None,
+            Err(err) => return Err(ApplicationError::from(err)),
+        },
+        None => None,
+    };
+    let settings_doc = stored_settings.as_deref().map(|stored| &stored.settings);
+
+    let model_id = settings
+        .agent_model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| settings_doc.and_then(resolve_oai_settings_model_id));
+
+    let Some(model_id) = model_id else {
+        return Ok(ResolvedManualLlmRoute::Unavailable);
+    };
+
+    let routing_override = extract_frozen_chat_routing_override(settings_doc);
+    Ok(ResolvedManualLlmRoute::ChatFallback {
+        model_id,
+        routing_override,
+    })
 }
 
 /// Production `WorldCompilerLlmClient` backed by Tavern's `ChatCompletionService`.

@@ -64,7 +64,9 @@ pub use types::{
     CompileSessionContextRequest, CompiledContext, ContextLimits, WorldInfoCompilerMode,
 };
 pub(crate) use world_info::WorldCompilerRuntimePlan;
-pub use world_info::{LoadedWorldInfoSettings, load_world_info_settings_from_doc};
+pub use world_info::{
+    LoadedWorldInfoSettings, load_world_info_settings_from_doc, resolve_oai_settings_model_id,
+};
 
 /// Determines whether a compilation must run in read-only preview mode (zero persistence
 /// side effects). Distinguishes a genuinely empty persisted chat (`persisted_messages_empty == true`,

@@ -188,6 +188,29 @@ impl SettingsService {
             })
     }
 
+    pub fn settings_repository(&self) -> &Arc<dyn SettingsRepository> {
+        &self.settings_repository
+    }
+
+    pub async fn load_effective_world_compiler_settings(
+        &self,
+    ) -> Result<WorldCompilerSettings, ApplicationError> {
+        let mut settings = self.settings_repository.load_tauritavern_settings().await?;
+        if settings
+            .world_compiler
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Some(legacy_mode) = self
+                .resolve_legacy_world_compiler_mode(&settings.world_compiler)
+                .await
+        {
+            settings.world_compiler.mode = Some(legacy_mode.to_string());
+        }
+        Ok(settings.world_compiler)
+    }
+
     pub async fn get_tauritavern_settings(
         &self,
     ) -> Result<TauriTavernSettingsDto, ApplicationError> {

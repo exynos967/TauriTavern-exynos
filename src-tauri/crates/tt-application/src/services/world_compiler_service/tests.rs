@@ -33911,3 +33911,1617 @@ async fn stale_inline_foreground_compile_cannot_reclaim_newer_model_ownership() 
     assert!(warm_after.brief.text.contains("CROSS_B_LIGHTHOUSE"));
     assert!(!warm_after.brief.text.contains("INTRA_M2_CRIMSON_TARGET"));
 }
+
+#[tokio::test]
+async fn inspect_compiler_status_reports_uncompiled_local_llm_vector_counts_without_body_reads_or_secret_leakage()
+ {
+    use crate::services::embedding_service::EmbeddingService;
+    use tt_domain::models::settings::{
+        WorldCompilerApi, WorldCompilerEmbeddingSource, WorldCompilerSettings,
+    };
+    use tt_ports::repositories::vector_repository::{LocalEmbeddingModel, VectorRepository};
+
+    struct HeaderOnlyGuardWorldInfoRepo {
+        inner: Arc<InMemoryWorldInfoRepo>,
+        body_read_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorldInfoRepository for HeaderOnlyGuardWorldInfoRepo {
+        async fn read_world_info_json(&self, name: &str) -> Result<Option<Vec<u8>>, DomainError> {
+            self.inner.read_world_info_json(name).await
+        }
+        async fn write_world_info_json(
+            &self,
+            name: &str,
+            json: Vec<u8>,
+        ) -> Result<(), DomainError> {
+            self.inner.write_world_info_json(name, json).await
+        }
+        async fn begin_commit(&self) -> Result<CommitBegin, DomainError> {
+            self.inner.begin_commit().await
+        }
+        async fn append_commit(
+            &self,
+            session_id: &str,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<u64, DomainError> {
+            self.inner.append_commit(session_id, offset, bytes).await
+        }
+        async fn finish_commit(
+            &self,
+            session_id: &str,
+            expected_size: u64,
+        ) -> Result<(), DomainError> {
+            self.inner.finish_commit(session_id, expected_size).await
+        }
+        async fn abort_commit(&self, session_id: &str) -> Result<(), DomainError> {
+            self.inner.abort_commit(session_id).await
+        }
+        async fn delete_world_info(&self, name: &str) -> Result<(), DomainError> {
+            self.inner.delete_world_info(name).await
+        }
+        async fn import_world_info(
+            &self,
+            file_path: &Path,
+            original_filename: &str,
+            converted_data: Option<&str>,
+        ) -> Result<String, DomainError> {
+            self.inner
+                .import_world_info(file_path, original_filename, converted_data)
+                .await
+        }
+        async fn list_world_names(&self) -> Result<Vec<String>, DomainError> {
+            self.inner.list_world_names().await
+        }
+        async fn list_world_info(&self) -> Result<Vec<WorldInfoListItem>, DomainError> {
+            self.inner.list_world_info().await
+        }
+        async fn get_world_book_meta(
+            &self,
+            name: &str,
+        ) -> Result<Option<WorldBookMeta>, DomainError> {
+            self.inner.get_world_book_meta(name).await
+        }
+        async fn list_world_books_meta(&self) -> Result<Vec<WorldBookMeta>, DomainError> {
+            self.inner.list_world_books_meta().await
+        }
+        async fn list_entries(&self, book_name: &str) -> Result<Vec<WorldEntry>, DomainError> {
+            self.body_read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_entries(book_name).await
+        }
+        async fn list_entries_for_books(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            self.body_read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_entries_for_books(book_names).await
+        }
+        async fn list_entry_headers_for_books(
+            &self,
+            book_names: &[String],
+        ) -> Result<Vec<WorldEntryHeader>, DomainError> {
+            let entries = self.inner.list_entries_for_books(book_names).await?;
+            Ok(entries.iter().map(WorldEntryHeader::from_entry).collect())
+        }
+        async fn get_entry(
+            &self,
+            book_name: &str,
+            uid: i64,
+        ) -> Result<Option<WorldEntry>, DomainError> {
+            self.body_read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_entry(book_name, uid).await
+        }
+        async fn get_entries_by_keys(
+            &self,
+            keys: &[(String, i64)],
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            self.body_read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_entries_by_keys(keys).await
+        }
+        async fn upsert_entry(
+            &self,
+            book_name: &str,
+            entry: WorldEntry,
+        ) -> Result<WorldEntry, DomainError> {
+            self.inner.upsert_entry(book_name, entry).await
+        }
+        async fn upsert_entries_batch(
+            &self,
+            book_name: &str,
+            entries: Vec<WorldEntry>,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            self.inner.upsert_entries_batch(book_name, entries).await
+        }
+        async fn replace_book_entries(
+            &self,
+            book_name: &str,
+            entries: Vec<WorldEntry>,
+            mode: WorldBookReplaceMode,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            self.inner
+                .replace_book_entries(book_name, entries, mode)
+                .await
+        }
+        async fn delete_entries(
+            &self,
+            book_name: &str,
+            uids: &[i64],
+        ) -> Result<usize, DomainError> {
+            self.inner.delete_entries(book_name, uids).await
+        }
+        async fn update_entry_l1(
+            &self,
+            book_name: &str,
+            uid: i64,
+            l1_card: String,
+            l1_source: WorldEntryL1Source,
+            l1_content_sha256: String,
+        ) -> Result<WorldEntry, DomainError> {
+            self.inner
+                .update_entry_l1(book_name, uid, l1_card, l1_source, l1_content_sha256)
+                .await
+        }
+        async fn search_entries_fts(
+            &self,
+            query: &str,
+            book_names: Option<&[String]>,
+            include_disabled: bool,
+            limit: usize,
+        ) -> Result<Vec<WorldEntryFtsHit>, DomainError> {
+            self.inner
+                .search_entries_fts(query, book_names, include_disabled, limit)
+                .await
+        }
+        async fn export_world_info_png(
+            &self,
+            name: &str,
+            base_png: Option<&[u8]>,
+        ) -> Result<Vec<u8>, DomainError> {
+            self.inner.export_world_info_png(name, base_png).await
+        }
+    }
+
+    let inner_wi = Arc::new(InMemoryWorldInfoRepo::default());
+    let wi_repo = Arc::new(HeaderOnlyGuardWorldInfoRepo {
+        inner: Arc::clone(&inner_wi),
+        body_read_calls: AtomicUsize::new(0),
+    });
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let local_embedder = Arc::new(ClosureLocalEmbedRepo::new(|_, _, _| {
+        vec![1.0_f32, 0.0, 0.0, 0.0]
+    }));
+    let embedding_service = Arc::new(EmbeddingService::new(
+        Arc::new(TestStubRemoteEmbedRepo),
+        local_embedder.clone(),
+        Arc::new(TestSecretRepository::with_entries(&[])),
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+    ));
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(
+            vector_repo.clone() as Arc<dyn VectorRepository>,
+            embedding_service,
+        );
+
+    let short_local = make_entry(
+        "AlphaBook",
+        1,
+        "星港守则",
+        &["星港"],
+        "白银星港午夜关闭北门，所有商船必须在钟声前靠泊。",
+        false,
+    );
+    let long_llm = make_entry(
+        "AlphaBook",
+        2,
+        "赤铜星象仪",
+        &["星象仪"],
+        &"赤铜星象仪位于霜岩峭壁之上，每日子夜校准南十字航线并记录潮汐变化与星轨偏移。".repeat(25),
+        false,
+    );
+    let mut disabled_entry = make_entry(
+        "AlphaBook",
+        3,
+        "废弃条目",
+        &["废弃"],
+        "旧版本废弃设定。",
+        false,
+    );
+    disabled_entry.disabled = true;
+
+    inner_wi
+        .put_book(
+            "AlphaBook",
+            1,
+            vec![
+                short_local.clone(),
+                long_llm.clone(),
+                disabled_entry.clone(),
+            ],
+        )
+        .await;
+    compiler_repo
+        .set_live_book_revision("AlphaBook", Some(1))
+        .await;
+
+    let mock_llm = MockCompilerLlm::new(|req| {
+        let unit_ids = extract_slate_unit_ids(&req.user_prompt);
+        let unit_id = unit_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "AlphaBook#2#u00:core".to_string());
+        Ok(CompilerLlmResponse {
+            text: json!({
+                "core_card": "赤铜星象仪：子夜校准南十字航线与潮汐。",
+                "disambiguation_hints": ["霜岩峭壁星象仪"],
+                "units": [{
+                    "unit_id": unit_id,
+                    "facet": "core",
+                    "domain_slot": "entity:core",
+                    "title": "赤铜星象仪",
+                    "compact_text": "每日子夜校准南十字航线。",
+                    "activation_condition": "航线或星象仪被提及",
+                    "trigger_intents": ["星象仪", "航线"]
+                }],
+                "triples": [],
+                "aliases": ["赤铜星象仪"],
+                "dependencies": []
+            })
+            .to_string(),
+            prompt_tokens: 120,
+            completion_tokens: 60,
+        })
+    });
+
+    // Compile AlphaBook with local embeddings + LLM so uid=2 is LLM-compiled, uid=1 & uid=3 are
+    // local-compiled, and foreground units are vectorized.
+    let local_settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        local_embedding_model: LocalEmbeddingModel::Qwen3Embedding06B.id().to_string(),
+        auto_vector_index_enabled: true,
+        offline_llm_compile_enabled: true,
+        ..Default::default()
+    };
+    let report = service
+        .compile_book_manual(
+            "AlphaBook",
+            &local_settings,
+            true,
+            false,
+            true,
+            Some(&mock_llm),
+        )
+        .await
+        .expect("compile AlphaBook");
+    assert_eq!(report.entries_compiled_llm, 1);
+    assert!(report.unit_vectors_synced > 0);
+
+    // Now add an uncompiled entry (#4) to AlphaBook and an uncompiled BetaBook (2 entries).
+    let uncompiled_alpha = make_entry(
+        "AlphaBook",
+        4,
+        "新增未编译条目",
+        &["新条目"],
+        "尚未执行编译的新条目内容。",
+        false,
+    );
+    inner_wi
+        .put_book(
+            "AlphaBook",
+            2,
+            vec![short_local, long_llm, disabled_entry, uncompiled_alpha],
+        )
+        .await;
+    inner_wi
+        .put_book(
+            "BetaBook",
+            1,
+            vec![
+                make_entry("BetaBook", 1, "风铃", &["风铃"], "银色风铃。", false),
+                make_entry("BetaBook", 2, "灯塔", &["灯塔"], "北境灯塔。", false),
+            ],
+        )
+        .await;
+
+    // Reset counters BEFORE inspect_compiler_status so we prove 0 body reads and 0 embed calls.
+    wi_repo.body_read_calls.store(0, Ordering::SeqCst);
+    let _ = local_embedder.take_recorded_models();
+
+    let snapshot = service
+        .inspect_compiler_status(&local_settings, None, None)
+        .await
+        .expect("inspect_compiler_status all books");
+    assert_eq!(
+        wi_repo.body_read_calls.load(Ordering::SeqCst),
+        0,
+        "inspect_compiler_status must NEVER load full entry bodies"
+    );
+    assert!(
+        local_embedder.take_recorded_models().is_empty(),
+        "inspect_compiler_status must NEVER invoke embedding model"
+    );
+    assert_eq!(snapshot.mode, "compiler_llm");
+    assert_eq!(snapshot.embedding_source, "local");
+    assert_eq!(
+        snapshot.embedding_model.as_deref(),
+        Some(LocalEmbeddingModel::Qwen3Embedding06B.id())
+    );
+    assert!(!snapshot.remote_api_configured);
+    assert_eq!(snapshot.llm_route_source, "unavailable");
+    assert_eq!(snapshot.llm_route_label, None);
+    assert_eq!(snapshot.books.len(), 2);
+    assert_eq!(snapshot.books[0].book_name, "AlphaBook");
+    assert_eq!(snapshot.books[1].book_name, "BetaBook");
+
+    let alpha = &snapshot.books[0];
+    assert_eq!(alpha.total_entries, 4);
+    assert_eq!(alpha.enabled_entries, 3);
+    assert_eq!(alpha.llm_compiled_entries, 1);
+    assert_eq!(alpha.local_compiled_entries, 2);
+    assert_eq!(alpha.uncompiled_entries, 1);
+    assert!(alpha.compiled_units > 0);
+    assert_eq!(alpha.vector_eligible_units, report.unit_vectors_synced);
+    assert_eq!(alpha.vectorized_units, report.unit_vectors_synced);
+    assert!(alpha.vectorized_units <= alpha.vector_eligible_units);
+    assert!(!alpha.book_role.is_empty());
+    assert!(alpha.last_compiled_at_ms > 0);
+
+    let beta = &snapshot.books[1];
+    assert_eq!(beta.total_entries, 2);
+    assert_eq!(beta.enabled_entries, 2);
+    assert_eq!(beta.llm_compiled_entries, 0);
+    assert_eq!(beta.local_compiled_entries, 0);
+    assert_eq!(beta.uncompiled_entries, 2);
+    assert_eq!(beta.compiled_units, 0);
+    assert_eq!(beta.vector_eligible_units, 0);
+    assert_eq!(beta.vectorized_units, 0);
+    assert_eq!(beta.last_compiled_at_ms, 0);
+
+    // Filtered book inspection returns only requested deduplicated books.
+    let filtered = service
+        .inspect_compiler_status(
+            &local_settings,
+            None,
+            Some(&[
+                "BetaBook".to_string(),
+                "  ".to_string(),
+                "BetaBook".to_string(),
+            ]),
+        )
+        .await
+        .expect("filtered status");
+    assert_eq!(filtered.books.len(), 1);
+    assert_eq!(filtered.books[0].book_name, "BetaBook");
+
+    // Remote API configured: never leaks credentials/base_url, reports graceful 0 vectors if
+    // remote scope is unindexed, and makes 0 embedding/network calls.
+    let remote_settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Remote,
+        api: Some(WorldCompilerApi {
+            base_url: "https://user:supersecret@api.example.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            secret_id: "sk-top-secret-vault-id".to_string(),
+            embedding_model: Some("text-embedding-3-small".to_string()),
+        }),
+        ..Default::default()
+    };
+    let remote_snapshot = service
+        .inspect_compiler_status(&remote_settings, None, Some(&["AlphaBook".to_string()]))
+        .await
+        .expect("remote status");
+    assert!(remote_snapshot.remote_api_configured);
+    assert_eq!(remote_snapshot.llm_route_source, "invalid_secondary_api");
+    assert_eq!(remote_snapshot.llm_route_label, None);
+    assert_eq!(remote_snapshot.embedding_source, "remote");
+    assert_eq!(
+        remote_snapshot.embedding_model.as_deref(),
+        Some("text-embedding-3-small")
+    );
+    assert_eq!(remote_snapshot.books[0].vectorized_units, 0);
+    assert!(local_embedder.take_recorded_models().is_empty());
+
+    let serialized = serde_json::to_string(&remote_snapshot).expect("serialize snapshot");
+    assert!(!serialized.contains("supersecret"));
+    assert!(!serialized.contains("sk-top-secret-vault-id"));
+    assert!(!serialized.contains("api.example.com"));
+
+    // Valid remote secondary API reports secondary_api route source & safe model label.
+    let valid_remote_settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Remote,
+        api: Some(WorldCompilerApi {
+            base_url: "https://api.example.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            secret_id: "sk-top-secret-vault-id".to_string(),
+            embedding_model: Some("text-embedding-3-small".to_string()),
+        }),
+        ..Default::default()
+    };
+    let valid_remote_snapshot = service
+        .inspect_compiler_status(
+            &valid_remote_settings,
+            None,
+            Some(&["AlphaBook".to_string()]),
+        )
+        .await
+        .expect("valid remote status");
+    assert_eq!(valid_remote_snapshot.llm_route_source, "secondary_api");
+    assert_eq!(
+        valid_remote_snapshot.llm_route_label.as_deref(),
+        Some("Secondary API · gpt-4o-mini")
+    );
+
+    // Unconfigured remote route gracefully reports vectorized_units = 0.
+    let unconfigured_remote = WorldCompilerSettings {
+        embedding_source: WorldCompilerEmbeddingSource::Remote,
+        api: None,
+        ..Default::default()
+    };
+    let unconfigured_snap = service
+        .inspect_compiler_status(&unconfigured_remote, None, Some(&["AlphaBook".to_string()]))
+        .await
+        .expect("unconfigured remote status");
+    assert!(!unconfigured_snap.remote_api_configured);
+    assert_eq!(unconfigured_snap.llm_route_source, "unavailable");
+    assert_eq!(unconfigured_snap.llm_route_label, None);
+    assert_eq!(unconfigured_snap.embedding_model, None);
+    assert_eq!(unconfigured_snap.books[0].vectorized_units, 0);
+}
+
+#[tokio::test]
+async fn compile_book_manual_respects_use_llm_force_recompile_and_sync_vectors() {
+    use crate::services::embedding_service::EmbeddingService;
+    use tt_domain::models::settings::{WorldCompilerEmbeddingSource, WorldCompilerSettings};
+    use tt_ports::repositories::vector_repository::{LocalEmbeddingModel, VectorRepository};
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let local_embedder = Arc::new(ClosureLocalEmbedRepo::new(|_, _, _| {
+        vec![0.5_f32, 0.5, 0.5, 0.5]
+    }));
+    let embedding_service = Arc::new(EmbeddingService::new(
+        Arc::new(TestStubRemoteEmbedRepo),
+        local_embedder.clone(),
+        Arc::new(TestSecretRepository::with_entries(&[])),
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+    ));
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(
+            vector_repo.clone() as Arc<dyn VectorRepository>,
+            embedding_service,
+        );
+
+    let settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        local_embedding_model: LocalEmbeddingModel::Qwen3Embedding06B.id().to_string(),
+        ..Default::default()
+    };
+
+    // Blank book name must fail validation.
+    let err = service
+        .compile_book_manual("   ", &settings, false, false, false, None)
+        .await
+        .expect_err("blank book name must fail validation");
+    assert!(matches!(err, ApplicationError::ValidationError(_)));
+
+    let short_entry = make_entry(
+        "ManualBook",
+        1,
+        "短条目",
+        &["短条目"],
+        "简单设定：城墙高十丈。",
+        false,
+    );
+    let long_entry = make_entry(
+        "ManualBook",
+        2,
+        "霜狼军团",
+        &["霜狼"],
+        &"霜狼军团驻守北境冰原要塞，擅长雪地伏击与重盾推进，每逢冬至举行誓师仪式。".repeat(25),
+        false,
+    );
+    wi_repo
+        .put_book("ManualBook", 1, vec![short_entry, long_entry])
+        .await;
+    compiler_repo
+        .set_live_book_revision("ManualBook", Some(1))
+        .await;
+
+    let mock_llm = MockCompilerLlm::new(|req| {
+        let unit_ids = extract_slate_unit_ids(&req.user_prompt);
+        let unit_id = unit_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "ManualBook#2#u00:core".to_string());
+        Ok(CompilerLlmResponse {
+            text: json!({
+                "core_card": "霜狼军团：北境雪地伏击与重盾主力。",
+                "disambiguation_hints": ["北境冰原要塞"],
+                "units": [{
+                    "unit_id": unit_id,
+                    "facet": "core",
+                    "domain_slot": "entity:core",
+                    "title": "霜狼军团",
+                    "compact_text": "北境重盾与雪地伏击部队。",
+                    "activation_condition": "提及北境或霜狼军团",
+                    "trigger_intents": ["霜狼军团", "北境要塞"]
+                }],
+                "triples": [],
+                "aliases": ["霜狼军团"],
+                "dependencies": []
+            })
+            .to_string(),
+            prompt_tokens: 100,
+            completion_tokens: 50,
+        })
+    });
+
+    // 1. Local-only, no vectors -> 0 LLM calls, 0 vectors synced.
+    let local_only = service
+        .compile_book_manual(
+            "ManualBook",
+            &settings,
+            false,
+            false,
+            false,
+            Some(&mock_llm),
+        )
+        .await
+        .expect("local-only compile");
+    assert_eq!(local_only.entries_compiled_local, 2);
+    assert_eq!(local_only.entries_compiled_llm, 0);
+    assert_eq!(local_only.unit_vectors_synced, 0);
+    assert_eq!(mock_llm.call_count(), 0);
+
+    // 2. Local + sync_vectors = true -> cached IR skipped, vectors synced.
+    let vec_sync = service
+        .compile_book_manual("ManualBook", &settings, false, false, true, None)
+        .await
+        .expect("vector sync compile");
+    assert_eq!(vec_sync.entries_skipped_cached, 2);
+    assert!(vec_sync.unit_vectors_synced > 0);
+    assert_eq!(mock_llm.call_count(), 0);
+
+    // 3. Upgrade with use_llm = true -> invokes LLM for long entry only.
+    let llm_upgrade = service
+        .compile_book_manual("ManualBook", &settings, true, false, false, Some(&mock_llm))
+        .await
+        .expect("llm upgrade compile");
+    assert_eq!(llm_upgrade.entries_compiled_llm, 1);
+    assert_eq!(llm_upgrade.llm_prompt_tokens, 100);
+    assert_eq!(llm_upgrade.llm_completion_tokens, 50);
+    assert_eq!(mock_llm.call_count(), 1);
+
+    // 4. Repeat without force_recompile -> warm cache hit, 0 additional LLM calls.
+    let warm = service
+        .compile_book_manual("ManualBook", &settings, true, false, false, Some(&mock_llm))
+        .await
+        .expect("warm llm compile");
+    assert_eq!(warm.entries_skipped_cached, 2);
+    assert_eq!(warm.entries_compiled_llm, 0);
+    assert_eq!(mock_llm.call_count(), 1);
+
+    // 5. force_recompile = true -> bypasses cache and re-runs LLM.
+    let forced = service
+        .compile_book_manual("ManualBook", &settings, true, true, false, Some(&mock_llm))
+        .await
+        .expect("forced llm compile");
+    assert_eq!(forced.entries_skipped_cached, 0);
+    assert_eq!(forced.entries_compiled_llm, 1);
+    assert_eq!(mock_llm.call_count(), 2);
+}
+
+#[tokio::test]
+async fn unified_book_compile_lease_prevents_concurrent_background_and_manual_races_per_book() {
+    use tokio::sync::Notify;
+    use tt_domain::models::settings::{WorldCompilerEmbeddingSource, WorldCompilerSettings};
+    use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
+
+    struct BarrierLlmClient {
+        book_a_entered: Arc<Notify>,
+        book_a_release: Arc<Notify>,
+        book_a_calls: AtomicUsize,
+        book_c_calls: AtomicUsize,
+        other_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WorldCompilerLlmClient for BarrierLlmClient {
+        async fn complete(
+            &self,
+            req: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            let parsed: Value = serde_json::from_str(&req.user_prompt).unwrap_or(Value::Null);
+            let book_name = parsed
+                .get("book_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let unit_ids: Vec<String> = parsed
+                .get("units")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|u| u.get("unit_id").and_then(Value::as_str))
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if book_name == "BookA" {
+                self.book_a_calls.fetch_add(1, Ordering::SeqCst);
+                let release = self.book_a_release.notified();
+                tokio::pin!(release);
+                release.as_mut().enable();
+                self.book_a_entered.notify_one();
+                release.await;
+            } else if book_name == "BookC" {
+                self.book_c_calls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.other_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            let units_json: Vec<Value> = unit_ids
+                .iter()
+                .map(|unit_id| {
+                    json!({
+                        "unit_id": unit_id,
+                        "facet": "core",
+                        "domain_slot": "entity:core",
+                        "title": "测试条目",
+                        "compact_text": "屏障测试紧凑摘要。",
+                        "activation_condition": "测试条件",
+                        "trigger_intents": ["测试"]
+                    })
+                })
+                .collect();
+            Ok(CompilerLlmResponse {
+                text: json!({
+                    "core_card": "屏障测试核心卡片。",
+                    "disambiguation_hints": ["测试条目"],
+                    "units": units_json,
+                    "triples": [],
+                    "aliases": ["测试条目"],
+                    "dependencies": []
+                })
+                .to_string(),
+                prompt_tokens: 80,
+                completion_tokens: 40,
+            })
+        }
+    }
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    let long_a = make_entry(
+        "BookA",
+        1,
+        "北境星塔",
+        &["星塔"],
+        &"北境星塔矗立于霜雪山脉之巅，记录千年潮汐、星图与守塔人传承。".repeat(25),
+        false,
+    );
+    let short_b = make_entry(
+        "BookB",
+        1,
+        "南港灯塔",
+        &["灯塔"],
+        "南港灯塔负责指引夜间商船。",
+        false,
+    );
+    let long_c = make_entry(
+        "BookC",
+        1,
+        "深海钟楼",
+        &["钟楼"],
+        &"深海钟楼沉没在珊瑚裂谷之下，每逢涨潮便会鸣响古老铜钟。".repeat(25),
+        false,
+    );
+
+    wi_repo.put_book("BookA", 1, vec![long_a]).await;
+    wi_repo.put_book("BookB", 1, vec![short_b]).await;
+    wi_repo.put_book("BookC", 1, vec![long_c]).await;
+    compiler_repo.set_live_book_revision("BookA", Some(1)).await;
+    compiler_repo.set_live_book_revision("BookB", Some(1)).await;
+    compiler_repo.set_live_book_revision("BookC", Some(1)).await;
+
+    let settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        local_embedding_model: LocalEmbeddingModel::Qwen3Embedding06B.id().to_string(),
+        ..Default::default()
+    };
+
+    // Seed local IR for BookA and BookC so they are eligible for background LLM upgrade.
+    service
+        .compile_book_manual("BookA", &settings, false, false, false, None)
+        .await
+        .expect("seed BookA local IR");
+    service
+        .compile_book_manual("BookC", &settings, false, false, false, None)
+        .await
+        .expect("seed BookC local IR");
+
+    // Part 1: Background LLM compile hangs on BookA -> manual BookA rejected while BookB succeeds.
+    let bg_entered = Arc::new(Notify::new());
+    let bg_release = Arc::new(Notify::new());
+    let bg_llm = Arc::new(BarrierLlmClient {
+        book_a_entered: Arc::clone(&bg_entered),
+        book_a_release: Arc::clone(&bg_release),
+        book_a_calls: AtomicUsize::new(0),
+        book_c_calls: AtomicUsize::new(0),
+        other_calls: AtomicUsize::new(0),
+    });
+
+    let entered_wait = bg_entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    let mut diags = Vec::new();
+    let queued = service
+        .maybe_schedule_background_llm_compile(
+            &["BookA".to_string()],
+            LocalEmbeddingModel::Qwen3Embedding06B,
+            bg_llm.clone(),
+            &mut diags,
+        )
+        .await;
+    assert_eq!(queued, vec!["BookA".to_string()]);
+    entered_wait.await;
+
+    // While background holds BookA, manual compile on BookA MUST be rejected immediately with 0
+    // duplicate LLM calls and 0 IR overwrite.
+    let duplicate_llm = MockCompilerLlm::new(|_| {
+        panic!("manual compile must NOT call LLM while BookA is leased by background compile");
+    });
+    let busy_err = service
+        .compile_book_manual("BookA", &settings, true, true, false, Some(&duplicate_llm))
+        .await
+        .expect_err("manual compile on leased BookA must be rejected");
+    assert!(
+        matches!(busy_err, ApplicationError::ValidationError(ref msg) if msg.contains("already being compiled")),
+        "expected active-compile ValidationError, got: {busy_err:?}"
+    );
+    assert_eq!(duplicate_llm.call_count(), 0);
+    assert_eq!(bg_llm.book_a_calls.load(Ordering::SeqCst), 1);
+
+    // Distinct book BookB MUST NOT be blocked by BookA's lease.
+    let book_b_report = service
+        .compile_book_manual("BookB", &settings, false, false, false, None)
+        .await
+        .expect("BookB must compile concurrently while BookA is leased");
+    assert_eq!(book_b_report.entries_compiled_local, 1);
+
+    // Release background BookA and wait for lease release.
+    bg_release.notify_one();
+    service.wait_for_background_llm_compiles().await;
+    assert_eq!(bg_llm.book_a_calls.load(Ordering::SeqCst), 1);
+
+    // Verify background compile persisted LlmCompiled IR cleanly, and manual compile now succeeds.
+    let after_bg = service
+        .inspect_compiler_status(&settings, None, Some(&["BookA".to_string()]))
+        .await
+        .expect("status after bg");
+    assert_eq!(after_bg.books[0].llm_compiled_entries, 1);
+
+    let post_bg_manual = service
+        .compile_book_manual("BookA", &settings, false, true, false, None)
+        .await
+        .expect("manual compile after background release must succeed");
+    assert_eq!(post_bg_manual.entries_compiled_local, 1);
+
+    // Part 2 (vice versa): Manual compile holds BookA -> background skips BookA while still
+    // scheduling BookC!
+    let manual_entered = Arc::new(Notify::new());
+    let manual_release = Arc::new(Notify::new());
+    let manual_llm = Arc::new(BarrierLlmClient {
+        book_a_entered: Arc::clone(&manual_entered),
+        book_a_release: Arc::clone(&manual_release),
+        book_a_calls: AtomicUsize::new(0),
+        book_c_calls: AtomicUsize::new(0),
+        other_calls: AtomicUsize::new(0),
+    });
+
+    let manual_wait = manual_entered.notified();
+    tokio::pin!(manual_wait);
+    manual_wait.as_mut().enable();
+
+    let svc_clone = service.clone();
+    let settings_clone = settings.clone();
+    let manual_llm_clone = Arc::clone(&manual_llm);
+    let manual_task = tokio::spawn(async move {
+        svc_clone
+            .compile_book_manual(
+                "BookA",
+                &settings_clone,
+                true,
+                false,
+                false,
+                Some(manual_llm_clone.as_ref()),
+            )
+            .await
+    });
+    manual_wait.await;
+
+    let bg_second_llm = Arc::new(BarrierLlmClient {
+        book_a_entered: Arc::new(Notify::new()),
+        book_a_release: Arc::new(Notify::new()),
+        book_a_calls: AtomicUsize::new(0),
+        book_c_calls: AtomicUsize::new(0),
+        other_calls: AtomicUsize::new(0),
+    });
+    let mut bg_diags = Vec::new();
+    let bg_queued = service
+        .maybe_schedule_background_llm_compile(
+            &["BookA".to_string(), "BookC".to_string()],
+            LocalEmbeddingModel::Qwen3Embedding06B,
+            bg_second_llm.clone(),
+            &mut bg_diags,
+        )
+        .await;
+    assert_eq!(
+        bg_queued,
+        vec!["BookC".to_string()],
+        "background compile must skip BookA while manual compile holds its lease, while scheduling BookC"
+    );
+
+    manual_release.notify_one();
+    let manual_res = manual_task
+        .await
+        .expect("manual task join")
+        .expect("manual compile succeeds");
+    assert_eq!(manual_res.entries_compiled_llm, 1);
+
+    service.wait_for_background_llm_compiles().await;
+    assert_eq!(
+        bg_second_llm.book_a_calls.load(Ordering::SeqCst),
+        0,
+        "background must NEVER call LLM on leased BookA"
+    );
+    assert_eq!(bg_second_llm.book_c_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn manual_llm_route_freezes_chat_provider_across_batches_and_fails_closed_on_invalid_or_missing_config()
+ {
+    use crate::services::world_compiler_service::resolve_manual_compiler_llm_route;
+    use tt_domain::models::settings::{
+        WorldCompilerApi, WorldCompilerEmbeddingSource, WorldCompilerSettings,
+    };
+
+    struct MutableSettingsRepo {
+        doc: std::sync::Mutex<JsonDocument>,
+        load_calls: AtomicUsize,
+    }
+
+    impl MutableSettingsRepo {
+        fn new(val: Value) -> Arc<Self> {
+            Arc::new(Self {
+                doc: std::sync::Mutex::new(JsonDocument::from_serialize(&val).expect("valid json")),
+                load_calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn replace(&self, val: Value) {
+            *self.doc.lock().unwrap() = JsonDocument::from_serialize(&val).expect("valid json");
+        }
+    }
+
+    #[async_trait]
+    impl SettingsRepository for MutableSettingsRepo {
+        async fn save_tauritavern_settings(
+            &self,
+            _: &TauriTavernSettings,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load_tauritavern_settings(&self) -> Result<TauriTavernSettings, DomainError> {
+            Ok(TauriTavernSettings::default())
+        }
+        async fn reset_tauritavern_settings(
+            &self,
+            _: ChatBackupSettings,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_user_settings(&self, _: JsonDocument) -> Result<Personas, DomainError> {
+            unimplemented!()
+        }
+        async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(StoredUserSettings {
+                settings: self.doc.lock().unwrap().clone(),
+                revision: UserSettingsRevision {
+                    hash_algorithm: "sha256".to_string(),
+                    settings_hash: "stub".to_string(),
+                },
+                section_hashes: BTreeMap::new(),
+            })
+        }
+        async fn reset_user_settings(&self, _: &[String]) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn begin_commit(
+            &self,
+            _: Option<UserSettingsRevision>,
+        ) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish_commit(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<SettingsCommitResult, DomainError> {
+            unimplemented!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn create_snapshot(&self, _: JsonDocument) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn get_snapshots(&self) -> Result<Vec<SettingsSnapshot>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn load_snapshot(&self, _: &str) -> Result<JsonDocument, DomainError> {
+            unimplemented!()
+        }
+        async fn get_sillytavern_settings_signature(
+            &self,
+        ) -> Result<SettingsAggregateSignature, DomainError> {
+            Ok(SettingsAggregateSignature::default())
+        }
+        async fn get_themes(&self) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_moving_ui_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_quick_reply_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_reasoning_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            Ok((Vec::new(), Vec::new()))
+        }
+        async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {
+            Ok(PresetsSettingsSnapshot::default())
+        }
+        async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn update_global_worldbooks(
+            &self,
+            names: Vec<String>,
+        ) -> Result<(Vec<String>, SettingsRevisionTransition), DomainError> {
+            let rev = UserSettingsRevision {
+                hash_algorithm: "sha256".to_string(),
+                settings_hash: "stub".to_string(),
+            };
+            Ok((
+                names,
+                SettingsRevisionTransition {
+                    previous: rev.clone(),
+                    current: rev,
+                },
+            ))
+        }
+    }
+
+    struct MutatingMultiBatchChatRepo {
+        settings_repo: Arc<MutableSettingsRepo>,
+        recorded: Mutex<Vec<(ChatCompletionSource, String, String, String)>>,
+    }
+
+    #[async_trait]
+    impl ChatCompletionRepository for MutatingMultiBatchChatRepo {
+        async fn list_models(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({ "data": [] }))
+        }
+
+        async fn generate(
+            &self,
+            source: ChatCompletionSource,
+            config: &ChatCompletionApiConfig,
+            _endpoint_path: &str,
+            payload: &Value,
+        ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+            let model = payload
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut rec = self.recorded.lock().await;
+            let call_idx = rec.len();
+            rec.push((
+                source,
+                config.base_url.clone(),
+                config.api_key.clone(),
+                model,
+            ));
+            drop(rec);
+
+            // Immediately after batch 0 arrives, mutate global chat settings to Provider B!
+            if call_idx == 0 {
+                self.settings_repo.replace(json!({
+                    "oai_settings": {
+                        "chat_completion_source": "custom",
+                        "custom_url": "https://provider-b.mutated.example/v1",
+                        "custom_api_format": "openai_compat",
+                        "secret_id": "secret-b",
+                        "custom_model_id": "model-b"
+                    }
+                }));
+            }
+
+            let user_prompt = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().rfind(|m| m["role"] == "user"))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let parsed_prompt: Value = serde_json::from_str(user_prompt).unwrap_or(Value::Null);
+            let unit_ids: Vec<String> = parsed_prompt
+                .get("units")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|u| u.get("unit_id").and_then(Value::as_str))
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let units_json: Vec<Value> = unit_ids
+                .iter()
+                .map(|uid| {
+                    json!({
+                        "unit_id": uid,
+                        "facet": "core",
+                        "domain_slot": "entity:core",
+                        "title": "冻结路由测试",
+                        "compact_text": "批次路由已冻结至 Provider A。",
+                        "activation_condition": "路由测试",
+                        "trigger_intents": ["冻结"]
+                    })
+                })
+                .collect();
+
+            Ok(ChatCompletionRepositoryGenerateResponse::new(
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "core_card": "冻结路由测试卡片。",
+                                "disambiguation_hints": ["ProviderA"],
+                                "units": units_json,
+                                "triples": [],
+                                "aliases": [],
+                                "dependencies": []
+                            }).to_string()
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 25
+                    }
+                }),
+                ChatCompletionNormalizationReport::default(),
+            ))
+        }
+
+        async fn generate_stream(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+            _: GenerationStreamSender,
+            _: GenerationCancelReceiver,
+        ) -> Result<(), DomainError> {
+            unreachable!()
+        }
+
+        async fn generate_with_deltas(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+            _: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+        ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+            unreachable!()
+        }
+
+        async fn close_provider_session(&self, _: &str) {}
+
+        fn describe_request<'a>(
+            &self,
+            _: ChatCompletionSource,
+            config: &ChatCompletionApiConfig,
+            endpoint_path: &str,
+            payload: &'a Value,
+            _: GenerationCall,
+        ) -> Result<WireRequest<'a>, DomainError> {
+            Ok(WireRequest {
+                http: RequestDescriptionDto {
+                    transport: RequestTransportDto::Http,
+                    method: "POST".to_string(),
+                    url: format!("{}{endpoint_path}", config.base_url),
+                    headers: Vec::new(),
+                },
+                body: Cow::Borrowed(payload),
+            })
+        }
+    }
+
+    let settings_repo = MutableSettingsRepo::new(json!({
+        "oai_settings": {
+            "chat_completion_source": "custom",
+            "custom_url": "https://provider-a.initial.example/v1",
+            "custom_api_format": "openai_compat",
+            "secret_id": "secret-a",
+            "custom_model": "model-a",
+            "deepseek_model": "deepseek-stale-sibling"
+        }
+    }));
+    let chat_repo = Arc::new(MutatingMultiBatchChatRepo {
+        settings_repo: Arc::clone(&settings_repo),
+        recorded: Mutex::new(Vec::new()),
+    });
+    let secret_repo: Arc<dyn SecretRepository> = Arc::new(TestSecretRepository::with_entries(&[
+        (SecretKeys::CUSTOM, Some("secret-a"), "sk-provider-a"),
+        (SecretKeys::CUSTOM, Some("secret-b"), "sk-provider-b"),
+    ]));
+    let chat_service = Arc::new(ChatCompletionService::new(
+        chat_repo.clone(),
+        Arc::new(PassThroughWireCodec),
+        secret_repo,
+        settings_repo.clone(),
+        Arc::new(NoopPromptCacheRepo),
+        Arc::new(GenerationRuntime::new(None, false)),
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+    ));
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone());
+
+    // Build an entry with 8 distinct XML sections (> MAX_UNITS_PER_LLM_BATCH=6) so offline LLM
+    // compilation MUST split it into >= 2 sequential batches!
+    let mut multi_section_content = String::new();
+    for idx in 1..=8 {
+        let detail = format!(
+            "第{idx}防区位于星港外环，由白银议会驻防并执行严密宵禁、补给核验与暗号对接流程。"
+        )
+        .repeat(3);
+        multi_section_content.push_str(&format!("<防区{idx}>\n{detail}\n</防区{idx}>\n\n"));
+    }
+    let multi_batch_entry = make_entry(
+        "FreezeBook",
+        1,
+        "星港八大防区",
+        &["星港防区"],
+        &multi_section_content,
+        false,
+    );
+    wi_repo
+        .put_book("FreezeBook", 1, vec![multi_batch_entry])
+        .await;
+    compiler_repo
+        .set_live_book_revision("FreezeBook", Some(1))
+        .await;
+
+    let fallback_settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        api: None,
+        ..Default::default()
+    };
+
+    // 1. Inspect status reports chat_fallback with safe model label.
+    let status = service
+        .inspect_compiler_status(
+            &fallback_settings,
+            Some(settings_repo.as_ref()),
+            Some(&["FreezeBook".to_string()]),
+        )
+        .await
+        .expect("inspect chat_fallback status");
+    assert_eq!(status.llm_route_source, "chat_fallback");
+    assert_eq!(
+        status.llm_route_label.as_deref(),
+        Some("Chat API · model-a")
+    );
+
+    // Reset load counter to prove route resolution loads shared settings ONCE and multi-batch
+    // compile NEVER re-reads mutable global settings!
+    settings_repo.load_calls.store(0, Ordering::SeqCst);
+    let route = resolve_manual_compiler_llm_route(&fallback_settings, Some(settings_repo.as_ref()))
+        .await
+        .expect("resolve chat_fallback route");
+    assert_eq!(route.route_source(), "chat_fallback");
+    assert_eq!(route.route_label().as_deref(), Some("Chat API · model-a"));
+    let frozen_client = route
+        .into_llm_client(chat_service.clone(), settings_repo.clone())
+        .expect("build frozen chat_fallback client");
+
+    let report = service
+        .compile_book_manual(
+            "FreezeBook",
+            &fallback_settings,
+            true,
+            true,
+            false,
+            Some(&frozen_client),
+        )
+        .await
+        .expect("multi-batch manual LLM compile succeeds");
+    assert_eq!(report.entries_compiled_llm, 1);
+
+    let recorded = chat_repo.recorded.lock().await;
+    assert!(
+        recorded.len() >= 2,
+        "expected >= 2 LLM batches to verify cross-batch route freeze, got {}",
+        recorded.len()
+    );
+    for (idx, (source, base_url, api_key, model)) in recorded.iter().enumerate() {
+        assert_eq!(*source, ChatCompletionSource::Custom, "batch {idx} source");
+        assert_eq!(
+            base_url, "https://provider-a.initial.example/v1",
+            "batch {idx} must stay frozen on Provider A even after settings mutated to Provider B"
+        );
+        assert_eq!(api_key, "sk-provider-a", "batch {idx} api key");
+        assert_eq!(model, "model-a", "batch {idx} model");
+    }
+    assert_eq!(
+        settings_repo.load_calls.load(Ordering::SeqCst),
+        1,
+        "shared user settings must be loaded ONCE at route freeze, never mid-compile"
+    );
+    drop(recorded);
+
+    // 2. Invalid partial secondary API (missing secret_id) MUST fail closed — never silently fall
+    //    back to main chat API, with 0 LLM calls.
+    let partial_secondary = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        api: Some(WorldCompilerApi {
+            base_url: "https://side.example/v1".to_string(),
+            model: "side-model".to_string(),
+            secret_id: "   ".to_string(),
+            embedding_model: None,
+        }),
+        ..Default::default()
+    };
+    let invalid_status = service
+        .inspect_compiler_status(
+            &partial_secondary,
+            Some(settings_repo.as_ref()),
+            Some(&["FreezeBook".to_string()]),
+        )
+        .await
+        .expect("inspect invalid_secondary_api");
+    assert_eq!(invalid_status.llm_route_source, "invalid_secondary_api");
+    assert_eq!(invalid_status.llm_route_label, None);
+
+    let calls_before = chat_repo.recorded.lock().await.len();
+    let invalid_route =
+        resolve_manual_compiler_llm_route(&partial_secondary, Some(settings_repo.as_ref()))
+            .await
+            .expect("resolve returns InvalidSecondaryApi");
+    assert_eq!(invalid_route.route_source(), "invalid_secondary_api");
+    let invalid_client_err = invalid_route
+        .into_llm_client(chat_service.clone(), settings_repo.clone())
+        .err()
+        .expect("invalid secondary API must fail closed");
+    assert!(matches!(
+        invalid_client_err,
+        ApplicationError::ValidationError(_)
+    ));
+
+    let direct_err = service
+        .compile_book_manual(
+            "FreezeBook",
+            &partial_secondary,
+            true,
+            true,
+            false,
+            Some(&frozen_client),
+        )
+        .await
+        .expect_err("compile_book_manual must also fail closed on invalid secondary API");
+    assert!(matches!(direct_err, ApplicationError::ValidationError(_)));
+    assert_eq!(
+        chat_repo.recorded.lock().await.len(),
+        calls_before,
+        "invalid secondary API must make 0 LLM calls"
+    );
+
+    // 3. Missing active chat model (even when stale sibling provider models exist in oai_settings)
+    //    MUST resolve to `unavailable` and fail closed with 0 LLM calls.
+    let empty_settings_repo = MutableSettingsRepo::new(json!({
+        "oai_settings": {
+            "chat_completion_source": "custom",
+            "custom_model": "   ",
+            "deepseek_model": "deepseek-flash",
+            "openai_model": "gpt-4o"
+        }
+    }));
+    let missing_model_settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        api: None,
+        agent_model_override: None,
+        ..Default::default()
+    };
+    let unavail_status = service
+        .inspect_compiler_status(
+            &missing_model_settings,
+            Some(empty_settings_repo.as_ref()),
+            Some(&["FreezeBook".to_string()]),
+        )
+        .await
+        .expect("inspect unavailable status");
+    assert_eq!(unavail_status.llm_route_source, "unavailable");
+    assert_eq!(unavail_status.llm_route_label, None);
+
+    let unavail_route = resolve_manual_compiler_llm_route(
+        &missing_model_settings,
+        Some(empty_settings_repo.as_ref()),
+    )
+    .await
+    .expect("resolve returns Unavailable");
+    assert_eq!(unavail_route.route_source(), "unavailable");
+    let unavail_err = unavail_route
+        .into_llm_client(chat_service, empty_settings_repo)
+        .err()
+        .expect("missing model must fail closed");
+    assert!(
+        matches!(unavail_err, ApplicationError::ValidationError(ref msg) if msg.contains("No valid LLM model")),
+        "unexpected error: {unavail_err:?}"
+    );
+    assert_eq!(
+        chat_repo.recorded.lock().await.len(),
+        calls_before,
+        "missing model must make 0 LLM calls"
+    );
+}
+
+#[tokio::test]
+async fn inspect_compiler_status_detects_metadata_staleness_and_force_recompile_local_rebuilds_llm_book()
+ {
+    use crate::services::embedding_service::EmbeddingService;
+    use tt_domain::models::settings::{WorldCompilerEmbeddingSource, WorldCompilerSettings};
+    use tt_ports::repositories::vector_repository::{LocalEmbeddingModel, VectorRepository};
+
+    let wi_repo = Arc::new(InMemoryWorldInfoRepo::default());
+    let compiler_repo = Arc::new(InMemoryWorldCompilerRepo::default());
+    let vector_repo = Arc::new(InMemoryCosineVectorRepo::default());
+    let local_embedder = Arc::new(ClosureLocalEmbedRepo::new(|_, _, _| {
+        vec![0.25_f32, 0.75, 0.25, 0.5]
+    }));
+    let embedding_service = Arc::new(EmbeddingService::new(
+        Arc::new(TestStubRemoteEmbedRepo),
+        local_embedder,
+        Arc::new(TestSecretRepository::with_entries(&[])),
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+    ));
+    let service = WorldCompilerService::new(wi_repo.clone(), compiler_repo.clone())
+        .with_vector_recall(vector_repo as Arc<dyn VectorRepository>, embedding_service);
+
+    let short_local = make_entry(
+        "StaleBook",
+        1,
+        "白塔守则",
+        &["白塔"],
+        "白塔禁止夜间点灯。",
+        false,
+    );
+    let long_llm = make_entry(
+        "StaleBook",
+        2,
+        "黑曜时钟",
+        &["时钟"],
+        &"黑曜时钟位于王城广场中心，每逢日蚀便会倒转十二格并唤醒地下守卫。".repeat(25),
+        false,
+    );
+    let mut disabled_entry = make_entry(
+        "StaleBook",
+        3,
+        "停用旧档案",
+        &["旧档案"],
+        "已经停用的历史记录。",
+        false,
+    );
+    disabled_entry.disabled = true;
+
+    wi_repo
+        .put_book(
+            "StaleBook",
+            1,
+            vec![
+                short_local.clone(),
+                long_llm.clone(),
+                disabled_entry.clone(),
+            ],
+        )
+        .await;
+    compiler_repo
+        .set_live_book_revision("StaleBook", Some(1))
+        .await;
+
+    let settings = WorldCompilerSettings {
+        mode: Some("compiler_llm".to_string()),
+        embedding_source: WorldCompilerEmbeddingSource::Local,
+        local_embedding_model: LocalEmbeddingModel::Qwen3Embedding06B.id().to_string(),
+        ..Default::default()
+    };
+
+    let mock_llm = MockCompilerLlm::new(|req| {
+        let unit_ids = extract_slate_unit_ids(&req.user_prompt);
+        let unit_id = unit_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "StaleBook#2#u00:core".to_string());
+        Ok(CompilerLlmResponse {
+            text: json!({
+                "core_card": "黑曜时钟：日蚀倒转十二格并唤醒地下守卫。",
+                "disambiguation_hints": ["王城广场黑曜时钟"],
+                "units": [{
+                    "unit_id": unit_id,
+                    "facet": "core",
+                    "domain_slot": "entity:core",
+                    "title": "黑曜时钟",
+                    "compact_text": "日蚀时倒转十二格并唤醒地下守卫。",
+                    "activation_condition": "提及日蚀或黑曜时钟",
+                    "trigger_intents": ["黑曜时钟", "日蚀"]
+                }],
+                "triples": [],
+                "aliases": ["黑曜时钟"],
+                "dependencies": []
+            })
+            .to_string(),
+            prompt_tokens: 90,
+            completion_tokens: 45,
+        })
+    });
+
+    // 1. Compile with LLM + unit vectors.
+    let compiled = service
+        .compile_book_manual("StaleBook", &settings, true, false, true, Some(&mock_llm))
+        .await
+        .expect("initial llm + vector compile");
+    assert_eq!(compiled.entries_compiled_llm, 1);
+    assert!(compiled.unit_vectors_synced > 0);
+
+    let fresh_snap = service
+        .inspect_compiler_status(&settings, None, Some(&["StaleBook".to_string()]))
+        .await
+        .expect("fresh status");
+    let fresh_book = &fresh_snap.books[0];
+    assert_eq!(fresh_book.llm_compiled_entries, 1);
+    assert_eq!(fresh_book.local_compiled_entries, 2);
+    assert_eq!(fresh_book.uncompiled_entries, 0);
+    assert_eq!(
+        fresh_book.vector_eligible_units,
+        compiled.unit_vectors_synced
+    );
+    assert_eq!(
+        fresh_book.vectorized_units,
+        fresh_book.vector_eligible_units
+    );
+    assert!(
+        fresh_book.compiled_units >= fresh_book.vector_eligible_units,
+        "compiled_units ({}) must be >= vector_eligible_units ({})",
+        fresh_book.compiled_units,
+        fresh_book.vector_eligible_units
+    );
+    let fresh_compiled_units = fresh_book.compiled_units;
+    let fresh_eligible_units = fresh_book.vector_eligible_units;
+
+    // 2. Edit ONLY comment & keys metadata on uid=2 (keep exact same content, content_sha256,
+    //    and updated_at_ms!) -> inspect_compiler_status MUST immediately flag uid=2 as stale
+    //    (`uncompiled_entries`) and exclude its stale units from compiled/eligible/vectorized!
+    let mut metadata_edited = long_llm.clone();
+    metadata_edited.comment = "黑曜时钟（已改标题）".to_string();
+    metadata_edited.keys = vec!["黑曜日蚀时钟".to_string()];
+    assert_eq!(metadata_edited.content_sha256, long_llm.content_sha256);
+    assert_eq!(metadata_edited.updated_at_ms, long_llm.updated_at_ms);
+
+    wi_repo
+        .put_book(
+            "StaleBook",
+            2,
+            vec![
+                short_local.clone(),
+                metadata_edited.clone(),
+                disabled_entry.clone(),
+            ],
+        )
+        .await;
+    compiler_repo
+        .set_live_book_revision("StaleBook", Some(2))
+        .await;
+
+    let stale_snap = service
+        .inspect_compiler_status(&settings, None, Some(&["StaleBook".to_string()]))
+        .await
+        .expect("stale status after metadata edit");
+    let stale_book = &stale_snap.books[0];
+    assert_eq!(
+        stale_book.llm_compiled_entries, 0,
+        "stale metadata-edited LLM entry must NOT count as fresh llm_compiled_entries"
+    );
+    assert_eq!(stale_book.local_compiled_entries, 2);
+    assert_eq!(
+        stale_book.uncompiled_entries, 1,
+        "stale metadata-edited entry must count as uncompiled_entries"
+    );
+    assert!(
+        stale_book.compiled_units < fresh_compiled_units,
+        "stale entry units must be excluded from compiled_units"
+    );
+    assert!(
+        stale_book.vector_eligible_units < fresh_eligible_units,
+        "stale entry units must be excluded from vector_eligible_units"
+    );
+    assert!(stale_book.vectorized_units <= stale_book.vector_eligible_units);
+    assert_eq!(
+        stale_book.vectorized_units,
+        stale_book.vector_eligible_units
+    );
+
+    // 3. Recompile with LLM to restore LlmCompiled state, then exercise UI's actual
+    //    `force_recompile=true, use_llm=false` combination on an LlmCompiled book.
+    service
+        .compile_book_manual("StaleBook", &settings, true, false, true, Some(&mock_llm))
+        .await
+        .expect("recompile stale entry with LLM");
+    let calls_before_local_force = mock_llm.call_count();
+
+    let local_rebuild = service
+        .compile_book_manual("StaleBook", &settings, false, true, true, None)
+        .await
+        .expect("force_recompile=true, use_llm=false on LlmCompiled book must succeed");
+    assert_eq!(mock_llm.call_count(), calls_before_local_force);
+    assert_eq!(local_rebuild.entries_compiled_llm, 0);
+    assert_eq!(local_rebuild.entries_compiled_local, 2);
+    assert_eq!(local_rebuild.entries_filtered_non_foreground, 1);
+    assert_eq!(local_rebuild.entries_skipped_cached, 0);
+
+    let after_local_rebuild = service
+        .inspect_compiler_status(&settings, None, Some(&["StaleBook".to_string()]))
+        .await
+        .expect("status after forced local rebuild");
+    let rebuilt_book = &after_local_rebuild.books[0];
+    assert_eq!(rebuilt_book.llm_compiled_entries, 0);
+    assert_eq!(rebuilt_book.local_compiled_entries, 3);
+    assert_eq!(rebuilt_book.uncompiled_entries, 0);
+    assert!(rebuilt_book.vector_eligible_units > 0);
+    assert_eq!(
+        rebuilt_book.vectorized_units,
+        rebuilt_book.vector_eligible_units
+    );
+}
