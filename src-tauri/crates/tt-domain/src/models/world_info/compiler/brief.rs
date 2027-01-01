@@ -121,9 +121,30 @@ impl RenderedSceneBrief {
         budget: usize,
         language: BriefGuideLanguage,
     ) -> Option<String> {
+        self.with_reading_guide_inner(budget, language, false)
+    }
+
+    /// Variant for briefs containing active rules/checks or non-executing reference notes,
+    /// allowing single-unit (`>= 1`) rule briefs to receive the spare-budget execution reminder
+    /// without changing `with_reading_guide_for_language`'s `< 2` contract for plain facts.
+    pub fn with_reading_guide_for_active_rules(
+        &self,
+        budget: usize,
+        language: BriefGuideLanguage,
+    ) -> Option<String> {
+        self.with_reading_guide_inner(budget, language, true)
+    }
+
+    fn with_reading_guide_inner(
+        &self,
+        budget: usize,
+        language: BriefGuideLanguage,
+        allow_single_unit: bool,
+    ) -> Option<String> {
         const ZH_FULL: &str = concat!(
             "<reading_guide>专档优先于通则；编号、名称、条件与结果按原文对应。",
             "目录、示例和后续流程不代表已发生；仅落实前提满足的变化，不越步、不重复结算、不代玩家决定。",
+            "已激活检定或规则须完整交代名称、公式阈值、成败后果与关联道具/线索。",
             "遵守适用视角与文风禁则，不复述本提示。</reading_guide>"
         );
         const ZH_SHORT: &str = "<reading_guide>专档优先，勿套通则。</reading_guide>";
@@ -131,12 +152,14 @@ impl RenderedSceneBrief {
             "<reading_guide>Specific profiles override general rules; match IDs, names, conditions, and outcomes verbatim. ",
             "Catalogs, examples, and later procedures have not happened yet; apply only changes whose premises are met, ",
             "without skipping ahead, double-resolving, or acting for the player. ",
+            "For any active check or rule, state its exact name, formula/threshold, success/failure consequences, and related items/clues. ",
             "Follow active POV/style rules and do not repeat this note.</reading_guide>"
         );
         const EN_SHORT: &str =
             "<reading_guide>Specific profiles override general rules.</reading_guide>";
 
-        if self.included_unit_ids.len() < 2 {
+        let min_units = if allow_single_unit { 1 } else { 2 };
+        if self.included_unit_ids.len() < min_units {
             return None;
         }
         let spare = budget.saturating_sub(self.estimated_tokens);
@@ -3607,6 +3630,52 @@ mod tests {
                 .with_reading_guide_for_language(
                     two_rendered.estimated_tokens,
                     BriefGuideLanguage::En,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn active_rule_reading_guide_annotates_single_rule_brief_with_outcome_and_threshold_reminder() {
+        let single_rule = PlannedBriefSections {
+            scene_craft_and_rules: vec![brief_item(
+                "r#1",
+                "绝境格挡规约",
+                "触发后进行 2d6 + 敏捷 >= 10 检定，失败承受 1d6 伤害。",
+                3.0,
+                32,
+            )],
+            ..Default::default()
+        };
+        let rendered = render_scene_brief(&single_rule, 600);
+        assert_eq!(rendered.included_unit_ids.len(), 1);
+        // Plain `with_reading_guide_for_language` preserves its `< 2` contract.
+        assert!(
+            rendered
+                .with_reading_guide_for_language(10_000, BriefGuideLanguage::Zh)
+                .is_none()
+        );
+        // Active-rule variant attaches the full execution reminder out of spare budget.
+        let zh = rendered
+            .with_reading_guide_for_active_rules(
+                rendered.estimated_tokens + 140,
+                BriefGuideLanguage::Zh,
+            )
+            .expect("ZH active-rule guide should fit");
+        assert!(zh.contains("已激活检定或规则须完整交代名称、公式阈值、成败后果与关联道具/线索。"));
+        let en = rendered
+            .with_reading_guide_for_active_rules(
+                rendered.estimated_tokens + 140,
+                BriefGuideLanguage::En,
+            )
+            .expect("EN active-rule guide should fit");
+        assert!(en.contains("state its exact name, formula/threshold, success/failure consequences, and related items/clues."));
+        // Never exceeds tight budget.
+        assert!(
+            rendered
+                .with_reading_guide_for_active_rules(
+                    rendered.estimated_tokens,
+                    BriefGuideLanguage::Zh,
                 )
                 .is_none()
         );

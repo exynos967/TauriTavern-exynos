@@ -3861,7 +3861,7 @@ pub(super) async fn converge_and_render_scene_brief(
         });
         let mut guided = if has_rules {
             let language = detect_brief_guide_language(dialogue_text, &candidate_brief.text);
-            candidate_brief.with_reading_guide_for_language(budget, language)
+            candidate_brief.with_reading_guide_for_active_rules(budget, language)
         } else {
             None
         };

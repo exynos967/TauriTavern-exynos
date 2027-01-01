@@ -406,6 +406,22 @@ fn is_continuation_utterance(text: &str, text_lower: &str) -> bool {
     !ack.is_empty() && MINIMAL_CONTINUATION_ACKS.contains(&ack.as_str())
 }
 
+/// Returns `true` when `text` is a pure minimal acknowledgement/ellipsis continuation
+/// (carrying no new semantic terms beyond the continuation trigger itself), reusing the exact
+/// same punctuation normalization and ack lexicon as `detect_turn_continuity_mode`.
+pub(super) fn is_pure_minimal_continuation_ack(text: &str) -> bool {
+    if is_pure_ellipsis_utterance(text) {
+        return true;
+    }
+    let ack = normalize_minimal_ack(&text.to_lowercase());
+    ack.is_empty()
+        || MINIMAL_CONTINUATION_ACKS.contains(&ack.as_str())
+        || matches!(
+            ack.as_str(),
+            "继续" | "接着" | "然后呢" | "后来呢" | "continue" | "keep going"
+        )
+}
+
 pub(in crate::services::world_compiler_service) fn detect_turn_continuity_mode(
     req: &PlannedWorldContextRequest,
 ) -> TurnContinuityMode {

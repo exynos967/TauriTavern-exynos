@@ -46,7 +46,8 @@ use super::signals::{
     ASCII_STOP_WORDS, CJK_STOP_NGRAMS, QuerySignals, SYNTHETIC_FACET_INTENT_LABELS,
     TurnContinuityMode, build_source_fts_terms, build_source_fts_terms_for_turn,
     contains_any_boundary_cue, contains_any_cue, contains_cjk, extract_meaningful_terms,
-    is_cjk_char, is_cjk_hard_function_char, is_verbatim_detail_question, split_cjk_content_chunks,
+    is_cjk_char, is_cjk_hard_function_char, is_pure_minimal_continuation_ack,
+    is_verbatim_detail_question, split_cjk_content_chunks,
 };
 use super::{PlannedWorldContextRequest, WorldCompilerTurnTrace};
 
@@ -5366,7 +5367,9 @@ fn build_vector_query_text(query_signals: &QuerySignals) -> (String, bool) {
     if query_signals.turn_mode == TurnContinuityMode::Continuation {
         let last_user = query_signals.last_user_text.trim();
         if !last_user.is_empty() {
-            let query = if active.is_empty() {
+            // Pure minimal acknowledgement/ellipsis continuations ("嗯", "继续呢", "go on", "...")
+            // add zero semantic signal and would bust query embedding cache reuse; reuse `last_user` verbatim.
+            let query = if active.is_empty() || is_pure_minimal_continuation_ack(active) {
                 last_user.to_string()
             } else {
                 format!("{last_user}\n{active}")
@@ -5744,46 +5747,160 @@ async fn query_vector_recall_batch_with_deps_and_epochs(
         return outputs;
     }
 
-    // Batch-embed all non-empty queries in a single foreground request so multi-query Agent
-    // searches avoid N sequential remote embedding HTTP round-trips.
-    let embed_result = {
-        let _fg_query_guard = service.map(WorldCompilerService::begin_foreground_vector_query);
-        let texts: Vec<String> = non_empty.iter().map(|(_, q)| q.clone()).collect();
-        match service {
-            Some(svc) => {
-                svc.embed_units(embedding_service, local_embedding_model, texts, true)
-                    .await
-            }
-            None => {
-                embedding_service
-                    .embed_local(local_embedding_model, texts, true)
-                    .await
+    if service.is_some_and(WorldCompilerService::is_embedding_route_cancelled) {
+        diagnostics.push("planner vector_embed_cancelled: route_invalidated".to_string());
+        return outputs;
+    }
+
+    // Cache query embeddings ONLY for remote HTTP routes (`VectorSource::OpenAi`) where every
+    // call incurs network RTT (~1.5-2.3s). Local Candle routes remain uncached so local model
+    // upgrades / same-model dimension switches probe live `query_dim` on every turn.
+    let use_query_embed_cache =
+        ctx.source == crate::services::world_compiler_service::VectorSource::OpenAi;
+    let mut cached_vecs: Vec<Option<Vec<f32>>> = vec![None; non_empty.len()];
+    let mut miss_positions = Vec::<usize>::new();
+    let mut miss_texts = Vec::<String>::new();
+    let mut cache_hits = 0usize;
+    let mut cache_generation: Option<u64> = None;
+
+    if use_query_embed_cache && let Some(svc) = service {
+        let query_refs: Vec<&str> = non_empty.iter().map(|(_, q)| q.as_str()).collect();
+        let Some((generation, lookup_hits)) =
+            svc.lookup_cached_query_embeddings(&ctx.profile, &query_refs)
+        else {
+            diagnostics.push("planner vector_embed_cancelled: route_invalidated".to_string());
+            return outputs;
+        };
+        cache_generation = Some(generation);
+        for (slot_idx, hit_opt) in lookup_hits.into_iter().enumerate() {
+            if let Some(hit_vec) = hit_opt {
+                cached_vecs[slot_idx] = Some(hit_vec);
+                cache_hits = cache_hits.saturating_add(1);
+            } else {
+                miss_positions.push(slot_idx);
+                miss_texts.push(non_empty[slot_idx].1.clone());
             }
         }
-    };
-    let query_vecs = match embed_result {
-        Ok(vecs) => {
-            if vecs.len() != non_empty.len() {
-                if vecs.is_empty() {
-                    diagnostics.push("planner vector_embed_empty".to_string());
-                } else {
-                    diagnostics.push(format!(
-                        "planner vector_embed_count_mismatch: expected={} got={}",
-                        non_empty.len(),
-                        vecs.len()
-                    ));
+    } else {
+        for (slot_idx, (_, q)) in non_empty.iter().enumerate() {
+            miss_positions.push(slot_idx);
+            miss_texts.push(q.clone());
+        }
+    }
+
+    let mut authoritative_fetched_dim: Option<usize> = None;
+    if !miss_texts.is_empty() {
+        let embed_result = {
+            let _fg_query_guard = service.map(WorldCompilerService::begin_foreground_vector_query);
+            match service {
+                Some(svc) => {
+                    svc.embed_units(embedding_service, local_embedding_model, miss_texts, true)
+                        .await
                 }
+                None => {
+                    embedding_service
+                        .embed_local(local_embedding_model, miss_texts, true)
+                        .await
+                }
+            }
+        };
+        let fetched_vecs = match embed_result {
+            Ok(vecs) => {
+                if vecs.len() != miss_positions.len() {
+                    if vecs.is_empty() {
+                        diagnostics.push("planner vector_embed_empty".to_string());
+                    } else {
+                        diagnostics.push(format!(
+                            "planner vector_embed_count_mismatch: expected={} got={}",
+                            miss_positions.len(),
+                            vecs.len()
+                        ));
+                    }
+                    return outputs;
+                }
+                vecs
+            }
+            Err(err) => {
+                let safe_err = sanitize_error_for_log(&err);
+                diagnostics.push(format!("planner vector_embed_error: {safe_err}"));
                 return outputs;
             }
-            vecs
+        };
+
+        // Treat freshly fetched remote vectors as authoritative for `query_dim`. If any cached
+        // hit in this batch came from an older dimension under the same endpoint+model profile,
+        // drop those stale slots safely rather than querying with stale dimensions; the writeback
+        // call below atomically evicts all stale-dim entries for this profile under one lock
+        // (covering both partial-hit batches and cross-request full-miss dimension upgrades).
+        authoritative_fetched_dim = fetched_vecs.iter().find(|v| !v.is_empty()).map(Vec::len);
+        let mut dim_mismatch_slots = 0usize;
+        if let Some(auth_dim) = authoritative_fetched_dim {
+            for slot in &mut cached_vecs {
+                if let Some(hit) = slot.as_ref()
+                    && hit.len() != auth_dim
+                {
+                    *slot = None;
+                    dim_mismatch_slots = dim_mismatch_slots.saturating_add(1);
+                }
+            }
         }
-        Err(err) => {
-            let safe_err = sanitize_error_for_log(&err);
-            diagnostics.push(format!("planner vector_embed_error: {safe_err}"));
-            return outputs;
+
+        let mut to_cache = Vec::<(&str, Vec<f32>)>::new();
+        for (slot_idx, vec) in miss_positions.iter().copied().zip(fetched_vecs) {
+            if use_query_embed_cache
+                && authoritative_fetched_dim.is_none_or(|auth_dim| vec.len() == auth_dim)
+            {
+                to_cache.push((non_empty[slot_idx].1.as_str(), vec.clone()));
+            }
+            cached_vecs[slot_idx] = Some(vec);
         }
-    };
-    let Some(query_dim) = query_vecs.iter().find(|v| !v.is_empty()).map(Vec::len) else {
+
+        if use_query_embed_cache
+            && let (Some(svc), Some(expected_gen)) = (service, cache_generation)
+            && !to_cache.is_empty()
+        {
+            match svc.put_cached_query_embeddings_if_gen(expected_gen, &ctx.profile, &to_cache) {
+                Some(evicted) => {
+                    if let Some(auth_dim) = authoritative_fetched_dim
+                        && (dim_mismatch_slots > 0 || evicted > 0)
+                    {
+                        diagnostics.push(format!(
+                            "planner vector_query_embed_cache_dim_evicted: expected_dim={auth_dim} mismatch_slots={dim_mismatch_slots} evicted={evicted}"
+                        ));
+                    }
+                }
+                None => {
+                    diagnostics.push(
+                        "planner vector_query_embed_cache_stale_write_rejected: route_or_gen_changed"
+                            .to_string(),
+                    );
+                    if svc.is_embedding_route_cancelled() {
+                        return outputs;
+                    }
+                }
+            }
+        }
+    }
+
+    if service.is_some_and(WorldCompilerService::is_embedding_route_cancelled) {
+        diagnostics.push("planner vector_embed_cancelled: route_invalidated".to_string());
+        return outputs;
+    }
+
+    if cache_hits > 0 {
+        diagnostics.push(format!(
+            "planner vector_query_embed_cache: hits={cache_hits} misses={}",
+            miss_positions.len()
+        ));
+    }
+
+    let query_vecs: Vec<Vec<f32>> = cached_vecs
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    let Some(query_dim) = authoritative_fetched_dim
+        .or_else(|| query_vecs.iter().find(|v| !v.is_empty()).map(Vec::len))
+    else {
         diagnostics.push("planner vector_embed_empty".to_string());
         return outputs;
     };
@@ -6517,6 +6634,11 @@ async fn query_vector_recall_batch_with_deps_and_epochs(
         && let Some(first) = outputs.first_mut()
     {
         first.background_vector_sync_queued = leftover;
+    }
+
+    if service.is_some_and(WorldCompilerService::is_embedding_route_cancelled) {
+        diagnostics.push("planner vector_embed_cancelled: route_invalidated".to_string());
+        return vec![HybridVectorRecallOutput::default(); outputs.len()];
     }
 
     outputs

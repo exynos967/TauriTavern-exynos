@@ -120,6 +120,110 @@ pub fn is_remote_compiler_api_configured(api: Option<&WorldCompilerApi>) -> bool
     })
 }
 
+const MAX_QUERY_EMBED_CACHE_ENTRIES: usize = 128;
+const QUERY_EMBED_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QueryEmbeddingCacheKey {
+    profile: String,
+    query_sha256: [u8; 32],
+}
+
+#[derive(Debug)]
+struct QueryEmbeddingCacheEntry {
+    last_used: u64,
+    inserted_at: std::time::Instant,
+    vec: Vec<f32>,
+}
+
+#[derive(Debug, Default)]
+struct QueryEmbeddingCache {
+    entries: HashMap<QueryEmbeddingCacheKey, QueryEmbeddingCacheEntry>,
+    generation: u64,
+    next_access: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl QueryEmbeddingCache {
+    fn key(profile: &str, text: &str) -> QueryEmbeddingCacheKey {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(text.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        QueryEmbeddingCacheKey {
+            profile: profile.to_string(),
+            query_sha256: digest,
+        }
+    }
+
+    fn get(&mut self, profile: &str, text: &str) -> Option<Vec<f32>> {
+        let key = Self::key(profile, text);
+        let now = std::time::Instant::now();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.inserted_at) <= QUERY_EMBED_CACHE_TTL {
+                self.next_access = self.next_access.saturating_add(1);
+                entry.last_used = self.next_access;
+                self.hits = self.hits.saturating_add(1);
+                return Some(entry.vec.clone());
+            }
+            self.entries.remove(&key);
+        }
+        self.misses = self.misses.saturating_add(1);
+        None
+    }
+
+    fn insert(&mut self, profile: &str, text: &str, vec: Vec<f32>) {
+        if vec.is_empty() || !vec.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let key = Self::key(profile, text);
+        let now = std::time::Instant::now();
+        self.next_access = self.next_access.saturating_add(1);
+        let stamp = self.next_access;
+        if let Some(slot) = self.entries.get_mut(&key) {
+            slot.last_used = stamp;
+            slot.inserted_at = now;
+            slot.vec = vec;
+            return;
+        }
+        if self.entries.len() >= MAX_QUERY_EMBED_CACHE_ENTRIES {
+            self.entries.retain(|_, e| {
+                now.saturating_duration_since(e.inserted_at) <= QUERY_EMBED_CACHE_TTL
+            });
+        }
+        if self.entries.len() >= MAX_QUERY_EMBED_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            key,
+            QueryEmbeddingCacheEntry {
+                last_used: stamp,
+                inserted_at: now,
+                vec,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn evict_profile_other_dim(&mut self, profile: &str, expected_dim: usize) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|k, entry| k.profile != profile || entry.vec.len() == expected_dim);
+        before.saturating_sub(self.entries.len())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UnitVectorSyncCacheEntry {
     book_revision: i64,
@@ -263,6 +367,11 @@ pub struct WorldCompilerService {
     /// SQLite unit/body reads and embedding calls (not a strict O(1) storage scan).
     /// Cleared/invalidated on partial failure, IR mutation, purge, or dimension mismatch.
     unit_vector_sync_cache: Arc<Mutex<HashMap<(String, String), UnitVectorSyncCacheEntry>>>,
+    /// Bounded process-local LRU cache mapping `(embedding_profile, sha256(query_text))` to
+    /// normalized query embedding vectors (never storing raw user dialogue text in cache keys).
+    /// Eliminates redundant remote embedding HTTP RTT on preview->commit, regenerations, repeated
+    /// Agent search terms, and pure-acknowledgement continuations; cleared on route change or sync.
+    query_embedding_cache: Arc<Mutex<QueryEmbeddingCache>>,
     /// Unified state machine tracking active non-blocking background unit-level vector sync tasks
     /// keyed by `(book_name, vector_scope_profile)`, generation ownership, and any follow-up
     /// `target_dimension` escalation queued while a task is in flight.
@@ -306,6 +415,7 @@ impl WorldCompilerService {
             remote_api: None,
             route_cancel: CancellationToken::new(),
             unit_vector_sync_cache: Arc::new(Mutex::new(HashMap::new())),
+            query_embedding_cache: Arc::new(Mutex::new(QueryEmbeddingCache::default())),
             background_vector_syncs: Arc::new(Mutex::new(BackgroundVectorSyncRegistry::default())),
             active_book_compiles: Arc::new(Mutex::new(HashSet::new())),
             background_llm_idle_notify: Arc::new(tokio::sync::Notify::new()),
@@ -402,7 +512,7 @@ impl WorldCompilerService {
     }
 
     // A turn and all its background jobs share an immutable route, not mutable global settings.
-    pub(crate) fn for_embedding_source(
+    pub fn for_embedding_source(
         &self,
         source: WorldCompilerEmbeddingSource,
         api: Option<&WorldCompilerApi>,
@@ -438,6 +548,97 @@ impl WorldCompilerService {
             std::mem::take(&mut registry.route_cancel)
         };
         previous.cancel();
+        self.query_embedding_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn is_embedding_route_cancelled(&self) -> bool {
+        self.route_cancel.is_cancelled()
+    }
+
+    /// Snapshots the cache generation and performs a batch lookup under a single short lock
+    /// (never held across `.await`). Returns `None` if this service's embedding route has
+    /// already been cancelled so stale/invalidated routes can never consume cached vectors.
+    pub(crate) fn lookup_cached_query_embeddings(
+        &self,
+        profile: &str,
+        queries: &[&str],
+    ) -> Option<(u64, Vec<Option<Vec<f32>>>)> {
+        if self.route_cancel.is_cancelled() {
+            return None;
+        }
+        let mut cache = self
+            .query_embedding_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.route_cancel.is_cancelled() {
+            return None;
+        }
+        let generation = cache.generation;
+        let hits = queries
+            .iter()
+            .map(|query| cache.get(profile, query))
+            .collect();
+        Some((generation, hits))
+    }
+
+    /// Writes freshly embedded query vectors back to the process-local cache ONLY if the route
+    /// has not been cancelled AND the cache generation still matches `expected_gen`.
+    ///
+    /// In the SAME short lock, also enforces the per-profile single-dimension invariant: whenever
+    /// freshly fetched vectors carry an authoritative dimension, any previously cached vectors
+    /// under `profile` with a different dimension are evicted atomically (covering cross-request
+    /// full-miss dimension upgrades as well as partial-hit batches).
+    ///
+    /// Returns `None` when writeback was rejected (cancelled route or generation mismatch), or
+    /// `Some(evicted_other_dim)` when writeback succeeded.
+    pub(crate) fn put_cached_query_embeddings_if_gen(
+        &self,
+        expected_gen: u64,
+        profile: &str,
+        entries: &[(&str, Vec<f32>)],
+    ) -> Option<usize> {
+        if self.route_cancel.is_cancelled() {
+            return None;
+        }
+        let mut cache = self
+            .query_embedding_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.route_cancel.is_cancelled() || cache.generation != expected_gen {
+            return None;
+        }
+        let auth_dim = entries
+            .iter()
+            .find(|(_, vec)| !vec.is_empty() && vec.iter().all(|v| v.is_finite()))
+            .map(|(_, vec)| vec.len());
+        let evicted = match auth_dim {
+            Some(dim) => cache.evict_profile_other_dim(profile, dim),
+            None => 0,
+        };
+        for (text, vec) in entries {
+            if auth_dim.is_none_or(|dim| vec.len() == dim) {
+                cache.insert(profile, text, vec.clone());
+            }
+        }
+        Some(evicted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_embedding_cache_stats(&self) -> (u64, u64, usize) {
+        let cache = self
+            .query_embedding_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (cache.hits, cache.misses, cache.entries.len())
+    }
+
+    /// Returns the active embedding source context (profile/model/source) resolved for this
+    /// service route, matching the exact vector scope used during sync and retrieval.
+    pub fn active_embedding_context(&self, local: LocalEmbeddingModel) -> EmbeddingSourceContext {
+        self.embedding_context(local)
     }
 
     /// Invalidates all in-memory runtime caches and active embedding routes after an external

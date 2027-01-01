@@ -1612,3 +1612,987 @@ async fn batch_vector_recall_embeds_multi_query_agent_search_in_one_call_and_pre
         "expected fail-closed vector_embed_error diagnostic for truncated batch, got: {mismatch_diags:?}"
     );
 }
+
+#[tokio::test]
+async fn query_embedding_cache_reuses_hits_invalidates_on_sync_and_reuses_pure_ack_continuation() {
+    use std::sync::Mutex;
+
+    // 1) Pure minimal acknowledgement/ellipsis continuations produced organically by
+    //    `build_query_signals` (no manual `turn_mode` overwrite) reuse `last_user_text` verbatim
+    //    without diluting semantics or busting the query embedding cache.
+    let history = vec![
+        ("user".to_string(), "我检查祭坛上的青铜星环。".to_string()),
+        (
+            "assistant".to_string(),
+            "星环表面微微亮起暗金光泽。".to_string(),
+        ),
+    ];
+    for ack in ["嗯！", "继续呢", "go on", "..."] {
+        let ack_signals = super::super::signals::build_query_signals(&PlannedWorldContextRequest {
+            chat_history: history.clone(),
+            user_input: ack.to_string(),
+            ..Default::default()
+        });
+        assert_eq!(
+            ack_signals.turn_mode,
+            TurnContinuityMode::Continuation,
+            "expected natural Continuation turn_mode for '{ack}'"
+        );
+        let (ack_query, ack_used_hist) = build_vector_query_text(&ack_signals);
+        assert!(ack_used_hist);
+        assert_eq!(ack_query, "我检查祭坛上的青铜星环。");
+    }
+
+    let non_ack_signals = super::super::signals::build_query_signals(&PlannedWorldContextRequest {
+        chat_history: history,
+        user_input: "继续看看旁边的石碑".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(non_ack_signals.turn_mode, TurnContinuityMode::Continuation);
+    let (non_ack_query, _) = build_vector_query_text(&non_ack_signals);
+    assert_eq!(
+        non_ack_query,
+        "我检查祭坛上的青铜星环。\n继续看看旁边的石碑"
+    );
+
+    // 2) Service-level query embedding cache serves repeat & partial-hit batches with zero
+    //    redundant embed calls and clears cleanly on `invalidate_after_external_sync()`.
+    let book = "QueryCacheBook";
+    let unit_collection = unit_vector_collection_id(book);
+    let mut hdr = make_header(book, 1, false);
+    hdr.content_sha256 = "sha-qcache-1".to_string();
+    let unit = CompiledUnit {
+        unit_id: format!("{book}#1#u00:core"),
+        book_name: book.to_string(),
+        uid: 1,
+        content_sha256: hdr.content_sha256.clone(),
+        unit_kind: UnitKind::EntityFacet,
+        facet: "core".to_string(),
+        domain_slot: "entity:core".to_string(),
+        exclusive_group: String::new(),
+        title: "青铜星环".to_string(),
+        compact_text: "祭坛上的青铜星环刻有潮汐铭文。".to_string(),
+        activation_condition: String::new(),
+        termination_condition: String::new(),
+        trigger_intents: Vec::new(),
+        byte_start: 0,
+        byte_end: 30,
+        token_count: 16,
+        requires_runtime_eval: false,
+    };
+    let hash = compute_unit_vector_hash(&unit, &hdr);
+    let header_by_key = HashMap::from([((book.to_string(), 1), hdr)]);
+
+    type RecordedQueries = Arc<Mutex<Vec<Vec<String>>>>;
+    struct CountingRemoteEmbed {
+        recorded: RecordedQueries,
+    }
+    #[async_trait]
+    impl RemoteEmbeddingRepository for CountingRemoteEmbed {
+        async fn embed(
+            &self,
+            request: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            self.recorded.lock().unwrap().push(request.texts.clone());
+            Ok(RemoteEmbeddingBatch {
+                embeddings: request
+                    .texts
+                    .iter()
+                    .map(|t| {
+                        if t.contains("星环") {
+                            vec![1.0, 0.0, 0.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0, 0.0, 0.0]
+                        }
+                    })
+                    .collect(),
+                reported_model: Some("Qwen3-Embedding-8B".to_string()),
+            })
+        }
+        async fn list_models(
+            &self,
+            _: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<serde_json::Value>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct RemoteApiSecrets;
+    #[async_trait]
+    impl SecretRepository for RemoteApiSecrets {
+        async fn save(&self, _: &Secrets) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load(&self) -> Result<Secrets, DomainError> {
+            Ok(Secrets::default())
+        }
+        async fn write_secret(&self, _: &str, _: &str, _: &str) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn read_secret(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(Some("test-remote-embed-key".to_string()))
+        }
+        async fn delete_secret(&self, _: &str, _: Option<&str>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rotate_secret(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rename_secret(&self, _: &str, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct CountingLocalEmbed {
+        recorded: RecordedQueries,
+    }
+    #[async_trait]
+    impl LocalEmbeddingRepository for CountingLocalEmbed {
+        async fn embed(
+            &self,
+            request: LocalEmbeddingRequest,
+        ) -> Result<Vec<Vec<f32>>, DomainError> {
+            self.recorded.lock().unwrap().push(request.texts.clone());
+            Ok(request
+                .texts
+                .iter()
+                .map(|_| vec![1.0, 0.0, 0.0, 0.0])
+                .collect())
+        }
+    }
+
+    struct SingleHitVectorRepo {
+        collection_id: String,
+        hash: i64,
+        unit_id: String,
+    }
+    #[async_trait]
+    impl VectorRepository for SingleHitVectorRepo {
+        async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            if scope.collection_id == self.collection_id {
+                Ok(vec![self.hash])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn upsert(&self, _: &VectorScope, _: Vec<VectorRecord>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_hashes(&self, _: &VectorScope, _: &[i64]) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn query(
+            &self,
+            scope: &VectorScope,
+            _: Vec<f32>,
+            _: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            if scope.collection_id == self.collection_id {
+                Ok(vec![VectorMatch {
+                    metadata: VectorMetadata {
+                        hash: self.hash,
+                        text: self.unit_id.clone(),
+                        index: 1,
+                    },
+                    score: 0.88,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn purge_collection(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct SingleUnitCompilerRepo {
+        unit: CompiledUnit,
+    }
+    #[async_trait]
+    impl WorldCompilerRepository for SingleUnitCompilerRepo {
+        async fn list_compiled_entries(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_compiled_units(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            Ok(vec![self.unit.clone()])
+        }
+        async fn list_compiled_units_for_entries(
+            &self,
+            _: &[(String, i64)],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            Ok(vec![self.unit.clone()])
+        }
+        async fn get_compiled_unit(&self, id: &str) -> Result<Option<CompiledUnit>, DomainError> {
+            Ok((id == self.unit.unit_id).then(|| self.unit.clone()))
+        }
+        async fn list_compiled_triples(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledTriple>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_book_manifests(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn upsert_compiled_entry_bundle(
+            &self,
+            _: tt_domain::models::world_info::compiler::CompiledEntryBundle,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn upsert_compiled_book_bundles(
+            &self,
+            _: Vec<tt_domain::models::world_info::compiler::CompiledEntryBundle>,
+            _: Option<CompiledBookManifest>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn prune_stale_book_ir(
+            &self,
+            _: &str,
+            _: &[(i64, String)],
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn publish_compiled_book_snapshot(
+            &self,
+            _: &str,
+            _: Option<i64>,
+            _: &[(i64, String)],
+            _: Vec<tt_domain::models::world_info::compiler::CompiledEntryBundle>,
+            _: tt_ports::repositories::world_compiler_repository::BookManifestUpdate,
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn delete_book_ir(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn search_units_fts(
+            &self,
+            _: &str,
+            _: &[String],
+            _: usize,
+        ) -> Result<
+            Vec<tt_ports::repositories::world_compiler_repository::CompiledUnitFtsHit>,
+            DomainError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    let recorded_remote: RecordedQueries = Arc::new(Mutex::new(Vec::new()));
+    let recorded_local: RecordedQueries = Arc::new(Mutex::new(Vec::new()));
+    let ios_policy =
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+    let embed_service = Arc::new(EmbeddingService::new(
+        Arc::new(CountingRemoteEmbed {
+            recorded: Arc::clone(&recorded_remote),
+        }),
+        Arc::new(CountingLocalEmbed {
+            recorded: Arc::clone(&recorded_local),
+        }),
+        Arc::new(RemoteApiSecrets),
+        ios_policy,
+    ));
+    let vector_repo: Arc<dyn VectorRepository> = Arc::new(SingleHitVectorRepo {
+        collection_id: unit_collection,
+        hash,
+        unit_id: unit.unit_id.clone(),
+    });
+    let compiler_repo: Arc<dyn WorldCompilerRepository> = Arc::new(SingleUnitCompilerRepo { unit });
+    let base_service = WorldCompilerService::new(
+        Arc::new(super::super::router_lookup_tests::StubWorldInfoRepo::default()),
+        Arc::clone(&compiler_repo),
+    )
+    .with_vector_recall(Arc::clone(&vector_repo), Arc::clone(&embed_service));
+
+    let remote_api = tt_domain::models::settings::WorldCompilerApi {
+        base_url: "https://embed.example.invalid/v1".to_string(),
+        model: "deepseek-flash".to_string(),
+        secret_id: "sec-1".to_string(),
+        embedding_model: Some("Qwen3-Embedding-8B".to_string()),
+    };
+    let service = base_service.for_embedding_source(
+        tt_domain::models::settings::WorldCompilerEmbeddingSource::Remote,
+        Some(&remote_api),
+        false,
+    );
+
+    let empty_ineligible = HashSet::new();
+    let mut diags1 = Vec::new();
+    let out1 = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&service),
+        &[book.to_string()],
+        &["我检查祭坛上的青铜星环。"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut diags1,
+    )
+    .await;
+    assert_eq!(out1[0].hits.unit_hits.len(), 1);
+    assert_eq!(recorded_remote.lock().unwrap().len(), 1);
+
+    // Full cache hit on remote route -> 0 remote embed calls!
+    let mut diags2 = Vec::new();
+    let out2 = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&service),
+        &[book.to_string()],
+        &["我检查祭坛上的青铜星环。"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut diags2,
+    )
+    .await;
+    assert_eq!(out2[0].hits.unit_hits.len(), 1);
+    assert_eq!(
+        recorded_remote.lock().unwrap().len(),
+        1,
+        "identical repeat query on remote route must hit cache with 0 new remote embed calls"
+    );
+    assert!(
+        diags2
+            .iter()
+            .any(|d| d.contains("planner vector_query_embed_cache: hits=1 misses=0")),
+        "expected full cache hit diagnostic, got: {diags2:?}"
+    );
+
+    // Partial hit -> embeds ONLY the missing query!
+    let mut diags3 = Vec::new();
+    let out3 = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&service),
+        &[book.to_string()],
+        &["我检查祭坛上的青铜星环。", "新问题石碑"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut diags3,
+    )
+    .await;
+    assert_eq!(out3.len(), 2);
+    {
+        let calls = recorded_remote.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], vec!["新问题石碑".to_string()]);
+    }
+    assert!(
+        diags3
+            .iter()
+            .any(|d| d.contains("planner vector_query_embed_cache: hits=1 misses=1")),
+        "expected partial cache hit diagnostic, got: {diags3:?}"
+    );
+
+    // Local route stays uncached so same-model dimension upgrades always probe live `query_dim`.
+    let local_service = base_service.for_embedding_source(
+        tt_domain::models::settings::WorldCompilerEmbeddingSource::Local,
+        None,
+        false,
+    );
+    for _ in 0..2 {
+        let mut local_diags = Vec::new();
+        let _ = query_vector_recall_batch_with_deps_and_epochs(
+            vector_repo.as_ref(),
+            embed_service.as_ref(),
+            compiler_repo.as_ref(),
+            Some(&local_service),
+            &[book.to_string()],
+            &["我检查祭坛上的青铜星环。"],
+            LocalEmbeddingModel::default(),
+            8,
+            VECTOR_RECALL_MIN_SCORE,
+            false,
+            false,
+            None,
+            &header_by_key,
+            &empty_ineligible,
+            &mut local_diags,
+        )
+        .await;
+    }
+    assert_eq!(
+        recorded_local.lock().unwrap().len(),
+        2,
+        "local route must stay uncached for live dimension probing"
+    );
+
+    // External sync invalidation clears the shared remote query cache cleanly and blocks
+    // any subsequent full-hit consumption on the cancelled route.
+    service.invalidate_after_external_sync();
+    assert_eq!(service.query_embedding_cache_stats().2, 0);
+
+    let mut cancelled_diags = Vec::new();
+    let cancelled_out = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&service),
+        &[book.to_string()],
+        &["我检查祭坛上的青铜星环。"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut cancelled_diags,
+    )
+    .await;
+    assert!(cancelled_out[0].hits.unit_hits.is_empty());
+    assert!(
+        cancelled_diags
+            .iter()
+            .any(|d| d.contains("planner vector_embed_cancelled")),
+        "expected cancelled route diagnostic, got: {cancelled_diags:?}"
+    );
+}
+
+#[tokio::test]
+async fn query_embedding_cache_rejects_stale_inflight_writeback_and_evicts_dimension_drift() {
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    let book = "QueryCacheRaceBook";
+    let unit_collection = unit_vector_collection_id(book);
+    let mut hdr = make_header(book, 1, false);
+    hdr.content_sha256 = "sha-qcache-race-1".to_string();
+    let unit = CompiledUnit {
+        unit_id: format!("{book}#1#u00:core"),
+        book_name: book.to_string(),
+        uid: 1,
+        content_sha256: hdr.content_sha256.clone(),
+        unit_kind: UnitKind::EntityFacet,
+        facet: "core".to_string(),
+        domain_slot: "entity:core".to_string(),
+        exclusive_group: String::new(),
+        title: "青铜星环".to_string(),
+        compact_text: "祭坛上的青铜星环刻有潮汐铭文。".to_string(),
+        activation_condition: String::new(),
+        termination_condition: String::new(),
+        trigger_intents: Vec::new(),
+        byte_start: 0,
+        byte_end: 30,
+        token_count: 16,
+        requires_runtime_eval: false,
+    };
+    let hash = compute_unit_vector_hash(&unit, &hdr);
+    let header_by_key = HashMap::from([((book.to_string(), 1), hdr)]);
+
+    struct GatedDimRemoteEmbed {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        dim: Arc<AtomicUsize>,
+        gate_first_call: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait]
+    impl RemoteEmbeddingRepository for GatedDimRemoteEmbed {
+        async fn embed(
+            &self,
+            request: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            if self
+                .gate_first_call
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            let d = self.dim.load(std::sync::atomic::Ordering::Acquire);
+            let mut v = vec![0.0_f32; d];
+            if !v.is_empty() {
+                v[0] = 1.0;
+            }
+            Ok(RemoteEmbeddingBatch {
+                embeddings: request.texts.iter().map(|_| v.clone()).collect(),
+                reported_model: Some("Qwen3-Embedding-8B".to_string()),
+            })
+        }
+        async fn list_models(
+            &self,
+            _: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<serde_json::Value>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct RemoteSecrets;
+    #[async_trait]
+    impl SecretRepository for RemoteSecrets {
+        async fn save(&self, _: &Secrets) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn load(&self) -> Result<Secrets, DomainError> {
+            Ok(Secrets::default())
+        }
+        async fn write_secret(&self, _: &str, _: &str, _: &str) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn read_secret(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<String>, DomainError> {
+            Ok(Some("test-remote-embed-key".to_string()))
+        }
+        async fn delete_secret(&self, _: &str, _: Option<&str>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rotate_secret(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn rename_secret(&self, _: &str, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct DimCheckingVectorRepo {
+        collection_id: String,
+        hash: i64,
+        unit_id: String,
+        expected_dim: Arc<AtomicUsize>,
+        observed_query_dims: Arc<Mutex<Vec<usize>>>,
+    }
+    #[async_trait]
+    impl VectorRepository for DimCheckingVectorRepo {
+        async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            if scope.collection_id == self.collection_id {
+                Ok(vec![self.hash])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn list_hashes_for_dimension(
+            &self,
+            scope: &VectorScope,
+            dimension: usize,
+        ) -> Result<Vec<i64>, DomainError> {
+            if scope.collection_id == self.collection_id
+                && dimension == self.expected_dim.load(std::sync::atomic::Ordering::Acquire)
+            {
+                Ok(vec![self.hash])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn upsert(&self, _: &VectorScope, _: Vec<VectorRecord>) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete_hashes(&self, _: &VectorScope, _: &[i64]) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn query(
+            &self,
+            scope: &VectorScope,
+            query_vec: Vec<f32>,
+            _: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            self.observed_query_dims
+                .lock()
+                .unwrap()
+                .push(query_vec.len());
+            if scope.collection_id == self.collection_id
+                && query_vec.len() == self.expected_dim.load(std::sync::atomic::Ordering::Acquire)
+            {
+                Ok(vec![VectorMatch {
+                    metadata: VectorMetadata {
+                        hash: self.hash,
+                        text: self.unit_id.clone(),
+                        index: 1,
+                    },
+                    score: 0.91,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn purge_collection(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubUnitCompilerRepo {
+        unit: CompiledUnit,
+    }
+    #[async_trait]
+    impl WorldCompilerRepository for StubUnitCompilerRepo {
+        async fn list_compiled_entries(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_compiled_units(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            Ok(vec![self.unit.clone()])
+        }
+        async fn list_compiled_units_for_entries(
+            &self,
+            _: &[(String, i64)],
+        ) -> Result<Vec<CompiledUnit>, DomainError> {
+            Ok(vec![self.unit.clone()])
+        }
+        async fn get_compiled_unit(&self, id: &str) -> Result<Option<CompiledUnit>, DomainError> {
+            Ok((id == self.unit.unit_id).then(|| self.unit.clone()))
+        }
+        async fn list_compiled_triples(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledTriple>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_book_manifests(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn upsert_compiled_entry_bundle(
+            &self,
+            _: tt_domain::models::world_info::compiler::CompiledEntryBundle,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn upsert_compiled_book_bundles(
+            &self,
+            _: Vec<tt_domain::models::world_info::compiler::CompiledEntryBundle>,
+            _: Option<CompiledBookManifest>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn prune_stale_book_ir(
+            &self,
+            _: &str,
+            _: &[(i64, String)],
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn publish_compiled_book_snapshot(
+            &self,
+            _: &str,
+            _: Option<i64>,
+            _: &[(i64, String)],
+            _: Vec<tt_domain::models::world_info::compiler::CompiledEntryBundle>,
+            _: tt_ports::repositories::world_compiler_repository::BookManifestUpdate,
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn delete_book_ir(&self, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn search_units_fts(
+            &self,
+            _: &str,
+            _: &[String],
+            _: usize,
+        ) -> Result<
+            Vec<tt_ports::repositories::world_compiler_repository::CompiledUnitFtsHit>,
+            DomainError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let dim = Arc::new(AtomicUsize::new(4));
+    let observed_query_dims = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let ios_policy =
+        resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+    let embed_service = Arc::new(EmbeddingService::new(
+        Arc::new(GatedDimRemoteEmbed {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            dim: Arc::clone(&dim),
+            gate_first_call: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }),
+        Arc::new(MockLocalEmbed {
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+        }),
+        Arc::new(RemoteSecrets),
+        ios_policy,
+    ));
+    let vector_repo: Arc<dyn VectorRepository> = Arc::new(DimCheckingVectorRepo {
+        collection_id: unit_collection,
+        hash,
+        unit_id: unit.unit_id.clone(),
+        expected_dim: Arc::clone(&dim),
+        observed_query_dims: Arc::clone(&observed_query_dims),
+    });
+    let compiler_repo: Arc<dyn WorldCompilerRepository> = Arc::new(StubUnitCompilerRepo { unit });
+    let base_service = WorldCompilerService::new(
+        Arc::new(super::super::router_lookup_tests::StubWorldInfoRepo::default()),
+        Arc::clone(&compiler_repo),
+    )
+    .with_vector_recall(Arc::clone(&vector_repo), Arc::clone(&embed_service));
+    let remote_api = tt_domain::models::settings::WorldCompilerApi {
+        base_url: "https://embed.example.invalid/v1".to_string(),
+        model: "deepseek-flash".to_string(),
+        secret_id: "sec-race".to_string(),
+        embedding_model: Some("Qwen3-Embedding-8B".to_string()),
+    };
+
+    // Part A (P1-01): An in-flight remote embed that finishes AFTER `invalidate_embedding_route`
+    // (or `invalidate_after_external_sync`) MUST NOT repopulate the cleared cache!
+    let route_a = base_service.for_embedding_source(
+        tt_domain::models::settings::WorldCompilerEmbeddingSource::Remote,
+        Some(&remote_api),
+        false,
+    );
+    let route_a_task = {
+        let vr = Arc::clone(&vector_repo);
+        let es = Arc::clone(&embed_service);
+        let cr = Arc::clone(&compiler_repo);
+        let svc = route_a.clone();
+        let hdrs = header_by_key.clone();
+        tokio::spawn(async move {
+            let empty = HashSet::new();
+            let mut diags = Vec::new();
+            let _ = query_vector_recall_batch_with_deps_and_epochs(
+                vr.as_ref(),
+                es.as_ref(),
+                cr.as_ref(),
+                Some(&svc),
+                &[book.to_string()],
+                &["旧路由进行中的查询"],
+                LocalEmbeddingModel::default(),
+                8,
+                VECTOR_RECALL_MIN_SCORE,
+                false,
+                false,
+                None,
+                &hdrs,
+                &empty,
+                &mut diags,
+            )
+            .await;
+            diags
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("in-flight embed should reach remote provider");
+    base_service.invalidate_embedding_route();
+    release.notify_one();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), route_a_task)
+        .await
+        .expect("route_a task should complete cleanly")
+        .expect("route_a task join");
+    assert_eq!(
+        base_service.query_embedding_cache_stats().2,
+        0,
+        "stale in-flight remote embed must never repopulate cache after route invalidation"
+    );
+
+    // Part B (P2-01): Generation-guarded cache write rejection (even if route_cancel wasn't
+    // cancelled on the caller, generation bump rejects stale writeback), PLUS partial-hit
+    // dimension drift evicts stale-dim cached entries and never queries vector store with stale dim.
+    let route_b = base_service.for_embedding_source(
+        tt_domain::models::settings::WorldCompilerEmbeddingSource::Remote,
+        Some(&remote_api),
+        false,
+    );
+    let profile = route_b
+        .active_embedding_context(LocalEmbeddingModel::default())
+        .profile;
+    let (gen_before, _) = route_b
+        .lookup_cached_query_embeddings(&profile, &["q_old"])
+        .expect("active route lookup");
+    base_service.invalidate_after_external_sync();
+    let route_c = base_service.for_embedding_source(
+        tt_domain::models::settings::WorldCompilerEmbeddingSource::Remote,
+        Some(&remote_api),
+        false,
+    );
+    assert!(
+        route_c
+            .put_cached_query_embeddings_if_gen(
+                gen_before,
+                &profile,
+                &[("q_old", vec![1.0, 0.0, 0.0, 0.0])],
+            )
+            .is_none(),
+        "generation mismatch must reject stale writeback even on an active route handle"
+    );
+    assert_eq!(route_c.query_embedding_cache_stats().2, 0);
+
+    // Seed 4-dim cached vector for "旧维度查询", then switch remote provider + store to 8-dim.
+    let empty_ineligible = HashSet::new();
+    let mut seed_diags = Vec::new();
+    let _ = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&route_c),
+        &[book.to_string()],
+        &["旧维度查询"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut seed_diags,
+    )
+    .await;
+    assert_eq!(route_c.query_embedding_cache_stats().2, 1);
+
+    dim.store(8, std::sync::atomic::Ordering::Release);
+    observed_query_dims.lock().unwrap().clear();
+    let mut drift_diags = Vec::new();
+    let drift_out = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&route_c),
+        &[book.to_string()],
+        &["旧维度查询", "新维度查询"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut drift_diags,
+    )
+    .await;
+    assert!(
+        drift_diags
+            .iter()
+            .any(|d| d.contains("planner vector_query_embed_cache_dim_evicted: expected_dim=8")),
+        "expected dim-eviction diagnostic, got: {drift_diags:?}"
+    );
+    assert!(
+        drift_out[0].hits.unit_hits.is_empty(),
+        "stale-dimension cached slot must be cleared safely instead of querying with wrong dim"
+    );
+    assert_eq!(
+        drift_out[1].hits.unit_hits.len(),
+        1,
+        "fresh 8-dim slot must still recall normally"
+    );
+    assert_eq!(
+        *observed_query_dims.lock().unwrap(),
+        vec![8],
+        "vector_repo.query must ONLY ever receive authoritative 8-dim vectors"
+    );
+    // Only the fresh 8-dim query remains cached; the stale 4-dim entry was evicted.
+    assert_eq!(route_c.query_embedding_cache_stats().2, 1);
+
+    // Part C (P2-01 cross-request full-miss dimension upgrade):
+    // Cache has 8-dim "新维度查询", provider upgrades to 16-dim, next request is a FULL-MISS
+    // query "十六维查询" (no partial hit). Writeback must atomically evict stale 8-dim entries
+    // in the same lock so a subsequent batch ["新维度查询", "十六维查询"] never mixes dimensions.
+    dim.store(16, std::sync::atomic::Ordering::Release);
+    observed_query_dims.lock().unwrap().clear();
+    let mut upgrade_diags = Vec::new();
+    let upgrade_out = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&route_c),
+        &[book.to_string()],
+        &["十六维查询"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut upgrade_diags,
+    )
+    .await;
+    assert_eq!(upgrade_out[0].hits.unit_hits.len(), 1);
+    assert!(
+        upgrade_diags.iter().any(|d| {
+            d.contains("planner vector_query_embed_cache_dim_evicted: expected_dim=16")
+                && d.contains("evicted=1")
+        }),
+        "full-miss dimension upgrade must atomically evict stale-dim cached entries, got: {upgrade_diags:?}"
+    );
+    assert_eq!(
+        route_c.query_embedding_cache_stats().2,
+        1,
+        "only the fresh 16-dim entry must remain cached after full-miss upgrade"
+    );
+    assert_eq!(*observed_query_dims.lock().unwrap(), vec![16]);
+
+    // Subsequent batch containing the old query + new query re-embeds the evicted old query at
+    // 16-dim and recalls both with zero mixed-dimension hits.
+    observed_query_dims.lock().unwrap().clear();
+    let mut followup_diags = Vec::new();
+    let followup_out = query_vector_recall_batch_with_deps_and_epochs(
+        vector_repo.as_ref(),
+        embed_service.as_ref(),
+        compiler_repo.as_ref(),
+        Some(&route_c),
+        &[book.to_string()],
+        &["新维度查询", "十六维查询"],
+        LocalEmbeddingModel::default(),
+        8,
+        VECTOR_RECALL_MIN_SCORE,
+        false,
+        false,
+        None,
+        &header_by_key,
+        &empty_ineligible,
+        &mut followup_diags,
+    )
+    .await;
+    assert_eq!(followup_out[0].hits.unit_hits.len(), 1);
+    assert_eq!(followup_out[1].hits.unit_hits.len(), 1);
+    assert_eq!(*observed_query_dims.lock().unwrap(), vec![16, 16]);
+}
