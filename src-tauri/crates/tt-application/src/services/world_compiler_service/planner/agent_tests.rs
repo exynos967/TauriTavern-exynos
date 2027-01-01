@@ -16273,3 +16273,1847 @@ async fn catalog_requires_delivered_read_and_memory_cannot_renew_by_selection_al
     assert!(third.trace.turn_memory_hit);
     assert!(!third.brief.text.contains("ARCHIVE_CIPHER"));
 }
+
+#[test]
+fn time_budget_helpers_preserve_short_budget_and_scale_with_observed_llm_latency() {
+    let now = tokio::time::Instant::now();
+
+    // 1) Short 2,000ms budget keeps hard deadline (`can_gracefully_converge == false`).
+    let short_budget = Duration::from_millis(2_000);
+    let (short_tool_dl, short_can_converge) =
+        super::compute_step_tool_deadline(now, now + short_budget, short_budget, 10);
+    assert!(!short_can_converge);
+    assert_eq!(short_tool_dl, now + short_budget);
+
+    // 2) Production 12,000ms budget with 10,000ms remaining reserves finish time and caps tool.
+    let prod_budget = Duration::from_millis(12_000);
+    let (prod_tool_dl, prod_can_converge) = super::compute_step_tool_deadline(
+        now,
+        now + Duration::from_millis(10_000),
+        prod_budget,
+        2_000,
+    );
+    assert!(prod_can_converge);
+    assert_eq!(
+        prod_tool_dl.saturating_duration_since(now),
+        Duration::from_millis(7_250)
+    );
+
+    // 3) Slow LLM latency (4,200ms) raises two-step reserve to 9,000ms (capped at 3/4 of 12s)
+    // when another intermediate step still exists, while fast LLM (800ms) stays at 3,000ms base.
+    let slow_reserve = super::compute_dynamic_finish_reserve_timeout(prod_budget, 4_200, 2, 3);
+    assert_eq!(slow_reserve, Duration::from_millis(9_000));
+    let fast_reserve = super::compute_dynamic_finish_reserve_timeout(prod_budget, 800, 2, 3);
+    assert_eq!(fast_reserve, Duration::from_millis(3_000));
+    // On the final step itself (`next_step == max_steps`), only the base reserve applies.
+    let final_step_reserve =
+        super::compute_dynamic_finish_reserve_timeout(prod_budget, 4_200, 3, 3);
+    assert_eq!(final_step_reserve, Duration::from_millis(3_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_step_executes_read_unit_context_and_search_units_concurrently_and_preserves_order() {
+    let book = "单步工具并发书";
+    let e1 = make_entry(
+        book,
+        1,
+        "银月圣坛",
+        &["银月圣坛"],
+        "银月圣坛位于白塔之巅，编号 CONC-ALTAR-1，由【白塔守夜人】看守。",
+        false,
+        false,
+    );
+    let e2 = make_entry(
+        book,
+        2,
+        "白塔守夜人",
+        &["白塔守夜人"],
+        "白塔守夜人是隐居钟楼的古老护卫，掌管永熄秘火 CONC-WATCHER-2。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![e1, e2]).await;
+    let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let search_delay_armed = Arc::new(AtomicBool::new(false));
+    let read_siblings_delay_armed = Arc::new(AtomicBool::new(false));
+    let slow_compiler_repo = Arc::new(SlowToolWorldCompilerRepo {
+        inner: inner_compiler_repo.clone(),
+        search_delay: Duration::from_millis(1_000),
+        search_delay_armed: search_delay_armed.clone(),
+        read_siblings_delay: Duration::from_millis(1_000),
+        read_siblings_delay_armed: read_siblings_delay_armed.clone(),
+        fail_entry_lookup: Arc::new(AtomicBool::new(false)),
+    });
+
+    let service = WorldCompilerService::new(info_repo, slow_compiler_repo);
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    inner_compiler_repo
+        .replace_book_semantic_graph(book, None, Vec::new(), Vec::new())
+        .await
+        .unwrap();
+
+    let u1 = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2 = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我登上银月圣坛仰望星空。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        agent_timeout_ms: 8_000,
+        ..Default::default()
+    };
+
+    let saw_ordered_obs = Arc::new(AtomicBool::new(false));
+    let saw_ordered_obs_c = saw_ordered_obs.clone();
+    let u1_c = u1.clone();
+    let u2_c = u2.clone();
+    let llm = ScriptedAgentLlmClient::new(move |step, req| {
+        if step == 1 {
+            search_delay_armed.store(true, Ordering::SeqCst);
+            read_siblings_delay_armed.store(true, Ordering::SeqCst);
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "read_unit_context": [u1_c],
+                    "search_units": ["白塔守夜人"]
+                }),
+                200,
+                40,
+            )
+        } else {
+            let followup = req
+                .followup_messages
+                .last()
+                .map(|(_, text)| text.as_str())
+                .unwrap_or("");
+            let read_pos = followup.find("READ_UNIT");
+            let search_pos = followup.find("SEARCH_RESULTS");
+            if let (Some(r), Some(s)) = (read_pos, search_pos)
+                && r < s
+            {
+                saw_ordered_obs_c.store(true, Ordering::SeqCst);
+            }
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "related_sources": [u1_c, u2_c],
+                    "need_verbatim_spans": [u2_c]
+                }),
+                260,
+                40,
+            )
+        }
+    });
+
+    let start = tokio::time::Instant::now();
+    let res = service.plan_world_context(&req, Some(&llm)).await.unwrap();
+    let elapsed = start.elapsed();
+
+    // Serial execution of read_unit_context (1,000ms) + search_units (1,000ms) would take >= 2,000ms.
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "expected read_unit_context and search_units to run concurrently (<1,500ms), got {elapsed:?}"
+    );
+    assert!(
+        saw_ordered_obs.load(Ordering::SeqCst),
+        "TOOL_OBSERVATIONS must keep deterministic READ_UNIT -> SEARCH_RESULTS ordering"
+    );
+    assert!(res.brief.text.contains("CONC-ALTAR-1"));
+    assert!(res.brief.text.contains("CONC-WATCHER-2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_slow_llm_early_converges_and_slow_tool_gracefully_finishes_within_deadline() {
+    type StepScriptFn = Box<
+        dyn Fn(usize, &CompilerLlmRequest) -> Result<CompilerLlmResponse, ApplicationError>
+            + Send
+            + Sync,
+    >;
+    struct StepDelayedLlmClient {
+        call_count: AtomicUsize,
+        step_delays: Vec<Duration>,
+        script: StepScriptFn,
+    }
+
+    #[async_trait]
+    impl WorldCompilerLlmClient for StepDelayedLlmClient {
+        async fn complete(
+            &self,
+            request: CompilerLlmRequest,
+        ) -> Result<CompilerLlmResponse, ApplicationError> {
+            let step = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(&delay) = self.step_delays.get(step.saturating_sub(1))
+                && !delay.is_zero()
+            {
+                tokio::time::sleep(delay).await;
+            }
+            (self.script)(step, &request)
+        }
+    }
+
+    let book = "时间预算治理书";
+    let e1 = make_entry(
+        book,
+        1,
+        "银月圣坛",
+        &["银月圣坛"],
+        "银月圣坛位于白塔之巅，编号 BUDGET-ALTAR-1，由【白塔守夜人】看守。",
+        false,
+        false,
+    );
+    let e2 = make_entry(
+        book,
+        2,
+        "白塔守夜人",
+        &["白塔守夜人"],
+        "白塔守夜人是隐居钟楼的古老护卫，掌管永熄秘火 BUDGET-WATCHER-2。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![e1, e2]).await;
+    let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let search_delay_armed = Arc::new(AtomicBool::new(false));
+    let slow_compiler_repo = Arc::new(SlowToolWorldCompilerRepo {
+        inner: inner_compiler_repo.clone(),
+        search_delay: Duration::from_millis(10_000),
+        search_delay_armed: search_delay_armed.clone(),
+        read_siblings_delay: Duration::ZERO,
+        read_siblings_delay_armed: Arc::new(AtomicBool::new(false)),
+        fail_entry_lookup: Arc::new(AtomicBool::new(false)),
+    });
+
+    let service = WorldCompilerService::new(info_repo, slow_compiler_repo);
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    inner_compiler_repo
+        .replace_book_semantic_graph(book, None, Vec::new(), Vec::new())
+        .await
+        .unwrap();
+
+    let u1 = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2 = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Subcase A: Slow Step 1 LLM (1,800ms) under 6,000ms budget & 4 max steps leaves ~4,200ms
+    // (> static 3,000ms reserve, but < dynamic two-step reserve 4,500ms) -> triggers early
+    // convergence so Step 2 receives `[FINAL STEP]` and finishes cleanly without timing out.
+    let req_early = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我登上银月圣坛仰望星空。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 4,
+        agent_timeout_ms: 6_000,
+        ..Default::default()
+    };
+    let saw_final_cue_step2 = Arc::new(AtomicBool::new(false));
+    let saw_final_cue_step2_c = saw_final_cue_step2.clone();
+    let u1_a = u1.clone();
+    let u2_a = u2.clone();
+    let slow_llm = StepDelayedLlmClient {
+        call_count: AtomicUsize::new(0),
+        step_delays: vec![Duration::from_millis(1_800), Duration::from_millis(1_800)],
+        script: Box::new(move |step, req| {
+            if step == 1 {
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": ["白塔守夜人"],
+                        "read_unit_context": []
+                    }),
+                    200,
+                    40,
+                )
+            } else {
+                let followup = req
+                    .followup_messages
+                    .last()
+                    .map(|(_, text)| text.as_str())
+                    .unwrap_or("");
+                if followup.contains("[FINAL STEP]") {
+                    saw_final_cue_step2_c.store(true, Ordering::SeqCst);
+                }
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "related_sources": [u1_a, u2_a],
+                        "need_verbatim_spans": [u2_a]
+                    }),
+                    260,
+                    40,
+                )
+            }
+        }),
+    };
+    let res_early = service
+        .plan_world_context(&req_early, Some(&slow_llm))
+        .await
+        .unwrap();
+    assert_eq!(res_early.trace.agent_steps_used, 2);
+    assert!(
+        saw_final_cue_step2.load(Ordering::SeqCst),
+        "dynamic remaining-time reserve must promote Step 2 to [FINAL STEP] after slow Step 1"
+    );
+    assert!(
+        res_early
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_budget_early_converge") && d.contains("observed_llm_ms=")),
+        "expected dynamic early-converge diagnostic, got: {:?}",
+        res_early.trace.diagnostics
+    );
+    assert!(res_early.trace.agent_skip_reason.is_none());
+    assert!(res_early.brief.text.contains("BUDGET-WATCHER-2"));
+
+    // Subcase B: Long 8,000ms budget where Step 1 succeeds and discovers `u2`, while Step 2's
+    // `search_units` hangs for 10,000ms -> tool sub-deadline cuts the hang with finish reserve
+    // intact, sends `[FINAL STEP]` to Step 3, and preserves Step 1's discovery without falling back.
+    let req_tool_converge = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我登上银月圣坛仰望星空。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        agent_timeout_ms: 8_000,
+        ..Default::default()
+    };
+    let saw_final_cue_step3 = Arc::new(AtomicBool::new(false));
+    let saw_final_cue_step3_c = saw_final_cue_step3.clone();
+    let arm_hang = search_delay_armed.clone();
+    let u1_b = u1.clone();
+    let u2_b = u2.clone();
+    let tool_converge_llm = StepDelayedLlmClient {
+        call_count: AtomicUsize::new(0),
+        step_delays: vec![
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        ],
+        script: Box::new(move |step, req| match step {
+            1 => {
+                arm_hang.store(false, Ordering::SeqCst);
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": ["白塔守夜人"],
+                        "read_unit_context": []
+                    }),
+                    200,
+                    40,
+                )
+            }
+            2 => {
+                arm_hang.store(true, Ordering::SeqCst);
+                ok_resp(
+                    serde_json::json!({
+                        "action": "tool_call",
+                        "search_units": ["不存在的卡顿词"],
+                        "read_unit_context": []
+                    }),
+                    240,
+                    40,
+                )
+            }
+            _ => {
+                let followup = req
+                    .followup_messages
+                    .last()
+                    .map(|(_, text)| text.as_str())
+                    .unwrap_or("");
+                if followup.contains("[FINAL STEP]") {
+                    saw_final_cue_step3_c.store(true, Ordering::SeqCst);
+                }
+                ok_resp(
+                    serde_json::json!({
+                        "action": "finish",
+                        "related_sources": [u1_b, u2_b],
+                        "need_verbatim_spans": [u2_b]
+                    }),
+                    280,
+                    40,
+                )
+            }
+        }),
+    };
+    let start_b = tokio::time::Instant::now();
+    let res_b = service
+        .plan_world_context(&req_tool_converge, Some(&tool_converge_llm))
+        .await
+        .unwrap();
+    let elapsed_b = start_b.elapsed();
+    assert!(
+        elapsed_b < Duration::from_millis(7_500),
+        "tool sub-deadline must leave room for Step 3 finish well before 8,000ms deadline, got {elapsed_b:?}"
+    );
+    assert_eq!(res_b.trace.agent_steps_used, 3);
+    assert!(saw_final_cue_step3.load(Ordering::SeqCst));
+    assert!(
+        res_b
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_tool_budget_converge")),
+        "expected agent_tool_budget_converge diagnostic, got: {:?}",
+        res_b.trace.diagnostics
+    );
+    assert!(
+        res_b.trace.agent_skip_reason.is_none(),
+        "graceful tool convergence must finish via Agent instead of local fallback: {:?}",
+        res_b.trace.agent_skip_reason
+    );
+    assert!(res_b.brief.text.contains("BUDGET-ALTAR-1"));
+    assert!(res_b.brief.text.contains("BUDGET-WATCHER-2"));
+}
+
+#[derive(Clone)]
+struct TargetedFaultCompilerRepo {
+    inner: Arc<StubWorldCompilerRepo>,
+    delay_deps_for_uid: Option<(i64, Duration)>,
+    delay_entry_lookup_for_uid: Option<(i64, Duration)>,
+    fail_siblings_once: Arc<AtomicBool>,
+    fail_entry_lookup_for_uid_once: Option<(i64, Arc<AtomicBool>)>,
+}
+
+#[async_trait]
+impl WorldCompilerRepository for TargetedFaultCompilerRepo {
+    async fn list_compiled_entries(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+        self.inner.list_compiled_entries(book_names).await
+    }
+    async fn list_compiled_units(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledUnit>, DomainError> {
+        self.inner.list_compiled_units(book_names).await
+    }
+    async fn get_compiled_unit(&self, unit_id: &str) -> Result<Option<CompiledUnit>, DomainError> {
+        self.inner.get_compiled_unit(unit_id).await
+    }
+    async fn list_compiled_triples(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledTriple>, DomainError> {
+        self.inner.list_compiled_triples(book_names).await
+    }
+    async fn list_book_manifests(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledBookManifest>, DomainError> {
+        self.inner.list_book_manifests(book_names).await
+    }
+    async fn upsert_compiled_entry_bundle(
+        &self,
+        bundle: CompiledEntryBundle,
+    ) -> Result<(), DomainError> {
+        self.inner.upsert_compiled_entry_bundle(bundle).await
+    }
+    async fn upsert_compiled_book_bundles(
+        &self,
+        bundles: Vec<CompiledEntryBundle>,
+        manifest: Option<CompiledBookManifest>,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .upsert_compiled_book_bundles(bundles, manifest)
+            .await
+    }
+    async fn prune_stale_book_ir(
+        &self,
+        book_name: &str,
+        live_entries: &[(i64, String)],
+    ) -> Result<usize, DomainError> {
+        self.inner
+            .prune_stale_book_ir(book_name, live_entries)
+            .await
+    }
+    async fn publish_compiled_book_snapshot(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        live_entries: &[(i64, String)],
+        bundles: Vec<CompiledEntryBundle>,
+        manifest: BookManifestUpdate,
+    ) -> Result<usize, DomainError> {
+        self.inner
+            .publish_compiled_book_snapshot(
+                book_name,
+                expected_book_revision,
+                live_entries,
+                bundles,
+                manifest,
+            )
+            .await
+    }
+    async fn delete_book_ir(&self, book_name: &str) -> Result<(), DomainError> {
+        self.inner.delete_book_ir(book_name).await
+    }
+    async fn search_units_fts(
+        &self,
+        query: &str,
+        book_names: &[String],
+        limit: usize,
+    ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+        self.inner.search_units_fts(query, book_names, limit).await
+    }
+    async fn list_compiled_units_for_entries(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<CompiledUnit>, DomainError> {
+        if self.fail_siblings_once.swap(false, Ordering::SeqCst) {
+            return Err(DomainError::InternalError(
+                "simulated transient siblings db error".to_string(),
+            ));
+        }
+        self.inner.list_compiled_units_for_entries(keys).await
+    }
+    async fn list_compiled_entries_for_keys(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<CompiledEntryRecord>, DomainError> {
+        if let Some((target_uid, delay)) = self.delay_entry_lookup_for_uid
+            && keys.iter().any(|(_, uid)| *uid == target_uid)
+        {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some((target_uid, ref armed)) = self.fail_entry_lookup_for_uid_once
+            && keys.iter().any(|(_, uid)| *uid == target_uid)
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            return Err(DomainError::InternalError(
+                "simulated transient search hydrate error".to_string(),
+            ));
+        }
+        self.inner.list_compiled_entries_for_keys(keys).await
+    }
+    async fn replace_book_semantic_graph(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .replace_book_semantic_graph(book_name, expected_book_revision, aliases, dependencies)
+            .await
+    }
+    async fn replace_book_semantic_graph_with_state(
+        &self,
+        book_name: &str,
+        expected_book_revision: Option<i64>,
+        expected_graph_generation: Option<i64>,
+        aliases: Vec<CompiledEntityAlias>,
+        dependencies: Vec<CompiledDependencyEdge>,
+        graph_state: tt_domain::models::world_info::compiler::CompiledBookGraphState,
+    ) -> Result<i64, DomainError> {
+        self.inner
+            .replace_book_semantic_graph_with_state(
+                book_name,
+                expected_book_revision,
+                expected_graph_generation,
+                aliases,
+                dependencies,
+                graph_state,
+            )
+            .await
+    }
+    async fn list_book_graph_states(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<tt_domain::models::world_info::compiler::CompiledBookGraphState>, DomainError>
+    {
+        self.inner.list_book_graph_states(book_names).await
+    }
+    async fn list_compiled_entity_aliases(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledEntityAlias>, DomainError> {
+        self.inner.list_compiled_entity_aliases(book_names).await
+    }
+    async fn list_compiled_dependencies(
+        &self,
+        book_names: &[String],
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner.list_compiled_dependencies(book_names).await
+    }
+    async fn list_compiled_dependencies_for_sources(
+        &self,
+        source_keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_for_sources(source_keys, limit)
+            .await
+    }
+    async fn replace_book_scoped_semantic_graph(
+        &self,
+        book_name: &str,
+        cas: &ScopedSemanticGraphCas,
+        aliases: Option<Vec<CompiledEntityAlias>>,
+        intra_dependencies: Option<Vec<CompiledDependencyEdge>>,
+        cross_dependencies: Vec<CompiledDependencyEdge>,
+        scope_view: CompiledBookScopeView,
+        book_graph_state: Option<tt_domain::models::world_info::compiler::CompiledBookGraphState>,
+    ) -> Result<i64, DomainError> {
+        self.inner
+            .replace_book_scoped_semantic_graph(
+                book_name,
+                cas,
+                aliases,
+                intra_dependencies,
+                cross_dependencies,
+                scope_view,
+                book_graph_state,
+            )
+            .await
+    }
+    async fn list_book_scope_views(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        self.inner
+            .list_book_scope_views(book_names, scope_hash)
+            .await
+    }
+    async fn list_all_book_scope_views_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<Vec<CompiledBookScopeView>, DomainError> {
+        self.inner
+            .list_all_book_scope_views_referencing(referenced_books)
+            .await
+    }
+    async fn invalidate_book_scope_views_referencing(
+        &self,
+        referenced_books: &[String],
+    ) -> Result<usize, DomainError> {
+        self.inner
+            .invalidate_book_scope_views_referencing(referenced_books)
+            .await
+    }
+    async fn touch_book_scope_views(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+        now_ms: i64,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .touch_book_scope_views(book_names, scope_hash, now_ms)
+            .await
+    }
+    async fn list_compiled_dependencies_in_scope(
+        &self,
+        book_names: &[String],
+        scope_hash: &str,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        self.inner
+            .list_compiled_dependencies_in_scope(book_names, scope_hash)
+            .await
+    }
+    async fn list_compiled_dependencies_for_sources_in_scope(
+        &self,
+        source_keys: &[(String, i64)],
+        source_unit_ids: Option<&[(String, i64, String)]>,
+        scope_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        if let Some((target_uid, delay)) = self.delay_deps_for_uid
+            && source_keys.iter().any(|(_, uid)| *uid == target_uid)
+        {
+            tokio::time::sleep(delay).await;
+        }
+        self.inner
+            .list_compiled_dependencies_for_sources_in_scope(
+                source_keys,
+                source_unit_ids,
+                scope_hash,
+                limit,
+            )
+            .await
+    }
+    async fn list_compiled_triples_for_entries(
+        &self,
+        entry_keys: &[(String, i64)],
+        limit: usize,
+    ) -> Result<Vec<CompiledTriple>, DomainError> {
+        self.inner
+            .list_compiled_triples_for_entries(entry_keys, limit)
+            .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditional_edge_expansion_timeout_mid_bfs_rolls_back_unconfirmed_targets() {
+    let book = "条件扩展取消回滚书";
+    let e1 = make_entry(
+        book,
+        1,
+        "银月圣匕",
+        &["银月圣匕"],
+        "银月圣匕刀身刻有星纹（COND-SOURCE-A）。每当凹槽沾染鲜血时，会触发【血月祭礼】。",
+        false,
+        false,
+    );
+    let e2 = make_entry(
+        book,
+        2,
+        "血月祭礼",
+        &["血月祭礼"],
+        "血月祭礼将引动秘法（COND-TARGET-B），并直接连带触发【月蚀惩戒】。",
+        false,
+        false,
+    );
+    let e3 = make_entry(
+        book,
+        3,
+        "月蚀惩戒",
+        &["月蚀惩戒"],
+        "月蚀惩戒使施术者承受双倍反噬（COND-DOWNSTREAM-C）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![e1, e2, e3]).await;
+    let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let fault_repo = Arc::new(TargetedFaultCompilerRepo {
+        inner: inner_compiler_repo.clone(),
+        // Hang hop-2 BFS lookup for uid=2 AFTER hop-1 has already mutated `state` with B.
+        delay_deps_for_uid: Some((2, Duration::from_millis(5_000))),
+        delay_entry_lookup_for_uid: None,
+        fail_siblings_once: Arc::new(AtomicBool::new(false)),
+        fail_entry_lookup_for_uid_once: None,
+    });
+
+    let service = WorldCompilerService::new(info_repo, fault_repo);
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我把银月圣匕拿在手里端详。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        agent_timeout_ms: 2_000,
+        ..Default::default()
+    };
+
+    let llm = ScriptedAgentLlmClient::new(|step, req| {
+        assert_eq!(step, 1);
+        assert!(
+            req.user_prompt.contains("E1"),
+            "expected conditional hint E1 in Step 1 prompt: {}",
+            req.user_prompt
+        );
+        ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            160,
+            40,
+        )
+    });
+
+    let res = service.plan_world_context(&req, Some(&llm)).await.unwrap();
+    assert_eq!(
+        res.trace.agent_skip_reason.as_deref(),
+        Some("agent_timeout")
+    );
+    assert!(
+        res.trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_tool_timeout")),
+        "expected agent_tool_timeout diagnostic, got: {:?}",
+        res.trace.diagnostics
+    );
+    assert!(
+        res.brief.text.contains("COND-SOURCE-A"),
+        "source entry A must remain in fallback brief"
+    );
+    assert!(
+        !res.brief.text.contains("COND-TARGET-B"),
+        "unconfirmed conditional target B written before mid-BFS timeout MUST be rolled back: {}",
+        res.brief.text
+    );
+    assert!(
+        !res.brief.text.contains("COND-DOWNSTREAM-C"),
+        "downstream target C must never leak on mid-BFS timeout: {}",
+        res.brief.text
+    );
+    assert_eq!(
+        res.trace.conditional_edges_evaluated, 0,
+        "timed-out conditional expansion must roll back conditional_edges_evaluated"
+    );
+    assert_eq!(
+        res.trace.conditional_edges_satisfied, 0,
+        "timed-out conditional expansion must roll back conditional_edges_satisfied"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_tool_step_with_search_hydration_soft_timeout_and_finish_veto_revokes_e1() {
+    let book = "三工具软超时否决书";
+    let mut entries = vec![
+        make_entry(
+            book,
+            1,
+            "银月圣匕",
+            &["银月圣匕"],
+            "银月圣匕刀身刻有星纹（THREE-SRC-A）。每当凹槽沾染鲜血时，会触发【血月祭礼】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "血月祭礼",
+            &["血月祭礼"],
+            "血月祭礼将引动秘法（THREE-COND-B），并直接连带触发【月蚀惩戒】。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            3,
+            "月蚀惩戒",
+            &["月蚀惩戒"],
+            "月蚀惩戒使施术者承受双倍反噬（THREE-COND-C）。",
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            4,
+            "独立档案",
+            &["独立档案"],
+            "独立档案记录了城防换班时刻表（THREE-IND-D）。",
+            false,
+            false,
+        ),
+    ];
+    // Push past `COARSE_PREFILTER_UNIT_THRESHOLD` (250) so `uid=4` requires search hydration.
+    for i in 10..270_i64 {
+        entries.push(make_entry(
+            book,
+            i,
+            &format!("无关卷宗{i}"),
+            &[&format!("无关卷宗{i}")],
+            &format!("北方港口的普通货船登记编号 {i}。"),
+            false,
+            false,
+        ));
+    }
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let fault_repo = Arc::new(TargetedFaultCompilerRepo {
+        inner: inner_compiler_repo.clone(),
+        delay_deps_for_uid: None,
+        // Hang search hydration (`list_compiled_entries_for_keys`) for uid=4 past tool sub-deadline.
+        delay_entry_lookup_for_uid: Some((4, Duration::from_millis(10_000))),
+        fail_siblings_once: Arc::new(AtomicBool::new(false)),
+        fail_entry_lookup_for_uid_once: None,
+    });
+
+    let service = WorldCompilerService::new(info_repo, fault_repo);
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1 = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我远远看着银月圣匕。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 3,
+        agent_timeout_ms: 8_000,
+        ..Default::default()
+    };
+
+    let saw_final_cue = Arc::new(AtomicBool::new(false));
+    let saw_final_cue_c = saw_final_cue.clone();
+    let u1_c = u1.clone();
+    let llm = ScriptedAgentLlmClient::new(move |step, req| {
+        if step == 1 {
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "approve_conditional_edges": ["E1"],
+                    "read_unit_context": [u1_c],
+                    "search_units": ["独立档案"]
+                }),
+                220,
+                50,
+            )
+        } else {
+            let followup = req
+                .followup_messages
+                .last()
+                .map(|(_, text)| text.as_str())
+                .unwrap_or("");
+            if followup.contains("[FINAL STEP]") {
+                saw_final_cue_c.store(true, Ordering::SeqCst);
+            }
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "related_sources": [u1_c],
+                    "conditional_edge_decisions": [
+                        {"edge_id": "E1", "status": "unsatisfied", "reason": "仅远观未沾血"}
+                    ]
+                }),
+                280,
+                50,
+            )
+        }
+    });
+
+    let res = service.plan_world_context(&req, Some(&llm)).await.unwrap();
+    assert!(saw_final_cue.load(Ordering::SeqCst));
+    assert!(
+        res.trace.agent_skip_reason.is_none(),
+        "soft timeout on search hydration must converge to Agent finish instead of local fallback: {:?}",
+        res.trace.agent_skip_reason
+    );
+    assert!(
+        res.trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_tool_budget_converge")),
+        "expected agent_tool_budget_converge diagnostic, got: {:?}",
+        res.trace.diagnostics
+    );
+    assert!(res.brief.text.contains("THREE-SRC-A"));
+    assert!(
+        !res.brief.text.contains("THREE-COND-B"),
+        "vetoed E1 target B must be revoked after soft-timeout convergence: {}",
+        res.brief.text
+    );
+    assert!(
+        !res.brief.text.contains("THREE-COND-C"),
+        "vetoed E1 downstream C must be revoked after soft-timeout convergence: {}",
+        res.brief.text
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_siblings_and_search_hydrate_errors_do_not_consume_dedup_state() {
+    let book = "错误不消耗去重书";
+    let section_a = format!(
+        "## 第一节：圣坛铭文\n银月圣坛基础说明（DEDUP-ALTAR-1）。{}",
+        "白银星环在满月潮汐时映照潮港航标与古老誓约铭文，守卫每日黎明核验灯油刻度并抄录巡夜日志。"
+            .repeat(24)
+    );
+    let section_b = format!(
+        "## 第二节：隐藏机关\n银月圣坛隐藏机关（DEDUP-SIBLING-1B）。{}",
+        "石柱背面的齿轮槽需按潮汐刻度逆向拨动三格，方能显露通往钟楼地下密室的暗门与封印契约。"
+            .repeat(24)
+    );
+    let mut entries = vec![
+        make_entry(
+            book,
+            1,
+            "银月圣坛",
+            &["银月圣坛"],
+            &format!("{section_a}\n\n{section_b}"),
+            false,
+            false,
+        ),
+        make_entry(
+            book,
+            2,
+            "白塔守夜人",
+            &["白塔守夜人"],
+            "白塔守夜人是隐居钟楼的古老护卫（DEDUP-WATCHER-2）。",
+            false,
+            false,
+        ),
+    ];
+    for i in 10..270_i64 {
+        entries.push(make_entry(
+            book,
+            i,
+            &format!("杂项记录{i}"),
+            &[&format!("杂项记录{i}")],
+            &format!("港口常规物资台账编号 {i}。"),
+            false,
+            false,
+        ));
+    }
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, entries).await;
+    let inner_compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let fail_siblings_once = Arc::new(AtomicBool::new(false));
+    let fail_search_hydrate_once = Arc::new(AtomicBool::new(false));
+    let fault_repo = Arc::new(TargetedFaultCompilerRepo {
+        inner: inner_compiler_repo.clone(),
+        delay_deps_for_uid: None,
+        delay_entry_lookup_for_uid: None,
+        fail_siblings_once: fail_siblings_once.clone(),
+        fail_entry_lookup_for_uid_once: Some((2, fail_search_hydrate_once.clone())),
+    });
+
+    let service = WorldCompilerService::new(info_repo, fault_repo);
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let altar_units = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap();
+    assert!(!altar_units.is_empty());
+    let u1 = altar_units[0].unit_id.clone();
+    let u2 = inner_compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    // Subcase A: Direct `execute_agent_read_unit_context` with transient siblings DB error
+    // must NOT record the entry in `siblings_loaded_entries`.
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我登上银月圣坛。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 4,
+        agent_timeout_ms: 8_000,
+        ..Default::default()
+    };
+    use std::collections::HashSet;
+
+    let book_names = vec![book.to_string()];
+    let book_scope_by_name = HashMap::from([(book.to_string(), WorldBookScope::Character)]);
+    let query_signals = build_query_signals(&req);
+    let mut trace = WorldCompilerTurnTrace::default();
+    let mut state = super::super::retrieval::retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope_by_name,
+        &query_signals,
+        req.token_budget,
+        true,
+        &mut trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected retrieval state");
+
+    let mut loaded_entries_cache = HashMap::new();
+    let mut siblings_loaded_entries = HashSet::new();
+    let mut already_read_units = HashSet::new();
+    fail_siblings_once.store(true, Ordering::SeqCst);
+    let _ = super::execute_agent_read_unit_context(
+        &service,
+        &req,
+        std::slice::from_ref(&u1),
+        600,
+        &mut state,
+        &query_signals,
+        &mut loaded_entries_cache,
+        &mut siblings_loaded_entries,
+        &mut already_read_units,
+        &mut trace,
+    )
+    .await;
+    assert!(
+        trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_read_siblings_error")),
+        "expected siblings error diagnostic, got: {:?}",
+        trace.diagnostics
+    );
+    assert!(
+        !siblings_loaded_entries.contains(&(book.to_string(), 1)),
+        "failed siblings DB query must NOT mark entry as siblings_loaded_entries"
+    );
+    assert!(
+        altar_units.len() >= 2,
+        "multi-section altar entry must compile into >=2 sibling units, got {}",
+        altar_units.len()
+    );
+    // Re-reading the exact same unit after siblings DB recovers must deliver ONLY the missing
+    // sibling directory (`READ_UNIT_SIBLINGS`) without re-sending the already-read body.
+    let (retry_sib_obs, retry_sib_reads, _) = super::execute_agent_read_unit_context(
+        &service,
+        &req,
+        std::slice::from_ref(&u1),
+        600,
+        &mut state,
+        &query_signals,
+        &mut loaded_entries_cache,
+        &mut siblings_loaded_entries,
+        &mut already_read_units,
+        &mut trace,
+    )
+    .await;
+    assert_eq!(retry_sib_reads, 1);
+    assert!(
+        retry_sib_obs.contains("READ_UNIT_SIBLINGS") && retry_sib_obs.contains("SIBLINGS:"),
+        "expected siblings-only recovery output, got: {retry_sib_obs}"
+    );
+    assert!(
+        !retry_sib_obs.contains("DEDUP-ALTAR-1"),
+        "siblings-only retry must NOT duplicate already-read body: {retry_sib_obs}"
+    );
+    assert!(siblings_loaded_entries.contains(&(book.to_string(), 1)));
+
+    // Subcase B: First `search_units: ["白塔守夜人"]` fails entry hydration -> query is NOT
+    // consumed into `already_searched_queries`, so retrying the exact same query once hydration
+    // recovers succeeds and discovers `u2`.
+    let mut already_searched_queries = HashSet::new();
+    let shown_candidates = HashMap::new();
+    let mut search_trace = WorldCompilerTurnTrace::default();
+    let mut search_state = super::super::retrieval::retrieve_and_score_candidates(
+        &service,
+        &req,
+        &book_names,
+        &book_scope_by_name,
+        &query_signals,
+        req.token_budget,
+        true,
+        &mut search_trace,
+    )
+    .await
+    .unwrap()
+    .expect("expected search state");
+
+    fail_search_hydrate_once.store(true, Ordering::SeqCst);
+    let (_, discovered_err, _, _) = super::execute_agent_search_units(
+        &service,
+        &req,
+        &["白塔守夜人".to_string()],
+        &book_names,
+        &book_scope_by_name,
+        &mut search_state,
+        &query_signals,
+        &mut already_searched_queries,
+        &shown_candidates,
+        &mut search_trace,
+    )
+    .await;
+    assert_eq!(discovered_err, 0);
+    assert!(
+        search_trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("agent_search_hydrate_entries_error")),
+        "expected hydrate error diagnostic, got: {:?}",
+        search_trace.diagnostics
+    );
+    assert!(
+        !already_searched_queries.contains("白塔守夜人"),
+        "failed search hydration must NOT consume query into already_searched_queries"
+    );
+
+    let (obs_retry, discovered_ok, _, _) = super::execute_agent_search_units(
+        &service,
+        &req,
+        &["白塔守夜人".to_string()],
+        &book_names,
+        &book_scope_by_name,
+        &mut search_state,
+        &query_signals,
+        &mut already_searched_queries,
+        &shown_candidates,
+        &mut search_trace,
+    )
+    .await;
+    assert!(
+        discovered_ok >= 1 && obs_retry.contains(&u2),
+        "retrying the same query after transient hydration failure must discover u2; obs={obs_retry}"
+    );
+    assert!(already_searched_queries.contains("白塔守夜人"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn search_discovered_conditional_target_revoked_on_finish_veto_and_llm_failure() {
+    let book = "已入池条件目标撤销书";
+    let e1 = make_entry(
+        book,
+        1,
+        "银月圣匕",
+        &["银月圣匕"],
+        "银月圣匕刀身刻有星纹（VETO-SRC-A）。每当凹槽沾染鲜血时，会触发【血月祭礼】。",
+        false,
+        false,
+    );
+    let e2 = make_entry(
+        book,
+        2,
+        "血月祭礼",
+        &["血月祭礼"],
+        "血月祭礼将引动秘法（VETO-COND-B），并直接连带触发【月蚀惩戒】。",
+        false,
+        false,
+    );
+    let e3 = make_entry(
+        book,
+        3,
+        "月蚀惩戒",
+        &["月蚀惩戒"],
+        "月蚀惩戒使施术者承受双倍反噬（VETO-COND-C）。",
+        false,
+        false,
+    );
+    let e4 = make_entry(
+        book,
+        4,
+        "港口灯塔日志",
+        &["港口灯塔日志"],
+        "港口灯塔日志记录了今晚的涨潮与雾警（VETO-IND-D）。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![e1, e2, e3, e4]).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u4 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 4)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我远远看着银月圣匕。".to_string(),
+        token_budget: 2500,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 4,
+        agent_timeout_ms: 8_000,
+        ..Default::default()
+    };
+
+    // Subcase A: Step 1 `search_units` puts B & independent D into `candidate_slate` ->
+    // Step 2 `approve_conditional_edges: ["E1"]` overwrites B in-place and adds B to
+    // `closure_added_entries` (and expands C) -> Step 3 `finish` vetoes E1 as `unsatisfied`.
+    // B (no direct user mention) and C MUST be blocked from active brief, while A and D survive.
+    let (u1_a, u2_a, u4_a) = (u1.clone(), u2.clone(), u4.clone());
+    let llm_veto = ScriptedAgentLlmClient::new(move |step, _| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": ["血月祭礼", "港口灯塔日志"],
+                "read_unit_context": []
+            }),
+            180,
+            40,
+        ),
+        2 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            220,
+            40,
+        ),
+        _ => ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "related_sources": [u1_a, u2_a, u4_a],
+                "conditional_edge_decisions": [
+                    {"edge_id": "E1", "status": "unsatisfied", "reason": "仅远观未沾血"}
+                ]
+            }),
+            260,
+            50,
+        ),
+    });
+
+    let res_veto = service
+        .plan_world_context(&req, Some(&llm_veto))
+        .await
+        .unwrap();
+    let active_section = res_veto
+        .brief
+        .text
+        .split("<reference_notes>")
+        .next()
+        .unwrap_or(&res_veto.brief.text);
+    assert!(active_section.contains("VETO-SRC-A"));
+    assert!(
+        active_section.contains("VETO-IND-D"),
+        "independent search-discovered reference D must remain active: {}",
+        res_veto.brief.text
+    );
+    assert!(
+        !active_section.contains("VETO-COND-B"),
+        "search-discovered conditional target B promoted by E1 MUST NOT enter active brief on finish veto: {}",
+        res_veto.brief.text
+    );
+    assert!(
+        res_veto.brief.text.contains("<reference_notes>")
+            && res_veto.brief.text.contains("【仅供参考，未触发，不执行】")
+            && res_veto.brief.text.contains("VETO-COND-B"),
+        "explicitly requested B under vetoed E1 should downgrade to non-executing reference_notes: {}",
+        res_veto.brief.text
+    );
+    assert!(
+        !res_veto.brief.text.contains("VETO-COND-C"),
+        "downstream C of vetoed E1 MUST be revoked completely: {}",
+        res_veto.brief.text
+    );
+
+    // Subcase A2: Same flow, but Step 3 `finish` vetoes E1 and does NOT select B at all ->
+    // neither B nor C appears anywhere in the brief while A and D survive.
+    let (u1_a2, u4_a2) = (u1.clone(), u4.clone());
+    let llm_veto_unselected = ScriptedAgentLlmClient::new(move |step, _| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": ["血月祭礼", "港口灯塔日志"],
+                "read_unit_context": []
+            }),
+            180,
+            40,
+        ),
+        2 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            220,
+            40,
+        ),
+        _ => ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "related_sources": [u1_a2, u4_a2],
+                "conditional_edge_decisions": [
+                    {"edge_id": "E1", "status": "unsatisfied", "reason": "仅远观未沾血"}
+                ]
+            }),
+            260,
+            50,
+        ),
+    });
+    let res_veto_unselected = service
+        .plan_world_context(&req, Some(&llm_veto_unselected))
+        .await
+        .unwrap();
+    assert!(res_veto_unselected.brief.text.contains("VETO-SRC-A"));
+    assert!(res_veto_unselected.brief.text.contains("VETO-IND-D"));
+    assert!(!res_veto_unselected.brief.text.contains("VETO-COND-B"));
+    assert!(!res_veto_unselected.brief.text.contains("VETO-COND-C"));
+
+    // Subcase B: Step 1 `search_units` puts B & D into `candidate_slate` -> Step 2 approves E1 ->
+    // Step 3 LLM fails and falls back to local deterministic planner.
+    // Rollback + `restrict_pending_conditions` MUST prevent unconfirmed B & C from leaking into
+    // fallback brief while keeping A and independent D.
+    let llm_fail = ScriptedAgentLlmClient::new(move |step, _| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": ["血月祭礼", "港口灯塔日志"],
+                "read_unit_context": []
+            }),
+            180,
+            40,
+        ),
+        2 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            220,
+            40,
+        ),
+        _ => Err(ApplicationError::InternalError(
+            "simulated step-3 llm outage".to_string(),
+        )),
+    });
+
+    let res_fail = service
+        .plan_world_context(&req, Some(&llm_fail))
+        .await
+        .unwrap();
+    assert!(res_fail.brief.text.contains("VETO-SRC-A"));
+    assert!(
+        res_fail.brief.text.contains("VETO-IND-D"),
+        "independent search-discovered D must remain on fallback: {}",
+        res_fail.brief.text
+    );
+    assert!(
+        !res_fail.brief.text.contains("VETO-COND-B"),
+        "search-discovered conditional target B promoted by speculative E1 MUST be blocked on LLM failure fallback: {}",
+        res_fail.brief.text
+    );
+    assert!(
+        !res_fail.brief.text.contains("VETO-COND-C"),
+        "downstream C of speculative E1 MUST be rolled back on LLM failure fallback: {}",
+        res_fail.brief.text
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_conditional_chain_over_search_discovered_mid_node_enforces_parent_authorization() {
+    let book = "嵌套条件父链授权书";
+    let e1 = make_entry(
+        book,
+        1,
+        "银月圣匕",
+        &["银月圣匕"],
+        "银月圣匕刀身刻有星纹（NEST-SRC-A）。每当凹槽沾染鲜血时，会触发【血月祭礼】。",
+        false,
+        false,
+    );
+    let e2 = make_entry(
+        book,
+        2,
+        "血月祭礼",
+        &["血月祭礼"],
+        "血月祭礼记载了古老仪轨（NEST-MID-B）。若在满月钟声响起时诵念誓词，则会引发【月蚀惩戒】。",
+        false,
+        false,
+    );
+    let e3 = make_entry(
+        book,
+        3,
+        "月蚀惩戒",
+        &["月蚀惩戒"],
+        "月蚀惩戒使施术者承受双倍反噬（NEST-LEAF-C）。",
+        false,
+        false,
+    );
+    let e4 = make_entry(
+        book,
+        4,
+        "港口灯塔日志",
+        &["港口灯塔日志"],
+        "港口灯塔日志记录了今晚的涨潮与雾警（NEST-IND-D）。",
+        false,
+        false,
+    );
+    let e5 = make_entry(
+        book,
+        5,
+        "猩红星盘",
+        &["猩红星盘"],
+        "猩红星盘是另一件古器（NEST-ALT-A2）。每当指针指向赤道刻痕时，会触发【血月祭礼】。",
+        false,
+        false,
+    );
+
+    let info_repo = Arc::new(StubWorldInfoRepo::default());
+    info_repo.put_book(book, 1, vec![e1, e2, e3, e4, e5]).await;
+    let compiler_repo = Arc::new(StubWorldCompilerRepo::default());
+    let service = WorldCompilerService::new(info_repo, compiler_repo.clone());
+    service
+        .compile_books(
+            &[book.to_string()],
+            &CompileBooksOptions {
+                force_recompile: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let u1 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 1)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u2 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 2)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u4 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 4)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+    let u5 = compiler_repo
+        .list_compiled_units_for_entries(&[(book.to_string(), 5)])
+        .await
+        .unwrap()[0]
+        .unit_id
+        .clone();
+
+    let base_req = PlannedWorldContextRequest {
+        scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+        user_input: "我远远看着银月圣匕。".to_string(),
+        token_budget: 3000,
+        use_llm_reconstructor: true,
+        adaptive_retrieval_agent_enabled: true,
+        agent_max_steps: 4,
+        agent_timeout_ms: 8_000,
+        ..Default::default()
+    };
+
+    // Case 1: Step 1 `search_units` discovers B & D -> Step 2 approves E1 (promoting B in-place
+    // and surfacing nested conditional E2: B -> C) -> Step 3 approves E2 (expanding C) ->
+    // Step 4 `finish` explicitly selects A, B, D and vetoes E1 (leaving E2 unvetoed).
+    // Expected: B downgrades to non-executing reference_notes, C MUST NOT activate or appear.
+    let (u1_1, u2_1, u4_1) = (u1.clone(), u2.clone(), u4.clone());
+    let llm_case1 = ScriptedAgentLlmClient::new(move |step, _| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": ["血月祭礼", "港口灯塔日志"],
+                "read_unit_context": []
+            }),
+            180,
+            40,
+        ),
+        2 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            220,
+            40,
+        ),
+        3 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E2"]
+            }),
+            260,
+            40,
+        ),
+        _ => ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "related_sources": [u1_1, u2_1, u4_1],
+                "conditional_edge_decisions": [
+                    {"edge_id": "E1", "status": "unsatisfied", "reason": "仅远观未沾血"}
+                ]
+            }),
+            300,
+            50,
+        ),
+    });
+    let res1 = service
+        .plan_world_context(&base_req, Some(&llm_case1))
+        .await
+        .unwrap();
+    let active1 = res1
+        .brief
+        .text
+        .split("<reference_notes>")
+        .next()
+        .unwrap_or(&res1.brief.text);
+    assert!(active1.contains("NEST-SRC-A"));
+    assert!(active1.contains("NEST-IND-D"));
+    assert!(
+        !active1.contains("NEST-MID-B"),
+        "vetoed E1 mid-node B must NOT remain active: {}",
+        res1.brief.text
+    );
+    assert!(
+        res1.brief.text.contains("<reference_notes>")
+            && res1.brief.text.contains("【仅供参考，未触发，不执行】")
+            && res1.brief.text.contains("NEST-MID-B"),
+        "explicitly selected B under vetoed E1 should stay reference-only: {}",
+        res1.brief.text
+    );
+    assert!(
+        !res1.brief.text.contains("NEST-LEAF-C"),
+        "nested E2 child C MUST be revoked when parent E1 is vetoed even though B was search-discovered: {}",
+        res1.brief.text
+    );
+
+    // Case 2: Same 4-step flow, but BOTH E1 and E2 remain valid (neither vetoed) ->
+    // B and C both activate cleanly into active brief.
+    let (u1_2, u2_2, u4_2) = (u1.clone(), u2.clone(), u4.clone());
+    let llm_case2 = ScriptedAgentLlmClient::new(move |step, _| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": ["血月祭礼", "港口灯塔日志"],
+                "read_unit_context": []
+            }),
+            180,
+            40,
+        ),
+        2 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E1"]
+            }),
+            220,
+            40,
+        ),
+        3 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E2"]
+            }),
+            260,
+            40,
+        ),
+        _ => ok_resp(
+            serde_json::json!({
+                "action": "finish",
+                "related_sources": [u1_2, u2_2, u4_2],
+                "conditional_edge_decisions": [
+                    {"edge_id": "E1", "status": "satisfied", "reason": "鲜血沾染凹槽"},
+                    {"edge_id": "E2", "status": "satisfied", "reason": "满月钟声已响并诵念誓词"}
+                ]
+            }),
+            300,
+            50,
+        ),
+    });
+    let res2 = service
+        .plan_world_context(&base_req, Some(&llm_case2))
+        .await
+        .unwrap();
+    let active2 = res2
+        .brief
+        .text
+        .split("<reference_notes>")
+        .next()
+        .unwrap_or(&res2.brief.text);
+    assert!(active2.contains("NEST-SRC-A"));
+    assert!(
+        active2.contains("NEST-MID-B"),
+        "valid E1 must keep B active: {}",
+        res2.brief.text
+    );
+    assert!(
+        active2.contains("NEST-LEAF-C"),
+        "valid E1 -> E2 chain must keep C active: {}",
+        res2.brief.text
+    );
+
+    // Case 3: Multi-path OR authorization — both `银月圣匕` (E1 -> B) and `猩红星盘` (E2 -> B)
+    // are in play; Step 1 searches B, Step 2 approves E1 (which surfaces nested E3: B -> C),
+    // Step 3 approves E3, Step 4 vetoes E1 while approving independent parent edge E2 (`satisfied`)
+    // -> B and C remain legally authorized via the independent parent path!
+    let or_req = PlannedWorldContextRequest {
+        user_input: "我把银月圣匕和猩红星盘并排放在桌上，指针正好指向赤道刻痕。".to_string(),
+        ..base_req
+    };
+    let (u1_3, u2_3, u5_3) = (u1.clone(), u2.clone(), u5.clone());
+    let llm_case3 = ScriptedAgentLlmClient::new(move |step, req| match step {
+        1 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": ["血月祭礼"],
+                "read_unit_context": []
+            }),
+            180,
+            40,
+        ),
+        2 => {
+            // Identify which hint edge comes from 银月圣匕 vs 猩红星盘 dynamically from Step 1 prompt.
+            let e_dagger = if req
+                .user_prompt
+                .lines()
+                .any(|l| l.contains("E1:") && l.contains("银月圣匕"))
+            {
+                "E1"
+            } else {
+                "E2"
+            };
+            ok_resp(
+                serde_json::json!({
+                    "action": "tool_call",
+                    "search_units": [],
+                    "read_unit_context": [],
+                    "approve_conditional_edges": [e_dagger]
+                }),
+                220,
+                40,
+            )
+        }
+        3 => ok_resp(
+            serde_json::json!({
+                "action": "tool_call",
+                "search_units": [],
+                "read_unit_context": [],
+                "approve_conditional_edges": ["E3"]
+            }),
+            260,
+            40,
+        ),
+        _ => {
+            let (e_dagger, e_astrolabe) = if req
+                .user_prompt
+                .lines()
+                .any(|l| l.contains("E1:") && l.contains("银月圣匕"))
+            {
+                ("E1", "E2")
+            } else {
+                ("E2", "E1")
+            };
+            ok_resp(
+                serde_json::json!({
+                    "action": "finish",
+                    "related_sources": [u1_3, u2_3, u5_3],
+                    "conditional_edge_decisions": [
+                        {"edge_id": e_dagger, "status": "unsatisfied", "reason": "圣匕未沾血"},
+                        {"edge_id": e_astrolabe, "status": "satisfied", "reason": "星盘指针已指赤道刻痕"},
+                        {"edge_id": "E3", "status": "satisfied", "reason": "满月条件满足"}
+                    ]
+                }),
+                320,
+                60,
+            )
+        }
+    });
+    let res3 = service
+        .plan_world_context(&or_req, Some(&llm_case3))
+        .await
+        .unwrap();
+    let active3 = res3
+        .brief
+        .text
+        .split("<reference_notes>")
+        .next()
+        .unwrap_or(&res3.brief.text);
+    assert!(
+        active3.contains("NEST-MID-B"),
+        "independent OR parent edge from 猩红星盘 must preserve B active: {}",
+        res3.brief.text
+    );
+    assert!(
+        active3.contains("NEST-LEAF-C"),
+        "nested E3 under B authorized by independent OR parent edge must remain active: {}",
+        res3.brief.text
+    );
+}

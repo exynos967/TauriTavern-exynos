@@ -166,11 +166,190 @@ fn uncertain_edge_reason(edge: &CompiledDependencyEdge) -> &'static str {
     }
 }
 
+/// Lightweight LIFO incremental undo log that makes speculative conditional edge expansion
+/// cancel-safe and transactional without cloning the full `IndexedRetrievalState`.
+#[derive(Debug)]
+pub(super) struct ConditionalExpansionUndoLog {
+    ops: Vec<ConditionalExpansionUndoOp>,
+    prev_trace_hops: usize,
+    prev_trace_entries_added: usize,
+    prev_trace_suppressed_edges: usize,
+    prev_trace_uncertain_edges: usize,
+    prev_trace_candidate_unit_count: usize,
+    prev_trace_cond_evaluated: usize,
+    prev_trace_cond_satisfied: usize,
+}
+
+#[derive(Debug)]
+enum ConditionalExpansionUndoOp {
+    PopSlate,
+    RestoreSlateSlot {
+        idx: usize,
+        prev: CandidateEval,
+    },
+    RestoreCandidateById {
+        unit_id: String,
+        prev: Option<CandidateEval>,
+    },
+    RestoreUnitIdsByEntry {
+        key: EntryKey,
+        prev: Option<Vec<String>>,
+    },
+    RestoreEntryTotalTokens {
+        key: EntryKey,
+        prev: Option<usize>,
+    },
+    RemoveClosureAddedEntry(EntryKey),
+    RestoreResolvedMention {
+        key: (EntryKey, String),
+        prev: Option<EntryKey>,
+    },
+    RemoveSuppressedMention((String, i64, String, String)),
+    PopUncertainHint,
+    RestoreClosureTruncated(bool),
+}
+
+impl ConditionalExpansionUndoLog {
+    pub(super) fn begin(trace: &WorldCompilerTurnTrace) -> Self {
+        Self {
+            ops: Vec::new(),
+            prev_trace_hops: trace.dependency_closure_hops,
+            prev_trace_entries_added: trace.dependency_closure_entries_added,
+            prev_trace_suppressed_edges: trace.dependency_closure_suppressed_edges,
+            prev_trace_uncertain_edges: trace.uncertain_dependency_edges_count,
+            prev_trace_candidate_unit_count: trace.candidate_unit_count,
+            prev_trace_cond_evaluated: trace.conditional_edges_evaluated,
+            prev_trace_cond_satisfied: trace.conditional_edges_satisfied,
+        }
+    }
+
+    pub(super) fn checkpoint(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Extracts the newly added `closure_added_entries` and the earliest pre-expansion snapshot
+    /// of any existing candidate overwritten since `checkpoint`, so later `finish` veto or
+    /// failure rollback can undo speculative conditional promotions even when the target was
+    /// already present in `candidate_slate` (e.g. via prior `search_units`).
+    pub(super) fn extract_delta_since(
+        &self,
+        checkpoint: usize,
+    ) -> (Vec<EntryKey>, HashMap<String, CandidateEval>) {
+        let mut added_closure_entries = Vec::<EntryKey>::new();
+        let mut seen_added = HashSet::<EntryKey>::new();
+        let mut overwritten_candidates = HashMap::<String, CandidateEval>::new();
+        for op in self.ops.iter().skip(checkpoint) {
+            match op {
+                ConditionalExpansionUndoOp::RemoveClosureAddedEntry(key) => {
+                    if seen_added.insert(key.clone()) {
+                        added_closure_entries.push(key.clone());
+                    }
+                }
+                ConditionalExpansionUndoOp::RestoreCandidateById {
+                    unit_id,
+                    prev: Some(old),
+                } => {
+                    overwritten_candidates
+                        .entry(unit_id.clone())
+                        .or_insert_with(|| old.clone());
+                }
+                _ => {}
+            }
+        }
+        (added_closure_entries, overwritten_candidates)
+    }
+
+    pub(super) fn rollback_to(&mut self, checkpoint: usize, state: &mut IndexedRetrievalState) {
+        while self.ops.len() > checkpoint {
+            let Some(op) = self.ops.pop() else {
+                break;
+            };
+            match op {
+                ConditionalExpansionUndoOp::PopSlate => {
+                    state.candidate_slate.pop();
+                }
+                ConditionalExpansionUndoOp::RestoreSlateSlot { idx, prev } => {
+                    if let Some(slot) = state.candidate_slate.get_mut(idx) {
+                        *slot = prev;
+                    }
+                }
+                ConditionalExpansionUndoOp::RestoreCandidateById { unit_id, prev } => match prev {
+                    Some(old) => {
+                        state.candidates_by_id.insert(unit_id, old);
+                    }
+                    None => {
+                        state.candidates_by_id.remove(&unit_id);
+                    }
+                },
+                ConditionalExpansionUndoOp::RestoreUnitIdsByEntry { key, prev } => match prev {
+                    Some(old) => {
+                        state.unit_ids_by_entry.insert(key, old);
+                    }
+                    None => {
+                        state.unit_ids_by_entry.remove(&key);
+                    }
+                },
+                ConditionalExpansionUndoOp::RestoreEntryTotalTokens { key, prev } => match prev {
+                    Some(old) => {
+                        state.entry_total_tokens_by_key.insert(key, old);
+                    }
+                    None => {
+                        state.entry_total_tokens_by_key.remove(&key);
+                    }
+                },
+                ConditionalExpansionUndoOp::RemoveClosureAddedEntry(key) => {
+                    state.closure_added_entries.remove(&key);
+                }
+                ConditionalExpansionUndoOp::RestoreResolvedMention { key, prev } => match prev {
+                    Some(old) => {
+                        state.resolved_closure_mentions.insert(key, old);
+                    }
+                    None => {
+                        state.resolved_closure_mentions.remove(&key);
+                    }
+                },
+                ConditionalExpansionUndoOp::RemoveSuppressedMention(key) => {
+                    state.suppressed_closure_mentions.remove(&key);
+                }
+                ConditionalExpansionUndoOp::PopUncertainHint => {
+                    state.uncertain_dependency_hints.pop();
+                }
+                ConditionalExpansionUndoOp::RestoreClosureTruncated(prev) => {
+                    state.closure_truncated = prev;
+                }
+            }
+        }
+    }
+
+    pub(super) fn rollback_all(
+        mut self,
+        state: &mut IndexedRetrievalState,
+        trace: &mut WorldCompilerTurnTrace,
+    ) {
+        self.rollback_to(0, state);
+        trace.dependency_closure_hops = self.prev_trace_hops;
+        trace.dependency_closure_entries_added = self.prev_trace_entries_added;
+        trace.dependency_closure_suppressed_edges = self.prev_trace_suppressed_edges;
+        trace.uncertain_dependency_edges_count = self.prev_trace_uncertain_edges;
+        trace.candidate_unit_count = self.prev_trace_candidate_unit_count;
+        trace.conditional_edges_evaluated = self.prev_trace_cond_evaluated;
+        trace.conditional_edges_satisfied = self.prev_trace_cond_satisfied;
+    }
+
+    fn record_closure_truncated(&mut self, state: &IndexedRetrievalState) {
+        if !state.closure_truncated {
+            self.ops
+                .push(ConditionalExpansionUndoOp::RestoreClosureTruncated(false));
+        }
+    }
+}
+
 fn record_suppressed_edge(
     edge: &CompiledDependencyEdge,
     seen_suppressed: &mut HashSet<SuppressedDedupKey>,
     suppressed_diag_count: &mut usize,
     state: &mut IndexedRetrievalState,
+    undo_log: Option<&mut ConditionalExpansionUndoLog>,
     trace: &mut WorldCompilerTurnTrace,
 ) {
     let key = (
@@ -185,12 +364,22 @@ fn record_suppressed_edge(
     if seen_suppressed.insert(key) {
         let mention_norm = normalize_entity_token(&edge.matched_mention);
         if !mention_norm.is_empty() {
-            state.suppressed_closure_mentions.insert((
+            let suppressed_key = (
                 edge.source_book.clone(),
                 edge.source_uid,
                 edge.source_unit_id.clone(),
                 mention_norm,
-            ));
+            );
+            if state
+                .suppressed_closure_mentions
+                .insert(suppressed_key.clone())
+                && let Some(undo) = undo_log
+            {
+                undo.ops
+                    .push(ConditionalExpansionUndoOp::RemoveSuppressedMention(
+                        suppressed_key,
+                    ));
+            }
         }
         if *suppressed_diag_count < MAX_SUPPRESSED_EDGE_DIAGNOSTICS {
             *suppressed_diag_count += 1;
@@ -297,7 +486,14 @@ async fn probe_truncated_frontier(
                 continue;
             }
             if edge.is_suppressed_in_closure() {
-                record_suppressed_edge(&edge, seen_suppressed, suppressed_diag_count, state, trace);
+                record_suppressed_edge(
+                    &edge,
+                    seen_suppressed,
+                    suppressed_diag_count,
+                    state,
+                    None,
+                    trace,
+                );
                 continue;
             }
             if is_edge_target_visited(&edge, visited_units, visited_entries, blocked_entries) {
@@ -589,7 +785,14 @@ async fn collect_ambiguous_source_hints_for_agent(
             continue;
         }
         if edge.is_suppressed_in_closure() {
-            record_suppressed_edge(&edge, seen_suppressed, suppressed_diag_count, state, trace);
+            record_suppressed_edge(
+                &edge,
+                seen_suppressed,
+                suppressed_diag_count,
+                state,
+                None,
+                trace,
+            );
             continue;
         }
         if is_edge_target_visited(&edge, visited_units, visited_entries, blocked_entries) {
@@ -742,13 +945,19 @@ fn record_resolved_mention(
     edge: &CompiledDependencyEdge,
     target_key: &EntryKey,
     resolved_closure_mentions: &mut HashMap<(EntryKey, String), EntryKey>,
+    undo_log: Option<&mut ConditionalExpansionUndoLog>,
 ) {
     let mention_norm = normalize_entity_token(&edge.matched_mention);
     if !mention_norm.is_empty() {
-        resolved_closure_mentions.insert(
-            ((edge.source_book.clone(), edge.source_uid), mention_norm),
-            target_key.clone(),
-        );
+        let mention_key = ((edge.source_book.clone(), edge.source_uid), mention_norm);
+        let prev = resolved_closure_mentions.insert(mention_key.clone(), target_key.clone());
+        if let Some(undo) = undo_log {
+            undo.ops
+                .push(ConditionalExpansionUndoOp::RestoreResolvedMention {
+                    key: mention_key,
+                    prev,
+                });
+        }
     }
 }
 
@@ -1544,6 +1753,7 @@ struct ClosureAdmissionContext<'a> {
     next_frontier_units: &'a mut Vec<UnitKey>,
     admitted_unit_ids: Option<&'a mut Vec<String>>,
     new_uncertain_hints_out: Option<&'a mut Vec<UncertainDependencyHint>>,
+    undo_log: Option<&'a mut ConditionalExpansionUndoLog>,
 }
 
 fn record_uncertain_hint(
@@ -1552,6 +1762,7 @@ fn record_uncertain_hint(
     seen_uncertain: &mut HashSet<UncertainDedupKey>,
     state: &mut IndexedRetrievalState,
     new_hints_out: &mut Option<&mut Vec<UncertainDependencyHint>>,
+    undo_log: Option<&mut ConditionalExpansionUndoLog>,
 ) {
     let before_len = state.uncertain_dependency_hints.len();
     push_uncertain_hint_unique(
@@ -1560,11 +1771,15 @@ fn record_uncertain_hint(
         seen_uncertain,
         &mut state.uncertain_dependency_hints,
     );
-    if state.uncertain_dependency_hints.len() > before_len
-        && let Some(out) = new_hints_out.as_mut()
-        && let Some(added) = state.uncertain_dependency_hints.last()
-    {
-        out.push(added.clone());
+    if state.uncertain_dependency_hints.len() > before_len {
+        if let Some(undo) = undo_log {
+            undo.ops.push(ConditionalExpansionUndoOp::PopUncertainHint);
+        }
+        if let Some(out) = new_hints_out.as_mut()
+            && let Some(added) = state.uncertain_dependency_hints.last()
+        {
+            out.push(added.clone());
+        }
     }
 }
 
@@ -1702,6 +1917,9 @@ fn admit_closure_target_edge(
                 .get(&target_key)
                 .is_some_and(|units| !units.is_empty())
         {
+            if let Some(undo) = ctx.undo_log.as_deref_mut() {
+                undo.record_closure_truncated(state);
+            }
             state.closure_truncated = true;
             record_uncertain_hint(
                 edge,
@@ -1709,6 +1927,7 @@ fn admit_closure_target_edge(
                 ctx.seen_uncertain,
                 state,
                 &mut ctx.new_uncertain_hints_out,
+                ctx.undo_log.as_deref_mut(),
             );
         }
         return false;
@@ -1773,6 +1992,7 @@ fn admit_closure_target_edge(
             ctx.seen_uncertain,
             state,
             &mut ctx.new_uncertain_hints_out,
+            ctx.undo_log.as_deref_mut(),
         );
         ctx.blocked_entries.insert(target_key);
         return false;
@@ -1789,7 +2009,12 @@ fn admit_closure_target_edge(
         );
         if ctx.visited_units.contains(&target_unit_key) {
             if ctx.slate_unit_ids.contains(&edge.target_unit_id) {
-                record_resolved_mention(&edge, &target_key, &mut state.resolved_closure_mentions);
+                record_resolved_mention(
+                    &edge,
+                    &target_key,
+                    &mut state.resolved_closure_mentions,
+                    ctx.undo_log.as_deref_mut(),
+                );
             }
             return false;
         }
@@ -1809,6 +2034,7 @@ fn admit_closure_target_edge(
                 ctx.seen_uncertain,
                 state,
                 &mut ctx.new_uncertain_hints_out,
+                ctx.undo_log.as_deref_mut(),
             );
             ctx.visited_units.insert(target_unit_key);
             return false;
@@ -1890,6 +2116,7 @@ fn admit_closure_target_edge(
             ctx.seen_uncertain,
             state,
             &mut ctx.new_uncertain_hints_out,
+            ctx.undo_log.as_deref_mut(),
         );
         if precise_unit_target {
             ctx.visited_units
@@ -1903,12 +2130,30 @@ fn admit_closure_target_edge(
     for eval in admissible_evals {
         let unit_id = eval.unit.unit_id.clone();
         let entry_total_tokens = eval.entry_total_tokens;
-        state.candidates_by_id.insert(unit_id.clone(), eval.clone());
-        let entry_unit_ids = state
+        let prev_cand = state.candidates_by_id.insert(unit_id.clone(), eval.clone());
+        if let Some(undo) = ctx.undo_log.as_deref_mut() {
+            undo.ops
+                .push(ConditionalExpansionUndoOp::RestoreCandidateById {
+                    unit_id: unit_id.clone(),
+                    prev: prev_cand,
+                });
+        }
+        let needs_unit_id_insert = state
             .unit_ids_by_entry
-            .entry(target_key.clone())
-            .or_default();
-        if !entry_unit_ids.contains(&unit_id) {
+            .get(&target_key)
+            .is_none_or(|ids| !ids.contains(&unit_id));
+        if needs_unit_id_insert {
+            if let Some(undo) = ctx.undo_log.as_deref_mut() {
+                undo.ops
+                    .push(ConditionalExpansionUndoOp::RestoreUnitIdsByEntry {
+                        key: target_key.clone(),
+                        prev: state.unit_ids_by_entry.get(&target_key).cloned(),
+                    });
+            }
+            let entry_unit_ids = state
+                .unit_ids_by_entry
+                .entry(target_key.clone())
+                .or_default();
             entry_unit_ids.push(unit_id.clone());
             let cands = &state.candidates_by_id;
             entry_unit_ids.sort_by(|a, b| {
@@ -1917,23 +2162,41 @@ fn admit_closure_target_edge(
                 a_start.cmp(&b_start).then_with(|| a.cmp(b))
             });
         }
-        state
-            .entry_total_tokens_by_key
-            .entry(target_key.clone())
-            .and_modify(|tot| *tot = (*tot).max(entry_total_tokens))
-            .or_insert(entry_total_tokens);
+        let prev_total_tokens = state.entry_total_tokens_by_key.get(&target_key).copied();
+        if prev_total_tokens.is_none_or(|prev| entry_total_tokens > prev) {
+            if let Some(undo) = ctx.undo_log.as_deref_mut() {
+                undo.ops
+                    .push(ConditionalExpansionUndoOp::RestoreEntryTotalTokens {
+                        key: target_key.clone(),
+                        prev: prev_total_tokens,
+                    });
+            }
+            state
+                .entry_total_tokens_by_key
+                .insert(target_key.clone(), entry_total_tokens);
+        }
 
         if ctx.slate_unit_ids.insert(unit_id.clone()) {
             *ctx.current_slate_tokens = ctx
                 .current_slate_tokens
                 .saturating_add(eval.unit.token_count);
+            if let Some(undo) = ctx.undo_log.as_deref_mut() {
+                undo.ops.push(ConditionalExpansionUndoOp::PopSlate);
+            }
             state.candidate_slate.push(eval);
-        } else if let Some(slot) = state
+        } else if let Some((idx, slot)) = state
             .candidate_slate
             .iter_mut()
-            .find(|c| c.unit.unit_id == unit_id)
+            .enumerate()
+            .find(|(_, c)| c.unit.unit_id == unit_id)
         {
-            *slot = eval;
+            let prev_slot = std::mem::replace(slot, eval);
+            if let Some(undo) = ctx.undo_log.as_deref_mut() {
+                undo.ops.push(ConditionalExpansionUndoOp::RestoreSlateSlot {
+                    idx,
+                    prev: prev_slot,
+                });
+            }
         }
         if let Some(admitted_out) = ctx.admitted_unit_ids.as_mut()
             && !admitted_out.contains(&unit_id)
@@ -1961,9 +2224,21 @@ fn admit_closure_target_edge(
             .entry(group)
             .or_insert_with(|| target_key.clone());
     }
-    record_resolved_mention(&edge, &target_key, &mut state.resolved_closure_mentions);
+    record_resolved_mention(
+        &edge,
+        &target_key,
+        &mut state.resolved_closure_mentions,
+        ctx.undo_log.as_deref_mut(),
+    );
     ctx.slate_entry_keys.insert(target_key.clone());
-    state.closure_added_entries.insert(target_key);
+    if state.closure_added_entries.insert(target_key.clone())
+        && let Some(undo) = ctx.undo_log.as_deref_mut()
+    {
+        undo.ops
+            .push(ConditionalExpansionUndoOp::RemoveClosureAddedEntry(
+                target_key,
+            ));
+    }
     true
 }
 
@@ -2246,6 +2521,7 @@ pub(super) async fn expand_local_dependency_closure(
                         &mut seen_suppressed,
                         &mut suppressed_diag_count,
                         state,
+                        None,
                         trace,
                     );
                     continue;
@@ -2264,6 +2540,7 @@ pub(super) async fn expand_local_dependency_closure(
                             &edge,
                             &target_key,
                             &mut state.resolved_closure_mentions,
+                            None,
                         );
                     }
                     continue;
@@ -2428,6 +2705,7 @@ pub(super) async fn expand_local_dependency_closure(
                     next_frontier_units: &mut next_frontier_units,
                     admitted_unit_ids: None,
                     new_uncertain_hints_out: None,
+                    undo_log: None,
                 };
                 for edge in high_conf_edges {
                     if admit_closure_target_edge(
@@ -2568,7 +2846,35 @@ pub(super) async fn expand_approved_conditional_edges(
     book_scope_by_name: &HashMap<String, WorldBookScope>,
     query_signals: &QuerySignals,
     budget: usize,
+    has_runtime_agent: bool,
+    trace: &mut WorldCompilerTurnTrace,
+) -> Result<(Vec<String>, Vec<UncertainDependencyHint>), ApplicationError> {
+    expand_approved_conditional_edges_with_undo(
+        service,
+        req,
+        approved_edges,
+        state,
+        book_scope_by_name,
+        query_signals,
+        budget,
+        has_runtime_agent,
+        None,
+        trace,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn expand_approved_conditional_edges_with_undo(
+    service: &WorldCompilerService,
+    req: &PlannedWorldContextRequest,
+    approved_edges: &[CompiledDependencyEdge],
+    state: &mut IndexedRetrievalState,
+    book_scope_by_name: &HashMap<String, WorldBookScope>,
+    query_signals: &QuerySignals,
+    budget: usize,
     _has_runtime_agent: bool,
+    mut undo_log: Option<&mut ConditionalExpansionUndoLog>,
     trace: &mut WorldCompilerTurnTrace,
 ) -> Result<(Vec<String>, Vec<UncertainDependencyHint>), ApplicationError> {
     if approved_edges.is_empty() || budget == 0 {
@@ -2709,6 +3015,7 @@ pub(super) async fn expand_approved_conditional_edges(
             next_frontier_units: &mut frontier_units,
             admitted_unit_ids: Some(&mut newly_admitted_unit_ids),
             new_uncertain_hints_out: Some(&mut new_uncertain_hints),
+            undo_log: undo_log.as_deref_mut(),
         };
         for edge in valid_approved {
             if admit_closure_target_edge(
@@ -2758,6 +3065,9 @@ pub(super) async fn expand_approved_conditional_edges(
                 Ok(batch) => batch,
                 Err(err) => {
                     let safe_err = sanitize_error_for_log(&err);
+                    if let Some(undo) = undo_log.as_deref_mut() {
+                        undo.record_closure_truncated(state);
+                    }
                     state.closure_truncated = true;
                     trace.diagnostics.push(format!(
                         "planner approved_closure_list_dependencies_error: {safe_err}"
@@ -2786,6 +3096,7 @@ pub(super) async fn expand_approved_conditional_edges(
                         &mut seen_suppressed,
                         &mut suppressed_diag_count,
                         state,
+                        undo_log.as_deref_mut(),
                         trace,
                     );
                     continue;
@@ -2804,6 +3115,7 @@ pub(super) async fn expand_approved_conditional_edges(
                             &edge,
                             &target_key,
                             &mut state.resolved_closure_mentions,
+                            undo_log.as_deref_mut(),
                         );
                     }
                     continue;
@@ -2865,7 +3177,14 @@ pub(super) async fn expand_approved_conditional_edges(
                 }
                 let reason = uncertain_edge_reason(&edge);
                 let mut hints_out_opt = Some(&mut new_uncertain_hints);
-                record_uncertain_hint(edge, reason, &mut seen_uncertain, state, &mut hints_out_opt);
+                record_uncertain_hint(
+                    edge,
+                    reason,
+                    &mut seen_uncertain,
+                    state,
+                    &mut hints_out_opt,
+                    undo_log.as_deref_mut(),
+                );
             }
 
             if !high_conf_edges.is_empty() {
@@ -2885,6 +3204,7 @@ pub(super) async fn expand_approved_conditional_edges(
                     next_frontier_units: &mut next_frontier_units,
                     admitted_unit_ids: Some(&mut newly_admitted_unit_ids),
                     new_uncertain_hints_out: Some(&mut new_uncertain_hints),
+                    undo_log: undo_log.as_deref_mut(),
                 };
                 for edge in high_conf_edges {
                     if admit_closure_target_edge(
@@ -2911,6 +3231,9 @@ pub(super) async fn expand_approved_conditional_edges(
             }
             if current_limit >= CLOSURE_HOP_MAX_SCAN_LIMIT {
                 if !state.closure_truncated {
+                    if let Some(undo) = undo_log.as_deref_mut() {
+                        undo.record_closure_truncated(state);
+                    }
                     state.closure_truncated = true;
                     trace
                         .diagnostics

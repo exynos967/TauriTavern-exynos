@@ -142,6 +142,10 @@ const MIN_AGENT_TIMEOUT_MS: u64 = 2_000;
 const MAX_AGENT_TIMEOUT_MS: u64 = 60_000;
 const AGENT_FINISH_RESERVE_TOKENS: usize = 2_000;
 const AGENT_FINISH_RESERVE_TIMEOUT_MS: u64 = 3_000;
+const AGENT_STEP_LATENCY_SAFETY_PAD_MS: u64 = 500;
+const AGENT_TOOL_FINISH_RESERVE_PAD_MS: u64 = 750;
+const MIN_SAFE_TOOL_SLICE_MS: u64 = 1_500;
+const MIN_FINISH_CONVERGE_RESERVE_MS: u64 = 2_500;
 const DYNAMIC_EJS_AGENT_PLACEHOLDER: &str = "[动态 EJS 模板：运行时按当前状态求值]";
 const FINAL_STEP_USER_CUE: &str = "\n[FINAL STEP] 这是最后一步，必须输出 action: \"finish\"。related_sources 提交所有相关来源，need_verbatim_spans 提交需回源项；有 #序号 用整数，无序号用完整 unit_id。禁止再次 tool_call。";
 
@@ -2277,6 +2281,8 @@ struct ToolApprovedEdgeExpansion {
     edge: CompiledDependencyEdge,
     admitted_unit_ids: Vec<String>,
     newly_inserted_slate_ids: Vec<String>,
+    added_closure_entries: Vec<EntryKey>,
+    overwritten_pre_expansion_candidates: HashMap<String, CandidateEval>,
 }
 
 fn record_agent_cache_usage_diagnostic(
@@ -2863,6 +2869,7 @@ async fn run_adaptive_retrieval_agent_inner(
     let mut prev_step_prompt_tokens = 0usize;
     let mut prev_step_raw_est_input = 0usize;
     let mut prev_followup_len = 0usize;
+    let mut max_observed_llm_ms = 0u64;
 
     for step in 1..=max_steps {
         if Instant::now() >= deadline {
@@ -2973,8 +2980,13 @@ async fn run_adaptive_retrieval_agent_inner(
         };
         trace.agent_steps_used = trace.agent_steps_used.saturating_add(1);
 
+        let llm_step_start = Instant::now();
         let resp = match tokio::time::timeout_at(deadline, client.complete(llm_req)).await {
-            Ok(Ok(resp)) => resp,
+            Ok(Ok(resp)) => {
+                max_observed_llm_ms =
+                    max_observed_llm_ms.max(llm_step_start.elapsed().as_millis() as u64);
+                resp
+            }
             Ok(Err(err)) => {
                 let safe_err = sanitize_error_for_log(&err);
                 trace.diagnostics.push(format!(
@@ -3421,8 +3433,10 @@ async fn run_adaptive_retrieval_agent_inner(
                 let mut step_pending_shown = Vec::<PendingShownRow>::new();
                 let mut step_presented_units = Vec::<PresentedUnitRef>::new();
                 let mut read_ids = HashSet::new();
+                let mut tool_budget_converged = false;
 
                 if !approve_conditional_edges.is_empty() {
+                    let mut cond_undo = super::closure::ConditionalExpansionUndoLog::begin(trace);
                     let Ok((cond_obs, new_cond_info, cond_pending, cond_presented)) =
                         tokio::time::timeout_at(
                             deadline,
@@ -3440,11 +3454,13 @@ async fn run_adaptive_retrieval_agent_inner(
                                 book_scope_by_name,
                                 query_signals,
                                 budget,
+                                &mut cond_undo,
                                 trace,
                             ),
                         )
                         .await
                     else {
+                        cond_undo.rollback_all(state, trace);
                         trace.agent_budget_capped = true;
                         trace.agent_skip_reason = Some("agent_timeout".to_string());
                         trace.diagnostics.push(format!(
@@ -3476,108 +3492,226 @@ async fn run_adaptive_retrieval_agent_inner(
                     }
                 }
 
-                if !read_unit_context.is_empty() {
-                    for cand in &chapters {
-                        let id = &cand.unit.unit_id;
-                        if read_unit_context.contains(id)
-                            && !state.candidates_by_id.contains_key(id)
-                        {
-                            register_unit_in_state(state, cand.clone(), false);
+                if !read_unit_context.is_empty() || !search_units.is_empty() {
+                    if !read_unit_context.is_empty() {
+                        for cand in &chapters {
+                            let id = &cand.unit.unit_id;
+                            if read_unit_context.contains(id)
+                                && !state.candidates_by_id.contains_key(id)
+                            {
+                                register_unit_in_state(state, cand.clone(), false);
+                            }
                         }
                     }
-                    let Ok((read_obs, new_reads, read_presented)) = tokio::time::timeout_at(
-                        deadline,
-                        execute_agent_read_unit_context(
-                            service,
-                            req,
+
+                    let read_plan = if !read_unit_context.is_empty() {
+                        Some(prepare_agent_read_unit_context(
                             &read_unit_context,
-                            observation_budget.saturating_sub(estimate_tokens_fast(&step_obs)),
                             state,
-                            query_signals,
-                            &mut loaded_entries_cache,
-                            &mut siblings_loaded_entries,
-                            &mut already_read_units,
+                            &loaded_entries_cache,
+                            &siblings_loaded_entries,
+                            &already_read_units,
                             trace,
-                        ),
-                    )
-                    .await
-                    else {
-                        trace.agent_budget_capped = true;
-                        trace.agent_skip_reason = Some("agent_timeout".to_string());
-                        trace.diagnostics.push(format!(
-                            "planner agent_tool_timeout (step={step}/{max_steps}, budget_ms={}); fell back to local planner",
-                            timeout_budget.as_millis()
-                        ));
-                        rollback_speculative_tool_expansions_on_fallback(
-                            &tool_approved_expansions,
-                            &pre_agent_independent_unit_ids,
-                            state,
-                        );
-                        return None;
+                        ))
+                    } else {
+                        None
                     };
-                    total_new_info = total_new_info.saturating_add(new_reads);
-                    if !read_obs.is_empty() {
-                        let base_chars = step_obs.chars().count();
-                        for mut presented in read_presented {
-                            read_ids.insert(presented.unit_id.clone());
-                            presented.end_char_exclusive =
-                                base_chars.saturating_add(presented.end_char_exclusive);
-                            step_presented_units.push(presented);
-                        }
-                        step_obs.push_str(&read_obs);
-                    }
-                }
-
-                if !search_units.is_empty() {
-                    let Ok((search_obs, new_discoveries, search_pending, search_presented)) =
-                        tokio::time::timeout_at(
-                            deadline,
-                            execute_agent_search_units(
-                                service,
-                                req,
-                                &search_units,
-                                book_names,
-                                book_scope_by_name,
-                                state,
-                                query_signals,
-                                &mut already_searched_queries,
-                                &shown_candidates,
-                                trace,
-                            ),
+                    let fresh_queries = if !search_units.is_empty() {
+                        prepare_agent_search_queries(
+                            &search_units,
+                            &already_searched_queries,
+                            trace,
                         )
-                        .await
-                    else {
-                        trace.agent_budget_capped = true;
-                        trace.agent_skip_reason = Some("agent_timeout".to_string());
-                        trace.diagnostics.push(format!(
-                            "planner agent_tool_timeout (step={step}/{max_steps}, budget_ms={}); fell back to local planner",
-                            timeout_budget.as_millis()
-                        ));
-                        rollback_speculative_tool_expansions_on_fallback(
-                            &tool_approved_expansions,
-                            &pre_agent_independent_unit_ids,
-                            state,
-                        );
-                        return None;
+                    } else {
+                        Vec::new()
                     };
-                    total_new_info = total_new_info.saturating_add(new_discoveries);
-                    if !search_obs.is_empty() {
-                        let base_chars = step_obs.chars().count();
-                        for mut pending in search_pending {
-                            pending.end_char_exclusive =
-                                base_chars.saturating_add(pending.end_char_exclusive);
-                            step_pending_shown.push(pending);
+
+                    let (tool_deadline, can_gracefully_converge_tool) = compute_step_tool_deadline(
+                        Instant::now(),
+                        deadline,
+                        timeout_budget,
+                        max_observed_llm_ms,
+                    );
+
+                    let mut search_diags = Vec::<String>::new();
+                    let io_result = tokio::time::timeout_at(tool_deadline, async {
+                        let read_fut = async {
+                            match read_plan.as_ref() {
+                                Some(plan) if !plan.validated_units.is_empty() => Some(
+                                    fetch_agent_read_unit_context_io(
+                                        service,
+                                        &plan.keys_to_fetch,
+                                        &plan.sibling_fetch_keys,
+                                    )
+                                    .await,
+                                ),
+                                _ => None,
+                            }
+                        };
+                        let search_fut = async {
+                            if fresh_queries.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    search_hybrid_units_for_agent(
+                                        service,
+                                        &fresh_queries,
+                                        book_names,
+                                        book_scope_by_name,
+                                        state,
+                                        req.local_embedding_model,
+                                        req.vector_top_k,
+                                        req.vector_min_score,
+                                        AGENT_SEARCH_PER_QUERY_LIMIT,
+                                        &mut search_diags,
+                                    )
+                                    .await,
+                                )
+                            }
+                        };
+                        tokio::join!(read_fut, search_fut)
+                    })
+                    .await;
+
+                    match io_result {
+                        Ok((read_io_opt, search_hits_opt)) => {
+                            if let (Some(plan), Some(read_io)) = (read_plan, read_io_opt) {
+                                let (read_obs, new_reads, read_presented) =
+                                    finalize_agent_read_unit_context(
+                                        req,
+                                        plan,
+                                        read_io,
+                                        observation_budget
+                                            .saturating_sub(estimate_tokens_fast(&step_obs)),
+                                        state,
+                                        query_signals,
+                                        &mut loaded_entries_cache,
+                                        &mut siblings_loaded_entries,
+                                        &mut already_read_units,
+                                        trace,
+                                    );
+                                total_new_info = total_new_info.saturating_add(new_reads);
+                                if !read_obs.is_empty() {
+                                    let base_chars = step_obs.chars().count();
+                                    for mut presented in read_presented {
+                                        read_ids.insert(presented.unit_id.clone());
+                                        presented.end_char_exclusive =
+                                            base_chars.saturating_add(presented.end_char_exclusive);
+                                        step_presented_units.push(presented);
+                                    }
+                                    step_obs.push_str(&read_obs);
+                                }
+                            }
+
+                            trace.diagnostics.extend(search_diags);
+
+                            if let Some(raw_hits) = search_hits_opt {
+                                match tokio::time::timeout_at(
+                                    tool_deadline,
+                                    finalize_agent_search_units(
+                                        service,
+                                        &fresh_queries,
+                                        raw_hits,
+                                        book_scope_by_name,
+                                        state,
+                                        query_signals,
+                                        &mut already_searched_queries,
+                                        &shown_candidates,
+                                        trace,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok((
+                                        search_obs,
+                                        new_discoveries,
+                                        search_pending,
+                                        search_presented,
+                                    )) => {
+                                        total_new_info =
+                                            total_new_info.saturating_add(new_discoveries);
+                                        if !search_obs.is_empty() {
+                                            let base_chars = step_obs.chars().count();
+                                            for mut pending in search_pending {
+                                                pending.end_char_exclusive = base_chars
+                                                    .saturating_add(pending.end_char_exclusive);
+                                                step_pending_shown.push(pending);
+                                            }
+                                            for mut presented in search_presented {
+                                                presented.end_char_exclusive = base_chars
+                                                    .saturating_add(presented.end_char_exclusive);
+                                                step_presented_units.push(presented);
+                                            }
+                                            step_obs.push_str(&search_obs);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if can_gracefully_converge_tool && Instant::now() < deadline
+                                        {
+                                            let remaining_ms = deadline
+                                                .saturating_duration_since(Instant::now())
+                                                .as_millis();
+                                            trace.agent_budget_capped = true;
+                                            force_finish_next = true;
+                                            tool_budget_converged = true;
+                                            trace.diagnostics.push(format!(
+                                                "planner agent_tool_budget_converge (step={step}/{max_steps}, remaining_ms={remaining_ms}, observed_llm_ms={max_observed_llm_ms})"
+                                            ));
+                                            step_obs.push_str(
+                                                "NOTE: 本步部分工具因剩余时间预算不足已中止，请直接基于已有信息输出最终 finish 计划。\n",
+                                            );
+                                        } else {
+                                            trace.agent_budget_capped = true;
+                                            trace.agent_skip_reason =
+                                                Some("agent_timeout".to_string());
+                                            trace.diagnostics.push(format!(
+                                                "planner agent_tool_timeout (step={step}/{max_steps}, budget_ms={}); fell back to local planner",
+                                                timeout_budget.as_millis()
+                                            ));
+                                            rollback_speculative_tool_expansions_on_fallback(
+                                                &tool_approved_expansions,
+                                                &pre_agent_independent_unit_ids,
+                                                state,
+                                            );
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        for mut presented in search_presented {
-                            presented.end_char_exclusive =
-                                base_chars.saturating_add(presented.end_char_exclusive);
-                            step_presented_units.push(presented);
+                        Err(_) => {
+                            if can_gracefully_converge_tool && Instant::now() < deadline {
+                                let remaining_ms = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_millis();
+                                trace.agent_budget_capped = true;
+                                force_finish_next = true;
+                                tool_budget_converged = true;
+                                trace.diagnostics.push(format!(
+                                    "planner agent_tool_budget_converge (step={step}/{max_steps}, remaining_ms={remaining_ms}, observed_llm_ms={max_observed_llm_ms})"
+                                ));
+                                step_obs.push_str(
+                                    "NOTE: 本步工具因剩余时间预算不足已中止，请直接基于已有信息输出最终 finish 计划。\n",
+                                );
+                            } else {
+                                trace.agent_budget_capped = true;
+                                trace.agent_skip_reason = Some("agent_timeout".to_string());
+                                trace.diagnostics.push(format!(
+                                    "planner agent_tool_timeout (step={step}/{max_steps}, budget_ms={}); fell back to local planner",
+                                    timeout_budget.as_millis()
+                                ));
+                                rollback_speculative_tool_expansions_on_fallback(
+                                    &tool_approved_expansions,
+                                    &pre_agent_independent_unit_ids,
+                                    state,
+                                );
+                                return None;
+                            }
                         }
-                        step_obs.push_str(&search_obs);
                     }
                 }
 
-                if total_new_info == 0 {
+                if total_new_info == 0 && !tool_budget_converged {
                     step_obs.push_str(
                         "NOTE: 本步只读工具未发现更多新信息，请直接输出最终 finish 计划。\n",
                     );
@@ -3586,8 +3720,12 @@ async fn run_adaptive_retrieval_agent_inner(
 
                 let next_step = step + 1;
                 let remaining_time = deadline.saturating_duration_since(Instant::now());
-                let finish_reserve_timeout =
-                    Duration::from_millis(AGENT_FINISH_RESERVE_TIMEOUT_MS).min(timeout_budget / 2);
+                let finish_reserve_timeout = compute_dynamic_finish_reserve_timeout(
+                    timeout_budget,
+                    max_observed_llm_ms,
+                    next_step,
+                    max_steps,
+                );
                 let est_next_input_floor = est_input
                     .max(prev_step_prompt_tokens)
                     .saturating_add(estimate_tokens_fast(&step_obs))
@@ -3604,7 +3742,7 @@ async fn run_adaptive_retrieval_agent_inner(
                     if next_step < max_steps && !force_finish_next {
                         trace.agent_budget_capped = true;
                         trace.diagnostics.push(format!(
-                            "planner agent_budget_early_converge (after_step={step}/{max_steps}, remaining_tokens={remaining_tokens}, remaining_ms={})",
+                            "planner agent_budget_early_converge (after_step={step}/{max_steps}, remaining_tokens={remaining_tokens}, remaining_ms={}, observed_llm_ms={max_observed_llm_ms})",
                             remaining_time.as_millis()
                         ));
                     }
@@ -3798,7 +3936,22 @@ fn rollback_speculative_tool_expansions_on_fallback(
         return;
     }
     let mut to_remove = HashSet::<String>::new();
-    for exp in expansions {
+    for exp in expansions.iter().rev() {
+        for (uid, prev_cand) in &exp.overwritten_pre_expansion_candidates {
+            state
+                .candidates_by_id
+                .insert(uid.clone(), prev_cand.clone());
+            if let Some(slot) = state
+                .candidate_slate
+                .iter_mut()
+                .find(|c| c.unit.unit_id == *uid)
+            {
+                *slot = prev_cand.clone();
+            }
+        }
+        for key in &exp.added_closure_entries {
+            state.closure_added_entries.remove(key);
+        }
         for uid in &exp.newly_inserted_slate_ids {
             if !pre_agent_independent_unit_ids.contains(uid) {
                 to_remove.insert(uid.clone());
@@ -3932,6 +4085,10 @@ fn reconcile_tool_approved_expansions_on_finish(
         .filter(|uid| !pre_agent_independent_unit_ids.contains(*uid))
         .cloned()
         .collect();
+    let speculative_closure_entries: HashSet<EntryKey> = expansions
+        .iter()
+        .flat_map(|exp| exp.added_closure_entries.iter().cloned())
+        .collect();
 
     // Detect explicit final `finish` vetoes (`unsatisfied` / `unknown`) over tentative Step 1..k
     // `tool_call.approve_conditional_edges` approvals.
@@ -3947,8 +4104,13 @@ fn reconcile_tool_approved_expansions_on_finish(
 
     // Fixed-point authorization so nested conditional chains (`E1 -> E2`) authorize iff their
     // originating root source is authorized AND neither the edge nor its parent was vetoed.
+    // Targets already present in `candidate_slate` via `search_units` still require an
+    // authorized activation path (either a non-vetoed parent tool expansion or a separate
+    // authorized `finish` satisfied parent edge) before they can authorize downstream chains.
     let mut authorized_indices = vec![false; expansions.len()];
     let mut authorized_expanded_units = HashSet::<String>::new();
+    let mut authorized_finish_parent_entries = HashSet::<EntryKey>::new();
+    let tool_edge_ids: HashSet<&str> = expansions.iter().map(|e| e.edge_id.as_str()).collect();
     loop {
         let mut changed = false;
         for (idx, exp) in expansions.iter().enumerate() {
@@ -3957,9 +4119,12 @@ fn reconcile_tool_approved_expansions_on_finish(
             }
             let src_unit_id = resolve_presented_source_candidate(&exp.edge, state)
                 .map(|c| c.unit.unit_id.clone());
-            let src_is_speculative = src_unit_id
-                .as_deref()
-                .is_some_and(|id| speculative_added_all.contains(id));
+            let src_entry_key = (exp.edge.source_book.clone(), exp.edge.source_uid);
+            let src_is_speculative = src_unit_id.as_deref().is_some_and(|id| {
+                !pre_agent_independent_unit_ids.contains(id)
+                    && (speculative_added_all.contains(id)
+                        || speculative_closure_entries.contains(&src_entry_key))
+            });
             if src_is_speculative
                 && !src_unit_id
                     .as_deref()
@@ -3980,6 +4145,60 @@ fn reconcile_tool_approved_expansions_on_finish(
                     }
                 }
                 changed = true;
+            }
+        }
+        // Preserve multi-path OR authorization when a separate non-vetoed `finish` satisfied
+        // parent edge independently activates an intermediate target already present in state.
+        for (edge_id, dec) in &finish_batch_decisions {
+            if dec.conflicted
+                || dec.status != ConditionalEdgeStatus::Satisfied
+                || tool_edge_ids.contains(edge_id.as_str())
+            {
+                continue;
+            }
+            let src_unit_id = resolve_presented_source_candidate(&dec.edge, state)
+                .map(|c| c.unit.unit_id.clone());
+            let src_entry_key = (dec.edge.source_book.clone(), dec.edge.source_uid);
+            let src_is_speculative = src_unit_id.as_deref().is_some_and(|id| {
+                !pre_agent_independent_unit_ids.contains(id)
+                    && (speculative_added_all.contains(id)
+                        || speculative_closure_entries.contains(&src_entry_key))
+            });
+            if src_is_speculative
+                && !src_unit_id
+                    .as_deref()
+                    .is_some_and(|id| authorized_expanded_units.contains(id))
+            {
+                continue;
+            }
+            if !is_conditional_edge_source_authorized_for_finish(
+                &dec.edge,
+                plan,
+                state,
+                &authorized_expanded_units,
+            ) {
+                continue;
+            }
+            let target_key = (dec.edge.target_book.clone(), dec.edge.target_uid);
+            if authorized_finish_parent_entries.insert(target_key.clone()) {
+                changed = true;
+            }
+            if !dec.edge.target_unit_id.is_empty() {
+                if !plan
+                    .reconstructor_rejected_ids
+                    .contains(&dec.edge.target_unit_id)
+                    && authorized_expanded_units.insert(dec.edge.target_unit_id.clone())
+                {
+                    changed = true;
+                }
+            } else if let Some(unit_ids) = state.unit_ids_by_entry.get(&target_key) {
+                for uid in unit_ids {
+                    if !plan.reconstructor_rejected_ids.contains(uid)
+                        && authorized_expanded_units.insert(uid.clone())
+                    {
+                        changed = true;
+                    }
+                }
             }
         }
         if !changed {
@@ -4047,6 +4266,51 @@ fn reconcile_tool_approved_expansions_on_finish(
                 && !authorized_expanded_units.contains(uid)
             {
                 revoked_unit_ids.insert(uid.clone());
+            }
+        }
+    }
+
+    let mut authorized_closure_entries = authorized_finish_parent_entries;
+    for (idx, exp) in expansions.iter().enumerate() {
+        if !authorized_indices[idx] {
+            continue;
+        }
+        authorized_closure_entries.extend(exp.added_closure_entries.iter().cloned());
+        authorized_closure_entries.insert((exp.edge.target_book.clone(), exp.edge.target_uid));
+        for uid in &exp.admitted_unit_ids {
+            if let Some(cand) = state.candidates_by_id.get(uid) {
+                authorized_closure_entries.insert((cand.unit.book_name.clone(), cand.unit.uid));
+            }
+        }
+    }
+
+    // Undo speculative conditional promotion & `closure_added_entries` for revoked edges even
+    // when the target was already present in `candidate_slate` (e.g. discovered by earlier
+    // `search_units`), restoring pre-expansion evidence while revoking unconfirmed activation.
+    for (idx, exp) in expansions.iter().enumerate().rev() {
+        if authorized_indices[idx] {
+            continue;
+        }
+        for (uid, prev_cand) in &exp.overwritten_pre_expansion_candidates {
+            if authorized_expanded_units.contains(uid) || revoked_unit_ids.contains(uid) {
+                continue;
+            }
+            state
+                .candidates_by_id
+                .insert(uid.clone(), prev_cand.clone());
+            if let Some(slot) = state
+                .candidate_slate
+                .iter_mut()
+                .find(|c| c.unit.unit_id == *uid)
+            {
+                *slot = prev_cand.clone();
+            }
+        }
+        for key in &exp.added_closure_entries {
+            if !authorized_closure_entries.contains(key) {
+                state.closure_added_entries.remove(key);
+                plan.conditional_access
+                    .insert(key.clone(), ConditionalAccess::Blocked);
             }
         }
     }
@@ -4206,6 +4470,7 @@ async fn execute_agent_approve_conditional_edges(
     book_scope_by_name: &HashMap<String, WorldBookScope>,
     query_signals: &QuerySignals,
     budget: usize,
+    undo_log: &mut super::closure::ConditionalExpansionUndoLog,
     trace: &mut WorldCompilerTurnTrace,
 ) -> (String, usize, Vec<PendingShownRow>, Vec<PresentedUnitRef>) {
     trace.agent_tool_calls = trace.agent_tool_calls.saturating_add(1);
@@ -4260,13 +4525,14 @@ async fn execute_agent_approve_conditional_edges(
     let mut admitted_via_edge = HashMap::<String, String>::new();
 
     for (edge_id, edge) in approved_pairs {
+        let edge_checkpoint = undo_log.checkpoint();
         let slate_before: HashSet<String> = state
             .candidate_slate
             .iter()
             .map(|c| c.unit.unit_id.clone())
             .collect();
         let (admitted_unit_ids, new_uncertain_hints) =
-            match super::closure::expand_approved_conditional_edges(
+            match super::closure::expand_approved_conditional_edges_with_undo(
                 service,
                 req,
                 std::slice::from_ref(&edge),
@@ -4275,12 +4541,20 @@ async fn execute_agent_approve_conditional_edges(
                 query_signals,
                 budget,
                 true,
+                Some(undo_log),
                 trace,
             )
             .await
             {
                 Ok(res) => res,
                 Err(err) => {
+                    undo_log.rollback_to(edge_checkpoint, state);
+                    edge_decisions_state.remove(&edge_id);
+                    expanded_edge_ids.remove(&edge_id);
+                    trace.conditional_edges_evaluated =
+                        trace.conditional_edges_evaluated.saturating_sub(1);
+                    trace.conditional_edges_satisfied =
+                        trace.conditional_edges_satisfied.saturating_sub(1);
                     trace.diagnostics.push(format!(
                         "planner agent_approve_conditional_edges_error: {}",
                         sanitize_error_for_log(&err)
@@ -4288,6 +4562,8 @@ async fn execute_agent_approve_conditional_edges(
                     continue;
                 }
             };
+        let (added_closure_entries, overwritten_pre_expansion_candidates) =
+            undo_log.extract_delta_since(edge_checkpoint);
         let newly_inserted_slate_ids: Vec<String> = state
             .candidate_slate
             .iter()
@@ -4309,6 +4585,8 @@ async fn execute_agent_approve_conditional_edges(
             edge,
             admitted_unit_ids,
             newly_inserted_slate_ids,
+            added_closure_entries,
+            overwritten_pre_expansion_candidates,
         });
     }
 
@@ -4887,40 +5165,104 @@ fn admit_visible_read_units(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_agent_read_unit_context(
-    service: &WorldCompilerService,
-    req: &PlannedWorldContextRequest,
+struct PreparedReadUnitContext {
+    /// `(unit_id, entry_key, siblings_only)` — `siblings_only` is true when the unit's body
+    /// was already delivered in an earlier step but its sibling directory failed to load.
+    validated_units: Vec<(String, EntryKey, bool)>,
+    keys_to_fetch: Vec<EntryKey>,
+    sibling_fetch_keys: Vec<EntryKey>,
+}
+
+struct FetchedReadUnitContextIo {
+    entries_res: Option<Result<Vec<WorldEntry>, ApplicationError>>,
+    siblings_res: Option<Result<Vec<CompiledUnit>, ApplicationError>>,
+}
+
+/// Computes the per-step tool sub-deadline and whether a tool timeout can safely converge into a
+/// final `finish` LLM call instead of discarding the entire Agent turn.
+///
+/// Short budgets (such as `2_000ms` hard timeout tests) keep `tool_deadline == deadline` with
+/// `can_gracefully_converge == false` so existing fail-fast timeout semantics remain intact.
+fn compute_step_tool_deadline(
+    now: Instant,
+    deadline: Instant,
+    timeout_budget: Duration,
+    max_observed_llm_ms: u64,
+) -> (Instant, bool) {
+    let remaining = deadline.saturating_duration_since(now);
+    let finish_reserve = Duration::from_millis(
+        max_observed_llm_ms
+            .saturating_add(AGENT_TOOL_FINISH_RESERVE_PAD_MS)
+            .max(MIN_FINISH_CONVERGE_RESERVE_MS),
+    )
+    .min(timeout_budget / 2);
+    let min_required = finish_reserve.saturating_add(Duration::from_millis(MIN_SAFE_TOOL_SLICE_MS));
+    if remaining >= min_required {
+        let tool_slice = remaining.saturating_sub(finish_reserve);
+        (now + tool_slice, true)
+    } else {
+        (deadline, false)
+    }
+}
+
+/// Computes the remaining-time threshold below which the Agent loop switches the next step into
+/// `[FINAL STEP]` early convergence, accounting for observed per-step LLM latency when more than
+/// one step remains.
+fn compute_dynamic_finish_reserve_timeout(
+    timeout_budget: Duration,
+    max_observed_llm_ms: u64,
+    next_step: usize,
+    max_steps: usize,
+) -> Duration {
+    let base_reserve =
+        Duration::from_millis(AGENT_FINISH_RESERVE_TIMEOUT_MS).min(timeout_budget / 2);
+    if next_step < max_steps && max_observed_llm_ms > 0 {
+        let predicted_step = Duration::from_millis(
+            max_observed_llm_ms.saturating_add(AGENT_STEP_LATENCY_SAFETY_PAD_MS),
+        );
+        let two_step_reserve = predicted_step
+            .saturating_mul(2)
+            .min(timeout_budget.saturating_mul(3) / 4);
+        base_reserve.max(two_step_reserve)
+    } else {
+        base_reserve
+    }
+}
+
+fn prepare_agent_read_unit_context(
     requested_unit_ids: &[String],
-    read_budget: usize,
-    state: &mut IndexedRetrievalState,
-    query_signals: &QuerySignals,
-    loaded_entries_cache: &mut HashMap<EntryKey, WorldEntry>,
-    siblings_loaded_entries: &mut HashSet<EntryKey>,
-    already_read_units: &mut HashSet<String>,
+    state: &IndexedRetrievalState,
+    loaded_entries_cache: &HashMap<EntryKey, WorldEntry>,
+    siblings_loaded_entries: &HashSet<EntryKey>,
+    already_read_units: &HashSet<String>,
     trace: &mut WorldCompilerTurnTrace,
-) -> (String, usize, Vec<PresentedUnitRef>) {
+) -> PreparedReadUnitContext {
     trace.agent_tool_calls = trace.agent_tool_calls.saturating_add(1);
 
-    let mut validated_units = Vec::<(String, EntryKey)>::new();
+    let mut validated_units = Vec::<(String, EntryKey, bool)>::new();
     let mut keys_to_fetch = Vec::<EntryKey>::new();
     let mut seen_fetch_keys = HashSet::<EntryKey>::new();
     let mut sibling_fetch_keys = Vec::<EntryKey>::new();
+    let mut seen_sibling_keys = HashSet::<EntryKey>::new();
 
     for unit_id in requested_unit_ids
         .iter()
         .take(MAX_AGENT_READ_UNITS_PER_STEP)
     {
-        if already_read_units.contains(unit_id) {
-            continue;
-        }
+        let already_read_body = already_read_units.contains(unit_id);
         let Some(cand) = state.candidates_by_id.get(unit_id) else {
-            trace.diagnostics.push(format!(
-                "planner agent_read_unknown_unit_blocked: {}",
-                sanitize_text_for_log(unit_id)
-            ));
+            if !already_read_body {
+                trace.diagnostics.push(format!(
+                    "planner agent_read_unknown_unit_blocked: {}",
+                    sanitize_text_for_log(unit_id)
+                ));
+            }
             continue;
         };
         let entry_key = (cand.unit.book_name.clone(), cand.unit.uid);
+        if already_read_body && siblings_loaded_entries.contains(&entry_key) {
+            continue;
+        }
         if state.ineligible_entries.contains(&entry_key) {
             trace.diagnostics.push(format!(
                 "planner agent_read_ineligible_blocked: {}",
@@ -4959,34 +5301,92 @@ async fn execute_agent_read_unit_context(
             continue;
         }
 
-        if !loaded_entries_cache.contains_key(&entry_key)
+        if !already_read_body
+            && !loaded_entries_cache.contains_key(&entry_key)
             && seen_fetch_keys.insert(entry_key.clone())
         {
             keys_to_fetch.push(entry_key.clone());
         }
-        if siblings_loaded_entries.insert(entry_key.clone()) {
+        if !siblings_loaded_entries.contains(&entry_key)
+            && seen_sibling_keys.insert(entry_key.clone())
+        {
             sibling_fetch_keys.push(entry_key.clone());
         }
-        validated_units.push((unit_id.clone(), entry_key));
+        validated_units.push((unit_id.clone(), entry_key, already_read_body));
     }
 
-    if validated_units.is_empty() {
+    PreparedReadUnitContext {
+        validated_units,
+        keys_to_fetch,
+        sibling_fetch_keys,
+    }
+}
+
+async fn fetch_agent_read_unit_context_io(
+    service: &WorldCompilerService,
+    keys_to_fetch: &[EntryKey],
+    sibling_fetch_keys: &[EntryKey],
+) -> FetchedReadUnitContextIo {
+    let (entries_res, siblings_res) = tokio::join!(
+        async {
+            if keys_to_fetch.is_empty() {
+                None
+            } else {
+                Some(
+                    service
+                        .world_info_repository()
+                        .get_entries_by_keys(keys_to_fetch)
+                        .await
+                        .map_err(ApplicationError::from),
+                )
+            }
+        },
+        async {
+            if sibling_fetch_keys.is_empty() {
+                None
+            } else {
+                Some(
+                    service
+                        .world_compiler_repository()
+                        .list_compiled_units_for_entries(sibling_fetch_keys)
+                        .await
+                        .map_err(ApplicationError::from),
+                )
+            }
+        },
+    );
+    FetchedReadUnitContextIo {
+        entries_res,
+        siblings_res,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_agent_read_unit_context(
+    req: &PlannedWorldContextRequest,
+    plan: PreparedReadUnitContext,
+    io: FetchedReadUnitContextIo,
+    read_budget: usize,
+    state: &mut IndexedRetrievalState,
+    query_signals: &QuerySignals,
+    loaded_entries_cache: &mut HashMap<EntryKey, WorldEntry>,
+    siblings_loaded_entries: &mut HashSet<EntryKey>,
+    already_read_units: &mut HashSet<String>,
+    trace: &mut WorldCompilerTurnTrace,
+) -> (String, usize, Vec<PresentedUnitRef>) {
+    if plan.validated_units.is_empty() {
         return (String::new(), 0, Vec::new());
     }
 
-    if !keys_to_fetch.is_empty() {
-        match service
-            .world_info_repository()
-            .get_entries_by_keys(&keys_to_fetch)
-            .await
-        {
+    if let Some(res) = io.entries_res {
+        match res {
             Ok(entries) => {
                 for entry in entries {
                     loaded_entries_cache.insert((entry.book_name.clone(), entry.uid), entry);
                 }
             }
             Err(err) => {
-                let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                let safe_err = sanitize_error_for_log(&err);
                 trace
                     .diagnostics
                     .push(format!("planner agent_read_entries_error: {safe_err}"));
@@ -4996,13 +5396,12 @@ async fn execute_agent_read_unit_context(
 
     // Hydrate unloaded sibling units so multi-unit entries reveal their full table of contents
     // (and admissible siblings become selectable/readable on subsequent steps).
-    if !sibling_fetch_keys.is_empty() {
-        match service
-            .world_compiler_repository()
-            .list_compiled_units_for_entries(&sibling_fetch_keys)
-            .await
-        {
+    if let Some(res) = io.siblings_res {
+        match res {
             Ok(sibling_units) => {
+                for key in plan.sibling_fetch_keys {
+                    siblings_loaded_entries.insert(key);
+                }
                 let mut valid_siblings = Vec::<CompiledUnit>::new();
                 for sib in sibling_units {
                     let entry_key = (sib.book_name.clone(), sib.uid);
@@ -5071,7 +5470,7 @@ async fn execute_agent_read_unit_context(
                 }
             }
             Err(err) => {
-                let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                let safe_err = sanitize_error_for_log(&err);
                 trace
                     .diagnostics
                     .push(format!("planner agent_read_siblings_error: {safe_err}"));
@@ -5079,19 +5478,82 @@ async fn execute_agent_read_unit_context(
         }
     }
 
+    let validated_units = plan.validated_units;
     let mut obs = String::new();
     let mut new_reads = 0usize;
     let mut presented_units = Vec::<PresentedUnitRef>::new();
 
-    let mut listed: HashSet<_> = validated_units.iter().map(|(id, _)| id.clone()).collect();
+    let mut listed: HashSet<_> = validated_units
+        .iter()
+        .map(|(id, _, _)| id.clone())
+        .collect();
     let mut left = validated_units.len();
-    for (unit_id, entry_key) in validated_units {
+    for (unit_id, entry_key, siblings_only) in validated_units {
         // Share the remaining space across requested spans; unused room rolls forward.
         let allowance = read_budget.saturating_sub(estimate_tokens_fast(&obs)) / left;
         left -= 1;
         let Some(cand) = state.candidates_by_id.get(&unit_id) else {
             continue;
         };
+
+        if siblings_only {
+            let header = format!(
+                "READ_UNIT_SIBLINGS {} ({} | {}):\n",
+                unit_id,
+                collapse_whitespace(&cand.unit.book_name),
+                clip_chars(&collapse_whitespace(&cand.unit.title), 48),
+            );
+            let mut spare = allowance.saturating_sub(estimate_tokens_fast(&header));
+            if spare < 2 {
+                continue;
+            }
+            let mut sib_buf = String::new();
+            let mut sib_presented = Vec::<PresentedUnitRef>::new();
+            let header_end = obs.chars().count().saturating_add(header.chars().count());
+            let mut end = header_end;
+            let mut separator = "SIBLINGS: ";
+            for sib_id in state
+                .unit_ids_by_entry
+                .get(&entry_key)
+                .into_iter()
+                .flatten()
+            {
+                if spare == 0 {
+                    break;
+                }
+                if listed.contains(sib_id)
+                    || already_read_units.contains(sib_id)
+                    || !is_agent_visible_sibling_unit(sib_id, &entry_key, state)
+                {
+                    continue;
+                }
+                let title = collapse_whitespace(&state.candidates_by_id[sib_id].unit.title);
+                let row = format!("{separator}{sib_id} ({title})");
+                let cost = estimate_tokens_fast(&row);
+                if cost > spare {
+                    continue;
+                }
+                listed.insert(sib_id.clone());
+                spare -= cost;
+                end += row.chars().count();
+                sib_buf.push_str(&row);
+                separator = ", ";
+                sib_presented.push(PresentedUnitRef {
+                    end_char_exclusive: end,
+                    unit_id: sib_id.clone(),
+                    needs_summary_from_shown: false,
+                });
+            }
+            if !sib_buf.is_empty() {
+                obs.push_str(&header);
+                obs.push_str(&sib_buf);
+                obs.push('\n');
+                presented_units.extend(sib_presented);
+                new_reads += 1;
+            }
+            continue;
+        }
+
         let Some(entry) = loaded_entries_cache.get(&entry_key) else {
             trace.diagnostics.push(format!(
                 "planner agent_read_missing_raw_entry: {}",
@@ -5224,11 +5686,76 @@ async fn execute_agent_read_unit_context(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_agent_search_units(
+#[cfg(test)]
+async fn execute_agent_read_unit_context(
     service: &WorldCompilerService,
     req: &PlannedWorldContextRequest,
+    requested_unit_ids: &[String],
+    read_budget: usize,
+    state: &mut IndexedRetrievalState,
+    query_signals: &QuerySignals,
+    loaded_entries_cache: &mut HashMap<EntryKey, WorldEntry>,
+    siblings_loaded_entries: &mut HashSet<EntryKey>,
+    already_read_units: &mut HashSet<String>,
+    trace: &mut WorldCompilerTurnTrace,
+) -> (String, usize, Vec<PresentedUnitRef>) {
+    let plan = prepare_agent_read_unit_context(
+        requested_unit_ids,
+        state,
+        loaded_entries_cache,
+        siblings_loaded_entries,
+        already_read_units,
+        trace,
+    );
+    if plan.validated_units.is_empty() {
+        return (String::new(), 0, Vec::new());
+    }
+    let io =
+        fetch_agent_read_unit_context_io(service, &plan.keys_to_fetch, &plan.sibling_fetch_keys)
+            .await;
+    finalize_agent_read_unit_context(
+        req,
+        plan,
+        io,
+        read_budget,
+        state,
+        query_signals,
+        loaded_entries_cache,
+        siblings_loaded_entries,
+        already_read_units,
+        trace,
+    )
+}
+
+fn prepare_agent_search_queries(
     queries: &[String],
-    book_names: &[String],
+    already_searched_queries: &HashSet<String>,
+    trace: &mut WorldCompilerTurnTrace,
+) -> Vec<String> {
+    trace.agent_tool_calls = trace.agent_tool_calls.saturating_add(1);
+    let mut seen_in_step = HashSet::<String>::new();
+    queries
+        .iter()
+        .take(MAX_AGENT_SEARCH_QUERIES_PER_STEP)
+        .filter_map(|q| {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let norm = trimmed.to_lowercase();
+            if already_searched_queries.contains(&norm) || !seen_in_step.insert(norm) {
+                return None;
+            }
+            Some(trimmed.to_string())
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_agent_search_units(
+    service: &WorldCompilerService,
+    fresh_queries: &[String],
+    raw_hits: Vec<AgentHybridUnitHit>,
     book_scope_by_name: &HashMap<String, WorldBookScope>,
     state: &mut IndexedRetrievalState,
     query_signals: &QuerySignals,
@@ -5236,32 +5763,6 @@ async fn execute_agent_search_units(
     shown_candidates: &HashMap<String, ShownCandidateInfo>,
     trace: &mut WorldCompilerTurnTrace,
 ) -> (String, usize, Vec<PendingShownRow>, Vec<PresentedUnitRef>) {
-    trace.agent_tool_calls = trace.agent_tool_calls.saturating_add(1);
-
-    let fresh_queries: Vec<String> = queries
-        .iter()
-        .take(MAX_AGENT_SEARCH_QUERIES_PER_STEP)
-        .filter(|q| already_searched_queries.insert(q.to_lowercase()))
-        .cloned()
-        .collect();
-    if fresh_queries.is_empty() {
-        return (String::new(), 0, Vec::new(), Vec::new());
-    }
-
-    let raw_hits = search_hybrid_units_for_agent(
-        service,
-        &fresh_queries,
-        book_names,
-        book_scope_by_name,
-        state,
-        req.local_embedding_model,
-        req.vector_top_k,
-        req.vector_min_score,
-        AGENT_SEARCH_PER_QUERY_LIMIT,
-        &mut trace.diagnostics,
-    )
-    .await;
-
     let mut candidate_hits = Vec::<AgentHybridUnitHit>::new();
     let mut seen_hit_ids = HashSet::<String>::new();
     let mut missing_entry_keys = Vec::<EntryKey>::new();
@@ -5291,6 +5792,7 @@ async fn execute_agent_search_units(
         candidate_hits.push(hit);
     }
 
+    let mut hydrate_failed = false;
     if !missing_entry_keys.is_empty() {
         match service
             .world_compiler_repository()
@@ -5312,11 +5814,18 @@ async fn execute_agent_search_units(
                 }
             }
             Err(err) => {
+                hydrate_failed = true;
                 let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
                 trace.diagnostics.push(format!(
                     "planner agent_search_hydrate_entries_error: {safe_err}"
                 ));
             }
+        }
+    }
+
+    if !hydrate_failed {
+        for q in fresh_queries {
+            already_searched_queries.insert(q.trim().to_lowercase());
         }
     }
 
@@ -5480,6 +5989,52 @@ async fn execute_agent_search_units(
         logged_queries.join(", ")
     ));
     (obs, newly_discovered_count, pending_shown, presented_units)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_agent_search_units(
+    service: &WorldCompilerService,
+    req: &PlannedWorldContextRequest,
+    queries: &[String],
+    book_names: &[String],
+    book_scope_by_name: &HashMap<String, WorldBookScope>,
+    state: &mut IndexedRetrievalState,
+    query_signals: &QuerySignals,
+    already_searched_queries: &mut HashSet<String>,
+    shown_candidates: &HashMap<String, ShownCandidateInfo>,
+    trace: &mut WorldCompilerTurnTrace,
+) -> (String, usize, Vec<PendingShownRow>, Vec<PresentedUnitRef>) {
+    let fresh_queries = prepare_agent_search_queries(queries, already_searched_queries, trace);
+    if fresh_queries.is_empty() {
+        return (String::new(), 0, Vec::new(), Vec::new());
+    }
+
+    let raw_hits = search_hybrid_units_for_agent(
+        service,
+        &fresh_queries,
+        book_names,
+        book_scope_by_name,
+        state,
+        req.local_embedding_model,
+        req.vector_top_k,
+        req.vector_min_score,
+        AGENT_SEARCH_PER_QUERY_LIMIT,
+        &mut trace.diagnostics,
+    )
+    .await;
+
+    finalize_agent_search_units(
+        service,
+        &fresh_queries,
+        raw_hits,
+        book_scope_by_name,
+        state,
+        query_signals,
+        already_searched_queries,
+        shown_candidates,
+        trace,
+    )
+    .await
 }
 
 fn register_unit_in_state(

@@ -1241,8 +1241,9 @@ async fn unit_level_below_threshold_max_raw_vector_score_requires_fresh_hash() {
 async fn batch_vector_recall_embeds_multi_query_agent_search_in_one_call_and_preserves_hits() {
     use std::sync::Mutex;
 
+    type RecordedBatchLog = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
     struct RecordingBatchLocalEmbed {
-        recorded_batches: Arc<Mutex<Vec<(Vec<String>, bool)>>>,
+        recorded_batches: RecordedBatchLog,
         truncate_count: bool,
     }
     #[async_trait]

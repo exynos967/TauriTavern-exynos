@@ -3318,8 +3318,15 @@ pub(super) async fn retrieve_and_score_candidates(
     let use_small_corpus_exact = total_compiled_units <= COARSE_PREFILTER_UNIT_THRESHOLD
         && live_headers.len() <= COARSE_PREFILTER_UNIT_THRESHOLD;
 
-    // Fetch FTS hits via indexed compact FTS5 + source-content FTS5 merge.
-    let (mut fts_hits, mut fts_scores, mut fts_ordered_ids, mut source_compact_overrides) =
+    // Fetch FTS hits (compact + source FTS5) and unit-level dense vector semantic hits
+    // concurrently, then extend diagnostics in deterministic (FTS -> vector) order.
+    let (vector_query_text, vector_query_used_history) = build_vector_query_text(query_signals);
+    let mut fts_diags = Vec::<String>::new();
+    let mut vec_diags = Vec::<String>::new();
+    let (
+        (mut fts_hits, mut fts_scores, mut fts_ordered_ids, mut source_compact_overrides),
+        mut hybrid_vector_out,
+    ) = tokio::join!(
         run_indexed_fts_search(
             service,
             query_signals,
@@ -3327,28 +3334,25 @@ pub(super) async fn retrieve_and_score_candidates(
             book_names,
             &header_by_key,
             &gate_result.ineligible_entries,
-            &mut trace.diagnostics,
-        )
-        .await;
-
-    // Fetch unit-level dense vector semantic hits from `wi_units:{book}` (with fallback to
-    // legacy entry-level `wi:{book}`) using stepped post-filter expansion.
-    let (vector_query_text, vector_query_used_history) = build_vector_query_text(query_signals);
-    let mut hybrid_vector_out = query_vector_recall_hybrid_internal(
-        service,
-        book_names,
-        &vector_query_text,
-        req.local_embedding_model,
-        vector_top_k,
-        vector_min_score,
-        req.auto_vector_index_enabled,
-        req.sync_unit_vectors_inline,
-        Some(&claimed_model_epochs),
-        &header_by_key,
-        &gate_result.ineligible_entries,
-        &mut trace.diagnostics,
-    )
-    .await;
+            &mut fts_diags,
+        ),
+        query_vector_recall_hybrid_internal(
+            service,
+            book_names,
+            &vector_query_text,
+            req.local_embedding_model,
+            vector_top_k,
+            vector_min_score,
+            req.auto_vector_index_enabled,
+            req.sync_unit_vectors_inline,
+            Some(&claimed_model_epochs),
+            &header_by_key,
+            &gate_result.ineligible_entries,
+            &mut vec_diags,
+        ),
+    );
+    trace.diagnostics.extend(fts_diags);
+    trace.diagnostics.extend(vec_diags);
     extend_unique_books(
         &mut trace.background_vector_sync_queued,
         &hybrid_vector_out.background_vector_sync_queued,
@@ -3466,16 +3470,6 @@ pub(super) async fn retrieve_and_score_candidates(
             );
             // The original search correctly skipped stale hashes. Re-query after repair so the
             // edited units can compete in this turn, even without a book revision bump.
-            (_, fts_scores, fts_ordered_ids, source_compact_overrides) = run_indexed_fts_search(
-                service,
-                query_signals,
-                &req.active_anchors,
-                book_names,
-                &header_by_key,
-                &gate_result.ineligible_entries,
-                &mut trace.diagnostics,
-            )
-            .await;
             let headers_vector_changed = prev_header_sigs.len() != header_by_key.len()
                 || header_by_key.iter().any(|(k, h)| {
                     prev_header_sigs
@@ -3488,26 +3482,55 @@ pub(super) async fn retrieve_and_score_candidates(
                         })
                 });
             if headers_vector_changed || vectors_synced_on_drift > 0 {
-                hybrid_vector_out = query_vector_recall_hybrid_internal(
-                    service,
-                    book_names,
-                    &vector_query_text,
-                    req.local_embedding_model,
-                    vector_top_k,
-                    vector_min_score,
-                    req.auto_vector_index_enabled,
-                    req.sync_unit_vectors_inline,
-                    Some(&claimed_model_epochs),
-                    &header_by_key,
-                    &gate_result.ineligible_entries,
-                    &mut trace.diagnostics,
-                )
-                .await;
+                let mut repair_fts_diags = Vec::<String>::new();
+                let mut repair_vec_diags = Vec::<String>::new();
+                let ((_, next_fts_scores, next_fts_ordered_ids, next_source_overrides), next_vec) = tokio::join!(
+                    run_indexed_fts_search(
+                        service,
+                        query_signals,
+                        &req.active_anchors,
+                        book_names,
+                        &header_by_key,
+                        &gate_result.ineligible_entries,
+                        &mut repair_fts_diags,
+                    ),
+                    query_vector_recall_hybrid_internal(
+                        service,
+                        book_names,
+                        &vector_query_text,
+                        req.local_embedding_model,
+                        vector_top_k,
+                        vector_min_score,
+                        req.auto_vector_index_enabled,
+                        req.sync_unit_vectors_inline,
+                        Some(&claimed_model_epochs),
+                        &header_by_key,
+                        &gate_result.ineligible_entries,
+                        &mut repair_vec_diags,
+                    ),
+                );
+                fts_scores = next_fts_scores;
+                fts_ordered_ids = next_fts_ordered_ids;
+                source_compact_overrides = next_source_overrides;
+                hybrid_vector_out = next_vec;
+                trace.diagnostics.extend(repair_fts_diags);
+                trace.diagnostics.extend(repair_vec_diags);
                 extend_unique_books(
                     &mut trace.background_vector_sync_queued,
                     &hybrid_vector_out.background_vector_sync_queued,
                 );
             } else {
+                (_, fts_scores, fts_ordered_ids, source_compact_overrides) =
+                    run_indexed_fts_search(
+                        service,
+                        query_signals,
+                        &req.active_anchors,
+                        book_names,
+                        &header_by_key,
+                        &gate_result.ineligible_entries,
+                        &mut trace.diagnostics,
+                    )
+                    .await;
                 hybrid_vector_out.retain_eligible(&gate_result.ineligible_entries);
             }
             trace.unit_vector_hits_count = hybrid_vector_out.hits.unit_hits.len();
@@ -5063,12 +5086,37 @@ async fn search_merged_fts_units(
     let mut compact_hit_count = 0usize;
     let mut source_hit_count = 0usize;
 
-    if !compact_query.is_empty() && compact_limit > 0 {
-        match service
-            .world_compiler_repository()
-            .search_units_fts(compact_query, book_names, compact_limit)
-            .await
-        {
+    let run_compact = !compact_query.is_empty() && compact_limit > 0;
+    let run_source = !source_terms.is_empty() && source_limit > 0;
+    let (compact_res, source_res) = tokio::join!(
+        async {
+            if run_compact {
+                Some(
+                    service
+                        .world_compiler_repository()
+                        .search_units_fts(compact_query, book_names, compact_limit)
+                        .await,
+                )
+            } else {
+                None
+            }
+        },
+        async {
+            if run_source {
+                Some(
+                    service
+                        .world_compiler_repository()
+                        .search_source_units_fts(source_terms, book_names, source_limit)
+                        .await,
+                )
+            } else {
+                None
+            }
+        },
+    );
+
+    if let Some(res) = compact_res {
+        match res {
             Ok(hits) => {
                 for (rank_idx, hit) in hits.into_iter().enumerate() {
                     if !is_unit_allowed(&hit.unit, false) {
@@ -5111,12 +5159,8 @@ async fn search_merged_fts_units(
         }
     }
 
-    if !source_terms.is_empty() && source_limit > 0 {
-        match service
-            .world_compiler_repository()
-            .search_source_units_fts(source_terms, book_names, source_limit)
-            .await
-        {
+    if let Some(res) = source_res {
+        match res {
             Ok(hits) => {
                 for (rank_idx, hit) in hits.into_iter().enumerate() {
                     if !is_unit_allowed(&hit.unit, true) {
@@ -6478,6 +6522,91 @@ async fn query_vector_recall_batch_with_deps_and_epochs(
     outputs
 }
 
+/// Executes up to 4 per-query merged FTS5 searches concurrently per chunk with zero extra
+/// crate dependencies, returning hits and diagnostics in deterministic query order.
+async fn run_agent_fts_queries_concurrently(
+    service: &WorldCompilerService,
+    clean_queries: &[&str],
+    scoped_book_names: &[String],
+    allowed_books: &HashSet<String>,
+    state: &IndexedRetrievalState,
+    per_query_limit: usize,
+) -> (Vec<Vec<MergedFtsUnitHit>>, Vec<Vec<String>>) {
+    async fn run_one(
+        service: &WorldCompilerService,
+        query_opt: Option<&str>,
+        scoped_book_names: &[String],
+        allowed_books: &HashSet<String>,
+        state: &IndexedRetrievalState,
+        per_query_limit: usize,
+    ) -> Option<(Vec<MergedFtsUnitHit>, Vec<String>)> {
+        let query = query_opt?;
+        let mut q_diags = Vec::<String>::new();
+        let source_terms = build_source_fts_terms(query, &[], true);
+        let hits = search_merged_fts_units(
+            service,
+            query,
+            &source_terms,
+            scoped_book_names,
+            Some(allowed_books),
+            Some(&state.header_by_key),
+            &state.ineligible_entries,
+            per_query_limit,
+            per_query_limit,
+            "agent",
+            &mut q_diags,
+        )
+        .await;
+        Some((hits, q_diags))
+    }
+
+    let mut all_hits = Vec::<Vec<MergedFtsUnitHit>>::with_capacity(clean_queries.len());
+    let mut all_diags = Vec::<Vec<String>>::with_capacity(clean_queries.len());
+
+    for chunk in clean_queries.chunks(4) {
+        let (r0, r1, r2, r3) = tokio::join!(
+            run_one(
+                service,
+                chunk.first().copied(),
+                scoped_book_names,
+                allowed_books,
+                state,
+                per_query_limit,
+            ),
+            run_one(
+                service,
+                chunk.get(1).copied(),
+                scoped_book_names,
+                allowed_books,
+                state,
+                per_query_limit,
+            ),
+            run_one(
+                service,
+                chunk.get(2).copied(),
+                scoped_book_names,
+                allowed_books,
+                state,
+                per_query_limit,
+            ),
+            run_one(
+                service,
+                chunk.get(3).copied(),
+                scoped_book_names,
+                allowed_books,
+                state,
+                per_query_limit,
+            ),
+        );
+        for res in [r0, r1, r2, r3].into_iter().flatten() {
+            all_hits.push(res.0);
+            all_diags.push(res.1);
+        }
+    }
+
+    (all_hits, all_diags)
+}
+
 /// Reusable hybrid (FTS5 + unit-level dense vector with entry-level fallback) read-only search
 /// for the adaptive Retrieval Agent (`planner/agent.rs`).
 #[allow(clippy::too_many_arguments)]
@@ -6537,42 +6666,124 @@ pub(super) async fn search_hybrid_units_for_agent(
 
     let mut acc = HashMap::<String, AgentAcc>::new();
 
-    // Batch-embed all queries in a single foreground request before per-query FTS + vector merge,
-    // avoiding N sequential remote embedding HTTP round-trips when Agent searches multiple terms.
-    let vec_outputs = query_vector_recall_hybrid_batch_internal(
-        service,
-        &scoped_book_names,
-        &clean_queries,
-        local_embedding_model,
-        clamped_top_k,
-        clamped_min_score,
-        false,
-        false,
-        None,
-        &state.header_by_key,
-        &state.ineligible_entries,
-        diagnostics,
-    )
-    .await;
+    // Run the single batched dense-vector recall CONCURRENTLY with bounded 4-way parallel
+    // per-query FTS5 merges so SQLite FTS latency overlaps completely with remote embedding RTT.
+    let mut vec_diags = Vec::<String>::new();
+    let (vec_outputs, (fts_results_per_query, fts_diags_per_query)) = tokio::join!(
+        query_vector_recall_hybrid_batch_internal(
+            service,
+            &scoped_book_names,
+            &clean_queries,
+            local_embedding_model,
+            clamped_top_k,
+            clamped_min_score,
+            false,
+            false,
+            None,
+            &state.header_by_key,
+            &state.ineligible_entries,
+            &mut vec_diags,
+        ),
+        run_agent_fts_queries_concurrently(
+            service,
+            &clean_queries,
+            &scoped_book_names,
+            &allowed_books,
+            state,
+            per_query_limit,
+        ),
+    );
+    diagnostics.extend(vec_diags);
 
-    for (query, vec_out) in clean_queries.iter().zip(vec_outputs) {
+    // Pre-sort per-query vector hits and batch-hydrate ALL missing vector-recalled entries across
+    // queries in ONE SQLite call instead of N sequential calls.
+    struct PreparedQueryVec {
+        vec_out: HybridVectorRecallOutput,
+        ranked_unit_hits: Vec<(usize, f32, String)>,
+        fallback_entry_hits: Vec<(usize, f32, EntryKey)>,
+    }
+
+    let mut prepared_vecs = Vec::<PreparedQueryVec>::with_capacity(vec_outputs.len());
+    let mut all_keys_to_hydrate = Vec::<EntryKey>::new();
+    let mut seen_hydrate = HashSet::<EntryKey>::new();
+
+    for vec_out in vec_outputs {
+        let mut ranked_unit_hits: Vec<(usize, f32, String)> = vec_out
+            .hits
+            .unit_hits
+            .iter()
+            .map(|(uid, &(rank, score))| (rank, score, uid.clone()))
+            .collect();
+        ranked_unit_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+        let mut fallback_entry_hits: Vec<(usize, f32, EntryKey)> = vec_out
+            .hits
+            .entry_hits
+            .iter()
+            .filter(|(key, _)| !vec_out.unit_hit_entries.contains(*key))
+            .map(|(key, &(rank, score))| (rank, score, key.clone()))
+            .collect();
+        fallback_entry_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+        for (_, _, unit_id) in ranked_unit_hits.iter().take(per_query_limit) {
+            if state.candidates_by_id.contains_key(unit_id)
+                || vec_out.loaded_units.contains_key(unit_id)
+            {
+                continue;
+            }
+            if let Some(entry_key) = vec_out.unit_to_entry.get(unit_id)
+                && seen_hydrate.insert(entry_key.clone())
+            {
+                all_keys_to_hydrate.push(entry_key.clone());
+            }
+        }
+        for (_, _, entry_key) in fallback_entry_hits.iter().take(per_query_limit) {
+            let already_in_state = state
+                .unit_ids_by_entry
+                .get(entry_key)
+                .is_some_and(|ids| !ids.is_empty());
+            if !already_in_state && seen_hydrate.insert(entry_key.clone()) {
+                all_keys_to_hydrate.push(entry_key.clone());
+            }
+        }
+
+        prepared_vecs.push(PreparedQueryVec {
+            vec_out,
+            ranked_unit_hits,
+            fallback_entry_hits,
+        });
+    }
+
+    let mut hydrated_by_entry = HashMap::<EntryKey, Vec<CompiledUnit>>::new();
+    if !all_keys_to_hydrate.is_empty() {
+        match service
+            .world_compiler_repository()
+            .list_compiled_units_for_entries(&all_keys_to_hydrate)
+            .await
+        {
+            Ok(units) => {
+                for unit in units {
+                    hydrated_by_entry
+                        .entry((unit.book_name.clone(), unit.uid))
+                        .or_default()
+                        .push(unit);
+                }
+            }
+            Err(err) => {
+                let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
+                diagnostics.push(format!("agent hybrid_vector_hydrate_error: {safe_err}"));
+            }
+        }
+    }
+
+    for ((fts_merged, fts_diags), prepared_vec) in fts_results_per_query
+        .into_iter()
+        .zip(fts_diags_per_query)
+        .zip(prepared_vecs)
+    {
+        diagnostics.extend(fts_diags);
         // 1. Shared compact + source-content FTS5 merge with scope, eligibility, SHA, and static
         //    guards plus bounded multi-cue entry aggregation.
-        let source_terms = build_source_fts_terms(query, &[], true);
-        let fts_merged = search_merged_fts_units(
-            service,
-            query,
-            &source_terms,
-            &scoped_book_names,
-            Some(&allowed_books),
-            Some(&state.header_by_key),
-            &state.ineligible_entries,
-            per_query_limit,
-            per_query_limit,
-            "agent",
-            diagnostics,
-        )
-        .await;
         for (rank_idx, item) in fts_merged.into_iter().enumerate() {
             let score = item.score;
             let has_source_window = item.has_source_window;
@@ -6603,70 +6814,11 @@ pub(super) async fn search_hybrid_units_for_agent(
         }
 
         // 2. Unit-level (with entry-level fallback) stepped dense vector recall (from single batch).
-
-        let mut ranked_unit_hits: Vec<(usize, f32, String)> = vec_out
-            .hits
-            .unit_hits
-            .iter()
-            .map(|(uid, &(rank, score))| (rank, score, uid.clone()))
-            .collect();
-        ranked_unit_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-
-        let mut fallback_entry_hits: Vec<(usize, f32, EntryKey)> = vec_out
-            .hits
-            .entry_hits
-            .iter()
-            .filter(|(key, _)| !vec_out.unit_hit_entries.contains(*key))
-            .map(|(key, &(rank, score))| (rank, score, key.clone()))
-            .collect();
-        fallback_entry_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-
-        let mut keys_to_hydrate = Vec::<EntryKey>::new();
-        let mut seen_hydrate = HashSet::<EntryKey>::new();
-
-        for (_, _, unit_id) in ranked_unit_hits.iter().take(per_query_limit) {
-            if state.candidates_by_id.contains_key(unit_id)
-                || vec_out.loaded_units.contains_key(unit_id)
-            {
-                continue;
-            }
-            if let Some(entry_key) = vec_out.unit_to_entry.get(unit_id)
-                && seen_hydrate.insert(entry_key.clone())
-            {
-                keys_to_hydrate.push(entry_key.clone());
-            }
-        }
-        for (_, _, entry_key) in fallback_entry_hits.iter().take(per_query_limit) {
-            let already_in_state = state
-                .unit_ids_by_entry
-                .get(entry_key)
-                .is_some_and(|ids| !ids.is_empty());
-            if !already_in_state && seen_hydrate.insert(entry_key.clone()) {
-                keys_to_hydrate.push(entry_key.clone());
-            }
-        }
-
-        let mut hydrated_by_entry = HashMap::<EntryKey, Vec<CompiledUnit>>::new();
-        if !keys_to_hydrate.is_empty() {
-            match service
-                .world_compiler_repository()
-                .list_compiled_units_for_entries(&keys_to_hydrate)
-                .await
-            {
-                Ok(units) => {
-                    for unit in units {
-                        hydrated_by_entry
-                            .entry((unit.book_name.clone(), unit.uid))
-                            .or_default()
-                            .push(unit);
-                    }
-                }
-                Err(err) => {
-                    let safe_err = sanitize_error_for_log(&ApplicationError::from(err));
-                    diagnostics.push(format!("agent hybrid_vector_hydrate_error: {safe_err}"));
-                }
-            }
-        }
+        let PreparedQueryVec {
+            vec_out,
+            ranked_unit_hits,
+            fallback_entry_hits,
+        } = prepared_vec;
 
         let mut record_vec_unit = |unit: CompiledUnit, rank: usize, score: f32, is_direct: bool| {
             if !allowed_books.contains(&unit.book_name) {

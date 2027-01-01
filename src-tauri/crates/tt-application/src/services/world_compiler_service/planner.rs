@@ -507,7 +507,12 @@ impl WorldCompilerService {
                         exec.plan
                     }
                     None => {
-                        plan_deterministically(&state.candidate_slate, &state.focused_sensory_books)
+                        let mut fallback = plan_deterministically(
+                            &state.candidate_slate,
+                            &state.focused_sensory_books,
+                        );
+                        fallback.restrict_pending_conditions(&state);
+                        fallback
                     }
                 };
 
@@ -1236,6 +1241,7 @@ pub(super) mod router_lookup_tests {
             >,
         >,
         scope_generation_seqs: Mutex<HashMap<String, i64>>,
+        fts_delay: std::time::Duration,
     }
 
     impl StubWorldCompilerRepo {
@@ -1931,6 +1937,9 @@ pub(super) mod router_lookup_tests {
             book_names: &[String],
             limit: usize,
         ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+            if !self.fts_delay.is_zero() {
+                tokio::time::sleep(self.fts_delay).await;
+            }
             let allowed: HashSet<&str> = book_names.iter().map(String::as_str).collect();
             let terms: Vec<String> = query
                 .split_whitespace()
@@ -1972,6 +1981,17 @@ pub(super) mod router_lookup_tests {
             });
             hits.truncate(limit);
             Ok(hits)
+        }
+        async fn search_source_units_fts(
+            &self,
+            _terms: &[String],
+            _book_names: &[String],
+            _limit: usize,
+        ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+            if !self.fts_delay.is_zero() {
+                tokio::time::sleep(self.fts_delay).await;
+            }
+            Ok(Vec::new())
         }
     }
 
@@ -3321,6 +3341,306 @@ pub(super) mod router_lookup_tests {
             svc_cancel.active_foreground_queries.load(Ordering::Acquire),
             0,
             "foreground query counter must return to 0 when batch embed future is dropped/cancelled"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_hybrid_search_runs_batch_vector_and_multi_query_fts_concurrently() {
+        use crate::services::world_compiler_service::EmbeddingService;
+        use crate::services::world_compiler_service::offline_compiler::{
+            compute_unit_vector_hash, unit_vector_collection_id,
+        };
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+        use tt_domain::models::secret::Secrets;
+        use tt_ports::repositories::secret_repository::SecretRepository;
+        use tt_ports::repositories::vector_repository::{
+            LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+            RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorMatch,
+            VectorMetadata, VectorRecord, VectorRepository, VectorScope,
+        };
+
+        struct DummyRemoteEmbed;
+        #[async_trait]
+        impl RemoteEmbeddingRepository for DummyRemoteEmbed {
+            async fn embed(
+                &self,
+                _req: RemoteEmbeddingRequest,
+            ) -> Result<RemoteEmbeddingBatch, DomainError> {
+                Err(DomainError::InternalError("unused".into()))
+            }
+            async fn list_models(
+                &self,
+                _catalog: RemoteEmbeddingCatalog,
+            ) -> Result<Vec<serde_json::Value>, DomainError> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct DummySecrets;
+        #[async_trait]
+        impl SecretRepository for DummySecrets {
+            async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn load(&self) -> Result<Secrets, DomainError> {
+                Ok(Secrets::default())
+            }
+            async fn write_secret(
+                &self,
+                _key: &str,
+                _value: &str,
+                _label: &str,
+            ) -> Result<String, DomainError> {
+                Ok(String::new())
+            }
+            async fn read_secret(
+                &self,
+                _key: &str,
+                _id: Option<&str>,
+            ) -> Result<Option<String>, DomainError> {
+                Ok(None)
+            }
+            async fn delete_secret(
+                &self,
+                _key: &str,
+                _id: Option<&str>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn rename_secret(
+                &self,
+                _key: &str,
+                _id: &str,
+                _label: &str,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct DelayedBatchLocalEmbed {
+            delay: Duration,
+        }
+        #[async_trait]
+        impl LocalEmbeddingRepository for DelayedBatchLocalEmbed {
+            async fn embed(
+                &self,
+                req: LocalEmbeddingRequest,
+            ) -> Result<Vec<Vec<f32>>, DomainError> {
+                tokio::time::sleep(self.delay).await;
+                Ok(req.texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+        }
+
+        struct IndexedUnitVectorRepo {
+            collection_id: String,
+            unit_hash: i64,
+            unit_id: String,
+        }
+        #[async_trait]
+        impl VectorRepository for IndexedUnitVectorRepo {
+            async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+                if scope.collection_id == self.collection_id {
+                    Ok(vec![self.unit_hash])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            async fn upsert(
+                &self,
+                _scope: &VectorScope,
+                _records: Vec<VectorRecord>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn delete_hashes(
+                &self,
+                _scope: &VectorScope,
+                _hashes: &[i64],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn query(
+                &self,
+                scope: &VectorScope,
+                _embedding: Vec<f32>,
+                _limit: usize,
+            ) -> Result<Vec<VectorMatch>, DomainError> {
+                if scope.collection_id == self.collection_id {
+                    Ok(vec![VectorMatch {
+                        metadata: VectorMetadata {
+                            hash: self.unit_hash,
+                            text: self.unit_id.clone(),
+                            index: 1,
+                        },
+                        score: 0.91,
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn purge_all(&self) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        let book = "ConcurrentHybridBook";
+        let mut entry = WorldEntry::new_default(book, 1, 0);
+        entry.comment = "汐钟议会档案".to_string();
+        entry.content = "汐钟议会掌管潮汐水闸与海港税契。".to_string();
+        entry.keys = vec!["汐钟议会".to_string()];
+        let header = WorldEntryHeader::from_entry(&entry);
+        let unit = CompiledUnit {
+            unit_id: format!("{book}#1#u00:core"),
+            book_name: book.to_string(),
+            uid: 1,
+            content_sha256: header.content_sha256.clone(),
+            unit_kind: UnitKind::EntityFacet,
+            facet: "core".to_string(),
+            domain_slot: "entity:core".to_string(),
+            exclusive_group: String::new(),
+            title: "汐钟议会档案".to_string(),
+            compact_text: "汐钟议会掌管潮汐水闸与海港税契。".to_string(),
+            activation_condition: String::new(),
+            termination_condition: String::new(),
+            trigger_intents: Vec::new(),
+            byte_start: 0,
+            byte_end: 42,
+            token_count: 20,
+            requires_runtime_eval: false,
+        };
+        let unit_hash = compute_unit_vector_hash(&unit, &header);
+
+        let wi_repo = Arc::new(StubWorldInfoRepo::default());
+        wi_repo.put_book(book, 1, vec![entry]).await;
+        let compiler_repo = Arc::new(StubWorldCompilerRepo {
+            fts_delay: Duration::from_millis(500),
+            ..Default::default()
+        });
+        compiler_repo
+            .units
+            .lock()
+            .await
+            .insert(unit.unit_id.clone(), unit.clone());
+
+        let ios_policy =
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
+        let vector_repo: Arc<dyn VectorRepository> = Arc::new(IndexedUnitVectorRepo {
+            collection_id: unit_vector_collection_id(book),
+            unit_hash,
+            unit_id: unit.unit_id.clone(),
+        });
+        let embed_service = Arc::new(EmbeddingService::new(
+            Arc::new(DummyRemoteEmbed),
+            Arc::new(DelayedBatchLocalEmbed {
+                delay: Duration::from_millis(500),
+            }),
+            Arc::new(DummySecrets),
+            ios_policy,
+        ));
+        let svc = WorldCompilerService::new(wi_repo, compiler_repo)
+            .with_vector_recall(vector_repo, embed_service);
+
+        let book_names = vec![book.to_string()];
+        let book_scope_by_name = HashMap::from([(book.to_string(), WorldBookScope::Character)]);
+        let header_by_key = HashMap::from([((book.to_string(), 1), header.clone())]);
+        let req = PlannedWorldContextRequest {
+            scoped_books: vec![(WorldBookScope::Character, book.to_string())],
+            user_input: "汐钟议会".to_string(),
+            ..Default::default()
+        };
+        let exclusivity_index =
+            retrieval::AuthoritativeExclusivityIndex::from_raw_units(&[], &header_by_key);
+        let state = IndexedRetrievalState {
+            manifests: Vec::new(),
+            use_coarse_prefilter: true,
+            native_ctx: NativeActivationContext::from_request(&req),
+            live_headers: header_by_key.values().cloned().collect(),
+            header_by_key,
+            book_scope_by_name: book_scope_by_name.clone(),
+            ineligible_entries: HashSet::new(),
+            mandatory_active_entries: HashSet::new(),
+            contract_referenced_entries: HashSet::new(),
+            selective_passed_entries: HashSet::new(),
+            focused_sensory_books: HashSet::new(),
+            broadly_focused_sensory_books: HashSet::new(),
+            matched_sensory_keys_by_book: HashMap::new(),
+            corpus_df: HashMap::new(),
+            total_fg_entries: 0,
+            entry_total_tokens_by_key: HashMap::new(),
+            anchor_lowers: Vec::new(),
+            fg_entries: HashMap::new(),
+            raw_fg_units: vec![unit.clone()],
+            raw_units_by_entry: HashMap::new(),
+            exclusivity_index,
+            entry_specific_keys: HashMap::new(),
+            entry_ambiguous_keys: HashMap::new(),
+            fts_scores: HashMap::new(),
+            vector_hits: HashMap::new(),
+            unit_vector_hits: HashMap::new(),
+            exact_key_ranks: HashMap::new(),
+            fts_unit_ranks: HashMap::new(),
+            active_term_idf: retrieval::ActiveCorpusTermIdf::default(),
+            candidates_by_id: HashMap::new(),
+            unit_ids_by_entry: HashMap::new(),
+            candidate_slate: Vec::new(),
+            outgoing_triple_targets_by_entry: HashMap::new(),
+            max_raw_vector_score: 0.0,
+            max_active_turn_raw_vector_score: 0.0,
+            compiled_aliases: Vec::new(),
+            turn_offers: Vec::new(),
+            closure_added_entries: HashSet::new(),
+            closure_truncated: false,
+            uncertain_dependency_hints: Vec::new(),
+            resolved_closure_mentions: HashMap::new(),
+            suppressed_closure_mentions: HashSet::new(),
+        };
+
+        let queries = vec![
+            "汐钟议会".to_string(),
+            "海港税契".to_string(),
+            "潮汐水闸".to_string(),
+            "议会档案".to_string(),
+        ];
+        let mut diags = Vec::new();
+        let start = tokio::time::Instant::now();
+        let hits = search_hybrid_units_for_agent(
+            &svc,
+            &queries,
+            &book_names,
+            &book_scope_by_name,
+            &state,
+            LocalEmbeddingModel::default(),
+            8,
+            0.35,
+            8,
+            &mut diags,
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        // Serial would take 500ms (batch embed) + 4 * 2 * 500ms (compact+source FTS) = 4,500ms.
+        // Concurrent batch vector + 4-way parallel dual FTS completes in ~500ms.
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "expected batch vector + 4-way dual FTS to overlap concurrently (<900ms), got {elapsed:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.unit.unit_id == unit.unit_id && h.via_fts && h.via_vector),
+            "expected merged hit with both FTS and vector evidence, got {hits:?}"
+        );
+        assert_eq!(
+            svc.active_foreground_queries.load(Ordering::Acquire),
+            0,
+            "foreground query guard must release back to 0"
         );
     }
 }
