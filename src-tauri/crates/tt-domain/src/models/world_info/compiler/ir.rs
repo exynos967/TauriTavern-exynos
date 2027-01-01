@@ -371,6 +371,25 @@ impl DependencyPolarity {
     }
 }
 
+/// Runtime evaluation status for a conditional positive dependency edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionalEdgeStatus {
+    Satisfied,
+    Unsatisfied,
+    Unknown,
+}
+
+impl ConditionalEdgeStatus {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Satisfied => "satisfied",
+            Self::Unsatisfied => "unsatisfied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Provenance indicating how a compiled dependency edge target was resolved.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -466,10 +485,29 @@ impl CompiledDependencyEdge {
         ) || matches!(self.relation, DependencyRelation::Supersedes)
     }
 
-    /// Returns `true` when this edge qualifies for deterministic automatic closure expansion.
+    /// Returns `true` when this edge carries a non-empty activation condition that must be
+    /// evaluated against runtime scene state before expanding the target.
+    pub fn has_activation_condition(&self) -> bool {
+        !self.activation_condition.trim().is_empty()
+    }
+
+    /// Returns `true` when this edge is a high-confidence positive dependency gated by a
+    /// non-empty activation condition rather than eligible for unconditional closure expansion.
+    pub fn is_conditional_positive(&self) -> bool {
+        !self.is_suppressed_in_closure()
+            && self.polarity == DependencyPolarity::Positive
+            && self.has_activation_condition()
+            && self.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+            && self.activation_confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
+    }
+
+    /// Returns `true` when this edge qualifies for deterministic unconditional automatic closure
+    /// expansion. Any edge with a non-empty `activation_condition` is never auto-expanded
+    /// unconditionally and instead routes to runtime condition evaluation / the Agent.
     pub fn is_auto_expandable_in_closure(&self) -> bool {
         !self.is_suppressed_in_closure()
             && self.polarity == DependencyPolarity::Positive
+            && !self.has_activation_condition()
             && self.confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
             && self.activation_confidence >= DEPENDENCY_CLOSURE_HIGH_CONFIDENCE
     }
@@ -1331,7 +1369,31 @@ mod tests {
         };
         assert!(!bare_prose.is_suppressed_in_closure());
         assert!(!bare_prose.is_auto_expandable_in_closure());
+        assert!(!bare_prose.is_conditional_positive());
         assert!(bare_prose.is_uncertain_for_agent());
+
+        // Conditional high-confidence positive edge must NEVER auto-expand unconditionally;
+        // it is flagged as `is_conditional_positive()` and routes to runtime evaluation / Agent.
+        let conditional_positive = CompiledDependencyEdge {
+            polarity: DependencyPolarity::Positive,
+            activation_confidence: 0.95,
+            activation_condition: "只有在满月之夜".to_string(),
+            ..edge.clone()
+        };
+        assert!(conditional_positive.has_activation_condition());
+        assert!(!conditional_positive.is_suppressed_in_closure());
+        assert!(!conditional_positive.is_auto_expandable_in_closure());
+        assert!(conditional_positive.is_conditional_positive());
+        assert!(conditional_positive.is_uncertain_for_agent());
+
+        // Whitespace-only activation condition is treated as unconditional.
+        let whitespace_cond = CompiledDependencyEdge {
+            activation_condition: "   \t ".to_string(),
+            ..edge.clone()
+        };
+        assert!(!whitespace_cond.has_activation_condition());
+        assert!(whitespace_cond.is_auto_expandable_in_closure());
+        assert!(!whitespace_cond.is_conditional_positive());
 
         let below_min = CompiledDependencyEdge {
             confidence: 0.40,
@@ -1340,6 +1402,23 @@ mod tests {
         };
         assert!(!below_min.is_suppressed_in_closure());
         assert!(!below_min.is_auto_expandable_in_closure());
+        assert!(!below_min.is_conditional_positive());
         assert!(!below_min.is_uncertain_for_agent());
+    }
+
+    #[test]
+    fn conditional_edge_status_roundtrips_snake_case_and_as_str() {
+        for (status, expected) in [
+            (ConditionalEdgeStatus::Satisfied, "satisfied"),
+            (ConditionalEdgeStatus::Unsatisfied, "unsatisfied"),
+            (ConditionalEdgeStatus::Unknown, "unknown"),
+        ] {
+            assert_eq!(status.as_str(), expected);
+            let serialized = serde_json::to_string(&status).expect("serialize status");
+            assert_eq!(serialized, format!("\"{expected}\""));
+            let deserialized: ConditionalEdgeStatus =
+                serde_json::from_str(&serialized).expect("deserialize status");
+            assert_eq!(deserialized, status);
+        }
     }
 }

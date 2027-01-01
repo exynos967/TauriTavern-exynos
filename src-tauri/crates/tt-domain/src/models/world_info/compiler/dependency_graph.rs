@@ -569,8 +569,8 @@ fn extract_context_snippet(text: &str, byte_start: usize, byte_end: usize) -> St
 }
 
 const TRIGGERS_VERBS_CJK: &[&str] = &[
-    "唤醒", "触发", "激活", "启动", "引起", "引发", "导致", "引动", "牵动", "唤起", "开启", "解封",
-    "苏醒", "进入", "陷入", "转为",
+    "唤醒", "触发", "激活", "激发", "启动", "引起", "引发", "导致", "引动", "牵动", "唤起", "开启",
+    "解封", "苏醒", "进入", "陷入", "转为",
 ];
 const POST_NOMINAL_TRIGGERS_VERBS_CJK: &[&str] = &[
     "苏醒", "觉醒", "启动", "触发", "激活", "运转", "发动", "降临", "展开", "爆发",
@@ -654,6 +654,9 @@ const OBSOLESCENCE_CUES_EN: &[&str] = &[
     "overrides",
     "replaces",
 ];
+/// Obsolescence cues that indicate the *preceding* entity has been replaced by a newer one
+/// (e.g. "【旧仪式】现已改为新仪轨"), so they apply only in the target's suffix window.
+const SUFFIX_ONLY_OBSOLESCENCE_CUES_CJK: &[&str] = &["现已改为", "已改为"];
 
 const DOUBLE_NEGATION_CUES_CJK: &[&str] = &[
     "不得不",
@@ -702,6 +705,10 @@ const NEGATION_PREFIX_CUES_EN: &[&str] = &[
     "will not",
     "does not",
     "do not",
+    "did not",
+    "has not",
+    "have not",
+    "not yet",
     "without triggering",
     "fails to",
     "incapable of",
@@ -769,6 +776,36 @@ fn is_clause_break(ch: char) -> bool {
     is_sentence_break(ch) || matches!(ch, '，' | ',')
 }
 
+fn is_ascii_sentence_period(text: &str, dot_idx: usize) -> bool {
+    let next_idx = dot_idx + 1;
+    next_idx >= text.len()
+        || text[next_idx..].chars().next().is_some_and(|next| {
+            next.is_whitespace() || matches!(next, '"' | '\'' | '”' | '’' | ')' | '）' | ']')
+        })
+}
+
+fn slice_current_prefix_sentence(prefix: &str) -> &str {
+    let mut sentence_start = 0usize;
+    for (idx, ch) in prefix.char_indices().rev() {
+        if is_sentence_break(ch) || (ch == '.' && is_ascii_sentence_period(prefix, idx)) {
+            sentence_start = idx + ch.len_utf8();
+            break;
+        }
+    }
+    prefix[sentence_start..].trim_end()
+}
+
+fn slice_current_suffix_sentence(suffix: &str) -> &str {
+    let mut sentence_end = suffix.len();
+    for (idx, ch) in suffix.char_indices() {
+        if is_sentence_break(ch) || (ch == '.' && is_ascii_sentence_period(suffix, idx)) {
+            sentence_end = idx;
+            break;
+        }
+    }
+    suffix[..sentence_end].trim_start()
+}
+
 fn slice_trailing_chars(text: &str, max_chars: usize) -> &str {
     if max_chars == 0 || text.is_empty() {
         return "";
@@ -799,8 +836,30 @@ fn normalize_ascii_for_cue_match(text: &str) -> String {
 fn clip_suffix_for_self_status(suffix_window: &str) -> &str {
     let mut best_end = suffix_window.len();
     const CJK_DOWNSTREAM: &[&str] = &[
-        "之后", "以后", "后", "并且", "并将", "并使", "并", "从而", "进而", "以便", "导致", "使其",
-        "令其", "让其", "使之", "令之",
+        "之后",
+        "以后",
+        "后",
+        "并且",
+        "并将",
+        "并使",
+        "并",
+        "从而",
+        "进而",
+        "以便",
+        "导致",
+        "使其",
+        "令其",
+        "让其",
+        "使之",
+        "令之",
+        "反而是",
+        "而不是",
+        "而是",
+        "而非",
+        "反而",
+        "但是",
+        "然而",
+        "不过",
     ];
     for marker in CJK_DOWNSTREAM {
         if let Some(pos) = suffix_window.find(marker)
@@ -809,17 +868,189 @@ fn clip_suffix_for_self_status(suffix_window: &str) -> &str {
             best_end = pos;
         }
     }
-    let lower = normalize_ascii_for_cue_match(suffix_window);
-    const EN_DOWNSTREAM: &[&str] = &[" which ", " causing ", " making ", " leaving ", " so that "];
+    let lower_ascii = suffix_window.to_ascii_lowercase();
+    const EN_DOWNSTREAM: &[&str] = &[
+        " which ",
+        " causing ",
+        " making ",
+        " leaving ",
+        " so that ",
+        " instead ",
+        " rather ",
+        " but ",
+        " however ",
+    ];
     for marker in EN_DOWNSTREAM {
-        if let Some(pos) = lower.find(marker)
+        if let Some(pos) = lower_ascii.find(marker)
             && pos < best_end
             && suffix_window.is_char_boundary(pos)
         {
             best_end = pos;
         }
     }
+    // Clip standalone English contrast ` yet ` only when not preceded by negation ("not yet").
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_ascii[search_from..].find(" yet ") {
+        let pos = search_from + rel;
+        search_from = pos + 1;
+        if pos >= best_end || !suffix_window.is_char_boundary(pos) {
+            break;
+        }
+        let before_norm = normalize_ascii_for_cue_match(lower_ascii[..pos].trim_end());
+        let is_adverbial_not_yet = [
+            "not", "never", "cannot", "can't", "won't", "don't", "doesn't", "didn't", "isn't",
+            "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't", "nor", "neither",
+        ]
+        .iter()
+        .any(|&neg| ends_with_ascii_word(&before_norm, neg));
+        if !is_adverbial_not_yet {
+            best_end = pos;
+            break;
+        }
+    }
     suffix_window[..best_end].trim()
+}
+
+fn is_cjk_non_contrast_que(before_que: &str, after_que: &str) -> bool {
+    const NON_CONTRAST_QUE_PREV: &[char] = &[
+        '冷', '退', '忘', '推', '了', '抛', '失', '难', '除', '省', '弃', '谢', '辞', '回', '避',
+        '阻', '免', '尽',
+    ];
+    before_que
+        .chars()
+        .next_back()
+        .is_some_and(|c| NON_CONTRAST_QUE_PREV.contains(&c))
+        || after_que.starts_with('步')
+}
+
+fn is_cjk_non_contrast_buguo(before_buguo: &str) -> bool {
+    const NON_CONTRAST_BUGUO_PREV: &[char] = &[
+        '逃', '躲', '打', '敌', '绕', '瞒', '跨', '越', '撑', '熬', '抵', '比', '信', '看', '说',
+        '喘', '透', '拗', '挺', '胜', '闯', '配', '拼', '争',
+    ];
+    before_buguo
+        .chars()
+        .next_back()
+        .is_some_and(|c| NON_CONTRAST_BUGUO_PREV.contains(&c))
+}
+
+struct ContrastPrefixSplit<'a> {
+    pre_contrast: Option<&'a str>,
+    effective_clause: &'a str,
+    clipped: bool,
+}
+
+/// Clips `prefix_clause` to the slice immediately following its rightmost valid contrast
+/// conjunction (e.g. comma-free `"不会触发护盾而是会触发"` -> `effective_clause: "会触发"`,
+/// `pre_contrast: Some("不会触发护盾")`), while preserving negated exclusive comparisons like
+/// `"rather than"` / `"instead of"`, adverbial `"not yet"`, and non-contrast CJK compounds like
+/// `"冷却"` / `"退却"`.
+fn clip_prefix_after_contrast_conjunction(prefix_clause: &str) -> ContrastPrefixSplit<'_> {
+    if prefix_clause.is_empty() {
+        return ContrastPrefixSplit {
+            pre_contrast: None,
+            effective_clause: prefix_clause,
+            clipped: false,
+        };
+    }
+
+    let mut best: Option<(usize, usize, usize)> = None; // (pos, end, len)
+    let mut consider = |pos: usize, end: usize, len: usize| {
+        if best.is_none_or(|(_, best_end, best_len)| (end, len) >= (best_end, best_len)) {
+            best = Some((pos, end, len));
+        }
+    };
+
+    const CJK_CONTRAST: &[&str] = &[
+        "反而是",
+        "而是",
+        "反而",
+        "但是",
+        "然而",
+        "不过",
+        "却是",
+        "却会",
+        "却能",
+        "却将",
+        "却",
+    ];
+    for &marker in CJK_CONTRAST {
+        let mut search_end = prefix_clause.len();
+        while let Some(pos) = prefix_clause[..search_end].rfind(marker) {
+            let end = pos + marker.len();
+            let before = &prefix_clause[..pos];
+            let after = &prefix_clause[end..];
+            let valid = if marker.starts_with('却') {
+                !is_cjk_non_contrast_que(before, after)
+            } else if marker == "不过" {
+                !is_cjk_non_contrast_buguo(before)
+            } else {
+                true
+            };
+            if valid {
+                consider(pos, end, marker.len());
+                break;
+            }
+            if pos == 0 {
+                break;
+            }
+            search_end = pos;
+        }
+    }
+
+    // ASCII-only lowercasing preserves 1:1 byte offsets into `prefix_clause`.
+    let lower_ascii = prefix_clause.to_ascii_lowercase();
+    const EN_CONTRAST: &[&str] = &["instead", "rather", "but", "however", "yet"];
+    for &word in EN_CONTRAST {
+        let mut search_end = lower_ascii.len();
+        while let Some(pos) = find_last_ascii_word(&lower_ascii[..search_end], word) {
+            let end = pos + word.len();
+            let before_trimmed = lower_ascii[..pos].trim_end();
+            let after_trimmed = lower_ascii[end..].trim_start();
+            let valid = match word {
+                "rather" => !starts_with_ascii_word(after_trimmed, "than"),
+                "instead" => !starts_with_ascii_word(after_trimmed, "of"),
+                "yet" => {
+                    let before_norm = normalize_ascii_for_cue_match(before_trimmed);
+                    ![
+                        "not", "never", "cannot", "can't", "won't", "don't", "doesn't", "didn't",
+                        "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't",
+                        "nor", "neither", "hardly", "scarcely",
+                    ]
+                    .iter()
+                    .any(|&neg| ends_with_ascii_word(&before_norm, neg))
+                }
+                "but" => !["nothing", "anything", "all", "help"]
+                    .iter()
+                    .any(|&w| ends_with_ascii_word(before_trimmed, w)),
+                _ => true,
+            };
+            if valid && prefix_clause.is_char_boundary(pos) && prefix_clause.is_char_boundary(end) {
+                consider(pos, end, word.len());
+                break;
+            }
+            if pos == 0 {
+                break;
+            }
+            search_end = pos;
+        }
+    }
+
+    match best {
+        Some((pos, end, _)) => {
+            let before = prefix_clause[..pos].trim();
+            ContrastPrefixSplit {
+                pre_contrast: (!before.is_empty()).then_some(before),
+                effective_clause: prefix_clause[end..].trim_start(),
+                clipped: true,
+            }
+        }
+        None => ContrastPrefixSplit {
+            pre_contrast: None,
+            effective_clause: prefix_clause,
+            clipped: false,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -833,6 +1064,9 @@ enum LocalVerbPolarity {
 struct ExplicitVerbMatch {
     relation: DependencyRelation,
     local_polarity: LocalVerbPolarity,
+    prefix_verb_pos: Option<usize>,
+    prefix_verb_end: Option<usize>,
+    verb_is_en: bool,
 }
 
 fn combine_local_polarities(a: LocalVerbPolarity, b: LocalVerbPolarity) -> LocalVerbPolarity {
@@ -1072,6 +1306,27 @@ fn classify_tight_cjk_verb_negation(before_verb: &str) -> LocalVerbPolarity {
         return LocalVerbPolarity::Uncertain;
     }
 
+    // Fail-open when a disjoint earlier negation scopes closely over this negation without
+    // coordination (e.g. "不可能不触发", "无法不触发", "绝非不会触发", "没有理由不触发"),
+    // while keeping coordinated negation ("不会触发A也不会触发B") cleanly Negated.
+    let ends_with_coordination = before_neg
+        .chars()
+        .next_back()
+        .is_some_and(|c| matches!(c, '也' | '又' | '亦' | '且' | '并' | '或'));
+    if !ends_with_coordination {
+        let nearby_before = slice_trailing_chars(before_neg, 6);
+        const PRIOR_DOUBLE_NEG_CUES: &[&str] = &[
+            "绝非", "并非", "不是", "无法", "不能", "不可", "没有", "不会", "绝不", "未曾", "不曾",
+            "从未", "并未", "尚未",
+        ];
+        if PRIOR_DOUBLE_NEG_CUES
+            .iter()
+            .any(|&cue| nearby_before.contains(cue))
+        {
+            return LocalVerbPolarity::Uncertain;
+        }
+    }
+
     LocalVerbPolarity::Negated
 }
 
@@ -1294,13 +1549,39 @@ fn contains_obsolescence_cue(text: &str, text_lower: &str) -> bool {
     false
 }
 
-fn contains_cjk_prefix_negation(prefix_window: &str) -> bool {
+fn contains_suffix_obsolescence_cue(suffix_self_window: &str, suffix_self_lower: &str) -> bool {
+    if contains_obsolescence_cue(suffix_self_window, suffix_self_lower) {
+        return true;
+    }
+    for &cue in SUFFIX_ONLY_OBSOLESCENCE_CUES_CJK {
+        let mut search_from = 0usize;
+        while let Some(rel) = suffix_self_window[search_from..].find(cue) {
+            let pos = search_from + rel;
+            search_from = pos + cue.len();
+            if !is_cjk_obsolescence_occurrence_negated(&suffix_self_window[..pos]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixNegationSignal {
+    None,
+    ClearNegated,
+    AmbiguousFailOpen,
+}
+
+fn find_last_cjk_prefix_negation(prefix_window: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None; // (end, len, pos)
     for &cue in NEGATION_PREFIX_CUES_CJK {
         let mut search_from = 0usize;
         while let Some(rel) = prefix_window[search_from..].find(cue) {
             let pos = search_from + rel;
-            search_from = pos + cue.len();
-            let after = prefix_window[search_from..].trim_start();
+            let end = pos + cue.len();
+            search_from = end;
+            let after = prefix_window[end..].trim_start();
             let mut after_base = after;
             loop {
                 let next = after_base
@@ -1321,14 +1602,18 @@ fn contains_cjk_prefix_negation(prefix_window: &str) -> bool {
                 .iter()
                 .any(|&obs| after.starts_with(obs) || after_base.starts_with(obs));
             if !negates_obsolescence {
-                return true;
+                let key = (end, cue.len());
+                if best.is_none_or(|(b_end, b_len, _)| key >= (b_end, b_len)) {
+                    best = Some((end, cue.len(), pos));
+                }
             }
         }
     }
-    false
+    best.map(|(end, _, pos)| (pos, end))
 }
 
-fn contains_en_prefix_negation(prefix_window_lower: &str) -> bool {
+fn find_last_en_prefix_negation(prefix_window_lower: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
     let bytes = prefix_window_lower.as_bytes();
     for &cue in NEGATION_PREFIX_CUES_EN {
         let mut search_from = 0usize;
@@ -1359,11 +1644,175 @@ fn contains_en_prefix_negation(prefix_window_lower: &str) -> bool {
                 .chain(["supersede", "override", "replace"].iter())
                 .any(|&obs| starts_with_ascii_word(after_base, obs));
             if !negates_obsolescence {
-                return true;
+                let key = (after_idx, cue.len());
+                if best.is_none_or(|(b_end, b_len, _)| key >= (b_end, b_len)) {
+                    best = Some((after_idx, cue.len(), pos));
+                }
             }
         }
     }
-    false
+    best.map(|(end, _, pos)| (pos, end))
+}
+
+fn cjk_neg_gap_is_ambiguous(gap: &str) -> bool {
+    if gap.is_empty() {
+        return false;
+    }
+    if gap.chars().count() > 6 {
+        return true;
+    }
+    if gap.contains([
+        '时', '后', '的', '则', '就', '便', '才', '仍', '必', '只', '还', '也',
+    ]) {
+        return true;
+    }
+    if ["依然", "依旧", "仍然", "照样"]
+        .iter()
+        .any(|&c| gap.contains(c))
+    {
+        return true;
+    }
+    // Single-char modal after negation ("并非会触发") stays clear, whereas a multi-char
+    // intervening phrase ending in an affirmative modal ("无法闪避会触发") is mixed/distant.
+    (gap.contains('会') || gap.contains('将')) && gap.chars().count() >= 2
+}
+
+fn cjk_after_neg_has_affirmative_shift(after_neg: &str) -> bool {
+    [
+        "则会", "便会", "就会", "才会", "仍会", "必会", "都会", "只会", "还将", "便将", "必将",
+        "依然", "依旧", "仍然", "必定", "必然",
+    ]
+    .iter()
+    .any(|&c| after_neg.contains(c))
+}
+
+fn is_en_affirmative_shift_word(word: &str) -> bool {
+    matches!(
+        word,
+        "will"
+            | "shall"
+            | "must"
+            | "still"
+            | "always"
+            | "definitely"
+            | "certainly"
+            | "then"
+            | "it"
+            | "they"
+            | "this"
+            | "that"
+            | "which"
+            | "who"
+            | "when"
+            | "if"
+            | "and"
+            | "so"
+    )
+}
+
+fn en_neg_gap_is_ambiguous(gap_lower: &str) -> bool {
+    let words: Vec<&str> = gap_lower.split_whitespace().collect();
+    words.len() > 2 || words.iter().any(|&w| is_en_affirmative_shift_word(w))
+}
+
+fn classify_prefix_negation(
+    prefix_window: &str,
+    prefix_window_lower: &str,
+    explicit_verb_match: Option<ExplicitVerbMatch>,
+) -> PrefixNegationSignal {
+    // 1. Exclusive rejection markers ("而不是", "而非", "rather than", "instead of") directly
+    //    negate the immediately following contrasted target.
+    for &cue in &["而不是", "而非"] {
+        if let Some(pos) = prefix_window.rfind(cue) {
+            let after = prefix_window[pos + cue.len()..].trim();
+            if after.chars().count() <= 4 && !cjk_after_neg_has_affirmative_shift(after) {
+                return PrefixNegationSignal::ClearNegated;
+            }
+            return PrefixNegationSignal::AmbiguousFailOpen;
+        }
+    }
+    for &cue in &["rather than", "instead of"] {
+        if let Some(pos) = find_last_ascii_word(prefix_window_lower, cue) {
+            let after = prefix_window_lower[pos + cue.len()..].trim();
+            let after_words: Vec<&str> = after.split_whitespace().collect();
+            if after_words.len() <= 2
+                && !after_words.iter().any(|&w| is_en_affirmative_shift_word(w))
+            {
+                return PrefixNegationSignal::ClearNegated;
+            }
+            return PrefixNegationSignal::AmbiguousFailOpen;
+        }
+    }
+
+    // 2. General prefix negation cues: keep direct/tight negations cleanly `ClearNegated`,
+    //    while failing open (`AmbiguousFailOpen` -> `Uncertain`) when a distant negation
+    //    precedes an affirmative modal / nested clause or sits after an affirmative verb.
+    let mut signal = PrefixNegationSignal::None;
+    if let Some((neg_pos, neg_end)) = find_last_cjk_prefix_negation(prefix_window) {
+        let cjk_sig = match explicit_verb_match {
+            Some(ExplicitVerbMatch {
+                prefix_verb_pos: Some(verb_pos),
+                prefix_verb_end: Some(verb_end),
+                verb_is_en: false,
+                ..
+            }) => {
+                if neg_pos >= verb_end {
+                    PrefixNegationSignal::AmbiguousFailOpen
+                } else {
+                    let gap = prefix_window[neg_end.min(verb_pos)..verb_pos].trim();
+                    if cjk_neg_gap_is_ambiguous(gap) {
+                        PrefixNegationSignal::AmbiguousFailOpen
+                    } else {
+                        PrefixNegationSignal::ClearNegated
+                    }
+                }
+            }
+            _ => {
+                let after_neg = prefix_window[neg_end..].trim();
+                if cjk_after_neg_has_affirmative_shift(after_neg) {
+                    PrefixNegationSignal::AmbiguousFailOpen
+                } else {
+                    PrefixNegationSignal::ClearNegated
+                }
+            }
+        };
+        signal = cjk_sig;
+    }
+
+    if let Some((en_neg_pos, en_neg_end)) = find_last_en_prefix_negation(prefix_window_lower) {
+        let en_sig = match explicit_verb_match {
+            Some(ExplicitVerbMatch {
+                prefix_verb_pos: Some(verb_pos),
+                prefix_verb_end: Some(verb_end),
+                verb_is_en: true,
+                ..
+            }) => {
+                if en_neg_pos >= verb_end {
+                    PrefixNegationSignal::AmbiguousFailOpen
+                } else {
+                    let gap = prefix_window_lower[en_neg_end.min(verb_pos)..verb_pos].trim();
+                    if en_neg_gap_is_ambiguous(gap) {
+                        PrefixNegationSignal::AmbiguousFailOpen
+                    } else {
+                        PrefixNegationSignal::ClearNegated
+                    }
+                }
+            }
+            _ => {
+                let after_neg = prefix_window_lower[en_neg_end..].trim();
+                if en_neg_gap_is_ambiguous(after_neg) {
+                    PrefixNegationSignal::AmbiguousFailOpen
+                } else {
+                    PrefixNegationSignal::ClearNegated
+                }
+            }
+        };
+        if signal == PrefixNegationSignal::None || en_sig == PrefixNegationSignal::ClearNegated {
+            signal = en_sig;
+        }
+    }
+
+    signal
 }
 
 fn contains_any_cjk(text: &str, cues: &[&str]) -> bool {
@@ -1390,62 +1839,908 @@ fn truncate_condition_snippet(raw: &str) -> String {
     slice_leading_chars(trimmed, MAX_ACTIVATION_CONDITION_CHARS).to_string()
 }
 
-fn extract_positive_condition(prefix_sentence: &str, prefix_clause: &str) -> String {
-    const LEADING_COND_CJK: &[&str] = &[
-        "只有在",
-        "只有当",
-        "仅当",
-        "如果",
-        "倘若",
-        "假如",
-        "一旦",
-        "每当",
-        "若",
-        "当",
+fn is_cjk_non_condition_temporal_word(cond: &str) -> bool {
+    const NON_COND_SUFFIXES: &[&str] = &[
+        // Pure discourse connectives & generic adverbs ending in 时/后
+        "与此同时",
+        "在此同时",
+        "同时",
+        "平时",
+        "当时",
+        "暂时",
+        "有时",
+        "随时",
+        "届时",
+        "彼时",
+        "此时",
+        "那时",
+        "这时",
+        "即时",
+        "及时",
+        "临时",
+        "按时",
+        "准时",
+        "定时",
+        "耗时",
+        "历时",
+        "限时",
+        "超时",
+        "过时",
+        "小时",
+        "学时",
+        "工时",
+        "紧随其后",
+        "在此之后",
+        "在这之后",
+        "在那之后",
+        "从那以后",
+        "从此以后",
+        "不久之后",
+        "片刻之后",
+        "随后",
+        "然后",
+        "此后",
+        "稍后",
+        "事后",
+        "最后",
+        "日后",
+        "往后",
+        "今后",
+        "尔后",
+        "其后",
+        // Titles & spatial words ending in 后
+        "皇后",
+        "太后",
+        "王后",
+        "天后",
+        "圣后",
+        "帝后",
+        "母后",
+        "女后",
+        "背后",
+        "身后",
+        "脑后",
+        "门后",
+        "幕后",
+        "耳后",
+        "脚后",
     ];
-    const LEADING_COND_EN: &[&str] = &["only when", "only if", "whenever", "when", "if"];
+    NON_COND_SUFFIXES.iter().any(|&s| cond.ends_with(s))
+}
 
-    // 1. Check a preceding clause in the same sentence separated by comma (e.g. "银匕沾染鲜血时，会立刻唤醒").
-    if prefix_sentence.len() > prefix_clause.len() {
-        let before_clause = prefix_sentence[..prefix_sentence.len() - prefix_clause.len()]
-            .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '，' | ','));
-        let cond_clause = before_clause
-            .rsplit(['，', ','])
-            .next()
-            .unwrap_or(before_clause)
-            .trim();
-        let cond_lower = normalize_ascii_for_cue_match(cond_clause);
-        let has_leading_cjk = LEADING_COND_CJK.iter().any(|&m| cond_clause.starts_with(m));
-        let has_leading_en = LEADING_COND_EN.iter().any(|&m| {
+fn is_valid_cjk_temporal_or_state_condition(cond: &str) -> bool {
+    let trimmed = cond.trim();
+    let chars = trimmed.chars().count();
+    if chars < 3 || is_cjk_non_condition_temporal_word(trimmed) {
+        return false;
+    }
+    if trimmed.ends_with("条件下") || trimmed.ends_with("情况下") || trimmed.ends_with("状态下")
+    {
+        return chars >= 4;
+    }
+    if trimmed.ends_with("之时")
+        || trimmed.ends_with("之际")
+        || trimmed.ends_with("之后")
+        || trimmed.ends_with("以后")
+        || trimmed.ends_with("期间")
+    {
+        return chars >= 4;
+    }
+    if trimmed.ends_with('时') || trimmed.ends_with('后') {
+        return chars >= 3;
+    }
+    if trimmed.ends_with('下') {
+        const NON_COND_XIA_SUFFIXES: &[&str] = &[
+            "陛下", "殿下", "阁下", "手下", "麾下", "部下", "属下", "脚下", "眼下", "当下", "以下",
+            "底下", "私下", "乡下", "天下", "剩下",
+        ];
+        return chars >= 4
+            && trimmed.contains('在')
+            && !NON_COND_XIA_SUFFIXES.iter().any(|&s| trimmed.ends_with(s));
+    }
+    false
+}
+
+fn is_valid_cjk_instrumental_condition(cond: &str) -> bool {
+    let trimmed = cond.trim();
+    let chars = trimmed.chars().count();
+    if trimmed.starts_with("通过") || trimmed.starts_with("借助") || trimmed.starts_with("使用")
+    {
+        return chars >= 4;
+    }
+    if trimmed.starts_with('以') {
+        const NON_INSTRUMENTAL_YI: &[&str] = &[
+            "以及",
+            "以上",
+            "以下",
+            "以外",
+            "以内",
+            "以前",
+            "以后",
+            "以为",
+            "以免",
+            "以便",
+            "以致",
+            "以至于",
+        ];
+        return chars >= 3 && !NON_INSTRUMENTAL_YI.iter().any(|&p| trimmed.starts_with(p));
+    }
+    false
+}
+
+fn contains_cjk_inline_instrumental_marker(candidate: &str) -> bool {
+    if is_valid_cjk_instrumental_condition(candidate) {
+        return true;
+    }
+    for &marker in &["通过", "借助", "使用"] {
+        if let Some(pos) = candidate.find(marker)
+            && candidate[pos..].chars().count() >= 4
+        {
+            return true;
+        }
+    }
+    const NON_INSTRUMENTAL_YI_PREV: &[char] =
+        &['可', '所', '予', '加', '得', '难', '足', '何', '无'];
+    for (idx, ch) in candidate.char_indices() {
+        if ch != '以' {
+            continue;
+        }
+        let prev_ok = candidate[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !NON_INSTRUMENTAL_YI_PREV.contains(&c));
+        if prev_ok && is_valid_cjk_instrumental_condition(&candidate[idx..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn trim_en_trailing_condition_bridges(raw: &str) -> &str {
+    const EN_TRAILING_BRIDGES: &[&str] = &[
+        "automatically",
+        "immediately",
+        "instantly",
+        "forcibly",
+        "directly",
+        "shall",
+        "would",
+        "will",
+        "must",
+        "does",
+        "then",
+        "this",
+        "that",
+        "they",
+        "did",
+        "can",
+        "may",
+        "do",
+        "it",
+    ];
+    let mut cur = raw.trim_end();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let mut trimmed_once = false;
+        for &word in EN_TRAILING_BRIDGES {
+            if let Some(before) = strip_trailing_ascii_word(&lower, word) {
+                let new_len = before.len();
+                if cur.is_char_boundary(new_len) {
+                    cur = cur[..new_len].trim_end();
+                    trimmed_once = true;
+                    break;
+                }
+            }
+        }
+        if !trimmed_once {
+            break;
+        }
+    }
+    cur
+}
+
+const SENTENCE_LEVEL_COND_STRONG_CJK: &[&str] = &[
+    "只有在",
+    "只有当",
+    "仅当",
+    "仅在",
+    "如果",
+    "倘若",
+    "假如",
+    "一旦",
+    "每当",
+    "只要",
+];
+const SENTENCE_LEVEL_COND_EN: &[&str] = &[
+    "only when",
+    "only if",
+    "provided that",
+    "on condition that",
+    "as long as",
+    "whenever",
+    "when",
+    "if",
+];
+const ACTION_COND_EN: &[&str] = &["upon", "after", "once", "during", "under"];
+
+struct ConditionExtractionContext<'a> {
+    prefix_sentence: &'a str,
+    prefix_clause: &'a str,
+    effective_prefix_clause: &'a str,
+    pre_contrast_prefix: Option<&'a str>,
+    had_contrast: bool,
+    suffix_sentence: &'a str,
+    suffix_clause: &'a str,
+    explicit_verb_match: Option<ExplicitVerbMatch>,
+    prefix_window_len: usize,
+}
+
+fn is_cjk_non_cond_dang_or_ruo_prefix(text: &str) -> bool {
+    const NON_COND_PREFIXES: &[&str] = &[
+        "当然",
+        "当前",
+        "当时",
+        "当下",
+        "当初",
+        "当年",
+        "当地",
+        "当局",
+        "当代",
+        "当中",
+        "当场",
+        "当即",
+        "当面",
+        "当日",
+        "当天",
+        "当晚",
+        "当夜",
+        "当月",
+        "当事",
+        "当真",
+        "当作",
+        "当成",
+        "当做",
+        "若干",
+        "若无其事",
+        "若有所思",
+        "若隐若现",
+        "若即若离",
+    ];
+    NON_COND_PREFIXES.iter().any(|&p| text.starts_with(p))
+}
+
+fn is_passive_en_provided_body(body_lower: &str) -> bool {
+    const PASSIVE_PREPOSITIONS: &[&str] = &[
+        "by", "to", "for", "with", "in", "on", "at", "from", "as", "through", "via", "under",
+        "within", "into", "upon",
+    ];
+    PASSIVE_PREPOSITIONS
+        .iter()
+        .any(|&prep| starts_with_ascii_word(body_lower, prep))
+}
+
+fn trim_cjk_trailing_inline_subject_after_frame_closer<'a>(
+    cut_slice: &'a str,
+    marker: &str,
+) -> &'a str {
+    let body_start = marker.len();
+    let body = &cut_slice[body_start..];
+    if body.chars().count() < 4 {
+        return cut_slice;
+    }
+
+    let mut best_end: Option<usize> = None;
+    let mut consider = |abs_end: usize| {
+        let tail = cut_slice[abs_end..].trim();
+        let tail_chars = tail.chars().count();
+        if (1..=6).contains(&tail_chars) && best_end.is_none_or(|prev| abs_end > prev) {
+            best_end = Some(abs_end);
+        }
+    };
+
+    const MULTI_CHAR_CLOSERS: &[&str] = &[
+        "条件下",
+        "情况下",
+        "状态下",
+        "期间",
+        "之时",
+        "之际",
+        "之后",
+        "以后",
+        "之前",
+        "之中",
+        "之内",
+        "之下",
+        "之上",
+        "之间",
+        "之夜",
+        "之日",
+    ];
+    for &closer in MULTI_CHAR_CLOSERS {
+        let mut search_from = body_start;
+        while let Some(rel) = cut_slice[search_from..].find(closer) {
+            let pos = search_from + rel;
+            let abs_end = pos + closer.len();
+            search_from = abs_end;
+            let before_closer = &cut_slice[body_start..pos];
+            if before_closer.chars().count() >= 2
+                && !is_cjk_non_condition_temporal_word(&cut_slice[body_start..abs_end])
+            {
+                consider(abs_end);
+            }
+        }
+    }
+
+    let marker_ends_with_zai = marker.ends_with('在');
+    for (rel_idx, ch) in body.char_indices() {
+        let abs_end = body_start + rel_idx + ch.len_utf8();
+        let candidate_prefix = &cut_slice[..abs_end];
+        let body_prefix = &cut_slice[body_start..abs_end];
+        match ch {
+            '时' | '后' => {
+                if is_valid_cjk_temporal_or_state_condition(body_prefix) {
+                    consider(abs_end);
+                }
+            }
+            '下' => {
+                if is_valid_cjk_temporal_or_state_condition(candidate_prefix) {
+                    consider(abs_end);
+                }
+            }
+            '中' | '内' if marker_ends_with_zai && body_prefix.chars().count() >= 3 => {
+                consider(abs_end);
+            }
+            _ => {}
+        }
+    }
+
+    match best_end {
+        Some(end) => cut_slice[..end].trim_end(),
+        None => cut_slice,
+    }
+}
+
+fn extract_cjk_shared_leading_condition_frame(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 3 {
+        return None;
+    }
+
+    // Match explicit conditional frame at the start of the pre-contrast clause, or an
+    // unambiguous multi-char conditional marker slightly inside (e.g. "战斗中只有在满月之夜...").
+    let mut found: Option<(usize, &str)> = None;
+    for &marker in SENTENCE_LEVEL_COND_STRONG_CJK {
+        if trimmed.starts_with(marker) {
+            found = Some((0, marker));
+            break;
+        }
+    }
+    if found.is_none()
+        && !is_cjk_non_cond_dang_or_ruo_prefix(trimmed)
+        && (trimmed.starts_with('若') || trimmed.starts_with('当'))
+    {
+        let marker = if trimmed.starts_with('若') {
+            "若"
+        } else {
+            "当"
+        };
+        found = Some((0, marker));
+    }
+    if found.is_none() {
+        for &marker in SENTENCE_LEVEL_COND_STRONG_CJK {
+            if let Some(pos) = trimmed.find(marker)
+                && found.is_none_or(|(best_pos, best_m)| {
+                    pos < best_pos || (pos == best_pos && marker.len() > best_m.len())
+                })
+            {
+                found = Some((pos, marker));
+            }
+        }
+    }
+    let (start_pos, marker) = found?;
+    let candidate = &trimmed[start_pos..];
+    let body_start = marker.len();
+
+    const PRE_CONTRAST_CLAUSE_CUTS_CJK: &[&str] = &[
+        "绝对不",
+        "并不会",
+        "并不是",
+        "不需要",
+        "不会",
+        "绝不",
+        "决不",
+        "并非",
+        "不是",
+        "绝非",
+        "无法",
+        "不能",
+        "不可",
+        "未能",
+        "没能",
+        "没有",
+        "不再",
+        "并未",
+        "尚未",
+        "从未",
+        "从不",
+        "永不",
+        "禁止",
+        "严禁",
+        "切勿",
+        "不必",
+        "无需",
+        "不须",
+        "无须",
+        "不",
+        "未",
+        "没",
+        "则会",
+        "才会",
+        "便会",
+        "就会",
+        "方能",
+        "必会",
+        "都会",
+        "将会",
+        "会立刻",
+        "将立刻",
+        "立刻",
+        "则",
+        "就",
+        "便",
+        "才",
+        "会",
+        "将",
+        "必须",
+        "需要",
+        "唤醒",
+        "触发",
+        "启动",
+        "激活",
+        "激发",
+        "引发",
+        "引起",
+        "导致",
+        "引动",
+    ];
+    let mut cut_at = candidate.len();
+    for &cut in PRE_CONTRAST_CLAUSE_CUTS_CJK {
+        let mut search_from = body_start;
+        while let Some(rel) = candidate[search_from..].find(cut) {
+            let abs = search_from + rel;
+            search_from = abs + cut.len();
+            if abs <= body_start || abs >= cut_at {
+                break;
+            }
+            if cut.chars().count() == 1 {
+                let cut_ch = cut.chars().next().unwrap_or_default();
+                if matches!(cut_ch, '不' | '未' | '没')
+                    && is_cjk_non_negation_single_char(cut_ch, &candidate[..abs])
+                {
+                    continue;
+                }
+            }
+            cut_at = abs;
+            break;
+        }
+    }
+
+    let raw_cut = candidate[..cut_at].trim();
+    let cond = if cut_at < candidate.len() {
+        trim_cjk_trailing_inline_subject_after_frame_closer(raw_cut, marker)
+    } else {
+        raw_cut
+    };
+    if cond.chars().count() <= marker.chars().count() + 1 {
+        return None;
+    }
+    if marker == "当" && !is_valid_cjk_temporal_or_state_condition(cond) {
+        return None;
+    }
+    Some(truncate_condition_snippet(cond))
+}
+
+fn extract_en_shared_leading_condition_frame(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.len() < 4 {
+        return None;
+    }
+    let lower_ascii = trimmed.to_ascii_lowercase();
+    let marker = SENTENCE_LEVEL_COND_EN
+        .iter()
+        .copied()
+        .find(|&m| starts_with_ascii_word(&lower_ascii, m))?;
+
+    let after_marker_lower = lower_ascii[marker.len()..].trim_start();
+    if matches!(marker, "if" | "only if") && starts_with_ascii_word(after_marker_lower, "not") {
+        return None;
+    }
+
+    const PRE_CONTRAST_CUTS_EN: &[&str] = &[
+        "will not",
+        "does not",
+        "do not",
+        "did not",
+        "would not",
+        "should not",
+        "could not",
+        "must not",
+        "cannot",
+        "can't",
+        "won't",
+        "doesn't",
+        "don't",
+        "didn't",
+        "never",
+        "fails to",
+        "fail to",
+        "failed to",
+        "without",
+        "triggers",
+        "activates",
+        "awakens",
+        "causes",
+        "requires",
+        "trigger",
+        "activate",
+        "awaken",
+        "cause",
+        "require",
+    ];
+    let body_lower = &lower_ascii[marker.len()..];
+    let mut cut_at = trimmed.len();
+    for &cut in PRE_CONTRAST_CUTS_EN {
+        if let Some(rel) = find_first_ascii_word(body_lower, cut) {
+            let abs = marker.len() + rel;
+            if abs > marker.len() && abs < cut_at && trimmed.is_char_boundary(abs) {
+                cut_at = abs;
+            }
+        }
+    }
+
+    let candidate = trim_en_trailing_condition_bridges(trimmed[..cut_at].trim());
+    let body = candidate.get(marker.len()..).unwrap_or("").trim();
+    if body.len() >= 2 && body.chars().any(|c| c.is_alphanumeric()) {
+        return Some(truncate_condition_snippet(candidate));
+    }
+    None
+}
+
+fn extract_shared_leading_condition_frame(text: &str) -> Option<String> {
+    extract_cjk_shared_leading_condition_frame(text)
+        .or_else(|| extract_en_shared_leading_condition_frame(text))
+}
+
+fn match_immediate_preceding_comma_condition(
+    cond_clause: &str,
+    is_trigger_verb: bool,
+) -> Option<String> {
+    let cond_lower = normalize_ascii_for_cue_match(cond_clause);
+    let has_leading_cjk = SENTENCE_LEVEL_COND_STRONG_CJK
+        .iter()
+        .any(|&m| cond_clause.starts_with(m))
+        || (!is_cjk_non_cond_dang_or_ruo_prefix(cond_clause)
+            && (cond_clause.starts_with('若')
+                || (cond_clause.starts_with('当') && cond_clause.chars().count() >= 3)));
+    let has_leading_en = SENTENCE_LEVEL_COND_EN
+        .iter()
+        .chain(ACTION_COND_EN.iter())
+        .chain(is_trigger_verb.then_some(&"by"))
+        .any(|&m| {
             cond_lower.starts_with(m)
                 && cond_lower
                     .as_bytes()
                     .get(m.len())
                     .is_some_and(|b| !b.is_ascii_alphanumeric())
         });
-        let has_temporal_suffix = cond_clause.ends_with("之时")
-            || cond_clause.ends_with("之际")
-            || cond_clause.ends_with("条件下")
-            || cond_clause.ends_with("情况下")
-            || (cond_clause.ends_with('时') && cond_clause.chars().count() >= 3);
+    let has_temporal_or_state_suffix = is_valid_cjk_temporal_or_state_condition(cond_clause);
+    let has_action_precondition_cjk =
+        is_trigger_verb && is_valid_cjk_instrumental_condition(cond_clause);
 
-        if (has_leading_cjk || has_leading_en || has_temporal_suffix)
-            && cond_clause.chars().count() >= 2
+    if (has_leading_cjk
+        || has_leading_en
+        || has_temporal_or_state_suffix
+        || has_action_precondition_cjk)
+        && cond_clause.chars().count() >= 2
+    {
+        return Some(truncate_condition_snippet(cond_clause));
+    }
+    None
+}
+
+fn match_sentence_level_condition_clause(cond_clause: &str) -> Option<String> {
+    let trimmed = cond_clause.trim();
+    if trimmed.chars().count() < 2 {
+        return None;
+    }
+
+    if SENTENCE_LEVEL_COND_STRONG_CJK
+        .iter()
+        .any(|&m| trimmed.starts_with(m))
+    {
+        return Some(truncate_condition_snippet(trimmed));
+    }
+    if !is_cjk_non_cond_dang_or_ruo_prefix(trimmed) {
+        if trimmed.starts_with('若') && trimmed.chars().count() >= 3 {
+            return Some(truncate_condition_snippet(trimmed));
+        }
+        if trimmed.starts_with('当')
+            && (is_valid_cjk_temporal_or_state_condition(trimmed) || trimmed.ends_with('中'))
         {
-            return truncate_condition_snippet(cond_clause);
+            return Some(truncate_condition_snippet(trimmed));
         }
     }
 
-    // 2. Check inline conditional inside `prefix_clause` (e.g. "若银匕沾血则唤醒" / "仅当满月时才会启动").
+    let cond_lower = normalize_ascii_for_cue_match(trimmed);
+    if SENTENCE_LEVEL_COND_EN.iter().any(|&m| {
+        cond_lower.starts_with(m)
+            && cond_lower
+                .as_bytes()
+                .get(m.len())
+                .is_some_and(|b| !b.is_ascii_alphanumeric())
+    }) {
+        return Some(truncate_condition_snippet(trimmed));
+    }
+
+    None
+}
+
+fn extract_preceding_comma_condition(
+    ctx: &ConditionExtractionContext<'_>,
+    is_trigger_verb: bool,
+) -> Option<String> {
+    if ctx.prefix_sentence.len() <= ctx.prefix_clause.len() {
+        return None;
+    }
+    let before_clause = ctx.prefix_sentence[..ctx.prefix_sentence.len() - ctx.prefix_clause.len()]
+        .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '，' | ','));
+
+    for (idx, raw_clause) in before_clause.rsplit(['，', ',']).enumerate() {
+        let cond_clause = raw_clause.trim();
+        if cond_clause.chars().count() < 2 {
+            continue;
+        }
+        // When the current clause began directly after a comma with a contrast conjunction
+        // (e.g. `"只有在满月之夜银匕不会触发护盾，而是会触发"`), the immediately preceding clause
+        // is the negated contrast branch rather than a standalone condition.
+        if idx == 0 && ctx.had_contrast && ctx.pre_contrast_prefix.is_none() {
+            if let Some(shared) = extract_shared_leading_condition_frame(cond_clause) {
+                return Some(shared);
+            }
+            continue;
+        }
+        if idx == 0 {
+            if let Some(cond) =
+                match_immediate_preceding_comma_condition(cond_clause, is_trigger_verb)
+            {
+                return Some(cond);
+            }
+        } else if let Some(cond) = match_sentence_level_condition_clause(cond_clause) {
+            return Some(cond);
+        }
+    }
+    None
+}
+
+fn match_suffix_condition_clause(clause: &str, is_same_clause: bool) -> Option<String> {
+    let mut trimmed = clause.trim();
+    if (trimmed.starts_with('（') && trimmed.ends_with('）'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')'))
+    {
+        let open_len = trimmed.chars().next().map_or(0, char::len_utf8);
+        let close_len = trimmed.chars().next_back().map_or(0, char::len_utf8);
+        if trimmed.len() >= open_len + close_len {
+            trimmed = trimmed[open_len..trimmed.len() - close_len].trim();
+        }
+    }
+    if trimmed.len() < 3 {
+        return None;
+    }
+
+    // 1. Explicit Chinese post-mention condition cues (e.g. "前提是鲜血滴入凹槽",
+    //    "仅在满月之夜生效", "仅当满月之时", "但前提是...").
+    const SUFFIX_COND_CJK: &[&str] = &[
+        "前提是",
+        "前提为",
+        "条件是",
+        "条件为",
+        "只有在",
+        "只有当",
+        "仅在",
+        "仅当",
+    ];
+    let mut cjk_head = trimmed;
+    if !is_same_clause {
+        for &lead in &[
+            "但是", "然而", "不过", "并且", "而且", "但", "却", "且", "并", "其", "此",
+        ] {
+            if let Some(rest) = cjk_head.strip_prefix(lead) {
+                let rest = rest.trim_start();
+                if SUFFIX_COND_CJK.iter().any(|&cue| rest.starts_with(cue)) {
+                    cjk_head = rest;
+                }
+                break;
+            }
+        }
+    }
+    for &cue in SUFFIX_COND_CJK {
+        if let Some(body) = cjk_head.strip_prefix(cue) {
+            let body = body.trim();
+            if body.chars().count() >= 2 {
+                return Some(truncate_condition_snippet(cjk_head));
+            }
+        }
+    }
+
+    // 2. Explicit English post-mention condition cues (e.g. "only if blood touches the groove",
+    //    "provided that the seal is broken", "as long as...", "when...", "if...").
+    const SUFFIX_COND_STRONG_EN: &[&str] = &[
+        "only if",
+        "only when",
+        "provided that",
+        "on condition that",
+        "as long as",
+    ];
+    const SUFFIX_COND_ALL_EN: &[&str] = &[
+        "only if",
+        "only when",
+        "provided that",
+        "on condition that",
+        "as long as",
+        "provided",
+        "when",
+        "if",
+    ];
+    let en_body_ok = |cue: &str, body_orig: &str, body_lower: &str| -> bool {
+        if body_orig.len() < 2 || !body_orig.chars().any(|c| c.is_alphanumeric()) {
+            return false;
+        }
+        if matches!(cue, "if" | "only if")
+            && (starts_with_ascii_word(body_lower, "not") || matches!(body_lower, "so" | "any"))
+        {
+            return false;
+        }
+        if cue == "provided" && is_passive_en_provided_body(body_lower) {
+            return false;
+        }
+        if starts_with_ascii_word(body_lower, "unless") {
+            return false;
+        }
+        true
+    };
+
+    let mut en_slice = trimmed;
+    let mut lower_ascii = en_slice.to_ascii_lowercase();
+    if !is_same_clause {
+        for &lead in &["but", "yet", "though"] {
+            if starts_with_ascii_word(&lower_ascii, lead) {
+                let after = en_slice[lead.len()..].trim_start();
+                let after_lower = after.to_ascii_lowercase();
+                if SUFFIX_COND_STRONG_EN
+                    .iter()
+                    .any(|&cue| starts_with_ascii_word(&after_lower, cue))
+                {
+                    en_slice = after;
+                    lower_ascii = after_lower;
+                }
+                break;
+            }
+        }
+    }
+
+    for &cue in SUFFIX_COND_ALL_EN {
+        if starts_with_ascii_word(&lower_ascii, cue) {
+            let body_orig = en_slice[cue.len()..].trim();
+            let body_lower = lower_ascii[cue.len()..].trim();
+            if en_body_ok(cue, body_orig, body_lower) {
+                return Some(truncate_condition_snippet(en_slice));
+            }
+            return None;
+        }
+    }
+
+    if is_same_clause {
+        const DISALLOWED_BEFORE_SUFFIX_COND_EN: &[&str] = &[
+            "and", "or", "but", "however", "yet", "which", "that", "who", "whose", "where", "as",
+            "even", "what", "whether", "rather", "instead", "causing", "making", "leaving",
+            "since", "from", "until",
+        ];
+        let mut best: Option<(usize, usize, &str)> = None; // (pos, len, cue)
+        for &cue in SUFFIX_COND_ALL_EN {
+            if let Some(pos) = find_first_ascii_word(&lower_ascii, cue)
+                && pos > 0
+                && en_slice.is_char_boundary(pos)
+            {
+                let before_words: Vec<&str> = lower_ascii[..pos].split_whitespace().collect();
+                if before_words.len() <= 2
+                    && !before_words
+                        .iter()
+                        .any(|w| DISALLOWED_BEFORE_SUFFIX_COND_EN.contains(w))
+                    && best.is_none_or(|(b_pos, b_len, _)| {
+                        pos < b_pos || (pos == b_pos && cue.len() > b_len)
+                    })
+                {
+                    best = Some((pos, cue.len(), cue));
+                }
+            }
+        }
+        if let Some((pos, len, cue)) = best {
+            let candidate = en_slice[pos..].trim();
+            let body_orig = en_slice[pos + len..].trim();
+            let body_lower = lower_ascii[pos + len..].trim();
+            if en_body_ok(cue, body_orig, body_lower) {
+                return Some(truncate_condition_snippet(candidate));
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_suffix_post_condition(suffix_sentence: &str, suffix_clause: &str) -> Option<String> {
+    if let Some(cond) = match_suffix_condition_clause(suffix_clause, true) {
+        return Some(cond);
+    }
+
+    let after_first_clause = suffix_sentence
+        .strip_prefix(suffix_clause)
+        .unwrap_or("")
+        .trim_start();
+    if after_first_clause.starts_with(['，', ',']) {
+        let rest_after_comma = after_first_clause
+            .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '，' | ','));
+        let next_clause = rest_after_comma
+            .split(['，', ','])
+            .next()
+            .unwrap_or(rest_after_comma)
+            .trim();
+        if let Some(cond) = match_suffix_condition_clause(next_clause, false) {
+            return Some(cond);
+        }
+    }
+    None
+}
+
+fn extract_positive_condition(ctx: &ConditionExtractionContext<'_>) -> String {
+    let is_trigger_verb = matches!(
+        ctx.explicit_verb_match.map(|m| m.relation),
+        Some(DependencyRelation::Triggers)
+    );
+    let is_trigger_or_require = matches!(
+        ctx.explicit_verb_match.map(|m| m.relation),
+        Some(DependencyRelation::Triggers | DependencyRelation::Requires)
+    );
+
+    // 1. Check preceding comma-separated clauses in the same sentence, walking backwards so both
+    //    immediately preceding clauses ("银匕沾染鲜血时，会立刻唤醒") and sentence-initial
+    //    conditions separated by multiple commas ("只有在满月之夜，银匕会发光，并会触发") are
+    //    preserved.
+    if let Some(cond) = extract_preceding_comma_condition(ctx, is_trigger_verb) {
+        return cond;
+    }
+
+    // 2. When `effective_prefix_clause` was contrast-clipped from a comma-free prefix clause
+    //    (e.g. "只有在满月之夜银匕不会触发护盾而是会触发"), inspect the pre-contrast portion for
+    //    a shared sentence-initial conditional frame without pulling in the negated clause.
+    if let Some(pre_contrast) = ctx.pre_contrast_prefix
+        && let Some(cond) = extract_shared_leading_condition_frame(pre_contrast)
+    {
+        return cond;
+    }
+
+    // 3. Check inline conditional inside `effective_prefix_clause`
+    //    (e.g. "只有在满月之夜才会触发" / "若银匕沾血则唤醒" / "仅当满月时才会启动").
     const INLINE_COND_CJK: &[&str] = &[
         "只有在",
         "只有当",
         "仅当",
+        "仅在",
         "如果",
         "倘若",
         "假如",
         "一旦",
         "每当",
+        "只要",
         "若",
     ];
     const CONSEQUENCE_CUTS_CJK: &[&str] = &[
@@ -1469,8 +2764,11 @@ fn extract_positive_condition(prefix_sentence: &str, prefix_clause: &str) -> Str
         "激活",
     ];
     for &marker in INLINE_COND_CJK {
-        if let Some(pos) = prefix_clause.find(marker) {
-            let candidate = &prefix_clause[pos..];
+        if let Some(pos) = ctx.effective_prefix_clause.find(marker) {
+            let candidate = &ctx.effective_prefix_clause[pos..];
+            if marker == "若" && is_cjk_non_cond_dang_or_ruo_prefix(candidate) {
+                continue;
+            }
             let body_start = marker.len();
             let mut cut_at = candidate.len();
             for &cut in CONSEQUENCE_CUTS_CJK {
@@ -1488,63 +2786,163 @@ fn extract_positive_condition(prefix_sentence: &str, prefix_clause: &str) -> Str
         }
     }
 
-    let clause_lower = normalize_ascii_for_cue_match(prefix_clause);
-    for &marker in LEADING_COND_EN {
-        if let Some(pos) = find_last_ascii_word(&clause_lower, marker)
-            && prefix_clause.is_char_boundary(pos)
-        {
-            let candidate = prefix_clause[pos..].trim();
-            if candidate.len() > marker.len() + 2 {
+    // 4. Check inline CJK temporal/state/instrumental prerequisite right before a trigger/require
+    //    verb (e.g. "银匕滴血后会触发", "把一滴血滴在凹槽时才会唤醒", "在满月条件下会激活",
+    //    "以鲜血涂抹即可触发"), while refusing to over-extract unconditional statements.
+    if is_trigger_or_require
+        && let Some(m) = ctx.explicit_verb_match
+        && !m.verb_is_en
+    {
+        let before_verb = match m.prefix_verb_pos {
+            Some(verb_pos) => {
+                let window_offset = ctx
+                    .effective_prefix_clause
+                    .len()
+                    .saturating_sub(ctx.prefix_window_len);
+                let abs_pos = window_offset + verb_pos;
+                if ctx.effective_prefix_clause.is_char_boundary(abs_pos) {
+                    ctx.effective_prefix_clause[..abs_pos].trim_end()
+                } else {
+                    ""
+                }
+            }
+            None => ctx.effective_prefix_clause.trim_end(),
+        };
+        if !before_verb.is_empty() {
+            const CJK_TRAILING_BRIDGES: &[&str] = &[
+                "才会", "便会", "就会", "则会", "方会", "必会", "都会", "将会", "即可", "便可",
+                "就可", "方能", "才能", "便能", "就能", "必将", "必然", "必定", "必须", "需要",
+                "立刻", "立即", "马上", "瞬间", "自动", "强制", "直接", "仍会", "还会", "也会",
+                "会", "将", "即", "便", "才", "则", "就", "可", "能", "必", "须", "仍",
+            ];
+            let mut cur = before_verb;
+            let mut stripped_bridge = false;
+            loop {
+                let mut changed = false;
+                for &bridge in CJK_TRAILING_BRIDGES {
+                    if let Some(rest) = cur.strip_suffix(bridge) {
+                        cur = rest.trim_end();
+                        stripped_bridge = true;
+                        changed = true;
+                        break;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let candidate = cur.trim();
+            if is_valid_cjk_temporal_or_state_condition(candidate) {
+                return truncate_condition_snippet(candidate);
+            }
+            if is_trigger_verb
+                && stripped_bridge
+                && contains_cjk_inline_instrumental_marker(candidate)
+            {
                 return truncate_condition_snippet(candidate);
             }
         }
     }
 
+    // 5. Check inline English conditional/action frames before trigger/require verbs
+    //    (e.g. "upon <action>", "after <action>", "once <action>", "during <cond>",
+    //    "under <cond>", "by <action>", "only when <cond>", "if <cond>").
+    let en_search_slice = match ctx.explicit_verb_match {
+        Some(m) if m.verb_is_en => match m.prefix_verb_pos {
+            Some(verb_pos) => {
+                let window_offset = ctx
+                    .effective_prefix_clause
+                    .len()
+                    .saturating_sub(ctx.prefix_window_len);
+                let abs_pos = window_offset + verb_pos;
+                if ctx.effective_prefix_clause.is_char_boundary(abs_pos) {
+                    ctx.effective_prefix_clause[..abs_pos].trim_end()
+                } else {
+                    ctx.effective_prefix_clause
+                }
+            }
+            None => ctx.effective_prefix_clause.trim_end(),
+        },
+        _ => ctx.effective_prefix_clause,
+    };
+    let en_search_lower = en_search_slice.to_ascii_lowercase();
+    let en_has_prefix_verb = ctx
+        .explicit_verb_match
+        .is_some_and(|m| m.verb_is_en && m.prefix_verb_pos.is_some());
+    for &marker in SENTENCE_LEVEL_COND_EN
+        .iter()
+        .chain(
+            (is_trigger_or_require && en_has_prefix_verb)
+                .then_some(ACTION_COND_EN)
+                .into_iter()
+                .flatten(),
+        )
+        .chain((is_trigger_verb && en_has_prefix_verb).then_some(&"by"))
+    {
+        if let Some(pos) = find_last_ascii_word(&en_search_lower, marker)
+            && en_search_slice.is_char_boundary(pos)
+        {
+            let raw_candidate = en_search_slice[pos..].trim();
+            let candidate = trim_en_trailing_condition_bridges(raw_candidate);
+            let body = candidate.get(marker.len()..).unwrap_or("").trim();
+            if body.len() >= 2 && body.chars().any(|c| c.is_alphanumeric()) {
+                return truncate_condition_snippet(candidate);
+            }
+        }
+    }
+
+    // 6. Check explicit post-mention (suffix) activation conditions in `suffix_clause` and the
+    //    immediate next comma clause of `suffix_sentence` (e.g. "only if blood touches the groove",
+    //    "，前提是鲜血滴入凹槽", "，仅在满月之夜生效").
+    if let Some(cond) = extract_suffix_post_condition(ctx.suffix_sentence, ctx.suffix_clause) {
+        return cond;
+    }
+
     String::new()
 }
 
-fn extract_uncertain_condition(
-    prefix_sentence: &str,
-    prefix_clause: &str,
-    suffix_sentence: &str,
-) -> String {
-    if let Some(pos) = prefix_sentence.find("除非") {
-        let rest = &prefix_sentence[pos..];
+fn extract_uncertain_condition(ctx: &ConditionExtractionContext<'_>) -> String {
+    if let Some(pos) = ctx.prefix_sentence.find("除非") {
+        let rest = &ctx.prefix_sentence[pos..];
         let end = rest.find(['，', ',']).unwrap_or(rest.len());
         return truncate_condition_snippet(&rest[..end]);
     }
-    if let Some(pos) = suffix_sentence.find("除非") {
-        let rest = &suffix_sentence[pos..];
+    if let Some(pos) = ctx.suffix_sentence.find("除非") {
+        let rest = &ctx.suffix_sentence[pos..];
         let end = rest.find(['，', ',']).unwrap_or(rest.len());
         return truncate_condition_snippet(&rest[..end]);
     }
-    let prefix_sent_lower = normalize_ascii_for_cue_match(prefix_sentence);
+    let prefix_sent_lower = normalize_ascii_for_cue_match(ctx.prefix_sentence);
     if let Some(pos) = find_last_ascii_word(&prefix_sent_lower, "unless")
-        && prefix_sentence.is_char_boundary(pos)
+        && ctx.prefix_sentence.is_char_boundary(pos)
     {
-        let rest = &prefix_sentence[pos..];
+        let rest = &ctx.prefix_sentence[pos..];
         let end = rest.find([',', '，']).unwrap_or(rest.len());
         return truncate_condition_snippet(&rest[..end]);
     }
-    let suffix_sent_lower = normalize_ascii_for_cue_match(suffix_sentence);
+    let suffix_sent_lower = normalize_ascii_for_cue_match(ctx.suffix_sentence);
     if let Some(pos) = find_last_ascii_word(&suffix_sent_lower, "unless")
-        && suffix_sentence.is_char_boundary(pos)
+        && ctx.suffix_sentence.is_char_boundary(pos)
     {
-        let rest = &suffix_sentence[pos..];
+        let rest = &ctx.suffix_sentence[pos..];
         let end = rest.find([',', '，']).unwrap_or(rest.len());
         return truncate_condition_snippet(&rest[..end]);
     }
 
-    let positive_cond = extract_positive_condition(prefix_sentence, prefix_clause);
+    let positive_cond = extract_positive_condition(ctx);
     if !positive_cond.is_empty() {
         return positive_cond;
     }
 
-    let trimmed_clause = truncate_condition_snippet(prefix_clause);
+    let trimmed_clause = truncate_condition_snippet(ctx.effective_prefix_clause);
     if !trimmed_clause.is_empty() {
         return trimmed_clause;
     }
-    truncate_condition_snippet(suffix_sentence)
+    let trimmed_full_clause = truncate_condition_snippet(ctx.prefix_clause);
+    if !trimmed_full_clause.is_empty() {
+        return trimmed_full_clause;
+    }
+    truncate_condition_snippet(ctx.suffix_sentence)
 }
 
 fn infer_explicit_verb_relation(
@@ -1556,32 +2954,50 @@ fn infer_explicit_verb_relation(
     }
 
     let mut best: Option<(usize, usize, ExplicitVerbMatch)> = None;
-    let mut consider =
-        |pos: usize, end: usize, rel: DependencyRelation, local_polarity: LocalVerbPolarity| {
-            let len = end.saturating_sub(pos);
-            let candidate_key = (end, len);
-            if best.is_none_or(|(best_end, best_len, _)| candidate_key >= (best_end, best_len)) {
-                best = Some((
-                    end,
-                    len,
-                    ExplicitVerbMatch {
-                        relation: rel,
-                        local_polarity,
-                    },
-                ));
-            }
-        };
+    let mut consider = |pos: usize,
+                        end: usize,
+                        rel: DependencyRelation,
+                        local_polarity: LocalVerbPolarity,
+                        verb_is_en: bool| {
+        let len = end.saturating_sub(pos);
+        let candidate_key = (end, len);
+        if best.is_none_or(|(best_end, best_len, _)| candidate_key >= (best_end, best_len)) {
+            best = Some((
+                end,
+                len,
+                ExplicitVerbMatch {
+                    relation: rel,
+                    local_polarity,
+                    prefix_verb_pos: Some(pos),
+                    prefix_verb_end: Some(end),
+                    verb_is_en,
+                },
+            ));
+        }
+    };
 
     for &verb in TRIGGERS_VERBS_CJK {
         if let Some(pos) = prefix_window.rfind(verb) {
             let pol = classify_tight_cjk_verb_negation(&prefix_window[..pos]);
-            consider(pos, pos + verb.len(), DependencyRelation::Triggers, pol);
+            consider(
+                pos,
+                pos + verb.len(),
+                DependencyRelation::Triggers,
+                pol,
+                false,
+            );
         }
     }
     for &verb in TRIGGERS_VERBS_EN {
         if let Some(pos) = find_last_ascii_word(prefix_window_lower, verb) {
             let pol = classify_tight_en_verb_negation(&prefix_window_lower[..pos]);
-            consider(pos, pos + verb.len(), DependencyRelation::Triggers, pol);
+            consider(
+                pos,
+                pos + verb.len(),
+                DependencyRelation::Triggers,
+                pol,
+                true,
+            );
         }
     }
     for &verb in REQUIRES_VERBS_CJK
@@ -1590,13 +3006,25 @@ fn infer_explicit_verb_relation(
     {
         if let Some(pos) = prefix_window.rfind(verb) {
             let pol = classify_tight_cjk_verb_negation(&prefix_window[..pos]);
-            consider(pos, pos + verb.len(), DependencyRelation::Requires, pol);
+            consider(
+                pos,
+                pos + verb.len(),
+                DependencyRelation::Requires,
+                pol,
+                false,
+            );
         }
     }
     for &verb in REQUIRES_VERBS_EN {
         if let Some(pos) = find_last_ascii_word(prefix_window_lower, verb) {
             let pol = classify_tight_en_verb_negation(&prefix_window_lower[..pos]);
-            consider(pos, pos + verb.len(), DependencyRelation::Requires, pol);
+            consider(
+                pos,
+                pos + verb.len(),
+                DependencyRelation::Requires,
+                pol,
+                true,
+            );
         }
     }
     for &verb in SUPERSEDES_VERBS_CJK {
@@ -1608,6 +3036,7 @@ fn infer_explicit_verb_relation(
                     pos + verb.len(),
                     DependencyRelation::Supersedes,
                     LocalVerbPolarity::Affirmative,
+                    false,
                 );
                 break;
             }
@@ -1626,6 +3055,7 @@ fn infer_explicit_verb_relation(
                     pos + verb.len(),
                     DependencyRelation::Supersedes,
                     LocalVerbPolarity::Affirmative,
+                    true,
                 );
                 break;
             }
@@ -1654,14 +3084,20 @@ fn infer_explicit_verb_relation(
                 continue;
             }
             let pol = classify_tight_cjk_verb_negation(&prefix_window[..pos]);
-            consider(pos, after_pos, DependencyRelation::References, pol);
+            consider(pos, after_pos, DependencyRelation::References, pol, false);
             break;
         }
     }
     for &verb in REFERENCES_VERBS_EN {
         if let Some(pos) = find_last_ascii_word(prefix_window_lower, verb) {
             let pol = classify_tight_en_verb_negation(&prefix_window_lower[..pos]);
-            consider(pos, pos + verb.len(), DependencyRelation::References, pol);
+            consider(
+                pos,
+                pos + verb.len(),
+                DependencyRelation::References,
+                pol,
+                true,
+            );
         }
     }
 
@@ -1690,14 +3126,14 @@ fn has_passive_agent_prefix(prefix_window: &str, prefix_window_lower: &str) -> b
     })
 }
 
-fn find_causative_prefix_cjk(prefix_window: &str) -> Option<LocalVerbPolarity> {
-    let mut best: Option<(usize, usize, LocalVerbPolarity)> = None;
+fn find_causative_prefix_cjk(prefix_window: &str) -> Option<(usize, usize, LocalVerbPolarity)> {
+    let mut best: Option<(usize, usize, usize, LocalVerbPolarity)> = None;
     let mut consider = |pos: usize, end: usize| {
         let len = end.saturating_sub(pos);
         let key = (end, len);
-        if best.is_none_or(|(best_end, best_len, _)| key >= (best_end, best_len)) {
+        if best.is_none_or(|(best_end, best_len, _, _)| key >= (best_end, best_len)) {
             let pol = classify_tight_cjk_verb_negation(&prefix_window[..pos]);
-            best = Some((end, len, pol));
+            best = Some((end, len, pos, pol));
         }
     };
 
@@ -1766,26 +3202,28 @@ fn find_causative_prefix_cjk(prefix_window: &str) -> Option<LocalVerbPolarity> {
             _ => {}
         }
     }
-    best.map(|(_, _, pol)| pol)
+    best.map(|(end, _, pos, pol)| (pos, end, pol))
 }
 
-fn find_causative_prefix_en(prefix_window_lower: &str) -> Option<LocalVerbPolarity> {
+fn find_causative_prefix_en(
+    prefix_window_lower: &str,
+) -> Option<(usize, usize, LocalVerbPolarity)> {
     const EN_CAUSATIVES: &[&str] = &[
         "make", "makes", "made", "cause", "causes", "caused", "force", "forces", "forced", "let",
         "lets",
     ];
-    let mut best: Option<(usize, usize, LocalVerbPolarity)> = None;
+    let mut best: Option<(usize, usize, usize, LocalVerbPolarity)> = None;
     for &cue in EN_CAUSATIVES {
         if let Some(pos) = find_last_ascii_word(prefix_window_lower, cue) {
             let end = pos + cue.len();
             let key = (end, cue.len());
-            if best.is_none_or(|(best_end, best_len, _)| key >= (best_end, best_len)) {
+            if best.is_none_or(|(best_end, best_len, _, _)| key >= (best_end, best_len)) {
                 let pol = classify_tight_en_verb_negation(&prefix_window_lower[..pos]);
-                best = Some((end, cue.len(), pol));
+                best = Some((end, cue.len(), pos, pol));
             }
         }
     }
-    best.map(|(_, _, pol)| pol)
+    best.map(|(end, _, pos, pol)| (pos, end, pol))
 }
 
 fn is_post_nominal_non_predicate_cjk_suffix(after_verb: &str) -> bool {
@@ -1943,12 +3381,17 @@ fn infer_post_nominal_trigger_relation(
                 }
             };
             let local_polarity = combine_local_polarities(
-                causative_cjk.unwrap_or(LocalVerbPolarity::Affirmative),
+                causative_cjk
+                    .map(|(_, _, pol)| pol)
+                    .unwrap_or(LocalVerbPolarity::Affirmative),
                 post_verb_polarity,
             );
             return Some(ExplicitVerbMatch {
                 relation: DependencyRelation::Triggers,
                 local_polarity,
+                prefix_verb_pos: causative_cjk.map(|(p, _, _)| p),
+                prefix_verb_end: causative_cjk.map(|(_, e, _)| e),
+                verb_is_en: false,
             });
         }
     }
@@ -2041,12 +3484,17 @@ fn infer_post_nominal_trigger_relation(
         };
         if before_words.len() <= max_before_words && base_form_ok && after_ok {
             let local_polarity = combine_local_polarities(
-                causative_en.unwrap_or(LocalVerbPolarity::Affirmative),
+                causative_en
+                    .map(|(_, _, pol)| pol)
+                    .unwrap_or(LocalVerbPolarity::Affirmative),
                 post_verb_polarity,
             );
             return Some(ExplicitVerbMatch {
                 relation: DependencyRelation::Triggers,
                 local_polarity,
+                prefix_verb_pos: causative_en.map(|(p, _, _)| p),
+                prefix_verb_end: causative_en.map(|(_, e, _)| e),
+                verb_is_en: true,
             });
         }
     }
@@ -2061,28 +3509,22 @@ pub fn infer_dependency_semantics(
     suffix: &str,
     is_explicit_bracket_or_callout: bool,
 ) -> InferredDependencySemantics {
-    let prefix_sentence = prefix
-        .rsplit(is_sentence_break)
-        .next()
-        .unwrap_or(prefix)
-        .trim_end();
-    let prefix_clause = prefix
+    let prefix_sentence = slice_current_prefix_sentence(prefix);
+    let prefix_clause = prefix_sentence
         .rsplit(is_clause_break)
         .next()
-        .unwrap_or(prefix)
+        .unwrap_or(prefix_sentence)
         .trim_end();
-    let prefix_window = slice_trailing_chars(prefix_clause, SEMANTIC_WINDOW_CHARS);
+    let contrast_split = clip_prefix_after_contrast_conjunction(prefix_clause);
+    let effective_prefix_clause = contrast_split.effective_clause.trim();
+    let prefix_window = slice_trailing_chars(effective_prefix_clause, SEMANTIC_WINDOW_CHARS);
     let prefix_window_lower = normalize_ascii_for_cue_match(prefix_window);
 
-    let suffix_sentence = suffix
-        .split(is_sentence_break)
-        .next()
-        .unwrap_or(suffix)
-        .trim_start();
-    let suffix_clause = suffix
+    let suffix_sentence = slice_current_suffix_sentence(suffix);
+    let suffix_clause = suffix_sentence
         .split(is_clause_break)
         .next()
-        .unwrap_or(suffix)
+        .unwrap_or(suffix_sentence)
         .trim_start();
     let suffix_window = slice_leading_chars(suffix_clause, SEMANTIC_WINDOW_CHARS);
     let suffix_self_window = clip_suffix_for_self_status(suffix_window);
@@ -2103,10 +3545,22 @@ pub fn infer_dependency_semantics(
         .unwrap_or(LocalVerbPolarity::Affirmative);
     let relation = explicit_verb.unwrap_or(DependencyRelation::References);
 
+    let condition_ctx = ConditionExtractionContext {
+        prefix_sentence,
+        prefix_clause,
+        effective_prefix_clause,
+        pre_contrast_prefix: contrast_split.pre_contrast,
+        had_contrast: contrast_split.clipped,
+        suffix_sentence,
+        suffix_clause,
+        explicit_verb_match,
+        prefix_window_len: prefix_window.len(),
+    };
+
     // 1. Obsolescence / supersession cues in prefix or suffix of the same clause.
     if explicit_verb == Some(DependencyRelation::Supersedes)
         || contains_obsolescence_cue(prefix_window, &prefix_window_lower)
-        || contains_obsolescence_cue(suffix_self_window, &suffix_self_lower)
+        || contains_suffix_obsolescence_cue(suffix_self_window, &suffix_self_lower)
     {
         return InferredDependencySemantics {
             relation: DependencyRelation::Supersedes,
@@ -2144,8 +3598,7 @@ pub fn infer_dependency_semantics(
         || has_exception_after_comma;
 
     if has_double_negation || has_exception || local_verb_polarity == LocalVerbPolarity::Uncertain {
-        let condition =
-            extract_uncertain_condition(prefix_sentence, prefix_clause, suffix_sentence);
+        let condition = extract_uncertain_condition(&condition_ctx);
         return InferredDependencySemantics {
             relation,
             polarity: DependencyPolarity::Uncertain,
@@ -2154,13 +3607,13 @@ pub fn infer_dependency_semantics(
         };
     }
 
-    // 3. Clear single negation (tight verb-local or clause prefix/suffix negation).
-    let has_prefix_negation = contains_cjk_prefix_negation(prefix_window)
-        || contains_en_prefix_negation(&prefix_window_lower);
+    // 3. Clear single negation vs fail-open ambiguous negation ("疑罪从 Agent").
+    let prefix_neg_signal =
+        classify_prefix_negation(prefix_window, &prefix_window_lower, explicit_verb_match);
     let has_suffix_negation = contains_any_cjk(suffix_self_window, NEGATION_SUFFIX_CUES_CJK)
         || contains_any_ascii_cue(&suffix_self_lower, NEGATION_SUFFIX_CUES_EN);
     if local_verb_polarity == LocalVerbPolarity::Negated
-        || has_prefix_negation
+        || prefix_neg_signal == PrefixNegationSignal::ClearNegated
         || has_suffix_negation
     {
         return InferredDependencySemantics {
@@ -2170,6 +3623,15 @@ pub fn infer_dependency_semantics(
             activation_condition: String::new(),
         };
     }
+    if prefix_neg_signal == PrefixNegationSignal::AmbiguousFailOpen {
+        let condition = extract_uncertain_condition(&condition_ctx);
+        return InferredDependencySemantics {
+            relation,
+            polarity: DependencyPolarity::Uncertain,
+            activation_confidence: UNCERTAIN_ACTIVATION_CONFIDENCE,
+            activation_condition: condition,
+        };
+    }
 
     // 4. Speculative / hypothetical / historical / narrative-hearsay modality.
     let has_speculative = contains_any_cjk(prefix_window, SPECULATIVE_CUES_CJK)
@@ -2177,8 +3639,7 @@ pub fn infer_dependency_semantics(
         || contains_any_cjk(suffix_self_window, SPECULATIVE_CUES_CJK)
         || contains_any_ascii_cue(&suffix_self_lower, SPECULATIVE_CUES_EN);
     if has_speculative {
-        let condition =
-            extract_uncertain_condition(prefix_sentence, prefix_clause, suffix_sentence);
+        let condition = extract_uncertain_condition(&condition_ctx);
         return InferredDependencySemantics {
             relation,
             polarity: DependencyPolarity::Uncertain,
@@ -2197,7 +3658,7 @@ pub fn infer_dependency_semantics(
         None if is_explicit_bracket_or_callout => BRACKET_CALLOUT_ACTIVATION_CONFIDENCE,
         None => BARE_PROSE_ACTIVATION_CONFIDENCE,
     };
-    let activation_condition = extract_positive_condition(prefix_sentence, prefix_clause);
+    let activation_condition = extract_positive_condition(&condition_ctx);
 
     InferredDependencySemantics {
         relation,
@@ -2337,6 +3798,19 @@ fn trim_concise_mention_phrase(raw_clause: &str) -> &str {
         "并且",
         "并将",
         "并使",
+        "反而是",
+        "而不是",
+        "而是",
+        "而非",
+        "反而",
+        "但是",
+        "然而",
+        "不过",
+        "却是",
+        "却会",
+        "却能",
+        "却将",
+        "却不",
         "从而",
         "进而",
         "然后",
@@ -2345,6 +3819,14 @@ fn trim_concise_mention_phrase(raw_clause: &str) -> &str {
         "引起",
         "引发",
         "需要",
+        "前提是",
+        "前提为",
+        "条件是",
+        "条件为",
+        "只有在",
+        "只有当",
+        "仅在",
+        "仅当",
         "详见",
         "参见",
         "条文",
@@ -2367,6 +3849,13 @@ fn trim_concise_mention_phrase(raw_clause: &str) -> &str {
     let s_lower = s.to_ascii_lowercase();
     let mut en_cut = s.len();
     for stop in [
+        " only if ",
+        " only when ",
+        " provided ",
+        " on condition ",
+        " as long as ",
+        " unless ",
+        " if ",
         " which ",
         " that ",
         " when ",
@@ -2383,6 +3872,11 @@ fn trim_concise_mention_phrase(raw_clause: &str) -> &str {
         " from ",
         " by ",
         " as ",
+        " instead ",
+        " rather ",
+        " but ",
+        " however ",
+        " yet ",
         " immediately",
     ] {
         if let Some(pos) = s_lower.find(stop)
@@ -3168,10 +4662,22 @@ fn resolve_exact_targets_for_source<'a>(
 }
 
 fn normalize_for_direct_scan(text: &str) -> (String, String, Vec<(usize, usize)>) {
-    let without_acu = strip_acu_meta_comment(text);
-    let cleaned = policy_directive_regex()
-        .replace_all(&without_acu, " ")
-        .into_owned();
+    // Preserve newline sentence boundaries instead of letting `strip_acu_meta_comment` collapse
+    // line breaks into spaces and bleed clauses across lines or from unit titles into body text.
+    let cleaned = text
+        .lines()
+        .map(|line| {
+            let without_acu = if line.contains("<!--") || line.contains("ACU_SKILL_META") {
+                strip_acu_meta_comment(line)
+            } else {
+                line.to_string()
+            };
+            policy_directive_regex()
+                .replace_all(&without_acu, " ")
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut norm = String::with_capacity(cleaned.len());
     let mut char_spans = Vec::<(usize, usize)>::with_capacity(cleaned.len());
     for (byte_idx, ch) in cleaned.char_indices() {
@@ -3337,6 +4843,217 @@ impl DirectScanIndex {
     }
 }
 
+enum FuzzyBucketKey {
+    LeadingCjk(char, char),
+    ShortNorm(String),
+}
+
+/// Lossless bucket key derived from `cjk_variant_similarity`'s necessary conditions:
+/// - Non-equal tokens with `cjk_variant_similarity(a, b) > 0.0` must share the first two CJK
+///   characters after `strip_classical_particles(normalize_entity_token(...))`.
+/// - Tokens equal after `normalize_entity_token` with fewer than 2 CJK characters left after
+///   particle stripping (e.g. `"月之"`) still return `1.0`, so they are indexed by `ShortNorm`.
+fn fuzzy_bucket_key(raw: &str) -> Option<FuzzyBucketKey> {
+    let norm = normalize_entity_token(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let stem = strip_classical_particles(&norm);
+    let mut cjk = stem.chars().filter(|&ch| is_cjk_char(ch));
+    match (cjk.next(), cjk.next()) {
+        (Some(c0), Some(c1)) => Some(FuzzyBucketKey::LeadingCjk(c0, c1)),
+        _ => Some(FuzzyBucketKey::ShortNorm(norm)),
+    }
+}
+
+struct FuzzyTargetBucketEntry {
+    target_idx: usize,
+    unit_alias_pairs: Vec<(String, String)>,
+}
+
+#[derive(Debug, PartialEq)]
+struct FuzzyMatchWinner<'a> {
+    target_book: &'a str,
+    target_uid: i64,
+    target_unit_id: String,
+    score: f32,
+}
+
+fn find_fuzzy_winner_in_targets<'a, I>(
+    source_book: &str,
+    source_uid: i64,
+    source_unit_id: &str,
+    mention_norm: &str,
+    same_book_only: bool,
+    targets: I,
+) -> Option<FuzzyMatchWinner<'a>>
+where
+    I: IntoIterator<Item = (&'a str, i64, &'a [(String, String)])>,
+{
+    let mut top1_score = 0.0_f32;
+    let mut top1_target: Option<(&'a str, i64, String)> = None;
+    let mut top2_score = 0.0_f32;
+
+    for (target_book, target_uid, unit_alias_pairs) in targets {
+        let is_same_entry = target_book == source_book && target_uid == source_uid;
+        if same_book_only && target_book != source_book {
+            continue;
+        }
+        if !same_book_only && target_book == source_book {
+            continue;
+        }
+        if is_same_entry && source_unit_id.is_empty() {
+            continue;
+        }
+
+        let mut best_for_target = 0.0_f32;
+        let mut winning_units = Vec::<String>::new();
+        for (target_u_id, target_norm) in unit_alias_pairs {
+            if is_same_entry && (target_u_id.is_empty() || target_u_id == source_unit_id) {
+                continue;
+            }
+            let score = cjk_variant_similarity(mention_norm, target_norm);
+            if score > best_for_target + 1e-5 {
+                best_for_target = score;
+                winning_units.clear();
+                if !target_u_id.is_empty() {
+                    winning_units.push(target_u_id.clone());
+                }
+            } else if score > 0.0
+                && (score - best_for_target).abs() <= 1e-5
+                && !target_u_id.is_empty()
+                && !winning_units.contains(target_u_id)
+            {
+                winning_units.push(target_u_id.clone());
+            }
+        }
+        if best_for_target <= 0.0 {
+            continue;
+        }
+        let resolved_unit_id = if winning_units.len() == 1 {
+            winning_units[0].clone()
+        } else {
+            String::new()
+        };
+        if is_same_entry && resolved_unit_id.is_empty() {
+            continue;
+        }
+
+        if best_for_target > top1_score {
+            top2_score = top1_score;
+            top1_score = best_for_target;
+            top1_target = Some((target_book, target_uid, resolved_unit_id));
+        } else if best_for_target > top2_score {
+            top2_score = best_for_target;
+        }
+    }
+
+    if let Some((target_book, target_uid, target_unit_id)) = top1_target
+        && top1_score >= FUZZY_MATCH_MIN_SCORE
+        && (top1_score - top2_score) >= FUZZY_MATCH_MIN_MARGIN
+    {
+        Some(FuzzyMatchWinner {
+            target_book,
+            target_uid,
+            target_unit_id,
+            score: top1_score,
+        })
+    } else {
+        None
+    }
+}
+
+struct FuzzyAliasIndex {
+    targets: Vec<(String, i64)>,
+    leading_cjk_buckets: HashMap<(char, char), Vec<FuzzyTargetBucketEntry>>,
+    short_norm_buckets: HashMap<String, Vec<FuzzyTargetBucketEntry>>,
+}
+
+impl FuzzyAliasIndex {
+    fn build(fuzzy_targets_map: BTreeMap<(String, i64), Vec<(String, String)>>) -> Self {
+        let mut targets = Vec::with_capacity(fuzzy_targets_map.len());
+        let mut leading_cjk_buckets = HashMap::<(char, char), Vec<FuzzyTargetBucketEntry>>::new();
+        let mut short_norm_buckets = HashMap::<String, Vec<FuzzyTargetBucketEntry>>::new();
+
+        for (target_key, unit_alias_pairs) in fuzzy_targets_map {
+            let target_idx = targets.len();
+            targets.push(target_key);
+
+            for (unit_id, alias_norm) in unit_alias_pairs {
+                let Some(bucket_key) = fuzzy_bucket_key(&alias_norm) else {
+                    continue;
+                };
+                let bucket = match bucket_key {
+                    FuzzyBucketKey::LeadingCjk(c0, c1) => {
+                        leading_cjk_buckets.entry((c0, c1)).or_default()
+                    }
+                    FuzzyBucketKey::ShortNorm(norm) => short_norm_buckets.entry(norm).or_default(),
+                };
+                // `fuzzy_targets_map` iterates in sorted `(book_name, uid)` order, so appending via
+                // `last_mut()` preserves both original candidate order and per-target alias order.
+                if let Some(last) = bucket.last_mut()
+                    && last.target_idx == target_idx
+                {
+                    last.unit_alias_pairs.push((unit_id, alias_norm));
+                } else {
+                    bucket.push(FuzzyTargetBucketEntry {
+                        target_idx,
+                        unit_alias_pairs: vec![(unit_id, alias_norm)],
+                    });
+                }
+            }
+        }
+
+        Self {
+            targets,
+            leading_cjk_buckets,
+            short_norm_buckets,
+        }
+    }
+
+    fn candidates_for(&self, mention_norm: &str) -> &[FuzzyTargetBucketEntry] {
+        match fuzzy_bucket_key(mention_norm) {
+            Some(FuzzyBucketKey::LeadingCjk(c0, c1)) => self
+                .leading_cjk_buckets
+                .get(&(c0, c1))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            Some(FuzzyBucketKey::ShortNorm(norm)) => self
+                .short_norm_buckets
+                .get(&norm)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &[],
+        }
+    }
+
+    fn find_winner(
+        &self,
+        source_book: &str,
+        source_uid: i64,
+        source_unit_id: &str,
+        mention_norm: &str,
+    ) -> Option<FuzzyMatchWinner<'_>> {
+        let bucket_candidates = self.candidates_for(mention_norm);
+        if bucket_candidates.is_empty() {
+            return None;
+        }
+        [true, false].into_iter().find_map(|same_book_only| {
+            find_fuzzy_winner_in_targets(
+                source_book,
+                source_uid,
+                source_unit_id,
+                mention_norm,
+                same_book_only,
+                bucket_candidates.iter().map(|entry| {
+                    let (book, uid) = &self.targets[entry.target_idx];
+                    (book.as_str(), *uid, entry.unit_alias_pairs.as_slice())
+                }),
+            )
+        })
+    }
+}
+
 /// Resolves semantic dependency edges deterministically across `book_entries` using `all_aliases`,
 /// returning `(resolved_edges, unresolved_mentions)`.
 ///
@@ -3412,8 +5129,7 @@ pub fn resolve_dependency_edges_locally(
         }
     }
 
-    let fuzzy_targets: Vec<((String, i64), Vec<(String, String)>)> =
-        fuzzy_targets_map.into_iter().collect();
+    let fuzzy_index = FuzzyAliasIndex::build(fuzzy_targets_map);
     let direct_scan_index = DirectScanIndex::build(&exact_index);
 
     type EdgeDedupKey = (String, i64, String, String, i64, String);
@@ -3526,81 +5242,6 @@ pub fn resolve_dependency_edges_locally(
 
                 // Tier 2: Fuzzy CJK variant matching (same-book scope first, then cross-book
                 // fallback, requiring unambiguous top-1 with clear margin over top-2).
-                let find_fuzzy_winner =
-                    |same_book_only: bool| -> Option<(&(String, i64), String, f32)> {
-                        let mut top1_score = 0.0_f32;
-                        let mut top1_target: Option<(&(String, i64), String)> = None;
-                        let mut top2_score = 0.0_f32;
-
-                        for (target_key, unit_alias_pairs) in &fuzzy_targets {
-                            let is_same_entry =
-                                target_key.0 == entry.book_name && target_key.1 == entry.uid;
-                            if same_book_only && target_key.0 != entry.book_name {
-                                continue;
-                            }
-                            if !same_book_only && target_key.0 == entry.book_name {
-                                continue;
-                            }
-                            if is_same_entry && mention.source_unit_id.is_empty() {
-                                continue;
-                            }
-
-                            let mut best_for_target = 0.0_f32;
-                            let mut winning_units = Vec::<String>::new();
-                            for (target_u_id, target_norm) in unit_alias_pairs {
-                                if is_same_entry
-                                    && (target_u_id.is_empty()
-                                        || target_u_id == &mention.source_unit_id)
-                                {
-                                    continue;
-                                }
-                                let score =
-                                    cjk_variant_similarity(&mention.mention_norm, target_norm);
-                                if score > best_for_target + 1e-5 {
-                                    best_for_target = score;
-                                    winning_units.clear();
-                                    if !target_u_id.is_empty() {
-                                        winning_units.push(target_u_id.clone());
-                                    }
-                                } else if score > 0.0
-                                    && (score - best_for_target).abs() <= 1e-5
-                                    && !target_u_id.is_empty()
-                                    && !winning_units.contains(target_u_id)
-                                {
-                                    winning_units.push(target_u_id.clone());
-                                }
-                            }
-                            if best_for_target <= 0.0 {
-                                continue;
-                            }
-                            let resolved_unit_id = if winning_units.len() == 1 {
-                                winning_units[0].clone()
-                            } else {
-                                String::new()
-                            };
-                            if is_same_entry && resolved_unit_id.is_empty() {
-                                continue;
-                            }
-
-                            if best_for_target > top1_score {
-                                top2_score = top1_score;
-                                top1_score = best_for_target;
-                                top1_target = Some((target_key, resolved_unit_id));
-                            } else if best_for_target > top2_score {
-                                top2_score = best_for_target;
-                            }
-                        }
-
-                        if let Some((target_key, target_unit_id)) = top1_target
-                            && top1_score >= FUZZY_MATCH_MIN_SCORE
-                            && (top1_score - top2_score) >= FUZZY_MATCH_MIN_MARGIN
-                        {
-                            Some((target_key, target_unit_id, top1_score))
-                        } else {
-                            None
-                        }
-                    };
-
                 let fuzzy_winner = if mention
                     .mention_norm
                     .chars()
@@ -3608,24 +5249,28 @@ pub fn resolve_dependency_edges_locally(
                     .count()
                     >= 2
                 {
-                    find_fuzzy_winner(true).or_else(|| find_fuzzy_winner(false))
+                    fuzzy_index.find_winner(
+                        &entry.book_name,
+                        entry.uid,
+                        &mention.source_unit_id,
+                        &mention.mention_norm,
+                    )
                 } else {
                     None
                 };
 
-                if let Some(((target_book, target_uid), target_unit_id, top1_score)) = fuzzy_winner
-                {
+                if let Some(winner) = fuzzy_winner {
                     let confidence =
-                        (top1_score * FUZZY_CONFIDENCE_SCALE).min(FUZZY_CONFIDENCE_CAP);
+                        (winner.score * FUZZY_CONFIDENCE_SCALE).min(FUZZY_CONFIDENCE_CAP);
                     record_edge(
                         &mut edge_map,
                         CompiledDependencyEdge {
                             source_book: entry.book_name.clone(),
                             source_uid: entry.uid,
                             source_unit_id: mention.source_unit_id.clone(),
-                            target_book: target_book.clone(),
-                            target_uid: *target_uid,
-                            target_unit_id,
+                            target_book: winner.target_book.to_string(),
+                            target_uid: winner.target_uid,
+                            target_unit_id: winner.target_unit_id,
                             relation: mention.relation,
                             polarity: mention.polarity,
                             confidence,
@@ -3981,7 +5626,7 @@ mod tests {
         assert!((exact_edge.confidence - 0.96).abs() < 1e-5);
         assert!(exact_edge.is_auto_expandable_in_closure());
 
-        // 2. "月蚀 仪式" -> NormalizedAlias (0.96)
+        // 2. "月蚀 仪式" -> NormalizedAlias (0.96) with inline temporal condition ("石碑碎裂时")
         let spaced_edge = edges
             .iter()
             .find(|e| e.source_uid == 11 && e.target_uid == 1)
@@ -3993,7 +5638,10 @@ mod tests {
             EdgeResolutionSource::NormalizedAlias
         );
         assert!((spaced_edge.confidence - 0.96).abs() < 1e-5);
-        assert!(spaced_edge.is_auto_expandable_in_closure());
+        assert_eq!(spaced_edge.activation_condition, "石碑碎裂时");
+        assert!(!spaced_edge.is_auto_expandable_in_closure());
+        assert!(spaced_edge.is_conditional_positive());
+        assert!(spaced_edge.is_uncertain_for_agent());
 
         // 3. "月蚀之仪" -> FuzzyAlias (>= 0.74 score -> high-confidence local closure >= 0.72)
         let fuzzy_score = cjk_variant_similarity("月蚀之仪", "月蚀仪式");
@@ -4248,7 +5896,10 @@ mod tests {
         assert!((matching[0].confidence - 0.96).abs() < 1e-5);
         assert_eq!(matching[0].relation, DependencyRelation::Requires);
         assert_eq!(matching[0].polarity, DependencyPolarity::Positive);
-        assert!(matching[0].is_auto_expandable_in_closure());
+        assert_eq!(matching[0].activation_condition, "血脉苏醒后");
+        assert!(!matching[0].is_auto_expandable_in_closure());
+        assert!(matching[0].is_conditional_positive());
+        assert!(matching[0].is_uncertain_for_agent());
         assert_eq!(matching[0].matched_mention, "血脉觉醒检定");
     }
 
@@ -4379,7 +6030,7 @@ mod tests {
             &all_aliases,
         );
 
-        // 1. Positive trigger with gameplay condition -> auto-expandable!
+        // 1. Positive trigger with gameplay condition -> conditional positive (gated, not auto-expanded)!
         let e_pos = edges
             .iter()
             .find(|e| e.source_uid == 101 && e.target_uid == 100)
@@ -4390,8 +6041,9 @@ mod tests {
         assert!(e_pos.activation_confidence >= 0.90);
         assert_eq!(e_pos.activation_condition, "银匕沾染鲜血时");
         assert!(!e_pos.is_suppressed_in_closure());
-        assert!(e_pos.is_auto_expandable_in_closure());
-        assert!(!e_pos.is_uncertain_for_agent());
+        assert!(!e_pos.is_auto_expandable_in_closure());
+        assert!(e_pos.is_conditional_positive());
+        assert!(e_pos.is_uncertain_for_agent());
 
         // 2. Negated trigger -> suppressed in closure!
         let e_neg = edges
@@ -4607,7 +6259,10 @@ mod tests {
         assert_eq!(u14_edges[0].relation, DependencyRelation::Triggers);
         assert_eq!(u14_edges[0].polarity, DependencyPolarity::Positive);
         assert!((u14_edges[0].confidence - 0.96).abs() < 1e-5);
-        assert!(u14_edges[0].is_auto_expandable_in_closure());
+        assert_eq!(u14_edges[0].activation_condition, "赤色长剑沾染鲜血时");
+        assert!(!u14_edges[0].is_auto_expandable_in_closure());
+        assert!(u14_edges[0].is_conditional_positive());
+        assert!(u14_edges[0].is_uncertain_for_agent());
     }
 
     #[test]
@@ -5116,5 +6771,904 @@ mod tests {
             );
             assert_eq!(sem.relation, DependencyRelation::Supersedes);
         }
+    }
+
+    #[test]
+    fn vnext13_conditional_edge_guard_and_comma_free_contrast_scoping() {
+        let shield = make_world_entry("秘仪录", 700, "护盾", &["护盾"], &[], "临时防御屏障。");
+        let ritual = make_world_entry(
+            "秘仪录",
+            701,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            &[],
+            "月蚀仪式降临。",
+        );
+        let bloodline = make_world_entry(
+            "秘仪录",
+            702,
+            "赤月血脉",
+            &["赤月血脉"],
+            &[],
+            "赤月氏族的古老血脉。",
+        );
+        let en_shield = make_world_entry(
+            "秘仪录",
+            703,
+            "Shield",
+            &["Shield"],
+            &[],
+            "Protective ward.",
+        );
+        let en_ritual = make_world_entry(
+            "秘仪录",
+            704,
+            "Eclipse Ritual",
+            &["Eclipse Ritual"],
+            &[],
+            "Ancient crimson rite.",
+        );
+
+        let sources: Vec<(i64, &str, &str)> = vec![
+            (710, "满月银匕", "只有在满月之夜才会触发月蚀仪式。"),
+            (711, "逗号转折匕", "银匕不会触发护盾，而是会触发月蚀仪式。"),
+            (712, "无逗号转折匕", "银匕不会触发护盾而是会触发月蚀仪式。"),
+            (
+                713,
+                "EnContrast",
+                "This dagger never triggers Shield instead triggers Eclipse Ritual.",
+            ),
+            (
+                714,
+                "EnRatherThan",
+                "This dagger triggers Eclipse Ritual rather than Shield.",
+            ),
+            (
+                715,
+                "滴血动作匕",
+                "当把鲜血滴入银匕凹槽后，会立刻唤醒【月蚀仪式】。",
+            ),
+            (716, "行内时态匕", "把鲜血滴入凹槽时会触发【月蚀仪式】。"),
+            (717, "无条件传导", "【月蚀仪式】必然强制激发【赤月血脉】。"),
+        ];
+
+        let mut all_aliases = Vec::new();
+        for target in [&shield, &ritual, &bloodline, &en_shield, &en_ritual] {
+            all_aliases.extend(extract_entry_entity_aliases(target, &[]).1);
+        }
+        let mut source_entries = Vec::new();
+        let mut source_unit_vecs = Vec::new();
+        for &(uid, name, text) in &sources {
+            let entry = make_world_entry("秘仪录", uid, name, &[name], &[], text);
+            let units = vec![make_unit("秘仪录", uid, "u00:core", name, text)];
+            all_aliases.extend(extract_entry_entity_aliases(&entry, &units).1);
+            source_entries.push(entry);
+            source_unit_vecs.push(units);
+        }
+
+        let book_entries: Vec<(&WorldEntry, &[CompiledUnit])> = source_entries
+            .iter()
+            .zip(source_unit_vecs.iter())
+            .map(|(entry, units)| (entry, units.as_slice()))
+            .collect();
+        let (edges, _) = resolve_dependency_edges_locally(&book_entries, &all_aliases);
+
+        let find_edge = |src_uid: i64, dst_uid: i64| -> &CompiledDependencyEdge {
+            edges
+                .iter()
+                .find(|e| e.source_uid == src_uid && e.target_uid == dst_uid)
+                .unwrap_or_else(|| panic!("expected edge {src_uid} -> {dst_uid}, edges={edges:?}"))
+        };
+
+        // 1. "只有在满月之夜才会触发月蚀仪式" -> Positive conditional edge, never auto-expanded!
+        let e_full_moon = find_edge(710, 701);
+        assert_eq!(e_full_moon.relation, DependencyRelation::Triggers);
+        assert_eq!(e_full_moon.polarity, DependencyPolarity::Positive);
+        assert!((e_full_moon.activation_confidence - 0.95).abs() < 1e-5);
+        assert_eq!(e_full_moon.activation_condition, "只有在满月之夜");
+        assert!(!e_full_moon.is_auto_expandable_in_closure());
+        assert!(e_full_moon.is_conditional_positive());
+        assert!(e_full_moon.is_uncertain_for_agent());
+
+        // 2. Comma vs comma-free contrast scoping must yield identical results!
+        for src_uid in [711, 712] {
+            let e_shield = find_edge(src_uid, 700);
+            assert_eq!(e_shield.relation, DependencyRelation::Triggers);
+            assert_eq!(e_shield.polarity, DependencyPolarity::Negated);
+            assert!((e_shield.activation_confidence - 0.05).abs() < 1e-5);
+            assert!(e_shield.is_suppressed_in_closure());
+            assert!(!e_shield.is_auto_expandable_in_closure());
+
+            let e_ritual = find_edge(src_uid, 701);
+            assert_eq!(e_ritual.relation, DependencyRelation::Triggers);
+            assert_eq!(e_ritual.polarity, DependencyPolarity::Positive);
+            assert!((e_ritual.activation_confidence - 0.95).abs() < 1e-5);
+            assert!(e_ritual.activation_condition.is_empty());
+            assert!(e_ritual.is_auto_expandable_in_closure());
+            assert!(!e_ritual.is_conditional_positive());
+            assert!(!e_ritual.is_uncertain_for_agent());
+        }
+
+        // 3. English "never triggers Shield instead triggers Eclipse Ritual"
+        let e_en_shield_neg = find_edge(713, 703);
+        assert_eq!(e_en_shield_neg.polarity, DependencyPolarity::Negated);
+        assert!(e_en_shield_neg.is_suppressed_in_closure());
+        let e_en_ritual_pos = find_edge(713, 704);
+        assert_eq!(e_en_ritual_pos.relation, DependencyRelation::Triggers);
+        assert_eq!(e_en_ritual_pos.polarity, DependencyPolarity::Positive);
+        assert!((e_en_ritual_pos.activation_confidence - 0.95).abs() < 1e-5);
+        assert!(e_en_ritual_pos.activation_condition.is_empty());
+        assert!(e_en_ritual_pos.is_auto_expandable_in_closure());
+
+        // 4. English "triggers Eclipse Ritual rather than Shield" keeps Shield Negated!
+        let e_en_ritual_affirm = find_edge(714, 704);
+        assert_eq!(e_en_ritual_affirm.relation, DependencyRelation::Triggers);
+        assert_eq!(e_en_ritual_affirm.polarity, DependencyPolarity::Positive);
+        assert!((e_en_ritual_affirm.activation_confidence - 0.95).abs() < 1e-5);
+        assert!(e_en_ritual_affirm.activation_condition.is_empty());
+        assert!(e_en_ritual_affirm.is_auto_expandable_in_closure());
+        let e_en_shield_rather = find_edge(714, 703);
+        assert_eq!(e_en_shield_rather.polarity, DependencyPolarity::Negated);
+        assert!(e_en_shield_rather.is_suppressed_in_closure());
+        assert!(!e_en_shield_rather.is_auto_expandable_in_closure());
+
+        // 5. Action-gated prerequisites (comma-preceded and inline) -> conditional positive!
+        let e_action_comma = find_edge(715, 701);
+        assert_eq!(e_action_comma.relation, DependencyRelation::Triggers);
+        assert_eq!(e_action_comma.polarity, DependencyPolarity::Positive);
+        assert_eq!(
+            e_action_comma.activation_condition,
+            "当把鲜血滴入银匕凹槽后"
+        );
+        assert!(!e_action_comma.is_auto_expandable_in_closure());
+        assert!(e_action_comma.is_conditional_positive());
+        assert!(e_action_comma.is_uncertain_for_agent());
+
+        let e_action_inline = find_edge(716, 701);
+        assert_eq!(e_action_inline.relation, DependencyRelation::Triggers);
+        assert_eq!(e_action_inline.polarity, DependencyPolarity::Positive);
+        assert_eq!(e_action_inline.activation_condition, "把鲜血滴入凹槽时");
+        assert!(!e_action_inline.is_auto_expandable_in_closure());
+        assert!(e_action_inline.is_conditional_positive());
+        assert!(e_action_inline.is_uncertain_for_agent());
+
+        // 6. Unconditional causal statement stays activation_condition == "" and auto-expandable!
+        let e_uncond = find_edge(717, 702);
+        assert_eq!(e_uncond.relation, DependencyRelation::Triggers);
+        assert_eq!(e_uncond.polarity, DependencyPolarity::Positive);
+        assert!((e_uncond.activation_confidence - 0.95).abs() < 1e-5);
+        assert!(e_uncond.activation_condition.is_empty());
+        assert!(e_uncond.is_auto_expandable_in_closure());
+        assert!(!e_uncond.is_conditional_positive());
+        assert!(!e_uncond.is_uncertain_for_agent());
+    }
+
+    #[test]
+    fn vnext13_generic_condition_extraction_anti_over_extraction_and_fail_open_polarity() {
+        // 1. Domain-agnostic CJK & EN prerequisite / action condition extraction.
+        for (prefix, suffix, expected_cond) in [
+            ("将鲜血滴入银匕凹槽后，会唤醒", "。", "将鲜血滴入银匕凹槽后"),
+            ("狂化状态下，会唤醒", "。", "狂化状态下"),
+            ("满月期间，会启动", "。", "满月期间"),
+            ("以鲜血涂抹刃身，会触发", "。", "以鲜血涂抹刃身"),
+            ("通过血祭仪式，会激活", "。", "通过血祭仪式"),
+            ("借助满月辉光，会启动", "。", "借助满月辉光"),
+            ("使用银匕划破掌心，会唤醒", "。", "使用银匕划破掌心"),
+            ("银匕滴血后会触发", "。", "银匕滴血后"),
+            ("把一滴血滴在凹槽时才会唤醒", "。", "把一滴血滴在凹槽时"),
+            ("在满月条件下会激活", "。", "在满月条件下"),
+            ("在满月下会触发", "。", "在满月下"),
+            ("以鲜血涂抹刃身即可触发", "。", "以鲜血涂抹刃身"),
+            (
+                "Upon dripping blood into the groove, it triggers ",
+                ".",
+                "Upon dripping blood into the groove",
+            ),
+            (
+                "After spilling blood it triggers ",
+                ".",
+                "After spilling blood",
+            ),
+            (
+                "Once the seal breaks it activates ",
+                ".",
+                "Once the seal breaks",
+            ),
+            ("During a full moon it triggers ", ".", "During a full moon"),
+            ("Under moonlight it activates ", ".", "Under moonlight"),
+            ("By dripping blood it triggers ", ".", "By dripping blood"),
+        ] {
+            let sem = infer_dependency_semantics(prefix, suffix, true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Positive,
+                "expected Positive for prefix={prefix:?}, got {sem:?}"
+            );
+            assert_eq!(
+                sem.activation_condition, expected_cond,
+                "unexpected condition for prefix={prefix:?}"
+            );
+        }
+
+        // 2. Anti-over-extraction guard: unconditional causal statements & false temporal nouns
+        //    must keep `activation_condition == ""`.
+        for (prefix, suffix) in [
+            ("【月蚀仪式】会强制引发", "觉醒。"),
+            ("赤月血脉觉醒必须执行", "检定。"),
+            ("银匕不会触发护盾而是会触发", "。"),
+            ("赤月血脉绑定至", "。"),
+            ("【月蚀仪式】必然强制激发", "。"),
+            ("皇后会触发", "。"),
+            ("陛下会触发", "。"),
+            ("随后会触发", "。"),
+            ("与此同时会触发", "。"),
+            ("Eclipse Ritual forcibly triggers ", "."),
+        ] {
+            let sem = infer_dependency_semantics(prefix, suffix, true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Positive,
+                "expected Positive for unconditional prefix={prefix:?}, got {sem:?}"
+            );
+            assert!(
+                sem.activation_condition.is_empty(),
+                "unconditional statement must not over-extract condition for prefix={prefix:?}, got {:?}",
+                sem.activation_condition
+            );
+        }
+
+        // 3. Additional comma-free contrast variants & non-contrast compound guards ("冷却", "not yet").
+        for prefix in [
+            "不会触发护盾反而是会触发",
+            "不会触发护盾反而会触发",
+            "不会触发护盾但是会触发",
+            "不会触发护盾然而会触发",
+            "不会触发护盾不过会触发",
+            "不会触发护盾却会触发",
+            "不会触发护盾却能触发",
+            "不会触发护盾却将触发",
+            "不会触发护盾却触发",
+            "never triggers Shield but triggers ",
+            "never triggers Shield however triggers ",
+            "never triggers Shield yet triggers ",
+            "never triggers Shield rather triggers ",
+        ] {
+            let sem = infer_dependency_semantics(prefix, "。", true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Positive,
+                "expected Positive after contrast in prefix={prefix:?}, got {sem:?}"
+            );
+            assert!((sem.activation_confidence - 0.95).abs() < 1e-5);
+        }
+        for (prefix, suffix) in [
+            ("绝不触发", "。"),
+            ("不会触发", "。"),
+            ("禁止使用", "。"),
+            ("不会在冷却期间触发", "。"),
+            ("never triggers ", "."),
+            ("has not yet triggered ", "."),
+            ("triggers Eclipse Ritual instead of ", "."),
+            ("银匕会触发月蚀仪式而不是", "。"),
+            ("不会触发护盾却不会触发", "。"),
+            ("不会触发护盾也不会触发", "。"),
+        ] {
+            let sem = infer_dependency_semantics(prefix, suffix, true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Negated,
+                "expected Negated for prefix={prefix:?}, got {sem:?}"
+            );
+            assert!((sem.activation_confidence - 0.05).abs() < 1e-5);
+        }
+
+        // 4. Obsolescence including "现已改为" (suffix-only so new replacement target stays positive).
+        let replaced_old = infer_dependency_semantics("旧版", "现已改为新仪轨。", true);
+        assert_eq!(
+            replaced_old.polarity,
+            DependencyPolarity::DeprecatedOrSuperseded
+        );
+        let replacement_new = infer_dependency_semantics("旧仪轨现已改为", "。", true);
+        assert_eq!(replacement_new.polarity, DependencyPolarity::Positive);
+
+        // 5. Fail-open polarity ("疑罪从 Agent"): mixed / distant negation + affirmative modal or
+        //    complex nested negation routes to Uncertain (0.58) with preserved context instead of
+        //    silently suppressing with Negated (0.05).
+        for prefix in [
+            "若目标无法闪避则会触发",
+            "无法回避时会立刻触发",
+            "免于检定的角色仍会触发",
+            "会触发无法控制的",
+            "不可能不触发",
+            "无法不触发",
+            "绝非不会触发",
+            "If the target cannot resist it will trigger ",
+            "Those who do not flee will still trigger ",
+        ] {
+            let sem = infer_dependency_semantics(prefix, "。", true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Uncertain,
+                "expected Uncertain fail-open for prefix={prefix:?}, got {sem:?}"
+            );
+            assert!((sem.activation_confidence - UNCERTAIN_ACTIVATION_CONFIDENCE).abs() < 1e-5);
+            assert!(
+                !sem.activation_condition.is_empty(),
+                "fail-open Uncertain edge must preserve context snippet for prefix={prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_r1_p1_2_shared_leading_multi_comma_and_suffix_conditions() {
+        let shield = make_world_entry("秘仪录", 800, "护盾", &["护盾"], &[], "临时防御屏障。");
+        let ritual = make_world_entry(
+            "秘仪录",
+            801,
+            "月蚀仪式",
+            &["月蚀仪式"],
+            &[],
+            "月蚀仪式降临。",
+        );
+        let en_shield = make_world_entry(
+            "秘仪录",
+            802,
+            "Shield",
+            &["Shield"],
+            &[],
+            "Protective ward.",
+        );
+        let en_ritual = make_world_entry(
+            "秘仪录",
+            803,
+            "Eclipse Ritual",
+            &["Eclipse Ritual"],
+            &[],
+            "Ancient crimson rite.",
+        );
+
+        let sources: Vec<(i64, &str, &str)> = vec![
+            (
+                810,
+                "满月转折匕",
+                "只有在满月之夜银匕不会触发护盾而是会触发月蚀仪式。",
+            ),
+            (
+                811,
+                "多逗号条件匕",
+                "只有在满月之夜，银匕会发光，并会触发月蚀仪式。",
+            ),
+            (
+                812,
+                "EnPostCondDagger",
+                "The dagger triggers Eclipse Ritual only if blood touches the groove.",
+            ),
+            (
+                813,
+                "前提后缀匕",
+                "银匕会触发月蚀仪式，前提是鲜血滴入凹槽。",
+            ),
+            (814, "仅在后缀匕", "银匕会触发月蚀仪式，仅在满月之夜生效。"),
+            (815, "仅当后缀匕", "银匕会触发月蚀仪式，仅当满月之时。"),
+            (816, "无条件转折匕", "银匕不会触发护盾而是会触发月蚀仪式。"),
+            (
+                817,
+                "逗号转折条件匕",
+                "只有在满月之夜，银匕不会触发护盾，而是会触发月蚀仪式。",
+            ),
+            (
+                818,
+                "EnSharedContrast",
+                "Only when the moon is full it never triggers Shield instead triggers Eclipse Ritual.",
+            ),
+            (
+                819,
+                "EnTrailingSentenceControl",
+                "The dagger triggers Eclipse Ritual. Only if blood touches the groove does the altar glow.",
+            ),
+        ];
+
+        let mut all_aliases = Vec::new();
+        for target in [&shield, &ritual, &en_shield, &en_ritual] {
+            all_aliases.extend(extract_entry_entity_aliases(target, &[]).1);
+        }
+        let mut source_entries = Vec::new();
+        let mut source_unit_vecs = Vec::new();
+        for &(uid, name, text) in &sources {
+            let entry = make_world_entry("秘仪录", uid, name, &[name], &[], text);
+            let units = vec![make_unit("秘仪录", uid, "u00:core", name, text)];
+            all_aliases.extend(extract_entry_entity_aliases(&entry, &units).1);
+            source_entries.push(entry);
+            source_unit_vecs.push(units);
+        }
+
+        let book_entries: Vec<(&WorldEntry, &[CompiledUnit])> = source_entries
+            .iter()
+            .zip(source_unit_vecs.iter())
+            .map(|(entry, units)| (entry, units.as_slice()))
+            .collect();
+        let (edges, unresolved) = resolve_dependency_edges_locally(&book_entries, &all_aliases);
+
+        let find_edge = |src_uid: i64, dst_uid: i64| -> &CompiledDependencyEdge {
+            edges
+                .iter()
+                .find(|e| e.source_uid == src_uid && e.target_uid == dst_uid)
+                .unwrap_or_else(|| panic!("expected edge {src_uid} -> {dst_uid}, edges={edges:?}"))
+        };
+
+        // 1. Shared leading condition before comma-free contrast:
+        //    "只有在满月之夜银匕不会触发护盾而是会触发月蚀仪式。"
+        let e_contrast_shield = find_edge(810, 800);
+        assert_eq!(e_contrast_shield.polarity, DependencyPolarity::Negated);
+        assert!(e_contrast_shield.is_suppressed_in_closure());
+        let e_contrast_ritual = find_edge(810, 801);
+        assert_eq!(e_contrast_ritual.relation, DependencyRelation::Triggers);
+        assert_eq!(e_contrast_ritual.polarity, DependencyPolarity::Positive);
+        assert!((e_contrast_ritual.activation_confidence - 0.95).abs() < 1e-5);
+        assert!(
+            e_contrast_ritual.activation_condition.contains("满月之夜"),
+            "expected shared condition containing 满月之夜, got {:?}",
+            e_contrast_ritual.activation_condition
+        );
+        assert!(
+            !e_contrast_ritual.activation_condition.contains("护盾")
+                && !e_contrast_ritual.activation_condition.contains("不会"),
+            "shared condition must exclude negated contrast clause, got {:?}",
+            e_contrast_ritual.activation_condition
+        );
+        assert!(!e_contrast_ritual.is_auto_expandable_in_closure());
+        assert!(e_contrast_ritual.is_conditional_positive());
+
+        // 2. Sentence-initial condition separated by multiple commas:
+        //    "只有在满月之夜，银匕会发光，并会触发月蚀仪式。"
+        let e_multi_comma = find_edge(811, 801);
+        assert_eq!(e_multi_comma.relation, DependencyRelation::Triggers);
+        assert_eq!(e_multi_comma.polarity, DependencyPolarity::Positive);
+        assert!(
+            e_multi_comma.activation_condition.contains("满月之夜"),
+            "expected multi-comma condition containing 满月之夜, got {:?}",
+            e_multi_comma.activation_condition
+        );
+        assert!(!e_multi_comma.is_auto_expandable_in_closure());
+        assert!(e_multi_comma.is_conditional_positive());
+
+        // 3. English post-mention (suffix) condition:
+        //    "The dagger triggers Eclipse Ritual only if blood touches the groove."
+        let e_en_post = find_edge(812, 803);
+        assert_eq!(e_en_post.relation, DependencyRelation::Triggers);
+        assert_eq!(e_en_post.polarity, DependencyPolarity::Positive);
+        assert!(
+            e_en_post
+                .activation_condition
+                .contains("only if blood touches the groove"),
+            "expected suffix condition, got {:?}",
+            e_en_post.activation_condition
+        );
+        assert!(!e_en_post.is_auto_expandable_in_closure());
+        assert!(e_en_post.is_conditional_positive());
+        assert!(
+            !unresolved.iter().any(|(_, uid, _)| *uid == 812),
+            "post-verb English extraction must split cleanly before `only if`: {unresolved:?}"
+        );
+
+        // 4. Chinese post-mention (suffix) conditions: 前提是 / 仅在 / 仅当
+        let e_zh_pre = find_edge(813, 801);
+        assert_eq!(e_zh_pre.relation, DependencyRelation::Triggers);
+        assert_eq!(e_zh_pre.polarity, DependencyPolarity::Positive);
+        assert!(
+            e_zh_pre.activation_condition.contains("前提是鲜血滴入凹槽"),
+            "expected suffix condition 前提是鲜血滴入凹槽, got {:?}",
+            e_zh_pre.activation_condition
+        );
+        assert!(!e_zh_pre.is_auto_expandable_in_closure());
+        assert!(e_zh_pre.is_conditional_positive());
+
+        let e_zh_jinzai = find_edge(814, 801);
+        assert_eq!(e_zh_jinzai.polarity, DependencyPolarity::Positive);
+        assert!(
+            e_zh_jinzai.activation_condition.contains("仅在满月之夜"),
+            "expected suffix condition 仅在满月之夜, got {:?}",
+            e_zh_jinzai.activation_condition
+        );
+        assert!(!e_zh_jinzai.is_auto_expandable_in_closure());
+
+        let e_zh_jindang = find_edge(815, 801);
+        assert_eq!(e_zh_jindang.polarity, DependencyPolarity::Positive);
+        assert!(
+            e_zh_jindang.activation_condition.contains("仅当满月之时"),
+            "expected suffix condition 仅当满月之时, got {:?}",
+            e_zh_jindang.activation_condition
+        );
+        assert!(!e_zh_jindang.is_auto_expandable_in_closure());
+
+        // 5. Negative control: unconditional comma-free contrast stays unconditional & auto-expandable!
+        let e_uncond_shield = find_edge(816, 800);
+        assert_eq!(e_uncond_shield.polarity, DependencyPolarity::Negated);
+        let e_uncond_ritual = find_edge(816, 801);
+        assert_eq!(e_uncond_ritual.relation, DependencyRelation::Triggers);
+        assert_eq!(e_uncond_ritual.polarity, DependencyPolarity::Positive);
+        assert!((e_uncond_ritual.activation_confidence - 0.95).abs() < 1e-5);
+        assert!(e_uncond_ritual.activation_condition.is_empty());
+        assert!(e_uncond_ritual.is_auto_expandable_in_closure());
+        assert!(!e_uncond_ritual.is_conditional_positive());
+
+        // 6. Comma-separated leading condition + contrast & English shared contrast.
+        let e_comma_contrast = find_edge(817, 801);
+        assert_eq!(e_comma_contrast.polarity, DependencyPolarity::Positive);
+        assert_eq!(e_comma_contrast.activation_condition, "只有在满月之夜");
+        assert!(!e_comma_contrast.is_auto_expandable_in_closure());
+
+        let e_en_shared_shield = find_edge(818, 802);
+        assert_eq!(e_en_shared_shield.polarity, DependencyPolarity::Negated);
+        let e_en_shared_ritual = find_edge(818, 803);
+        assert_eq!(e_en_shared_ritual.polarity, DependencyPolarity::Positive);
+        assert_eq!(
+            e_en_shared_ritual.activation_condition,
+            "Only when the moon is full"
+        );
+        assert!(!e_en_shared_ritual.is_auto_expandable_in_closure());
+
+        // 7. Trailing unrelated sentence must NOT bleed into suffix condition!
+        let e_trailing_ctrl = find_edge(819, 803);
+        assert_eq!(e_trailing_ctrl.polarity, DependencyPolarity::Positive);
+        assert!(
+            e_trailing_ctrl.activation_condition.is_empty(),
+            "trailing sentence must not bleed condition, got {:?}",
+            e_trailing_ctrl.activation_condition
+        );
+        assert!(e_trailing_ctrl.is_auto_expandable_in_closure());
+
+        // 8. Direct semantic checks for additional variants and anti-over-extraction guards.
+        for (prefix, suffix, expected_sub) in [
+            (
+                "只有在满月之夜银匕不会触发护盾，而是会触发",
+                "。",
+                "满月之夜",
+            ),
+            (
+                "当满月升起时银匕不会触发护盾而是会触发",
+                "。",
+                "当满月升起时",
+            ),
+            (
+                "如果鲜血滴入凹槽，银匕会发光，并会触发",
+                "。",
+                "如果鲜血滴入凹槽",
+            ),
+            (
+                "Provided that the seal breaks, the blade glows, and triggers ",
+                ".",
+                "Provided that the seal breaks",
+            ),
+            (
+                "As long as the curse holds, the ring hums, and activates ",
+                ".",
+                "As long as the curse holds",
+            ),
+            (
+                "The dagger triggers ",
+                ", provided that blood touches the groove.",
+                "provided that blood touches the groove",
+            ),
+            (
+                "The dagger triggers ",
+                " as long as the rune glows.",
+                "as long as the rune glows",
+            ),
+            (
+                "银匕会触发",
+                "，但前提是鲜血滴入凹槽。",
+                "前提是鲜血滴入凹槽",
+            ),
+            (
+                "银匕会触发",
+                "（前提是鲜血滴入凹槽）。",
+                "前提是鲜血滴入凹槽",
+            ),
+        ] {
+            let sem = infer_dependency_semantics(prefix, suffix, true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Positive,
+                "expected Positive for prefix={prefix:?}, suffix={suffix:?}, got {sem:?}"
+            );
+            assert!(
+                sem.activation_condition.contains(expected_sub),
+                "expected condition containing {expected_sub:?} for prefix={prefix:?}, suffix={suffix:?}, got {:?}",
+                sem.activation_condition
+            );
+        }
+
+        // Anti-over-extraction guards: unconditional, passive "provided by", non-cond "当然/若干",
+        // preceding unrelated sentence, and "if not" guard.
+        for (prefix, suffix) in [
+            ("The dagger triggers ", "."),
+            ("The dagger triggers ", " provided by the Blood Guild."),
+            (
+                "Only if the moon is full does the wolf howl. The dagger triggers ",
+                ".",
+            ),
+            (
+                "The dagger triggers ",
+                ", and when the moon sets, it fades.",
+            ),
+            ("The dagger triggers ", " if not blocked."),
+            ("当然，银匕会发光，并会触发", "。"),
+            ("当前，银匕会发光，并会触发", "。"),
+            ("若干年前，银匕会发光，并会触发", "。"),
+        ] {
+            let sem = infer_dependency_semantics(prefix, suffix, true);
+            assert_eq!(
+                sem.polarity,
+                DependencyPolarity::Positive,
+                "expected Positive for prefix={prefix:?}, suffix={suffix:?}, got {sem:?}"
+            );
+            assert!(
+                sem.activation_condition.is_empty(),
+                "expected empty activation_condition for prefix={prefix:?}, suffix={suffix:?}, got {:?}",
+                sem.activation_condition
+            );
+        }
+
+        // Exception "unless" in suffix must still route to Uncertain.
+        let unless_sem =
+            infer_dependency_semantics("The dagger triggers ", " unless the ward is active.", true);
+        assert_eq!(unless_sem.polarity, DependencyPolarity::Uncertain);
+        assert_eq!(unless_sem.activation_condition, "unless the ward is active");
+    }
+
+    #[test]
+    fn fuzzy_alias_index_is_losslessly_equivalent_to_full_scan() {
+        let mut fuzzy_targets_map = BTreeMap::<(String, i64), Vec<(String, String)>>::new();
+        fuzzy_targets_map.insert(
+            ("书A".to_string(), 1),
+            vec![(String::new(), "月之蚀仪式".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书B".to_string(), 2),
+            vec![(String::new(), "月蚀之仪".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书A".to_string(), 10),
+            vec![(String::new(), "赤星仪式".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书A".to_string(), 11),
+            vec![(String::new(), "赤星仪轨".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书B".to_string(), 20),
+            vec![(String::new(), "赤星之仪".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书B".to_string(), 30),
+            vec![(String::new(), "玄霜仪式".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书C".to_string(), 31),
+            vec![(String::new(), "玄霜仪轨".to_string())],
+        );
+        fuzzy_targets_map.insert(
+            ("书A".to_string(), 40),
+            vec![
+                (String::new(), "月 之".to_string()),
+                ("u1".to_string(), "之 的".to_string()),
+            ],
+        );
+        fuzzy_targets_map.insert(
+            ("书A".to_string(), 50),
+            vec![
+                ("u1".to_string(), "暗影仪式".to_string()),
+                ("u2".to_string(), "无关词条".to_string()),
+                ("u3".to_string(), "暗影仪轨".to_string()),
+                ("u2".to_string(), "v2星-a辉之仪".to_string()),
+                (String::new(), "星辉仪式".to_string()),
+            ],
+        );
+        fuzzy_targets_map.insert(
+            ("书A".to_string(), 51),
+            vec![
+                (String::new(), "银焰仪式".to_string()),
+                ("u2".to_string(), "银焰仪轨".to_string()),
+                ("u9".to_string(), "无关别名".to_string()),
+            ],
+        );
+
+        let raw_targets: Vec<_> = fuzzy_targets_map.clone().into_iter().collect();
+        let fuzzy_index = FuzzyAliasIndex::build(fuzzy_targets_map);
+
+        let brute_force =
+            |source_book: &str, source_uid: i64, source_unit_id: &str, mention_norm: &str| {
+                [true, false].into_iter().find_map(|same_book_only| {
+                    find_fuzzy_winner_in_targets(
+                        source_book,
+                        source_uid,
+                        source_unit_id,
+                        mention_norm,
+                        same_book_only,
+                        raw_targets
+                            .iter()
+                            .map(|((book, uid), pairs)| (book.as_str(), *uid, pairs.as_slice())),
+                    )
+                })
+            };
+
+        for (source_book, source_uid, source_unit_id, mention_norm, expected) in [
+            ("书A", 99, "u0", "月蚀之仪", Some(("书A", 1, ""))),
+            ("书A", 99, "u0", "赤星仪", Some(("书B", 20, ""))),
+            ("书A", 99, "u0", "玄霜仪", None),
+            ("书A", 99, "u0", "月之", Some(("书A", 40, ""))),
+            ("书A", 99, "u0", "之的", Some(("书A", 40, "u1"))),
+            ("书A", 99, "u0", "月的", None),
+            ("书A", 99, "u0", "暗影仪", Some(("书A", 50, ""))),
+            ("书A", 50, "u1", "暗影仪", Some(("书A", 50, "u3"))),
+            ("书A", 99, "u0", "v2星a辉仪", Some(("书A", 50, "u2"))),
+            ("书A", 99, "u0", "银焰仪", Some(("书A", 51, "u2"))),
+            ("书A", 99, "u0", "【】", None),
+        ] {
+            let indexed =
+                fuzzy_index.find_winner(source_book, source_uid, source_unit_id, mention_norm);
+            let full_scan = brute_force(source_book, source_uid, source_unit_id, mention_norm);
+            assert_eq!(
+                indexed, full_scan,
+                "indexed fuzzy match drifted from full scan for mention={mention_norm:?}"
+            );
+            assert_eq!(
+                indexed
+                    .as_ref()
+                    .map(|w| (w.target_book, w.target_uid, w.target_unit_id.as_str())),
+                expected,
+                "unexpected fuzzy winner for mention={mention_norm:?}"
+            );
+        }
+
+        // End-to-end check through `resolve_dependency_edges_locally`.
+        let targets = [
+            make_world_entry("书A", 1, "月之蚀仪式", &["月之蚀仪式"], &[], "旧仪。"),
+            make_world_entry("书B", 2, "月蚀之仪", &["月蚀之仪"], &[], "跨书仪。"),
+            make_world_entry("书A", 10, "赤星仪式", &["赤星仪式"], &[], "同书一。"),
+            make_world_entry("书A", 11, "赤星仪轨", &["赤星仪轨"], &[], "同书二。"),
+            make_world_entry("书B", 20, "赤星之仪", &["赤星之仪"], &[], "跨书胜出。"),
+            make_world_entry("书B", 30, "玄霜仪式", &["玄霜仪式"], &[], "跨书歧义一。"),
+            make_world_entry("书C", 31, "玄霜仪轨", &["玄霜仪轨"], &[], "跨书歧义二。"),
+        ];
+        let src_same_book = make_world_entry(
+            "书A",
+            100,
+            "同书源",
+            &["同书源"],
+            &[],
+            "启动时唤醒【月蚀仪】。",
+        );
+        let src_fallback = make_world_entry(
+            "书A",
+            101,
+            "回退源",
+            &["回退源"],
+            &[],
+            "启动时唤醒【赤星仪】。",
+        );
+        let src_short = make_world_entry(
+            "书A",
+            102,
+            "短串源",
+            &["短串源"],
+            &[],
+            "启动时唤醒【月之】。",
+        );
+        let src_ambiguous = make_world_entry(
+            "书A",
+            103,
+            "歧义源",
+            &["歧义源"],
+            &[],
+            "启动时唤醒【玄霜仪】。",
+        );
+        let u_same_book = [make_unit(
+            "书A",
+            100,
+            "u00:core",
+            "同书源",
+            "启动时唤醒【月蚀仪】。",
+        )];
+        let u_fallback = [make_unit(
+            "书A",
+            101,
+            "u00:core",
+            "回退源",
+            "启动时唤醒【赤星仪】。",
+        )];
+        let u_short = [make_unit(
+            "书A",
+            102,
+            "u00:core",
+            "短串源",
+            "启动时唤醒【月之】。",
+        )];
+        let u_ambiguous = [make_unit(
+            "书A",
+            103,
+            "u00:core",
+            "歧义源",
+            "启动时唤醒【玄霜仪】。",
+        )];
+
+        let mut all_aliases = Vec::new();
+        for target in &targets {
+            all_aliases.extend(extract_entry_entity_aliases(target, &[]).1);
+        }
+        all_aliases.push(CompiledEntityAlias {
+            book_name: "书A".to_string(),
+            uid: 40,
+            unit_id: String::new(),
+            canonical_name: "月 之".to_string(),
+            alias_raw: "月 之".to_string(),
+            alias_norm: "月 之".to_string(),
+            alias_source: "comment".to_string(),
+        });
+
+        let (edges, unresolved) = resolve_dependency_edges_locally(
+            &[
+                (&src_same_book, &u_same_book),
+                (&src_fallback, &u_fallback),
+                (&src_short, &u_short),
+                (&src_ambiguous, &u_ambiguous),
+            ],
+            &all_aliases,
+        );
+
+        let same_book_edge = edges
+            .iter()
+            .find(|e| e.source_uid == 100)
+            .expect("same-book fuzzy edge expected");
+        assert_eq!(
+            (
+                same_book_edge.target_book.as_str(),
+                same_book_edge.target_uid
+            ),
+            ("书A", 1)
+        );
+        assert_eq!(
+            same_book_edge.resolution_source,
+            EdgeResolutionSource::FuzzyAlias
+        );
+
+        let fallback_edge = edges
+            .iter()
+            .find(|e| e.source_uid == 101)
+            .expect("cross-book fallback fuzzy edge expected");
+        assert_eq!(
+            (fallback_edge.target_book.as_str(), fallback_edge.target_uid),
+            ("书B", 20)
+        );
+        assert_eq!(
+            fallback_edge.resolution_source,
+            EdgeResolutionSource::FuzzyAlias
+        );
+
+        let short_edge = edges
+            .iter()
+            .find(|e| e.source_uid == 102)
+            .expect("normalized-equal short fuzzy edge expected");
+        assert_eq!(
+            (short_edge.target_book.as_str(), short_edge.target_uid),
+            ("书A", 40)
+        );
+        assert_eq!(
+            short_edge.resolution_source,
+            EdgeResolutionSource::FuzzyAlias
+        );
+        assert!((short_edge.confidence - FUZZY_CONFIDENCE_CAP).abs() < 1e-5);
+
+        assert!(
+            !edges.iter().any(|e| e.source_uid == 103),
+            "ambiguous cross-book fuzzy mention must not resolve: {edges:?}"
+        );
+        assert!(
+            unresolved
+                .iter()
+                .any(|(_, uid, m)| *uid == 103 && m.mention_norm == "玄霜仪"),
+            "ambiguous mention must stay in unresolved_mentions: {unresolved:?}"
+        );
     }
 }

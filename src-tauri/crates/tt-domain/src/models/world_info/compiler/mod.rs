@@ -19,7 +19,10 @@ pub use ambiguity::{
     parse_acu_skill_meta, parse_explicit_execution_policy, split_compound_world_key,
     strip_acu_meta_comment,
 };
-pub use brief::{BriefItem, PlannedBriefSections, RenderedSceneBrief, render_scene_brief};
+pub use brief::{
+    BriefGuideLanguage, BriefItem, PlannedBriefSections, RenderedSceneBrief,
+    detect_brief_guide_language, render_scene_brief,
+};
 pub use dependency_graph::{
     CandidateDependencyMention, InferredDependencySemantics, cjk_variant_similarity,
     extract_candidate_dependency_mentions, extract_entry_entity_aliases,
@@ -29,10 +32,11 @@ pub use dependency_graph::{
 pub use ir::{
     CompiledBookGraphState, CompiledBookManifest, CompiledBookScopeView, CompiledDependencyEdge,
     CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
-    CompilerSourceMode, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE, DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE,
-    DependencyPolarity, DependencyRelation, EdgeResolutionSource, EntryAudience,
-    EntryExecutionPolicy, EntrySemanticRole, MAX_CACHED_SCOPE_VIEWS_PER_BOOK, SourceSpan,
-    TripleViewKind, UnitKind, WORLD_IR_VERSION, compute_scope_hash,
+    CompilerSourceMode, ConditionalEdgeStatus, DEPENDENCY_CLOSURE_HIGH_CONFIDENCE,
+    DEPENDENCY_UNCERTAIN_MIN_CONFIDENCE, DependencyPolarity, DependencyRelation,
+    EdgeResolutionSource, EntryAudience, EntryExecutionPolicy, EntrySemanticRole,
+    MAX_CACHED_SCOPE_VIEWS_PER_BOOK, SourceSpan, TripleViewKind, UnitKind, WORLD_IR_VERSION,
+    compute_scope_hash,
 };
 pub use local_compiler::{
     BOOK_SENSORY_PROPAGATION_MIN_ENTRIES, BOOK_SENSORY_PROPAGATION_MIN_RATIO,

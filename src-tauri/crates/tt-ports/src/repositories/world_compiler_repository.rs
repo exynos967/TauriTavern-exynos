@@ -133,6 +133,24 @@ pub trait WorldCompilerRepository: Send + Sync {
         limit: usize,
     ) -> Result<Vec<CompiledUnitFtsHit>, DomainError>;
 
+    /// Searches original `world_entries.content` via the existing `world_entries_fts` trigram
+    /// index using pre-extracted lexical `terms`, returning cloned valid static compiled units
+    /// whose verified `source_span` contains at least one matched clue.
+    ///
+    /// Returned `rank` values are strictly positive and bounded in `(0.0, 1.0]`. Only this method
+    /// may prepend a concise source excerpt window to a returned clone's `compact_text` when the
+    /// original `compact_text` omits matched evidence; persisted rows, `unit_id`, and byte spans
+    /// are never modified.
+    async fn search_source_units_fts(
+        &self,
+        terms: &[String],
+        book_names: &[String],
+        limit: usize,
+    ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+        let _ = (terms, book_names, limit);
+        Ok(Vec::new())
+    }
+
     // =========================================================================
     // Storage v13 on-demand indexed retrieval operations
     // =========================================================================
@@ -534,6 +552,29 @@ pub trait WorldCompilerRepository: Send + Sync {
         _scope_hash: &str,
     ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
         self.list_compiled_dependencies(book_names).await
+    }
+
+    /// Checks dependencies between directly grounded units and indirect candidates, including
+    /// entry-wide edges. Backends without target filtering return the entire bounded outbound
+    /// scan, so the caller still fails closed if it cannot establish completeness.
+    async fn list_candidate_dependencies_in_scope(
+        &self,
+        source_units: &[(String, i64, String)],
+        _target_units: &[(String, i64, String)],
+        scope_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        let keys: Vec<_> = source_units
+            .iter()
+            .map(|(b, u, _)| (b.clone(), *u))
+            .collect();
+        self.list_compiled_dependencies_for_sources_in_scope(
+            &keys,
+            Some(source_units),
+            scope_hash,
+            limit,
+        )
+        .await
     }
 
     /// Loads up to `limit` compiled outbound dependency edges for `source_keys` visible in

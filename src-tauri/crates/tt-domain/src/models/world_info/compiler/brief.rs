@@ -71,6 +71,87 @@ pub struct RenderedSceneBrief {
     pub degraded_to_pointer_ids: Vec<String>,
 }
 
+/// Target language for the optional spare-budget `<reading_guide>` attached to `<scene_brief>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefGuideLanguage {
+    Zh,
+    En,
+}
+
+/// Deterministically selects the `<reading_guide>` language from effective dialogue text first,
+/// falling back to the rendered `<scene_brief>` payload (with XML wrapper/section tags and
+/// provenance markers stripped) when the dialogue cue is empty, punctuation-only, or neutral.
+pub fn detect_brief_guide_language(dialogue_text: &str, brief_text: &str) -> BriefGuideLanguage {
+    let (dialogue_han, dialogue_ascii) = count_han_and_ascii_alpha(dialogue_text);
+    if dialogue_han >= 2 {
+        return BriefGuideLanguage::Zh;
+    }
+    if dialogue_han > 0 && dialogue_ascii < 6 {
+        return BriefGuideLanguage::Zh;
+    }
+    if dialogue_ascii >= 8 && dialogue_han == 0 {
+        return BriefGuideLanguage::En;
+    }
+    if dialogue_ascii >= 4 && dialogue_han == 0 && dialogue_text.split_whitespace().count() >= 2 {
+        return BriefGuideLanguage::En;
+    }
+
+    let stripped_brief = strip_brief_scaffolding(brief_text);
+    let (brief_han, brief_ascii) = count_han_and_ascii_alpha(&stripped_brief);
+    if brief_han >= 2 || (brief_han > 0 && brief_han.saturating_mul(3) >= brief_ascii) {
+        BriefGuideLanguage::Zh
+    } else if brief_ascii >= 8 && (brief_han == 0 || brief_ascii > brief_han.saturating_mul(4)) {
+        BriefGuideLanguage::En
+    } else {
+        BriefGuideLanguage::Zh
+    }
+}
+
+impl RenderedSceneBrief {
+    /// A mixed brief is a collection of sources, not a transcript of what has already happened.
+    /// Offer the Writer a reading guide only out of spare space, never as an admitted source.
+    pub fn with_reading_guide(&self, budget: usize) -> Option<String> {
+        self.with_reading_guide_for_language(budget, BriefGuideLanguage::Zh)
+    }
+
+    /// Offers a concise bilingual `<reading_guide>` strictly out of spare budget without ever
+    /// displacing admitted sources or annotating single-unit (`< 2`) briefs.
+    pub fn with_reading_guide_for_language(
+        &self,
+        budget: usize,
+        language: BriefGuideLanguage,
+    ) -> Option<String> {
+        const ZH_FULL: &str = concat!(
+            "<reading_guide>专档优先于通则；编号、名称、条件与结果按原文对应。",
+            "目录、示例和后续流程不代表已发生；仅落实前提满足的变化，不越步、不重复结算、不代玩家决定。",
+            "遵守适用视角与文风禁则，不复述本提示。</reading_guide>"
+        );
+        const ZH_SHORT: &str = "<reading_guide>专档优先，勿套通则。</reading_guide>";
+        const EN_FULL: &str = concat!(
+            "<reading_guide>Specific profiles override general rules; match IDs, names, conditions, and outcomes verbatim. ",
+            "Catalogs, examples, and later procedures have not happened yet; apply only changes whose premises are met, ",
+            "without skipping ahead, double-resolving, or acting for the player. ",
+            "Follow active POV/style rules and do not repeat this note.</reading_guide>"
+        );
+        const EN_SHORT: &str =
+            "<reading_guide>Specific profiles override general rules.</reading_guide>";
+
+        if self.included_unit_ids.len() < 2 {
+            return None;
+        }
+        let spare = budget.saturating_sub(self.estimated_tokens);
+        let candidates = match language {
+            BriefGuideLanguage::Zh => [ZH_FULL, ZH_SHORT],
+            BriefGuideLanguage::En => [EN_FULL, EN_SHORT],
+        };
+        let guide = candidates
+            .into_iter()
+            .find(|s| estimate_tokens_fast(s) <= spare)?;
+        let body = self.text.strip_suffix("\n</scene_brief>")?;
+        Some(format!("{body}\n{guide}\n</scene_brief>"))
+    }
+}
+
 const SECTION_COUNT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1023,11 +1104,16 @@ pub fn render_scene_brief(
 }
 
 fn format_brief_line(clean_title: &str, clean_prov: &str, clean_text: &str) -> String {
+    let sep = if clean_text.contains('\n') {
+        "\n  "
+    } else {
+        " "
+    };
     let line = match (!clean_title.is_empty(), !clean_prov.is_empty()) {
-        (true, true) => format!("- [{clean_title}] ({clean_prov}): {clean_text}"),
-        (true, false) => format!("- [{clean_title}]: {clean_text}"),
-        (false, true) => format!("- ({clean_prov}): {clean_text}"),
-        (false, false) => format!("- {clean_text}"),
+        (true, true) => format!("- [{clean_title}] ({clean_prov}):{sep}{clean_text}"),
+        (true, false) => format!("- [{clean_title}]:{sep}{clean_text}"),
+        (false, true) => format!("- ({clean_prov}):{sep}{clean_text}"),
+        (false, false) => format!("-{sep}{clean_text}"),
     };
     strip_reserved_brief_tags(&line).trim().to_string()
 }
@@ -1195,7 +1281,7 @@ fn push_section_items(
             .filter(|g| !g.is_empty())
             .map(str::to_string);
 
-        let clean_text = sanitize_brief_text(&item.text);
+        let clean_text = sanitize_brief_body(&item.text);
         if clean_text.is_empty() {
             if let Some(group_id) = atomic_group {
                 tainted_atomic_groups.insert(group_id);
@@ -1221,7 +1307,7 @@ fn push_section_items(
         let (compact_line, compact_cost_tokens) = item
             .fallback_compact_text
             .as_deref()
-            .map(sanitize_brief_text)
+            .map(sanitize_brief_body)
             .filter(|s| !s.is_empty())
             .and_then(|clean_compact| {
                 let line = format_brief_line(&clean_title, &degraded_prov, &clean_compact);
@@ -1268,6 +1354,17 @@ fn push_section_items(
     }
 }
 
+// Preserve table rows and nested conditions under their source, while keeping metadata inline.
+fn sanitize_brief_body(raw: &str) -> String {
+    let body = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    strip_reserved_brief_tags(&body).trim().to_string()
+}
+
 fn sanitize_brief_text(raw: &str) -> String {
     let collapsed = raw
         .lines()
@@ -1278,11 +1375,50 @@ fn sanitize_brief_text(raw: &str) -> String {
     strip_reserved_brief_tags(&collapsed).trim().to_string()
 }
 
+fn is_han_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn count_han_and_ascii_alpha(text: &str) -> (usize, usize) {
+    let mut han = 0usize;
+    let mut ascii = 0usize;
+    for ch in text.chars() {
+        if is_han_char(ch) {
+            han += 1;
+        } else if ch.is_ascii_alphabetic() {
+            ascii += 1;
+        }
+    }
+    (han, ascii)
+}
+
+fn strip_brief_scaffolding(brief_text: &str) -> String {
+    static BRIEF_SCAFFOLDING_RE: OnceLock<Regex> = OnceLock::new();
+    let re = BRIEF_SCAFFOLDING_RE.get_or_init(|| {
+        Regex::new(concat!(
+            // Generic XML wrapper/section tags: `<scene_brief>`, `</scene_brief>`, `<tag attr="v">`, `<br/>`
+            r"</?[A-Za-z_][A-Za-z0-9_:-]*(?:[\s/][^<>]*)?>",
+            // Bracketed provenance / runtime markers like `[book#12]`, `[runtime_ejs]`, `[reference_only]`
+            r"|\[[^\[\]\r\n]*#\d+[^\[\]\r\n]*\]",
+            r"|(?i)\[\s*(?:runtime_ejs|reference_only)\s*\]",
+            // Parenthesized provenance markers emitted by `format_brief_line`, e.g. `(book#12)`
+            r"|\([^\(\)\r\n]*#\d+[^\(\)\r\n]*\)",
+        ))
+        .expect("valid static brief scaffolding regex")
+    });
+    let without_reserved = strip_reserved_brief_tags(brief_text);
+    let without_verbatim = strip_verbatim_provenance_marker(&without_reserved);
+    re.replace_all(&without_verbatim, " ").into_owned()
+}
+
 fn strip_reserved_brief_tags(input: &str) -> String {
     static RESERVED_BRIEF_TAG_RE: OnceLock<Regex> = OnceLock::new();
     let re = RESERVED_BRIEF_TAG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)<\s*/?\s*(?:scene_brief|mandatory_constraints|active_world_facts|present_characters|scene_craft_and_rules|reference_notes)(?:\s[^<>]*|/[^<>]*)?\s*>",
+            r"(?i)<\s*/?\s*(?:scene_brief|mandatory_constraints|active_world_facts|present_characters|scene_craft_and_rules|reference_notes|reading_guide)(?:\s[^<>]*|/[^<>]*)?\s*>",
         )
         .expect("valid static reserved brief tag regex")
     });
@@ -1442,6 +1578,16 @@ mod tests {
         assert!(rendered.text.contains("<scene_craft_and_rules>"));
         assert!(rendered.text.contains("<reference_notes>"));
         assert!(rendered.estimated_tokens <= 600);
+
+        let snug_budget = rendered.estimated_tokens + 39;
+        let snug = rendered.with_reading_guide(snug_budget).unwrap();
+        assert!(estimate_tokens_fast(&snug) <= snug_budget);
+        assert!(snug.contains("专档") && snug.contains("本森级属于白鹰驱逐舰序列"));
+        assert!(
+            rendered
+                .with_reading_guide(rendered.estimated_tokens)
+                .is_none()
+        );
 
         // Priority ordering within `active_world_facts`: `wf_high` precedes `wf_low`.
         let high_pos = rendered.text.find("警戒").expect("wf_high included");
@@ -3217,5 +3363,252 @@ mod tests {
         assert_eq!(rendered.dropped_unit_ids, vec!["long_near_dup".to_string()]);
         assert!(rendered.text.contains("尾部勘误标记甲组"));
         assert!(!rendered.text.contains("尾部勘误标记乙组"));
+    }
+
+    #[test]
+    fn bilingual_reading_guide_zh_dialogue_supports_full_and_short_fallback_within_budget() {
+        let sections = PlannedBriefSections {
+            present_characters: vec![brief_item(
+                "ch_zh_1",
+                "拉菲",
+                "白发兔耳发饰，眼神带着惺忪睡意。",
+                0.9,
+                25,
+            )],
+            world_facts: vec![brief_item(
+                "wf_zh_1",
+                "港区警戒",
+                "港区正处于联合演习戒备状态。",
+                0.85,
+                25,
+            )],
+            ..Default::default()
+        };
+        let rendered = render_scene_brief(&sections, 600);
+        assert_eq!(rendered.included_unit_ids.len(), 2);
+
+        let lang = detect_brief_guide_language("我们去港区码头看看拉菲在不在。", &rendered.text);
+        assert_eq!(lang, BriefGuideLanguage::Zh);
+
+        let full_budget = rendered.estimated_tokens + 140;
+        let full = rendered
+            .with_reading_guide_for_language(full_budget, lang)
+            .expect("ZH full reading guide should fit generous spare budget");
+        assert!(estimate_tokens_fast(&full) <= full_budget);
+        assert!(full.contains("<reading_guide>专档优先于通则；编号、名称、条件与结果按原文对应。"));
+        assert!(full.ends_with("\n</scene_brief>"));
+        // `with_reading_guide` remains backward-compatible and delegates to ZH.
+        assert_eq!(
+            rendered.with_reading_guide(full_budget).as_deref(),
+            Some(full.as_str())
+        );
+
+        let short_guide = "<reading_guide>专档优先，勿套通则。</reading_guide>";
+        let short_budget = rendered.estimated_tokens + estimate_tokens_fast(short_guide);
+        let short = rendered
+            .with_reading_guide_for_language(short_budget, lang)
+            .expect("ZH short reading guide should fit tight spare budget");
+        assert!(estimate_tokens_fast(&short) <= short_budget);
+        assert!(short.contains(short_guide));
+        assert!(!short.contains("目录、示例和后续流程不代表已发生"));
+    }
+
+    #[test]
+    fn bilingual_reading_guide_en_dialogue_supports_full_and_short_fallback_within_budget() {
+        let mut ch = brief_item(
+            "ch_en_1",
+            "Alice",
+            "Veteran northern mage carrying a cracked lantern.",
+            0.9,
+            25,
+        );
+        ch.provenance_tag = "north_lore#1".to_string();
+        let mut wf = brief_item(
+            "wf_en_1",
+            "Harbor Watch",
+            "The docks are under dusk curfew until the patrol returns.",
+            0.85,
+            25,
+        );
+        wf.provenance_tag = "north_lore#2".to_string();
+
+        let sections = PlannedBriefSections {
+            present_characters: vec![ch],
+            world_facts: vec![wf],
+            ..Default::default()
+        };
+        let rendered = render_scene_brief(&sections, 600);
+        assert_eq!(rendered.included_unit_ids.len(), 2);
+
+        let lang =
+            detect_brief_guide_language("Let's head down to the harbor docks.", &rendered.text);
+        assert_eq!(lang, BriefGuideLanguage::En);
+
+        let full_budget = rendered.estimated_tokens + 120;
+        let full = rendered
+            .with_reading_guide_for_language(full_budget, lang)
+            .expect("EN full reading guide should fit generous spare budget");
+        assert!(estimate_tokens_fast(&full) <= full_budget);
+        assert!(full.contains(
+            "<reading_guide>Specific profiles override general rules; match IDs, names, conditions, and outcomes verbatim."
+        ));
+        assert!(full.ends_with("\n</scene_brief>"));
+
+        let short_guide =
+            "<reading_guide>Specific profiles override general rules.</reading_guide>";
+        let short_budget = rendered.estimated_tokens + estimate_tokens_fast(short_guide);
+        let short = rendered
+            .with_reading_guide_for_language(short_budget, lang)
+            .expect("EN short reading guide should fit tight spare budget");
+        assert!(estimate_tokens_fast(&short) <= short_budget);
+        assert!(short.contains(short_guide));
+        assert!(!short.contains("Catalogs, examples, and later procedures have not happened yet"));
+    }
+
+    #[test]
+    fn detect_brief_guide_language_falls_back_to_stripped_brief_on_short_neutral_dialogue() {
+        let zh_brief_with_english_xml_and_provenance = concat!(
+            "<scene_brief>\n",
+            "<mandatory_constraints>\n",
+            "- [规则] [english_worldbook#12]: 仅以当前对话为准。\n",
+            "</mandatory_constraints>\n",
+            "<present_characters>\n",
+            "- [拉菲] (english_lore_pack#42 [verbatim 0..80]): 困倦。\n",
+            "</present_characters>\n",
+            "<active_world_facts>\n",
+            "<scene_craft_and_rules>\n",
+            "<reference_notes>\n",
+            "<reading_guide></reading_guide>\n",
+            "</reference_notes>\n",
+            "</scene_craft_and_rules>\n",
+            "</active_world_facts>\n",
+            "</scene_brief>"
+        );
+        let en_brief_with_zh_provenance = concat!(
+            "<scene_brief>\n",
+            "<present_characters>\n",
+            "- [Alice] (测试书#1 [verbatim 0..64]): Alice waits quietly beside the stone archway.\n",
+            "</present_characters>\n",
+            "<active_world_facts>\n",
+            "- [Curfew] [世界书#9]: The harbor bell rings at dusk.\n",
+            "</active_world_facts>\n",
+            "</scene_brief>"
+        );
+
+        for neutral in ["", "...", "ok", "123", "hello"] {
+            assert_eq!(
+                detect_brief_guide_language(neutral, zh_brief_with_english_xml_and_provenance),
+                BriefGuideLanguage::Zh,
+                "neutral dialogue `{neutral}` must fall back to stripped Chinese brief"
+            );
+            assert_eq!(
+                detect_brief_guide_language(neutral, en_brief_with_zh_provenance),
+                BriefGuideLanguage::En,
+                "neutral dialogue `{neutral}` must fall back to stripped English brief"
+            );
+        }
+
+        // Two-word English cue and single-Han Chinese cue decide directly from dialogue.
+        assert_eq!(
+            detect_brief_guide_language("Go now", zh_brief_with_english_xml_and_provenance),
+            BriefGuideLanguage::En
+        );
+        assert_eq!(
+            detect_brief_guide_language("嗯", en_brief_with_zh_provenance),
+            BriefGuideLanguage::Zh
+        );
+
+        // Empty/indeterminate brief defaults safely to Zh even when wrapped in English XML tags.
+        let scaffolding_only =
+            "<scene_brief><active_world_facts>[english_book#12]</active_world_facts></scene_brief>";
+        assert_eq!(
+            detect_brief_guide_language("...", scaffolding_only),
+            BriefGuideLanguage::Zh
+        );
+    }
+
+    #[test]
+    fn bilingual_reading_guide_skips_single_unit_briefs_and_never_exceeds_tight_budget() {
+        let single_section = PlannedBriefSections {
+            world_facts: vec![brief_item(
+                "wf_only",
+                "Solo Fact",
+                "Only one admitted unit exists in this brief.",
+                0.9,
+                25,
+            )],
+            ..Default::default()
+        };
+        let single_rendered = render_scene_brief(&single_section, 600);
+        assert_eq!(single_rendered.included_unit_ids.len(), 1);
+        assert!(
+            single_rendered
+                .with_reading_guide_for_language(10_000, BriefGuideLanguage::Zh)
+                .is_none()
+        );
+        assert!(
+            single_rendered
+                .with_reading_guide_for_language(10_000, BriefGuideLanguage::En)
+                .is_none()
+        );
+
+        let two_unit_sections = PlannedBriefSections {
+            present_characters: vec![brief_item(
+                "ch_1",
+                "Alice",
+                "Alice guards the western gate.",
+                0.9,
+                20,
+            )],
+            world_facts: vec![brief_item(
+                "wf_1",
+                "Gate",
+                "The western gate locks at midnight.",
+                0.85,
+                20,
+            )],
+            ..Default::default()
+        };
+        let two_rendered = render_scene_brief(&two_unit_sections, 600);
+        assert_eq!(two_rendered.included_unit_ids.len(), 2);
+
+        let zh_short_tokens =
+            estimate_tokens_fast("<reading_guide>专档优先，勿套通则。</reading_guide>");
+        let en_short_tokens = estimate_tokens_fast(
+            "<reading_guide>Specific profiles override general rules.</reading_guide>",
+        );
+
+        assert!(
+            two_rendered
+                .with_reading_guide_for_language(
+                    two_rendered.estimated_tokens + zh_short_tokens - 1,
+                    BriefGuideLanguage::Zh,
+                )
+                .is_none()
+        );
+        assert!(
+            two_rendered
+                .with_reading_guide_for_language(
+                    two_rendered.estimated_tokens + en_short_tokens - 1,
+                    BriefGuideLanguage::En,
+                )
+                .is_none()
+        );
+        assert!(
+            two_rendered
+                .with_reading_guide_for_language(
+                    two_rendered.estimated_tokens,
+                    BriefGuideLanguage::Zh,
+                )
+                .is_none()
+        );
+        assert!(
+            two_rendered
+                .with_reading_guide_for_language(
+                    two_rendered.estimated_tokens,
+                    BriefGuideLanguage::En,
+                )
+                .is_none()
+        );
     }
 }

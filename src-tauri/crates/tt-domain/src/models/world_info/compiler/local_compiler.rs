@@ -541,7 +541,7 @@ pub fn build_book_manifest(
     let fg_total = entity_count + skill_count + reference_count + executable_fg_count;
     let book_lower = book_name.to_lowercase();
     let book_is_sensory_meta = matches_any(&book_lower, SENSORY_BOOK_CUES);
-    let book_is_prose_meta = matches_any(&book_lower, PROSE_BOOK_CUES);
+    let book_is_prose_meta = matches_any(&book_lower, PROSE_PROFILE_CUES);
     let book_is_mechanics_meta = matches_any(&book_lower, MECHANICS_BOOK_CUES);
 
     let majority_sensory = fg_total > 0 && sensory_entry_count.saturating_mul(2) > fg_total;
@@ -1912,7 +1912,8 @@ const SENSORY_BOOK_CUES: &[&str] = &[
     "atmosphere",
 ];
 
-const PROSE_BOOK_CUES: &[&str] = &[
+/// Profile metadata is narrower than the procedural fallback slot `prose_style`.
+pub const PROSE_PROFILE_CUES: &[&str] = &[
     "文风",
     "笔法",
     "叙事美学",

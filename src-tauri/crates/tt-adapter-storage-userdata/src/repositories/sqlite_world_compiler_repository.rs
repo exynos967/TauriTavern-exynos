@@ -8,8 +8,8 @@ use tt_adapter_storage_core::sqlite::world_compiler_sql::{
     get_compiled_unit_conn, invalidate_book_scope_views_referencing_in_tx,
     list_all_book_scope_views_referencing_conn, list_book_graph_states_conn,
     list_book_manifests_for_books_conn, list_book_scope_views_conn,
-    list_books_with_graph_scope_referencing_conn, list_compiled_dependencies_for_books_conn,
-    list_compiled_dependencies_for_sources_conn,
+    list_books_with_graph_scope_referencing_conn, list_candidate_dependencies_in_scope_conn,
+    list_compiled_dependencies_for_books_conn, list_compiled_dependencies_for_sources_conn,
     list_compiled_dependencies_for_sources_in_scope_conn,
     list_compiled_dependencies_for_targets_conn, list_compiled_dependencies_in_scope_conn,
     list_compiled_entity_aliases_for_books_conn, list_compiled_entries_for_books_conn,
@@ -19,7 +19,7 @@ use tt_adapter_storage_core::sqlite::world_compiler_sql::{
     list_compiled_units_for_entries_conn, prune_stale_book_ir_in_tx,
     publish_compiled_book_snapshot_in_tx, replace_book_scoped_semantic_graph_in_tx,
     replace_book_semantic_graph_in_tx, replace_book_semantic_graph_with_state_in_tx,
-    search_compiled_units_fts_conn, touch_book_scope_views_in_tx,
+    search_compiled_units_fts_conn, search_source_units_fts_conn, touch_book_scope_views_in_tx,
     upsert_compiled_book_bundles_in_tx, upsert_compiled_entry_bundle_in_tx,
 };
 use tt_domain::errors::DomainError;
@@ -190,6 +190,22 @@ impl WorldCompilerRepository for SqliteWorldCompilerRepository {
         let books = book_names.to_vec();
         self.library
             .read_async(move |conn| search_compiled_units_fts_conn(conn, &query, &books, limit))
+            .await
+    }
+
+    async fn search_source_units_fts(
+        &self,
+        terms: &[String],
+        book_names: &[String],
+        limit: usize,
+    ) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+        if limit == 0 || book_names.is_empty() || terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms = terms.to_vec();
+        let books = book_names.to_vec();
+        self.library
+            .read_async(move |conn| search_source_units_fts_conn(conn, &terms, &books, limit))
             .await
     }
 
@@ -521,6 +537,23 @@ impl WorldCompilerRepository for SqliteWorldCompilerRepository {
         self.library
             .read_async(move |conn| {
                 list_compiled_dependencies_in_scope_conn(conn, &books, &scope_hash)
+            })
+            .await
+    }
+
+    async fn list_candidate_dependencies_in_scope(
+        &self,
+        source_units: &[(String, i64, String)],
+        target_units: &[(String, i64, String)],
+        scope_hash: &str,
+        limit: usize,
+    ) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+        let sources = source_units.to_vec();
+        let targets = target_units.to_vec();
+        let scope = scope_hash.to_owned();
+        self.library
+            .read_async(move |conn| {
+                list_candidate_dependencies_in_scope_conn(conn, &sources, &targets, &scope, limit)
             })
             .await
     }
@@ -3861,5 +3894,93 @@ mod tests {
             .await
             .expect_err("stale pre-eviction generation must conflict");
         assert!(matches!(aba_err, DomainError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn search_source_units_fts_trait_returns_augmented_static_clones_without_mutating_db() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let wi_repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+        let compiler_repo = SqliteWorldCompilerRepository::new(Arc::clone(&lib));
+
+        let original_content = format!(
+            "{}在青石渡口旧画中，旅人以赤铜风铃破除幻阵。{}",
+            "前情记述：山谷风雪连绵。".repeat(8),
+            "后记：卷宗已封存归档。".repeat(8)
+        );
+        let raw_book = serde_json::json!({
+            "name": "SourceFtsBook",
+            "entries": {
+                "0": {
+                    "uid": 185,
+                    "key": ["青石渡口"],
+                    "comment": "渡口卷宗",
+                    "content": original_content
+                }
+            }
+        });
+        wi_repo
+            .write_world_info_json(
+                "SourceFtsBook",
+                serde_json::to_vec(&raw_book).expect("serialize world book"),
+            )
+            .await
+            .expect("seed world book");
+
+        let entry = wi_repo
+            .get_entry("SourceFtsBook", 185)
+            .await
+            .expect("get entry")
+            .expect("entry 185 exists");
+        let mut unit = make_unit(
+            "SourceFtsBook",
+            185,
+            &entry.content_sha256,
+            "u00:archive",
+            "渡口卷宗",
+            "山谷风雪事件摘要。",
+            "",
+            &[],
+        );
+        unit.byte_start = 0;
+        unit.byte_end = entry.content.len();
+
+        compiler_repo
+            .upsert_compiled_entry_bundle(CompiledEntryBundle {
+                entry: make_entry_record("SourceFtsBook", 185, &entry.content_sha256),
+                units: vec![unit.clone()],
+                triples: Vec::new(),
+            })
+            .await
+            .expect("upsert compiled bundle");
+
+        let hits = compiler_repo
+            .search_source_units_fts(&["青石渡口".to_string()], &["SourceFtsBook".to_string()], 5)
+            .await
+            .expect("search_source_units_fts");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].unit.unit_id, unit.unit_id);
+        assert_eq!(hits[0].unit.byte_start, unit.byte_start);
+        assert_eq!(hits[0].unit.byte_end, unit.byte_end);
+        assert!(hits[0].rank > 0.0 && hits[0].rank <= 1.0);
+        assert!(hits[0].unit.compact_text.starts_with("[原文摘录] "));
+        assert!(hits[0].unit.compact_text.contains("青石渡口"));
+        assert!(hits[0].unit.compact_text.contains("赤铜风铃"));
+        assert!(hits[0].unit.compact_text.ends_with("山谷风雪事件摘要。"));
+
+        // Verify read-only immutability of both compiled unit and original book entry.
+        let persisted_unit = compiler_repo
+            .get_compiled_unit(&unit.unit_id)
+            .await
+            .expect("read persisted unit")
+            .expect("persisted unit exists");
+        assert_eq!(persisted_unit.compact_text, "山谷风雪事件摘要。");
+        let persisted_entry = wi_repo
+            .get_entry("SourceFtsBook", 185)
+            .await
+            .expect("read persisted entry")
+            .expect("persisted entry exists");
+        assert_eq!(persisted_entry.content, entry.content);
     }
 }

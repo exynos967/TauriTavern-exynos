@@ -16,7 +16,7 @@ use tt_domain::models::world_info::compiler::{
     CompiledEntityAlias, CompiledEntryBundle, CompiledEntryRecord, CompiledTriple, CompiledUnit,
     CompilerSourceMode, DependencyPolarity, DependencyRelation, EdgeResolutionSource,
     EntryAudience, EntrySemanticRole, MAX_CACHED_SCOPE_VIEWS_PER_BOOK, TripleViewKind, UnitKind,
-    compute_scope_hash,
+    compute_scope_hash, has_dynamic_ejs_logic,
 };
 use tt_domain::text_search::normalize_search_query;
 use tt_ports::repositories::world_compiler_repository::{
@@ -26,6 +26,18 @@ use tt_ports::repositories::world_compiler_repository::{
 use super::{map_sqlite_error, now_epoch_ms, query_optional, query_vec};
 
 const MAX_FTS_QUERY_FRAGMENTS: usize = 32;
+const MAX_SOURCE_FTS_TERMS: usize = 64;
+const MIN_SOURCE_FTS_TERM_CHARS: usize = 3;
+const MAX_SOURCE_FTS_TERM_CHARS: usize = 128;
+const MAX_SOURCE_FTS_CANDIDATE_ENTRIES: usize = 160;
+const MAX_SOURCE_FTS_ENTRY_BYTES: usize = 512 * 1024;
+const MAX_SOURCE_FTS_TOTAL_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TERM_OCCURRENCES_PER_UNIT: usize = 4;
+const SOURCE_EVIDENCE_WINDOW_BEFORE_CHARS: usize = 40;
+const SOURCE_EVIDENCE_WINDOW_AFTER_CHARS: usize = 100;
+const MAX_SOURCE_EVIDENCE_WINDOWS: usize = 2;
+const MAX_SOURCE_EVIDENCE_TOTAL_CHARS: usize = 320;
+const DYNAMIC_EJS_RUNTIME_MARKER: &str = "[动态 EJS 模板：需运行时按当前状态求值]";
 const SQLITE_IN_BATCH_SIZE: usize = 500;
 const SQLITE_UNIT_IN_BATCH_SIZE: usize = 200;
 
@@ -1038,6 +1050,57 @@ fn build_dependencies_for_source_units_sql(
              LIMIT ?{limit_placeholder}"
         )
     }
+}
+
+/// Filter both endpoints before LIMIT. A busy source may have hundreds of unrelated edges.
+/// The two sets partition the bounded candidate slate; UNION adds entry-level endpoints once.
+pub fn list_candidate_dependencies_in_scope_conn(
+    conn: &Connection,
+    sources: &[(String, i64, String)],
+    targets: &[(String, i64, String)],
+    scope_hash: &str,
+    limit: usize,
+) -> Result<Vec<CompiledDependencyEdge>, DomainError> {
+    if sources.is_empty() || targets.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = |len| {
+        std::iter::repeat_n("(?, ?, ?)", len)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let sql = format!(
+        "WITH src(b,u,x) AS (VALUES {}), dst(b,u,x) AS (VALUES {}),
+              seeds AS (SELECT * FROM src UNION SELECT b,u,'' FROM src)
+         SELECT {WORLD_IR_DEPENDENCY_SELECT_COLUMNS}
+         FROM seeds s CROSS JOIN world_ir_dependencies d
+           ON d.source_book = s.b AND d.source_uid = s.u AND d.source_unit_id = s.x
+         WHERE d.scope_hash IN ('', ?)
+           AND (d.target_book,d.target_uid,d.target_unit_id) IN
+               (SELECT * FROM dst UNION SELECT b,u,'' FROM dst)
+         LIMIT ?",
+        rows(sources.len()),
+        rows(targets.len()),
+    );
+    let mut bound = Vec::with_capacity(3 * (sources.len() + targets.len()) + 2);
+    for (book, uid, unit) in sources.iter().chain(targets) {
+        bound.push(ValueRef::Text(book.as_bytes()));
+        bound.push(ValueRef::Integer(*uid));
+        bound.push(ValueRef::Text(unit.as_bytes()));
+    }
+    bound.push(ValueRef::Text(scope_hash.as_bytes()));
+    bound.push(ValueRef::Integer(usize_to_sqlite_i64(limit)));
+    query_vec(
+        conn,
+        &sql,
+        params_from_iter(bound),
+        decode_compiled_dependency_edge_row,
+        [
+            "Prepare candidate dependency guard",
+            "Query candidate dependency guard",
+            "Read candidate dependency guard",
+        ],
+    )
 }
 
 /// Loads up to `limit` compiled outbound dependency edges for `(source_book, source_uid)` keys
@@ -3807,6 +3870,761 @@ pub fn search_compiled_units_fts_conn(
     Ok(results)
 }
 
+struct PreparedSourceTerm {
+    raw: String,
+    lower: String,
+    char_len: usize,
+}
+
+fn prepare_source_fts_terms(terms: &[String]) -> Vec<PreparedSourceTerm> {
+    let mut prepared = Vec::<PreparedSourceTerm>::new();
+    let mut seen = HashSet::<String>::new();
+    for raw_term in terms {
+        let cleaned_owned: String = raw_term
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let cleaned = cleaned_owned.trim();
+        let char_len = cleaned.chars().count();
+        if !(MIN_SOURCE_FTS_TERM_CHARS..=MAX_SOURCE_FTS_TERM_CHARS).contains(&char_len) {
+            continue;
+        }
+        let lower = cleaned.to_lowercase();
+        if lower.is_empty() || !seen.insert(lower.clone()) {
+            continue;
+        }
+        prepared.push(PreparedSourceTerm {
+            raw: cleaned.to_owned(),
+            lower,
+            char_len,
+        });
+        if prepared.len() >= MAX_SOURCE_FTS_TERMS {
+            break;
+        }
+    }
+    prepared
+}
+
+fn build_source_content_fts_expr(terms: &[PreparedSourceTerm]) -> String {
+    if terms.len() == 1 {
+        format!("content : \"{}\"", terms[0].raw.replace('"', "\"\""))
+    } else {
+        let mut expr = String::from("content : (");
+        for (idx, term) in terms.iter().enumerate() {
+            if idx > 0 {
+                expr.push_str(" OR ");
+            }
+            expr.push('"');
+            expr.push_str(&term.raw.replace('"', "\"\""));
+            expr.push('"');
+        }
+        expr.push(')');
+        expr
+    }
+}
+
+fn build_scoped_source_entry_count_sql(book_placeholders: &str) -> String {
+    format!(
+        "SELECT COUNT(*)
+         FROM world_entries
+         WHERE book_name IN ({book_placeholders})
+           AND disabled = 0"
+    )
+}
+
+fn build_scoped_source_fts_sql(book_placeholders: &str, limit_placeholder: usize) -> String {
+    format!(
+        "WITH bounds AS (
+             SELECT MIN(id) AS min_id, MAX(id) AS max_id
+             FROM world_entries
+             WHERE book_name IN ({book_placeholders})
+               AND disabled = 0
+         )
+         SELECT e.id, e.book_name, e.uid, e.content_sha256,
+                bm25(world_entries_fts, 0.0, 0.0, 0.0, 1.0) AS fts_bm25
+         FROM bounds
+         CROSS JOIN world_entries_fts
+         CROSS JOIN world_entries e ON e.id = world_entries_fts.rowid
+         CROSS JOIN world_ir_entries ir
+           ON ir.book_name = e.book_name
+          AND ir.uid = e.uid
+         WHERE bounds.min_id IS NOT NULL
+           AND world_entries_fts MATCH ?1
+           AND world_entries_fts.rowid BETWEEN bounds.min_id AND bounds.max_id
+           AND e.book_name IN ({book_placeholders})
+           AND e.disabled = 0
+           AND ir.content_sha256 = e.content_sha256
+           AND ir.audience = 'foreground'
+           AND ir.role_kind NOT IN ('executable', 'asset_component')
+           AND (ir.guarded_external_predicate IS NULL OR TRIM(ir.guarded_external_predicate) = '')
+           AND ir.requires_runtime_eval = 0
+         ORDER BY fts_bm25 ASC, e.book_name ASC, e.uid ASC
+         LIMIT ?{limit_placeholder}"
+    )
+}
+
+/// Lowercases `text` while recording, for each byte index in the lowercased output (plus a
+/// trailing sentinel), the corresponding valid UTF-8 byte boundary in `text`.
+fn lowercase_with_orig_byte_map(text: &str) -> (String, Vec<usize>) {
+    let mut lower = String::with_capacity(text.len());
+    let mut orig_offsets = Vec::with_capacity(text.len() + 1);
+    for (orig_idx, ch) in text.char_indices() {
+        if ch.is_ascii() {
+            lower.push(ch.to_ascii_lowercase());
+            orig_offsets.push(orig_idx);
+        } else if !ch.is_uppercase() {
+            let before = lower.len();
+            lower.push(ch);
+            for _ in before..lower.len() {
+                orig_offsets.push(orig_idx);
+            }
+        } else {
+            let before = lower.len();
+            for lc in ch.to_lowercase() {
+                lower.push(lc);
+            }
+            for _ in before..lower.len() {
+                orig_offsets.push(orig_idx);
+            }
+        }
+    }
+    orig_offsets.push(text.len());
+    (lower, orig_offsets)
+}
+
+fn find_term_spans_in_slice(
+    slice: &str,
+    lower_slice: &str,
+    orig_offsets: &[usize],
+    term_lower: &str,
+) -> Vec<(usize, usize)> {
+    if term_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < lower_slice.len() && spans.len() < MAX_TERM_OCCURRENCES_PER_UNIT {
+        let Some(rel_pos) = lower_slice[cursor..].find(term_lower) else {
+            break;
+        };
+        let lower_start = cursor + rel_pos;
+        let lower_end = lower_start + term_lower.len();
+        let orig_start = orig_offsets[lower_start];
+        let mut orig_end = orig_offsets[lower_end];
+        if orig_end <= orig_start && orig_start < slice.len() {
+            orig_end = slice[orig_start..]
+                .chars()
+                .next()
+                .map(|ch| orig_start + ch.len_utf8())
+                .unwrap_or(orig_start);
+        }
+        if orig_start < orig_end && orig_end <= slice.len() {
+            spans.push((orig_start, orig_end));
+        }
+        cursor = lower_end.max(lower_start + 1);
+        while cursor < lower_slice.len() && !lower_slice.is_char_boundary(cursor) {
+            cursor += 1;
+        }
+    }
+    spans
+}
+
+/// Counts non-overlapping distinct-term clue matches greedily in descending term-weight order so
+/// repeated occurrences or overlapping n-grams do not inflate independent clue counts.
+fn aggregate_independent_clues(
+    hits_by_term: &HashMap<usize, Vec<(usize, usize)>>,
+    term_weights: &[f64],
+) -> (usize, f64) {
+    let mut ordered_terms: Vec<usize> = hits_by_term.keys().copied().collect();
+    ordered_terms.sort_by(|&a, &b| {
+        term_weights[b]
+            .total_cmp(&term_weights[a])
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut covered = Vec::<(usize, usize)>::new();
+    let mut independent_count = 0usize;
+    let mut idf_sum = 0.0_f64;
+
+    for term_idx in ordered_terms {
+        let Some(spans) = hits_by_term.get(&term_idx) else {
+            continue;
+        };
+        if let Some(&(start, end)) = spans
+            .iter()
+            .find(|&&(s, e)| covered.iter().all(|&(cs, ce)| e <= cs || s >= ce))
+        {
+            covered.push((start, end));
+            independent_count += 1;
+            idf_sum += term_weights[term_idx];
+        }
+    }
+
+    (independent_count, idf_sum)
+}
+
+fn expand_char_window(slice: &str, hit_start: usize, hit_end: usize) -> (usize, usize) {
+    let safe_start = hit_start.min(slice.len());
+    let safe_end = hit_end.clamp(safe_start, slice.len());
+
+    let mut win_start = safe_start;
+    for (count, (idx, _)) in slice[..safe_start].char_indices().rev().enumerate() {
+        win_start = idx;
+        if count + 1 >= SOURCE_EVIDENCE_WINDOW_BEFORE_CHARS {
+            break;
+        }
+    }
+
+    let mut win_end = safe_end;
+    for (count, (rel_idx, ch)) in slice[safe_end..].char_indices().enumerate() {
+        win_end = safe_end + rel_idx + ch.len_utf8();
+        if count + 1 >= SOURCE_EVIDENCE_WINDOW_AFTER_CHARS {
+            break;
+        }
+    }
+
+    (win_start, win_end)
+}
+
+fn collapse_excerpt_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_chars_boundary(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+fn build_missing_evidence_excerpt(
+    unit_slice: &str,
+    compact_text: &str,
+    rel_hits: &HashMap<usize, Vec<(usize, usize)>>,
+    terms: &[PreparedSourceTerm],
+    term_weights: &[f64],
+) -> Option<String> {
+    let compact_lower = compact_text.to_lowercase();
+    let mut missing_terms: Vec<usize> = rel_hits
+        .keys()
+        .copied()
+        .filter(|&term_idx| !compact_lower.contains(&terms[term_idx].lower))
+        .collect();
+    if missing_terms.is_empty() {
+        return None;
+    }
+
+    missing_terms.sort_by(|&a, &b| {
+        term_weights[b]
+            .total_cmp(&term_weights[a])
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut raw_windows = Vec::<(usize, usize)>::new();
+    for term_idx in missing_terms {
+        let Some(spans) = rel_hits.get(&term_idx) else {
+            continue;
+        };
+        let Some(&(hit_start, hit_end)) = spans.first() else {
+            continue;
+        };
+        if raw_windows
+            .iter()
+            .any(|&(ws, we)| hit_start >= ws && hit_end <= we)
+        {
+            continue;
+        }
+        raw_windows.push(expand_char_window(unit_slice, hit_start, hit_end));
+        if raw_windows.len() >= MAX_SOURCE_EVIDENCE_WINDOWS {
+            break;
+        }
+    }
+    if raw_windows.is_empty() {
+        return None;
+    }
+
+    raw_windows.sort_by_key(|&(start, end)| (start, end));
+    let mut merged = Vec::<(usize, usize)>::with_capacity(raw_windows.len());
+    for (start, end) in raw_windows {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+
+    let mut parts = Vec::<String>::with_capacity(merged.len());
+    let mut remaining_chars = MAX_SOURCE_EVIDENCE_TOTAL_CHARS;
+    for (start, end) in merged {
+        if remaining_chars == 0 {
+            break;
+        }
+        let Some(raw_seg) = unit_slice.get(start..end) else {
+            continue;
+        };
+        let collapsed = collapse_excerpt_whitespace(raw_seg);
+        if collapsed.is_empty() {
+            continue;
+        }
+        let truncated = truncate_chars_boundary(&collapsed, remaining_chars);
+        let was_trimmed_right = truncated.len() < collapsed.len() || end < unit_slice.len();
+        let mut formatted = String::with_capacity(truncated.len() + 6);
+        if start > 0 {
+            formatted.push('…');
+        }
+        formatted.push_str(truncated);
+        if was_trimmed_right {
+            formatted.push('…');
+        }
+        remaining_chars = remaining_chars.saturating_sub(truncated.chars().count());
+        parts.push(formatted);
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" / "))
+    }
+}
+
+struct SourceFtsEntryStub {
+    entry_rowid: i64,
+    book_name: String,
+    uid: i64,
+    content_sha256: String,
+    fts_bm25: f64,
+}
+
+struct HydratedSourceEntry {
+    book_name: String,
+    uid: i64,
+    content_sha256: String,
+    content: String,
+    fts_bm25: f64,
+}
+
+struct MatchedSourceUnit {
+    entry_idx: usize,
+    unit: CompiledUnit,
+    rel_hits: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+struct MatchedSourceEntry {
+    entry_idx: usize,
+    abs_hits: HashMap<usize, Vec<(usize, usize)>>,
+    units: Vec<MatchedSourceUnit>,
+}
+
+struct ScoredSourceUnit {
+    entry_idx: usize,
+    unit: CompiledUnit,
+    rel_hits: HashMap<usize, Vec<(usize, usize)>>,
+    unit_clue_count: usize,
+    entry_clue_count: usize,
+    raw_score: f64,
+}
+
+struct SelectedSourceUnit {
+    entry_idx: usize,
+    unit: CompiledUnit,
+    rel_hits: HashMap<usize, Vec<(usize, usize)>>,
+    effective_score: f64,
+}
+
+/// Searches original `world_entries.content` via the existing `world_entries_fts` trigram index
+/// using scoped `content : (... OR ...)` queries, aggregates multi-clue & rare-term evidence
+/// across verified static `CompiledUnit` `source_span` slices, enforces per-entry result
+/// diversity, and prepends a concise source excerpt window to the returned clone's `compact_text`
+/// only when the original `compact_text` omits matched evidence.
+pub fn search_source_units_fts_conn(
+    conn: &Connection,
+    terms: &[String],
+    book_names: &[String],
+    limit: usize,
+) -> Result<Vec<CompiledUnitFtsHit>, DomainError> {
+    if limit == 0 || book_names.is_empty() || terms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let scoped_books: Vec<&str> = unique_sorted_book_names(book_names).into_iter().collect();
+    if scoped_books.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let prepared_terms = prepare_source_fts_terms(terms);
+    if prepared_terms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut total_scoped_entries = 0usize;
+    for chunk in scoped_books.chunks(SQLITE_IN_BATCH_SIZE) {
+        let count_placeholders = sql_numbered_placeholders(1, chunk.len());
+        let count_sql = build_scoped_source_entry_count_sql(&count_placeholders);
+        let mut stmt = conn
+            .prepare_cached(&count_sql)
+            .map_err(|error| map_sqlite_error("Prepare scoped world_entries count", error))?;
+        let chunk_count: i64 = stmt
+            .query_row(params_from_iter(chunk.iter().copied()), |row| row.get(0))
+            .map_err(|error| map_sqlite_error("Query scoped world_entries count", error))?;
+        total_scoped_entries =
+            total_scoped_entries.saturating_add(usize::try_from(chunk_count.max(0)).unwrap_or(0));
+    }
+    if total_scoped_entries == 0 {
+        return Ok(Vec::new());
+    }
+
+    let fts_expr = build_source_content_fts_expr(&prepared_terms);
+    let candidate_entry_limit = limit
+        .saturating_mul(8)
+        .clamp(48, MAX_SOURCE_FTS_CANDIDATE_ENTRIES);
+    let candidate_limit_i64 = usize_to_sqlite_i64(candidate_entry_limit);
+
+    let mut dedup_candidates = HashMap::<(String, i64), SourceFtsEntryStub>::new();
+    for chunk in scoped_books.chunks(SQLITE_IN_BATCH_SIZE) {
+        let book_placeholders = sql_numbered_placeholders(2, chunk.len());
+        let limit_placeholder = 2 + chunk.len();
+        let sql = build_scoped_source_fts_sql(&book_placeholders, limit_placeholder);
+        let mut bound = Vec::<ValueRef<'_>>::with_capacity(2 + chunk.len());
+        bound.push(ValueRef::Text(fts_expr.as_bytes()));
+        for &book in chunk {
+            bound.push(ValueRef::Text(book.as_bytes()));
+        }
+        bound.push(ValueRef::Integer(candidate_limit_i64));
+
+        let rows = query_vec(
+            conn,
+            &sql,
+            params_from_iter(bound),
+            |row| {
+                Ok(SourceFtsEntryStub {
+                    entry_rowid: row.get(0)?,
+                    book_name: row.get(1)?,
+                    uid: row.get(2)?,
+                    content_sha256: row.get(3)?,
+                    fts_bm25: row.get(4)?,
+                })
+            },
+            [
+                "Prepare scoped world_entries_fts source search",
+                "Query scoped world_entries_fts source search",
+                "Read scoped world_entries_fts source search row",
+            ],
+        )?;
+        for stub in rows {
+            let key = (stub.book_name.clone(), stub.uid);
+            match dedup_candidates.get_mut(&key) {
+                Some(existing) if stub.fts_bm25 < existing.fts_bm25 => *existing = stub,
+                Some(_) => {}
+                None => {
+                    dedup_candidates.insert(key, stub);
+                }
+            }
+        }
+    }
+
+    if dedup_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidate_stubs: Vec<SourceFtsEntryStub> = dedup_candidates.into_values().collect();
+    candidate_stubs.sort_by(|a, b| {
+        a.fts_bm25
+            .total_cmp(&b.fts_bm25)
+            .then_with(|| a.book_name.cmp(&b.book_name))
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    candidate_stubs.truncate(candidate_entry_limit);
+
+    let max_entry_bytes_i64 = usize_to_sqlite_i64(MAX_SOURCE_FTS_ENTRY_BYTES);
+    let mut content_stmt = conn
+        .prepare_cached(
+            "SELECT content
+             FROM world_entries
+             WHERE id = ?1
+               AND book_name = ?3 AND uid = ?4 AND content_sha256 = ?5 AND disabled = 0
+               AND LENGTH(CAST(content AS BLOB)) BETWEEN 1 AND ?2",
+        )
+        .map_err(|error| map_sqlite_error("Prepare hydrate world_entries content", error))?;
+
+    let mut hydrated_entries = Vec::<HydratedSourceEntry>::with_capacity(candidate_stubs.len());
+    let mut total_content_bytes = 0usize;
+    for stub in candidate_stubs {
+        let Some(content) = content_stmt
+            .query_row(
+                params![
+                    stub.entry_rowid,
+                    max_entry_bytes_i64,
+                    stub.book_name,
+                    stub.uid,
+                    stub.content_sha256
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| map_sqlite_error("Hydrate world_entries content", error))?
+        else {
+            continue;
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        if total_content_bytes.saturating_add(content.len()) > MAX_SOURCE_FTS_TOTAL_CONTENT_BYTES {
+            if !hydrated_entries.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if has_dynamic_ejs_logic(&content) {
+            continue;
+        }
+        total_content_bytes = total_content_bytes.saturating_add(content.len());
+        hydrated_entries.push(HydratedSourceEntry {
+            book_name: stub.book_name,
+            uid: stub.uid,
+            content_sha256: stub.content_sha256,
+            content,
+            fts_bm25: stub.fts_bm25,
+        });
+    }
+
+    if hydrated_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let entry_keys: Vec<(String, i64)> = hydrated_entries
+        .iter()
+        .map(|entry| (entry.book_name.clone(), entry.uid))
+        .collect();
+    let loaded_units = list_compiled_units_for_entries_conn(conn, &entry_keys)?;
+    let mut units_by_entry = HashMap::<(String, i64), Vec<CompiledUnit>>::new();
+    for unit in loaded_units {
+        units_by_entry
+            .entry((unit.book_name.clone(), unit.uid))
+            .or_default()
+            .push(unit);
+    }
+
+    let mut term_entry_df = vec![0usize; prepared_terms.len()];
+    let mut matched_entries = Vec::<MatchedSourceEntry>::new();
+
+    for (entry_idx, entry) in hydrated_entries.iter().enumerate() {
+        let Some(entry_units) = units_by_entry.remove(&(entry.book_name.clone(), entry.uid)) else {
+            continue;
+        };
+        // Propagate dynamic EJS protection across whole entries so sibling slices of a dynamic
+        // entry can never leak via source FTS.
+        let has_dynamic_unit = entry_units.iter().any(|u| {
+            u.requires_runtime_eval || u.compact_text.contains(DYNAMIC_EJS_RUNTIME_MARKER)
+        });
+        if has_dynamic_unit {
+            continue;
+        }
+
+        let mut abs_hits = HashMap::<usize, Vec<(usize, usize)>>::new();
+        let mut matched_units = Vec::<MatchedSourceUnit>::new();
+
+        for unit in entry_units {
+            if unit.content_sha256 != entry.content_sha256 {
+                continue;
+            }
+            let Some(unit_slice) = unit.source_span().extract_slice(&entry.content) else {
+                continue;
+            };
+            if unit_slice.trim().is_empty() {
+                continue;
+            }
+
+            let (lower_slice, orig_offsets) = lowercase_with_orig_byte_map(unit_slice);
+            let mut rel_hits = HashMap::<usize, Vec<(usize, usize)>>::new();
+            for (term_idx, term) in prepared_terms.iter().enumerate() {
+                let spans =
+                    find_term_spans_in_slice(unit_slice, &lower_slice, &orig_offsets, &term.lower);
+                if spans.is_empty() {
+                    continue;
+                }
+                let entry_spans = abs_hits.entry(term_idx).or_default();
+                for &(start, end) in &spans {
+                    entry_spans.push((unit.byte_start + start, unit.byte_start + end));
+                }
+                rel_hits.insert(term_idx, spans);
+            }
+
+            if !rel_hits.is_empty() {
+                matched_units.push(MatchedSourceUnit {
+                    entry_idx,
+                    unit,
+                    rel_hits,
+                });
+            }
+        }
+
+        if !matched_units.is_empty() {
+            for &term_idx in abs_hits.keys() {
+                term_entry_df[term_idx] += 1;
+            }
+            matched_entries.push(MatchedSourceEntry {
+                entry_idx,
+                abs_hits,
+                units: matched_units,
+            });
+        }
+    }
+
+    if matched_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let idf_corpus_size = total_scoped_entries.max(matched_entries.len()).max(1);
+    let term_weights: Vec<f64> = prepared_terms
+        .iter()
+        .enumerate()
+        .map(|(idx, term)| {
+            let idf = compute_scoped_idf(idf_corpus_size, term_entry_df[idx]);
+            let specificity = 1.0 + 0.08 * (term.char_len.min(8).saturating_sub(3) as f64);
+            idf * specificity
+        })
+        .collect();
+
+    let mut scored_units = Vec::<ScoredSourceUnit>::new();
+    for matched_entry in matched_entries {
+        let entry = &hydrated_entries[matched_entry.entry_idx];
+        let (entry_clue_count, entry_idf_sum) =
+            aggregate_independent_clues(&matched_entry.abs_hits, &term_weights);
+        let entry_bm25_signal = f64::from(bm25_to_relevance_score(entry.fts_bm25));
+        let entry_synergy = 1.0 + 0.45 * (entry_clue_count.saturating_sub(1) as f64);
+        let entry_component = entry_idf_sum * entry_synergy;
+
+        for matched_unit in matched_entry.units {
+            let (unit_clue_count, unit_idf_sum) =
+                aggregate_independent_clues(&matched_unit.rel_hits, &term_weights);
+            let unit_synergy = 1.0 + 0.35 * (unit_clue_count.saturating_sub(1) as f64);
+            let unit_component = unit_idf_sum * unit_synergy;
+            let raw_score =
+                (0.55 * unit_component + 0.45 * entry_component) * (1.0 + 0.05 * entry_bm25_signal);
+
+            scored_units.push(ScoredSourceUnit {
+                entry_idx: matched_unit.entry_idx,
+                unit: matched_unit.unit,
+                rel_hits: matched_unit.rel_hits,
+                unit_clue_count,
+                entry_clue_count,
+                raw_score,
+            });
+        }
+    }
+
+    scored_units.sort_by(|a, b| {
+        b.raw_score
+            .total_cmp(&a.raw_score)
+            .then_with(|| b.unit_clue_count.cmp(&a.unit_clue_count))
+            .then_with(|| b.entry_clue_count.cmp(&a.entry_clue_count))
+            .then_with(|| a.unit.book_name.cmp(&b.unit.book_name))
+            .then_with(|| a.unit.uid.cmp(&b.unit.uid))
+            .then_with(|| a.unit.byte_start.cmp(&b.unit.byte_start))
+            .then_with(|| a.unit.unit_id.cmp(&b.unit.unit_id))
+    });
+
+    // Enforce per-entry diversity so one multi-unit entry cannot hog all top-K slots while still
+    // gracefully backfilling remaining capacity if fewer distinct entries matched.
+    let per_entry_cap = if limit <= 3 {
+        1
+    } else if limit <= 8 {
+        2
+    } else {
+        3
+    };
+    let mut selected = Vec::<SelectedSourceUnit>::with_capacity(limit.min(scored_units.len()));
+    let mut overflow = Vec::<ScoredSourceUnit>::new();
+    let mut count_by_entry = HashMap::<usize, usize>::new();
+
+    for cand in scored_units {
+        let count = count_by_entry.entry(cand.entry_idx).or_insert(0);
+        if *count < per_entry_cap && selected.len() < limit {
+            *count += 1;
+            selected.push(SelectedSourceUnit {
+                entry_idx: cand.entry_idx,
+                unit: cand.unit,
+                rel_hits: cand.rel_hits,
+                effective_score: cand.raw_score,
+            });
+        } else {
+            overflow.push(cand);
+        }
+    }
+
+    if selected.len() < limit && !overflow.is_empty() {
+        let mut ceiling = selected
+            .last()
+            .map(|item| item.effective_score * 0.98)
+            .unwrap_or(1.0);
+        for cand in overflow {
+            if selected.len() >= limit {
+                break;
+            }
+            let effective_score = cand.raw_score.min(ceiling).max(f64::MIN_POSITIVE);
+            ceiling = effective_score;
+            selected.push(SelectedSourceUnit {
+                entry_idx: cand.entry_idx,
+                unit: cand.unit,
+                rel_hits: cand.rel_hits,
+                effective_score,
+            });
+        }
+    }
+
+    let max_score = selected
+        .first()
+        .map(|item| item.effective_score)
+        .unwrap_or(1.0)
+        .max(f64::MIN_POSITIVE);
+
+    let mut results = Vec::with_capacity(selected.len());
+    for mut item in selected {
+        let rank = ((item.effective_score / max_score) as f32).clamp(f32::MIN_POSITIVE, 1.0);
+        let entry = &hydrated_entries[item.entry_idx];
+        if let Some(unit_slice) = item.unit.source_span().extract_slice(&entry.content)
+            && let Some(excerpt) = build_missing_evidence_excerpt(
+                unit_slice,
+                &item.unit.compact_text,
+                &item.rel_hits,
+                &prepared_terms,
+                &term_weights,
+            )
+        {
+            if item.unit.compact_text.trim().is_empty() {
+                item.unit.compact_text = format!("[原文摘录] {excerpt}");
+            } else {
+                item.unit.compact_text =
+                    format!("[原文摘录] {excerpt}\n{}", item.unit.compact_text);
+            }
+        }
+        results.push(CompiledUnitFtsHit {
+            unit: item.unit,
+            rank,
+        });
+    }
+
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::{Connection, params};
@@ -3828,7 +4646,7 @@ mod tests {
         build_dependencies_for_targets_sql, build_entity_triples_union_sql,
         build_scoped_fts_trigram_sql, build_scoped_short_instr_sql, build_scoped_unit_count_sql,
         build_units_by_slot_sql, check_books_ir_summary_conn, compute_scoped_idf,
-        count_compiled_units_for_books_conn, delete_book_ir_in_tx,
+        count_compiled_units_for_books_conn, delete_book_ir_in_tx, get_compiled_unit_conn,
         invalidate_book_scope_views_referencing, list_all_book_scope_views_referencing_conn,
         list_book_graph_states_conn, list_book_manifests_for_books_conn,
         list_book_scope_views_conn, list_books_with_graph_scope_referencing_conn,
@@ -3842,8 +4660,9 @@ mod tests {
         list_compiled_units_for_entries_conn, prune_stale_book_ir_in_tx,
         publish_compiled_book_snapshot, replace_book_scoped_semantic_graph,
         replace_book_semantic_graph, replace_book_semantic_graph_with_state,
-        search_compiled_units_fts_conn, sql_numbered_placeholders, touch_book_scope_views,
-        upsert_compiled_book_bundles_in_tx, upsert_compiled_entry_bundle_in_tx,
+        search_compiled_units_fts_conn, search_source_units_fts_conn, sql_numbered_placeholders,
+        touch_book_scope_views, upsert_compiled_book_bundles_in_tx,
+        upsert_compiled_entry_bundle_in_tx,
     };
     use crate::sqlite::{SqliteLibrary, library_db_path, now_epoch_ms};
     use tt_ports::repositories::world_compiler_repository::BookIrFreshnessSummary;
@@ -6770,6 +7589,36 @@ mod tests {
             5,
         )
         .unwrap();
+        // Both source units are live, but the high-confidence noise targets are off-slate.
+        // The guard must see the conditional edge and the entry-wide edge before LIMIT.
+        let endpoint = |uid, suffix: &str| {
+            (
+                "SharedCore".to_owned(),
+                uid,
+                format!("SharedCore#{uid}#{suffix}"),
+            )
+        };
+        let guard = super::list_candidate_dependencies_in_scope_conn(
+            &conn,
+            &[endpoint(1, "u00:admitted"), endpoint(1, "u14:noise")],
+            &[endpoint(200, "u00:target"), endpoint(201, "u01:other")],
+            &h_arknights,
+            3,
+        )
+        .unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(guard.contains(&admitted_edge) && guard.contains(&entry_level_edge));
+        assert!(
+            super::list_candidate_dependencies_in_scope_conn(
+                &conn,
+                &[endpoint(1, "u00:admitted")],
+                &[endpoint(200, "u01:other")],
+                &h_arknights,
+                3,
+            )
+            .unwrap()
+            .is_empty()
+        );
         assert_eq!(filtered, vec![admitted_edge, entry_level_edge]);
         assert!(
             filtered
@@ -7684,5 +8533,653 @@ mod tests {
         assert!(active_state_after_delete.is_complete());
         assert_eq!(active_state_after_delete.scope_books, scope_ab);
         assert_eq!(active_state_after_delete.vector_linked_model_profile, "M1");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_world_entry(
+        conn: &Connection,
+        book_name: &str,
+        uid: i64,
+        comment: &str,
+        keys_text: &str,
+        content: &str,
+        content_sha256: &str,
+        disabled: bool,
+    ) {
+        conn.execute(
+            "INSERT INTO world_entries (
+                book_name, entry_key, uid, comment, keys_text, content,
+                content_sha256, disabled, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1000)",
+            params![
+                book_name,
+                uid.to_string(),
+                uid,
+                comment,
+                keys_text,
+                content,
+                content_sha256,
+                i64::from(disabled),
+            ],
+        )
+        .expect("seed world_entries row");
+    }
+
+    #[test]
+    fn search_source_units_fts_aggregates_multi_clue_rare_terms_filters_unsafe_and_augments_missing_evidence()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        drop(SqliteLibrary::open(temp.path()).expect("init db"));
+        let mut conn = Connection::open(library_db_path(temp.path())).expect("open sqlite");
+
+        seed_world_book(&conn, "BookMain", 1);
+        seed_world_book(&conn, "BookOther", 1);
+
+        // UID 10: multi-unit entry with 3 distinct clue units + 1 unrelated unit.
+        let s10_0 = "白玉灯笼挂在长廊北侧，并刻有绯红纹章。";
+        let s10_1 = "后厨常备冰镇酸梅汤与手打椒盐饼，学徒赞不绝口。";
+        let s10_2 = "城邦守卫按三班轮值巡检城门。";
+        let s10_3 = "平日偏爱临摹碑帖与修剪盆景。";
+        let content_10 = format!("{s10_0}\n{s10_1}\n{s10_2}\n{s10_3}");
+        let off_10_1 = s10_0.len() + 1;
+        let off_10_2 = off_10_1 + s10_1.len() + 1;
+        let off_10_3 = off_10_2 + s10_2.len() + 1;
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            10,
+            "档案甲",
+            "",
+            &content_10,
+            "sha-10",
+            false,
+        );
+
+        // UID 20: long static entry with rare clue "墨溪渡" + nearby detail "朱砂爆竹" dropped from summary.
+        let prefix_20 = "序章：旧城巡夜记录。".repeat(12);
+        let clue_20 = "在墨溪渡画卷深处，众人借助朱砂爆竹破开了迷雾幻境，成功脱身。";
+        let suffix_20 = "附注：后续归档无异常。".repeat(12);
+        let content_20 = format!("{prefix_20}{clue_20}{suffix_20}");
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            20,
+            "旧城纪要",
+            "",
+            &content_20,
+            "sha-20",
+            false,
+        );
+
+        // UID 30 & 31: common-clue entries sharing "城邦守卫".
+        let content_30 = "城邦守卫巡逻，城邦守卫值班，城邦守卫换岗。";
+        let content_31 = "城邦守卫负责夜间宵禁登记。";
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            30,
+            "值守录",
+            "",
+            content_30,
+            "sha-30",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            31,
+            "宵禁录",
+            "",
+            content_31,
+            "sha-31",
+            false,
+        );
+
+        // Excluded entries (all match "墨溪渡" in FTS or metadata to verify every gate).
+        let excl_content = "墨溪渡旧桥碑文记录。";
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            40,
+            "禁用条目",
+            "",
+            excl_content,
+            "sha-40",
+            true,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            41,
+            "漂移条目",
+            "",
+            excl_content,
+            "sha-41-new",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            42,
+            "后台条目",
+            "",
+            excl_content,
+            "sha-42",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            43,
+            "系统条目",
+            "",
+            excl_content,
+            "sha-43",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            44,
+            "门控条目",
+            "",
+            excl_content,
+            "sha-44",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            45,
+            "动态条目",
+            "",
+            excl_content,
+            "sha-45",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            46,
+            "可执行条目",
+            "",
+            excl_content,
+            "sha-46",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            47,
+            "资产条目",
+            "",
+            excl_content,
+            "sha-47",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            48,
+            "兄弟动态条目",
+            "",
+            excl_content,
+            "sha-48",
+            false,
+        );
+        let ejs_content = "前情：<% if (getvar('flag')) { %>墨溪渡密道<% } %>";
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            49,
+            "原始EJS",
+            "",
+            ejs_content,
+            "sha-49",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            50,
+            "墨溪渡注释",
+            "墨溪渡关键词",
+            "纯正文未提任何渡口。",
+            "sha-50",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookMain",
+            51,
+            "坏Span",
+            "",
+            excl_content,
+            "sha-51",
+            false,
+        );
+        seed_world_entry(
+            &conn,
+            "BookOther",
+            60,
+            "他书条目",
+            "",
+            excl_content,
+            "sha-60",
+            false,
+        );
+
+        let make_span_unit = |book: &str,
+                              uid: i64,
+                              sha: &str,
+                              suffix: &str,
+                              title: &str,
+                              compact_text: &str,
+                              byte_start: usize,
+                              byte_end: usize| {
+            let mut u = make_unit(book, uid, sha, suffix, title, compact_text, "", &[]);
+            u.byte_start = byte_start;
+            u.byte_end = byte_end;
+            u
+        };
+
+        let mut e42 = make_entry("BookMain", 42, "sha-42");
+        e42.audience = EntryAudience::BackgroundUpdaterOnly;
+        let mut e43 = make_entry("BookMain", 43, "sha-43");
+        e43.audience = EntryAudience::SystemOnly;
+        let mut e44 = make_entry("BookMain", 44, "sha-44");
+        e44.guarded_external_predicate = Some("getvar('secret') == 1".to_string());
+        let mut e45 = make_entry("BookMain", 45, "sha-45");
+        e45.requires_runtime_eval = true;
+        let mut e46 = make_entry("BookMain", 46, "sha-46");
+        e46.role_kind = EntrySemanticRole::Executable;
+        let mut e47 = make_entry("BookMain", 47, "sha-47");
+        e47.role_kind = EntrySemanticRole::AssetComponent;
+        let mut u48_dyn = make_span_unit(
+            "BookMain",
+            48,
+            "sha-48",
+            "u01:dyn",
+            "动态分支",
+            "动态片断",
+            0,
+            excl_content.len(),
+        );
+        u48_dyn.requires_runtime_eval = true;
+
+        let bundles = vec![
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 10, "sha-10"),
+                units: vec![
+                    make_span_unit(
+                        "BookMain",
+                        10,
+                        "sha-10",
+                        "u00:deco",
+                        "北廊灯饰",
+                        "北廊灯饰，白玉灯笼配绯红纹章",
+                        0,
+                        s10_0.len(),
+                    ),
+                    make_span_unit(
+                        "BookMain",
+                        10,
+                        "sha-10",
+                        "u01:kitchen",
+                        "后厨记录",
+                        "后厨日常点心记录",
+                        off_10_1,
+                        off_10_1 + s10_1.len(),
+                    ),
+                    make_span_unit(
+                        "BookMain",
+                        10,
+                        "sha-10",
+                        "u02:guard",
+                        "城门轮值",
+                        "城邦守卫轮值说明",
+                        off_10_2,
+                        off_10_2 + s10_2.len(),
+                    ),
+                    make_span_unit(
+                        "BookMain",
+                        10,
+                        "sha-10",
+                        "u03:hobby",
+                        "日常爱好",
+                        "临摹碑帖与修剪盆景",
+                        off_10_3,
+                        off_10_3 + s10_3.len(),
+                    ),
+                ],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 20, "sha-20"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    20,
+                    "sha-20",
+                    "u00:story",
+                    "旧城巡夜",
+                    "旧城巡夜事件归档摘要。",
+                    0,
+                    content_20.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 30, "sha-30"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    30,
+                    "sha-30",
+                    "u00:duty",
+                    "值守录",
+                    "城邦守卫值守摘要",
+                    0,
+                    content_30.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 31, "sha-31"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    31,
+                    "sha-31",
+                    "u00:curfew",
+                    "宵禁录",
+                    "城邦守卫宵禁摘要",
+                    0,
+                    content_31.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 40, "sha-40"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    40,
+                    "sha-40",
+                    "u00",
+                    "禁用",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 41, "sha-41-old"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    41,
+                    "sha-41-old",
+                    "u00",
+                    "漂移",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: e42,
+                units: vec![make_span_unit(
+                    "BookMain",
+                    42,
+                    "sha-42",
+                    "u00",
+                    "后台",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: e43,
+                units: vec![make_span_unit(
+                    "BookMain",
+                    43,
+                    "sha-43",
+                    "u00",
+                    "系统",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: e44,
+                units: vec![make_span_unit(
+                    "BookMain",
+                    44,
+                    "sha-44",
+                    "u00",
+                    "门控",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: e45,
+                units: vec![make_span_unit(
+                    "BookMain",
+                    45,
+                    "sha-45",
+                    "u00",
+                    "动态",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: e46,
+                units: vec![make_span_unit(
+                    "BookMain",
+                    46,
+                    "sha-46",
+                    "u00",
+                    "可执行",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: e47,
+                units: vec![make_span_unit(
+                    "BookMain",
+                    47,
+                    "sha-47",
+                    "u00",
+                    "资产",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 48, "sha-48"),
+                units: vec![
+                    make_span_unit(
+                        "BookMain",
+                        48,
+                        "sha-48",
+                        "u00:static",
+                        "静态片断",
+                        "摘要",
+                        0,
+                        excl_content.len(),
+                    ),
+                    u48_dyn,
+                ],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 49, "sha-49"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    49,
+                    "sha-49",
+                    "u00:ejs",
+                    "EJS条目",
+                    "摘要",
+                    0,
+                    ejs_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 50, "sha-50"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    50,
+                    "sha-50",
+                    "u00:meta",
+                    "元数据",
+                    "纯正文未提任何渡口。",
+                    0,
+                    "纯正文未提任何渡口。".len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookMain", 51, "sha-51"),
+                units: vec![make_span_unit(
+                    "BookMain",
+                    51,
+                    "sha-51",
+                    "u00:badspan",
+                    "坏Span",
+                    "摘要",
+                    1,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+            CompiledEntryBundle {
+                entry: make_entry("BookOther", 60, "sha-60"),
+                units: vec![make_span_unit(
+                    "BookOther",
+                    60,
+                    "sha-60",
+                    "u00",
+                    "他书",
+                    "摘要",
+                    0,
+                    excl_content.len(),
+                )],
+                triples: Vec::new(),
+            },
+        ];
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin tx");
+        upsert_compiled_book_bundles_in_tx(&tx, &bundles, None).expect("upsert bundles");
+        tx.commit().expect("commit bundles");
+
+        let scoped = vec!["BookMain".to_string()];
+
+        // 1. Sub-3-char terms never trigger a full scan and return empty.
+        let short_only = search_source_units_fts_conn(
+            &conn,
+            &["短词".to_string(), "x".to_string(), "  ".to_string()],
+            &scoped,
+            5,
+        )
+        .expect("short-only query");
+        assert!(short_only.is_empty());
+
+        // 2. Main multi-clue + rare-term + diversity + snippet augmentation query.
+        let terms: Vec<String> = [
+            "白玉灯笼",
+            "白玉灯",
+            "玉灯笼",
+            "绯红纹章",
+            "手打椒盐饼",
+            "墨溪渡",
+            "城邦守卫",
+            "短词",
+            "x",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let hits = search_source_units_fts_conn(&conn, &terms, &scoped, 4).expect("source fts");
+        let ids: Vec<&str> = hits.iter().map(|h| h.unit.unit_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "BookMain#10#u00:deco",
+                "BookMain#10#u01:kitchen",
+                "BookMain#20#u00:story",
+                "BookMain#30#u00:duty",
+            ],
+            "expected multi-clue entry capped at 2 units, rare UID 20 before common UID 30, and all unsafe/out-of-scope entries excluded: {ids:?}"
+        );
+
+        // Rank bounds & monotonicity: strictly positive, max 1.0, top hit == 1.0.
+        assert!((hits[0].rank - 1.0).abs() < 1e-6);
+        for hit in &hits {
+            assert!(
+                hit.rank > 0.0 && hit.rank <= 1.0,
+                "invalid rank: {}",
+                hit.rank
+            );
+        }
+        for pair in hits.windows(2) {
+            assert!(pair[0].rank >= pair[1].rank);
+        }
+
+        // Unit whose compact_text already contains all matched clues stays unmodified.
+        assert_eq!(hits[0].unit.compact_text, "北廊灯饰，白玉灯笼配绯红纹章");
+
+        // Unit missing matched clue prepends concise excerpt while keeping compact_text & span.
+        assert!(hits[1].unit.compact_text.starts_with("[原文摘录] "));
+        assert!(hits[1].unit.compact_text.contains("手打椒盐饼"));
+        assert!(hits[1].unit.compact_text.ends_with("后厨日常点心记录"));
+        assert_eq!(hits[1].unit.byte_start, off_10_1);
+        assert_eq!(hits[1].unit.byte_end, off_10_1 + s10_1.len());
+
+        // Long UID 20 prepends bounded excerpt window capturing both "墨溪渡" and nearby "朱砂爆竹"
+        // without dumping the whole entry or altering span/persisted compact_text.
+        assert!(hits[2].unit.compact_text.starts_with("[原文摘录] "));
+        assert!(hits[2].unit.compact_text.contains("墨溪渡"));
+        assert!(hits[2].unit.compact_text.contains("朱砂爆竹"));
+        assert!(
+            hits[2]
+                .unit
+                .compact_text
+                .ends_with("旧城巡夜事件归档摘要。")
+        );
+        assert!(hits[2].unit.compact_text.chars().count() < content_20.chars().count());
+        assert_eq!(hits[2].unit.byte_start, 0);
+        assert_eq!(hits[2].unit.byte_end, content_20.len());
+
+        let persisted = get_compiled_unit_conn(&conn, "BookMain#20#u00:story")
+            .expect("read persisted unit")
+            .expect("persisted unit exists");
+        assert_eq!(persisted.compact_text, "旧城巡夜事件归档摘要。");
+
+        // 3. Over-64 terms and FTS5 metacharacters are capped and safely quoted.
+        let mut many_terms = vec!["墨溪渡".to_string(), "foo\"bar:baz(1)".to_string()];
+        for idx in 0..70 {
+            many_terms.push(format!("占位词条{idx:03}"));
+        }
+        let capped_hits =
+            search_source_units_fts_conn(&conn, &many_terms, &scoped, 4).expect("capped terms");
+        assert_eq!(capped_hits.len(), 1);
+        assert_eq!(capped_hits[0].unit.unit_id, "BookMain#20#u00:story");
     }
 }
