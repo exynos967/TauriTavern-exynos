@@ -6,6 +6,7 @@
 //! `-wal`/`-journal` sidecars) via read-only filesystem reads into an isolated temporary
 //! directory before opening SQLite, and never logs or prints API keys, tokens, or secrets.
 
+mod airp_e2e;
 mod airp_multiturn;
 mod fixtures;
 
@@ -131,11 +132,11 @@ const DEFAULT_MODEL_ID: &str = "deepseek-flash";
 const DEFAULT_EVAL_AVAILABLE_CONTEXT_TOKENS: usize = 32_000;
 const FAIR_BASELINE_REFERENCE_CAP_TOKENS: usize = 4_096;
 const BASELINE_MAX_LIVE_PROMPT_EST_TOKENS: usize = 115_000;
-const WRITER_MAX_TOKENS: u32 = 900;
+pub(crate) const WRITER_MAX_TOKENS: u32 = 900;
 const WRITER_MAX_TOKENS_TAVERN: u32 = 1400;
-const WRITER_TEMPERATURE: f32 = 0.3;
+pub(crate) const WRITER_TEMPERATURE: f32 = 0.3;
 const ARKNIGHTS_TAVERN_CHAR_NAME: &str = "明日方舟";
-const DEFAULT_EVAL_USER_NAME: &str = "指挥官";
+pub(crate) const DEFAULT_EVAL_USER_NAME: &str = "指挥官";
 const DEFAULT_ARKNIGHTS_WORLD_BOOK: &str = "明日方舟v0.3";
 const PRESET_PREAMBLE_MAX_CHARS: usize = 5_500;
 const PRESET_ENTRY_MAX_CHARS: usize = 1_800;
@@ -243,6 +244,7 @@ struct CliArgs {
     semantics_audit: bool,
     multihop_live: bool,
     airp_multiturn: bool,
+    airp_e2e: bool,
     real_local_embeddings: bool,
     remote_embed_url: Option<String>,
     remote_embed_model: Option<String>,
@@ -291,6 +293,7 @@ impl CliArgs {
             semantics_audit: false,
             multihop_live: false,
             airp_multiturn: false,
+            airp_e2e: false,
             real_local_embeddings: false,
             remote_embed_url: None,
             remote_embed_model: None,
@@ -379,6 +382,7 @@ impl CliArgs {
                 "--semantics-audit" => parsed.semantics_audit = true,
                 "--multihop-live" => parsed.multihop_live = true,
                 "--airp-multiturn" => parsed.airp_multiturn = true,
+                "--airp-e2e" => parsed.airp_e2e = true,
                 "--real-local-embeddings" => parsed.real_local_embeddings = true,
                 "--remote-embed-url" => {
                     let val = args
@@ -458,9 +462,9 @@ impl CliArgs {
             );
         }
 
-        if parsed.airp_multiturn && parsed.force_llm_compile {
+        if (parsed.airp_multiturn || parsed.airp_e2e) && parsed.force_llm_compile {
             return Err(
-                "--airp-multiturn does not support --force-llm-compile (AI RP multi-turn fixtures always use deterministic local offline IR compilation)"
+                "--airp-multiturn / --airp-e2e do not support --force-llm-compile (AI RP multi-turn fixtures always use deterministic local offline IR compilation)"
                     .to_string(),
             );
         }
@@ -478,10 +482,24 @@ impl CliArgs {
         }
     }
 
+    fn has_standalone_suite(&self) -> bool {
+        self.semantics_audit || self.multihop_live || self.airp_multiturn || self.airp_e2e
+    }
+
+    fn is_standalone_suites_only(&self) -> bool {
+        self.is_semantics_audit_only()
+            || (self.has_standalone_suite()
+                && !self.real_db
+                && !self.real_arknights_tavern
+                && !self.global_sweep
+                && !self.multi_turn)
+    }
+
     fn is_semantics_audit_only(&self) -> bool {
         self.semantics_audit
             && !self.multihop_live
             && !self.airp_multiturn
+            && !self.airp_e2e
             && !self.global_sweep
             && !self.multi_turn
             && self.case_filter.is_none()
@@ -490,6 +508,7 @@ impl CliArgs {
     fn is_multihop_live_only(&self) -> bool {
         self.multihop_live
             && !self.airp_multiturn
+            && !self.airp_e2e
             && !self.real_db
             && !self.real_arknights_tavern
             && !self.global_sweep
@@ -499,6 +518,18 @@ impl CliArgs {
 
     fn is_airp_multiturn_only(&self) -> bool {
         self.airp_multiturn
+            && !self.airp_e2e
+            && !self.real_db
+            && !self.real_arknights_tavern
+            && !self.global_sweep
+            && !self.multi_turn
+            && !self.semantics_audit
+            && !self.multihop_live
+    }
+
+    fn is_airp_e2e_only(&self) -> bool {
+        self.airp_e2e
+            && !self.airp_multiturn
             && !self.real_db
             && !self.real_arknights_tavern
             && !self.global_sweep
@@ -512,6 +543,8 @@ impl CliArgs {
             || self.is_semantics_audit_only()
             || self.is_multihop_live_only()
             || self.is_airp_multiturn_only()
+            || self.is_airp_e2e_only()
+            || self.is_standalone_suites_only()
         {
             false
         } else if self.real_db || self.real_arknights_tavern {
@@ -525,11 +558,12 @@ impl CliArgs {
         if self.is_semantics_audit_only() {
             return false;
         }
-        if self.is_airp_multiturn_only() {
-            return (!self.dry_run && !self.no_llm_plan) || self.use_llm_compile();
-        }
-        if self.is_multihop_live_only() {
-            return !self.dry_run || !self.no_llm_plan;
+        if self.is_standalone_suites_only() {
+            let need_multihop = self.multihop_live && (!self.dry_run || !self.no_llm_plan);
+            let need_airp_mt = self.airp_multiturn
+                && ((!self.dry_run && !self.no_llm_plan) || self.use_llm_compile());
+            let need_airp_e2e = self.airp_e2e && !self.dry_run;
+            return need_multihop || need_airp_mt || need_airp_e2e;
         }
         let needs_writer = !self.dry_run && (!self.global_sweep || self.multi_turn);
         needs_writer || self.use_llm_compile() || !self.no_llm_plan
@@ -562,6 +596,7 @@ fn print_usage() {
          \t--semantics-audit             Run self-contained 23/23 native-semantic + unit-vector + adaptive-agent + v12 polarity/negation/obsolete/conditional gate + 15-unit mega-entry isolation + multi-scope character-switch cache + v13 runtime condition evaluator (S10a-c) & comma-free contrast (S10d) + non-blocking bg vector sync + budget + cache audit via real SqliteLibrary + isolated RedbVectorStore + WorldCompilerService + ContextCompilerService + live QuickJS TemplateSession\n\
          \t--multihop-live               Run Fair 17-Scenario Blind Real-World Live Benchmark (S1..S7 + S8a Negated Trigger, S8b Obsolete Rule, S9a 15-Unit Mega-Entry Silver Dagger Isolation, S9b 15-Unit Mega-Entry Crimson Sword Precision, S10a Full Moon Unsatisfied, S10b Full Moon Satisfied, S10c Distant Glance Not Triggered, S10d Comma-Free Contrast Recall) with ALL 3 modes (Legacy, CompilerLocal, CompilerLlm) executing through ContextCompilerService::compile_chat_context + Structured LLM-as-Judge\n\
          \t--airp-multiturn              Run independent Multi-Turn AI RP Acceptance Suite (S1–S8 incl. S5A/S5B: AI prop intro, anti-flickering pronouns, topic pivot, rule rejection, explicit NPC + semantic/alias prop recall, >600 tok blue-light lore catalog read, prose/style verbatim examples & banned words, long-chat regen/edit isolation + English <reading_guide>); supports --dry-run (mock agent), --no-llm-plan (local-only), or live OpenAI-compatible API mode\n\
+         \t--airp-e2e                    Run End-to-End 14-Turn Double-Blind AI RP Comparison (Legacy vs CompilerLlm through production ContextCompilerService with independent Writer rollouts, 5-dim Structured Judge, and position-swapped Pairwise Blind Judge)\n\
          \t--real-local-embeddings       Use real CandleLocalEmbeddingRepository weights instead of deterministic SemanticFeatureLocalEmbeddingRepo\n\
          \t--remote-embed-url <url>      OpenAI-compatible embedding base URL (e.g. https://api.example.com/v1); requires --remote-embed-model and env TT_EVAL_REMOTE_EMBED_API_KEY\n\
          \t--remote-embed-model <model>  Remote OpenAI-compatible embedding model ID (e.g. Qwen3-Embedding-8B); takes precedence over --real-local-embeddings\n\
@@ -1112,6 +1147,7 @@ struct IsolatedProviderRuntime {
     llm_client: Option<Arc<ChatCompletionCompilerLlmClient>>,
     remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
     copied_vectors_snapshot: Option<CopiedVectorSnapshotInfo>,
+    resolved_model_id: String,
     resolved_source_label: String,
     proxy_enabled: bool,
     grants_loaded: usize,
@@ -1312,6 +1348,7 @@ impl IsolatedProviderRuntime {
                 llm_client: None,
                 remote_embed_route,
                 copied_vectors_snapshot,
+                resolved_model_id: model_id.to_string(),
                 resolved_source_label: "offline-dry-run".to_string(),
                 proxy_enabled: false,
                 grants_loaded: 0,
@@ -1409,11 +1446,12 @@ impl IsolatedProviderRuntime {
             ios_policy,
         ));
 
-        let (llm_client, resolved_source_label) =
+        let (llm_client, resolved_source_label, resolved_model_id) =
             if use_configured_compiler_api && let Some(mut api) = configured_compiler_api {
                 if model_explicit && !model_id.trim().is_empty() {
                     api.model = model_id.trim().to_string();
                 }
+                let effective_model = api.model.clone();
                 let label = format!(
                     "world_compiler_api({}@{})",
                     api.model,
@@ -1424,7 +1462,7 @@ impl IsolatedProviderRuntime {
                     settings_repository,
                     &api,
                 ));
-                (client, label)
+                (client, label, effective_model)
             } else {
                 let client = Arc::new(ChatCompletionCompilerLlmClient::new(
                     chat_completion_service,
@@ -1432,7 +1470,7 @@ impl IsolatedProviderRuntime {
                     model_id.to_string(),
                     source_override,
                 ));
-                (client, resolved_source_label)
+                (client, resolved_source_label, model_id.to_string())
             };
 
         Ok(Self {
@@ -1445,6 +1483,7 @@ impl IsolatedProviderRuntime {
             llm_client: Some(llm_client),
             remote_embed_route,
             copied_vectors_snapshot,
+            resolved_model_id,
             resolved_source_label,
             proxy_enabled,
             grants_loaded,
@@ -3317,6 +3356,7 @@ struct EvalRunReport {
     semantics_audit_enabled: bool,
     multihop_live_enabled: bool,
     airp_multiturn_enabled: bool,
+    airp_e2e_enabled: bool,
     real_local_embeddings: bool,
     sample_seed: u64,
     use_llm_compile: bool,
@@ -3338,18 +3378,20 @@ struct EvalRunReport {
     multihop_live: Option<MultiHopLiveReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     airp_multiturn: Option<airp_multiturn::AirpMultiTurnReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    airp_e2e: Option<airp_e2e::AirpE2eSuiteReport>,
 }
 
-struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -6309,7 +6351,7 @@ fn redact_extended_sk_tokens(input: &str) -> String {
     out
 }
 
-fn sanitize_eval_error(raw: &str) -> String {
+pub(crate) fn sanitize_eval_error(raw: &str) -> String {
     // Strip raw multiline upstream bodies by keeping only the first non-empty line,
     // then delegate secret redaction (`Bearer`, `sk-`/`key-`, `api_key=`, `token=`,
     // `://user:pass@`), whitespace collapsing, and UTF-8 capping to `sanitize_text_for_log`.
@@ -7608,20 +7650,20 @@ impl WorldEntryRuntimeEvaluator for TemplateSessionRuntimeEvaluator<'_> {
     }
 }
 
-struct SemanticsAuditHarness {
+pub(crate) struct SemanticsAuditHarness {
     _temp_dir: TempDir,
     snap_db_path: PathBuf,
-    chat_repository: Arc<dyn ChatRepository>,
-    settings_repository: Arc<dyn SettingsRepository>,
-    wi_vector_repo: Arc<dyn VectorRepository>,
-    embedding_service: Arc<EmbeddingService>,
+    pub(crate) chat_repository: Arc<dyn ChatRepository>,
+    pub(crate) settings_repository: Arc<dyn SettingsRepository>,
+    pub(crate) wi_vector_repo: Arc<dyn VectorRepository>,
+    pub(crate) embedding_service: Arc<EmbeddingService>,
     embed_recorder: Arc<RecordingLocalEmbeddingRepo>,
-    world_info_repo: Arc<dyn WorldInfoRepository>,
-    world_compiler_repo: Arc<dyn WorldCompilerRepository>,
-    world_compiler_service: Arc<WorldCompilerService>,
+    pub(crate) world_info_repo: Arc<dyn WorldInfoRepository>,
+    pub(crate) world_compiler_repo: Arc<dyn WorldCompilerRepository>,
+    pub(crate) world_compiler_service: Arc<WorldCompilerService>,
     prompt_template_service: Arc<PromptTemplateService>,
-    context_compiler_service: Arc<ContextCompilerService>,
-    remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
+    pub(crate) context_compiler_service: Arc<ContextCompilerService>,
+    pub(crate) remote_embed_route: Option<EvalRemoteEmbeddingRoute>,
 }
 
 fn build_semantics_audit_harness(
@@ -7829,7 +7871,9 @@ pub(crate) fn build_semantics_audit_harness_with_route(
     })
 }
 
-fn compiled_context_to_wire_messages(compiled: &CompiledContext) -> Vec<(String, String)> {
+pub(crate) fn compiled_context_to_wire_messages(
+    compiled: &CompiledContext,
+) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(compiled.messages.len());
     for msg in &compiled.messages {
         let role = match msg.role {
@@ -7852,34 +7896,39 @@ fn compiled_context_to_wire_messages(compiled: &CompiledContext) -> Vec<(String,
 }
 
 #[derive(Debug, Default)]
-struct ParsedWorldCompilerDiagTelemetry {
-    compiler_line_found: bool,
-    llm_active: bool,
-    brief_tokens: usize,
-    unit_vector_hits_count: usize,
-    agent_steps_used: usize,
-    agent_tool_calls: usize,
-    agent_units_discovered: usize,
-    agent_skipped_sufficient: bool,
-    agent_skip_reason: Option<String>,
-    agent_zero_hit_rescue: bool,
-    agent_budget_capped: bool,
-    agent_prompt_tokens: usize,
-    agent_completion_tokens: usize,
-    llm_stage_ms: u64,
-    bg_vec_sync_books: Vec<String>,
-    bg_llm_compile_books: Vec<String>,
-    closure_hops: usize,
-    closure_added_entries: usize,
-    closure_suppressed_edges: usize,
-    closure_uncertain_edges: usize,
-    conditional_edges_evaluated: usize,
-    conditional_edges_satisfied: usize,
-    conditional_edges_unsatisfied: usize,
-    conditional_edges_unknown: usize,
+pub(crate) struct ParsedWorldCompilerDiagTelemetry {
+    pub(crate) compiler_line_found: bool,
+    pub(crate) llm_active: bool,
+    pub(crate) brief_tokens: usize,
+    pub(crate) unit_vector_hits_count: usize,
+    pub(crate) agent_steps_used: usize,
+    pub(crate) agent_tool_calls: usize,
+    pub(crate) agent_units_discovered: usize,
+    pub(crate) agent_skipped_sufficient: bool,
+    pub(crate) agent_skip_reason: Option<String>,
+    pub(crate) agent_zero_hit_rescue: bool,
+    pub(crate) agent_budget_capped: bool,
+    pub(crate) agent_prompt_tokens: usize,
+    pub(crate) agent_completion_tokens: usize,
+    pub(crate) llm_stage_ms: u64,
+    pub(crate) bg_vec_sync_books: Vec<String>,
+    pub(crate) bg_llm_compile_books: Vec<String>,
+    pub(crate) closure_hops: usize,
+    pub(crate) closure_added_entries: usize,
+    pub(crate) closure_suppressed_edges: usize,
+    pub(crate) closure_uncertain_edges: usize,
+    pub(crate) conditional_edges_evaluated: usize,
+    pub(crate) conditional_edges_satisfied: usize,
+    pub(crate) conditional_edges_unsatisfied: usize,
+    pub(crate) conditional_edges_unknown: usize,
+    pub(crate) turn_memory_hit: bool,
+    pub(crate) query_embed_cache_hits: usize,
+    pub(crate) timed_out: bool,
 }
 
-fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCompilerDiagTelemetry {
+pub(crate) fn parse_world_compiler_diag_telemetry(
+    diagnostics: &[String],
+) -> ParsedWorldCompilerDiagTelemetry {
     let mut out = ParsedWorldCompilerDiagTelemetry::default();
     let Some(line) = diagnostics
         .iter()
@@ -7917,6 +7966,9 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
             }
             "cond_unk" | "conditional_edges_unknown" => {
                 out.conditional_edges_unknown = clean_val.parse().unwrap_or(0);
+            }
+            "turn_mem_hit" => {
+                out.turn_memory_hit = clean_val == "true";
             }
             "bg_vec_sync" => {
                 let inner = clean_val.trim_start_matches('[').trim_end_matches(']');
@@ -7993,6 +8045,15 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
                 }
             }
         }
+        if let Some(rest) = diag.strip_prefix("planner vector_query_embed_cache:") {
+            for token in rest.split_whitespace() {
+                if let Some(val) = token.strip_prefix("hits=") {
+                    out.query_embed_cache_hits = out
+                        .query_embed_cache_hits
+                        .saturating_add(val.trim_end_matches([',', ';']).parse().unwrap_or(0));
+                }
+            }
+        }
         if let Some(rest) = diag.strip_prefix("background_llm_compile_queued=[")
             && out.bg_llm_compile_books.is_empty()
         {
@@ -8010,6 +8071,14 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
     let non_summary_diags = diagnostics
         .iter()
         .filter(|d| !d.starts_with("world_compiler: mode="));
+    let has_hard_timeout = non_summary_diags.clone().any(|d| {
+        d.contains("planner agent_timeout")
+            || d.contains("planner agent_tool_timeout")
+            || d.contains("planner finish_conditional_expansion_timeout")
+            || d.contains("planner turn_offers_timeout")
+            || d.contains("router_1hop_lookup_timeout")
+    });
+    out.timed_out = has_hard_timeout;
     if out.agent_skipped_sufficient {
         out.agent_skip_reason = if non_summary_diags.clone().any(|d| {
             d.contains("local_dependency_closure_complete")
@@ -8023,16 +8092,13 @@ fn parse_world_compiler_diag_telemetry(diagnostics: &[String]) -> ParsedWorldCom
         d.contains("agent_token_budget_exceeded") || d.contains("agent_token_budget_exhausted")
     }) {
         out.agent_skip_reason = Some("agent_token_budget_exhausted".to_string());
-    } else if non_summary_diags
-        .clone()
-        .any(|d| d.contains("agent_timeout") || d.contains("router_1hop_lookup_timeout"))
-    {
+    } else if has_hard_timeout {
         out.agent_skip_reason = Some("agent_timeout".to_string());
     }
     out
 }
 
-fn compiled_context_injected_lore_text(compiled: &CompiledContext) -> String {
+pub(crate) fn compiled_context_injected_lore_text(compiled: &CompiledContext) -> String {
     let static_text = compiled_context_segment_text(compiled, 0..compiled.static_prefix_end_index);
     let tail_text = compiled_context_segment_text(
         compiled,
@@ -12549,7 +12615,7 @@ fn score_multihop_context(
     score_multihop_context_markers(text, &fixture.hop_markers)
 }
 
-fn extract_json_object_slice(raw: &str) -> Option<&str> {
+pub(crate) fn extract_json_object_slice(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -12714,7 +12780,7 @@ struct LiveTurnRunOutput {
     writer_reply_raw: Option<String>,
 }
 
-fn build_eval_inline_preset(character_persona: &str) -> Value {
+pub(crate) fn build_eval_inline_preset(character_persona: &str) -> Value {
     json!({
         "prompts": [
             {
@@ -12742,7 +12808,7 @@ fn build_eval_inline_preset(character_persona: &str) -> Value {
     })
 }
 
-async fn wait_for_in_flight_unit_vector_syncs(
+pub(crate) async fn wait_for_in_flight_unit_vector_syncs(
     stack: &SemanticsAuditHarness,
     timeout: Duration,
 ) -> bool {
@@ -14891,15 +14957,14 @@ async fn run() -> Result<(), String> {
         }
     }
 
+    let standalone_only = cli.is_standalone_suites_only();
     let semantics_only = cli.is_semantics_audit_only();
     let multihop_only = cli.is_multihop_live_only();
     let airp_only = cli.is_airp_multiturn_only();
+    let airp_e2e_only = cli.is_airp_e2e_only();
     let remote_embed_cfg = cli.remote_embed_config();
 
-    let (provider_runtime, all_cases, tavern_context) = if semantics_only
-        || multihop_only
-        || airp_only
-    {
+    let (provider_runtime, all_cases, tavern_context) = if standalone_only {
         (None, Vec::new(), None)
     } else if cli.real_db {
         let host_paths = host_paths
@@ -14998,8 +15063,11 @@ async fn run() -> Result<(), String> {
         (None, cases, None)
     };
 
-    let run_standard_cases =
-        !semantics_only && !multihop_only && !airp_only && !(cli.global_sweep || cli.multi_turn);
+    let run_standard_cases = !cli.semantics_audit
+        && !cli.multihop_live
+        && !cli.airp_multiturn
+        && !cli.airp_e2e
+        && !(cli.global_sweep || cli.multi_turn);
     let selected_cases: Vec<EvalCase> = if run_standard_cases {
         let filtered: Vec<EvalCase> = match cli.case_filter.as_deref() {
             Some(filter) => {
@@ -15052,7 +15120,7 @@ async fn run() -> Result<(), String> {
             Some(runtime)
         }
         None => {
-            if !semantics_only && !multihop_only && !airp_only {
+            if !standalone_only {
                 println!(
                     "Offline dry-run mode (--dry-run --no-llm-compile --no-llm-plan): skipping live provider DB & API calls."
                 );
@@ -15071,6 +15139,10 @@ async fn run() -> Result<(), String> {
         "multihop-live"
     } else if airp_only {
         "airp-multiturn"
+    } else if airp_e2e_only {
+        "airp-e2e"
+    } else if standalone_only {
+        "standalone-suites"
     } else if cli.real_arknights_tavern {
         match (cli.global_sweep, cli.multi_turn) {
             (true, true) => "real-arknights-tavern+global-sweep+multi-turn",
@@ -15098,6 +15170,7 @@ async fn run() -> Result<(), String> {
     let mut semantics_audit_report: Option<SemanticsAuditReport> = None;
     let mut multihop_live_report: Option<MultiHopLiveReport> = None;
     let mut airp_multiturn_report: Option<airp_multiturn::AirpMultiTurnReport> = None;
+    let mut airp_e2e_report: Option<airp_e2e::AirpE2eSuiteReport> = None;
 
     if run_standard_cases {
         let effective_embed_label = provider_runtime
@@ -15149,7 +15222,7 @@ async fn run() -> Result<(), String> {
         }
 
         print_summary_table(&reports, cli.dry_run);
-    } else if !semantics_only && !multihop_only && !airp_only {
+    } else if cli.real_arknights_tavern && (cli.global_sweep || cli.multi_turn) {
         let runtime = provider_runtime
             .as_ref()
             .expect("provider_runtime present when --real-arknights-tavern is enabled");
@@ -15315,6 +15388,33 @@ async fn run() -> Result<(), String> {
         airp_multiturn_report = Some(report);
     }
 
+    if cli.airp_e2e {
+        let source_mode = provider_runtime
+            .as_ref()
+            .map(|rt| rt.resolved_source_label.as_str())
+            .unwrap_or("offline-dry-run");
+        let effective_model = provider_runtime
+            .as_ref()
+            .map(|rt| rt.resolved_model_id.as_str())
+            .unwrap_or(cli.model.as_str());
+        let llm_client_arc_ref = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.llm_client.as_ref());
+        let remote_embed_route = provider_runtime
+            .as_ref()
+            .and_then(|rt| rt.remote_embed_route.clone());
+        let report = airp_e2e::run_airp_e2e_suite(
+            &cli,
+            source_mode,
+            effective_model,
+            llm_client_arc_ref,
+            remote_embed_route,
+        )
+        .await?;
+        airp_e2e::print_airp_e2e_report(&report);
+        airp_e2e_report = Some(report);
+    }
+
     if cli.semantics_audit {
         let audit =
             run_semantics_audit(cli.real_local_embeddings, remote_embed_cfg.as_ref()).await?;
@@ -15335,7 +15435,10 @@ async fn run() -> Result<(), String> {
             .as_deref()
             .map(MultiTurnAggregateSummary::from_sessions);
         let full_report = EvalRunReport {
-            model: cli.model.clone(),
+            model: provider_runtime
+                .as_ref()
+                .map(|rt| rt.resolved_model_id.clone())
+                .unwrap_or_else(|| cli.model.clone()),
             source_mode: provider_runtime
                 .as_ref()
                 .map(|rt| rt.resolved_source_label.clone())
@@ -15349,6 +15452,7 @@ async fn run() -> Result<(), String> {
             semantics_audit_enabled: cli.semantics_audit,
             multihop_live_enabled: cli.multihop_live,
             airp_multiturn_enabled: cli.airp_multiturn,
+            airp_e2e_enabled: cli.airp_e2e,
             real_local_embeddings: cli.real_local_embeddings,
             sample_seed: cli.sample_seed,
             use_llm_compile: cli.use_llm_compile(),
@@ -15363,6 +15467,7 @@ async fn run() -> Result<(), String> {
             semantics_audit: semantics_audit_report.clone(),
             multihop_live: multihop_live_report.clone(),
             airp_multiturn: airp_multiturn_report.clone(),
+            airp_e2e: airp_e2e_report.clone(),
         };
         let json = serde_json::to_string_pretty(&full_report)
             .map_err(|err| format!("Failed to serialize JSON report: {err}"))?;
@@ -15391,6 +15496,21 @@ async fn run() -> Result<(), String> {
         return Err(format!(
             "airp-multiturn suite failed in --strict mode ({}/{} passed)",
             airp.scenarios_passed, airp.scenarios_total
+        ));
+    }
+
+    if cli.strict
+        && let Some(ref airp_e2e) = airp_e2e_report
+        && !airp_e2e.all_passed
+    {
+        return Err(format!(
+            "airp-e2e suite failed in --strict mode ({} wins={}, Legacy wins={}, {} 5-dim={:.2}/10, Legacy 5-dim={:.2}/10)",
+            airp_e2e.experimental_mode,
+            airp_e2e.pairwise_compiler_wins,
+            airp_e2e.pairwise_legacy_wins,
+            airp_e2e.experimental_mode,
+            airp_e2e.compiler_llm_overall.avg_5dim_score_out_of_10,
+            airp_e2e.legacy_overall.avg_5dim_score_out_of_10,
         ));
     }
 
@@ -16634,6 +16754,7 @@ mod tests {
             semantics_audit_enabled: false,
             multihop_live_enabled: false,
             airp_multiturn_enabled: false,
+            airp_e2e_enabled: false,
             real_local_embeddings: false,
             sample_seed: DEFAULT_SAMPLE_SEED,
             use_llm_compile: false,
@@ -16648,6 +16769,7 @@ mod tests {
             semantics_audit: None,
             multihop_live: None,
             airp_multiturn: None,
+            airp_e2e: None,
         };
         let tavern_json = serde_json::to_value(&tavern_report).expect("serialize tavern report");
         let manifest_json = tavern_json
